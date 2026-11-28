@@ -191,6 +191,10 @@ fn drain_level_triggered_deferred(pending: &AtomicBool, mut invoke_snapshot: imp
 /// Run the fixed deferred callback snapshot at a safe process-context progress
 /// point. Callers must have completed IRQ accounting and enabled interrupts.
 pub fn drain_requested_soft_progress() {
+    drain_requested_soft_progress_inner(true);
+}
+
+fn drain_requested_soft_progress_inner(check_gs: bool) {
     debug_assert!(
         x86_64::instructions::interrupts::are_enabled(),
         "deferred callbacks require IF=1"
@@ -206,7 +210,9 @@ pub fn drain_requested_soft_progress() {
     if !process_deferred_work_ready() {
         return;
     }
-    assert_kernel_entry_state();
+    if check_gs {
+        assert_kernel_entry_state();
+    }
 
     // Opportunistic 60 Hz framebuffer flush for coalesced scroll frames.
     // Running here covers both syscall-return / idle loops (`reschedule_if_needed`)
@@ -390,8 +396,9 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
 
     // Share the same level-triggered handoff as the CPL3 IRQ-return soft
     // progress point. The swap happens before snapshot/invocation, so a racing
-    // producer remains armed for the next safe point.
-    drain_requested_soft_progress();
+    // producer remains armed for the next safe point. (`assert_kernel_entry_state`
+    // already ran immediately above.)
+    drain_requested_soft_progress_inner(false);
 
     // R65-6 FIX: Drain deferred TCP timer work before scheduling check
     crate::time::drain_deferred_tcp_timers();

@@ -9,8 +9,11 @@
 
 /// SHA-256 (FIPS 180-4) implementation for no_std kernel environment.
 pub mod sha256 {
-    /// SHA-256 round constants (FIPS 180-4, Section 4.2.2)
-    const K: [u32; 64] = [
+    /// SHA-256 round constants (FIPS 180-4, Section 4.2.2), 16-byte aligned for SHA-NI.
+    #[repr(C, align(16))]
+    struct AlignedK([u32; 64]);
+
+    static K_ALIGNED: AlignedK = AlignedK([
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
         0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
@@ -21,7 +24,539 @@ pub mod sha256 {
         0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
-    ];
+    ]);
+
+    const K: [u32; 64] = K_ALIGNED.0;
+
+    #[cfg(target_arch = "x86_64")]
+    mod sha_ni {
+        use super::K_ALIGNED;
+        use core::sync::atomic::{AtomicU8, Ordering};
+
+        /// Bare-metal SHA-NI intersection state (hosted builds lazily cache once):
+        /// - `0`: uninitialized (scalar fallback until all online CPUs are verified)
+        /// - `1`: scalar-only (sticky: at least one verified CPU lacked SHA-NI/SSSE3/SSE4.1)
+        /// - `2`: enabled (BSP and every admitted AP verified uniform support)
+        static SHA_NI_STATE: AtomicU8 = AtomicU8::new(0);
+        #[cfg(target_os = "none")]
+        static SHA_NI_CPU_SEEN: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+
+        #[repr(C, align(16))]
+        struct AlignedBytes16([u8; 16]);
+
+        #[repr(C, align(16))]
+        struct AlignedOuterTail([u32; 8]);
+
+        /// `pshufb` mask converting 4 big-endian `u32` words to little-endian dwords (and back).
+        static BSWAP_32_MASK: AlignedBytes16 =
+            AlignedBytes16([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]);
+
+        /// Outer HMAC-SHA256 second half of the 64-byte block:
+        /// `[0x8000_0000, 0, 0, 0, 0, 0, 0, (64 + 32) * 8]`.
+        static OUTER_HMAC_TAIL: AlignedOuterTail =
+            AlignedOuterTail([0x8000_0000, 0, 0, 0, 0, 0, 0, (64 + 32) * 8]);
+
+        #[inline]
+        fn cpuid_query(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+            // SAFETY: CPUID is supported on all x86-64 CPUs. Using the core
+            // intrinsic lets LLVM manage RBX reservation without risking
+            // `out(reg)` aliasing RBX across push/pop.
+            let res = unsafe { core::arch::x86_64::__cpuid_count(leaf, subleaf) };
+            (res.eax, res.ebx, res.ecx, res.edx)
+        }
+
+        #[inline]
+        fn detect_current_cpu() -> bool {
+            let (max_leaf, _, _, _) = cpuid_query(0, 0);
+            let (_, _, ecx1, edx1) = cpuid_query(1, 0);
+            // Require FXSR (EDX[24]), SSE2 (EDX[26]), SSSE3 (ECX[9]), SSE4.1 (ECX[19]).
+            let sse_ok = (edx1 & (1 << 24)) != 0
+                && (edx1 & (1 << 26)) != 0
+                && (ecx1 & (1 << 9)) != 0
+                && (ecx1 & (1 << 19)) != 0;
+            let sha_ok = if max_leaf >= 7 {
+                let (_, ebx7, _, _) = cpuid_query(7, 0);
+                (ebx7 & (1 << 29)) != 0
+            } else {
+                false
+            };
+            sse_ok && sha_ok
+        }
+
+        /// Record the executing CPU's SHA-NI capability into the SMP feature
+        /// intersection. Any CPU lacking FXSR+SSE2+SSSE3+SSE4.1+SHA-NI
+        /// permanently pins the kernel to scalar SHA-256 (`1`).
+        pub(super) fn record_current_cpu() -> bool {
+            let ok = detect_current_cpu();
+            #[cfg(target_os = "none")]
+            SHA_NI_CPU_SEEN.store(true, Ordering::SeqCst);
+            if !ok {
+                SHA_NI_STATE.store(1, Ordering::SeqCst);
+            }
+            ok
+        }
+
+        /// Finalize bare-metal SHA-NI publication once BSP and all admitted APs
+        /// have run [`record_current_cpu`]. Publishes `2` only if at least one
+        /// CPU was verified and none lacked the required instructions.
+        pub(super) fn finalize_boot() -> bool {
+            #[cfg(target_os = "none")]
+            {
+                if !SHA_NI_CPU_SEEN.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let _ = SHA_NI_STATE.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
+                SHA_NI_STATE.load(Ordering::Acquire) == 2
+            }
+            #[cfg(not(target_os = "none"))]
+            {
+                is_available()
+            }
+        }
+
+        #[inline]
+        pub(super) fn is_available() -> bool {
+            #[cfg(target_os = "none")]
+            {
+                // Fail-closed until BSP finalizes the verified SMP CPU intersection.
+                SHA_NI_STATE.load(Ordering::Acquire) == 2
+            }
+            #[cfg(not(target_os = "none"))]
+            {
+                match SHA_NI_STATE.load(Ordering::Acquire) {
+                    2 => true,
+                    1 => false,
+                    _ => {
+                        let ok = detect_current_cpu();
+                        let _ = SHA_NI_STATE.compare_exchange(
+                            0,
+                            if ok { 2 } else { 1 },
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        SHA_NI_STATE.load(Ordering::Acquire) == 2
+                    }
+                }
+            }
+        }
+
+        /// Try to compute fused HMAC-SHA256 over caller-padded 64-byte blocks
+        /// using x86-64 SHA-NI (`sha256rnds2` / `sha256msg1` / `sha256msg2`).
+        ///
+        /// On bare metal (`target_os = "none"`):
+        /// - Returns `None` if interrupts are enabled (`RFLAGS.IF == 1`) so an
+        ///   IRQ can never preempt mid-XMM execution.
+        /// - Saves/clears/restores `CR0.TS` if Lazy-FPU armed it.
+        /// - Saves and restores `xmm0..xmm7` across the asm block and
+        ///   volatile-scrubs all stack working slots before returning (R94-10).
+        #[inline(never)]
+        pub(super) fn try_hmac_from_midstates_padded(
+            ipad_state: &[u32; 8],
+            opad_state: &[u32; 8],
+            padded_blocks: &[u8],
+        ) -> Option<[u8; 32]> {
+            if !is_available() || padded_blocks.is_empty() || padded_blocks.len() % 64 != 0 {
+                return None;
+            }
+
+            #[cfg(target_os = "none")]
+            let cr0_saved: u64 = {
+                let rflags: u64;
+                // SAFETY: Reading RFLAGS has no side effects.
+                unsafe {
+                    core::arch::asm!(
+                        "pushfq",
+                        "pop {}",
+                        out(reg) rflags,
+                        options(nomem, preserves_flags),
+                    );
+                }
+                // Only run kernel XMM/SHA-NI with interrupts disabled (e.g. under AUDIT_RING.lock()).
+                if (rflags & (1 << 9)) != 0 {
+                    return None;
+                }
+                let cr0: u64;
+                let cr4: u64;
+                // SAFETY: Ring-0 CR0/CR4 reads; verify SSE/FXSR is active
+                // (CR0.EM == 0, CR4.OSFXSR == 1) before clearing CR0.TS or
+                // executing XMM/SHA-NI instructions.
+                unsafe {
+                    core::arch::asm!(
+                        "mov {}, cr0",
+                        out(reg) cr0,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                    core::arch::asm!(
+                        "mov {}, cr4",
+                        out(reg) cr4,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                if (cr0 & (1 << 2)) != 0 || (cr4 & (1 << 9)) == 0 {
+                    return None;
+                }
+                if (cr0 & (1 << 3)) != 0 {
+                    // SAFETY: Ring-0 CLTS under IF=0; restored below.
+                    unsafe {
+                        core::arch::asm!("clts", options(nomem, nostack, preserves_flags));
+                    }
+                }
+                cr0
+            };
+
+            #[repr(C, align(16))]
+            struct Scratch {
+                xmm_save: [u128; 8],
+                state_save: [u128; 2],
+            }
+
+            let mut scratch = Scratch {
+                xmm_save: [0u128; 8],
+                state_save: [0u128; 2],
+            };
+            let mut out = [0u8; 32];
+            let block_count = padded_blocks.len() / 64;
+
+            // SAFETY:
+            // - CPUID verified FXSR + SSE2 + SSSE3 + SSE4.1 + SHA-NI.
+            // - On bare metal, IF=0 and CR0.TS=0 (CR4.OSFXSR enabled at boot).
+            // - `xmm0..xmm7` are saved into `scratch.xmm_save` before any XMM
+            //   modification and restored verbatim before exiting the asm block.
+            // - All input/output pointers are valid for their exact accessed sizes.
+            unsafe {
+                core::arch::asm!(
+                    // Save xmm0..xmm7
+                    "movdqu [r8 + 0], xmm0",
+                    "movdqu [r8 + 16], xmm1",
+                    "movdqu [r8 + 32], xmm2",
+                    "movdqu [r8 + 48], xmm3",
+                    "movdqu [r8 + 64], xmm4",
+                    "movdqu [r8 + 80], xmm5",
+                    "movdqu [r8 + 96], xmm6",
+                    "movdqu [r8 + 112], xmm7",
+
+                    // Pack ipad_state ([a,b,c,d], [e,f,g,h]) -> xmm1=[f,e,b,a], xmm2=[h,g,d,c]
+                    "movdqu xmm7, [rdi + 0]",
+                    "movdqu xmm2, [rdi + 16]",
+                    "pshufd xmm7, xmm7, 0xB1",
+                    "pshufd xmm2, xmm2, 0x1B",
+                    "movdqa xmm1, xmm7",
+                    "palignr xmm1, xmm2, 8",
+                    "pblendw xmm2, xmm7, 0xF0",
+
+                    // Inner block loop: rdx = block_ptr, rcx = block_count
+                    "2:",
+                    "movdqu xmm3, [rdx + 0]",
+                    "movdqu xmm4, [rdx + 16]",
+                    "movdqu xmm5, [rdx + 32]",
+                    "movdqu xmm6, [rdx + 48]",
+                    "movdqa xmm7, [r10]",
+                    "pshufb xmm3, xmm7",
+                    "pshufb xmm4, xmm7",
+                    "pshufb xmm5, xmm7",
+                    "pshufb xmm6, xmm7",
+                    "xor eax, eax", // phase = 0 (inner)
+                    "jmp 4f",
+
+                    // Return point after inner block compression
+                    "3:",
+                    "add rdx, 64",
+                    "dec rcx",
+                    "jnz 2b",
+
+                    // Unpack inner state xmm1=[f,e,b,a], xmm2=[h,g,d,c] directly into
+                    // outer block MSG0=xmm3=[a,b,c,d], MSG1=xmm4=[e,f,g,h]
+                    "pshufd xmm1, xmm1, 0x1B",
+                    "pshufd xmm2, xmm2, 0xB1",
+                    "movdqa xmm3, xmm1",
+                    "pblendw xmm3, xmm2, 0xF0",
+                    "movdqa xmm4, xmm2",
+                    "palignr xmm4, xmm1, 8",
+                    "movdqa xmm5, [r11 + 0]",
+                    "movdqa xmm6, [r11 + 16]",
+
+                    // Pack opad_state ([a,b,c,d], [e,f,g,h]) -> xmm1=[f,e,b,a], xmm2=[h,g,d,c]
+                    "movdqu xmm7, [rsi + 0]",
+                    "movdqu xmm2, [rsi + 16]",
+                    "pshufd xmm7, xmm7, 0xB1",
+                    "pshufd xmm2, xmm2, 0x1B",
+                    "movdqa xmm1, xmm7",
+                    "palignr xmm1, xmm2, 8",
+                    "pblendw xmm2, xmm7, 0xF0",
+                    "mov eax, 1", // phase = 1 (outer)
+
+                    // Shared 64-round SHA-NI block compression
+                    // Inputs: xmm1=STATE0, xmm2=STATE1, xmm3..xmm6=MSG0..MSG3, r9=&K[0]
+                    "4:",
+                    "movdqu [r8 + 128], xmm1",
+                    "movdqu [r8 + 144], xmm2",
+
+                    // Rounds 0..3
+                    "movdqa xmm0, xmm3",
+                    "paddd xmm0, [r9 + 0]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "sha256msg1 xmm3, xmm4",
+
+                    // Rounds 4..7
+                    "movdqa xmm0, xmm4",
+                    "paddd xmm0, [r9 + 16]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm6",
+                    "palignr xmm7, xmm5, 4",
+                    "paddd xmm3, xmm7",
+                    "sha256msg2 xmm3, xmm6",
+                    "sha256msg1 xmm4, xmm5",
+
+                    // Rounds 8..11
+                    "movdqa xmm0, xmm5",
+                    "paddd xmm0, [r9 + 32]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm3",
+                    "palignr xmm7, xmm6, 4",
+                    "paddd xmm4, xmm7",
+                    "sha256msg2 xmm4, xmm3",
+                    "sha256msg1 xmm5, xmm6",
+
+                    // Rounds 12..15
+                    "movdqa xmm0, xmm6",
+                    "paddd xmm0, [r9 + 48]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm4",
+                    "palignr xmm7, xmm3, 4",
+                    "paddd xmm5, xmm7",
+                    "sha256msg2 xmm5, xmm4",
+                    "sha256msg1 xmm6, xmm3",
+
+                    // Rounds 16..19
+                    "movdqa xmm0, xmm3",
+                    "paddd xmm0, [r9 + 64]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm5",
+                    "palignr xmm7, xmm4, 4",
+                    "paddd xmm6, xmm7",
+                    "sha256msg2 xmm6, xmm5",
+                    "sha256msg1 xmm3, xmm4",
+
+                    // Rounds 20..23
+                    "movdqa xmm0, xmm4",
+                    "paddd xmm0, [r9 + 80]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm6",
+                    "palignr xmm7, xmm5, 4",
+                    "paddd xmm3, xmm7",
+                    "sha256msg2 xmm3, xmm6",
+                    "sha256msg1 xmm4, xmm5",
+
+                    // Rounds 24..27
+                    "movdqa xmm0, xmm5",
+                    "paddd xmm0, [r9 + 96]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm3",
+                    "palignr xmm7, xmm6, 4",
+                    "paddd xmm4, xmm7",
+                    "sha256msg2 xmm4, xmm3",
+                    "sha256msg1 xmm5, xmm6",
+
+                    // Rounds 28..31
+                    "movdqa xmm0, xmm6",
+                    "paddd xmm0, [r9 + 112]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm4",
+                    "palignr xmm7, xmm3, 4",
+                    "paddd xmm5, xmm7",
+                    "sha256msg2 xmm5, xmm4",
+                    "sha256msg1 xmm6, xmm3",
+
+                    // Rounds 32..35
+                    "movdqa xmm0, xmm3",
+                    "paddd xmm0, [r9 + 128]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm5",
+                    "palignr xmm7, xmm4, 4",
+                    "paddd xmm6, xmm7",
+                    "sha256msg2 xmm6, xmm5",
+                    "sha256msg1 xmm3, xmm4",
+
+                    // Rounds 36..39
+                    "movdqa xmm0, xmm4",
+                    "paddd xmm0, [r9 + 144]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm6",
+                    "palignr xmm7, xmm5, 4",
+                    "paddd xmm3, xmm7",
+                    "sha256msg2 xmm3, xmm6",
+                    "sha256msg1 xmm4, xmm5",
+
+                    // Rounds 40..43
+                    "movdqa xmm0, xmm5",
+                    "paddd xmm0, [r9 + 160]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm3",
+                    "palignr xmm7, xmm6, 4",
+                    "paddd xmm4, xmm7",
+                    "sha256msg2 xmm4, xmm3",
+                    "sha256msg1 xmm5, xmm6",
+
+                    // Rounds 44..47
+                    "movdqa xmm0, xmm6",
+                    "paddd xmm0, [r9 + 176]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm4",
+                    "palignr xmm7, xmm3, 4",
+                    "paddd xmm5, xmm7",
+                    "sha256msg2 xmm5, xmm4",
+                    "sha256msg1 xmm6, xmm3",
+
+                    // Rounds 48..51
+                    "movdqa xmm0, xmm3",
+                    "paddd xmm0, [r9 + 192]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+                    "movdqa xmm7, xmm5",
+                    "palignr xmm7, xmm4, 4",
+                    "paddd xmm6, xmm7",
+                    "sha256msg2 xmm6, xmm5",
+
+                    // Rounds 52..55
+                    "movdqa xmm0, xmm4",
+                    "paddd xmm0, [r9 + 208]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+
+                    // Rounds 56..59
+                    "movdqa xmm0, xmm5",
+                    "paddd xmm0, [r9 + 224]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+
+                    // Rounds 60..63
+                    "movdqa xmm0, xmm6",
+                    "paddd xmm0, [r9 + 240]",
+                    "sha256rnds2 xmm2, xmm1",
+                    "pshufd xmm0, xmm0, 0x0E",
+                    "sha256rnds2 xmm1, xmm2",
+
+                    // Feed-forward state addition
+                    "paddd xmm1, [r8 + 128]",
+                    "paddd xmm2, [r8 + 144]",
+
+                    "test eax, eax",
+                    "jz 3b",
+
+                    // Unpack outer digest into big-endian bytes in `out`
+                    "pshufd xmm1, xmm1, 0x1B",
+                    "pshufd xmm2, xmm2, 0xB1",
+                    "movdqa xmm3, xmm1",
+                    "pblendw xmm3, xmm2, 0xF0",
+                    "movdqa xmm4, xmm2",
+                    "palignr xmm4, xmm1, 8",
+                    "movdqa xmm7, [r10]",
+                    "pshufb xmm3, xmm7",
+                    "pshufb xmm4, xmm7",
+                    "movdqu [r12 + 0], xmm3",
+                    "movdqu [r12 + 16], xmm4",
+
+                    // Restore xmm0..xmm7 verbatim (also erases all key/state from XMM)
+                    "movdqu xmm0, [r8 + 0]",
+                    "movdqu xmm1, [r8 + 16]",
+                    "movdqu xmm2, [r8 + 32]",
+                    "movdqu xmm3, [r8 + 48]",
+                    "movdqu xmm4, [r8 + 64]",
+                    "movdqu xmm5, [r8 + 80]",
+                    "movdqu xmm6, [r8 + 96]",
+                    "movdqu xmm7, [r8 + 112]",
+
+                    in("rdi") ipad_state.as_ptr(),
+                    in("rsi") opad_state.as_ptr(),
+                    inout("rdx") padded_blocks.as_ptr() => _,
+                    inout("rcx") block_count => _,
+                    in("r8") (&mut scratch as *mut Scratch),
+                    in("r9") K_ALIGNED.0.as_ptr(),
+                    in("r10") BSWAP_32_MASK.0.as_ptr(),
+                    in("r11") OUTER_HMAC_TAIL.0.as_ptr(),
+                    in("r12") out.as_mut_ptr(),
+                    out("eax") _,
+                    options(nostack),
+                );
+            }
+
+            #[cfg(target_os = "none")]
+            if (cr0_saved & (1 << 3)) != 0 {
+                // SAFETY: Restores prior CR0.TS Lazy-FPU state under IF=0.
+                unsafe {
+                    core::arch::asm!(
+                        "mov cr0, {}",
+                        in(reg) cr0_saved,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+            }
+
+            // R94-10: volatile-scrub saved XMM and SHA chaining buffers.
+            let p = (&mut scratch as *mut Scratch).cast::<u64>();
+            for i in 0..(core::mem::size_of::<Scratch>() / 8) {
+                unsafe { core::ptr::write_volatile(p.add(i), 0) };
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+
+            Some(out)
+        }
+    }
+
+    /// Record the executing CPU's SHA-NI capability into the SMP feature
+    /// intersection. Must be invoked on BSP and every admitted AP before
+    /// [`finalize_boot_sha_ni`].
+    pub fn record_current_cpu_sha_ni() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            sha_ni::record_current_cpu()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// Publish hardware SHA-NI availability once BSP and every admitted AP
+    /// have verified uniform FXSR + SSE2 + SSSE3 + SSE4.1 + SHA-NI support.
+    pub fn finalize_boot_sha_ni() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            sha_ni::finalize_boot()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
 
     /// SHA-256 initial hash values (FIPS 180-4, Section 5.3.3)
     const INIT_STATE: [u32; 8] = [
@@ -240,6 +775,13 @@ pub mod sha256 {
             opad_state: &[u32; 8],
             padded_blocks: &[u8],
         ) -> [u8; 32] {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(out) =
+                sha_ni::try_hmac_from_midstates_padded(ipad_state, opad_state, padded_blocks)
+            {
+                return out;
+            }
+
             #[repr(align(8))]
             struct AlignedState([u32; 8]);
             #[repr(align(8))]

@@ -764,13 +764,13 @@ pub(super) fn cgroup_stats_collect_and_copy(
         return Err(SyscallError::EPERM);
     }
 
-    let cgroup_node = cgroup::lookup_cgroup(cgroup_id).ok_or(SyscallError::ENOENT)?;
-    let stats = cgroup_node.get_stats();
+    let (cg_id, cg_depth, cg_controllers, stats) =
+        cgroup::snapshot_cgroup_stats(cgroup_id).ok_or(SyscallError::ENOENT)?;
 
     let result = CgroupStatsBuf {
-        id: cgroup_node.id(),
-        depth: cgroup_node.depth(),
-        controllers: cgroup_node.controllers().bits(),
+        id: cg_id,
+        depth: cg_depth,
+        controllers: cg_controllers.bits(),
         nr_tasks: stats.pids_current,
         cpu_time_ns: stats.cpu_time_ns,
         memory_current: stats.memory_current,

@@ -1863,6 +1863,10 @@ struct PcpBuddyPool {
     pcp: [CacheAlignedPcp; cpu_local::max_cpus()],
     zone_views: [ZoneStateView; MAX_BUDDY_ZONES],
     zone_count: AtomicUsize,
+    /// Approximate global buddy free page count mirrored under `self.buddy.lock()`.
+    /// Used strictly as a conservative lock-free fast path in `has_at_least_free_pages()`
+    /// when far from OOM (`>= required + LOCKFREE_FREE_HEADROOM_PAGES`).
+    buddy_free_pages: AtomicUsize,
     poisoned: AtomicBool,
     stat_misses: AtomicU64,
     stat_refills: AtomicU64,
@@ -1878,6 +1882,7 @@ impl PcpBuddyPool {
             pcp: [const { CacheAlignedPcp::new() }; cpu_local::max_cpus()],
             zone_views: [const { ZoneStateView::empty() }; MAX_BUDDY_ZONES],
             zone_count: AtomicUsize::new(0),
+            buddy_free_pages: AtomicUsize::new(0),
             poisoned: AtomicBool::new(false),
             stat_misses: AtomicU64::new(0),
             stat_refills: AtomicU64::new(0),
@@ -1885,6 +1890,12 @@ impl PcpBuddyPool {
             stat_cross_cpu_drains: AtomicU64::new(0),
             stat_refcount_rejections: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn sync_buddy_free_pages(&self, guard: &BuddyZoneSet) {
+        let free = guard.free_and_total_pages().map_or(0, |(f, _)| f);
+        self.buddy_free_pages.store(free, Ordering::Release);
     }
 
     fn publish(&self, allocator: BuddyAllocator) {
@@ -1928,6 +1939,7 @@ impl PcpBuddyPool {
             count += 1;
         }
         guard.len = count;
+        self.sync_buddy_free_pages(&guard);
         self.poisoned.store(any_poisoned, Ordering::Release);
         self.zone_count.store(count, Ordering::Release);
     }
@@ -2024,6 +2036,7 @@ impl PcpBuddyPool {
                     kprintln!("[buddy][pcp] drain return failed: {:?}", err);
                 }
             }
+            self.sync_buddy_free_pages(&guard);
         }
     }
 
@@ -2315,6 +2328,7 @@ impl PcpBuddyPool {
             let alloc_direct = |buf: &mut [PhysFrame]| -> Result<(usize, u32), AllocError> {
                 let mut guard = self.buddy.lock();
                 let res = guard.try_alloc_direct_batch(buf);
+                self.sync_buddy_free_pages(&guard);
                 if matches!(
                     res,
                     Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
@@ -2493,6 +2507,7 @@ impl PcpBuddyPool {
     ) -> Result<(usize, u32), AllocError> {
         let mut guard = self.buddy.lock();
         let res = guard.try_alloc_pcp_batch(batch);
+        self.sync_buddy_free_pages(&guard);
         match res {
             Ok((count, zeroed_mask)) => {
                 // Conserve `buddy.free_pages + sum(pcp[c].cached_count)`
@@ -2529,6 +2544,7 @@ impl PcpBuddyPool {
         let alloc_once = || -> Result<PhysFrame, AllocError> {
             let mut guard = self.buddy.lock();
             let res = guard.try_alloc_pages(order);
+            self.sync_buddy_free_pages(&guard);
             if matches!(
                 res,
                 Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
@@ -2622,6 +2638,7 @@ impl PcpBuddyPool {
         let alloc_once = || -> Result<PhysFrame, AllocError> {
             let mut guard = self.buddy.lock();
             let res = guard.try_alloc_pages_below(order, max_phys_exclusive);
+            self.sync_buddy_free_pages(&guard);
             if matches!(
                 res,
                 Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
@@ -2820,6 +2837,7 @@ impl PcpBuddyPool {
             self.buddy.lock()
         };
         let res = guard.try_free_pages(frame, order);
+        self.sync_buddy_free_pages(&guard);
         if let Err(err) = res {
             if err.is_metadata_corruption() {
                 self.poisoned.store(true, Ordering::Release);
@@ -2850,6 +2868,16 @@ impl PcpBuddyPool {
     /// `calculate_fragmentation()` or scanning all 64 PCP slots when the global
     /// buddy zones already have at least `required` free pages.
     fn has_at_least_free_pages(&self, required: usize) -> bool {
+        // Lock-free fast path when buddy free pages comfortably exceed the
+        // requested size (headroom absorbs concurrent PCP refills without
+        // acquiring the global buddy lock). Falls back to exact locked check
+        // near OOM or before allocator initialization.
+        const LOCKFREE_FREE_HEADROOM_PAGES: usize = 512;
+        if let Some(threshold) = required.checked_add(LOCKFREE_FREE_HEADROOM_PAGES) {
+            if self.buddy_free_pages.load(Ordering::Acquire) >= threshold {
+                return true;
+            }
+        }
         let guard = self.buddy.lock();
         let Some((free_pages, total_pages)) = guard.free_and_total_pages() else {
             return true;
@@ -3058,10 +3086,14 @@ impl PcpBuddyPool {
                 return None;
             }
             let retry_allocator = retry_guard.best_zone_mut()?;
-            return Some(f(retry_allocator));
+            let out = f(retry_allocator);
+            self.sync_buddy_free_pages(&retry_guard);
+            return Some(out);
         }
         let allocator = guard.best_zone_mut()?;
-        Some(f(allocator))
+        let out = f(allocator);
+        self.sync_buddy_free_pages(&guard);
+        Some(out)
     }
 }
 

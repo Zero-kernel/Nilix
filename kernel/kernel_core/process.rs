@@ -1715,6 +1715,14 @@ pub struct MmState {
     /// metadata between those two steps.  Cleared by an RAII guard on every
     /// fork exit.
     pub fork_in_progress: bool,
+
+    /// Cached count and upper-bound PT slot total of live non-PROT_NONE,
+    /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
+    /// and `reclaim_empty_shared_fault_pt_capacity` run in O(1) on hot
+    /// `mmap`/`munmap` loops instead of scanning `mmap_regions`.
+    pub(crate) lazy_anon_cache_valid: bool,
+    pub(crate) lazy_anon_region_count: usize,
+    pub(crate) lazy_pt_bound_slots: usize,
 }
 
 impl MmState {
@@ -1753,6 +1761,9 @@ impl MmState {
             stack_floor_committed: 0,
             stack_grow_in_progress: false,
             fork_in_progress: false,
+            lazy_anon_cache_valid: true,
+            lazy_anon_region_count: 0,
+            lazy_pt_bound_slots: 0,
         }
     }
 
@@ -1843,27 +1854,89 @@ impl MmState {
         self.reserve_shared_fault_pt_extra(new_region, 0)
     }
 
+    #[inline]
+    pub(crate) fn invalidate_lazy_anon_cache(&mut self) {
+        self.lazy_anon_cache_valid = false;
+    }
+
+    #[inline]
+    pub(crate) fn reset_lazy_anon_cache_empty(&mut self) {
+        self.lazy_anon_region_count = 0;
+        self.lazy_pt_bound_slots = 0;
+        self.lazy_anon_cache_valid = true;
+    }
+
+    #[inline]
+    pub(crate) fn note_lazy_anon_inserted(&mut self, base: usize, length: usize) {
+        if !self.lazy_anon_cache_valid {
+            return;
+        }
+        if length > 0 {
+            if let Some(bound) = Self::shared_pt_bound(base, length) {
+                if let Some(next_slots) = self.lazy_pt_bound_slots.checked_add(bound) {
+                    self.lazy_anon_region_count += 1;
+                    self.lazy_pt_bound_slots = next_slots;
+                    return;
+                }
+            }
+            self.lazy_anon_cache_valid = false;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_lazy_anon_removed(&mut self, base: usize, length: usize) {
+        if !self.lazy_anon_cache_valid {
+            return;
+        }
+        if length > 0 {
+            if let Some(bound) = Self::shared_pt_bound(base, length) {
+                if self.lazy_anon_region_count > 0 && self.lazy_pt_bound_slots >= bound {
+                    self.lazy_anon_region_count -= 1;
+                    self.lazy_pt_bound_slots -= bound;
+                    return;
+                }
+            }
+            self.lazy_anon_cache_valid = false;
+        }
+    }
+
+    fn sync_lazy_anon_cache(&mut self) -> Result<(), ()> {
+        if self.lazy_anon_cache_valid {
+            return Ok(());
+        }
+        let mut count = 0usize;
+        let mut slots = 0usize;
+        for (&base, &entry) in self.mmap_regions.iter() {
+            if entry.is_lazy_anon() && !entry.is_prot_none() && !entry.is_shared() {
+                let length = entry.len();
+                if length > 0 {
+                    slots = slots
+                        .checked_add(Self::shared_pt_bound(base, length).ok_or(())?)
+                        .ok_or(())?;
+                    count += 1;
+                }
+            }
+        }
+        self.lazy_anon_region_count = count;
+        self.lazy_pt_bound_slots = slots;
+        self.lazy_anon_cache_valid = true;
+        Ok(())
+    }
+
     pub(crate) fn reserve_shared_fault_pt_extra(
         &mut self,
         new_region: Option<(usize, usize)>,
         extra_slots: usize,
     ) -> Result<(), ()> {
-        let mut additional = extra_slots;
+        self.sync_lazy_anon_cache()?;
+        let mut additional = extra_slots
+            .checked_add(self.lazy_pt_bound_slots)
+            .ok_or(())?;
         for (&base, region) in self.shared_regions.iter() {
             let length = region.page_count.checked_mul(0x1000).ok_or(())?;
             additional = additional
                 .checked_add(Self::shared_pt_bound(base, length).ok_or(())?)
                 .ok_or(())?;
-        }
-        for (&base, &entry) in self.mmap_regions.iter() {
-            if entry.is_lazy_anon() && !entry.is_prot_none() && !entry.is_shared() {
-                let length = entry.len();
-                if length > 0 {
-                    additional = additional
-                        .checked_add(Self::shared_pt_bound(base, length).ok_or(())?)
-                        .ok_or(())?;
-                }
-            }
         }
         if let Some((base, length)) = new_region {
             additional = additional
@@ -1919,12 +1992,18 @@ impl MmState {
     }
 
     pub(crate) fn reclaim_empty_shared_fault_pt_capacity(&mut self) {
-        if self.shared_regions.is_empty()
-            && !self
+        if !self.shared_regions.is_empty() {
+            return;
+        }
+        let no_lazy_regions = if self.lazy_anon_cache_valid {
+            self.lazy_anon_region_count == 0
+        } else {
+            !self
                 .mmap_regions
                 .values()
                 .any(|entry| entry.is_lazy_anon() && !entry.is_prot_none() && !entry.is_shared())
-        {
+        };
+        if no_lazy_regions {
             self.shared_fault_pt_frames.reclaim_empty_capacity();
         }
     }
@@ -15395,6 +15474,7 @@ fn free_process_resources(
     // 清理 mmap 区域跟踪 (only clear if we are the last holder)
     if !mm_shared {
         mm.mmap_regions.clear();
+        mm.reset_lazy_anon_cache_empty();
     }
     drop(mm);
 

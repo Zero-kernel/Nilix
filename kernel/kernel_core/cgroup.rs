@@ -2752,8 +2752,13 @@ impl CgroupNode {
 // ============================================================================
 
 /// Global registry of all cgroups, keyed by CgroupId.
-pub static CGROUP_REGISTRY: Lazy<RwLock<AdmittedMap<CgroupId, CgroupArc>>> =
-    Lazy::new(|| RwLock::new(AdmittedMap::new(HeapClass::Cgroup)));
+///
+/// Upgraded to per-CPU big-reader [`crate::owner_lock::OwnerCpuRwLock`] so
+/// concurrent `mmap`/`munmap`/`cgroup_get_stats2`/`lookup_cgroup` read lookups
+/// never bounce a shared reader-count cache line across CPUs.
+pub static CGROUP_REGISTRY: Lazy<
+    crate::owner_lock::OwnerCpuRwLock<AdmittedMap<CgroupId, CgroupArc>>,
+> = Lazy::new(|| crate::owner_lock::OwnerCpuRwLock::new(AdmittedMap::new(HeapClass::Cgroup)));
 
 /// The root cgroup (id=0, all controllers enabled).
 pub static ROOT_CGROUP: Lazy<CgroupArc> = Lazy::new(|| {
@@ -2858,6 +2863,30 @@ pub fn lookup_cgroup(id: CgroupId) -> Option<CgroupArc> {
         return Some(ROOT_CGROUP.clone());
     }
     CGROUP_REGISTRY.read().get(&id).cloned()
+}
+
+/// Zero-`Arc::clone` stats snapshot for `sys_cgroup_get_stats` / `sys_cgroup_get_stats2`.
+#[inline]
+pub fn snapshot_cgroup_stats(
+    id: CgroupId,
+) -> Option<(CgroupId, u32, CgroupControllers, CgroupStatsSnapshot)> {
+    if id == 0 {
+        let root = &*ROOT_CGROUP;
+        return Some((
+            root.id(),
+            root.depth(),
+            root.controllers(),
+            root.get_stats(),
+        ));
+    }
+    let registry = CGROUP_REGISTRY.read();
+    let node = registry.get(&id)?;
+    Some((
+        node.id(),
+        node.depth(),
+        node.controllers(),
+        node.get_stats(),
+    ))
 }
 
 /// R180-3: true if `target_id` is `ancestor_id` or a descendant of it.
@@ -3794,18 +3823,105 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
             .pin_origin(&root.stats.mem_pinned, allocation_bytes);
         root
     } else {
+        // Ensure ROOT_CGROUP is initialized before taking CGROUP_REGISTRY.read()
+        // so the depth-1 fast path below can never trigger lazy initialization
+        // (which acquires CGROUP_REGISTRY.write()) while holding a read guard.
+        let root = &*ROOT_CGROUP;
         let registry = CGROUP_REGISTRY.read();
-        let node = registry
-            .get(&cgroup_id)
-            .cloned()
-            .ok_or(CgroupError::NotFound)?;
+        let node = registry.get(&cgroup_id).ok_or(CgroupError::NotFound)?;
         if node.deleted.load(Ordering::Acquire) {
             return Err(CgroupError::NotFound);
         }
         node.stats
             .pin_origin(&node.stats.mem_pinned, allocation_bytes);
+        if node.depth == 1 {
+            let node_mem = node.controllers.contains(CgroupControllers::MEMORY);
+            let root_mem = root.controllers.contains(CgroupControllers::MEMORY);
+            if !node_mem && !root_mem {
+                return Ok(());
+            }
+            let (node_max, node_high) = if node_mem {
+                let l = node.limits.lock();
+                (l.memory_max, l.memory_high)
+            } else {
+                (None, None)
+            };
+            let (root_max, root_high) = if root_mem {
+                let l = root.limits.lock();
+                (l.memory_max, l.memory_high)
+            } else {
+                (None, None)
+            };
+            let mut node_charged = false;
+            if node_mem {
+                match node.stats.memory_current.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                    |current| {
+                        let new = current.saturating_add(allocation_bytes);
+                        if let Some(max) = node_max {
+                            if new > max {
+                                return None;
+                            }
+                        }
+                        Some(new)
+                    },
+                ) {
+                    Ok(old) => {
+                        if let Some(high) = node_high {
+                            if old.saturating_add(allocation_bytes) > high {
+                                node.stats.record_memory_high();
+                            }
+                        }
+                        node_charged = true;
+                    }
+                    Err(_) => {
+                        node.stats.record_memory_max();
+                        node.stats.unpin_origin_mem(allocation_bytes);
+                        return Err(CgroupError::MemoryLimitExceeded);
+                    }
+                }
+            }
+            if root_mem {
+                match root.stats.memory_current.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                    |current| {
+                        let new = current.saturating_add(allocation_bytes);
+                        if let Some(max) = root_max {
+                            if new > max {
+                                return None;
+                            }
+                        }
+                        Some(new)
+                    },
+                ) {
+                    Ok(old) => {
+                        if let Some(high) = root_high {
+                            if old.saturating_add(allocation_bytes) > high {
+                                root.stats.record_memory_high();
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        root.stats.record_memory_max();
+                        if node_charged {
+                            let _ = node.stats.memory_current.fetch_update(
+                                Ordering::SeqCst,
+                                Ordering::Relaxed,
+                                |current| Some(current.saturating_sub(allocation_bytes)),
+                            );
+                        }
+                        node.stats.unpin_origin_mem(allocation_bytes);
+                        return Err(CgroupError::MemoryLimitExceeded);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let cloned = node.clone();
         drop(registry);
-        node
+        cloned
     };
     let mut cursor = Some(origin.clone());
     // RF178-11 FIX: page-cache admission reaches this function before its own
@@ -3941,8 +4057,48 @@ pub fn uncharge_memory(cgroup_id: CgroupId, bytes: u64) {
         return;
     }
 
+    let root = &*ROOT_CGROUP;
+    if cgroup_id == 0 {
+        root.stats.unpin_origin_mem(bytes);
+        if root.controllers.contains(CgroupControllers::MEMORY) {
+            let _ = root.stats.memory_current.fetch_update(
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+                |current| Some(current.saturating_sub(bytes)),
+            );
+        }
+        return;
+    }
+
+    let cursor_opt: Option<CgroupArc> = {
+        let registry = CGROUP_REGISTRY.read();
+        if let Some(node) = registry.get(&cgroup_id) {
+            if node.depth == 1 {
+                node.stats.unpin_origin_mem(bytes);
+                if node.controllers.contains(CgroupControllers::MEMORY) {
+                    let _ = node.stats.memory_current.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                        |current| Some(current.saturating_sub(bytes)),
+                    );
+                }
+                if root.controllers.contains(CgroupControllers::MEMORY) {
+                    let _ = root.stats.memory_current.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                        |current| Some(current.saturating_sub(bytes)),
+                    );
+                }
+                return;
+            }
+            Some(node.clone())
+        } else {
+            None
+        }
+    };
+
     let mut depth: u32 = 0;
-    let mut cursor = lookup_cgroup(cgroup_id);
+    let mut cursor = cursor_opt;
     // M2-1 SLICE-2: unpin at the ORIGIN node FIRST, controller-independent,
     // symmetric with the try_charge_memory / charge_memory_forced origin pin
     // (saturating; the tripwire variant records any over-uncharge surplus). This

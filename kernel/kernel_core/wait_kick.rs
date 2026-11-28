@@ -274,18 +274,36 @@ impl<const CPUS: usize> WaitKicks<CPUS> {
                 .is_some_and(|depth| depth.0.load(Ordering::Acquire) != 0)
     }
 
+    /// Exact `SeqCst` check whether `cpu` is currently inside the bounded
+    /// pre-halt poll loop (paired with `need_resched.store(true, SeqCst)` +
+    /// `!is_halted(cpu)` for Dekker-safe IPI elision).
+    #[inline]
+    pub fn is_polling(&self, cpu: usize) -> bool {
+        self.polling_depth
+            .get(cpu)
+            .is_some_and(|depth| depth.0.load(Ordering::SeqCst) != 0)
+    }
+
+    /// Dekker `SeqCst` check for remote IPI elision after the caller has
+    /// published `need_resched = true` (`SeqCst`). Returns `true` iff `cpu`
+    /// is actively spinning in `poll_before_halt` and not halted.
+    #[inline]
+    pub fn should_elide_remote_ipi(&self, cpu: usize) -> bool {
+        !self.is_halted(cpu) && self.is_polling(cpu)
+    }
+
     #[inline]
     pub fn enter_polling(&self, cpu: usize) {
         if let Some(depth) = self.polling_depth.get(cpu) {
             // Bounded by live tasks; paired 1:1 with leave_polling. lint-fetch-add: allow
-            depth.0.fetch_add(1, Ordering::Release);
+            depth.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     #[inline]
     pub fn leave_polling(&self, cpu: usize) {
         if let Some(depth) = self.polling_depth.get(cpu) {
-            depth.0.fetch_sub(1, Ordering::Release);
+            depth.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -808,10 +826,22 @@ impl<F: FnMut() -> bool> HaltOps for KernelHalt<F> {
 struct PollDepthGuard(usize);
 
 impl PollDepthGuard {
+    /// Pin the polling task to `cpu` via `preempt_disable` for the duration of
+    /// the short pre-halt spin so IRQ-return preemption can never context-switch
+    /// another task onto `cpu` while `polling_depth[cpu] != 0`. That keeps
+    /// `is_polling(cpu)` exact for remote Dekker IPI elision.
     #[inline]
-    fn enter(cpu: usize) -> Self {
+    fn enter(cpu: usize) -> Option<Self> {
+        let per_cpu = cpu_local::PER_CPU_DATA.get_cpu(cpu)?;
+        per_cpu.preempt_disable();
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        if cpu_local::current_cpu_id() != cpu {
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            per_cpu.preempt_enable();
+            return None;
+        }
         KICKS.enter_polling(cpu);
-        Self(cpu)
+        Some(Self(cpu))
     }
 }
 
@@ -819,6 +849,10 @@ impl Drop for PollDepthGuard {
     #[inline]
     fn drop(&mut self) {
         KICKS.leave_polling(self.0);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        if let Some(per_cpu) = cpu_local::PER_CPU_DATA.get_cpu(self.0) {
+            per_cpu.preempt_enable();
+        }
     }
 }
 
@@ -841,7 +875,9 @@ fn poll_before_halt(
     if work_pending() {
         return Some(HaltOutcome::WorkPending);
     }
-    let _polling = PollDepthGuard::enter(snap.cpu);
+    let Some(_polling) = PollDepthGuard::enter(snap.cpu) else {
+        return Some(HaltOutcome::SeqMoved);
+    };
     let start = crate::time::read_tsc();
     for _ in 0..HALT_POLL_MAX_ITERS {
         core::hint::spin_loop();
@@ -1094,7 +1130,7 @@ pub fn halt_blocked_wait(snap: WaitSnapshot) -> HaltOutcome {
 
 fn set_need_resched(cpu: usize) {
     if let Some(data) = cpu_local::PER_CPU_DATA.get_cpu(cpu) {
-        data.need_resched.store(true, Ordering::Release);
+        data.need_resched.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1120,12 +1156,14 @@ pub fn flush_wake_kicks() {
 /// After a wake that notifies (a signal with a handler, SIGCONT, a kill or
 /// exit request, a child's exit, the reaper wake), with every lock released:
 /// set `need_resched` on this CPU (R172-27) and on every CPU whose queue the
-/// wake published for, and send each of the others one IPI, halted or not.
-/// The broadcast this replaces did the same to every CPU. If the wake
-/// published for no queue at all, it falls back to that broadcast.
+/// wake published for, and send each remote CPU one IPI unless Dekker proves
+/// it is actively polling in `poll_before_halt` (`!is_halted && is_polling`),
+/// in which case it observes `need_resched=true` directly without an IPI.
+/// The broadcast this replaces notified every CPU. If the wake published for
+/// no queue at all, it falls back to that broadcast.
 ///
-/// Returns the CPUs sent an IPI, or `None` before the scheduler registered
-/// its kick.
+/// Returns the mask of remote CPUs actually sent an IPI, or `None` before the
+/// scheduler registered its kick.
 pub fn kick_published() -> Option<u64> {
     let kick = KICK_CPU.get()?;
     let this = cpu_local::current_cpu_id();
@@ -1135,13 +1173,23 @@ pub fn kick_published() -> Option<u64> {
         return crate::signal::kernel_kick_reschedule().then_some(!bit(this));
     }
     cpu_local::current_cpu().set_need_resched();
+    let mut sent = 0u64;
     let others = mask & !bit(this);
     for cpu in cpus_of(others) {
         set_need_resched(cpu);
+        // Dekker SeqCst check: if the target CPU is actively polling in
+        // `poll_before_halt` and not halted, `need_resched=true` (and the
+        // preceding `ready_seq` increment) already wakes it without an APIC
+        // ICR VMEXIT; if it entered `halt_sequence` before our store,
+        // `is_halted(cpu)` is true so we still send the IPI.
+        if KICKS.should_elide_remote_ipi(cpu) {
+            continue;
+        }
         kick(cpu);
+        sent |= bit(cpu);
         KICKS.count(this, |c| &c.targeted);
     }
-    Some(others)
+    Some(sent)
 }
 
 /// Broadcast a reschedule kick after a notifying wake that could not resolve
@@ -2164,9 +2212,18 @@ mod tests {
 
         // Publish while polling must not queue an IPI kick.
         kicks.enter_polling(2);
+        assert!(kicks.should_elide_remote_ipi(2));
         kicks.publish(0, 2);
         assert_eq!(kicks.ready_seq(2), 1);
         assert_eq!(kicks.take_pending(0), 0);
+
+        // Halted CPUs must NEVER elide the IPI even defensively.
+        kicks.mark_halted(2);
+        assert!(!kicks.should_elide_remote_ipi(2));
+        kicks.clear_halted(2);
+        assert!(kicks.should_elide_remote_ipi(2));
         kicks.leave_polling(2);
+        // Running non-polling CPUs must also retain their IPI.
+        assert!(!kicks.should_elide_remote_ipi(2));
     }
 }

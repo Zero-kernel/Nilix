@@ -66,6 +66,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts;
 
+/// Record the executing CPU's SHA-NI support into the kernel's SMP feature
+/// intersection before [`finalize_boot_sha_ni`] publishes acceleration.
+pub fn record_cpu_sha_ni_support() -> bool {
+    kernel_crypto::sha256::record_current_cpu_sha_ni()
+}
+
+/// Publish hardware SHA-NI acceleration for audit HMAC-SHA256 only after BSP
+/// and every admitted AP have verified uniform capability.
+pub fn finalize_boot_sha_ni() -> bool {
+    kernel_crypto::sha256::finalize_boot_sha_ni()
+}
+
 // ============================================================================
 // Configuration
 // ============================================================================

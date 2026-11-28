@@ -2136,58 +2136,105 @@ impl RuntimeTest for WaitKickOneIpiTest {
             return TestResult::Fail(String::from("no other online CPU"));
         };
         let online = sched_online_cpu_mask();
+        let kicks = kicks();
         flush_wake_kicks();
-        let _ = kicks().take_published(this);
+        let _ = kicks.take_published(this);
 
-        let mut sent_before = [0u64; 64];
-        for (cpu, slot) in sent_before
-            .iter_mut()
-            .enumerate()
-            .take(arch::max_cpus().min(64))
-        {
-            *slot = cpu_ipi_counters(cpu).0;
-        }
-        let before = stats();
-        // Two tasks of one queue, as a group wake can make Ready.
-        note_ready_on(target);
-        note_ready_on(target);
-        let Some(sent) = kick_published() else {
-            return TestResult::Fail(String::from("the scheduler registered no kick"));
-        };
-        let after = stats();
+        for _ in 0..WaitKickHaltedCpuTest::ATTEMPTS {
+            // Wait until the target AP has entered HLT (not mid-haltpoll from
+            // the prior test) so the targeted single-IPI path is deterministic.
+            if let Err(why) = WaitKickHaltedCpuTest::wait_for("the other CPU did not halt", || {
+                kicks.is_halted(target)
+            }) {
+                return TestResult::Fail(why);
+            }
 
-        if sent != 1u64 << target {
-            return TestResult::Fail(alloc::format!(
-                "IPIs went to CPUs {:#x}, expected only CPU {}",
-                sent,
-                target
-            ));
-        }
-        if after.notified.saturating_sub(before.notified) != 1
-            || after.targeted.saturating_sub(before.targeted) != 1
-        {
-            return TestResult::Fail(alloc::format!(
-                "counted {} notified wakes and {} targeted IPIs, expected 1 and 1",
-                after.notified.saturating_sub(before.notified),
-                after.targeted.saturating_sub(before.targeted)
-            ));
-        }
-        let mut remaining = online;
-        while remaining != 0 {
-            let cpu = remaining.trailing_zeros() as usize;
-            remaining &= remaining - 1;
-            let delta = cpu_ipi_counters(cpu).0.saturating_sub(sent_before[cpu]);
-            let expected = u64::from(cpu == target);
-            if delta != expected {
+            let mut sent_before = [0u64; 64];
+            for (cpu, slot) in sent_before
+                .iter_mut()
+                .enumerate()
+                .take(arch::max_cpus().min(64))
+            {
+                *slot = cpu_ipi_counters(cpu).0;
+            }
+            let before = stats();
+            // Two tasks of one queue, as a group wake can make Ready.
+            note_ready_on(target);
+            note_ready_on(target);
+            let Some(sent) = kick_published() else {
+                return TestResult::Fail(String::from("the scheduler registered no kick"));
+            };
+            let after = stats();
+
+            let notified_delta = after.notified.saturating_sub(before.notified);
+            let targeted_delta = after.targeted.saturating_sub(before.targeted);
+            if notified_delta != 1 {
                 return TestResult::Fail(alloc::format!(
-                    "CPU {} was sent {} IPIs, expected {}",
-                    cpu,
-                    delta,
-                    expected
+                    "counted {} notified wakes, expected 1",
+                    notified_delta
                 ));
             }
+            // If a tick or seq-abort transition caught the target AP in
+            // `poll_before_halt` right before `kick_published()`, IPI elision
+            // must consistently report `sent == 0`, `targeted == 0`, and 0 IPIs
+            // across all CPUs; then retry until the halted single-IPI path runs.
+            if sent == 0 {
+                if targeted_delta != 0 {
+                    return TestResult::Fail(alloc::format!(
+                        "polling elision reported sent=0 but counted {} targeted IPIs",
+                        targeted_delta
+                    ));
+                }
+                let mut remaining = online;
+                while remaining != 0 {
+                    let cpu = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    let delta = cpu_ipi_counters(cpu).0.saturating_sub(sent_before[cpu]);
+                    if delta != 0 {
+                        return TestResult::Fail(alloc::format!(
+                            "polling elision sent {} IPIs to CPU {}",
+                            delta,
+                            cpu
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            if sent != 1u64 << target {
+                return TestResult::Fail(alloc::format!(
+                    "IPIs went to CPUs {:#x}, expected only CPU {}",
+                    sent,
+                    target
+                ));
+            }
+            if targeted_delta != 1 {
+                return TestResult::Fail(alloc::format!(
+                    "counted {} notified wakes and {} targeted IPIs, expected 1 and 1",
+                    notified_delta,
+                    targeted_delta
+                ));
+            }
+            let mut remaining = online;
+            while remaining != 0 {
+                let cpu = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let delta = cpu_ipi_counters(cpu).0.saturating_sub(sent_before[cpu]);
+                let expected = u64::from(cpu == target);
+                if delta != expected {
+                    return TestResult::Fail(alloc::format!(
+                        "CPU {} was sent {} IPIs, expected {}",
+                        cpu,
+                        delta,
+                        expected
+                    ));
+                }
+            }
+            return TestResult::Pass;
         }
-        TestResult::Pass
+        TestResult::Fail(String::from(
+            "target CPU never stayed halted long enough for targeted IPI probe",
+        ))
     }
 }
 
