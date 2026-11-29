@@ -506,7 +506,7 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
     // user_memory_space is not yet available (created after ELF load), so pass None.
     kernel_core::process::activate_memory_space(memory_space, None);
 
-    let load_result = match load_elf(elf_data, 0) {
+    let mut load_result = match load_elf(elf_data, 0) {
         Ok(result) => {
             klog!(Info, "      ✓ ELF loaded at entry 0x{:x}", result.entry);
             klog!(
@@ -597,6 +597,18 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
         }
     };
 
+    // Prepare immutable Arc-backed ELF segment metadata BEFORE committing
+    // boot-image accounting so an OOM rolls back cleanly via `setup` instead
+    // of silently dropping RELRO mprotect coverage.
+    let boot_elf_segments =
+        match kernel_core::process::Process::prepare_boot_elf_segments(&mut load_result) {
+            Ok(segs) => segs,
+            Err(()) => {
+                klog!(Error, "      ✗ Failed to allocate ELF segment metadata");
+                return None;
+            }
+        };
+
     // Step 4: Update process PCB with loaded state
     klog!(Info, "[4/5] Configuring process context...");
     {
@@ -614,7 +626,7 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
         // architectural mapped floor; without this the boot Ring-3 diagnostic / musl-gate
         // process keeps the MmState::new sentinel (0) and a future SLICE-5 grow would EINVAL.
         // Process -> MmState lock order (proc held).
-        proc.commit_boot_loaded_image_accounting(&load_result);
+        proc.commit_boot_loaded_image_accounting(&load_result, boot_elf_segments);
 
         // Set up context for Ring 3 execution
         proc.context.rip = load_result.entry;

@@ -521,10 +521,69 @@ fn kernel_stack_resume_is_admissible(parent_memory_space: usize) -> bool {
     parent_memory_space == 0
 }
 
+const INLINE_SHARED_RANGES: usize = 4;
+
+/// Small-buffer-optimized shared-range list for `fork_prepare_child_state`.
+/// Every process with N3.4 vDSO carries at least 1 shared range `[vvar, vdso]`;
+/// storing up to 4 ranges inline eliminates a heap allocation, admission charge,
+/// and deallocation on every single `fork()`.
+enum InlineSharedRanges {
+    Inline {
+        buf: [(usize, usize); INLINE_SHARED_RANGES],
+        len: usize,
+    },
+    Heap(mm::AdmittedVec<(usize, usize)>),
+}
+
+impl InlineSharedRanges {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [(0, 0); INLINE_SHARED_RANGES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn try_push(&mut self, range: (usize, usize)) -> Result<(), ForkError> {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < INLINE_SHARED_RANGES {
+                    buf[*len] = range;
+                    *len += 1;
+                    return Ok(());
+                }
+                let mut vec = mm::AdmittedVec::new(HeapClass::CoreProcess);
+                vec.try_reserve(INLINE_SHARED_RANGES * 2)
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                for &existing in &buf[..*len] {
+                    vec.try_push(existing)
+                        .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                }
+                vec.try_push(range)
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                *self = Self::Heap(vec);
+                Ok(())
+            }
+            Self::Heap(v) => v
+                .try_push(range)
+                .map_err(|_| ForkError::MemoryAllocationFailed),
+        }
+    }
+}
+
 /// Prepared child metadata returned by `fork_prepare_child_state` after its
 /// stack frame has unwound and before the recursive COW page-table clone runs.
 struct PreparedForkState {
-    shared_ranges: mm::AdmittedVec<(usize, usize)>,
+    shared_ranges: InlineSharedRanges,
     child_fd_count: u64,
     charge_guard: ForkChargeGuard,
     child_cpuset_id: u32,
@@ -544,7 +603,7 @@ fn fork_prepare_child_state(
     // ST-K2-P2: snapshot shared-anonymous ranges while the parent MmState is
     // already locked below. The admitted temporary vector lives through the
     // PT transaction and is dropped only after the child view is prepared.
-    let mut shared_ranges = mm::AdmittedVec::<(usize, usize)>::new(HeapClass::CoreProcess);
+    let mut shared_ranges = InlineSharedRanges::new();
     // ST-K3 fork-DF diagnosis: coarse stage tags (debug builds only).
     #[cfg(debug_assertions)]
     kprintln!("[FORKDIAG] FD1 reservation");
@@ -1003,16 +1062,9 @@ fn fork_prepare_child_state(
             }
         }
 
-        // N3.3: clone loaded ELF PT_LOAD spans fallibly so fork children retain
-        // RELRO mprotect visibility over inherited ELF segments.
-        let mut child_elf_segments = Vec::new();
-        if child_elf_segments
-            .try_reserve_exact(parent_mm.elf_segments.len())
-            .is_err()
-        {
-            return Err(ForkError::MemoryAllocationFailed);
-        }
-        child_elf_segments.extend_from_slice(&parent_mm.elf_segments);
+        // N3.3: share immutable loaded ELF PT_LOAD spans via Arc::clone
+        // (zero heap allocation/deallocation per fork/reap).
+        let child_elf_segments = parent_mm.elf_segments.clone();
 
         let mut child_mm = crate::process::MmState {
             // next-phase #11 / R165-14 (CLOSED, was AD-02 tech-debt): the

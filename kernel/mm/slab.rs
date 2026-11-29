@@ -42,9 +42,28 @@ pub const MAX_LARGE_BUDDY_PAGES: usize = 1 << MAX_LARGE_BUDDY_ORDER;
 /// Number of slab size classes (all 4 KiB single-page slabs).
 pub const SLAB_CLASS_COUNT: usize = 15;
 
-/// Hysteresis limit of empty slabs retained per size class before returning
-/// pages directly to the buddy allocator.
+/// Default hysteresis limit of empty slabs retained per multi-object size class
+/// before returning pages directly to the buddy allocator.
 pub const MAX_CACHED_EMPTY_SLABS: usize = 2;
+
+/// Per-class empty-slab hysteresis limit.
+///
+/// Single-object slabs (`4032 B`, holding `Arc<OwnerCpuMutex<Process>>` and
+/// `Arc<SignalTable>`) churn in waves during `fork`/`waitpid`; caching up to
+/// 32 empty slabs (128 KiB total, 100% reclaimable via [`reclaim_empty_slabs`])
+/// avoids returning every vacated slab to the buddy allocator and zeroing 4 KiB
+/// on every reap wave.
+#[inline]
+pub const fn max_cached_empty_slabs(class_idx: usize) -> usize {
+    let cap = SLAB_CLASSES[class_idx].capacity;
+    if cap == 1 {
+        32
+    } else if cap <= 4 {
+        8
+    } else {
+        MAX_CACHED_EMPTY_SLABS
+    }
+}
 
 const SLAB_MAGIC: u32 = 0x534C_4142; // "SLAB"
 
@@ -406,7 +425,7 @@ impl SlabBin {
                 LIST_FULL => self.full.remove(header),
                 other => panic!("N3.1b slab corrupt list_state {} on last free", other),
             }
-            if self.empty_count < MAX_CACHED_EMPTY_SLABS {
+            if self.empty_count < max_cached_empty_slabs(class_idx) {
                 self.empty.push_front(header, LIST_EMPTY);
                 self.empty_count += 1;
                 None
@@ -831,9 +850,11 @@ mod tests {
             let layout = Layout::from_size_align(spec.slot_size, spec.slot_align).unwrap();
             assert_eq!(slab_class_index(layout), Some(class_idx));
 
-            // Allocate across 4 full slabs so partial -> full -> empty and
-            // hysteresis eviction (> MAX_CACHED_EMPTY_SLABS) are all exercised.
-            let total_objs = spec.capacity * 4;
+            // Allocate across `cache_limit + 2` full slabs so partial -> full -> empty
+            // and hysteresis eviction (> max_cached_empty_slabs) are all exercised.
+            let cache_limit = max_cached_empty_slabs(class_idx);
+            let slab_count = cache_limit + 2;
+            let total_objs = spec.capacity * slab_count;
             let mut ptrs = Vec::with_capacity(total_objs);
             for i in 0..total_objs {
                 let p = heap.alloc(layout, 0).expect("slab alloc must succeed");
@@ -854,7 +875,10 @@ mod tests {
             assert_eq!(heap.live_bytes(), total_objs * spec.slot_size);
             let snap = heap.stats();
             assert_eq!(snap.class_live_objects[class_idx], total_objs);
-            assert_eq!(snap.class_pages[class_idx], 4 * spec.pages_per_slab);
+            assert_eq!(
+                snap.class_pages[class_idx],
+                slab_count * spec.pages_per_slab
+            );
 
             // Verify every object remained intact and free them all.
             for (p, tag) in ptrs {
@@ -865,12 +889,12 @@ mod tests {
                 }
             }
             assert_eq!(heap.live_bytes(), 0);
-            // At most MAX_CACHED_EMPTY_SLABS remain cached; excess were reclaimed.
+            // At most `cache_limit` remain cached; excess were reclaimed.
             let after_free = heap.stats();
             assert_eq!(after_free.class_live_objects[class_idx], 0);
             assert_eq!(
                 after_free.class_pages[class_idx],
-                MAX_CACHED_EMPTY_SLABS * spec.pages_per_slab
+                cache_limit * spec.pages_per_slab
             );
             assert!(after_free.reclaimed_pages > 0);
         }

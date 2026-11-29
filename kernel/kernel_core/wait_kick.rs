@@ -274,6 +274,16 @@ impl<const CPUS: usize> WaitKicks<CPUS> {
                 .is_some_and(|depth| depth.0.load(Ordering::Acquire) != 0)
     }
 
+    /// Advisory check whether `cpu` is currently in pre-halt polling.
+    /// Used by `select_target_cpu_for_new_work_polling_aware` to prefer warm,
+    /// zero-IPI polling idle CPUs over cold halted CPUs.
+    #[inline]
+    pub fn is_polling_hint(&self, cpu: usize) -> bool {
+        self.polling_depth
+            .get(cpu)
+            .is_some_and(|depth| depth.0.load(Ordering::Acquire) != 0)
+    }
+
     /// Exact `SeqCst` check whether `cpu` is currently inside the bounded
     /// pre-halt poll loop (paired with `need_resched.store(true, SeqCst)` +
     /// `!is_halted(cpu)` for Dekker-safe IPI elision).
@@ -618,6 +628,35 @@ pub fn select_target_cpu_for_new_work(
     is_halted: impl Fn(usize) -> bool,
     queue_len: impl Fn(usize) -> usize,
 ) -> Option<usize> {
+    select_target_cpu_for_new_work_polling_aware(
+        online_mask,
+        preferred_cpu,
+        allowed_cpus,
+        load_imbalance_threshold,
+        is_idle,
+        is_halted,
+        |_| false,
+        queue_len,
+    )
+}
+
+/// Polling-aware variant of [`select_target_cpu_for_new_work`].
+///
+/// Prefers warm actively-polling empty idle CPUs (`is_idle && len == 0 &&
+/// is_polling`) over cold halted empty idle CPUs so bursts of newly forked
+/// tasks pack onto zero-IPI polling cores instead of firing APIC ICR VMEXITs
+/// across cold halted cores.
+#[allow(clippy::too_many_arguments)]
+pub fn select_target_cpu_for_new_work_polling_aware(
+    online_mask: u64,
+    preferred_cpu: usize,
+    allowed_cpus: u64,
+    load_imbalance_threshold: usize,
+    is_idle: impl Fn(usize) -> bool,
+    is_halted: impl Fn(usize) -> bool,
+    is_polling: impl Fn(usize) -> bool,
+    queue_len: impl Fn(usize) -> usize,
+) -> Option<usize> {
     let eligible = eligible_cpu_mask(online_mask, allowed_cpus);
     if eligible == 0 {
         return None;
@@ -628,8 +667,9 @@ pub fn select_target_cpu_for_new_work(
         return Some(preferred_cpu);
     }
 
+    let mut first_polling_empty_idle: Option<usize> = None;
     let mut first_empty_idle: Option<usize> = None;
-    let mut best_idle_or_halted: Option<(usize, usize, bool)> = None;
+    let mut best_idle_or_halted: Option<(usize, usize, bool, bool)> = None;
     let mut least: Option<(usize, usize)> = None;
 
     for_each_staggered_cpu(eligible, preferred_cpu, |cpu| {
@@ -641,27 +681,38 @@ pub fn select_target_cpu_for_new_work(
             return;
         }
         let idle = is_idle(cpu);
+        let polling = is_polling(cpu);
         let halted = !idle && is_halted(cpu);
-        if idle && len == 0 && first_empty_idle.is_none() {
-            first_empty_idle = Some(cpu);
+        if idle && len == 0 {
+            if polling && first_polling_empty_idle.is_none() {
+                first_polling_empty_idle = Some(cpu);
+            }
+            if first_empty_idle.is_none() {
+                first_empty_idle = Some(cpu);
+            }
         }
         if idle || halted {
             let better = match best_idle_or_halted {
                 None => true,
-                Some((_, best_len, best_idle)) => {
-                    len < best_len || (len == best_len && idle && !best_idle)
+                Some((_, best_len, best_idle, best_polling)) => {
+                    len < best_len
+                        || (len == best_len && idle && !best_idle)
+                        || (len == best_len && idle == best_idle && polling && !best_polling)
                 }
             };
             if better {
-                best_idle_or_halted = Some((cpu, len, idle));
+                best_idle_or_halted = Some((cpu, len, idle, polling));
             }
         }
     });
 
+    if let Some(cpu) = first_polling_empty_idle {
+        return Some(cpu);
+    }
     if let Some(cpu) = first_empty_idle {
         return Some(cpu);
     }
-    if let Some((cpu, _, _)) = best_idle_or_halted {
+    if let Some((cpu, _, _, _)) = best_idle_or_halted {
         return Some(cpu);
     }
 
@@ -1795,6 +1846,20 @@ mod tests {
         // When preferred CPU itself is idle (e.g. boot), stay on preferred CPU.
         let boot_pick = select_target_cpu_for_new_work(online, 0, 0, 1, |_| true, |_| false, |_| 0);
         assert_eq!(boot_pick, Some(0));
+
+        // Polling-aware placement prefers a warm actively-polling empty idle
+        // CPU (CPU 3) over cold halted empty idle CPUs (CPUs 1, 2).
+        let warm_pick = select_target_cpu_for_new_work_polling_aware(
+            online,
+            0,
+            0,
+            1,
+            |c| c != 0,
+            |c| c == 1 || c == 2,
+            |c| c == 3,
+            |c| if c == 0 { 1 } else { 0 },
+        );
+        assert_eq!(warm_pick, Some(3));
 
         // When all CPUs are busy within LOAD_IMBALANCE_THRESHOLD (1), preserve preferred CPU.
         let sat_keep = select_target_cpu_for_new_work(

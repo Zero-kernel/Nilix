@@ -1741,10 +1741,11 @@ pub struct MmState {
     /// Cloned on `fork()` and split in lockstep with `mmap_regions`.
     pub file_regions: mm::AdmittedMap<usize, FileMmapRegion>,
 
-    /// N3.3: Page-aligned `[start, end)` spans of loaded ELF `PT_LOAD` segments
-    /// (main executable + optional `PT_INTERP` dynamic linker), enabling in-place
-    /// `mprotect(PT_GNU_RELRO, PROT_READ)` without mixing ELF frames into `mmap_regions`.
-    pub elf_segments: Vec<(usize, usize)>,
+    /// N3.3: Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
+    /// segments (main executable + optional `PT_INTERP` dynamic linker), shared
+    /// via `Arc` across `fork()` so RELRO `mprotect` visibility requires zero
+    /// per-fork heap allocations.
+    pub elf_segments: Option<Arc<Vec<(usize, usize)>>>,
 
     /// Heap start address (page-aligned end of ELF BSS)
     pub brk_start: usize,
@@ -1978,7 +1979,7 @@ impl MmState {
             mmap_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             shared_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
-            elf_segments: Vec::new(),
+            elf_segments: None,
             brk_start: 0,
             brk: 0,
             next_mmap_addr,
@@ -5732,9 +5733,27 @@ impl Process {
     /// have no prior image accounting. No fallible operation may follow this
     /// commit before the setup receipt is disarmed; its rollback path routes
     /// through `free_process_resources`, which releases both accounting lanes.
+    /// Fallibly wrap a boot-loaded ELF image's segment spans in an immutable
+    /// shared `Arc` BEFORE taking the PCB lock or committing image accounting.
+    /// Consumes `load_result.loaded_segments`; on OOM the caller rolls back the
+    /// entire uncommitted boot setup.
+    pub fn prepare_boot_elf_segments(
+        load_result: &mut crate::elf_loader::ElfLoadResult,
+    ) -> Result<Option<Arc<Vec<(usize, usize)>>>, ()> {
+        if load_result.loaded_segments.is_empty() {
+            return Ok(None);
+        }
+        let segs = core::mem::take(&mut load_result.loaded_segments);
+        match Arc::try_new(segs) {
+            Ok(arc) => Ok(Some(arc)),
+            Err(_) => Err(()),
+        }
+    }
+
     pub fn commit_boot_loaded_image_accounting(
         &mut self,
         load_result: &crate::elf_loader::ElfLoadResult,
+        elf_segments: Option<Arc<Vec<(usize, usize)>>>,
     ) {
         assert_ne!(
             self.memory_space, 0,
@@ -5753,15 +5772,7 @@ impl Process {
             mm.record_pt_charge(&load_result.pt_frames);
         }
         mm.elf_charged_bytes = load_result.charged_bytes;
-        mm.elf_segments.clear();
-        if mm
-            .elf_segments
-            .try_reserve_exact(load_result.loaded_segments.len())
-            .is_ok()
-        {
-            mm.elf_segments
-                .extend_from_slice(&load_result.loaded_segments);
-        }
+        mm.elf_segments = elf_segments;
         mm.stack_floor_committed = load_result.stack_floor as usize;
         mm.stack_top = load_result.stack_top as usize;
         mm.vvar_va = load_result.vvar_va;

@@ -1024,6 +1024,11 @@ pub(super) fn exec_from_bytes(
         {
             return Err(SyscallError::ENOMEM);
         }
+        let new_elf_segments = if load_result.loaded_segments.is_empty() {
+            None
+        } else {
+            Some(Arc::try_new(load_result.loaded_segments).map_err(|_| SyscallError::ENOMEM)?)
+        };
 
         let old_space = proc.memory_space;
         let old_user_space = proc.user_memory_space;
@@ -1179,7 +1184,7 @@ pub(super) fn exec_from_bytes(
                                        // no fallible operations remain between lock release and commit(); if the
                                        // guard were to roll back, it uncharges via its own charged_bytes field.
             mm.elf_charged_bytes = load_result.charged_bytes;
-            mm.elf_segments = load_result.loaded_segments;
+            mm.elf_segments = new_elf_segments;
             // M0-7 item7 SLICE 4: the fresh image's eager stack is mapped down to the
             // architectural mapped floor (allocate_user_stack_tracked maps the whole
             // window minus the guard), so the demand-grow watermark starts there. A
