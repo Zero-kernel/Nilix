@@ -9,6 +9,14 @@ pub trait FsDirectoryHandle: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// N4: An owned executed-file identity for `/proc/[pid]/exe`. The VFS
+/// implementation pins the exact executed inode/mount and tracks renames so
+/// opening `/proc/[pid]/exe` always reaches the executed file even after the
+/// original pathname is replaced or unlinked.
+pub trait FsExecFileHandle: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+}
+
 #[derive(Clone)]
 pub struct FsContextState {
     pub root: Option<Arc<dyn FsDirectoryHandle>>,

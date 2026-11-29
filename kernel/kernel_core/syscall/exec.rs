@@ -577,8 +577,10 @@ pub(super) fn exec_from_bytes(
     // The loader's pure header and program-header pre-flight (load_elf_image repeats it).
     crate::elf_loader::validate_exec_image(&elf_data).map_err(|_| SyscallError::ENOEXEC)?;
 
-    // N4: Validate and compute the minimum eager initial stack size for
-    // argv/envp/auxv before draining threads or mutating the address space.
+    // N4: Enforce the combined `MAX_ARG_TOTAL` (256 KiB) budget across final
+    // `argv` + `envp` (including NUL terminators) after any shebang expansion,
+    // and compute the minimum eager initial stack size before PONR.
+    check_combined_arg_env_budget(&argv_vec, &envp_vec)?;
     let min_initial_stack_bytes =
         crate::user_stack::required_initial_stack_bytes(&argv_vec, &envp_vec, &execfn)?;
 
@@ -588,7 +590,7 @@ pub(super) fn exec_from_bytes(
     let interp_data = match crate::elf_loader::parse_elf_interp(&elf_data) {
         Ok(None) => None,
         Ok(Some(interp_path)) => {
-            let (interp_img, _interp_canon) = exec_read_file(&interp_path)?;
+            let interp_img = exec_read_file(&interp_path)?.image;
             if !via_handoff {
                 let interp_hash = audit::hash_binary_prefix(
                     interp_img.prefix_slice(EXEC_HASH_WINDOW),
@@ -1583,9 +1585,7 @@ pub(super) fn utf8_path(b: &[u8]) -> Result<alloc::string::String, SyscallError>
 /// M0-4: read an entire file by path for exec, via the registered VFS callback.
 /// The callback resolves once, enforces +x/DAC/LSM, and bounds the read to
 /// MAX_EXEC_IMAGE_SIZE. MUST be called with NO Process/PT/COW lock held.
-pub(super) fn exec_read_file(
-    path: &str,
-) -> Result<(crate::elf_loader::ExecImage, Option<alloc::string::String>), SyscallError> {
+pub(super) fn exec_read_file(path: &str) -> Result<ExecReadResult, SyscallError> {
     if path.is_empty() {
         return Err(SyscallError::ENOENT);
     }
@@ -1770,6 +1770,25 @@ fn acquire_exec_peak_blocking(
     }
 }
 
+/// N4: Enforce `MAX_ARG_TOTAL` (256 KiB) across `argv` and `envp` combined,
+/// counting every string plus its NUL terminator (`s.len() + 1`).
+pub(super) fn check_combined_arg_env_budget(
+    argv: &[Vec<u8>],
+    envp: &[Vec<u8>],
+) -> Result<usize, SyscallError> {
+    let mut total = 0usize;
+    for s in argv.iter().chain(envp.iter()) {
+        total = total
+            .checked_add(s.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(SyscallError::E2BIG)?;
+        if total > MAX_ARG_TOTAL {
+            return Err(SyscallError::E2BIG);
+        }
+    }
+    Ok(total)
+}
+
 pub(super) fn sys_spawn_image(
     image: *const u8,
     image_len: usize,
@@ -1810,8 +1829,9 @@ pub(super) fn sys_spawn_image(
         },
     )?;
 
-    let argv_vec = copy_user_str_array(argv)?;
-    let envp_vec = copy_user_str_array(envp)?;
+    let mut arg_env_bytes = 0usize;
+    let argv_vec = copy_user_str_array_budgeted(argv, &mut arg_env_bytes)?;
+    let envp_vec = copy_user_str_array_budgeted(envp, &mut arg_env_bytes)?;
 
     // execfn = argv[0] when present, else "/exec" (no pathname for a raw image).
     // Fallibly cloned (no infallible `cloned()`/`to_vec()`).
@@ -1876,8 +1896,9 @@ pub(super) fn sys_execve(
     }
     // Preserve relative bytes: VFS resolves them through the process's owned
     // cwd/root handles, and exec retains those bindings after image replacement.
-    let argv_vec = copy_user_str_array(argv)?;
-    let envp_vec = copy_user_str_array(envp)?;
+    let mut arg_env_bytes = 0usize;
+    let argv_vec = copy_user_str_array_budgeted(argv, &mut arg_env_bytes)?;
+    let envp_vec = copy_user_str_array_budgeted(envp, &mut arg_env_bytes)?;
     // AT_EXECFN = the ORIGINAL pathname, threaded UNCHANGED through any shebang.
     let execfn: Vec<u8> = path_bytes;
 
@@ -1888,11 +1909,17 @@ pub(super) fn sys_execve(
     // R172-P6-F5: resolve the shebang chain via the extracted, boot-testable helper. The
     // point of no return (exec_from_bytes) stays the caller's job here, reached EXACTLY ONCE
     // at the leaf — so the PONR-once-at-leaf discipline is unchanged.
-    let (elf_bytes, cur_argv, leaf_canonical_path) =
+    let (elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle) =
         resolve_exec_chain(orig_path, argv_vec, exec_read_file)?;
-    let prepared_exe_path = match leaf_canonical_path.as_deref() {
-        Some(abs_path) if !abs_path.is_empty() => Some(
-            crate::process::PreparedExePath::try_new(abs_path).map_err(|_| SyscallError::ENOMEM)?,
+    check_combined_arg_env_budget(&cur_argv, &envp_vec)?;
+    let prepared_exe_path = match (leaf_canonical_path.as_deref(), leaf_file_handle) {
+        (Some(abs_path), handle) if !abs_path.is_empty() || handle.is_some() => Some(
+            crate::process::PreparedExePath::try_new(abs_path, handle)
+                .map_err(|_| SyscallError::ENOMEM)?,
+        ),
+        (None, Some(handle)) => Some(
+            crate::process::PreparedExePath::try_new("", Some(handle))
+                .map_err(|_| SyscallError::ENOMEM)?,
         ),
         _ => None,
     };
@@ -1909,12 +1936,8 @@ pub(super) fn sys_execve(
     )
 }
 
-pub(super) fn resolve_exec_chain<
-    F: FnMut(
-        &str,
-    )
-        -> Result<(crate::elf_loader::ExecImage, Option<alloc::string::String>), SyscallError>,
->(
+#[allow(clippy::type_complexity)]
+pub(super) fn resolve_exec_chain<F: FnMut(&str) -> Result<ExecReadResult, SyscallError>>(
     orig_path: alloc::string::String,
     orig_argv: Vec<Vec<u8>>,
     mut read: F,
@@ -1923,22 +1946,27 @@ pub(super) fn resolve_exec_chain<
         crate::elf_loader::ExecImage,
         Vec<Vec<u8>>,
         Option<alloc::string::String>,
+        Option<alloc::sync::Arc<dyn crate::fs_context::FsExecFileHandle>>,
     ),
     SyscallError,
 > {
     let mut cur_path = orig_path;
     let mut cur_argv = orig_argv;
     let mut depth: usize = 0;
-    let (elf_bytes, leaf_canonical_path) = loop {
-        let (bytes, canonical_path) = read(&cur_path)?;
+    let (elf_bytes, leaf_canonical_path, leaf_file_handle) = loop {
+        let ExecReadResult {
+            image: bytes,
+            canonical_path,
+            file_handle,
+        } = read(&cur_path)?;
         let prefix = bytes.prefix_slice(MAX_SHEBANG_LINE);
         if prefix.starts_with(b"\x7FELF") {
-            break (bytes, canonical_path); // ELF leaf
+            break (bytes, canonical_path, file_handle); // ELF leaf
         }
         if !prefix.starts_with(b"#!") {
             // Not a shebang and not ELF — let load_elf_image reject it (ENOEXEC) inside the core,
             // after a single clean entry.
-            break (bytes, canonical_path);
+            break (bytes, canonical_path, file_handle);
         }
         depth += 1;
         if depth > MAX_SHEBANG_DEPTH {
@@ -1954,7 +1982,7 @@ pub(super) fn resolve_exec_chain<
         cur_path = interp_path; // next hop reads the interpreter file
                                 // `bytes` drops here => at most one MAX_EXEC_IMAGE_SIZE buffer is live.
     };
-    Ok((elf_bytes, cur_argv, leaf_canonical_path))
+    Ok((elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle))
 }
 
 /// M0-4: pure self-test for the exec-disambiguation helpers. Covers the logic a
@@ -2044,76 +2072,80 @@ pub fn run_exec_disambiguation_self_test() {
     let elf = || {
         crate::elf_loader::ExecImage::from_vec(alloc::vec![0x7Fu8, b'E', b'L', b'F', 0, 0, 0, 0])
     };
+    let mk = |image: crate::elf_loader::ExecImage, canon: &str| ExecReadResult {
+        image,
+        canonical_path: Some(String::from(canon)),
+        file_handle: None,
+    };
     // (i) ELF leaf at hop 0 => bytes returned, argv untouched, canonical path preserved.
     {
         let argv = alloc::vec![b"prog".to_vec()];
-        let (bytes, out, leaf) = resolve_exec_chain(String::from("/bin/elf"), argv.clone(), |_p| {
-            Ok((elf(), Some(String::from("/mnt/real/bin/elf"))))
-        })
-        .expect("ELF leaf at hop 0");
+        let (bytes, out, leaf, _handle) =
+            resolve_exec_chain(String::from("/bin/elf"), argv.clone(), |_p| {
+                Ok(mk(elf(), "/mnt/real/bin/elf"))
+            })
+            .expect("ELF leaf at hop 0");
         assert!(bytes.prefix_slice(8).starts_with(b"\x7FELF"));
         assert_eq!(out, argv, "ELF leaf must leave argv untouched");
         assert_eq!(leaf.as_deref(), Some("/mnt/real/bin/elf"));
     }
     // (ii) 4-deep #! chain terminating in ELF => Ok (depth == MAX_SHEBANG_DEPTH succeeds).
     {
-        let read =
-            |p: &str| -> Result<(crate::elf_loader::ExecImage, Option<String>), SyscallError> {
-                match p {
-                    "/s" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/i1\n".to_vec()),
-                        Some(String::from("/s")),
-                    )),
-                    "/i1" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/i2\n".to_vec()),
-                        Some(String::from("/i1")),
-                    )),
-                    "/i2" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/i3\n".to_vec()),
-                        Some(String::from("/i2")),
-                    )),
-                    "/i3" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/elf\n".to_vec()),
-                        Some(String::from("/i3")),
-                    )),
-                    "/elf" => Ok((elf(), Some(String::from("/real/elf")))),
-                    _ => Err(SyscallError::ENOENT),
-                }
-            };
-        let (_b, _a, leaf) =
+        let read = |p: &str| -> Result<ExecReadResult, SyscallError> {
+            match p {
+                "/s" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/i1\n".to_vec()),
+                    "/s",
+                )),
+                "/i1" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/i2\n".to_vec()),
+                    "/i1",
+                )),
+                "/i2" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/i3\n".to_vec()),
+                    "/i2",
+                )),
+                "/i3" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/elf\n".to_vec()),
+                    "/i3",
+                )),
+                "/elf" => Ok(mk(elf(), "/real/elf")),
+                _ => Err(SyscallError::ENOENT),
+            }
+        };
+        let (_b, _a, leaf, _h) =
             resolve_exec_chain(String::from("/s"), alloc::vec![b"s".to_vec()], read)
                 .expect("4-deep shebang chain (== MAX_SHEBANG_DEPTH) must succeed");
         assert_eq!(leaf.as_deref(), Some("/real/elf"));
     }
     // (iii) 5-deep #! chain exceeds the cap => ELOOP.
     {
-        let read =
-            |p: &str| -> Result<(crate::elf_loader::ExecImage, Option<String>), SyscallError> {
-                match p {
-                    "/s" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/i1\n".to_vec()),
-                        Some(String::from("/s")),
-                    )),
-                    "/i1" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/i2\n".to_vec()),
-                        Some(String::from("/i1")),
-                    )),
-                    "/i2" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/i3\n".to_vec()),
-                        Some(String::from("/i2")),
-                    )),
-                    "/i3" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/i4\n".to_vec()),
-                        Some(String::from("/i3")),
-                    )),
-                    "/i4" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/elf\n".to_vec()),
-                        Some(String::from("/i4")),
-                    )),
-                    "/elf" => Ok((elf(), Some(String::from("/elf")))),
-                    _ => Err(SyscallError::ENOENT),
-                }
-            };
+        let read = |p: &str| -> Result<ExecReadResult, SyscallError> {
+            match p {
+                "/s" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/i1\n".to_vec()),
+                    "/s",
+                )),
+                "/i1" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/i2\n".to_vec()),
+                    "/i1",
+                )),
+                "/i2" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/i3\n".to_vec()),
+                    "/i2",
+                )),
+                "/i3" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/i4\n".to_vec()),
+                    "/i3",
+                )),
+                "/i4" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/elf\n".to_vec()),
+                    "/i4",
+                )),
+                "/elf" => Ok(mk(elf(), "/elf")),
+                _ => Err(SyscallError::ENOENT),
+            }
+        };
         assert!(
             matches!(
                 resolve_exec_chain(String::from("/s"), alloc::vec![b"s".to_vec()], read),
@@ -2124,11 +2156,11 @@ pub fn run_exec_disambiguation_self_test() {
     }
     // (iv) a non-ELF, non-#! leaf returns its bytes (load_elf_image rejects later — must NOT loop).
     {
-        let (bytes, _argv, leaf) =
+        let (bytes, _argv, leaf, _h) =
             resolve_exec_chain(String::from("/data"), alloc::vec![b"d".to_vec()], |_p| {
-                Ok((
+                Ok(mk(
                     crate::elf_loader::ExecImage::from_vec(b"plain data".to_vec()),
-                    Some(String::from("/data")),
+                    "/data",
                 ))
             })
             .expect("non-ELF non-#! leaf returns bytes");
@@ -2137,18 +2169,17 @@ pub fn run_exec_disambiguation_self_test() {
     }
     // (v) argv reconstruction across one hop: /s (#!/i -a) with argv [s,x] => [/i,-a,/s,x].
     {
-        let read =
-            |p: &str| -> Result<(crate::elf_loader::ExecImage, Option<String>), SyscallError> {
-                match p {
-                    "/s" => Ok((
-                        crate::elf_loader::ExecImage::from_vec(b"#!/i -a\n".to_vec()),
-                        Some(String::from("/s")),
-                    )),
-                    "/i" => Ok((elf(), Some(String::from("/mnt/bin/real-i")))),
-                    _ => Err(SyscallError::ENOENT),
-                }
-            };
-        let (_b, argv, leaf) = resolve_exec_chain(
+        let read = |p: &str| -> Result<ExecReadResult, SyscallError> {
+            match p {
+                "/s" => Ok(mk(
+                    crate::elf_loader::ExecImage::from_vec(b"#!/i -a\n".to_vec()),
+                    "/s",
+                )),
+                "/i" => Ok(mk(elf(), "/mnt/bin/real-i")),
+                _ => Err(SyscallError::ENOENT),
+            }
+        };
+        let (_b, argv, leaf, _h) = resolve_exec_chain(
             String::from("/s"),
             alloc::vec![b"s".to_vec(), b"x".to_vec()],
             read,
@@ -2169,27 +2200,30 @@ pub fn run_exec_disambiguation_self_test() {
 
 #[cfg(test)]
 mod n4_exec_exe_path_tests {
-    use super::resolve_exec_chain;
+    use super::{check_combined_arg_env_budget, resolve_exec_chain};
     use crate::elf_loader::ExecImage;
-    use crate::syscall::SyscallError;
+    use crate::syscall::{ExecReadResult, SyscallError, MAX_ARG_TOTAL};
     use alloc::string::String;
+    use alloc::vec::Vec;
 
     #[test]
     fn resolve_exec_chain_carries_canonical_vfs_leaf_path_across_shebangs() {
-        let read = |p: &str| -> Result<(ExecImage, Option<String>), SyscallError> {
+        let read = |p: &str| -> Result<ExecReadResult, SyscallError> {
             match p {
-                "/usr/bin/script" => Ok((
-                    ExecImage::from_vec(b"#!/usr/bin/sh\n".to_vec()),
-                    Some(String::from("/mnt/test/usr/bin/script")),
-                )),
-                "/usr/bin/sh" => Ok((
-                    ExecImage::from_vec(alloc::vec![0x7Fu8, b'E', b'L', b'F', 0, 0, 0, 0]),
-                    Some(String::from("/mnt/test/bin/busybox")),
-                )),
+                "/usr/bin/script" => Ok(ExecReadResult {
+                    image: ExecImage::from_vec(b"#!/usr/bin/sh\n".to_vec()),
+                    canonical_path: Some(String::from("/mnt/test/usr/bin/script")),
+                    file_handle: None,
+                }),
+                "/usr/bin/sh" => Ok(ExecReadResult {
+                    image: ExecImage::from_vec(alloc::vec![0x7Fu8, b'E', b'L', b'F', 0, 0, 0, 0]),
+                    canonical_path: Some(String::from("/mnt/test/bin/busybox")),
+                    file_handle: None,
+                }),
                 _ => Err(SyscallError::ENOENT),
             }
         };
-        let (_img, argv, leaf) = resolve_exec_chain(
+        let (_img, argv, leaf, _handle) = resolve_exec_chain(
             String::from("/usr/bin/script"),
             alloc::vec![b"script".to_vec(), b"arg1".to_vec()],
             read,
@@ -2203,6 +2237,32 @@ mod n4_exec_exe_path_tests {
                 b"/usr/bin/script".to_vec(),
                 b"arg1".to_vec()
             ]
+        );
+    }
+
+    #[test]
+    fn n4_combined_argv_and_envp_budget_enforces_256k_boundary_with_nuls() {
+        // 160 KiB argv + 160 KiB envp (> 256 KiB combined) must fail with E2BIG.
+        let half_over = alloc::vec![alloc::vec![b'a'; 16 * 1024 - 1]; 10]; // 10 * 16 KiB incl NULs = 160 KiB
+        assert_eq!(
+            check_combined_arg_env_budget(&half_over, &half_over),
+            Err(SyscallError::E2BIG)
+        );
+
+        // Exact 256 KiB combined including NUL terminators: 16 * 8 KiB argv + 16 * 8 KiB envp.
+        let chunk = alloc::vec![b'x'; 8 * 1024 - 1]; // 8191 + 1 NUL = 8192 B
+        let argv: Vec<Vec<u8>> = alloc::vec![chunk.clone(); 16]; // 128 KiB
+        let mut envp: Vec<Vec<u8>> = alloc::vec![chunk; 16]; // 128 KiB
+        assert_eq!(
+            check_combined_arg_env_budget(&argv, &envp),
+            Ok(MAX_ARG_TOTAL)
+        );
+
+        // Adding a single extra empty string (+1 byte NUL) crosses 256 KiB -> E2BIG.
+        envp.push(Vec::new());
+        assert_eq!(
+            check_combined_arg_env_budget(&argv, &envp),
+            Err(SyscallError::E2BIG)
         );
     }
 }

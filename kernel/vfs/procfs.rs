@@ -1129,10 +1129,47 @@ impl Inode for ProcPidStatusInode {
 // /proc/[pid]/exe (symlink to process executable)
 // ============================================================================
 
-struct ProcPidExeInode {
+pub(crate) struct ProcPidExeInode {
     fs_id: u64,
     identity: ProcIdentity,
     _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcPidExeInode {
+    /// N4: Resolve `/proc/[pid]/exe` as a magiclink directly to the pinned
+    /// executed file object so rename/replacement/unlink never redirect opens.
+    pub(crate) fn resolve_target(&self) -> Result<crate::path::ResolvedPath, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let entry = process.lock().exe_path.clone().ok_or(FsError::NotFound)?;
+        let handle_any = entry.file_handle().ok_or(FsError::NotFound)?;
+        let handle = handle_any
+            .as_any()
+            .downcast_ref::<crate::path::ExecFileHandle>()
+            .ok_or(FsError::NotFound)?;
+        Ok(handle.target.clone())
+    }
+
+    fn render_link_target(&self) -> Result<String, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let entry = process.lock().exe_path.clone().ok_or(FsError::NotFound)?;
+        if let Some(handle_any) = entry.file_handle() {
+            if let Some(handle) = handle_any
+                .as_any()
+                .downcast_ref::<crate::path::ExecFileHandle>()
+            {
+                return crate::manager::VFS.render_exec_handle_path(handle, entry.as_str());
+            }
+        }
+        let path = entry.as_str();
+        if path.is_empty() {
+            return Err(FsError::NotFound);
+        }
+        let mut out = String::new();
+        out.try_reserve_exact(path.len())
+            .map_err(|_| FsError::NoMem)?;
+        out.push_str(path);
+        Ok(out)
+    }
 }
 
 impl Inode for ProcPidExeInode {
@@ -1148,7 +1185,10 @@ impl Inode for ProcPidExeInode {
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
-        let target_len = process.lock().exe_path_str().len() as u64;
+        let target_len = self
+            .render_link_target()
+            .map(|s| s.len() as u64)
+            .unwrap_or(0);
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
@@ -1175,15 +1215,8 @@ impl Inode for ProcPidExeInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let Some(entry) = process.lock().exe_path.clone() else {
-            return Err(FsError::NotFound);
-        };
-        let path = entry.as_str();
-        if path.is_empty() {
-            return Err(FsError::NotFound);
-        }
-        read_from_content(path, offset, buf)
+        let rendered = self.render_link_target()?;
+        read_from_content(&rendered, offset, buf)
     }
 
     fn is_dir(&self) -> bool {

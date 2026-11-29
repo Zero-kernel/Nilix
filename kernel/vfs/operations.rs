@@ -12,7 +12,114 @@ impl Vfs {
             mount_tables: RwLock::new(mm::AdmittedMap::new(HeapClass::Vfs)),
             devfs: RwLock::new(None),
             retirement: RwLock::new(None),
+            exec_handles: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
         }
+    }
+
+    fn register_exec_handle(
+        &self,
+        handle: &Arc<crate::path::ExecFileHandle>,
+    ) -> Result<(), FsError> {
+        let mut handles = self.exec_handles.write();
+        handles.retain(|w| w.strong_count() > 0);
+        handles
+            .try_push(Arc::downgrade(handle))
+            .map_err(|_| FsError::NoMem)
+    }
+
+    fn notify_exec_handles_renamed(
+        &self,
+        old_parent: &ResolvedPath,
+        old_name: &str,
+        new_parent: &ResolvedPath,
+        new_name: &str,
+        moved_inode: &Arc<dyn Inode>,
+    ) {
+        let mut handles = self.exec_handles.write();
+        handles.retain(|w| {
+            let Some(handle) = w.upgrade() else {
+                return false;
+            };
+            if handle.matches_rename(old_parent, old_name, moved_inode) {
+                if let Ok(name_copy) = crate::types::try_dirent_name(new_name) {
+                    handle.update_location(new_parent.clone(), name_copy);
+                }
+            }
+            true
+        });
+    }
+
+    pub(crate) fn render_exec_handle_path(
+        &self,
+        handle: &crate::path::ExecFileHandle,
+        fallback: &str,
+    ) -> Result<String, FsError> {
+        match OperationContext::current() {
+            Ok(context) => self.render_exec_handle_path_using(handle, fallback, &context),
+            Err(_) => Self::format_exec_display_path(
+                fallback,
+                handle
+                    .target
+                    .inode
+                    .stat()
+                    .map(|s| s.nlink == 0)
+                    .unwrap_or(false),
+            ),
+        }
+    }
+
+    pub(crate) fn render_exec_handle_path_using(
+        &self,
+        handle: &crate::path::ExecFileHandle,
+        fallback: &str,
+        context: &OperationContext,
+    ) -> Result<String, FsError> {
+        let deleted = handle.target.inode.stat()?.nlink == 0;
+        let table = self.ensure_namespace_table(&context.namespace)?;
+        let _topology = topology::read();
+        let view = table.view.read();
+        context.revalidate()?;
+        let root = path::handle_path(&context.fs.root, &view)?;
+        let live_path = if let Some((parent_dir, leaf)) = handle.location() {
+            let same_file = parent_dir
+                .mount
+                .fs
+                .lookup(&parent_dir.inode, &leaf)
+                .ok()
+                .is_some_and(|ino| {
+                    ino.fs_id() == handle.target.inode.fs_id()
+                        && ino.ino() == handle.target.inode.ino()
+                });
+            if deleted || same_file {
+                match path::render_entry(&parent_dir, &leaf, &root, &view) {
+                    Ok(rendered) => Some(rendered),
+                    Err(FsError::NoMem) => return Err(FsError::NoMem),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let base = live_path.as_deref().unwrap_or(fallback);
+        Self::format_exec_display_path(base, deleted)
+    }
+
+    fn format_exec_display_path(base: &str, deleted: bool) -> Result<String, FsError> {
+        if base.is_empty() {
+            return Err(FsError::NotFound);
+        }
+        let suffix = if deleted { " (deleted)" } else { "" };
+        let len = base
+            .len()
+            .checked_add(suffix.len())
+            .ok_or(FsError::NameTooLong)?;
+        let mut out = String::new();
+        out.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
+        out.push_str(base);
+        out.push_str(suffix);
+        Ok(out)
     }
 
     fn retirement(&self) -> Result<Arc<Retirement<Mount>>, FsError> {
@@ -305,13 +412,14 @@ impl Vfs {
         path::resolve(context, &view, name, flags, final_link, false)?.found()
     }
 
+    #[allow(clippy::type_complexity)]
     fn lookup_using_with_canonical_path(
         &self,
         name: &str,
         flags: ResolveFlags,
         final_link: FinalLink,
         context: &OperationContext,
-    ) -> Result<(ResolvedPath, Option<String>), FsError> {
+    ) -> Result<(ResolvedPath, Option<String>, Option<(ResolvedPath, String)>), FsError> {
         let table = self.ensure_namespace_table(&context.namespace)?;
         let _topology = topology::read();
         let view = table.view.read();
@@ -952,7 +1060,15 @@ impl Vfs {
             source.ino(),
             dest.as_ref().map(|dest| dest.ino()),
             &mutation,
-        )
+        )?;
+        self.notify_exec_handles_renamed(
+            &current_old,
+            &old_name,
+            &current_new,
+            &new_name,
+            &current_source,
+        );
+        Ok(())
     }
     pub fn rename(&self, old: &str, new: &str, noreplace: bool) -> Result<(), FsError> {
         self.rename_using(old, new, noreplace, OperationContext::current()?)
@@ -1001,19 +1117,24 @@ impl Vfs {
     }
 
     /// N2.1 + N2.4 + N4: Read an executable file directly into a page-backed
-    /// [`kernel_core::ExecImage`] while capturing any `S_ISUID` / `S_ISGID` inode
-    /// bits and the symlink-resolved VFS canonical path for `/proc/[pid]/exe`.
+    /// [`kernel_core::ExecImage`] while capturing `S_ISUID` / `S_ISGID` inode
+    /// bits, the symlink-resolved display path, and a pinned VFS file handle
+    /// for `/proc/[pid]/exe`.
     pub fn read_file_for_exec_image(
         &self,
         name: &str,
         max: usize,
-    ) -> Result<(kernel_core::ExecImage, Option<String>), SyscallError> {
+    ) -> Result<kernel_core::syscall::ExecReadResult, SyscallError> {
         let context = OperationContext::current().map_err(fs_error_to_syscall)?;
         let mut image = kernel_core::ExecImage::new();
-        let (setid, canonical_path) =
+        let (setid, canonical_path, file_handle) =
             self.read_exec_using_sink(name, context, |chunk| image.try_append(chunk, max))?;
         image.set_setid(setid);
-        Ok((image, canonical_path))
+        Ok(kernel_core::syscall::ExecReadResult {
+            image,
+            canonical_path,
+            file_handle: Some(file_handle as Arc<dyn kernel_core::fs_context::FsExecFileHandle>),
+        })
     }
 
     pub fn read_file_for_exec_trusted(
@@ -1054,16 +1175,24 @@ impl Vfs {
         Ok(result)
     }
 
+    #[allow(clippy::type_complexity)]
     fn read_exec_using_sink<F>(
         &self,
         name: &str,
         context: OperationContext,
         mut sink: F,
-    ) -> Result<(kernel_core::ExecSetid, Option<String>), SyscallError>
+    ) -> Result<
+        (
+            kernel_core::ExecSetid,
+            Option<String>,
+            Arc<crate::path::ExecFileHandle>,
+        ),
+        SyscallError,
+    >
     where
         F: FnMut(&[u8]) -> Result<(), SyscallError>,
     {
-        let (path, canonical_path) = self
+        let (path, canonical_path, location) = self
             .lookup_using_with_canonical_path(
                 name,
                 ResolveFlags::empty(),
@@ -1095,6 +1224,10 @@ impl Vfs {
             setuid: (mode_raw & 0o4000 != 0).then_some(stat.uid),
             setgid: (mode_raw & 0o2000 != 0).then_some(stat.gid),
         };
+        let file_handle = crate::path::ExecFileHandle::try_new(path.clone(), location)
+            .map_err(fs_error_to_syscall)?;
+        self.register_exec_handle(&file_handle)
+            .map_err(fs_error_to_syscall)?;
         let mut offset = 0;
         let mut bytes = [0; 4096];
         loop {
@@ -1106,7 +1239,7 @@ impl Vfs {
                 return Err(SyscallError::EIO);
             }
             if count == 0 {
-                return Ok((setid, canonical_path));
+                return Ok((setid, canonical_path, file_handle));
             }
             sink(&bytes[..count])?;
             offset += count as u64;
@@ -1627,7 +1760,15 @@ impl Vfs {
             source.ino(),
             dest.as_ref().map(|dest| dest.ino()),
             &mutation,
-        )
+        )?;
+        self.notify_exec_handles_renamed(
+            &current_old,
+            &old_name,
+            &current_new,
+            &new_name,
+            &current_source,
+        );
+        Ok(())
     }
 
     pub fn symlink_at(&self, target: &str, newdirfd: i32, linkpath: &str) -> Result<(), FsError> {
@@ -1864,6 +2005,7 @@ impl Vfs {
         inode: &Arc<dyn Inode>,
         mode: u32,
     ) -> Result<(), FsError> {
+        let topology = topology::write();
         let stat = inode.stat()?;
         if stat.mode.is_symlink() {
             return Err(FsError::OpNotSupp);
@@ -1882,7 +2024,6 @@ impl Vfs {
         }
         lsm::hook_file_chmod(&context.subject, stat.ino, u32::from(new_perm))
             .map_err(|_| FsError::PermDenied)?;
-        let topology = topology::write();
         let mutation = topology.context(context);
         let attr = crate::types::SetAttr {
             mode: Some(new_perm),
@@ -1935,7 +2076,6 @@ impl Vfs {
         uid: u32,
         gid: u32,
     ) -> Result<(), FsError> {
-        let stat = inode.stat()?;
         let req_uid = if uid == u32::MAX {
             None
         } else {
@@ -1956,6 +2096,8 @@ impl Vfs {
                     .ok_or(FsError::Invalid)?,
             )
         };
+        let topology = topology::write();
+        let stat = inode.stat()?;
         if context.uid != 0 {
             if context.uid != stat.uid {
                 return Err(FsError::NotPermitted);
@@ -1978,7 +2120,6 @@ impl Vfs {
         let target_gid = req_gid.unwrap_or(stat.gid);
         lsm::hook_file_chown(&context.subject, stat.ino, target_uid, target_gid)
             .map_err(|_| FsError::PermDenied)?;
-        let topology = topology::write();
         let mutation = topology.context(context);
         let attr = crate::types::SetAttr {
             uid: req_uid,
@@ -2069,13 +2210,15 @@ impl Vfs {
             }
         };
 
-        let stat = inode.stat()?;
         let both_omit = matches!(atime, VfsUtimeSpec::Omit) && matches!(mtime, VfsUtimeSpec::Omit);
         if both_omit {
+            let _ = inode.stat()?;
             return Ok(());
         }
         let has_explicit_set =
             matches!(atime, VfsUtimeSpec::Set { .. }) || matches!(mtime, VfsUtimeSpec::Set { .. });
+        let topology = topology::write();
+        let stat = inode.stat()?;
         if context.uid != 0 && context.uid != stat.uid {
             if has_explicit_set {
                 return Err(FsError::NotPermitted);
@@ -2092,7 +2235,6 @@ impl Vfs {
                 VfsUtimeSpec::Set { sec, nsec } => Some(crate::types::TimeSpec { sec, nsec }),
             }
         };
-        let topology = topology::write();
         let mutation = topology.context(&context);
         let attr = crate::types::SetAttr {
             atime: to_ts(atime),
@@ -3737,7 +3879,7 @@ mod tests {
         // `/alias/target`; VFS resolution must follow `link` first and return
         // `/real/dir/target`.
         let root_ctx = context_at(&vfs, "/", "/", 0);
-        let (_resolved, canonical) = vfs
+        let (_resolved, canonical, _loc) = vfs
             .lookup_using_with_canonical_path(
                 "/alias/link/../target",
                 ResolveFlags::empty(),
@@ -3749,7 +3891,7 @@ mod tests {
 
         // Relative exec lookup from /alias must also produce the true canonical path.
         let alias_ctx = context_at(&vfs, "/", "/alias", 0);
-        let (_resolved_rel, canonical_rel) = vfs
+        let (_resolved_rel, canonical_rel, _loc_rel) = vfs
             .lookup_using_with_canonical_path(
                 "link/../target",
                 ResolveFlags::empty(),
@@ -3758,5 +3900,197 @@ mod tests {
             )
             .unwrap();
         assert_eq!(canonical_rel.as_deref(), Some("/real/dir/target"));
+    }
+
+    #[test]
+    fn n4_proc_exe_stays_bound_across_replace_rename_and_unlink() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        vfs.create_trusted("/proc", FileMode::directory(0o555))
+            .unwrap();
+        vfs.mount_in_namespace(
+            &ROOT_MNT_NAMESPACE,
+            "/proc",
+            crate::procfs::ProcFs::try_new().expect("procfs"),
+        )
+        .unwrap();
+        vfs.create_trusted("/bin", FileMode::directory(0o755))
+            .unwrap();
+        vfs.create_trusted("/bin/app", FileMode::regular(0o755))
+            .unwrap()
+            .write_at(0, b"\x7fELF-ORIG")
+            .unwrap();
+
+        let root_ctx = context_at(&vfs, "/", "/", 0);
+        let mut staged = alloc::vec::Vec::new();
+        let (_setid, canon, handle) = vfs
+            .read_exec_using_sink("/bin/app", root_ctx, |chunk| {
+                staged.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(staged, b"\x7fELF-ORIG");
+        assert_eq!(canon.as_deref(), Some("/bin/app"));
+
+        // Bind a test PCB's `exe_path` to the pinned handle and mount it in PROCESS_TABLE.
+        let proc_arc = kernel_core::process::Process::try_new_pcb(
+            1,
+            0,
+            kernel_core::process::ProcessNameSnapshot::from_parts("app", ""),
+            10,
+        )
+        .unwrap();
+        let prepared = kernel_core::process::PreparedExePath::try_new(
+            canon.as_deref().unwrap_or(""),
+            Some(handle.clone() as Arc<dyn kernel_core::fs_context::FsExecFileHandle>),
+        )
+        .unwrap();
+        let _ = proc_arc.lock().commit_prepared_exe_path(Some(prepared));
+        let pid = {
+            let mut table = kernel_core::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).unwrap();
+            }
+            let slot = table.len();
+            table.try_push(Some(Arc::clone(&proc_arc))).unwrap();
+            {
+                let mut pcb = proc_arc.lock();
+                pcb.pid = slot;
+                pcb.tgid = slot;
+            }
+            slot
+        };
+        kernel_core::process::set_current_pid(Some(pid));
+        struct ProcCleanup(usize);
+        impl Drop for ProcCleanup {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(None);
+                let mut table = kernel_core::process::PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = ProcCleanup(pid);
+
+        // (1) Rename the running binary `/bin/app` -> `/bin/app2`:
+        //     readlink tracks the new name, and following `/proc/<pid>/exe` opens original bytes.
+        vfs.rename_trusted("/bin/app", "/bin/app2", false).unwrap();
+        let check_ctx = context_at(&vfs, "/", "/", 0);
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&handle, "/bin/app", &check_ctx)
+                .unwrap(),
+            "/bin/app2"
+        );
+        // Also rename ancestor directory `/bin` -> `/bin2`.
+        vfs.rename_trusted("/bin", "/bin2", false).unwrap();
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&handle, "/bin/app", &check_ctx)
+                .unwrap(),
+            "/bin2/app2"
+        );
+
+        // (2) Replace `/bin2/app2` with a brand-new binary (package upgrade):
+        //     following `/proc/<pid>/exe` MUST still resolve to the ORIGINAL executed inode,
+        //     NOT the replacement, and readlink reports ` (deleted)`.
+        vfs.create_trusted("/bin2/app2.new", FileMode::regular(0o755))
+            .unwrap()
+            .write_at(0, b"\x7fELF-REPL")
+            .unwrap();
+        vfs.rename_trusted("/bin2/app2.new", "/bin2/app2", false)
+            .unwrap();
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&handle, "/bin/app", &check_ctx)
+                .unwrap(),
+            "/bin2/app2 (deleted)"
+        );
+
+        let proc_exe_path = alloc::format!("/proc/{}/exe", pid);
+        let followed = vfs
+            .lookup_using(
+                &proc_exe_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &check_ctx,
+            )
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = followed.inode.read_at(0, &mut buf).unwrap();
+        assert_eq!(
+            &buf[..n],
+            b"\x7fELF-ORIG",
+            "following /proc/pid/exe after replacement must still open the original executed inode"
+        );
+    }
+
+    #[test]
+    fn n4_relative_exec_succeeds_in_deep_directory_beyond_4096_bytes() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+
+        // Build 24 nested 200-byte directories (total absolute path > 4800 B > 4096 B)
+        // via successive relative lookups from a sliding cwd handle.
+        let mut seg = String::new();
+        for _ in 0..200 {
+            seg.push('d');
+        }
+        let mut cwd_ctx = context_at(&vfs, "/", "/", 0);
+        for _ in 0..24 {
+            let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+            let dir_path = {
+                let topology = topology::write();
+                let view = table.view.read();
+                let parent = path::handle_path(&cwd_ctx.fs.cwd, &view).unwrap();
+                let mutation = topology.context(&cwd_ctx);
+                let child_inode = parent
+                    .mount
+                    .fs
+                    .create(&parent.inode, &seg, FileMode::directory(0o755), &mutation)
+                    .unwrap();
+                ResolvedPath {
+                    mount: parent.mount,
+                    inode: child_inode,
+                    epoch: view.epoch,
+                }
+            };
+            let next_cwd = dir_path.directory_handle().unwrap();
+            let next_fs = kernel_core::fs_context::FsContextState {
+                root: cwd_ctx.fs.root.clone(),
+                cwd: Some(next_cwd),
+                generation: cwd_ctx.fs.generation,
+            };
+            cwd_ctx = OperationContext::trusted(ROOT_MNT_NAMESPACE.clone(), next_fs);
+        }
+
+        // Create executable `./tool` inside the >4800-byte deep directory.
+        {
+            let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+            let topology = topology::write();
+            let view = table.view.read();
+            let parent = path::handle_path(&cwd_ctx.fs.cwd, &view).unwrap();
+            let mutation = topology.context(&cwd_ctx);
+            let tool = parent
+                .mount
+                .fs
+                .create(&parent.inode, "tool", FileMode::regular(0o755), &mutation)
+                .unwrap();
+            tool.write_at(0, b"\x7fELF-DEEP").unwrap();
+        }
+
+        // Relative exec lookup MUST succeed even though absolute path > 4096 B.
+        let mut bytes = alloc::vec::Vec::new();
+        let (_setid, canon, handle) = vfs
+            .read_exec_using_sink("./tool", cwd_ctx, |chunk| {
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            })
+            .expect("relative exec in >4096-byte deep directory must not fail with ENAMETOOLONG");
+        assert_eq!(bytes, b"\x7fELF-DEEP");
+        assert_eq!(canon, None);
+        let mut check = [0u8; 16];
+        let n = handle.target.inode.read_at(0, &mut check).unwrap();
+        assert_eq!(&check[..n], b"\x7fELF-DEEP");
     }
 }

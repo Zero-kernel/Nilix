@@ -204,6 +204,14 @@ const ZERO_INTENT_KIND_INDIRECT_DATA_FREE: u8 = 10;
 /// without altering file type, size, link count, flags, or block mappings. One home.
 const ZERO_INTENT_KIND_INODE_SETATTR: u8 = 20;
 
+/// N4: Single source of truth for inode file types accepted by both
+/// `Ext2Inode::setattr_mutation` and `validate_intent_inode_transition` so
+/// every committed `InodeSetAttr` journal record is guaranteed replayable.
+#[inline]
+const fn ext2_setattr_kind_supported(kind: u16) -> bool {
+    matches!(kind, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK)
+}
+
 /// N4: Encode POSIX signed 64-bit seconds into Ext2/Ext3's 32-bit signed on-disk
 /// timestamp (`i32::MIN..=i32::MAX`). Rejects out-of-range values instead of wrapping.
 #[inline]
@@ -10121,7 +10129,7 @@ impl Ext2Fs {
             } else {
                 old.uid == new.uid && old.gid == new.gid && old.osd2 == new.osd2
             };
-            if !matches!(kind, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK)
+            if !ext2_setattr_kind_supported(kind)
                 || (new.mode & EXT2_S_IFMT) != kind
                 || (!orphan && old.dtime != 0)
                 || old.dtime != new.dtime
@@ -17554,6 +17562,11 @@ impl Ext2Inode {
         let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
         let _inode_guard = self.write_lock.lock();
         let mut raw_guard = self.raw.write();
+        if !ext2_setattr_kind_supported(raw_guard.mode & EXT2_S_IFMT)
+            || (raw_guard.links_count != 0 && raw_guard.dtime != 0)
+        {
+            return Err(FsError::NotSupported);
+        }
         if raw_guard.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
             return Err(FsError::PermDenied);
         }
@@ -20914,5 +20927,30 @@ mod ext2_fastpath_tests {
         let remount_stat = remount_fs.load_inode(FILE_INO).unwrap().stat().unwrap();
         assert_eq!(remount_stat.size, 128);
         assert_eq!(remount_stat.mtime.sec, 1_650_000_000);
+
+        // 4) Special inodes (FIFO / device nodes) are rejected fail-closed by
+        //    setattr_mutation so no unreplayable journal record is ever committed,
+        //    and the volume remounts cleanly afterward.
+        let mut fifo_img = synthetic_4k_ext3_image();
+        let fifo_ino_off = 4 * BLK + (FILE_INO as usize - 1) * 128;
+        let fifo_mode: u16 = 0o010644; // S_IFIFO | 0644
+        fifo_img[fifo_ino_off..fifo_ino_off + 2].copy_from_slice(&fifo_mode.to_le_bytes());
+        let fifo_dev = Arc::try_new(CoalescingCrashDevice::new(fifo_img)).unwrap();
+        let fifo_fs = Ext2Fs::mount(fifo_dev.clone()).unwrap();
+        let fifo_inode = fifo_fs.load_inode(FILE_INO).unwrap();
+        let chmod_attr = crate::types::SetAttr {
+            mode: Some(0o600),
+            ..crate::types::SetAttr::default()
+        };
+        assert_eq!(
+            fifo_inode.setattr_mutation(&chmod_attr),
+            Err(FsError::NotSupported)
+        );
+        let after_fifo_snap = fifo_dev.durable_snapshot();
+        assert!(
+            Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(after_fifo_snap)).unwrap())
+                .is_ok(),
+            "volume must remount cleanly after rejected special-inode setattr"
+        );
     }
 }

@@ -1003,8 +1003,12 @@ pub(super) fn copy_user_cstring(ptr: *const u8) -> Result<Vec<u8>, SyscallError>
 /// V-2 fix: 使用 usercopy 容错拷贝机制读取指针数组，防止 TOCTOU 攻击。
 ///
 /// 用于 exec 的 argv 和 envp 参数
-pub(super) fn copy_user_str_array(
+/// N4: Copy a NULL-terminated userspace string pointer array while debiting a
+/// shared `total_bytes` budget (capped at `MAX_ARG_TOTAL` across `argv` + `envp`
+/// combined, including every NUL terminator).
+pub(super) fn copy_user_str_array_budgeted(
     list_ptr: *const *const u8,
+    total_bytes: &mut usize,
 ) -> Result<Vec<Vec<u8>>, SyscallError> {
     // NULL 指针表示空数组
     if list_ptr.is_null() {
@@ -1016,7 +1020,6 @@ pub(super) fn copy_user_str_array(
     // R160-2 FIX: Fallible allocation for argument list. The old infallible
     // push could panic under OOM with up to MAX_ARG_COUNT (256) entries.
     let mut items: Vec<Vec<u8>> = Vec::new();
-    let mut total = 0usize;
 
     for idx in 0..MAX_ARG_COUNT {
         let entry_addr = base.checked_add(idx * word).ok_or(SyscallError::EFAULT)?;
@@ -1031,10 +1034,14 @@ pub(super) fn copy_user_str_array(
         }
 
         let s = copy_user_cstring(entry)?;
-        total = total.checked_add(s.len() + 1).ok_or(SyscallError::E2BIG)?;
-        if total > MAX_ARG_TOTAL {
+        let next_total = total_bytes
+            .checked_add(s.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(SyscallError::E2BIG)?;
+        if next_total > MAX_ARG_TOTAL {
             return Err(SyscallError::E2BIG);
         }
+        *total_bytes = next_total;
 
         items.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
         items.push(s);

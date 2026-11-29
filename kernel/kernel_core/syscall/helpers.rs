@@ -1258,12 +1258,17 @@ pub type VfsStatCallback = fn(&str) -> Result<VfsStat, SyscallError>;
 /// CONTRACT: the caller MUST hold NO Process / PROCESS_TABLE / page-table / COW
 /// lock — this callback acquires those internally (LSM `from_current`, DAC euid).
 /// Absent (unregistered) => ENOSYS; it never panics.
-/// 参数: (path, max_bytes) -> (文件字节, 符号链接解析后的规范绝对路径) 或错误
-pub type VfsReadFileCallback =
-    fn(
-        &str,
-        usize,
-    ) -> Result<(crate::elf_loader::ExecImage, Option<alloc::string::String>), SyscallError>;
+/// N4: Result returned by `VfsReadFileCallback`: executable image bytes,
+/// optional initial symlink-resolved display path (`None` if >4096 bytes),
+/// and an opaque pinned VFS handle for `/proc/[pid]/exe`.
+pub struct ExecReadResult {
+    pub image: crate::elf_loader::ExecImage,
+    pub canonical_path: Option<alloc::string::String>,
+    pub file_handle: Option<alloc::sync::Arc<dyn crate::fs_context::FsExecFileHandle>>,
+}
+
+/// 参数: (path, max_bytes) -> `ExecReadResult` 或错误
+pub type VfsReadFileCallback = fn(&str, usize) -> Result<ExecReadResult, SyscallError>;
 
 /// VFS lseek 回调类型
 ///

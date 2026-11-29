@@ -6242,10 +6242,19 @@ impl PreparedProcessName {
 /// N4: Immutable heap-admitted `/proc/[pid]/exe` payload shared via `Arc` across
 /// `fork`/`clone` so process creation incurs zero heap allocation for `exe_path`.
 /// Field order: `path` drops before `_charge` so heap release precedes uncharge.
-#[derive(Debug)]
 pub struct ExePathEntry {
     path: String,
+    file: Option<Arc<dyn crate::fs_context::FsExecFileHandle>>,
     _charge: HeapCharge,
+}
+
+impl core::fmt::Debug for ExePathEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExePathEntry")
+            .field("path", &self.path)
+            .field("has_file", &self.file.is_some())
+            .finish()
+    }
 }
 
 impl ExePathEntry {
@@ -6253,15 +6262,23 @@ impl ExePathEntry {
     pub fn as_str(&self) -> &str {
         self.path.as_str()
     }
+
+    #[inline]
+    pub fn file_handle(&self) -> Option<&Arc<dyn crate::fs_context::FsExecFileHandle>> {
+        self.file.as_ref()
+    }
 }
 
-/// N4: Fallibly heap-admitted `/proc/[pid]/exe` path staged before exec PONR.
+/// N4: Fallibly heap-admitted `/proc/[pid]/exe` identity staged before exec PONR.
 pub struct PreparedExePath {
     entry: Arc<ExePathEntry>,
 }
 
 impl PreparedExePath {
-    pub fn try_new(raw: &str) -> Result<Self, ProcessCreateError> {
+    pub fn try_new(
+        raw: &str,
+        file: Option<Arc<dyn crate::fs_context::FsExecFileHandle>>,
+    ) -> Result<Self, ProcessCreateError> {
         let arc_bytes =
             mm::arc_charge_bytes::<ExePathEntry>().map_err(|_| ProcessCreateError::OutOfMemory)?;
         let str_est =
@@ -6288,6 +6305,7 @@ impl PreparedExePath {
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
         let entry = Arc::try_new(ExePathEntry {
             path,
+            file,
             _charge: charge,
         })
         .map_err(|_| ProcessCreateError::OutOfMemory)?;
@@ -6833,6 +6851,9 @@ pub fn init() {
     mm::register_boot_root(boot_phys);
     mm::heap_admission::register_cache_reclaim_callback(drain_all_recycled_pcbs);
     prepare_kernel_stack_region();
+    // N4: Pre-allocate the sentinel MmState once at boot so exiting vfork
+    // children detach their shared VM allocation-free at runtime.
+    let _ = detached_zombie_mm();
     klog_always!("  Process subsystem initialized (boot CR3 cached)");
 }
 
@@ -13598,7 +13619,9 @@ mod thread_group_tests {
                     Vec::new(),
                     Vec::new(),
                     b"/usr/bin/script".to_vec(),
-                    Some(PreparedExePath::try_new("/mnt/test/bin/busybox").expect("exe_path")),
+                    Some(
+                        PreparedExePath::try_new("/mnt/test/bin/busybox", None).expect("exe_path"),
+                    ),
                     state,
                     None,
                     0x7FFF_FFFF_E000,
@@ -15463,7 +15486,21 @@ pub(crate) fn commit_exec_memory_space_swap(
 /// and was reaped first), it retains `memory_space` and `mm` so `cleanup_zombie`
 /// performs the final cgroup uncharge and page-table release.
 pub(crate) fn detach_vfork_child_shared_vm(pid: ProcessId, process: &ProcessArc) -> bool {
-    let replacement_mm = detached_zombie_mm();
+    detach_vfork_child_shared_vm_with_replacement(pid, process, detached_zombie_mm())
+}
+
+fn detach_vfork_child_shared_vm_with_replacement(
+    pid: ProcessId,
+    process: &ProcessArc,
+    replacement_mm: Option<Arc<OwnerCpuMutex<MmState>>>,
+) -> bool {
+    // Fail closed without clearing `memory_space` if no replacement `MmState`
+    // is available: page-table ownership and `MmState` ownership must remain
+    // coupled so parent-first reaping preserves `keep_address_space == true`
+    // and the child's later cleanup owns both page-table and cgroup teardown.
+    let Some(replacement_mm) = replacement_mm else {
+        return false;
+    };
     let table = PROCESS_TABLE.lock();
     let ms = {
         let proc = process.lock();
@@ -15491,7 +15528,7 @@ pub(crate) fn detach_vfork_child_shared_vm(pid: ProcessId, process: &ProcessArc)
         }
         proc.memory_space = 0;
         proc.user_memory_space = 0;
-        replacement_mm.map(|mm| core::mem::replace(&mut proc.mm, mm))
+        core::mem::replace(&mut proc.mm, replacement_mm)
     };
     // Safe under `PROCESS_TABLE.lock()`: `still_shared == true` proves another
     // live/zombie task in `table` holds a strong reference to the shared `MmState`,
@@ -19108,10 +19145,19 @@ mod process_hotpath_tests {
         }
         let _cleanup = SlotCleanup(parent_slot, child_slot);
 
+        // (0) If replacement `MmState` allocation fails (`None`), detach MUST
+        // leave `memory_space` and `mm` coupled so parent-first reaping still
+        // observes `share_count == 2` (`keep_address_space == true`) and the
+        // child's subsequent reap owns both page-table and cgroup teardown.
+        assert!(!detach_vfork_child_shared_vm_with_replacement(
+            child_slot, &child, None
+        ));
+        assert_eq!(address_space_share_count(SHARED_AS), 2);
+        assert_eq!(Arc::strong_count(&shared_mm), 3);
+        assert_eq!(child.lock().memory_space, SHARED_AS);
+
         // (1) Exiting vfork child detaches shared memory_space + mm before
         // waking parent, while staying waitable with exit_code == Some(42).
-        assert_eq!(address_space_share_count(SHARED_AS), 2);
-        assert_eq!(Arc::strong_count(&shared_mm), 3); // parent + child + local
         assert!(detach_vfork_child_shared_vm(child_slot, &child));
         assert_eq!(address_space_share_count(SHARED_AS), 1);
         assert_eq!(Arc::strong_count(&shared_mm), 2); // parent + local only

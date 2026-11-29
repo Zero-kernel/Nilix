@@ -194,6 +194,7 @@ pub struct Vfs {
     mount_tables: RwLock<mm::AdmittedMap<NamespaceId, Arc<crate::path::NamespaceMountTable>>>,
     devfs: RwLock<Option<Arc<DevFs>>>,
     retirement: RwLock<Option<Arc<crate::topology::Retirement<crate::path::Mount>>>>,
+    exec_handles: RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
 }
 
 #[path = "operations.rs"]
@@ -548,7 +549,7 @@ fn vfs_lseek_callback(
 fn vfs_read_file_callback(
     path: &str,
     max: usize,
-) -> Result<(kernel_core::ExecImage, Option<alloc::string::String>), SyscallError> {
+) -> Result<kernel_core::syscall::ExecReadResult, SyscallError> {
     VFS.read_file_for_exec_image(path, max)
 }
 

@@ -318,6 +318,64 @@ impl FsDirectoryHandle for DirectoryHandle {
     }
 }
 
+/// N4: Pinned VFS identity for a process's executed binary (`/proc/[pid]/exe`).
+/// Keeps the exact `ResolvedPath` (`Mount` + `Inode`) alive across rename,
+/// replacement, and unlink, and tracks `(parent_dir, leaf_name)` updates on rename.
+pub(crate) struct ExecFileHandle {
+    pub target: ResolvedPath,
+    location: RwLock<Option<(ResolvedPath, String)>>,
+    _charge: HeapCharge,
+}
+
+impl ExecFileHandle {
+    pub(crate) fn try_new(
+        target: ResolvedPath,
+        location: Option<(ResolvedPath, String)>,
+    ) -> Result<Arc<Self>, FsError> {
+        let handle = Self {
+            target,
+            location: RwLock::new(location),
+            _charge: charge_arc::<Self>()?,
+        };
+        Arc::try_new(handle).map_err(|_| FsError::NoMem)
+    }
+
+    pub(crate) fn location(&self) -> Option<(ResolvedPath, String)> {
+        let guard = self.location.read();
+        let (parent, name) = guard.as_ref()?;
+        let name_copy = crate::types::try_dirent_name(name).ok()?;
+        Some((parent.clone(), name_copy))
+    }
+
+    pub(crate) fn matches_rename(
+        &self,
+        old_parent: &ResolvedPath,
+        old_name: &str,
+        moved_inode: &Arc<dyn Inode>,
+    ) -> bool {
+        if self.target.inode.fs_id() != moved_inode.fs_id()
+            || self.target.inode.ino() != moved_inode.ino()
+        {
+            return false;
+        }
+        let guard = self.location.read();
+        match guard.as_ref() {
+            Some((parent, name)) => parent.same(old_parent) && name == old_name,
+            None => false,
+        }
+    }
+
+    pub(crate) fn update_location(&self, new_parent: ResolvedPath, new_name: String) {
+        *self.location.write() = Some((new_parent, new_name));
+    }
+}
+
+impl kernel_core::fs_context::FsExecFileHandle for ExecFileHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 pub(crate) fn handle_path(
     handle: &Option<Arc<dyn FsDirectoryHandle>>,
     view: &MountView,
@@ -653,21 +711,26 @@ pub(crate) fn resolve(
         allow_missing,
         false,
     )
-    .map(|(res, _)| res)
+    .map(|(res, _, _)| res)
 }
 
-/// N4: Resolve `input` and render the canonical symlink-followed path from the
-/// resolved VFS parent directory + leaf name under the same held mount view.
+/// N4: Resolve `input` and return `(target, optional_display_path, optional_parent_leaf)`.
+///
+/// The display path is bounded to 4096 bytes; if a process reaches a deep
+/// directory (>4096-byte absolute spelling) via relative `chdir`, display-path
+/// rendering yields `None` without failing executable lookup, while still
+/// returning the exact pinned `(target, parent_leaf)` object identity.
+#[allow(clippy::type_complexity)]
 pub(crate) fn resolve_with_canonical_path(
     context: &OperationContext,
     view: &MountView,
     input: &str,
     flags: ResolveFlags,
     final_link: FinalLink,
-) -> Result<(ResolvedPath, Option<String>), FsError> {
-    let (res, canonical) =
+) -> Result<(ResolvedPath, Option<String>, Option<(ResolvedPath, String)>), FsError> {
+    let (res, canonical, location) =
         resolve_at_inner(context, view, None, input, flags, final_link, false, true)?;
-    Ok((res.found()?, canonical))
+    Ok((res.found()?, canonical, location))
 }
 
 /// N2.3: General path resolution starting either from `cwd` (`base == None`,
@@ -691,10 +754,10 @@ pub(crate) fn resolve_at(
         allow_missing,
         false,
     )
-    .map(|(res, _)| res)
+    .map(|(res, _, _)| res)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn resolve_at_inner(
     context: &OperationContext,
     view: &MountView,
@@ -704,7 +767,7 @@ fn resolve_at_inner(
     final_link: FinalLink,
     allow_missing: bool,
     want_canonical: bool,
-) -> Result<(Resolution, Option<String>), FsError> {
+) -> Result<(Resolution, Option<String>, Option<(ResolvedPath, String)>), FsError> {
     validate_path(input)?;
     if flags.bits() & !0x3f != 0 || (flags.beneath() && flags.in_root()) {
         return Err(FsError::Invalid);
@@ -763,13 +826,13 @@ fn resolve_at_inner(
                 if let Some((ref parent_dir, ref leaf)) = last_step {
                     match render_entry(parent_dir, leaf, &root, view) {
                         Ok(path) => Some(path),
-                        Err(FsError::NotFound) => None,
+                        Err(FsError::NotFound | FsError::NameTooLong) => None,
                         Err(err) => return Err(err),
                     }
                 } else if current.inode.is_dir() {
                     match render_directory(&current, &root, view) {
                         Ok(path) => Some(path),
-                        Err(FsError::NotFound) => None,
+                        Err(FsError::NotFound | FsError::NameTooLong) => None,
                         Err(err) => return Err(err),
                     }
                 } else {
@@ -778,7 +841,8 @@ fn resolve_at_inner(
             } else {
                 None
             };
-            return Ok((Resolution::Found(current), canonical));
+            let location = if want_canonical { last_step } else { None };
+            return Ok((Resolution::Found(current), canonical, location));
         }
         let end = pending[cursor..]
             .find('/')
@@ -837,6 +901,7 @@ fn resolve_at_inner(
                         name: crate::types::try_dirent_name(component)?,
                     },
                     None,
+                    None,
                 ));
             }
             Err(error) => return Err(error),
@@ -864,13 +929,18 @@ fn resolve_at_inner(
                         let canonical = if want_canonical {
                             match render_entry(&current, component, &root, view) {
                                 Ok(path) => Some(path),
-                                Err(FsError::NotFound) => None,
+                                Err(FsError::NotFound | FsError::NameTooLong) => None,
                                 Err(err) => return Err(err),
                             }
                         } else {
                             None
                         };
-                        return Ok((Resolution::Found(next), canonical));
+                        let location = if want_canonical {
+                            Some((current.clone(), crate::types::try_dirent_name(component)?))
+                        } else {
+                            None
+                        };
+                        return Ok((Resolution::Found(next), canonical, location));
                     }
                     FinalLink::Reject => return Err(FsError::SymlinkLoop),
                     FinalLink::Follow => {}
@@ -879,6 +949,27 @@ fn resolve_at_inner(
             symlinks += 1;
             if symlinks > 40 {
                 return Err(FsError::SymlinkLoop);
+            }
+            // N4: Follow `/proc/[pid]/exe` as a Linux magiclink directly to the
+            // process's pinned executed file object rather than re-walking its
+            // stored pathname, so replacing/renaming/unlinking the path never
+            // redirects `open("/proc/pid/exe")` to a different binary.
+            if let Some(proc_exe) = next
+                .inode
+                .as_any()
+                .downcast_ref::<crate::procfs::ProcPidExeInode>()
+            {
+                if flags.beneath() {
+                    return Err(FsError::CrossDev);
+                }
+                let magic_target = proc_exe.resolve_target()?;
+                if flags.no_xdev() && magic_target.mount.id != boundary.mount.id {
+                    return Err(FsError::CrossDev);
+                }
+                current = view.canonical(&magic_target)?;
+                last_step = None;
+                cursor = end;
+                continue;
             }
             let stat = next.inode.stat()?;
             if stat.size > 4096 {
