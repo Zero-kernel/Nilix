@@ -81,7 +81,33 @@ pub mod sha256 {
             } else {
                 false
             };
-            sse_ok && sha_ok
+            if !(sse_ok && sha_ok) {
+                return false;
+            }
+            // On bare metal, verify boot-permanent CR0.EM == 0 and CR4.OSFXSR == 1
+            // once per CPU before publishing SHA-NI availability so the hot path
+            // never needs redundant CR4 reads inside AUDIT_RING.lock().
+            #[cfg(target_os = "none")]
+            {
+                let cr0: u64;
+                let cr4: u64;
+                unsafe {
+                    core::arch::asm!(
+                        "mov {}, cr0",
+                        out(reg) cr0,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                    core::arch::asm!(
+                        "mov {}, cr4",
+                        out(reg) cr4,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                if (cr0 & (1 << 2)) != 0 || (cr4 & (1 << 9)) == 0 {
+                    return false;
+                }
+            }
+            true
         }
 
         /// Record the executing CPU's SHA-NI capability into the SMP feature
@@ -141,20 +167,49 @@ pub mod sha256 {
             }
         }
 
+        /// Caller-owned scratch buffer for SHA-NI XMM/chaining state saves.
+        ///
+        /// Holding this on the caller's stack lets `audit::emit()` release
+        /// `AUDIT_RING.lock()` BEFORE executing the 160-byte R94-10 volatile
+        /// scrub, trimming the global spinlock critical section without
+        /// weakening stack scrubbing.
+        #[repr(C, align(16))]
+        pub struct ShaNiScratch {
+            xmm_save: [u128; 8],
+            state_save: [u128; 2],
+        }
+
+        impl ShaNiScratch {
+            #[inline(always)]
+            pub const fn uninit() -> core::mem::MaybeUninit<Self> {
+                core::mem::MaybeUninit::uninit()
+            }
+
+            /// R94-10: volatile-scrub saved XMM and SHA chaining buffers.
+            #[inline]
+            pub fn scrub(slot: &mut core::mem::MaybeUninit<Self>) {
+                let p = slot.as_mut_ptr().cast::<u64>();
+                for i in 0..(core::mem::size_of::<Self>() / 8) {
+                    // SAFETY: `p` points to `size_of::<ShaNiScratch>()` bytes
+                    // aligned to 16 bytes (multiple of 8).
+                    unsafe { core::ptr::write_volatile(p.add(i), 0) };
+                }
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
         /// Try to compute fused HMAC-SHA256 over caller-padded 64-byte blocks
         /// using x86-64 SHA-NI (`sha256rnds2` / `sha256msg1` / `sha256msg2`).
         ///
-        /// On bare metal (`target_os = "none"`):
-        /// - Returns `None` if interrupts are enabled (`RFLAGS.IF == 1`) so an
-        ///   IRQ can never preempt mid-XMM execution.
-        /// - Saves/clears/restores `CR0.TS` if Lazy-FPU armed it.
-        /// - Saves and restores `xmm0..xmm7` across the asm block and
-        ///   volatile-scrubs all stack working slots before returning (R94-10).
+        /// Caller MUST invoke [`ShaNiScratch::scrub`] on `scratch` whenever this
+        /// function returns `Some(_)`.
         #[inline(never)]
-        pub(super) fn try_hmac_from_midstates_padded(
+        pub(super) fn try_hmac_from_midstates_padded_with_scratch(
             ipad_state: &[u32; 8],
             opad_state: &[u32; 8],
             padded_blocks: &[u8],
+            scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
+            irqs_known_disabled: bool,
         ) -> Option<[u8; 32]> {
             if !is_available() || padded_blocks.is_empty() || padded_blocks.len() % 64 != 0 {
                 return None;
@@ -162,38 +217,50 @@ pub mod sha256 {
 
             #[cfg(target_os = "none")]
             let cr0_saved: u64 = {
-                let rflags: u64;
-                // SAFETY: Reading RFLAGS has no side effects.
-                unsafe {
-                    core::arch::asm!(
-                        "pushfq",
-                        "pop {}",
-                        out(reg) rflags,
-                        options(nomem, preserves_flags),
-                    );
-                }
-                // Only run kernel XMM/SHA-NI with interrupts disabled (e.g. under AUDIT_RING.lock()).
-                if (rflags & (1 << 9)) != 0 {
-                    return None;
+                if !irqs_known_disabled {
+                    let rflags: u64;
+                    // SAFETY: Reading RFLAGS has no side effects.
+                    unsafe {
+                        core::arch::asm!(
+                            "pushfq",
+                            "pop {}",
+                            out(reg) rflags,
+                            options(nomem, preserves_flags),
+                        );
+                    }
+                    // Only run kernel XMM/SHA-NI with interrupts disabled.
+                    if (rflags & (1 << 9)) != 0 {
+                        return None;
+                    }
+                } else {
+                    #[cfg(debug_assertions)]
+                    {
+                        let rflags: u64;
+                        unsafe {
+                            core::arch::asm!(
+                                "pushfq",
+                                "pop {}",
+                                out(reg) rflags,
+                                options(nomem, preserves_flags),
+                            );
+                        }
+                        debug_assert!(
+                            (rflags & (1 << 9)) == 0,
+                            "irqs_known_disabled=true requires RFLAGS.IF == 0"
+                        );
+                    }
                 }
                 let cr0: u64;
-                let cr4: u64;
-                // SAFETY: Ring-0 CR0/CR4 reads; verify SSE/FXSR is active
-                // (CR0.EM == 0, CR4.OSFXSR == 1) before clearing CR0.TS or
-                // executing XMM/SHA-NI instructions.
+                // SAFETY: Ring-0 CR0 read; `CR0.EM == 0 && CR4.OSFXSR == 1` were
+                // verified on BSP and every admitted AP before publishing SHA-NI.
                 unsafe {
                     core::arch::asm!(
                         "mov {}, cr0",
                         out(reg) cr0,
                         options(nomem, nostack, preserves_flags),
                     );
-                    core::arch::asm!(
-                        "mov {}, cr4",
-                        out(reg) cr4,
-                        options(nomem, nostack, preserves_flags),
-                    );
                 }
-                if (cr0 & (1 << 2)) != 0 || (cr4 & (1 << 9)) == 0 {
+                if (cr0 & (1 << 2)) != 0 {
                     return None;
                 }
                 if (cr0 & (1 << 3)) != 0 {
@@ -204,23 +271,15 @@ pub mod sha256 {
                 }
                 cr0
             };
+            #[cfg(not(target_os = "none"))]
+            let _ = irqs_known_disabled;
 
-            #[repr(C, align(16))]
-            struct Scratch {
-                xmm_save: [u128; 8],
-                state_save: [u128; 2],
-            }
-
-            let mut scratch = Scratch {
-                xmm_save: [0u128; 8],
-                state_save: [0u128; 2],
-            };
             let mut out = [0u8; 32];
             let block_count = padded_blocks.len() / 64;
 
             // SAFETY:
-            // - CPUID verified FXSR + SSE2 + SSSE3 + SSE4.1 + SHA-NI.
-            // - On bare metal, IF=0 and CR0.TS=0 (CR4.OSFXSR enabled at boot).
+            // - CPUID verified FXSR + SSE2 + SSSE3 + SSE4.1 + SHA-NI (and CR0.EM=0 / CR4.OSFXSR=1).
+            // - On bare metal, IF=0 and CR0.TS=0.
             // - `xmm0..xmm7` are saved into `scratch.xmm_save` before any XMM
             //   modification and restored verbatim before exiting the asm block.
             // - All input/output pointers are valid for their exact accessed sizes.
@@ -498,7 +557,7 @@ pub mod sha256 {
                     in("rsi") opad_state.as_ptr(),
                     inout("rdx") padded_blocks.as_ptr() => _,
                     inout("rcx") block_count => _,
-                    in("r8") (&mut scratch as *mut Scratch),
+                    in("r8") scratch.as_mut_ptr(),
                     in("r9") K_ALIGNED.0.as_ptr(),
                     in("r10") BSWAP_32_MASK.0.as_ptr(),
                     in("r11") OUTER_HMAC_TAIL.0.as_ptr(),
@@ -520,15 +579,28 @@ pub mod sha256 {
                 }
             }
 
-            // R94-10: volatile-scrub saved XMM and SHA chaining buffers.
-            let p = (&mut scratch as *mut Scratch).cast::<u64>();
-            for i in 0..(core::mem::size_of::<Scratch>() / 8) {
-                unsafe { core::ptr::write_volatile(p.add(i), 0) };
-            }
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-
             Some(out)
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub use sha_ni::ShaNiScratch;
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[repr(C, align(16))]
+    pub struct ShaNiScratch {
+        _unused: [u8; 16],
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    impl ShaNiScratch {
+        #[inline(always)]
+        pub const fn uninit() -> core::mem::MaybeUninit<Self> {
+            core::mem::MaybeUninit::uninit()
+        }
+
+        #[inline(always)]
+        pub fn scrub(_slot: &mut core::mem::MaybeUninit<Self>) {}
     }
 
     /// Record the executing CPU's SHA-NI capability into the SMP feature
@@ -775,12 +847,47 @@ pub mod sha256 {
             opad_state: &[u32; 8],
             padded_blocks: &[u8],
         ) -> [u8; 32] {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(out) =
-                sha_ni::try_hmac_from_midstates_padded(ipad_state, opad_state, padded_blocks)
-            {
-                return out;
+            let mut scratch = ShaNiScratch::uninit();
+            let (out, used_sha_ni) = Self::hmac_from_midstates_padded_with_scratch(
+                ipad_state,
+                opad_state,
+                padded_blocks,
+                &mut scratch,
+                false,
+            );
+            if used_sha_ni {
+                ShaNiScratch::scrub(&mut scratch);
             }
+            out
+        }
+
+        /// Variant of [`Self::hmac_from_midstates_padded`] using a caller-owned
+        /// [`ShaNiScratch`] slot so lock-holding callers can release their lock
+        /// before running [`ShaNiScratch::scrub`] (R94-10).
+        ///
+        /// Returns `(digest, used_sha_ni)`. When `used_sha_ni` is `true`, the
+        /// caller MUST invoke [`ShaNiScratch::scrub`] on `scratch` before
+        /// returning.
+        #[inline]
+        pub fn hmac_from_midstates_padded_with_scratch(
+            ipad_state: &[u32; 8],
+            opad_state: &[u32; 8],
+            padded_blocks: &[u8],
+            scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
+            irqs_known_disabled: bool,
+        ) -> ([u8; 32], bool) {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(out) = sha_ni::try_hmac_from_midstates_padded_with_scratch(
+                ipad_state,
+                opad_state,
+                padded_blocks,
+                scratch,
+                irqs_known_disabled,
+            ) {
+                return (out, true);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (scratch, irqs_known_disabled);
 
             #[repr(align(8))]
             struct AlignedState([u32; 8]);
@@ -800,7 +907,7 @@ pub mod sha256 {
 
             let out = Self::finish_hmac_outer(opad_state, &mut inner_state.0, &mut w.0);
             scrub_crypto_stack();
-            out
+            (out, false)
         }
 
         /// Compute outer HMAC-SHA256 compression directly from `inner_state`

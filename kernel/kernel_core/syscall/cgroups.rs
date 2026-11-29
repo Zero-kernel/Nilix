@@ -757,10 +757,10 @@ pub(super) fn cgroup_stats_collect_and_copy(
 
     // P1-3: Stats access should respect delegation boundaries.
     // R133-1 FIX: Use host-mapped root check for cgroup governance gate.
-    let auth =
-        crate::process::current_cgroup_governance_auth_with_proc(cap::CapRights::ADMIN, entry_proc)
+    let authorized =
+        crate::process::current_has_cgroup_governance_with_proc(cap::CapRights::ADMIN, entry_proc)
             .ok_or(SyscallError::ESRCH)?;
-    if !auth.is_host_root && !auth.has_cap_rights && !is_cgroup_delegated_to_caller(cgroup_id) {
+    if !authorized && !is_cgroup_delegated_to_caller(cgroup_id) {
         return Err(SyscallError::EPERM);
     }
 

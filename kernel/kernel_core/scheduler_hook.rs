@@ -90,7 +90,7 @@ pub fn register_kernel_gs_assert(f: fn()) {
 }
 
 #[inline]
-fn assert_kernel_entry_state() {
+pub fn assert_kernel_entry_state() {
     if let Some(f) = KERNEL_GS_ASSERT.get().copied() {
         f();
     }
@@ -224,6 +224,9 @@ fn drain_requested_soft_progress_inner(check_gs: bool) {
     // Fast path: skip `try_enter_soft_progress()` atomic RMW when nothing is pending.
     if !IRQ_SOFT_PROGRESS_PENDING.load(Ordering::Acquire) {
         return;
+    }
+    if !check_gs {
+        assert_kernel_entry_state();
     }
 
     // RF187-5 FIX: IRQ return enables IF before reaching this shared drain,
@@ -391,13 +394,12 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     if !process_deferred_work_ready() {
         return;
     }
-    // P1-A D1-ARC-ENTRY-STATE: process-context schedule must run with kernel GS.
-    assert_kernel_entry_state();
 
     // Share the same level-triggered handoff as the CPL3 IRQ-return soft
     // progress point. The swap happens before snapshot/invocation, so a racing
     // producer remains armed for the next safe point. (`assert_kernel_entry_state`
-    // already ran immediately above.)
+    // is enforced when soft-progress work is pending and before any scheduler
+    // context switch inside `Scheduler::reschedule_now`.)
     drain_requested_soft_progress_inner(false);
 
     // R65-6 FIX: Drain deferred TCP timer work before scheduling check

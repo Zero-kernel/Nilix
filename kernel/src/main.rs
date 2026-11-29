@@ -1028,12 +1028,25 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 return false;
             }
             audit::record_cpu_sha_ni_support();
+            let pcide = x86_64::registers::control::Cr4::read()
+                .contains(x86_64::registers::control::Cr4Flags::PCID);
+            if !mm::tlb_shootdown::record_cpu_kpti_pcid_support(pcide)
+                && mm::tlb_shootdown::kpti_pcid_active()
+            {
+                // Late/timed-out AP arrived after BSP finalized fixed 2-PCID KPTI
+                // without local PCID+INVPCID support: refuse admission and halt.
+                return false;
+            }
             true
         }
         audit::record_cpu_sha_ni_support();
+        let bsp_pcide = x86_64::registers::control::Cr4::read()
+            .contains(x86_64::registers::control::Cr4Flags::PCID);
+        let _ = mm::tlb_shootdown::record_cpu_kpti_pcid_support(bsp_pcide);
         arch::register_ap_security_init(ap_security_and_crypto_init);
         let num_cpus = arch::start_aps();
         let _ = audit::finalize_boot_sha_ni();
+        let _ = mm::tlb_shootdown::finalize_boot_kpti_pcid();
         if num_cpus > 1 {
             klog_always!("      ✓ SMP enabled: {} CPU(s) online", num_cpus);
         } else {

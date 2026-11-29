@@ -702,6 +702,33 @@ impl ProcessCtx {
         })
     }
 
+    /// Build a `ProcessCtx` from a freshly-read credential guard at a syscall's
+    /// authorization boundary, preserving the `TD-LSM-1` missing-subject
+    /// injection arm under `feature = "syscall_test"`.
+    #[inline]
+    pub fn from_fresh_credentials(
+        pid: ProcessId,
+        tgid: ProcessId,
+        uid: u32,
+        gid: u32,
+        euid: u32,
+        egid: u32,
+    ) -> Option<Self> {
+        #[cfg(feature = "syscall_test")]
+        if syscall_test::take_lost_subject(pid) {
+            return None;
+        }
+        Some(Self {
+            pid,
+            tgid,
+            uid,
+            gid,
+            euid,
+            egid,
+            cap: None,
+        })
+    }
+
     /// R192-5 FIX: the subject for a MAC check that may also run in kernel
     /// context. `Ok(None)` means no current task (a kernel thread or early
     /// boot), which is not a MAC subject. `Err(MissingSubject)` means a task is

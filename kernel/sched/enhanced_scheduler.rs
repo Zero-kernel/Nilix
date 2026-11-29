@@ -3908,6 +3908,10 @@ impl Scheduler {
             return;
         }
 
+        // P1-A D1-ARC-ENTRY-STATE: enforce exact-slot kernel GS before entering
+        // the IRQ-disabled scheduler switch path.
+        kernel_core::scheduler_hook::assert_kernel_entry_state();
+
         interrupts::without_interrupts(|| {
             if !drain_tick_debt_before_switch() || !finish_pending_prev() {
                 current_cpu().set_need_resched();

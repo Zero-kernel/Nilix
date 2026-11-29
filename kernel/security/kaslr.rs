@@ -1005,14 +1005,7 @@ pub fn return_to_user_mode() {
 /// page table hierarchies.
 #[inline]
 pub fn invalidate_page(addr: u64) {
-    // Use invlpg instruction
-    unsafe {
-        core::arch::asm!(
-            "invlpg [{}]",
-            in(reg) addr,
-            options(nostack, preserves_flags)
-        );
-    }
+    mm::tlb_shootdown::flush_page_local(x86_64::VirtAddr::new(addr));
 }
 
 /// Perform a full TLB flush
@@ -1021,12 +1014,7 @@ pub fn invalidate_page(addr: u64) {
 /// May use PCID-aware flush if supported.
 #[inline]
 pub fn flush_tlb() {
-    // Reload CR3 to flush TLB
-    unsafe {
-        let cr3: u64;
-        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
-        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
-    }
+    mm::tlb_shootdown::flush_all_local();
 }
 
 // ============================================================================
@@ -1254,8 +1242,12 @@ pub fn allocate_pcid() -> Option<u16> {
     let mut bitmap = PCID_BITMAP.lock();
 
     // Search for first free PCID (bit not set)
-    // Start from MIN_PCID to skip reserved PCID 0
+    // Start from MIN_PCID to skip reserved PCID 0 (and skip fixed KPTI PCIDs when active)
+    let kpti_pcid = mm::tlb_shootdown::kpti_pcid_active();
     for pcid in MIN_PCID..=MAX_PCID {
+        if kpti_pcid && mm::tlb_shootdown::is_kpti_reserved_pcid(pcid) {
+            continue;
+        }
         let (idx, mask) = pcid_index_and_mask(pcid);
         if bitmap[idx] & mask == 0 {
             // Mark as allocated
@@ -1294,8 +1286,11 @@ pub fn allocate_pcid() -> Option<u16> {
 /// }
 /// ```
 pub fn free_pcid(pcid: u16) {
-    // Validate PCID range (0 is reserved, >4095 is invalid)
-    if pcid < MIN_PCID || pcid > MAX_PCID {
+    // Validate PCID range (0 is reserved, >4095 is invalid, KPTI reserved PCIDs cannot be freed)
+    if pcid < MIN_PCID
+        || pcid > MAX_PCID
+        || (mm::tlb_shootdown::kpti_pcid_active() && mm::tlb_shootdown::is_kpti_reserved_pcid(pcid))
+    {
         return;
     }
 

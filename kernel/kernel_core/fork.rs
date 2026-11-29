@@ -2154,7 +2154,7 @@ pub unsafe fn handle_shared_page_fault(pid: ProcessId, fault_addr: usize) -> Sha
                     && flags.contains(PageTableFlags::WRITABLE) == (region.prot & 2 != 0)
                     && flags.contains(PageTableFlags::NO_EXECUTE) == (region.prot & 4 == 0);
                 if matches {
-                    x86_64::instructions::tlb::flush(virt);
+                    mm::tlb_shootdown::flush_page_local(virt);
                     return SharedFaultResult::Handled;
                 }
                 return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
@@ -2443,7 +2443,7 @@ pub unsafe fn handle_private_anon_page_fault(
                 || existing_flags.contains(cow_flag());
             let exec_ok = !is_exec || !existing_flags.contains(PageTableFlags::NO_EXECUTE);
             if present_user && write_ok && exec_ok {
-                x86_64::instructions::tlb::flush(virt);
+                mm::tlb_shootdown::flush_page_local(virt);
                 return SharedFaultResult::Handled;
             }
             return SharedFaultResult::NotShared;
