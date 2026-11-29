@@ -1840,7 +1840,8 @@ impl PageTableManager {
                     MapToError::ParentEntryHugePage => MapError::ParentEntryHugePage,
                     MapToError::PageAlreadyMapped(_) => MapError::PageAlreadyMapped,
                 })?
-                .flush();
+                .ignore();
+            crate::tlb_shootdown::flush_page_local(page.start_address());
         }
 
         Ok(())
@@ -2258,7 +2259,8 @@ impl PageTableManager {
             X64UnmapError::InvalidFrameAddress(_) => UnmapError::InvalidFrameAddress,
         })?;
 
-        flush.flush();
+        flush.ignore();
+        crate::tlb_shootdown::flush_page_local(page.start_address());
         Ok(frame)
     }
 
@@ -2850,7 +2852,8 @@ impl PageTableManager {
                     FlagUpdateError::PageNotMapped => UpdateFlagsError::PageNotMapped,
                     FlagUpdateError::ParentEntryHugePage => UpdateFlagsError::ParentEntryHugePage,
                 })?
-                .flush();
+                .ignore();
+            crate::tlb_shootdown::flush_page_local(page.start_address());
         }
 
         Ok(())

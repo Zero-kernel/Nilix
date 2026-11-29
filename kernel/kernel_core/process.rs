@@ -10762,27 +10762,49 @@ pub fn current_cgroup_governance_auth_with_proc(
     cached_proc: Option<&ProcessArc>,
 ) -> Option<CgroupGovernanceAuth> {
     let pid = current_pid()?;
-    let (ns_euid, ns_egid, has_cap_rights, user_ns) = if let Some(proc_arc) = cached_proc {
-        let proc = proc_arc.lock();
-        let creds = proc.credentials.try_read()?;
-        let ns_euid = creds.euid;
-        let ns_egid = creds.egid;
-        drop(creds);
-        let has_cap_rights = proc.cap_table.has_rights(rights);
-        let user_ns = proc.user_ns.clone();
-        (ns_euid, ns_egid, has_cap_rights, user_ns)
-    } else {
-        let table = PROCESS_TABLE.read();
-        let proc = table.get(pid)?.as_ref()?.lock();
-        let creds = proc.credentials.try_read()?;
-        let ns_euid = creds.euid;
-        let ns_egid = creds.egid;
-        drop(creds);
-        let has_cap_rights = proc.cap_table.has_rights(rights);
-        let user_ns = proc.user_ns.clone();
-        (ns_euid, ns_egid, has_cap_rights, user_ns)
+    let (ns_euid, ns_egid, has_cap_rights, root_host_euid, non_root_user_ns) =
+        if let Some(proc_arc) = cached_proc {
+            let proc = proc_arc.lock();
+            let creds = proc.credentials.try_read()?;
+            let ns_euid = creds.euid;
+            let ns_egid = creds.egid;
+            drop(creds);
+            let has_cap_rights = proc.cap_table.has_rights(rights);
+            if proc.user_ns.is_root() {
+                (ns_euid, ns_egid, has_cap_rights, Some(ns_euid), None)
+            } else {
+                (
+                    ns_euid,
+                    ns_egid,
+                    has_cap_rights,
+                    None,
+                    Some(proc.user_ns.clone()),
+                )
+            }
+        } else {
+            let table = PROCESS_TABLE.read();
+            let proc = table.get(pid)?.as_ref()?.lock();
+            let creds = proc.credentials.try_read()?;
+            let ns_euid = creds.euid;
+            let ns_egid = creds.egid;
+            drop(creds);
+            let has_cap_rights = proc.cap_table.has_rights(rights);
+            if proc.user_ns.is_root() {
+                (ns_euid, ns_egid, has_cap_rights, Some(ns_euid), None)
+            } else {
+                (
+                    ns_euid,
+                    ns_egid,
+                    has_cap_rights,
+                    None,
+                    Some(proc.user_ns.clone()),
+                )
+            }
+        };
+    let host_euid = match non_root_user_ns {
+        Some(user_ns) => user_ns.map_uid_from_ns(ns_euid),
+        None => root_host_euid,
     };
-    let host_euid = user_ns.map_uid_from_ns(ns_euid);
     let is_host_root = host_euid == Some(0);
     Some(CgroupGovernanceAuth {
         pid,
@@ -10792,6 +10814,48 @@ pub fn current_cgroup_governance_auth_with_proc(
         is_host_root,
         has_cap_rights,
     })
+}
+
+/// Fast cgroup read-governance check: returns `Some(true)` iff caller is host
+/// root OR holds `rights`, avoiding `user_ns` `Arc::clone()` in the root
+/// namespace and skipping `cap_table.has_rights()` scan when already host root.
+pub fn current_has_cgroup_governance_with_proc(
+    rights: cap::CapRights,
+    cached_proc: Option<&ProcessArc>,
+) -> Option<bool> {
+    let pid = current_pid()?;
+    let (ns_euid, fast_allowed, non_root_user_ns) = if let Some(proc_arc) = cached_proc {
+        let proc = proc_arc.lock();
+        let creds = proc.credentials.try_read()?;
+        let ns_euid = creds.euid;
+        drop(creds);
+        if proc.user_ns.is_root() {
+            let allowed = ns_euid == 0 || proc.cap_table.has_rights(rights);
+            (ns_euid, allowed, None)
+        } else if proc.cap_table.has_rights(rights) {
+            (ns_euid, true, None)
+        } else {
+            (ns_euid, false, Some(proc.user_ns.clone()))
+        }
+    } else {
+        let table = PROCESS_TABLE.read();
+        let proc = table.get(pid)?.as_ref()?.lock();
+        let creds = proc.credentials.try_read()?;
+        let ns_euid = creds.euid;
+        drop(creds);
+        if proc.user_ns.is_root() {
+            let allowed = ns_euid == 0 || proc.cap_table.has_rights(rights);
+            (ns_euid, allowed, None)
+        } else if proc.cap_table.has_rights(rights) {
+            (ns_euid, true, None)
+        } else {
+            (ns_euid, false, Some(proc.user_ns.clone()))
+        }
+    };
+    if fast_allowed {
+        return Some(true);
+    }
+    Some(non_root_user_ns.and_then(|ns| ns.map_uid_from_ns(ns_euid)) == Some(0))
 }
 
 /// 获取当前进程的有效组ID
@@ -11339,7 +11403,9 @@ fn lookup_user_memory_space(kernel_memory_space: usize) -> usize {
 /// - 内核代码和数据在新旧页表中都有正确映射
 pub fn activate_memory_space(memory_space: usize, user_memory_space: Option<usize>) {
     let (boot_frame, boot_flags) = *BOOT_CR3;
-    let (current_frame, _) = Cr3::read();
+    let kpti_pcid = mm::tlb_shootdown::kpti_pcid_active();
+    let (current_frame, current_raw) = Cr3::read_raw();
+    let current_pcid = (current_raw & 0x0FFF) as u16;
 
     let (target_frame, target_flags) = if memory_space == 0 {
         // 使用引导页表（内核进程或尚未分配独立页表的进程）
@@ -11353,8 +11419,16 @@ pub fn activate_memory_space(memory_space: usize, user_memory_space: Option<usiz
     };
 
     let target_cr3_phys = target_frame.start_address().as_u64();
-    let need_cr3_switch = target_frame != current_frame;
-    // Update KPTI state when: (a) CR3 is changing, or (b) caller explicitly
+    let user_cr3 = user_memory_space.unwrap_or(0);
+    let use_kpti_pcid = kpti_pcid && user_cr3 != 0 && (user_cr3 as u64) != target_cr3_phys;
+    let desired_pcid = if use_kpti_pcid {
+        mm::tlb_shootdown::KPTI_PCID_KERNEL
+    } else {
+        0
+    };
+    let need_cr3_switch =
+        target_frame != current_frame || (kpti_pcid && current_pcid != desired_pcid);
+    // Update KPTI state when: (a) CR3/PCID is changing, or (b) caller explicitly
     // provides a user_memory_space (e.g., sys_exec re-sync after Phase 4).
     let should_update_kpti = need_cr3_switch || user_memory_space.is_some();
 
@@ -11375,19 +11449,51 @@ pub fn activate_memory_space(memory_space: usize, user_memory_space: Option<usiz
     // interrupt-disabled section so no Ring-0 IRQ/fault can observe a torn pair.
     let need_track_publish = mm::tlb_shootdown::current_cpu_cr3() != target_cr3_phys;
     if need_cr3_switch || need_track_publish || should_update_kpti {
-        let user_cr3 = user_memory_space.unwrap_or(0);
-
         x86_64::instructions::interrupts::without_interrupts(|| {
-            let need_switch_or_track = Cr3::read().0 != target_frame
+            let (cur_frame, cur_raw) = Cr3::read_raw();
+            let cur_pcid = (cur_raw & 0x0FFF) as u16;
+            let need_switch_or_track = cur_frame != target_frame
+                || (kpti_pcid && cur_pcid != desired_pcid)
                 || mm::tlb_shootdown::current_cpu_cr3() != target_cr3_phys;
             if need_switch_or_track {
                 mm::tlb_shootdown::track_cr3_switch(target_cr3_phys);
-                unsafe { Cr3::write(target_frame, target_flags) };
+                if use_kpti_pcid {
+                    // Fixed 2-PCID KPTI: flush both kernel PCID (NOFLUSH=0) and
+                    // user PCID (INVPCID type 1) on every address-space switch so
+                    // no stale translations from any prior AS survive on this CPU.
+                    unsafe {
+                        mm::tlb_shootdown::write_cr3_pcid(
+                            target_cr3_phys,
+                            mm::tlb_shootdown::KPTI_PCID_KERNEL,
+                            false,
+                        );
+                        mm::tlb_shootdown::invpcid_single_context(
+                            mm::tlb_shootdown::KPTI_PCID_USER,
+                        );
+                    }
+                } else if kpti_pcid {
+                    unsafe {
+                        mm::tlb_shootdown::write_cr3_pcid(target_cr3_phys, 0, false);
+                        mm::tlb_shootdown::invpcid_all_nonglobal();
+                    }
+                } else {
+                    unsafe { Cr3::write(target_frame, target_flags) };
+                }
             }
 
             if should_update_kpti {
+                if !need_switch_or_track && use_kpti_pcid {
+                    let prev_user = security::kaslr::current_kpti_context().user_cr3 & !0x0FFF;
+                    if prev_user != ((user_cr3 as u64) & !0x0FFF) {
+                        unsafe {
+                            mm::tlb_shootdown::invpcid_single_context(
+                                mm::tlb_shootdown::KPTI_PCID_USER,
+                            );
+                        }
+                    }
+                }
                 let kpti_ctx = if user_cr3 != 0 {
-                    security::KptiContext::dual(user_cr3 as u64, target_cr3_phys, 0)
+                    security::KptiContext::dual(user_cr3 as u64, target_cr3_phys, desired_pcid)
                 } else {
                     security::KptiContext::single(target_cr3_phys)
                 };
@@ -11395,13 +11501,29 @@ pub fn activate_memory_space(memory_space: usize, user_memory_space: Option<usiz
                 security::install_kpti_context(kpti_ctx);
 
                 // H.3 KPTI: Also update the per-CPU GS-addressable CR3 pair used
-                // by the syscall entry/exit assembly trampoline.
-                let user_cr3_val = if user_cr3 != 0 {
-                    user_cr3 as u64
+                // by the syscall entry/exit assembly trampoline. When fixed 2-PCID
+                // KPTI is active, encode (USER_PCID|NOFLUSH, KERNEL_PCID|NOFLUSH)
+                // so Ring-3 <-> Ring-0 transitions never flush the TLB.
+                if use_kpti_pcid {
+                    let user_cr3_val = mm::tlb_shootdown::encode_cr3_pcid(
+                        user_cr3 as u64,
+                        mm::tlb_shootdown::KPTI_PCID_USER,
+                        true,
+                    );
+                    let kernel_cr3_val = mm::tlb_shootdown::encode_cr3_pcid(
+                        target_cr3_phys,
+                        mm::tlb_shootdown::KPTI_PCID_KERNEL,
+                        true,
+                    );
+                    notify_kpti_cr3_update(user_cr3_val, kernel_cr3_val);
                 } else {
-                    target_cr3_phys
-                };
-                notify_kpti_cr3_update(user_cr3_val, target_cr3_phys);
+                    let user_cr3_val = if user_cr3 != 0 {
+                        user_cr3 as u64
+                    } else {
+                        target_cr3_phys
+                    };
+                    notify_kpti_cr3_update(user_cr3_val, target_cr3_phys);
+                }
             }
         });
     }
@@ -11432,11 +11554,21 @@ pub fn enter_lazy_kernel_cr3() -> bool {
     }
 
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let (current_frame, _) = Cr3::read();
-        if current_frame == boot_frame {
+        let kpti_pcid = mm::tlb_shootdown::kpti_pcid_active();
+        let (current_frame, current_raw) = Cr3::read_raw();
+        if current_frame == boot_frame && (!kpti_pcid || (current_raw & 0x0FFF) == 0) {
             return false;
         }
-        unsafe { Cr3::write(boot_frame, boot_flags) };
+        if kpti_pcid {
+            // Flush all PCIDs (0, KPTI_KERNEL_PCID, KPTI_USER_PCID) strictly
+            // BEFORE unpublishing the user root from CPU_ACTIVE_CR3.
+            unsafe {
+                mm::tlb_shootdown::write_cr3_pcid(boot_cr3_phys, 0, false);
+                mm::tlb_shootdown::invpcid_all_nonglobal();
+            }
+        } else {
+            unsafe { Cr3::write(boot_frame, boot_flags) };
+        }
         mm::tlb_shootdown::track_cr3_switch(boot_cr3_phys);
 
         let kpti_ctx = security::KptiContext::single(boot_cr3_phys);
@@ -11507,6 +11639,7 @@ pub fn sync_kpti_cr3() {
     // changing CR3 to a different process's page table. The lookup would then
     // find the wrong (or no) user_memory_space, installing a stale KPTI context.
     x86_64::instructions::interrupts::without_interrupts(|| {
+        let kpti_pcid = mm::tlb_shootdown::kpti_pcid_active();
         let (current_frame, _) = Cr3::read();
         let current_cr3_phys = current_frame.start_address().as_u64();
         let memory_space = current_cr3_phys as usize;
@@ -11516,20 +11649,49 @@ pub fn sync_kpti_cr3() {
             0
         };
 
-        let kpti_ctx = if user_cr3 != 0 {
-            security::KptiContext::dual(user_cr3 as u64, current_cr3_phys, 0)
+        let use_kpti_pcid = kpti_pcid && user_cr3 != 0 && (user_cr3 as u64) != current_cr3_phys;
+        if use_kpti_pcid {
+            unsafe {
+                mm::tlb_shootdown::write_cr3_pcid(
+                    current_cr3_phys,
+                    mm::tlb_shootdown::KPTI_PCID_KERNEL,
+                    false,
+                );
+                mm::tlb_shootdown::invpcid_single_context(mm::tlb_shootdown::KPTI_PCID_USER);
+            }
+            let kpti_ctx = security::KptiContext::dual(
+                user_cr3 as u64,
+                current_cr3_phys,
+                mm::tlb_shootdown::KPTI_PCID_KERNEL,
+            );
+            security::install_kpti_context(kpti_ctx);
+            let user_cr3_val = mm::tlb_shootdown::encode_cr3_pcid(
+                user_cr3 as u64,
+                mm::tlb_shootdown::KPTI_PCID_USER,
+                true,
+            );
+            let kernel_cr3_val = mm::tlb_shootdown::encode_cr3_pcid(
+                current_cr3_phys,
+                mm::tlb_shootdown::KPTI_PCID_KERNEL,
+                true,
+            );
+            notify_kpti_cr3_update(user_cr3_val, kernel_cr3_val);
         } else {
-            security::KptiContext::single(current_cr3_phys)
-        };
+            let kpti_ctx = if user_cr3 != 0 {
+                security::KptiContext::dual(user_cr3 as u64, current_cr3_phys, 0)
+            } else {
+                security::KptiContext::single(current_cr3_phys)
+            };
 
-        security::install_kpti_context(kpti_ctx);
+            security::install_kpti_context(kpti_ctx);
 
-        let user_cr3_val = if user_cr3 != 0 {
-            user_cr3 as u64
-        } else {
-            current_cr3_phys
-        };
-        notify_kpti_cr3_update(user_cr3_val, current_cr3_phys);
+            let user_cr3_val = if user_cr3 != 0 {
+                user_cr3 as u64
+            } else {
+                current_cr3_phys
+            };
+            notify_kpti_cr3_update(user_cr3_val, current_cr3_phys);
+        }
     });
 }
 
@@ -12844,8 +13006,15 @@ static DEFERRED_IRQ_KILL_PENDING: AtomicBool = AtomicBool::new(false);
 // clear-after-terminate variant suffered from.
 static IRQ_KILL_NONRUNNABLE_PIDS: [AtomicU64; MAX_DEFERRED_IRQ_KILLS] =
     [const { AtomicU64::new(0) }; MAX_DEFERRED_IRQ_KILLS];
+/// Count of active (non-zero) entries in `IRQ_KILL_NONRUNNABLE_PIDS`.
+/// Incremented with SeqCst before claiming a slot and decremented with Release
+/// only after clearing a slot, so `count == 0` (Acquire) guarantees an empty set.
+static IRQ_KILL_NONRUNNABLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn defer_irq_terminate(pid: ProcessId, exit_code: i32) -> bool {
+    // Bounded active-slot counter (<= MAX_DEFERRED_IRQ_KILLS + concurrent callers).
+    // lint-fetch-add: allow
+    IRQ_KILL_NONRUNNABLE_COUNT.fetch_add(1, Ordering::SeqCst);
     for i in 0..MAX_DEFERRED_IRQ_KILLS {
         // R170-5 FIX: the NONRUNNABLE entry IS the slot claim (CAS) and is
         // published BEFORE the drain-visible DEFERRED store, so the scheduler
@@ -12864,6 +13033,7 @@ fn defer_irq_terminate(pid: ProcessId, exit_code: i32) -> bool {
             return true;
         }
     }
+    IRQ_KILL_NONRUNNABLE_COUNT.fetch_sub(1, Ordering::Release);
     false
 }
 
@@ -12874,14 +13044,17 @@ fn defer_irq_terminate(pid: ProcessId, exit_code: i32) -> bool {
 /// erased; iterates all slots so a hypothetical double-defer of one pid
 /// cannot strand a duplicate entry. Lock-free; takes no locks.
 fn clear_irq_kill_nonrunnable(pid: ProcessId) {
+    if IRQ_KILL_NONRUNNABLE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let pid_raw = pid as u64;
     for i in 0..MAX_DEFERRED_IRQ_KILLS {
-        let _ = IRQ_KILL_NONRUNNABLE_PIDS[i].compare_exchange(
-            pid_raw,
-            0,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
+        if IRQ_KILL_NONRUNNABLE_PIDS[i]
+            .compare_exchange(pid_raw, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            IRQ_KILL_NONRUNNABLE_COUNT.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -12909,7 +13082,7 @@ fn clear_irq_kill_nonrunnable(pid: ProcessId) {
 /// while holding the ready-queue and PCB locks.
 pub fn is_pending_irq_kill(pid: ProcessId) -> bool {
     // 0 is the empty-slot marker (and a reserved pid), never a schedulable task.
-    if pid == 0 {
+    if pid == 0 || IRQ_KILL_NONRUNNABLE_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
     let pid_raw = pid as u64;

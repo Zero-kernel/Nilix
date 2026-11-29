@@ -663,7 +663,11 @@ macro_rules! define_paranoid_idt_stub_no_err {
                 "test rax, rax",
                 "jz 2f",
                 "mov r13, cr3",
-                "cmp r13, rax",
+                // Strip CR3 bit 63 (NOFLUSH) when comparing against `mov r13, cr3`
+                // (hardware always reads bit 63 as 0 even under CR4.PCIDE=1).
+                "mov rdx, rax",
+                "btr rdx, 63",
+                "cmp r13, rdx",
                 "je 2f",
                 "mov cr3, rax",
                 "mov r14d, 1",
@@ -746,7 +750,9 @@ macro_rules! define_paranoid_idt_stub_err {
                 "test rax, rax",
                 "jz 2f",
                 "mov r13, cr3",
-                "cmp r13, rax",
+                "mov rdx, rax",
+                "btr rdx, 63",
+                "cmp r13, rdx",
                 "je 2f",
                 "mov cr3, rax",
                 "mov r14d, 1",

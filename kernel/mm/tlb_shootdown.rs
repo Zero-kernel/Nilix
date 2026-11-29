@@ -40,7 +40,26 @@ use x86_64::registers::control::{Cr3, Cr3Flags, Cr4, Cr4Flags};
 use x86_64::VirtAddr;
 
 // INVPCID support for efficient TLB invalidation
-use tlb_ops::{invpcid_all_nonglobal, invpcid_supported};
+use tlb_ops::{invpcid_address, invpcid_supported, KPTI_KERNEL_PCID, KPTI_USER_PCID};
+
+pub use tlb_ops::{
+    encode_cr3_pcid, finalize_boot_kpti_pcid, invpcid_all_nonglobal, invpcid_single_context,
+    is_kpti_reserved_pcid, kpti_pcid_active, write_cr3_pcid, CR3_NOFLUSH as KPTI_CR3_NOFLUSH,
+    KPTI_KERNEL_PCID as KPTI_PCID_KERNEL, KPTI_USER_PCID as KPTI_PCID_USER,
+};
+
+/// Record the executing CPU's KPTI dual-PCID and local INVPCID eligibility into
+/// the SMP capability intersection. If any pre-finalization CPU lacks local
+/// CPUID INVPCID, this also clears `INVPCID_SUPPORTED` so `flush_all_local()`
+/// falls back safely. Once finalized as active, a late/rejected AP cannot
+/// clear `INVPCID_SUPPORTED` on live CPUs.
+pub fn record_cpu_kpti_pcid_support(pcide_enabled: bool) -> bool {
+    let ok = tlb_ops::record_cpu_kpti_pcid_support(pcide_enabled);
+    if !kpti_pcid_active() && !invpcid_supported() {
+        INVPCID_SUPPORTED.store(false, Ordering::Release);
+    }
+    ok
+}
 
 /// Statistics for TLB shootdown operations (for debugging/profiling)
 /// Uses atomics for SMP-safety (relaxed ordering is sufficient for stats)
@@ -342,6 +361,41 @@ unsafe fn flush_all_pcid_without_invpcid() {
     Cr3::write_raw(frame, raw_pcid);
 }
 
+#[inline]
+fn is_untracked_foreign_pcid(pcid: u16) -> bool {
+    if pcid == 0 {
+        return false;
+    }
+    !(kpti_pcid_active() && is_kpti_reserved_pcid(pcid))
+}
+
+/// Flush a single virtual page locally across all active PCIDs for the current
+/// address space.
+///
+/// Under fixed 2-PCID KPTI (`kpti_pcid_active()`), `invlpg` alone invalidates
+/// only the currently loaded PCID (`KPTI_KERNEL_PCID` in Ring 0) and would
+/// leave stale Ring-3 translations in `KPTI_USER_PCID`. We invalidate the
+/// current PCID and `KPTI_USER_PCID`, and for kernel-half addresses also
+/// invalidate PCID 0 and `KPTI_KERNEL_PCID`.
+#[inline]
+pub fn flush_page_local(addr: VirtAddr) {
+    let raw = addr.as_u64() & !(PAGE_SIZE - 1);
+    if kpti_pcid_active() {
+        // SAFETY: `kpti_pcid_active()` guarantees `INVPCID` is supported on
+        // every online CPU and KPTI PCIDs are within 0..=4095.
+        unsafe {
+            tlb::flush(VirtAddr::new(raw));
+            invpcid_address(KPTI_USER_PCID, raw);
+            if raw >= USER_HALF_END {
+                invpcid_address(0, raw);
+                invpcid_address(KPTI_KERNEL_PCID, raw);
+            }
+        }
+    } else {
+        tlb::flush(VirtAddr::new(raw));
+    }
+}
+
 /// Flush all non-global TLB entries locally, using INVPCID if available.
 ///
 /// This is more efficient than CR3 reload when INVPCID type 2 is available,
@@ -470,7 +524,8 @@ fn current_cr3_pcid() -> u16 {
 /// the requester sees this CPU or the new root load sees its PTE changes.
 /// No lock, allocation, or lazy initialization is reachable here.
 pub fn track_cr3_switch(new_cr3: u64) {
-    if (new_cr3 & 0x0FFF) != 0 {
+    let pcid = (new_cr3 & 0x0FFF) as u16;
+    if is_untracked_foreign_pcid(pcid) {
         note_nonzero_pcid_in_use();
     }
     let canonical = new_cr3 & !0x0FFF;
@@ -491,7 +546,7 @@ pub fn track_current_cr3() {
         if is_pcid_enabled() {
             let (frame, raw) = Cr3::read_raw();
             let pcid = raw & 0x0FFF;
-            if pcid != 0 {
+            if is_untracked_foreign_pcid(pcid) {
                 note_nonzero_pcid_in_use();
             }
             track_cr3_switch(frame.start_address().as_u64());
@@ -520,6 +575,35 @@ pub unsafe fn with_temporary_address_space<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     x86_64::instructions::interrupts::without_interrupts(|| {
+        if kpti_pcid_active() {
+            struct RestoreRootPcid(u64, u16);
+            impl Drop for RestoreRootPcid {
+                fn drop(&mut self) {
+                    track_cr3_switch(self.0);
+                    unsafe {
+                        write_cr3_pcid(self.0, self.1, false);
+                        invpcid_single_context(KPTI_USER_PCID);
+                    }
+                    // A request queued while IF=0 must be acknowledged before the
+                    // caller resumes; this also handles foreign-root COW faults.
+                    handle_shootdown_ipi();
+                }
+            }
+            let (saved_frame, saved_raw) = Cr3::read_raw();
+            let saved_phys = saved_frame.start_address().as_u64();
+            let saved_pcid = saved_raw & 0x0FFF;
+            let _restore = RestoreRootPcid(saved_phys, saved_pcid);
+            let target_phys = target.start_address().as_u64();
+            track_cr3_switch(target_phys);
+            // Flush even for an equal root: a previously untracked CPU must not
+            // carry translations from before its publication into the callback.
+            unsafe {
+                write_cr3_pcid(target_phys, 0, false);
+                invpcid_single_context(KPTI_USER_PCID);
+            }
+            handle_shootdown_ipi();
+            return f();
+        }
         struct RestoreRoot(x86_64::structures::paging::PhysFrame, Cr3Flags);
         impl Drop for RestoreRoot {
             fn drop(&mut self) {
@@ -804,7 +888,7 @@ fn collect_target_cpus(target_cr3: u64) -> CpuMask {
     let max_tracked = core::cmp::min(max_cpus(), 64);
 
     let mut nonzero_pcid = is_nonzero_pcid_active();
-    if !nonzero_pcid && current_cr3_pcid() != 0 {
+    if !nonzero_pcid && is_untracked_foreign_pcid(current_cr3_pcid()) {
         note_nonzero_pcid_in_use();
         nonzero_pcid = true;
     }
@@ -1209,7 +1293,7 @@ fn flush_range_local(start: u64, len: u64) {
     let mut addr_raw = aligned_start;
     while addr_raw < aligned_end {
         let addr = VirtAddr::new(addr_raw);
-        tlb::flush(addr);
+        flush_page_local(addr);
         addr_raw = match addr_raw.checked_add(PAGE_SIZE) {
             Some(next) => next,
             None => break,
@@ -1492,7 +1576,7 @@ pub fn flush_current_as_pages(addrs: &[VirtAddr]) {
     if targets.is_empty() {
         for &va in addrs {
             let aligned = VirtAddr::new(va.as_u64() & !(PAGE_SIZE - 1));
-            tlb::flush(aligned);
+            flush_page_local(aligned);
         }
         STATS_RANGE_FLUSHES.fetch_add(1, Ordering::Relaxed);
         STATS_PAGES_FLUSHED.fetch_add(addrs.len() as u64, Ordering::Relaxed);

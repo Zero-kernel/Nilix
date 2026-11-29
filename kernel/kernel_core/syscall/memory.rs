@@ -4493,8 +4493,17 @@ pub(super) fn sys_mmap(
 
     // R29-3 FIX: Call the LSM hook before the ST-K2 flag boundary so policy
     // audit records survive rejected MAP_SHARED/MAP_FIXED/unknown requests.
-    // R192-5 FIX: a missing subject fails closed, never skips the hook.
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+    // R192-5 FIX: acquire a fresh credential read guard at this authorization
+    // boundary (failing closed with EPERM on writer contention or lost subject)
+    // while reusing `process` to skip a redundant PROCESS_TABLE lookup.
+    let ctx = {
+        let proc = process.lock();
+        let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
+        lsm::ProcessCtx::from_fresh_credentials(
+            proc.pid, proc.tgid, creds.uid, creds.gid, creds.euid, creds.egid,
+        )
+        .ok_or(SyscallError::EPERM)?
+    };
     if lsm::hook_memory_mmap(&ctx, addr as u64, length as u64, prot as u32, flags as u32).is_err() {
         return Err(SyscallError::EPERM);
     }

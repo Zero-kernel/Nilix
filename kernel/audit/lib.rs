@@ -1187,12 +1187,14 @@ impl AuditRing {
     }
 
     /// Push an event using a pre-serialized, pre-padded keyed buffer built
-    /// outside `AUDIT_RING.lock()`, returning `true` if the keyed HMAC path ran
-    /// (so caller runs `scrub_crypto_stack()` immediately after unlocking).
-    fn push_preserialized(
+    /// outside `AUDIT_RING.lock()`, returning `true` if SHA-NI wrote to
+    /// `sha_scratch` (caller MUST invoke `ShaNiScratch::scrub` immediately
+    /// after dropping `AUDIT_RING.lock()`).
+    fn push_preserialized_with_scratch(
         &mut self,
         event: AuditEvent,
         preser: &mut PreSerializedKeyedEvent,
+        sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
     ) -> bool {
         if self.buf.is_empty() {
             return false;
@@ -1221,17 +1223,19 @@ impl AuditRing {
         slot.dropped = dropped;
 
         preser.patch_chain_fields(prev_hash, id, dropped);
-        let hash = Sha256::hmac_from_midstates_padded(
+        let (hash, used_sha_ni) = Sha256::hmac_from_midstates_padded_with_scratch(
             &self.hmac_key.ipad_state,
             &self.hmac_key.opad_state,
             preser.padded_bytes(),
+            sha_scratch,
+            true,
         );
         slot.hash = hash;
         self.prev_hash = hash;
 
         self.len += 1;
         self.content_version = self.content_version.wrapping_add(1);
-        true
+        used_sha_ni
     }
 
     /// Push an event into the ring buffer
@@ -2447,17 +2451,22 @@ pub fn emit(
     // so the global lock critical section only patches chain metadata and runs
     // the 4 spill-free SHA-256 compressions.
     let mut preser = PreSerializedKeyedEvent::build(&event);
+    let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
 
     // Emit with interrupts disabled to prevent deadlock.
-    let emitted = interrupts::without_interrupts(|| {
+    let (emitted, used_sha_ni) = interrupts::without_interrupts(|| {
         let mut ring = AUDIT_RING.lock();
         if let Some(ref mut r) = *ring {
-            r.push_preserialized(event, &mut preser);
-            Ok(())
+            let used = r.push_preserialized_with_scratch(event, &mut preser, &mut sha_scratch);
+            (Ok(()), used)
         } else {
-            Err(AuditError::Uninitialized)
+            (Err(AuditError::Uninitialized), false)
         }
     });
+    if used_sha_ni {
+        // R94-10: scrub saved XMM/chaining buffers outside AUDIT_RING.lock().
+        kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
+    }
     if emitted.is_ok() {
         AUDIT_TOTAL_EMITTED.fetch_add(1, Ordering::Relaxed);
     }
@@ -3829,7 +3838,12 @@ mod tests {
                 0,
             );
             let mut preser = PreSerializedKeyedEvent::build(&event);
-            assert!(ring_fast.push_preserialized(event, &mut preser));
+            let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
+            let used_sha_ni =
+                ring_fast.push_preserialized_with_scratch(event, &mut preser, &mut sha_scratch);
+            if used_sha_ni {
+                kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
+            }
             ring_ref.push(event);
         }
 

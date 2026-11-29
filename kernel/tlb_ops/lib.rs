@@ -30,16 +30,156 @@
 #![cfg(target_arch = "x86_64")]
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Global flag indicating INVPCID support (cached after first check).
 static INVPCID_CACHED: AtomicBool = AtomicBool::new(false);
 static INVPCID_CHECKED: AtomicBool = AtomicBool::new(false);
+/// Sticky fail-closed latch: set if any admitted CPU lacks local CPUID INVPCID.
+static INVPCID_DISALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// Architectural PCID width is 12 bits (0..=4095).  Keep the check at every
 /// public wrapper rather than relying on callers to uphold an unsafe API
 /// precondition; an invalid value would otherwise raise #GP in ring 0.
 const MAX_PCID: u16 = 0x0fff;
+
+/// Fixed kernel-half PCID used for KPTI dual-root address spaces when
+/// [`kpti_pcid_active()`] is enabled.
+///
+/// Every address-space switch loads `target_kernel_cr3 | KPTI_KERNEL_PCID`
+/// with `NOFLUSH=0` (flushing PCID 1) and invalidates `KPTI_USER_PCID` via
+/// `invpcid_single_context(2)`, so no CPU ever retains translations for a
+/// non-current address space across a context switch.
+pub const KPTI_KERNEL_PCID: u16 = 1;
+
+/// Fixed user-half PCID used for KPTI dual-root address spaces when
+/// [`kpti_pcid_active()`] is enabled.
+pub const KPTI_USER_PCID: u16 = 2;
+
+/// Intel SDM Vol. 3A §4.10.4.1 CR3 bit 63 (`NOFLUSH`): when `CR4.PCIDE == 1`,
+/// loading CR3 with bit 63 set suppresses TLB invalidation for the target PCID.
+pub const CR3_NOFLUSH: u64 = 1u64 << 63;
+
+/// SMP boot-time intersection state for fixed 2-PCID KPTI:
+/// - `0`: uninitialized (fail-closed `false` until BSP finalizes after AP bring-up)
+/// - `1`: disabled (sticky: at least one verified CPU lacked `CR4.PCIDE` or `INVPCID`)
+/// - `2`: active (BSP and every admitted AP verified `CR4.PCIDE && INVPCID`)
+static KPTI_PCID_STATE: AtomicU8 = AtomicU8::new(0);
+static KPTI_PCID_CPU_SEEN: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub const fn is_kpti_reserved_pcid(pcid: u16) -> bool {
+    pcid == KPTI_KERNEL_PCID || pcid == KPTI_USER_PCID
+}
+
+/// Query the currently executing CPU's CPUID leaf 7 subleaf 0 EBX[10] directly
+/// without consulting any global cache. Used during SMP bring-up so every
+/// admitted AP verifies its own hardware INVPCID support.
+#[inline]
+fn detect_current_cpu_invpcid() -> bool {
+    let max_leaf = unsafe { core::arch::x86_64::__cpuid_count(0, 0) }.eax;
+    if max_leaf < 7 {
+        return false;
+    }
+    let ebx = unsafe { core::arch::x86_64::__cpuid_count(7, 0) }.ebx;
+    (ebx & (1 << 10)) != 0
+}
+
+/// Record the executing CPU's KPTI dual-PCID eligibility (`CR4.PCIDE == 1` and
+/// local CPUID `INVPCID` support) into the SMP capability intersection.
+///
+/// Must be called on the BSP and every admitted AP before
+/// [`finalize_boot_kpti_pcid`]. State transitions are strictly monotonic out of
+/// `0` (`0 -> 1` disabled or `0 -> 2` active): once boot finalization publishes
+/// `2`, a late/rejected AP arriving after `start_aps()` timeout MUST NOT
+/// downgrade `KPTI_PCID_STATE` or clear `INVPCID` support on live CPUs; instead
+/// this returns `false` so the AP init hook rejects and halts the incompatible AP.
+pub fn record_cpu_kpti_pcid_support(pcide_enabled: bool) -> bool {
+    let local_invpcid = detect_current_cpu_invpcid();
+    let ok = pcide_enabled && local_invpcid;
+    KPTI_PCID_CPU_SEEN.store(true, Ordering::SeqCst);
+    if !ok {
+        match KPTI_PCID_STATE.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) | Err(1) => {
+                // Still pre-finalization (or already disabled): propagate
+                // missing INVPCID into the global fail-closed latch.
+                if !local_invpcid {
+                    INVPCID_DISALLOWED.store(true, Ordering::SeqCst);
+                    INVPCID_CACHED.store(false, Ordering::Release);
+                    INVPCID_CHECKED.store(true, Ordering::Release);
+                }
+            }
+            Err(_) => {
+                // Already finalized as active (2): never downgrade live CPUs.
+                // Caller rejects this late incompatible AP.
+            }
+        }
+    }
+    ok
+}
+
+/// Pure helper mirroring [`record_cpu_kpti_pcid_support`] / [`finalize_boot_kpti_pcid`]
+/// monotonic state transitions for deterministic unit testing.
+#[cfg(test)]
+fn transition_kpti_pcid_record(state: &AtomicU8, seen: &AtomicBool, ok: bool) -> bool {
+    seen.store(true, Ordering::SeqCst);
+    if !ok {
+        let _ = state.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    ok
+}
+
+#[cfg(test)]
+fn transition_kpti_pcid_finalize(state: &AtomicU8, seen: &AtomicBool) -> bool {
+    if !seen.load(Ordering::SeqCst) {
+        return false;
+    }
+    let _ = state.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
+    state.load(Ordering::Acquire) == 2
+}
+
+/// Finalize KPTI dual-PCID activation once BSP and every admitted AP have
+/// executed [`record_cpu_kpti_pcid_support`].
+pub fn finalize_boot_kpti_pcid() -> bool {
+    if !KPTI_PCID_CPU_SEEN.load(Ordering::SeqCst) {
+        return false;
+    }
+    let _ = KPTI_PCID_STATE.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
+    KPTI_PCID_STATE.load(Ordering::Acquire) == 2
+}
+
+/// Returns `true` iff every online CPU has verified `CR4.PCIDE == 1` and
+/// `INVPCID` support and boot finalization has published fixed 2-PCID KPTI.
+#[inline]
+pub fn kpti_pcid_active() -> bool {
+    KPTI_PCID_STATE.load(Ordering::Acquire) == 2
+}
+
+/// Encode a canonical page-table physical address with a 12-bit PCID and
+/// optional `NOFLUSH` bit (bit 63) for loading into CR3 under `CR4.PCIDE == 1`.
+#[inline]
+pub const fn encode_cr3_pcid(phys_addr: u64, pcid: u16, noflush: bool) -> u64 {
+    let base = phys_addr & 0x000f_ffff_ffff_f000;
+    let pcid_bits = (pcid & MAX_PCID) as u64;
+    if noflush {
+        base | pcid_bits | CR3_NOFLUSH
+    } else {
+        base | pcid_bits
+    }
+}
+
+/// Load CR3 with `(phys_addr, pcid, noflush)` under `CR4.PCIDE == 1`.
+///
+/// # Safety
+/// - `phys_addr` must be a valid, 4 KiB-aligned PML4 physical address mapping
+///   the currently executing code and stack.
+/// - `CR4.PCIDE` must be set when `pcid != 0` or `noflush == true`.
+#[inline]
+pub unsafe fn write_cr3_pcid(phys_addr: u64, pcid: u16, noflush: bool) {
+    debug_assert!(valid_pcid(pcid), "write_cr3_pcid PCID exceeds 12-bit range");
+    let raw = encode_cr3_pcid(phys_addr, pcid, noflush);
+    asm!("mov cr3, {}", in(reg) raw, options(nostack, preserves_flags));
+}
 
 #[inline]
 fn valid_pcid(pcid: u16) -> bool {
@@ -55,30 +195,19 @@ fn valid_pcid(pcid: u16) -> bool {
 /// `true` if INVPCID instruction is available.
 #[inline]
 pub fn invpcid_supported() -> bool {
+    if INVPCID_DISALLOWED.load(Ordering::Acquire) {
+        return false;
+    }
     // Fast path: return cached value if already checked
     // Use Acquire ordering to ensure we see the cached value after the Release store
     if INVPCID_CHECKED.load(Ordering::Acquire) {
         return INVPCID_CACHED.load(Ordering::Acquire);
     }
 
-    // Use CPUID leaf 7 (subleaf 0) to query EBX[10]
-    // LLVM reserves rbx, so we must save/restore it manually.
-    // R72-4 FIX: Cannot use `nostack` or `nomem` since push/pop uses stack memory.
-    let ebx: u32;
-    unsafe {
-        asm!(
-            "push rbx",
-            "cpuid",
-            "mov {0:e}, ebx",
-            "pop rbx",
-            out(reg) ebx,
-            inout("eax") 7u32 => _,
-            inout("ecx") 0u32 => _,
-            lateout("edx") _,
-            // No options - push/pop uses both stack and memory
-        );
+    let supported = detect_current_cpu_invpcid();
+    if !supported {
+        INVPCID_DISALLOWED.store(true, Ordering::SeqCst);
     }
-    let supported = (ebx & (1 << 10)) != 0;
 
     // Cache the result with proper ordering:
     // - Store cached value first (Relaxed is fine, will be read after Acquire of CHECKED)
@@ -86,7 +215,7 @@ pub fn invpcid_supported() -> bool {
     INVPCID_CACHED.store(supported, Ordering::Relaxed);
     INVPCID_CHECKED.store(true, Ordering::Release);
 
-    supported
+    supported && !INVPCID_DISALLOWED.load(Ordering::Acquire)
 }
 
 /// INVPCID descriptor structure.
@@ -325,5 +454,41 @@ mod tests {
         assert!(valid_pcid(0));
         assert!(valid_pcid(MAX_PCID));
         assert!(!valid_pcid(MAX_PCID.saturating_add(1)));
+    }
+
+    #[test]
+    fn kpti_cr3_pcid_encoding_preserves_canonical_root_and_flags() {
+        let phys = 0x0000_0001_2345_6000u64;
+        assert_eq!(
+            encode_cr3_pcid(phys, KPTI_KERNEL_PCID, true),
+            phys | (KPTI_KERNEL_PCID as u64) | CR3_NOFLUSH
+        );
+        assert_eq!(
+            encode_cr3_pcid(phys, KPTI_USER_PCID, false),
+            phys | (KPTI_USER_PCID as u64)
+        );
+        assert!(is_kpti_reserved_pcid(KPTI_KERNEL_PCID));
+        assert!(is_kpti_reserved_pcid(KPTI_USER_PCID));
+        assert!(!is_kpti_reserved_pcid(0));
+        assert!(!is_kpti_reserved_pcid(3));
+    }
+
+    #[test]
+    fn kpti_pcid_state_is_immutable_after_activation() {
+        // Active (0 -> 2) cannot be downgraded by a late/rejected AP lacking INVPCID.
+        let state = AtomicU8::new(0);
+        let seen = AtomicBool::new(false);
+        assert!(transition_kpti_pcid_record(&state, &seen, true));
+        assert!(transition_kpti_pcid_finalize(&state, &seen));
+        assert_eq!(state.load(Ordering::Acquire), 2);
+        assert!(!transition_kpti_pcid_record(&state, &seen, false));
+        assert_eq!(state.load(Ordering::Acquire), 2);
+
+        // Pre-finalization incompatibility (0 -> 1) stays disabled after finalize.
+        let state2 = AtomicU8::new(0);
+        let seen2 = AtomicBool::new(false);
+        assert!(!transition_kpti_pcid_record(&state2, &seen2, false));
+        assert!(!transition_kpti_pcid_finalize(&state2, &seen2));
+        assert_eq!(state2.load(Ordering::Acquire), 1);
     }
 }

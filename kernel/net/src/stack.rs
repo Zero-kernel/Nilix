@@ -4386,11 +4386,15 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
 /// polls in reversed timestamp order. The pre-guard checks are only a cheap
 /// fast path to avoid CAS churn; the guard-held re-checks decide.
 pub fn rx_ingress_poll_throttled(now_ms: u64) -> usize {
-    if RX_INGRESS_BG_QUIESCE_DEPTH.load(Ordering::SeqCst) != 0 {
-        return 0;
-    }
+    // Fast path: check the 10 ms throttle window BEFORE the SeqCst quiesce
+    // barrier so syscall-return calls within the same window incur one Relaxed
+    // load instead of a cross-CPU SeqCst fence. Returning 0 early when
+    // throttled is always strictly quiescent.
     let last = RX_INGRESS_LAST_POLL_MS.load(Ordering::Relaxed);
     if now_ms.saturating_sub(last) < RX_INGRESS_MIN_INTERVAL_MS {
+        return 0;
+    }
+    if RX_INGRESS_BG_QUIESCE_DEPTH.load(Ordering::SeqCst) != 0 {
         return 0;
     }
     if RX_INGRESS_ACTIVE
