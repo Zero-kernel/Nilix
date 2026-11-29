@@ -1202,8 +1202,10 @@ pub(super) fn sys_clone(
 
         // 从当前 syscall 帧构建子进程上下文
         // 使用 syscall 帧而非 parent.context，因为后者是上次调度时的状态
-        // R102-6 FIX: Use closure-based API to prevent syscall frame reference escape.
-        let frame_applied = with_current_syscall_frame(|frame| {
+        // R102-6 FIX + N3.5: Use closure-based API and inherit live FPU/SIMD/XSAVE state.
+        let frame_applied = with_current_syscall_frame_and_fpu(|frame, fx| {
+            child.fpu_used =
+                crate::fpu::copy_fpu_state_into_default(&mut child.context.fx.data, fx);
             // R101-2 FIX: Gate SyscallFrame debug print behind debug_assertions
             kprintln!(
                 "[sys_clone] SyscallFrame: rcx(rip)=0x{:x}, rsp=0x{:x}, r9=0x{:x}",

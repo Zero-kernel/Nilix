@@ -1305,6 +1305,9 @@ pub extern "C" fn ap_rust_entry(
         interrupts::load_idt_for_ap();
     }
 
+    // N3.5: Synchronize CR0/CR4.OSXSAVE and per-CPU XCR0 with BSP before enabling interrupts.
+    crate::context_switch::init_fpu_for_ap();
+
     // Initialize this AP's LAPIC (with LINT0 masked - only BSP has 8259 PIC)
     unsafe {
         apic::init_lapic_for_ap();

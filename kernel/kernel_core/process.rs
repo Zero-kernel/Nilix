@@ -1542,8 +1542,9 @@ pub enum ProcessState {
     Terminated,
 }
 
-/// FXSAVE 区域大小（512 字节）
-const FXSAVE_SIZE: usize = 512;
+/// N3.5: FPU/SIMD/XSAVE 区域大小（832 字节，64B 对齐）
+const FXSAVE_SIZE: usize = 832;
+const _: () = assert!(FXSAVE_SIZE == crate::fpu::FPU_STATE_SIZE);
 
 /// 512 字节的 FXSAVE/FXRSTOR 区域
 /// 按 64 字节对齐以兼容 XSAVE 路径
@@ -1614,6 +1615,37 @@ pub struct Context {
 }
 
 impl Context {
+    /// N3.5: Zero-initialized `const` constructor so static `.bss` per-CPU shadow
+    /// slots require zero heap allocation and zero ELF `.data` bytes.
+    pub const fn new_zeroed() -> Self {
+        Self {
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            rbp: 0,
+            rsp: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rip: 0,
+            rflags: 0,
+            cs: 0,
+            ss: 0,
+            _padding: [0; 4],
+            fx: FxSaveArea {
+                data: [0; FXSAVE_SIZE],
+            },
+        }
+    }
+
     /// Issue #109 §3.1: Initialize a default `Context` (704 bytes including
     /// the 512-byte `FxSaveArea`) directly in uninitialized storage without
     /// staging a `Context` temporary on the caller's stack.

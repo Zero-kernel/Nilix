@@ -415,6 +415,8 @@ pub extern "C" fn _start() -> ! {
     // N3.3: ET_DYN PIE, PT_INTERP dynamic linker handoff, AT_BASE/AT_ENTRY/AT_PHDR, and ELF RELRO mprotect.
     test_n3_3_dynamic_elf_pt_interp(&mut results);
     test_n3_4_aslr_and_vdso(&mut results);
+    // N3.5: XSAVE/XSAVEOPT/XRSTOR extended FPU/SIMD/AVX state, AT_HWCAP, and rt_sigframe sanitization.
+    test_n3_5_xsave_avx_and_hwcap(&mut results);
 
     // Print summary
     println("");
@@ -5653,6 +5655,630 @@ unsafe fn n3_4_aslr_and_vdso_inner() -> Result<(), &'static str> {
     }
 
     Ok(())
+}
+
+// ============================================================================
+// N3.5: XSAVE/XSAVEOPT/XRSTOR extended FPU/SIMD/AVX state, AT_HWCAP, and
+// 64B-aligned rt_sigframe + inbound XSAVE header sanitization.
+// ============================================================================
+
+static N3_5_SIG_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static N3_5_SIG_ERR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static N3_5_EXPECT_XCR0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static N3_5_EXPECT_YMM0_HI_LO: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static N3_5_EXPECT_YMM0_HI_HI: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static N3_5_AVX_READY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static N3_5_AVX_STOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static N3_5_AVX_ERR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static N3_5_AVX_ITERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[inline(never)]
+unsafe fn n3_5_cpuid1() -> (u32, u32) {
+    let ecx: u32;
+    let edx: u32;
+    core::arch::asm!(
+        "push rbx",
+        "mov eax, 1",
+        "xor ecx, ecx",
+        "cpuid",
+        "pop rbx",
+        out("eax") _,
+        out("ecx") ecx,
+        out("edx") edx,
+        options(nomem),
+    );
+    (ecx, edx)
+}
+
+#[inline(never)]
+unsafe fn n3_5_xgetbv0() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    core::arch::asm!(
+        "xgetbv",
+        in("ecx") 0u32,
+        out("eax") lo,
+        out("edx") hi,
+        options(nomem, nostack),
+    );
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// SIGUSR1 handler: checks 64B-aligned fpstate + FP_XSTATE_MAGIC1 metadata, then
+/// injects a hostile XSAVE header (xstate_bv=!0, xcomp_bv=compacted, non-zero reserved)
+/// and clobbers XMM0..XMM3 to verify rt_sigreturn sanitizes before XRSTOR without #GP.
+extern "C" fn n3_5_sigusr1_forged_handler(_sig: i32, _info: usize, uctx: usize) {
+    use core::sync::atomic::Ordering;
+    if uctx == 0 {
+        N3_5_SIG_ERR.store(1, Ordering::Release);
+        return;
+    }
+    let fpstate_ptr = unsafe { *((uctx + 224) as *const u64) };
+    if fpstate_ptr != (uctx as u64 + 432) || (fpstate_ptr & 0x3F) != 0 {
+        N3_5_SIG_ERR.store(2, Ordering::Release);
+        return;
+    }
+    let fp = fpstate_ptr as *mut u8;
+    let expect_xcr0 = N3_5_EXPECT_XCR0.load(Ordering::Acquire);
+    if expect_xcr0 != 0 {
+        let magic1 = unsafe { *(fp.add(464) as *const u32) };
+        let ext_size = unsafe { *(fp.add(468) as *const u32) };
+        let xfeatures = unsafe { *(fp.add(472) as *const u64) };
+        let xstate_size = unsafe { *(fp.add(480) as *const u32) };
+        if magic1 != 0x4650_5853
+            || ext_size != 832
+            || xfeatures != expect_xcr0
+            || xstate_size != 832
+        {
+            N3_5_SIG_ERR.store(3, Ordering::Release);
+            return;
+        }
+    }
+    // Hostile mutation: forge xstate_bv, compacted xcomp_bv, and reserved header bytes.
+    unsafe {
+        *(fp.add(512) as *mut u64) = u64::MAX;
+        *(fp.add(520) as *mut u64) = (1u64 << 63) | 0x7;
+        for off in 528..576 {
+            *fp.add(off) = 0xAA;
+        }
+        // Clobber live XMM0..XMM3 inside the handler.
+        let poison = [0xDEADBEEF_CAFEBABEu64; 8];
+        core::arch::asm!(
+            "movdqu xmm0, [{p} + 0]",
+            "movdqu xmm1, [{p} + 16]",
+            "movdqu xmm2, [{p} + 32]",
+            "movdqu xmm3, [{p} + 48]",
+            p = in(reg) poison.as_ptr(),
+            out("xmm0") _,
+            out("xmm1") _,
+            out("xmm2") _,
+            out("xmm3") _,
+            options(nostack),
+        );
+    }
+    N3_5_SIG_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
+/// SIGUSR2 handler (AVX path only): checks YMM0_Hi128 in ucontext fpstate[576..592]
+/// and clobbers YMM0..YMM3 so rt_sigreturn must restore both low & high 128-bit lanes.
+extern "C" fn n3_5_sigusr2_avx_handler(_sig: i32, _info: usize, uctx: usize) {
+    use core::sync::atomic::Ordering;
+    if uctx == 0 {
+        N3_5_SIG_ERR.store(10, Ordering::Release);
+        return;
+    }
+    let fpstate_ptr = unsafe { *((uctx + 224) as *const u64) };
+    if fpstate_ptr != (uctx as u64 + 432) || (fpstate_ptr & 0x3F) != 0 {
+        N3_5_SIG_ERR.store(11, Ordering::Release);
+        return;
+    }
+    let fp = fpstate_ptr as *const u8;
+    let magic1 = unsafe { *(fp.add(464) as *const u32) };
+    let xstate_bv = unsafe { *(fp.add(512) as *const u64) };
+    let ymm0_hi_lo = unsafe { *(fp.add(576) as *const u64) };
+    let ymm0_hi_hi = unsafe { *(fp.add(584) as *const u64) };
+    if magic1 != 0x4650_5853
+        || (xstate_bv & 0x4) == 0
+        || ymm0_hi_lo != N3_5_EXPECT_YMM0_HI_LO.load(Ordering::Acquire)
+        || ymm0_hi_hi != N3_5_EXPECT_YMM0_HI_HI.load(Ordering::Acquire)
+    {
+        N3_5_SIG_ERR.store(12, Ordering::Release);
+        return;
+    }
+    // Clobber YMM0..YMM3 with poison values (both low and high 128-bit lanes).
+    let poison = [0xDDDD_CCCC_BBBB_AAAAu64; 16];
+    unsafe {
+        core::arch::asm!(
+            "vmovdqu ymm0, [{p} + 0]",
+            "vmovdqu ymm1, [{p} + 32]",
+            "vmovdqu ymm2, [{p} + 64]",
+            "vmovdqu ymm3, [{p} + 96]",
+            "vzeroupper",
+            p = in(reg) poison.as_ptr(),
+            out("xmm0") _,
+            out("xmm1") _,
+            out("xmm2") _,
+            out("xmm3") _,
+            options(nostack),
+        );
+    }
+    N3_5_SIG_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
+#[inline(never)]
+unsafe fn n3_5_sse_across_kill(input: &[u64; 8], pid: u64, sig: u64) -> bool {
+    let mut output = [0u64; 8];
+    let rc: i64;
+    core::arch::asm!(
+        "movdqu xmm0, [{in_ptr} + 0]",
+        "movdqu xmm1, [{in_ptr} + 16]",
+        "movdqu xmm2, [{in_ptr} + 32]",
+        "movdqu xmm3, [{in_ptr} + 48]",
+        "syscall",
+        "movdqu [{out_ptr} + 0], xmm0",
+        "movdqu [{out_ptr} + 16], xmm1",
+        "movdqu [{out_ptr} + 32], xmm2",
+        "movdqu [{out_ptr} + 48], xmm3",
+        in_ptr = in(reg) input.as_ptr(),
+        out_ptr = in(reg) output.as_mut_ptr(),
+        inout("rax") 62u64 => rc,
+        in("rdi") pid,
+        in("rsi") sig,
+        out("rcx") _,
+        out("r11") _,
+        out("xmm0") _,
+        out("xmm1") _,
+        out("xmm2") _,
+        out("xmm3") _,
+        options(nostack),
+    );
+    rc == 0 && output == *input
+}
+
+#[inline(never)]
+unsafe fn n3_5_avx_across_syscalls(input: &[u64; 32]) -> bool {
+    let mut output = [0u64; 32];
+    core::arch::asm!(
+        "vmovdqu ymm0, [{in_ptr} + 0]",
+        "vmovdqu ymm1, [{in_ptr} + 32]",
+        "vmovdqu ymm2, [{in_ptr} + 64]",
+        "vmovdqu ymm3, [{in_ptr} + 96]",
+        "vmovdqu ymm4, [{in_ptr} + 128]",
+        "vmovdqu ymm5, [{in_ptr} + 160]",
+        "vmovdqu ymm6, [{in_ptr} + 192]",
+        "vmovdqu ymm7, [{in_ptr} + 224]",
+        "mov eax, 39", // SYS_getpid
+        "syscall",
+        "mov eax, 24", // SYS_sched_yield
+        "syscall",
+        "vmovdqu [{out_ptr} + 0], ymm0",
+        "vmovdqu [{out_ptr} + 32], ymm1",
+        "vmovdqu [{out_ptr} + 64], ymm2",
+        "vmovdqu [{out_ptr} + 96], ymm3",
+        "vmovdqu [{out_ptr} + 128], ymm4",
+        "vmovdqu [{out_ptr} + 160], ymm5",
+        "vmovdqu [{out_ptr} + 192], ymm6",
+        "vmovdqu [{out_ptr} + 224], ymm7",
+        "vzeroupper",
+        in_ptr = in(reg) input.as_ptr(),
+        out_ptr = in(reg) output.as_mut_ptr(),
+        out("rax") _,
+        out("rcx") _,
+        out("r11") _,
+        out("xmm0") _,
+        out("xmm1") _,
+        out("xmm2") _,
+        out("xmm3") _,
+        out("xmm4") _,
+        out("xmm5") _,
+        out("xmm6") _,
+        out("xmm7") _,
+        options(nostack),
+    );
+    output == *input
+}
+
+#[inline(never)]
+unsafe fn n3_5_avx_across_kill(input: &[u64; 16], pid: u64, sig: u64) -> bool {
+    let mut output = [0u64; 16];
+    let rc: i64;
+    core::arch::asm!(
+        "vmovdqu ymm0, [{in_ptr} + 0]",
+        "vmovdqu ymm1, [{in_ptr} + 32]",
+        "vmovdqu ymm2, [{in_ptr} + 64]",
+        "vmovdqu ymm3, [{in_ptr} + 96]",
+        "syscall",
+        "vmovdqu [{out_ptr} + 0], ymm0",
+        "vmovdqu [{out_ptr} + 32], ymm1",
+        "vmovdqu [{out_ptr} + 64], ymm2",
+        "vmovdqu [{out_ptr} + 96], ymm3",
+        "vzeroupper",
+        in_ptr = in(reg) input.as_ptr(),
+        out_ptr = in(reg) output.as_mut_ptr(),
+        inout("rax") 62u64 => rc,
+        in("rdi") pid,
+        in("rsi") sig,
+        out("rcx") _,
+        out("r11") _,
+        out("xmm0") _,
+        out("xmm1") _,
+        out("xmm2") _,
+        out("xmm3") _,
+        options(nostack),
+    );
+    rc == 0 && output == *input
+}
+
+#[inline(never)]
+unsafe fn n3_5_avx_across_fork(input: &[u64; 16]) -> (i64, bool) {
+    let mut output = [0u64; 16];
+    let pid: i64;
+    core::arch::asm!(
+        "vmovdqu ymm0, [{in_ptr} + 0]",
+        "vmovdqu ymm1, [{in_ptr} + 32]",
+        "vmovdqu ymm2, [{in_ptr} + 64]",
+        "vmovdqu ymm3, [{in_ptr} + 96]",
+        "syscall",
+        "vmovdqu [{out_ptr} + 0], ymm0",
+        "vmovdqu [{out_ptr} + 32], ymm1",
+        "vmovdqu [{out_ptr} + 64], ymm2",
+        "vmovdqu [{out_ptr} + 96], ymm3",
+        "vzeroupper",
+        in_ptr = in(reg) input.as_ptr(),
+        out_ptr = in(reg) output.as_mut_ptr(),
+        inout("rax") 57u64 => pid,
+        out("rcx") _,
+        out("r11") _,
+        out("xmm0") _,
+        out("xmm1") _,
+        out("xmm2") _,
+        out("xmm3") _,
+        options(nostack),
+    );
+    (pid, output == *input)
+}
+
+#[inline(never)]
+unsafe fn n3_5_avx_spin_and_verify(input: &[u64; 32], spin_iters: u32) -> bool {
+    let mut output = [0u64; 32];
+    core::arch::asm!(
+        "vmovdqu ymm0, [{in_ptr} + 0]",
+        "vmovdqu ymm1, [{in_ptr} + 32]",
+        "vmovdqu ymm2, [{in_ptr} + 64]",
+        "vmovdqu ymm3, [{in_ptr} + 96]",
+        "vmovdqu ymm4, [{in_ptr} + 128]",
+        "vmovdqu ymm5, [{in_ptr} + 160]",
+        "vmovdqu ymm6, [{in_ptr} + 192]",
+        "vmovdqu ymm7, [{in_ptr} + 224]",
+        "2:",
+        "pause",
+        "dec {cnt:e}",
+        "jnz 2b",
+        "vmovdqu [{out_ptr} + 0], ymm0",
+        "vmovdqu [{out_ptr} + 32], ymm1",
+        "vmovdqu [{out_ptr} + 64], ymm2",
+        "vmovdqu [{out_ptr} + 96], ymm3",
+        "vmovdqu [{out_ptr} + 128], ymm4",
+        "vmovdqu [{out_ptr} + 160], ymm5",
+        "vmovdqu [{out_ptr} + 192], ymm6",
+        "vmovdqu [{out_ptr} + 224], ymm7",
+        "vzeroupper",
+        in_ptr = in(reg) input.as_ptr(),
+        out_ptr = in(reg) output.as_mut_ptr(),
+        cnt = inout(reg) spin_iters => _,
+        out("xmm0") _,
+        out("xmm1") _,
+        out("xmm2") _,
+        out("xmm3") _,
+        out("xmm4") _,
+        out("xmm5") _,
+        out("xmm6") _,
+        out("xmm7") _,
+        options(nostack),
+    );
+    output == *input
+}
+
+fn n3_5_make_ymm_pattern(tag: u64, round: u64) -> [u64; 32] {
+    let mut buf = [0u64; 32];
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = (tag << 56)
+            ^ ((i as u64) << 48)
+            ^ round.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 0x0000_C3C3_3C3C_7531;
+    }
+    buf
+}
+
+extern "C" fn n3_5_avx_sibling() -> ! {
+    use core::sync::atomic::Ordering;
+    N3_5_AVX_READY.store(1, Ordering::Release);
+    let mut round = 0u64;
+    while N3_5_AVX_STOP.load(Ordering::Acquire) == 0 {
+        round = round.wrapping_add(1);
+        let pat = n3_5_make_ymm_pattern(0xD4, round);
+        if !unsafe { n3_5_avx_spin_and_verify(&pat, 25_000) } {
+            N3_5_AVX_ERR.store(1, Ordering::Release);
+            break;
+        }
+        N3_5_AVX_ITERS.fetch_add(1, Ordering::Relaxed);
+        unsafe { userspace::syscall::sys_yield() };
+    }
+    unsafe { raw_exit(SYS_EXIT, 0) }
+}
+
+fn test_n3_5_xsave_avx_and_hwcap(results: &mut TestResult) {
+    const LEG: &str = "N3.5 XSAVE/XSAVEOPT state, AT_HWCAP, and signal fpstate sanitization";
+    print("Testing N3.5 XSAVE/AVX state, AT_HWCAP, and signal fpstate sanitization... ");
+    match unsafe { n3_5_xsave_avx_and_hwcap_inner() } {
+        Ok(avx_live) => {
+            if avx_live {
+                println("  N3.5 AVX/XSAVE live hardware probe: PASS (XCR0=0x7)");
+            } else {
+                println("  N3.5 FXSAVE fallback verified (no host AVX)");
+            }
+            results.pass(LEG);
+        }
+        Err(reason) => {
+            print("\n  N3.5 leg: ");
+            println(reason);
+            results.fail(LEG);
+        }
+    }
+}
+
+unsafe fn n3_5_xsave_avx_and_hwcap_inner() -> Result<bool, &'static str> {
+    use core::sync::atomic::Ordering;
+    const SYS_PIPE: u64 = 22;
+    const SYS_DUP2: u64 = 33;
+    const SYS_EXECVE: u64 = 59;
+    const SAFE_AT_HWCAP_MASK: u64 =
+        (1 << 0) | (1 << 4) | (1 << 8) | (1 << 15) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26);
+
+    // 1) Verify AT_HWCAP emitted on initial execve stack matches CPUID.01H:EDX & SAFE_AT_HWCAP_MASK.
+    const HWCAP_PROBE_CODE: &[u8] = &[
+        0x48, 0x8b, 0x0c, 0x24, 0x48, 0x8d, 0x5c, 0xcc, 0x10, 0x48, 0x83, 0x3b, 0x00, 0x48, 0x8d,
+        0x5b, 0x08, 0x75, 0xf6, 0x4d, 0x31, 0xe4, 0x48, 0x8b, 0x03, 0x48, 0x8b, 0x53, 0x08, 0x48,
+        0x83, 0xc3, 0x10, 0x48, 0x85, 0xc0, 0x74, 0x0b, 0x48, 0x83, 0xf8, 0x10, 0x75, 0xea, 0x49,
+        0x89, 0xd4, 0xeb, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x4c, 0x89, 0x24, 0x24, 0xbf, 0x03, 0x00,
+        0x00, 0x00, 0x48, 0x89, 0xe6, 0xba, 0x08, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00,
+        0x0f, 0x05, 0x31, 0xff, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    ];
+    let mut elf = [0u8; 1024];
+    elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&0x200u64.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    let p0 = &mut elf[64..120];
+    p0[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    p0[4..8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    p0[32..40].copy_from_slice(&1024u64.to_le_bytes());
+    p0[40..48].copy_from_slice(&4096u64.to_le_bytes());
+    p0[48..56].copy_from_slice(&4096u64.to_le_bytes());
+    elf[0x200..0x200 + HWCAP_PROBE_CODE.len()].copy_from_slice(HWCAP_PROBE_CODE);
+
+    const PATH_HWCAP: &[u8] = b"/n3_5_hwcap\0";
+    let _ = syscall1(SYS_UNLINK, PATH_HWCAP.as_ptr() as u64);
+    let fd = sys_open(PATH_HWCAP.as_ptr(), 0o1101, 0o755);
+    if is_error(fd) {
+        return Err("open /n3_5_hwcap failed");
+    }
+    let nw = syscall3(SYS_WRITE, fd, elf.as_ptr() as u64, elf.len() as u64) as i64;
+    sys_close(fd);
+    if nw != elf.len() as i64 {
+        let _ = syscall1(SYS_UNLINK, PATH_HWCAP.as_ptr() as u64);
+        return Err("write /n3_5_hwcap failed");
+    }
+
+    let mut fds = [0i32; 2];
+    if is_error(syscall1(SYS_PIPE, fds.as_mut_ptr() as u64)) {
+        let _ = syscall1(SYS_UNLINK, PATH_HWCAP.as_ptr() as u64);
+        return Err("pipe failed for AT_HWCAP probe");
+    }
+    let child = sys_fork();
+    if is_error(child) {
+        sys_close(fds[0] as u64);
+        sys_close(fds[1] as u64);
+        let _ = syscall1(SYS_UNLINK, PATH_HWCAP.as_ptr() as u64);
+        return Err("fork failed for AT_HWCAP probe");
+    }
+    if child == 0 {
+        sys_close(fds[0] as u64);
+        if fds[1] != 3 {
+            let _ = syscall2(SYS_DUP2, fds[1] as u64, 3);
+            sys_close(fds[1] as u64);
+        }
+        let argv = [PATH_HWCAP.as_ptr() as u64, 0];
+        let envp = [0u64];
+        let _ = syscall3(
+            SYS_EXECVE,
+            PATH_HWCAP.as_ptr() as u64,
+            argv.as_ptr() as u64,
+            envp.as_ptr() as u64,
+        );
+        raw_exit(SYS_EXIT, 200);
+    }
+    sys_close(fds[1] as u64);
+    let mut raw = [0u8; 8];
+    let nr = sys_read(fds[0] as u64, raw.as_mut_ptr(), 8) as i64;
+    sys_close(fds[0] as u64);
+    let rc = reap_pid(child);
+    let _ = syscall1(SYS_UNLINK, PATH_HWCAP.as_ptr() as u64);
+    if rc != Some(0) || nr != 8 {
+        return Err("AT_HWCAP probe exec failed");
+    }
+    let at_hwcap = u64::from_le_bytes(raw);
+    let (cpuid1_ecx, cpuid1_edx) = n3_5_cpuid1();
+    let expected_hwcap = (cpuid1_edx as u64) & SAFE_AT_HWCAP_MASK;
+    if at_hwcap != expected_hwcap || (at_hwcap & ((1 << 24) | (1 << 25) | (1 << 26))) == 0 {
+        return Err("AT_HWCAP mismatch or missing FXSR/SSE/SSE2 bits");
+    }
+
+    let has_osxsave = (cpuid1_ecx & (1 << 27)) != 0;
+    let has_avx_cpuid = (cpuid1_ecx & (1 << 28)) != 0;
+    let xcr0 = if has_osxsave { n3_5_xgetbv0() } else { 0 };
+    let avx_live = has_osxsave && has_avx_cpuid && ((xcr0 & 0x6) == 0x6);
+
+    // 2) Run signal fpstate + hostile rt_sigreturn + (when available) AVX YMM tests in an isolated child.
+    let worker = sys_fork();
+    if is_error(worker) {
+        return Err("fork failed for N3.5 worker");
+    }
+    if worker == 0 {
+        N3_5_SIG_COUNT.store(0, Ordering::Release);
+        N3_5_SIG_ERR.store(0, Ordering::Release);
+        N3_5_EXPECT_XCR0.store(xcr0, Ordering::Release);
+
+        // Register SIGUSR1 handler (checks 64B fpstate + FP_XSTATE_MAGIC1 + forges XSAVE header).
+        let act1: [u64; 4] = [
+            n3_5_sigusr1_forged_handler as *const () as usize as u64,
+            SA_RESTORER_FLAG | S8_SA_SIGINFO_FLAG,
+            pi_sigreturn_trampoline as unsafe extern "C" fn() as usize as u64,
+            0,
+        ];
+        if syscall4(SYS_RT_SIGACTION, SIGUSR1_NR, act1.as_ptr() as u64, 0, 8) != 0 {
+            raw_exit(SYS_EXIT_GROUP, 11);
+        }
+        let my_pid = sys_getpid();
+        let sse_pat: [u64; 8] = [
+            0x1111_2222_3333_4444,
+            0x5555_6666_7777_8888,
+            0x9999_AAAA_BBBB_CCCC,
+            0xDDDD_EEEE_FFFF_0001,
+            0x0123_4567_89AB_CDEF,
+            0xFEDC_BA98_7654_3210,
+            0xCAFE_BABE_DEAD_BEEF,
+            0x1357_9BDF_2468_ACE0,
+        ];
+        if !n3_5_sse_across_kill(&sse_pat, my_pid, SIGUSR1_NR)
+            || N3_5_SIG_COUNT.load(Ordering::Acquire) != 1
+            || N3_5_SIG_ERR.load(Ordering::Acquire) != 0
+        {
+            raw_exit(SYS_EXIT_GROUP, 12);
+        }
+
+        if avx_live {
+            // 2a) YMM0..YMM7 across syscalls (SYS_getpid + SYS_sched_yield).
+            let pat_sys = n3_5_make_ymm_pattern(0xA7, 1);
+            if !n3_5_avx_across_syscalls(&pat_sys) {
+                raw_exit(SYS_EXIT_GROUP, 21);
+            }
+
+            // 2b) YMM0..YMM3 across fork() — both parent and child must observe bit-exact low & high lanes.
+            let mut pat_fork = [0u64; 16];
+            pat_fork.copy_from_slice(&pat_sys[..16]);
+            let (fpid, f_ok) = n3_5_avx_across_fork(&pat_fork);
+            if fpid < 0 {
+                raw_exit(SYS_EXIT_GROUP, 22);
+            }
+            if fpid == 0 {
+                raw_exit(SYS_EXIT_GROUP, if f_ok { 0 } else { 23 });
+            }
+            if !f_ok || reap_pid(fpid as u64) != Some(0) {
+                raw_exit(SYS_EXIT_GROUP, 24);
+            }
+
+            // 2c) YMM0..YMM3 across SIGUSR2 delivery + handler clobber + rt_sigreturn.
+            N3_5_SIG_COUNT.store(0, Ordering::Release);
+            N3_5_SIG_ERR.store(0, Ordering::Release);
+            N3_5_EXPECT_YMM0_HI_LO.store(pat_fork[2], Ordering::Release);
+            N3_5_EXPECT_YMM0_HI_HI.store(pat_fork[3], Ordering::Release);
+            let act2: [u64; 4] = [
+                n3_5_sigusr2_avx_handler as *const () as usize as u64,
+                SA_RESTORER_FLAG | S8_SA_SIGINFO_FLAG,
+                pi_sigreturn_trampoline as unsafe extern "C" fn() as usize as u64,
+                0,
+            ];
+            if syscall4(SYS_RT_SIGACTION, S4_SIGUSR2_NR, act2.as_ptr() as u64, 0, 8) != 0 {
+                raw_exit(SYS_EXIT_GROUP, 25);
+            }
+            if !n3_5_avx_across_kill(&pat_fork, my_pid, S4_SIGUSR2_NR)
+                || N3_5_SIG_COUNT.load(Ordering::Acquire) != 1
+                || N3_5_SIG_ERR.load(Ordering::Acquire) != 0
+            {
+                raw_exit(SYS_EXIT_GROUP, 26);
+            }
+
+            // 2d) Concurrent 2-thread YMM0..YMM7 IRQ preemption isolation.
+            N3_5_AVX_READY.store(0, Ordering::Release);
+            N3_5_AVX_STOP.store(0, Ordering::Release);
+            N3_5_AVX_ERR.store(0, Ordering::Release);
+            N3_5_AVX_ITERS.store(0, Ordering::Release);
+            GROUP_TID_WORD.store(-1, Ordering::SeqCst);
+            let tid = raw_clone(
+                THREAD_FLAGS | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID,
+                group_stack_top(),
+                core::ptr::null_mut(),
+                GROUP_TID_WORD.as_ptr(),
+                n3_5_avx_sibling,
+            );
+            if is_error(tid) || tid == 0 {
+                raw_exit(SYS_EXIT_GROUP, 27);
+            }
+            for _ in 0..THREAD_POLL_YIELDS {
+                if N3_5_AVX_READY.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+                userspace::syscall::sys_yield();
+            }
+            if N3_5_AVX_READY.load(Ordering::Acquire) == 0 {
+                N3_5_AVX_STOP.store(1, Ordering::Release);
+                let _ = g8_join_thread();
+                raw_exit(SYS_EXIT_GROUP, 28);
+            }
+            let sleep_1ms = [0i64, 1_000_000i64];
+            let mut main_ok = true;
+            for round in 1..=20u64 {
+                if N3_5_AVX_ERR.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+                let pat = n3_5_make_ymm_pattern(0xC3, round);
+                if !n3_5_avx_spin_and_verify(&pat, 25_000) {
+                    main_ok = false;
+                    break;
+                }
+                if (round & 3) == 0 {
+                    let _ = syscall2(SYS_NANOSLEEP, sleep_1ms.as_ptr() as u64, 0);
+                } else {
+                    userspace::syscall::sys_yield();
+                }
+            }
+            N3_5_AVX_STOP.store(1, Ordering::Release);
+            let joined = g8_join_thread();
+            if !joined
+                || !main_ok
+                || N3_5_AVX_ERR.load(Ordering::Acquire) != 0
+                || N3_5_AVX_ITERS.load(Ordering::Relaxed) == 0
+            {
+                raw_exit(SYS_EXIT_GROUP, 29);
+            }
+        }
+
+        raw_exit(SYS_EXIT_GROUP, 0);
+    }
+
+    match reap_pid(worker) {
+        Some(0) => Ok(avx_live),
+        Some(11) => Err("rt_sigaction(SIGUSR1) failed"),
+        Some(12) => Err("forged rt_sigreturn XSAVE header sanitization or SSE restore failed"),
+        Some(21) => Err("AVX YMM0-YMM7 state corrupted across syscalls"),
+        Some(22) | Some(23) | Some(24) => Err("AVX YMM0-YMM3 state corrupted across fork()"),
+        Some(25) | Some(26) => Err("AVX YMM0-YMM3 state corrupted across signal/rt_sigreturn"),
+        Some(27) | Some(28) | Some(29) => {
+            Err("AVX YMM0-YMM7 state corrupted across timer preemption")
+        }
+        _ => Err("N3.5 worker exited abnormally"),
+    }
 }
 
 /// A shared exact mapping is shared: a fork child's write reaches the parent.

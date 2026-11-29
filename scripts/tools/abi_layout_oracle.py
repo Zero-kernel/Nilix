@@ -494,8 +494,8 @@ CONST_REFS = {
                     cite="uapi ucontext: 8+8+24+256+8 (kernel 8-byte sigset)"),
     "SIGINFO_SIZE": dict(expected=128, layer=LINUX_UAPI,
                          cite="uapi/asm-generic/siginfo.h"),
-    "FXSAVE_SIZE": dict(expected=512, layer=LINUX_UAPI,
-                        cite="Intel SDM FXSAVE image"),
+    "FXSAVE_SIZE": dict(expected=832, layer=LINUX_UAPI,
+                        cite="Intel SDM XSAVE image (512B FXSAVE + 64B XSAVE header + 256B AVX YMM_Hi128)"),
     "MC_R8": dict(expected=48, layer=LINUX_UAPI, cite="sigcontext greg r8 (mcontext+0)"),
     "MC_R9": dict(expected=56, layer=LINUX_UAPI, cite="sigcontext greg r9"),
     "MC_R10": dict(expected=64, layer=LINUX_UAPI, cite="sigcontext greg r10"),
@@ -527,8 +527,8 @@ CONST_REFS = {
     # gate) -- the exact contract D1RES-R1's buffer conversion must NOT disturb.
     "OFF_FPSTATE": dict(expected=440, layer=ZEROOS_FRAME_CONTRACT,
                         cite="Zero-OS contiguous placement: OFF_UC+UC_SIZE+SIGINFO_SIZE = 8+304+128"),
-    "FRAME_SIZE": dict(expected=952, layer=ZEROOS_FRAME_CONTRACT,
-                       cite="Zero-OS: OFF_FPSTATE(440)+FXSAVE_SIZE(512)"),
+    "FRAME_SIZE": dict(expected=1272, layer=ZEROOS_FRAME_CONTRACT,
+                       cite="Zero-OS: OFF_FPSTATE(440)+FXSAVE_SIZE(832)"),
     "SIGRETURN_FPSTATE_FROM_UC": dict(expected=432, layer=ZEROOS_FRAME_CONTRACT,
                                       cite="Zero-OS SROP gate: OFF_FPSTATE-OFF_UC = 440-8"),
     # dirent64 wire name offset + kernel sigset size + rt_sigaction wire size.

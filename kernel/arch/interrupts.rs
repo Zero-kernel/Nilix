@@ -50,8 +50,8 @@ const SERIAL_PORT: u16 = 0x3F8;
 // R65-18 FIX + R66-7 SMP FIX: Per-CPU FPU/SSE State Save for Interrupt Handlers
 // ============================================================================
 
-/// FXSAVE 区域大小（512 字节）
-const FXSAVE_SIZE: usize = 512;
+/// N3.5: FPU/SIMD/XSAVE 区域大小（832 字节，64B 对齐）
+const FXSAVE_SIZE: usize = kernel_core::fpu::FPU_STATE_SIZE;
 
 /// R66-7 FIX: Per-CPU FPU save area for interrupt handlers.
 ///
@@ -70,15 +70,32 @@ struct IrqFpuSaveArea {
 // permits only the outermost pair to save/restore; NMI does not access the buffer.
 unsafe impl Sync for IrqFpuSaveArea {}
 
-/// R66-7 FIX: Per-CPU FPU save areas using CpuLocal.
+impl IrqFpuSaveArea {
+    const fn new() -> Self {
+        Self {
+            data: core::cell::UnsafeCell::new([0; FXSAVE_SIZE]),
+        }
+    }
+}
+
+/// R66-7 + N3.5: Per-CPU 64B-aligned FPU/XSAVE save areas in static `.bss`.
+///
+/// Placed in `.bss` (zero heap, zero ELF `.data`) rather than heap-backed
+/// `CpuLocal` so enlarging the XSAVE buffer to 832 bytes does not grow boot
+/// heap footprint and IRQ paths avoid `Once` indirection entirely.
 ///
 /// # Safety
 ///
-/// Each CPU exclusively accesses its own FPU save area. The 64-byte
-/// alignment satisfies FXSAVE64/FXRSTOR64 requirements.
-static IRQ_FPU_AREAS: CpuLocal<IrqFpuSaveArea> = CpuLocal::new(|| IrqFpuSaveArea {
-    data: core::cell::UnsafeCell::new([0; FXSAVE_SIZE]),
-});
+/// Each CPU exclusively accesses `IRQ_FPU_AREAS[current_cpu_id()]` with
+/// interrupts disabled. The 64-byte alignment satisfies XSAVE64/XSAVEOPT64/XRSTOR64.
+static IRQ_FPU_AREAS: [IrqFpuSaveArea; cpu_local::MAX_CPUS] =
+    [const { IrqFpuSaveArea::new() }; cpu_local::MAX_CPUS];
+
+#[inline]
+fn irq_fpu_area() -> &'static IrqFpuSaveArea {
+    let cpu = cpu_local::current_cpu_id();
+    &IRQ_FPU_AREAS[cpu.min(cpu_local::MAX_CPUS - 1)]
+}
 
 /// R67-7 FIX: Per-CPU nesting depth for IRQ FPU saves.
 ///
@@ -102,7 +119,6 @@ static IRQ_FPU_TS_WAS_SET: CpuLocal<AtomicBool> = CpuLocal::new(|| AtomicBool::n
 /// if `Once::call_once()` attempts to heap-allocate while the heap lock
 /// is held by the interrupted code path.
 pub fn force_init_irq_cpu_locals() {
-    IRQ_FPU_AREAS.force_init();
     IRQ_FPU_DEPTH.force_init();
     IRQ_FPU_TS_WAS_SET.force_init();
 }
@@ -154,15 +170,9 @@ unsafe fn irq_save_fpu() {
         unsafe { Cr0::write(cr0) };
     }
 
-    // Outermost save - actually perform FXSAVE
-    IRQ_FPU_AREAS.with(|area| {
-        let ptr = area.data.get().cast::<u8>();
-        core::arch::asm!(
-            "fxsave64 [{}]",
-            in(reg) ptr,
-            options(nostack)
-        );
-    });
+    // Outermost save - perform XSAVEOPT/XSAVE (or FXSAVE fallback)
+    let ptr = irq_fpu_area().data.get().cast::<u8>();
+    kernel_core::fpu::save_fpu_state(ptr);
 }
 
 /// R65-18 FIX + R66-7 FIX + R67-7 FIX: Restore FPU/SSE state after IRQ handler work.
@@ -201,15 +211,9 @@ unsafe fn irq_restore_fpu() {
         // Not the outermost - don't restore yet
         return;
     }
-    // Outermost restore - actually perform FXRSTOR
-    IRQ_FPU_AREAS.with(|area| {
-        let ptr = area.data.get().cast::<u8>();
-        core::arch::asm!(
-            "fxrstor64 [{}]",
-            in(reg) ptr,
-            options(nostack)
-        );
-    });
+    // Outermost restore - perform XRSTOR (or FXRSTOR fallback)
+    let ptr = irq_fpu_area().data.get().cast::<u8>();
+    kernel_core::fpu::restore_fpu_state(ptr);
 
     // R69-2: Restore CR0.TS if it was set before IRQ entry (lazy FPU).
     // This ensures lazy FPU semantics continue for the user process.
@@ -948,7 +952,19 @@ pub fn init() {
     klog_always!("Interrupt Descriptor Table (IDT) loaded");
     klog_always!("  Exception handlers: 20 (double fault uses IST)");
     klog_always!("  Hardware interrupt handlers: 3 (Timer, Keyboard, Serial)");
-    klog_always!("  FPU/SIMD support enabled (FXSAVE/FXRSTOR ready)");
+    if kernel_core::fpu::xsave_enabled() {
+        klog_always!(
+            "  FPU/SIMD support enabled ({} ready, XCR0=0x{:x})",
+            if kernel_core::fpu::xsaveopt_enabled() {
+                "XSAVEOPT/XRSTOR"
+            } else {
+                "XSAVE/XRSTOR"
+            },
+            kernel_core::fpu::xcr0_mask()
+        );
+    } else {
+        klog_always!("  FPU/SIMD support enabled (FXSAVE/FXRSTOR ready)");
+    }
 }
 
 /// Load IDT on an Application Processor.
@@ -1334,7 +1350,7 @@ extern "C" fn device_not_available_handler(stack_frame: &mut InterruptStackFrame
                     if let Some(mut pcb) = prev_proc.try_lock() {
                         let fx_ptr = pcb.context.fx.data.as_mut_ptr();
                         unsafe {
-                            core::arch::asm!("fxsave64 [{}]", in(reg) fx_ptr, options(nostack));
+                            kernel_core::fpu::save_fpu_state(fx_ptr);
                         }
                         pcb.fpu_used = true;
                         true
@@ -1363,7 +1379,7 @@ extern "C" fn device_not_available_handler(stack_frame: &mut InterruptStackFrame
                     if let Some(mut pcb) = cur_proc.try_lock() {
                         let fx_ptr = pcb.context.fx.data.as_ptr();
                         unsafe {
-                            core::arch::asm!("fxrstor64 [{}]", in(reg) fx_ptr, options(nostack));
+                            kernel_core::fpu::restore_fpu_state(fx_ptr);
                         }
                         pcb.fpu_used = true;
                         per_cpu.set_fpu_owner(current);
@@ -2228,19 +2244,17 @@ fn extract_irq_user_context(
 /// + read TS/owner lock-free, THEN decide which source to use, THEN optionally
 /// try_lock the PCB for context.fx. On contention, DEFER emits the default state
 /// (no half-image leak).
-unsafe fn capture_irq_sigframe_fpu(pid: usize) -> [u8; 512] {
+unsafe fn capture_irq_sigframe_fpu(pid: usize) -> [u8; FXSAVE_SIZE] {
     // Phase 1: Lock-free snapshot (IF=0, same-CPU — no race).
     let per_cpu = current_cpu();
-    let mut local_irq_area = [0u8; 512];
+    let mut local_irq_area = [0u8; FXSAVE_SIZE];
 
     // Copy from the IRQ FPU save area
-    IRQ_FPU_AREAS.with(|area| {
-        core::ptr::copy_nonoverlapping(
-            area.data.get().cast::<u8>(),
-            local_irq_area.as_mut_ptr(),
-            512,
-        );
-    });
+    core::ptr::copy_nonoverlapping(
+        irq_fpu_area().data.get().cast::<u8>(),
+        local_irq_area.as_mut_ptr(),
+        FXSAVE_SIZE,
+    );
 
     let ts_was_set = IRQ_FPU_TS_WAS_SET.with(|flag| flag.load(Ordering::Relaxed));
     let fpu_owner = per_cpu.get_fpu_owner();

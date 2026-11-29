@@ -36,9 +36,9 @@ pub mod smp;
 pub mod syscall;
 
 pub use context_switch::{
-    assert_kernel_context, enter_usermode, init_fpu, jump_to_usermode, switch_context,
-    switch_to_user, validate_kernel_context, Context, FxSaveArea, USER_CODE_SELECTOR,
-    USER_DATA_SELECTOR,
+    assert_kernel_context, enter_usermode, init_fpu, init_fpu_for_ap, jump_to_usermode,
+    switch_context, switch_to_user, validate_kernel_context, Context, FxSaveArea,
+    USER_CODE_SELECTOR, USER_DATA_SELECTOR,
 };
 pub use cpu_protection::{
     check_cpu_features, enable_protections, require_smap_support, CpuProtectionStatus,

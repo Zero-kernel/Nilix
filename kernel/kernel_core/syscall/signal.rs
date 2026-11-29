@@ -1020,7 +1020,7 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
     let fp_va = uc_va
         .checked_add(crate::signal_frame::SIGRETURN_FPSTATE_FROM_UC)
         .unwrap_or(0);
-    let mut fxbuf = [0u8; 512];
+    let mut fxbuf = [0u8; crate::signal_frame::FXSAVE_SIZE];
     if copy_from_user(&mut fxbuf, fp_va as *const u8).is_err() {
         crate::process::terminate_group_self_and_halt(pid, 139);
     }
@@ -1611,7 +1611,7 @@ pub(super) fn finish_signal_tail_step(
             rip: saved_rip,    // user RIP (or rewound `syscall` for SA_RESTART)
             rflags: frame.r11, // user RFLAGS
         };
-        let mut fxcopy = [0u8; 512];
+        let mut fxcopy = [0u8; crate::signal_frame::FXSAVE_SIZE];
         fxcopy.copy_from_slice(&fx[..]);
         (ctx, fxcopy)
     });
@@ -1783,24 +1783,13 @@ pub(super) fn resolve_sigframe_stack_irq(
     }
 }
 
-/// M0-7 SLICE 3b: FPU state helpers for IRQ signal delivery.
-pub fn default_fxsave_area() -> [u8; 512] {
-    let mut area = [0u8; 512];
-    // FCW (bytes 0..2) = 0x037F (x87 default control word)
-    area[0] = 0x7F;
-    area[1] = 0x03;
-    // MXCSR (bytes 24..28) = 0x1F80 (SSE default)
-    area[24] = 0x80;
-    area[25] = 0x1F;
-    // All XMM registers and x87 stack = zero (already zeroed by [0u8; 512])
-    area
+/// M0-7 SLICE 3b + N3.5: FPU/XSAVE state helpers for IRQ signal delivery.
+pub fn default_fxsave_area() -> [u8; crate::fpu::FPU_STATE_SIZE] {
+    crate::fpu::default_fpu_state()
 }
 
-pub fn sanitize_fxsave_for_export(area: &mut [u8; 512]) {
-    // Zero the reserved tail (bytes 416..512) to prevent kernel info leak.
-    for i in 416..512 {
-        area[i] = 0;
-    }
+pub fn sanitize_fxsave_for_export(area: &mut [u8; crate::fpu::FPU_STATE_SIZE]) {
+    crate::signal_frame::sanitize_fxsave_for_export(area);
 }
 
 // R188-U09-1 FIX: Keep the IRQ-return handler-entry flags on the same sanitizer
@@ -1889,7 +1878,7 @@ pub fn try_deliver_signal_on_irq_return(
     interrupted_r13: u64,
     interrupted_r14: u64,
     interrupted_r15: u64,
-    fpu_state: &[u8; 512],
+    fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
 ) -> Option<(u64, u64, u64)> {
     // FIX A: try_get_process instead of blocking get_process.
     let proc_arc = match crate::process::try_get_process(pid as usize) {

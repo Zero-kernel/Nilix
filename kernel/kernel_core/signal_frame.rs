@@ -31,10 +31,11 @@ const PRETCODE_SIZE: u64 = 8;
 /// ucontext = uc_flags(8) + uc_link(8) + uc_stack(24) + sigcontext(256) + uc_sigmask(8).
 const UC_SIZE: u64 = 304;
 const SIGINFO_SIZE: u64 = 128;
-/// FXSAVE legacy area (no XSAVE/AVX in this kernel — `fxsave64` only).
-pub const FXSAVE_SIZE: usize = 512;
+/// N3.5: Unified 832-byte FPU/XSAVE area (512B FXSAVE + 64B XSAVE header + 256B AVX YMM_Hi128).
+pub const FXSAVE_SIZE: usize = 832;
+const _: () = assert!(FXSAVE_SIZE == crate::fpu::FPU_STATE_SIZE);
 /// Total frame size (pretcode + ucontext + siginfo + fpstate).
-const FRAME_SIZE: u64 = PRETCODE_SIZE + UC_SIZE + SIGINFO_SIZE + FXSAVE_SIZE as u64; // 952
+const FRAME_SIZE: u64 = PRETCODE_SIZE + UC_SIZE + SIGINFO_SIZE + FXSAVE_SIZE as u64; // 1272
 
 /// D1RES-R1: byte size of the caller-provided in-place staging buffer for
 /// `assemble_sigframe`. Derived from `FRAME_SIZE` (single source of truth — no
@@ -247,21 +248,20 @@ pub fn compute_sigframe_layout_with_redzone(
     } else {
         target_rsp
     };
-    // Place the frame so frame_base ≡ 8 (mod 16): align the candidate down to 16
-    // then drop 8. fpstate (frame_base + 440) is then 16-aligned for fxrstor64.
+    // Place the frame so frame_base ≡ 8 (mod 64):
+    //   - frame_base % 16 == 8 (SysV AMD64 handler entry RSP)
+    //   - (frame_base + OFF_FPSTATE) == (8 + 440) = 448 ≡ 0 (mod 64) for XRSTOR64!
     let candidate = top.checked_sub(FRAME_SIZE).ok_or(SyscallError::E2BIG)?;
-    let frame_base = (candidate & !0xF)
-        .checked_sub(8)
-        .ok_or(SyscallError::E2BIG)?;
+    let frame_base = (candidate.checked_sub(8).ok_or(SyscallError::E2BIG)? & !0x3F) + 8;
     if frame_base < stack_floor {
         return Err(SyscallError::E2BIG);
     }
     // Structural invariants (defense-in-depth; a corrupt layout must NEVER reach Ring 3).
     debug_assert_eq!(frame_base & 0xF, 8, "handler-entry RSP must be %16==8");
     debug_assert_eq!(
-        (frame_base + OFF_FPSTATE) & 0xF,
+        (frame_base + OFF_FPSTATE) & 0x3F,
         0,
-        "fpstate must be 16-aligned"
+        "fpstate must be 64-aligned for XSAVE/XRSTOR"
     );
     if frame_base & 0xF != 8 {
         return Err(SyscallError::EFAULT);
@@ -402,21 +402,81 @@ pub fn assemble_sigframe_full(
 /// residue from before the `fxsave64`.
 const FXSAVE_RESERVED_TAIL: usize = 416;
 
-/// Sanitize a live kernel FXSAVE image for export to the user sigframe: zero the
-/// ENTIRE non-architectural reserved tail (bytes 416..512) so no kernel-stack residue
-/// leaks through the frame. The architectural fields (0..416 — control/status, x87
-/// regs, XMM0..XMM15) are preserved. `fxrstor64` ignores the reserved tail, so
-/// zeroing it is behavior-neutral for the handler.
+/// Sanitize a live kernel FPU/XSAVE image for export to the user sigframe:
+/// - Zeroes legacy non-architectural reserved bytes `416..464`.
+/// - When XSAVE is active (`xcr0_mask() != 0`): populates Linux x86-64
+///   `struct _fpx_sw_bytes` (`FP_XSTATE_MAGIC1`, `extended_size = 832`,
+///   `xfeatures = xcr0`, `xstate_size = 832`) at `464..512`, masks `xstate_bv`
+///   to `xcr0`, zeroes `xcomp_bv` + header reserved bytes `520..576`, and
+///   zeroes `YMM_Hi128` (`576..832`) if AVX state is not present in `xstate_bv`.
+/// - When XSAVE is inactive (`xcr0_mask() == 0`): zeroes `464..832` completely.
 pub fn sanitize_fxsave_for_export(fx: &mut [u8; FXSAVE_SIZE]) {
-    for b in fx.iter_mut().skip(FXSAVE_RESERVED_TAIL) {
+    use crate::fpu::{
+        FPU_STATE_SIZE, FP_XSTATE_MAGIC1, FXSAVE_LEGACY_SIZE, FXSAVE_SW_RESERVED_OFFSET, XCR0_AVX,
+        XSAVE_HEADER_OFFSET, XSAVE_YMM_HI_OFFSET,
+    };
+
+    for b in &mut fx[FXSAVE_RESERVED_TAIL..FXSAVE_SW_RESERVED_OFFSET] {
         *b = 0;
+    }
+
+    let xcr0 = crate::fpu::xcr0_mask();
+    if xcr0 == 0 {
+        for b in &mut fx[FXSAVE_SW_RESERVED_OFFSET..FPU_STATE_SIZE] {
+            *b = 0;
+        }
+        return;
+    }
+
+    // Write Linux x86-64 `struct _fpx_sw_bytes` at [464..512).
+    for b in &mut fx[FXSAVE_SW_RESERVED_OFFSET..FXSAVE_LEGACY_SIZE] {
+        *b = 0;
+    }
+    fx[FXSAVE_SW_RESERVED_OFFSET..FXSAVE_SW_RESERVED_OFFSET + 4]
+        .copy_from_slice(&FP_XSTATE_MAGIC1.to_le_bytes());
+    fx[FXSAVE_SW_RESERVED_OFFSET + 4..FXSAVE_SW_RESERVED_OFFSET + 8]
+        .copy_from_slice(&(FPU_STATE_SIZE as u32).to_le_bytes());
+    fx[FXSAVE_SW_RESERVED_OFFSET + 8..FXSAVE_SW_RESERVED_OFFSET + 16]
+        .copy_from_slice(&xcr0.to_le_bytes());
+    fx[FXSAVE_SW_RESERVED_OFFSET + 16..FXSAVE_SW_RESERVED_OFFSET + 20]
+        .copy_from_slice(&(FPU_STATE_SIZE as u32).to_le_bytes());
+
+    // Sanitize XSAVE header [512..576): clamp xstate_bv, force xcomp_bv=0 and reserved=0.
+    let mut xstate_bv = u64::from_le_bytes([
+        fx[XSAVE_HEADER_OFFSET],
+        fx[XSAVE_HEADER_OFFSET + 1],
+        fx[XSAVE_HEADER_OFFSET + 2],
+        fx[XSAVE_HEADER_OFFSET + 3],
+        fx[XSAVE_HEADER_OFFSET + 4],
+        fx[XSAVE_HEADER_OFFSET + 5],
+        fx[XSAVE_HEADER_OFFSET + 6],
+        fx[XSAVE_HEADER_OFFSET + 7],
+    ]);
+    xstate_bv &= xcr0;
+    fx[XSAVE_HEADER_OFFSET..XSAVE_HEADER_OFFSET + 8].copy_from_slice(&xstate_bv.to_le_bytes());
+    for b in &mut fx[XSAVE_HEADER_OFFSET + 8..XSAVE_YMM_HI_OFFSET] {
+        *b = 0;
+    }
+    if (xstate_bv & XCR0_AVX) == 0 {
+        for b in &mut fx[XSAVE_YMM_HI_OFFSET..FPU_STATE_SIZE] {
+            *b = 0;
+        }
     }
 }
 
-/// Mask the user-supplied MXCSR in an inbound FXSAVE image so `fxrstor64` on the
-/// kernel exit path cannot #GP on reserved MXCSR bits. `cpu_mask` is the live
-/// `MXCSR_MASK` (falls back to `MXCSR_DEFAULT_MASK` when reported as 0).
+/// Sanitize a user-supplied FPU/XSAVE image on `rt_sigreturn` so `xrstor64` /
+/// `fxrstor64` on the kernel exit path cannot `#GP`:
+/// - Masks `MXCSR` with `cpu_mask` (`MXCSR_DEFAULT_MASK` if 0).
+/// - Masks `xstate_bv` (`[512..520)`) with active `xcr0_mask()` (forbidding
+///   unsupported XCR0 feature bits that would `#GP` in `xrstor64`).
+/// - Forces `xcomp_bv` (`[520..528)`) = 0 and XSAVE header reserved bytes
+///   `[528..576)` = 0 (forbidding forged compacted format or non-zero reserved).
+/// - Zeroes legacy reserved/sw_reserved bytes `[416..512)`.
 pub fn sanitize_inbound_fxsave(fx: &mut [u8; FXSAVE_SIZE], cpu_mask: u32) {
+    use crate::fpu::{
+        FPU_STATE_SIZE, FXSAVE_LEGACY_SIZE, XCR0_AVX, XSAVE_HEADER_OFFSET, XSAVE_YMM_HI_OFFSET,
+    };
+
     let mask = if cpu_mask == 0 {
         MXCSR_DEFAULT_MASK
     } else {
@@ -431,6 +491,40 @@ pub fn sanitize_inbound_fxsave(fx: &mut [u8; FXSAVE_SIZE], cpu_mask: u32) {
     mxcsr &= mask;
     let bytes = mxcsr.to_ne_bytes();
     fx[FXSAVE_MXCSR_OFF..FXSAVE_MXCSR_OFF + 4].copy_from_slice(&bytes);
+
+    for b in &mut fx[FXSAVE_RESERVED_TAIL..FXSAVE_LEGACY_SIZE] {
+        *b = 0;
+    }
+
+    let xcr0 = crate::fpu::xcr0_mask();
+    if xcr0 == 0 {
+        for b in &mut fx[XSAVE_HEADER_OFFSET..FPU_STATE_SIZE] {
+            *b = 0;
+        }
+        return;
+    }
+
+    let mut xstate_bv = u64::from_le_bytes([
+        fx[XSAVE_HEADER_OFFSET],
+        fx[XSAVE_HEADER_OFFSET + 1],
+        fx[XSAVE_HEADER_OFFSET + 2],
+        fx[XSAVE_HEADER_OFFSET + 3],
+        fx[XSAVE_HEADER_OFFSET + 4],
+        fx[XSAVE_HEADER_OFFSET + 5],
+        fx[XSAVE_HEADER_OFFSET + 6],
+        fx[XSAVE_HEADER_OFFSET + 7],
+    ]);
+    xstate_bv &= xcr0;
+    fx[XSAVE_HEADER_OFFSET..XSAVE_HEADER_OFFSET + 8].copy_from_slice(&xstate_bv.to_le_bytes());
+    // Force standard (non-compacted) format: xcomp_bv = 0, reserved header = 0.
+    for b in &mut fx[XSAVE_HEADER_OFFSET + 8..XSAVE_YMM_HI_OFFSET] {
+        *b = 0;
+    }
+    if (xstate_bv & XCR0_AVX) == 0 {
+        for b in &mut fx[XSAVE_YMM_HI_OFFSET..FPU_STATE_SIZE] {
+            *b = 0;
+        }
+    }
 }
 
 /// SROP gate: a restored user RIP/RSP must be a canonical, low-half (Ring-3) address —
@@ -539,10 +633,10 @@ pub fn parse_and_validate_mcontext(mc: &[u8; MCONTEXT_SIZE]) -> Result<SavedUser
 // ====================================================================================
 
 fn selftest_layout_alignment() {
-    // Sweep a range of interrupted RSPs (all 16-aligned and mis-aligned) and assert
-    // frame_base %16 == 8 (handler entry) and fpstate 16-aligned, for every parity.
+    // Sweep a full 64-byte period of interrupted RSPs and assert frame_base % 16 == 8
+    // (SysV handler entry) and fpstate_va % 64 == 0 (XSAVE/XRSTOR 64B requirement).
     let floor = 0x10_0000u64;
-    for delta in 0..32u64 {
+    for delta in 0..64u64 {
         let rsp = 0x40_0000u64 + delta;
         let layout = compute_sigframe_layout(rsp, floor).expect("layout");
         assert_eq!(
@@ -551,9 +645,9 @@ fn selftest_layout_alignment() {
             "frame_base must be %16==8 (rsp+{delta})"
         );
         assert_eq!(
-            layout.fpstate_va & 0xF,
+            layout.fpstate_va & 0x3F,
             0,
-            "fpstate must be 16-aligned (rsp+{delta})"
+            "fpstate must be 64-aligned for XSAVE/XRSTOR (rsp+{delta})"
         );
         // Contiguous-offset contract the rt_sigreturn re-derivation depends on.
         assert_eq!(layout.uc_va, layout.frame_base + OFF_UC);
@@ -593,11 +687,35 @@ fn selftest_assemble_roundtrip() {
         fx[FXSAVE_MXCSR_OFF], 0x80,
         "architectural MXCSR byte must survive"
     );
-    for (i, b) in fx.iter().enumerate().skip(FXSAVE_RESERVED_TAIL) {
+    for i in FXSAVE_RESERVED_TAIL..crate::fpu::FXSAVE_SW_RESERVED_OFFSET {
         assert_eq!(
-            *b, 0,
+            fx[i], 0,
             "FXSAVE reserved tail byte {i} must be zeroed (info-leak gate)"
         );
+    }
+    for i in (crate::fpu::XSAVE_HEADER_OFFSET + 8)..crate::fpu::XSAVE_YMM_HI_OFFSET {
+        assert_eq!(
+            fx[i], 0,
+            "XSAVE header reserved/xcomp_bv byte {i} must be zeroed"
+        );
+    }
+    if crate::fpu::xcr0_mask() == 0 {
+        for i in crate::fpu::FXSAVE_SW_RESERVED_OFFSET..FXSAVE_SIZE {
+            assert_eq!(
+                fx[i], 0,
+                "legacy FXSAVE tail byte {i} must be zeroed when XSAVE is off"
+            );
+        }
+    } else {
+        let magic1 = u32::from_le_bytes(
+            fx[crate::fpu::FXSAVE_SW_RESERVED_OFFSET..crate::fpu::FXSAVE_SW_RESERVED_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(magic1, crate::fpu::FP_XSTATE_MAGIC1);
+        for i in (crate::fpu::FXSAVE_SW_RESERVED_OFFSET + 20)..crate::fpu::FXSAVE_LEGACY_SIZE {
+            assert_eq!(fx[i], 0, "sw_reserved padding byte {i} must be zeroed");
+        }
     }
     let mut buf = [0u8; SIGFRAME_SIZE];
     assemble_sigframe(&layout, &ctx, &fx, 10, 0xCAFE, 0xBEEF, &mut buf).expect("assemble");
@@ -877,11 +995,41 @@ fn selftest_sigframe_floor() {
     );
 }
 
+fn selftest_xsave_inbound_sanitize() {
+    // N3.5: Forged XSAVE headers from hostile rt_sigreturn must never reach XRSTOR.
+    let mut fx = [0xFFu8; FXSAVE_SIZE];
+    sanitize_inbound_fxsave(&mut fx, 0);
+    let xcr0 = crate::fpu::xcr0_mask();
+    let xstate_bv = u64::from_le_bytes(
+        fx[crate::fpu::XSAVE_HEADER_OFFSET..crate::fpu::XSAVE_HEADER_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let xcomp_bv = u64::from_le_bytes(
+        fx[crate::fpu::XSAVE_HEADER_OFFSET + 8..crate::fpu::XSAVE_HEADER_OFFSET + 16]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        xstate_bv & !xcr0,
+        0,
+        "forged xstate_bv bits outside XCR0 must be cleared"
+    );
+    assert_eq!(xcomp_bv, 0, "forged compacted xcomp_bv must be cleared");
+    for i in (crate::fpu::XSAVE_HEADER_OFFSET + 16)..crate::fpu::XSAVE_YMM_HI_OFFSET {
+        assert_eq!(fx[i], 0, "forged XSAVE header reserved byte {i} must be 0");
+    }
+    for i in FXSAVE_RESERVED_TAIL..crate::fpu::FXSAVE_LEGACY_SIZE {
+        assert_eq!(fx[i], 0, "legacy reserved tail byte {i} must be 0");
+    }
+}
+
 pub fn run_signal_frame_self_test() {
     selftest_layout_alignment();
     selftest_assemble_roundtrip();
     selftest_assemble_inplace_residue_and_len_gate();
     selftest_mxcsr_and_rflags();
+    selftest_xsave_inbound_sanitize();
     selftest_srop_canonical();
     selftest_mcontext_roundtrip();
     selftest_sigframe_floor();

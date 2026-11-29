@@ -556,19 +556,21 @@ fn fork_prepare_child_state(
     // (`notify_parent_of_group_exit`) while the parent forks the next child.
     let mut child = child_process.lock();
 
-    // 复制 CPU 上下文：若父进程从未使用 FPU 且为 Ring-3 fork，跳过 512 字节 `fx` 无效拷贝
-    // （`child.context.fx` 已在 `Process::init_with_allocations_in_place` 中初始化为干净默认状态）。
-    let ring3_user_frame = crate::syscall::with_current_syscall_frame(|frame| *frame);
+    // N3.5: For a Ring-3 fork, capture the parent's LIVE FPU/SIMD/XSAVE state
+    // saved on the active syscall kernel stack (`arch/syscall.rs` xsave64/fxsave64)
+    // instead of stale `parent.context.fx` so the child inherits exact live x87,
+    // SSE, and AVX register state across `fork()`.
+    let mut inherited_fpu = false;
+    let ring3_user_frame = crate::syscall::with_current_syscall_frame_and_fpu(|frame, fx| {
+        inherited_fpu = crate::fpu::copy_fpu_state_into_default(&mut child.context.fx.data, fx);
+        *frame
+    });
     if ring3_user_frame.is_some() {
-        if parent.fpu_used {
-            child.context.fx = parent.context.fx;
-        }
+        child.fpu_used = inherited_fpu;
     } else {
         child.context = parent.context;
+        child.fpu_used = parent.fpu_used;
     }
-    // Lazy FPU: inherit parent's FPU usage flag
-    // If parent used FPU, the state in context.fx is valid and child inherits it
-    child.fpu_used = parent.fpu_used;
     child.user_stack = parent.user_stack;
     // SMP affinity and cpuset were snapshotted before scheduler admission.
     // R163-4 FIX: Defer notify_cpuset_task_joined until after all fallible
