@@ -1103,6 +1103,70 @@ impl FileOps for FileHandle {
         }
         Ok(vfs_stat)
     }
+
+    fn mmap_backing(
+        &self,
+        require_write: bool,
+    ) -> Result<Arc<dyn kernel_core::process::MmapFileBacking>, SyscallError> {
+        if self.flags.is_path() {
+            return Err(SyscallError::EBADF);
+        }
+        if self.fifo_end.is_some() {
+            return Err(SyscallError::ENODEV);
+        }
+        let inode_stat = self.inode.stat().map_err(SyscallError::from)?;
+        if inode_stat.mode.file_type != crate::types::FileType::Regular {
+            return Err(SyscallError::ENODEV);
+        }
+        let flags = self.flags();
+        if !flags.is_readable() {
+            return Err(SyscallError::EACCES);
+        }
+        if require_write && !flags.is_writable() {
+            return Err(SyscallError::EACCES);
+        }
+        let task = lsm::ProcessCtx::current_task().map_err(|_| SyscallError::EACCES)?;
+        if let Some(task) = task {
+            let perm = if require_write { 0x6 } else { 0x4 };
+            lsm::hook_file_permission(&task, inode_stat.ino, perm)
+                .map_err(|_| SyscallError::EACCES)?;
+        }
+        let backing = VfsMmapBacking {
+            inode: Arc::clone(&self.inode),
+            _owner: self.owner.clone(),
+            cached_size: core::sync::atomic::AtomicU64::new(inode_stat.size),
+        };
+        let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
+        Ok(arc)
+    }
+}
+
+/// N3.2b: Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
+/// into `kernel_core::process::MmapFileBacking`.
+struct VfsMmapBacking {
+    inode: Arc<dyn Inode>,
+    _owner: FileLifetime,
+    cached_size: core::sync::atomic::AtomicU64,
+}
+
+impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+        self.inode.read_at(offset, buf).map_err(SyscallError::from)
+    }
+
+    fn file_size(&self) -> Result<u64, SyscallError> {
+        let st = self.inode.stat().map_err(SyscallError::from)?;
+        self.cached_size.store(st.size, Ordering::Release);
+        Ok(st.size)
+    }
+
+    fn dev_ino(&self) -> (u64, u64) {
+        (self.inode.fs_id(), self.inode.ino())
+    }
+
+    fn try_file_size(&self) -> Option<u64> {
+        Some(self.cached_size.load(Ordering::Acquire))
+    }
 }
 
 #[cfg(test)]

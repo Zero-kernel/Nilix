@@ -198,6 +198,7 @@ mod r192_res_2_mremap_tests {
         assert_eq!(
             validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE),
             Ok(MmapShape {
+                anonymous: true,
                 shared: false,
                 exact: false,
                 fixed: false,
@@ -207,6 +208,7 @@ mod r192_res_2_mremap_tests {
         assert_eq!(
             validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_POPULATE),
             Ok(MmapShape {
+                anonymous: true,
                 shared: false,
                 exact: true,
                 fixed: false,
@@ -216,6 +218,7 @@ mod r192_res_2_mremap_tests {
         assert_eq!(
             validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED),
             Ok(MmapShape {
+                anonymous: true,
                 shared: false,
                 exact: false,
                 fixed: true,
@@ -278,6 +281,7 @@ mod r192_res_2_mremap_tests {
         assert_eq!(
             validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE),
             Ok(MmapShape {
+                anonymous: true,
                 shared: false,
                 exact: false,
                 fixed: true,
@@ -287,6 +291,7 @@ mod r192_res_2_mremap_tests {
         assert_eq!(
             validate_mmap_flags(MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED),
             Ok(MmapShape {
+                anonymous: true,
                 shared: true,
                 exact: false,
                 fixed: true,
@@ -401,6 +406,108 @@ mod r192_res_2_mremap_tests {
                 Err(SyscallError::EINVAL)
             );
         }
+    }
+
+    #[test]
+    fn n3_2b_file_mmap_flags_and_offset_validation_contract() {
+        use super::{
+            validate_file_mmap_offset, validate_mmap_flags, MmapEntry, MmapShape, MAP_FIXED,
+            MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MMAP_REGION_FLAG_FILE,
+        };
+        use crate::syscall::SyscallError;
+
+        // MAP_PRIVATE without MAP_ANONYMOUS is now accepted for file-backed mappings
+        // across auto/hint, MAP_FIXED, MAP_FIXED_NOREPLACE, and MAP_POPULATE.
+        assert_eq!(
+            validate_mmap_flags(MAP_PRIVATE),
+            Ok(MmapShape {
+                anonymous: false,
+                shared: false,
+                exact: false,
+                fixed: false,
+                populate: false,
+            })
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_PRIVATE | MAP_FIXED),
+            Ok(MmapShape {
+                anonymous: false,
+                shared: false,
+                exact: false,
+                fixed: true,
+                populate: false,
+            })
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_PRIVATE | MAP_FIXED_NOREPLACE | MAP_POPULATE),
+            Ok(MmapShape {
+                anonymous: false,
+                shared: false,
+                exact: true,
+                fixed: false,
+                populate: true,
+            })
+        );
+        // File-backed MAP_SHARED stays fail-closed until N3.2c.
+        assert_eq!(
+            validate_mmap_flags(MAP_SHARED),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_PRIVATE | MAP_FIXED | MAP_FIXED_NOREPLACE),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+
+        // Offset alignment, negative rejection, and u64 overflow checks.
+        assert_eq!(validate_file_mmap_offset(0, 0x1000), Ok(0));
+        assert_eq!(validate_file_mmap_offset(0x2000, 0x3000), Ok(0x2000));
+        assert_eq!(
+            validate_file_mmap_offset(-0x1000, 0x1000),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_file_mmap_offset(1, 0x1000),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_file_mmap_offset(0x1001, 0x1000),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_file_mmap_offset(i64::MAX & !0xfff, 0x2000),
+            Ok((i64::MAX & !0xfff) as u64)
+        );
+
+        // MMAP_REGION_FLAG_FILE bit survives PROT_NONE preservation and fork_stripped().
+        let pnf = MmapEntry::prot_none_file(0x4000);
+        assert!(pnf.is_prot_none() && pnf.is_file());
+        assert_eq!(pnf.len(), 0x4000);
+        assert!(pnf.fork_stripped().is_file());
+        assert_eq!(MMAP_REGION_FLAG_FILE, 1 << 11);
+    }
+
+    #[test]
+    fn n3_2b_file_mmap_eof_tail_zero_and_sigbus_classification() {
+        use super::file_page_copy_len;
+
+        // 5000-byte file mapped at offset 0 for 3 pages (12288 bytes):
+        // - page 0 [0..4096): full 4096 bytes from file
+        // - page 1 [4096..8192): 904 bytes from file + 3192 zero tail bytes
+        // - page 2 [8192..12288): wholly beyond EOF -> None (SIGBUS)
+        assert_eq!(file_page_copy_len(0, 0, 5000), Some(4096));
+        assert_eq!(file_page_copy_len(0, 1, 5000), Some(904));
+        assert_eq!(file_page_copy_len(0, 2, 5000), None);
+
+        // Exact page-multiple EOF (4096 bytes): page 0 full, page 1 SIGBUS.
+        assert_eq!(file_page_copy_len(0, 0, 4096), Some(4096));
+        assert_eq!(file_page_copy_len(0, 1, 4096), None);
+
+        // Empty (0-byte) file: even page 0 is wholly beyond EOF -> SIGBUS.
+        assert_eq!(file_page_copy_len(0, 0, 0), None);
+
+        // Non-zero file_offset (4096) on 5000-byte file: page 0 gets 904 bytes.
+        assert_eq!(file_page_copy_len(4096, 0, 5000), Some(904));
+        assert_eq!(file_page_copy_len(4096, 1, 5000), None);
     }
 }
 
@@ -1005,6 +1112,8 @@ pub(super) fn validate_mlockall_flags(flags: i32) -> Result<(), SyscallError> {
 /// The mapping a supported flag word asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MmapShape {
+    /// `MAP_ANONYMOUS`: anonymous mapping (no backing file).
+    pub(super) anonymous: bool,
     pub(super) shared: bool,
     /// `MAP_FIXED_NOREPLACE`: exactly at `addr`, or fail.
     pub(super) exact: bool,
@@ -1024,37 +1133,92 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
     }
     match flags & !(MAP_FIXED_NOREPLACE | MAP_FIXED | MAP_POPULATE) {
         SUPPORTED_MMAP_FLAGS => Ok(MmapShape {
+            anonymous: true,
             shared: false,
             exact,
             fixed,
             populate,
         }),
         SUPPORTED_SHARED_MMAP_FLAGS if !populate => Ok(MmapShape {
+            anonymous: true,
             shared: true,
             exact,
             fixed,
             populate: false,
         }),
+        // N3.2b: file-backed private mapping (`MAP_PRIVATE` without `MAP_ANONYMOUS`).
+        MAP_PRIVATE => Ok(MmapShape {
+            anonymous: false,
+            shared: false,
+            exact,
+            fixed,
+            populate,
+        }),
         _ => Err(SyscallError::EOPNOTSUPP),
     }
 }
 
-/// ST-K2-P1 + N3.2a: pure flag contract oracle used by the hosted/integration gates.
+/// N3.2b: Validate a file-backed `mmap(2)` byte offset: non-negative, page-aligned,
+/// and non-overflowing across `length_aligned`.
+#[inline]
+pub(super) fn validate_file_mmap_offset(
+    offset: i64,
+    length_aligned: usize,
+) -> Result<u64, SyscallError> {
+    if offset < 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let off = offset as u64;
+    if (off & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let _ = off
+        .checked_add(length_aligned as u64)
+        .ok_or(SyscallError::EOVERFLOW)?;
+    Ok(off)
+}
+
+/// N3.2b: Return how many bytes of `page_index` (relative to `file_offset`) lie
+/// within `file_size`, or `None` if the entire 4 KiB page starts at/beyond EOF
+/// (which POSIX `mmap(2)` leaves unmapped to deliver `SIGBUS`).
+#[inline]
+pub(super) fn file_page_copy_len(
+    file_offset: u64,
+    page_index: usize,
+    file_size: u64,
+) -> Option<usize> {
+    let page_off = file_offset.checked_add((page_index as u64).checked_mul(0x1000)?)?;
+    if page_off >= file_size {
+        return None;
+    }
+    Some((file_size - page_off).min(0x1000) as usize)
+}
+
+/// ST-K2-P1 + N3.2a/b: pure flag contract oracle used by the hosted/integration gates.
 /// The production path invokes the same validator after the LSM hook, before
 /// any address-space state is changed.
 pub fn run_mmap_flags_self_test() {
-    for (flags, shared, exact, fixed, populate) in [
-        (MAP_PRIVATE | MAP_ANONYMOUS, false, false, false, false),
+    for (flags, anonymous, shared, exact, fixed, populate) in [
+        (
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ),
         (
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
+            true,
             false,
             false,
             false,
             true,
         ),
-        (MAP_SHARED | MAP_ANONYMOUS, true, false, false, false),
+        (MAP_SHARED | MAP_ANONYMOUS, true, true, false, false, false),
         (
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+            true,
             false,
             true,
             false,
@@ -1062,6 +1226,7 @@ pub fn run_mmap_flags_self_test() {
         ),
         (
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_POPULATE,
+            true,
             false,
             true,
             false,
@@ -1071,11 +1236,13 @@ pub fn run_mmap_flags_self_test() {
             MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
             true,
             true,
+            true,
             false,
             false,
         ),
         (
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            true,
             false,
             false,
             true,
@@ -1083,6 +1250,7 @@ pub fn run_mmap_flags_self_test() {
         ),
         (
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE,
+            true,
             false,
             false,
             true,
@@ -1091,14 +1259,27 @@ pub fn run_mmap_flags_self_test() {
         (
             MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
             true,
+            true,
             false,
             true,
             false,
         ),
+        (MAP_PRIVATE, false, false, false, false, false),
+        (MAP_PRIVATE | MAP_FIXED, false, false, false, true, false),
+        (
+            MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        (MAP_PRIVATE | MAP_POPULATE, false, false, false, false, true),
     ] {
         assert_eq!(
             validate_mmap_flags(flags),
             Ok(MmapShape {
+                anonymous,
                 shared,
                 exact,
                 fixed,
@@ -1109,12 +1290,10 @@ pub fn run_mmap_flags_self_test() {
     }
     for flags in [
         0,
-        MAP_PRIVATE,
         MAP_SHARED,
         MAP_SHARED_VALIDATE,
         MAP_FIXED_NOREPLACE,
-        MAP_PRIVATE | MAP_FIXED_NOREPLACE,
-        MAP_PRIVATE | MAP_FIXED,
+        MAP_PRIVATE | MAP_FIXED | MAP_FIXED_NOREPLACE,
         MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
         MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE,
         MAP_PRIVATE | MAP_ANONYMOUS | 0x4000,
@@ -1482,6 +1661,9 @@ pub(crate) const MMAP_REGION_FLAG_UNFAULTED: usize = 1 << 9;
 /// Blocks `madvise(MADV_DONTNEED | MADV_FREE)` with `EINVAL` and is stripped
 /// across `fork()` per POSIX `mlock(2)`.
 pub(crate) const MMAP_REGION_FLAG_MLOCKED: usize = 1 << 10;
+/// N3.2b: File-backed mapping whose backing inode and file offset live in
+/// `MmState::file_regions`.
+pub(crate) const MMAP_REGION_FLAG_FILE: usize = 1 << 11;
 /// R149-6 / R168-1 FIX: Transient ownership token for an mprotect operation
 /// that drops the MmState lock for page-table work. Path A (PROT_NONE → real)
 /// holds it while allocating + mapping frames; Path B (real → PROT_NONE) holds
@@ -1539,6 +1721,13 @@ impl MmapEntry {
     #[inline]
     pub const fn prot_none(len: usize) -> Self {
         MmapEntry(len | MMAP_REGION_FLAG_PROT_NONE)
+    }
+
+    /// N3.2b: File-backed PROT_NONE reservation — preserves `MMAP_REGION_FLAG_FILE`
+    /// so a later `mprotect(PROT_READ)` repopulates from `MmState::file_regions`.
+    #[inline]
+    pub const fn prot_none_file(len: usize) -> Self {
+        MmapEntry(len | MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_FILE)
     }
 
     /// The raw packed word.
@@ -1613,6 +1802,11 @@ impl MmapEntry {
     #[inline]
     pub const fn without_mlocked(self) -> Self {
         MmapEntry(self.0 & !MMAP_REGION_FLAG_MLOCKED)
+    }
+
+    #[inline]
+    pub const fn is_file(self) -> bool {
+        self.0 & MMAP_REGION_FLAG_FILE != 0
     }
 
     /// 4-char Linux-style "rwxp"/"rwxs" permission string for /proc/[pid]/maps.
@@ -4156,7 +4350,7 @@ pub(super) fn sys_mmap(
     prot: i32,
     flags: i32,
     fd: i32,
-    _offset: i64,
+    offset: i64,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
     #[cfg(feature = "kcov")]
@@ -4212,25 +4406,42 @@ pub(super) fn sys_mmap(
         }
     };
 
-    // File-backed mappings remain outside this phase even when the flag word is
-    // otherwise valid.  Keep the stable EOPNOTSUPP boundary after LSM/flags.
-    if fd >= 0 {
-        #[cfg(feature = "kcov")]
-        {
-            coverage::trace_pc(1053); // sys_mmap file-backed unsupported
-        }
-        return Err(SyscallError::EOPNOTSUPP);
-    }
-
     let is_shared = shape.shared;
-
-    #[cfg(feature = "kcov")]
-    {
-        coverage::trace_pc(1054); // sys_mmap anonymous mapping path
-    }
+    let is_file = !shape.anonymous;
 
     // 对齐到页边界（使用 checked_add 防止整数溢出）
     let length_aligned = length.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
+
+    // N3.2b: Resolve file backing OUTSIDE `Process`/`MmState` locks so inode
+    // stat, LSM permission checks, and fallible Arc allocation never run under
+    // PCB lock.
+    let file_region = if is_file {
+        let file_offset = validate_file_mmap_offset(offset, length_aligned)?;
+        if fd < 0 {
+            return Err(SyscallError::EBADF);
+        }
+        let cloned_fd = {
+            let proc = process.lock();
+            let fd_ref = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            fd_ref.try_clone_box().map_err(|_| SyscallError::ENOMEM)?
+        };
+        let backing = cloned_fd.mmap_backing(is_shared)?;
+        let file_size = backing.file_size()?;
+        drop(cloned_fd);
+        Some(crate::process::FileMmapRegion {
+            backing,
+            file_offset,
+            len: length_aligned,
+            shared: is_shared,
+            mapped_eof: file_size,
+        })
+    } else {
+        #[cfg(feature = "kcov")]
+        {
+            coverage::trace_pc(1054); // sys_mmap anonymous mapping path
+        }
+        None
+    };
 
     let is_prot_none = prot == PROT_NONE;
     if is_shared && is_prot_none {
@@ -4372,8 +4583,11 @@ pub(super) fn sys_mmap(
         // `MAP_PRIVATE | MAP_ANONYMOUS` (without `MAP_POPULATE` or eager `MCL_FUTURE`)
         // defers physical frame allocation and PTE installation to first page fault
         // under the explicit `OvercommitPolicy`.
-        let is_lazy_private =
-            !is_prot_none && !is_shared && !shape.populate && !(lock_future && !lock_onfault);
+        let is_lazy_private = !is_file
+            && !is_prot_none
+            && !is_shared
+            && !shape.populate
+            && !(lock_future && !lock_onfault);
         if is_lazy_private {
             let pages = length_aligned / 0x1000;
             if !admit_lazy_anon_overcommit(pages) {
@@ -4462,7 +4676,8 @@ pub(super) fn sys_mmap(
                 MMAP_REGION_FLAG_SHARED
             } else {
                 0
-            };
+            }
+            | if is_file { MMAP_REGION_FLAG_FILE } else { 0 };
         // next-phase #11: fallible insert. `base` is a new key (overlap-checked
         // above), so this allocates a slot. On OOM, roll back the cgroup charge
         // made for the non-PROT_NONE case before returning ENOMEM — otherwise the
@@ -4503,6 +4718,17 @@ pub(super) fn sys_mmap(
             }
         }
 
+        if let Some(region) = file_region.as_ref() {
+            if mm.file_regions.try_insert(base, region.clone()).is_err() {
+                mm.mmap_regions.remove(&base);
+                if !is_prot_none && !is_shared {
+                    cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
+                }
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+
         // Advance next_mmap_addr early so concurrent auto-mmaps don't collide.
         let old_next_mmap_addr = mm.next_mmap_addr;
         if update_next && mm.next_mmap_addr < end {
@@ -4529,7 +4755,11 @@ pub(super) fn sys_mmap(
     // demand allocation. The mmap_regions entry is committed with the
     // PROT_NONE flag so munmap/exit know not to uncharge or free frames.
     if is_prot_none {
-        let len_with_flags = MmapEntry::prot_none(length_aligned);
+        let len_with_flags = if is_file {
+            MmapEntry::prot_none_file(length_aligned)
+        } else {
+            MmapEntry::prot_none(length_aligned)
+        };
         {
             let mut mm = mm_arc.lock();
             debug_validate_mmap_entry(len_with_flags);
@@ -4584,58 +4814,102 @@ pub(super) fn sys_mmap(
     // ST-K2-P2: shared-anonymous mappings are demand-paged. The VMA and side
     // map were committed in Phase 1; leaf PTEs stay absent until a first
     // access invokes `handle_shared_page_fault`.
-    let map_result = if is_shared {
-        Ok(vec::Vec::new())
-    } else {
-        EagerPopulator::new("mmap", &process, base, length_aligned / 0x1000, page_flags).run()
-    };
-
-    // F.2 Cgroup: If mapping fails, rollback the memory charge and Phase 1
-    // reservation to maintain correct accounting.
-    // R148-2 FIX: Remove reservation under process lock AND capture current
-    // cgroup_id, then uncharge with the fresh id. The cached cgroup_id from
-    // Phase 1 may be stale if cgroup migration occurred during PT operations.
-    let pt_frames = match map_result {
-        Err(failed) => {
-            // ST-K3 Phase D: site tags. E5 is data-frame exhaustion (including
-            // the free-frame precheck), E6 page-table material.
-            #[cfg(debug_assertions)]
-            match failed.error {
-                crate::populate::PopulateError::NoMemory(
-                    crate::populate::PopulateStage::MapPage,
-                ) => kprintln!(
-                    "[ST-K3] mmap ENOMEM site=E6 stage=map_page len={}",
-                    length_aligned
-                ),
-                crate::populate::PopulateError::NoMemory(stage) => kprintln!(
-                    "[ST-K3] mmap ENOMEM site=E5 stage=frame_alloc len={} cause={:?}",
-                    length_aligned,
-                    stage
-                ),
-                crate::populate::PopulateError::Interrupted => {}
-            }
-            // Only a private mapping populates, so only it can fail here.
-            let rollback_cgroup_id = {
-                let proc = process.lock();
-                let mut mm = mm_arc.lock();
-                mm.mmap_regions.remove(&base);
-                if update_next && mm.next_mmap_addr == end {
-                    mm.next_mmap_addr = old_next_mmap_addr;
+    let pt_frames = if let Some(ref fr) = file_region {
+        match populate_file_private_pages(
+            base,
+            length_aligned,
+            page_flags,
+            fr.backing.as_ref(),
+            fr.file_offset,
+            fr.mapped_eof,
+        ) {
+            Ok(frames) => frames,
+            Err((error, mut rollback_tables)) => {
+                let (rollback_cgroup_id, removed_file) = {
+                    let proc = process.lock();
+                    let mut mm = mm_arc.lock();
+                    mm.mmap_regions.remove(&base);
+                    let removed_file = mm.file_regions.remove(&base);
+                    if update_next && mm.next_mmap_addr == end {
+                        mm.next_mmap_addr = old_next_mmap_addr;
+                    }
+                    if mm.pt_ledger_authoritative {
+                        let pt_freed = mm.reclaim_pt_charges(
+                            rollback_tables.iter().map(|f| f.start_address().as_u64()),
+                        );
+                        if pt_freed > 0 {
+                            mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
+                            cgroup::uncharge_memory(proc.cgroup_id, pt_freed);
+                        }
+                    }
+                    (proc.cgroup_id, removed_file)
+                };
+                cgroup::uncharge_memory(rollback_cgroup_id, length_aligned as u64);
+                {
+                    let mut fa = mm::memory::FrameAllocator::new();
+                    for f in rollback_tables.drain(..) {
+                        fa.deallocate_frame(f);
+                    }
                 }
-                // R192-RES-2: debit the ledgered tables the rollback pruned and
-                // charge the ones it built and could not prune, migration-atomic
-                // under this Process + MmState hold.
-                failed.settle(&mut mm, proc.cgroup_id);
-                proc.cgroup_id
-            };
-            cgroup::uncharge_memory(rollback_cgroup_id, length_aligned as u64);
-            let error = populate_errno(failed.error);
-            // Free-after-remove: the pruned tables reach the buddy only now.
-            drop(failed);
-            drop(shared_region);
-            return Err(error);
+                drop(removed_file);
+                drop(file_region);
+                return Err(error);
+            }
         }
-        Ok(frames) => frames,
+    } else {
+        let map_result = if is_shared {
+            Ok(vec::Vec::new())
+        } else {
+            EagerPopulator::new("mmap", &process, base, length_aligned / 0x1000, page_flags).run()
+        };
+
+        // F.2 Cgroup: If mapping fails, rollback the memory charge and Phase 1
+        // reservation to maintain correct accounting.
+        // R148-2 FIX: Remove reservation under process lock AND capture current
+        // cgroup_id, then uncharge with the fresh id. The cached cgroup_id from
+        // Phase 1 may be stale if cgroup migration occurred during PT operations.
+        match map_result {
+            Err(failed) => {
+                // ST-K3 Phase D: site tags. E5 is data-frame exhaustion (including
+                // the free-frame precheck), E6 page-table material.
+                #[cfg(debug_assertions)]
+                match failed.error {
+                    crate::populate::PopulateError::NoMemory(
+                        crate::populate::PopulateStage::MapPage,
+                    ) => kprintln!(
+                        "[ST-K3] mmap ENOMEM site=E6 stage=map_page len={}",
+                        length_aligned
+                    ),
+                    crate::populate::PopulateError::NoMemory(stage) => kprintln!(
+                        "[ST-K3] mmap ENOMEM site=E5 stage=frame_alloc len={} cause={:?}",
+                        length_aligned,
+                        stage
+                    ),
+                    crate::populate::PopulateError::Interrupted => {}
+                }
+                // Only a private mapping populates, so only it can fail here.
+                let rollback_cgroup_id = {
+                    let proc = process.lock();
+                    let mut mm = mm_arc.lock();
+                    mm.mmap_regions.remove(&base);
+                    if update_next && mm.next_mmap_addr == end {
+                        mm.next_mmap_addr = old_next_mmap_addr;
+                    }
+                    // R192-RES-2: debit the ledgered tables the rollback pruned and
+                    // charge the ones it built and could not prune, migration-atomic
+                    // under this Process + MmState hold.
+                    failed.settle(&mut mm, proc.cgroup_id);
+                    proc.cgroup_id
+                };
+                cgroup::uncharge_memory(rollback_cgroup_id, length_aligned as u64);
+                let error = populate_errno(failed.error);
+                // Free-after-remove: the pruned tables reach the buddy only now.
+                drop(failed);
+                drop(shared_region);
+                return Err(error);
+            }
+            Ok(frames) => frames,
+        }
     };
 
     // R171-CG1x0 FIX (M2-1 SLICE-0): the page-table-frame charge is exactly the
@@ -4674,6 +4948,7 @@ pub(super) fn sys_mmap(
             } else {
                 0
             }
+            | if is_file { MMAP_REGION_FLAG_FILE } else { 0 }
             | if lock_future {
                 MMAP_REGION_FLAG_MLOCKED
             } else {
@@ -4782,6 +5057,7 @@ pub(super) fn sys_mmap(
     // The side-map owns the committed Arc; release this phase-local handle so
     // unmap/exit can observe the precise last-owner transition.
     drop(shared_region);
+    drop(file_region);
 
     // CLONE_VM siblings share the same MmState via Arc<Mutex<MmState>>.
 
@@ -5094,7 +5370,7 @@ pub(super) fn sys_munmap(
         frames: table_frames,
         drained: false,
     };
-    let shared_region_to_drop = {
+    let (shared_region_to_drop, file_region_to_drop) = {
         // D3-ARC-MM-SHARED + R145-1 + R171-CG1x0 FIX (M2-1 SLICE-0): folded Phase 3 —
         // ONE Process→MmState critical section (canonical order, matching sys_mmap
         // Phase 3) so the region removal, the DATA uncharge, AND the per-AS PT-ledger
@@ -5116,6 +5392,11 @@ pub(super) fn sys_munmap(
         }
         let shared_region = if committed_flags & MMAP_REGION_FLAG_SHARED != 0 {
             mm.shared_regions.remove(&addr)
+        } else {
+            None
+        };
+        let file_region = if committed_flags & MMAP_REGION_FLAG_FILE != 0 {
+            mm.file_regions.remove(&addr)
         } else {
             None
         };
@@ -5152,7 +5433,7 @@ pub(super) fn sys_munmap(
                 cgroup::uncharge_memory(cgroup_id, pt_freed);
             }
         }
-        shared_region
+        (shared_region, file_region)
     };
 
     // R171-CG1x0 FIX (M2-1 SLICE-0): NOW publish the reclaimed table frames to the
@@ -5174,6 +5455,7 @@ pub(super) fn sys_munmap(
     // transaction has removed every present leaf. Its Drop releases the region
     // pin and first-toucher cgroup charges.
     drop(shared_region_to_drop);
+    drop(file_region_to_drop);
 
     // R102-10 + R159-17 FIX: Gate address-revealing log behind debug_assertions.
     #[cfg(debug_assertions)]
@@ -5383,87 +5665,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             .try_reserve(classification_capacity)
             .map_err(|_| SyscallError::ENOMEM)?;
 
-        // next-phase #11: the two split blocks below add at most two new boundary
-        // keys (`addr`, `end`) — every other insert is an in-place replace of an
-        // existing region base. Pre-reserve that capacity so the subsequent
-        // try_insert calls cannot fail mid-sequence and leave a half-split map.
-        // (Matches the `+ 2` headroom asserted by the MAX_MAP_COUNT check above.)
-        mm.mmap_regions
-            .try_reserve(2)
-            .map_err(|_| SyscallError::ENOMEM)?;
-        // Splitting up to two boundary lazy VMAs can create up to 2 extra
-        // boundary PT/PD/PDPT overlaps (6 ledger slots); reserve BEFORE splits
-        // so concurrent CLONE_VM page faults retain guaranteed ledger capacity.
-        if mm
-            .mmap_regions
-            .values()
-            .any(|e| e.is_lazy_anon() && !e.is_prot_none() && !e.is_shared())
-        {
-            mm.invalidate_lazy_anon_cache();
-            mm.reserve_shared_fault_pt_extra(None, 6)
-                .map_err(|_| SyscallError::ENOMEM)?;
-        }
+        // N3.2b: Reuse the unified boundary splitter so `mmap_regions` and
+        // `file_regions` stay strictly synchronized across partial `mprotect`.
+        split_mmap_boundaries(&mut mm, addr, end, true)?;
         // Any split/flag transition below may add or remove lazy-anon VMAs.
         mm.invalidate_lazy_anon_cache();
-
-        // Split preceding region whose tail extends into [addr, end).
-        // next-phase #11: `preceding` was copied into an owned Option above, so
-        // the immutable range borrow ended before the mutations below.
-        if let Some((prev_base, prev_lf)) = preceding {
-            let prev_len = mmap_region_len(prev_lf);
-            let prev_end = prev_base.saturating_add(prev_len);
-            if prev_end > addr && prev_len > 0 {
-                if prev_lf.has_transient() {
-                    return Err(SyscallError::EBUSY);
-                }
-                let prev_flags = prev_lf.flags();
-                let left_len = addr - prev_base;
-                mm.mmap_regions
-                    .try_insert(prev_base, MmapEntry::from_len_flags(left_len, prev_flags))
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                let tail_end = prev_end.min(end);
-                let tail_len = tail_end - addr;
-                mm.mmap_regions
-                    .try_insert(addr, MmapEntry::from_len_flags(tail_len, prev_flags))
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                if prev_end > end {
-                    let right_len = prev_end - end;
-                    mm.mmap_regions
-                        .try_insert(end, MmapEntry::from_len_flags(right_len, prev_flags))
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                }
-            }
-        }
-
-        // Split trailing region that starts in [addr, end) but extends past end.
-        // next-phase #11: same as above — hoist the range lookup into an owned
-        // Option so the immutable borrow ends before the try_insert mutations.
-        let trailing = mm
-            .mmap_regions
-            .range(addr..end)
-            .next_back()
-            .map(|(&base, &lf)| (base, lf));
-        if let Some((last_base, last_lf)) = trailing {
-            let last_len = mmap_region_len(last_lf);
-            let last_end = last_base.saturating_add(last_len);
-            if last_end > end && last_len > 0 {
-                if last_lf.has_transient() {
-                    return Err(SyscallError::EBUSY);
-                }
-                let last_flags = last_lf.flags();
-                let in_range_len = end - last_base;
-                let right_len = last_end - end;
-                mm.mmap_regions
-                    .try_insert(
-                        last_base,
-                        MmapEntry::from_len_flags(in_range_len, last_flags),
-                    )
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                mm.mmap_regions
-                    .try_insert(end, MmapEntry::from_len_flags(right_len, last_flags))
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
-        }
 
         // R158-17 FIX: Track coverage to detect unmapped gaps in [addr, end).
         let mut coverage = addr;
@@ -5545,7 +5751,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // R147-1 FIX: Record the in-flight charge under the process lock so
             // compute_cgroup_charged_bytes() includes it during cgroup migration.
             // Read cgroup_id fresh (not from Phase 0) in case migration occurred.
-            {
+            let region_file: Option<crate::process::FileMmapRegion> = {
                 let proc = process.lock();
                 let cgroup_id = proc.cgroup_id;
                 if cgroup::try_charge_memory(cgroup_id, region_len as u64).is_err() {
@@ -5569,7 +5775,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 // CLONE_VM threads can both charge cgroup and proceed to PT
                 // ops, then one's rollback clears the flag, causing the
                 // other's commit check to fail — leaking frames.
-                if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
+                let is_file_entry = if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
                     if entry.is_pending_mprotect() {
                         mm.mprotect_pending_bytes =
                             mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
@@ -5604,6 +5810,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         continue;
                     }
                     entry.set_pending_mprotect();
+                    entry.is_file()
                 } else {
                     // Region vanished between Phase 0 classification and here;
                     // roll back the charge and fail.
@@ -5615,50 +5822,127 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     drop(proc);
                     cgroup::uncharge_memory(cgroup_id, region_len as u64);
                     return Err(SyscallError::EFAULT);
+                };
+                if is_file_entry {
+                    match mm.file_regions.get(&region_base).cloned() {
+                        Some(fr) => Some(fr),
+                        None => {
+                            if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
+                                entry.clear_pending_mprotect();
+                            }
+                            mm.mprotect_pending_bytes =
+                                mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
+                            drop(mm);
+                            drop(proc);
+                            cgroup::uncharge_memory(cgroup_id, region_len as u64);
+                            return Err(SyscallError::EFAULT);
+                        }
+                    }
+                } else {
+                    None
                 }
-            }
+            };
 
-            // Step 2: Allocate zeroed frames + map pages.
+            // Step 2: Allocate zeroed/file-backed frames + map pages.
             // R192-RES-2: bounded holds, as sys_mmap; the free-frame precheck
             // refuses a region larger than the free frames before allocating.
             // M2-1 SLICE-4a: the populator records the intermediate PT/PD frames
             // map_to builds for this PROT_NONE -> real materialization; they are
             // charged + ledgered at the Step-3 commit, mirroring sys_mmap.
-            let map_result = EagerPopulator::new(
-                "mprotect",
-                &process,
-                region_base,
-                region_len / 0x1000,
-                flags,
-            )
-            .run();
-
-            // M2-1 SLICE-4a: capture the recorded PT-frame identities on success
-            // (consumed by the Step-3 commit fold).
-            let pt_frames = match map_result {
-                Err(failed) => {
-                    // R146-2 FIX: Re-read cgroup_id under lock before rollback uncharge.
-                    // R147-1 FIX: Clear mprotect_pending_bytes before uncharge.
-                    let rollback_cgroup_id = {
-                        let proc = process.lock();
-                        let mut mm = mm_arc.lock();
-                        mm.mprotect_pending_bytes =
-                            mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
-                        // R149-6 FIX: Clear the transient mprotect flag on rollback.
-                        if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
-                            entry.clear_pending_mprotect();
+            let mut refreshed_file_eof: Option<u64> = None;
+            let pt_frames = if let Some(ref fr) = region_file {
+                let cur_size = match fr.backing.file_size() {
+                    Ok(sz) => {
+                        refreshed_file_eof = Some(sz);
+                        sz
+                    }
+                    Err(err) => {
+                        let rollback_cgroup_id = {
+                            let proc = process.lock();
+                            let mut mm = mm_arc.lock();
+                            mm.mprotect_pending_bytes =
+                                mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
+                            if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
+                                entry.clear_pending_mprotect();
+                            }
+                            proc.cgroup_id
+                        };
+                        drop(region_file);
+                        cgroup::uncharge_memory(rollback_cgroup_id, region_len as u64);
+                        return Err(err);
+                    }
+                };
+                match populate_file_private_pages(
+                    region_base,
+                    region_len,
+                    flags,
+                    fr.backing.as_ref(),
+                    fr.file_offset,
+                    cur_size,
+                ) {
+                    Ok(frames) => frames,
+                    Err((error, rollback_tables)) => {
+                        let rollback_cgroup_id = {
+                            let proc = process.lock();
+                            let mut mm = mm_arc.lock();
+                            mm.mprotect_pending_bytes =
+                                mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
+                            if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
+                                entry.clear_pending_mprotect();
+                            }
+                            if mm.pt_ledger_authoritative && !rollback_tables.is_empty() {
+                                let pt_freed = mm.reclaim_pt_charges(
+                                    rollback_tables.iter().map(|f| f.start_address().as_u64()),
+                                );
+                                if pt_freed > 0 {
+                                    cgroup::uncharge_memory(proc.cgroup_id, pt_freed);
+                                }
+                            }
+                            proc.cgroup_id
+                        };
+                        if !rollback_tables.is_empty() {
+                            mm::buddy_allocator::free_physical_pages_batch(&rollback_tables);
                         }
-                        // R192-RES-2: settle the rolled-back region's tables
-                        // under this same hold (free-after-remove).
-                        failed.settle(&mut mm, proc.cgroup_id);
-                        proc.cgroup_id
-                    };
-                    cgroup::uncharge_memory(rollback_cgroup_id, region_len as u64);
-                    let error = populate_errno(failed.error);
-                    drop(failed);
-                    return Err(error);
+                        drop(region_file);
+                        cgroup::uncharge_memory(rollback_cgroup_id, region_len as u64);
+                        return Err(error);
+                    }
                 }
-                Ok(frames) => frames,
+            } else {
+                let map_result = EagerPopulator::new(
+                    "mprotect",
+                    &process,
+                    region_base,
+                    region_len / 0x1000,
+                    flags,
+                )
+                .run();
+
+                match map_result {
+                    Err(failed) => {
+                        // R146-2 FIX: Re-read cgroup_id under lock before rollback uncharge.
+                        // R147-1 FIX: Clear mprotect_pending_bytes before uncharge.
+                        let rollback_cgroup_id = {
+                            let proc = process.lock();
+                            let mut mm = mm_arc.lock();
+                            mm.mprotect_pending_bytes =
+                                mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
+                            // R149-6 FIX: Clear the transient mprotect flag on rollback.
+                            if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
+                                entry.clear_pending_mprotect();
+                            }
+                            // R192-RES-2: settle the rolled-back region's tables
+                            // under this same hold (free-after-remove).
+                            failed.settle(&mut mm, proc.cgroup_id);
+                            proc.cgroup_id
+                        };
+                        cgroup::uncharge_memory(rollback_cgroup_id, region_len as u64);
+                        let error = populate_errno(failed.error);
+                        drop(failed);
+                        return Err(error);
+                    }
+                    Ok(frames) => frames,
+                }
             };
 
             // Step 3: Commit bookkeeping — clear PROT_NONE, set prot bits,
@@ -5696,6 +5980,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                             *slot = new_entry;
                         }
+                        if let Some(eof) = refreshed_file_eof {
+                            if let Some(fr) = mm.file_regions.get_mut(&region_base) {
+                                fr.mapped_eof = eof;
+                            }
+                        }
                         mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(region_len as u64);
                         // R147-1 FIX: Charge is now reflected in mmap_regions.
                         mm.mprotect_pending_bytes =
@@ -5729,6 +6018,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     }
                 }
             };
+            drop(region_file);
 
             let committed = match commit_result {
                 Ok(entry) => entry,
@@ -5905,7 +6195,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         // above under this same lock hold), so replace in place —
                         // get_mut cannot allocate, keeping this commit infallible.
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
-                            *slot = MmapEntry::prot_none(live_len);
+                            *slot = if old.is_file() {
+                                MmapEntry::prot_none_file(live_len)
+                            } else {
+                                MmapEntry::prot_none(live_len)
+                            };
                         }
                         mm.invalidate_lazy_anon_cache();
                         if old.is_lazy_anon() && removed_leaf_count > 0 {
@@ -6400,14 +6694,12 @@ pub(super) fn sys_mremap(
             // mprotect Path A/B).  Fail closed rather than race it.
             return Err(SyscallError::EBUSY);
         }
-        if entry.is_shared() {
-            // A shared-anonymous VMA's region object is snapshotted into every
-            // fork child, so resizing it here would let a child observe — and
-            // re-fault — a range the parent no longer owns, silently splitting
-            // shared memory.  Fail closed until a region-identity model exists.
+        if entry.is_shared() || entry.is_file() {
+            // A shared-anonymous or file-backed VMA carries side-table metadata
+            // keyed by VMA base; fail closed until file/shared mremap exists.
             #[cfg(feature = "kcov")]
             {
-                coverage::trace_pc(1132); // sys_mremap shared VMA unsupported
+                coverage::trace_pc(1132); // sys_mremap shared/file VMA unsupported
             }
             return Err(SyscallError::EOPNOTSUPP);
         }
@@ -7374,6 +7666,13 @@ fn split_mmap_boundaries(
     mm.mmap_regions
         .try_reserve(2)
         .map_err(|_| SyscallError::ENOMEM)?;
+    let any_file_split = preceding.is_some_and(|(_, lf)| prev_needs_split && lf.is_file())
+        || trailing.is_some_and(|(_, lf)| tail_needs_split && lf.is_file());
+    if any_file_split {
+        mm.file_regions
+            .try_reserve(2)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
     if mm
         .mmap_regions
         .values()
@@ -7405,6 +7704,26 @@ fn split_mmap_boundaries(
                     .try_insert(end, MmapEntry::from_len_flags(right_len, prev_flags))
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
+            if prev_lf.is_file() {
+                if let Some(orig) = mm.file_regions.get(&prev_base).cloned() {
+                    let mut left_fr = orig.clone();
+                    left_fr.len = left_len;
+                    let _ = mm.file_regions.try_insert(prev_base, left_fr);
+                    let mut mid_fr = orig.clone();
+                    mid_fr.file_offset = orig.file_offset.saturating_add(left_len as u64);
+                    mid_fr.len = tail_len;
+                    let _ = mm.file_regions.try_insert(addr, mid_fr);
+                    if prev_end > end {
+                        let right_len = prev_end - end;
+                        let mut right_fr = orig;
+                        right_fr.file_offset = right_fr
+                            .file_offset
+                            .saturating_add((end - prev_base) as u64);
+                        right_fr.len = right_len;
+                        let _ = mm.file_regions.try_insert(end, right_fr);
+                    }
+                }
+            }
         }
     }
 
@@ -7429,6 +7748,17 @@ fn split_mmap_boundaries(
             mm.mmap_regions
                 .try_insert(end, MmapEntry::from_len_flags(right_len, last_flags))
                 .map_err(|_| SyscallError::ENOMEM)?;
+            if last_lf.is_file() {
+                if let Some(orig) = mm.file_regions.get(&last_base).cloned() {
+                    let mut left_fr = orig.clone();
+                    left_fr.len = in_range_len;
+                    let _ = mm.file_regions.try_insert(last_base, left_fr);
+                    let mut right_fr = orig;
+                    right_fr.file_offset = right_fr.file_offset.saturating_add(in_range_len as u64);
+                    right_fr.len = right_len;
+                    let _ = mm.file_regions.try_insert(end, right_fr);
+                }
+            }
         }
     }
     Ok(())
@@ -7565,7 +7895,7 @@ fn evict_map_fixed_overlaps(
         return Err(SyscallError::ENOMEM);
     }
 
-    let (mm_arc, live_unmap) = {
+    let (mm_arc, live_unmap, fast_removed_files) = {
         let proc = process.lock();
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
@@ -7654,8 +7984,15 @@ fn evict_map_fixed_overlaps(
         }
 
         let cgroup_id = proc.cgroup_id;
+        let mut fast_removed_files: vec::Vec<crate::process::FileMmapRegion> = vec::Vec::new();
         for &(rb, rlen, rflags) in &fast_remove {
             if mm.mmap_regions.remove(&rb).is_some() {
+                if (rflags & MMAP_REGION_FLAG_FILE) != 0 {
+                    if let Some(fr) = mm.file_regions.remove(&rb) {
+                        let _ = fast_removed_files.try_reserve(1);
+                        fast_removed_files.push(fr);
+                    }
+                }
                 if (rflags & MMAP_REGION_FLAG_MLOCKED) != 0 {
                     mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(rlen as u64);
                 }
@@ -7680,18 +8017,24 @@ fn evict_map_fixed_overlaps(
         }
 
         drop(mm);
-        (mm_arc, live_unmap)
+        (mm_arc, live_unmap, fast_removed_files)
     };
+    drop(fast_removed_files);
 
     for (vma_base, vma_len, vma_flags) in live_unmap {
         let (removed_leaf_count, mut table_frames) = unmap_vma_pt_range(vma_base, vma_len, true)?;
-        let shared_region = {
+        let (shared_region, file_region) = {
             let proc = process.lock();
             let mut mm = mm_arc.lock();
             let cgroup_id = proc.cgroup_id;
             let was_present = mm.mmap_regions.remove(&vma_base).is_some();
             let shared_region = if (vma_flags & MMAP_REGION_FLAG_SHARED) != 0 {
                 mm.shared_regions.remove(&vma_base)
+            } else {
+                None
+            };
+            let file_region = if (vma_flags & MMAP_REGION_FLAG_FILE) != 0 {
+                mm.file_regions.remove(&vma_base)
             } else {
                 None
             };
@@ -7721,7 +8064,7 @@ fn evict_map_fixed_overlaps(
                 mm.invalidate_lazy_anon_cache();
             }
             mm.reclaim_empty_shared_fault_pt_capacity();
-            shared_region
+            (shared_region, file_region)
         };
         {
             let mut fa = mm::memory::FrameAllocator::new();
@@ -7730,6 +8073,7 @@ fn evict_map_fixed_overlaps(
             }
         }
         drop(shared_region);
+        drop(file_region);
     }
 
     Ok(())
@@ -7901,12 +8245,12 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
         }
         verify_vma_coverage(&mm, addr, end)?;
 
-        // Check lock/shared restrictions across all overlapping VMAs before mutating.
+        // Check lock/shared/file restrictions across all overlapping VMAs before mutating.
         let mut check_vma = |entry: MmapEntry| -> Result<(), SyscallError> {
             if matches!(advice, MADV_DONTNEED | MADV_FREE) && entry.is_mlocked() {
                 return Err(SyscallError::EINVAL);
             }
-            if advice == MADV_FREE && entry.is_shared() {
+            if advice == MADV_FREE && (entry.is_shared() || entry.is_file()) {
                 return Err(SyscallError::EINVAL);
             }
             Ok(())
@@ -7948,11 +8292,9 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
             return Ok(0);
         }
 
-        // Only split boundary VMAs if a straddling boundary is an EAGER (non-lazy)
-        // mapping; already-LAZY_ANON VMAs can discard any interior sub-range
-        // `[clip_start, clip_end)` without fragmenting the VMA (so a subsequent
-        // whole-VMA `munmap()` still matches the original base+length, as musl
-        // `mallocng` expects!).
+        // Only split boundary VMAs if a straddling boundary is an EAGER anonymous
+        // mapping; already-LAZY_ANON and FILE VMAs can handle any interior
+        // sub-range `[clip_start, clip_end)` without fragmenting the VMA.
         let boundary_needs_split = {
             let prev_eager = mm
                 .mmap_regions
@@ -7962,6 +8304,7 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
                     pb.saturating_add(mmap_region_len(pe)) > addr
                         && !pe.is_prot_none()
                         && !pe.is_shared()
+                        && !pe.is_file()
                         && !pe.is_lazy_anon()
                 })
                 .unwrap_or(false);
@@ -7973,6 +8316,7 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
                     rb.saturating_add(mmap_region_len(re)) > end
                         && !re.is_prot_none()
                         && !re.is_shared()
+                        && !re.is_file()
                         && !re.is_lazy_anon()
                 })
                 .unwrap_or(false);
@@ -7982,15 +8326,27 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
             split_mmap_boundaries(&mut mm, addr, end, false)?;
         }
 
-        // Collect `(vma_base, vma_len, clip_start, clip_len, old_flags)`.
-        let mut targets: vec::Vec<(usize, usize, usize, usize, usize)> = vec::Vec::new();
+        // Collect `(vma_base, vma_len, clip_start, clip_len, old_flags, opt_file_region)`.
+        let mut targets: vec::Vec<(
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            Option<crate::process::FileMmapRegion>,
+        )> = vec::Vec::new();
         if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
             let plen = mmap_region_len(pe);
             let pend = pb.saturating_add(plen);
             if pend > addr && !pe.is_prot_none() && !pe.is_shared() && !pe.is_unfaulted() {
                 let clip_end = pend.min(end);
+                let fr = if pe.is_file() {
+                    mm.file_regions.get(&pb).cloned()
+                } else {
+                    None
+                };
                 targets.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
-                targets.push((pb, plen, addr, clip_end - addr, pe.flags()));
+                targets.push((pb, plen, addr, clip_end - addr, pe.flags(), fr));
             }
         }
         for (&rb, &re) in mm.mmap_regions.range(addr..end) {
@@ -7999,19 +8355,24 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
             }
             let rlen = mmap_region_len(re);
             let clip_end = rb.saturating_add(rlen).min(end);
+            let fr = if re.is_file() {
+                mm.file_regions.get(&rb).cloned()
+            } else {
+                None
+            };
             targets.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
-            targets.push((rb, rlen, rb, clip_end - rb, re.flags()));
+            targets.push((rb, rlen, rb, clip_end - rb, re.flags(), fr));
         }
 
-        // Ensure demand-fault PT ledger headroom before transitioning eager VMAs
-        // into demand-zeroed `LAZY_ANON | UNFAULTED`.
-        for &(rb, rlen, _, _, old_flags) in &targets {
-            if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
+        // Ensure demand-fault PT ledger headroom before transitioning eager anon
+        // VMAs into demand-zeroed `LAZY_ANON | UNFAULTED`.
+        for &(rb, rlen, _, _, old_flags, ref fr) in &targets {
+            if fr.is_none() && (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
                 mm.reserve_shared_fault_pt(Some((rb, rlen)))
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
         }
-        for &(rb, _, _, _, _) in &targets {
+        for &(rb, _, _, _, _, _) in &targets {
             if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
                 slot.set_pending_mprotect();
             }
@@ -8021,7 +8382,43 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
         (mm_arc, targets)
     };
 
-    for (vma_base, vma_len, clip_start, clip_len, old_flags) in dontneed_targets {
+    for (vma_base, vma_len, clip_start, clip_len, old_flags, opt_file) in dontneed_targets {
+        if let Some(fr) = opt_file {
+            // N3.2b: `MADV_DONTNEED` on a `MAP_PRIVATE` file-backed VMA discards
+            // private modifications and reloads the underlying file's bytes.
+            let reload_off = fr
+                .file_offset
+                .saturating_add((clip_start - vma_base) as u64);
+            let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if (old_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+                pflags |= PageTableFlags::WRITABLE;
+            }
+            if (old_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
+                pflags |= PageTableFlags::NO_EXECUTE;
+            }
+            let reload_res = reload_file_private_range(
+                clip_start,
+                clip_len,
+                pflags,
+                fr.backing.as_ref(),
+                reload_off,
+            );
+            let proc = process.lock();
+            let mut mm = mm_arc.lock();
+            if let Some(slot) = mm.mmap_regions.get_mut(&vma_base) {
+                slot.clear_pending_mprotect();
+            }
+            if let Ok(pt_frames) = reload_res {
+                if !pt_frames.is_empty() {
+                    let pt_bytes = (pt_frames.len() as u64).saturating_mul(0x1000);
+                    cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
+                    mm.record_pt_charge(&pt_frames);
+                }
+            } else if let Err(err) = reload_res {
+                return Err(err);
+            }
+            continue;
+        }
         // Keep intermediate PT tables charged in the ledger (M2-1 SLICE-4e):
         // the next zero-fill fault reuses them without PT churn.
         let (removed_leaf_count, _tables) = unmap_vma_pt_range(clip_start, clip_len, false)?;
@@ -8384,4 +8781,166 @@ pub(super) fn sys_munlockall() -> SyscallResult {
     mm.locked_vm_bytes = 0;
     mm.mlockall_flags = 0;
     Ok(0)
+}
+
+/// N3.2b: Read up to `want` bytes starting at `file_off` into `dst[..want]`,
+/// looping on short reads until `want` bytes or EOF (`0`). Remaining bytes in
+/// `dst[..0x1000]` stay zero-filled (ELF `.bss` tail-page zeroing).
+fn read_file_page_bytes(
+    backing: &dyn crate::process::MmapFileBacking,
+    file_off: u64,
+    dst: &mut [u8],
+) -> Result<(), SyscallError> {
+    let mut done = 0usize;
+    while done < dst.len() {
+        let n = backing.read_at(file_off.saturating_add(done as u64), &mut dst[done..])?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+/// N3.2b: Populate private frames for a `MAP_PRIVATE` file-backed mapping in
+/// bounded chunks (`POPULATE_CHUNK_PAGES = 64`), with file I/O and frame
+/// allocation strictly outside `Process`, `MmState`, and `PT_LOCK` (IF=1).
+///
+/// Pages wholly beyond `file_size` (`file_page_copy_len == None`) are left
+/// unmapped so Ring-3 accesses deliver `SIGBUS`. On any error, unmaps the
+/// already-populated prefix, frees data frames, and returns any pruned table
+/// frames for Phase-3 ledger reconciliation.
+fn populate_file_private_pages(
+    base: usize,
+    len: usize,
+    page_flags: x86_64::structures::paging::PageTableFlags,
+    backing: &dyn crate::process::MmapFileBacking,
+    file_offset: u64,
+    file_size: u64,
+) -> Result<
+    vec::Vec<x86_64::structures::paging::PhysFrame>,
+    (
+        SyscallError,
+        vec::Vec<x86_64::structures::paging::PhysFrame>,
+    ),
+> {
+    use mm::page_table::with_current_manager;
+    use x86_64::structures::paging::{Page, PhysFrame};
+    use x86_64::{PhysAddr, VirtAddr};
+
+    const CHUNK: usize = crate::populate::POPULATE_CHUNK_PAGES;
+    let total_pages = len / 0x1000;
+    let mut all_pt_frames: vec::Vec<PhysFrame> = vec::Vec::new();
+    let mut mapped_prefix_bytes = 0usize;
+    let mut cursor = 0usize;
+
+    let rollback =
+        |mapped_bytes: usize, err: SyscallError| -> (SyscallError, vec::Vec<PhysFrame>) {
+            if mapped_bytes > 0 {
+                if let Ok((_, tables)) = unmap_vma_pt_range(base, mapped_bytes, true) {
+                    return (err, tables);
+                }
+            }
+            (err, vec::Vec::new())
+        };
+
+    while cursor < total_pages {
+        let batch = (total_pages - cursor).min(CHUNK);
+        let mut staged_frames = [PhysFrame::containing_address(PhysAddr::new(0)); CHUNK];
+        let mut staged_vas = [0usize; CHUNK];
+        let mut staged_len = 0usize;
+
+        for i in 0..batch {
+            let page_idx = cursor + i;
+            let Some(copy_len) = file_page_copy_len(file_offset, page_idx, file_size) else {
+                // Wholly beyond EOF: leave non-present so Ring-3 access raises SIGBUS.
+                continue;
+            };
+            let Some(frame) = mm::buddy_allocator::alloc_physical_pages(1) else {
+                if staged_len > 0 {
+                    mm::buddy_allocator::free_physical_pages_batch(&staged_frames[..staged_len]);
+                }
+                return Err(rollback(mapped_prefix_bytes, SyscallError::ENOMEM));
+            };
+            let direct = mm::phys_to_virt(frame.start_address());
+            // lint-repr-c-copy: allow (raw 4 KiB page frame backing buffer, not a repr(C) struct)
+            let page_slice =
+                unsafe { core::slice::from_raw_parts_mut(direct.as_mut_ptr::<u8>(), 0x1000) };
+            page_slice.fill(0);
+            let page_file_off =
+                file_offset.saturating_add((page_idx as u64).saturating_mul(0x1000));
+            if let Err(io_err) =
+                read_file_page_bytes(backing, page_file_off, &mut page_slice[..copy_len])
+            {
+                mm::buddy_allocator::free_physical_pages(frame, 1);
+                if staged_len > 0 {
+                    mm::buddy_allocator::free_physical_pages_batch(&staged_frames[..staged_len]);
+                }
+                return Err(rollback(mapped_prefix_bytes, io_err));
+            }
+            staged_frames[staged_len] = frame;
+            staged_vas[staged_len] = base + page_idx * 0x1000;
+            staged_len += 1;
+        }
+
+        if staged_len > 0 {
+            let mut recorder = RecordingFrameAllocator::new();
+            let mut mapped_in_chunk = 0usize;
+            let map_res: Result<(), SyscallError> = unsafe {
+                with_current_manager(VirtAddr::new(0), |manager| {
+                    for idx in 0..staged_len {
+                        let page = Page::containing_address(VirtAddr::new(staged_vas[idx] as u64));
+                        if manager
+                            .map_page(page, staged_frames[idx], page_flags, &mut recorder)
+                            .is_err()
+                        {
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        mapped_in_chunk += 1;
+                    }
+                    Ok(())
+                })
+            };
+            if mapped_in_chunk < staged_len {
+                mm::buddy_allocator::free_physical_pages_batch(
+                    &staged_frames[mapped_in_chunk..staged_len],
+                );
+            }
+            let chunk_pt = recorder.take_pt_frames();
+            if all_pt_frames.try_reserve(chunk_pt.len()).is_ok() {
+                all_pt_frames.extend(chunk_pt);
+            }
+            if let Err(err) = map_res {
+                let fail_span = (cursor + batch) * 0x1000;
+                return Err(rollback(fail_span, err));
+            }
+        }
+
+        cursor += batch;
+        mapped_prefix_bytes = cursor * 0x1000;
+    }
+
+    Ok(all_pt_frames)
+}
+
+/// N3.2b: Discard private modifications in `[clip_start, clip_start + clip_len)`
+/// of a `MAP_PRIVATE` file-backed VMA by unmapping and repopulating from the
+/// backing file (used by `sys_madvise(MADV_DONTNEED)`).
+fn reload_file_private_range(
+    clip_start: usize,
+    clip_len: usize,
+    page_flags: x86_64::structures::paging::PageTableFlags,
+    backing: &dyn crate::process::MmapFileBacking,
+    file_offset: u64,
+) -> Result<vec::Vec<x86_64::structures::paging::PhysFrame>, SyscallError> {
+    let eof = backing.file_size()?;
+    let _ = unmap_vma_pt_range(clip_start, clip_len, false)?;
+    populate_file_private_pages(clip_start, clip_len, page_flags, backing, file_offset, eof)
+        .map_err(|(err, mut tables)| {
+            let mut fa = mm::memory::FrameAllocator::new();
+            for f in tables.drain(..) {
+                fa.deallocate_frame(f);
+            }
+            err
+        })
 }

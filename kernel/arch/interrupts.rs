@@ -1849,15 +1849,20 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
     // unprivileged access panic the kernel.
     if is_user_mode {
         if let Some(pid) = kernel_core::process::current_pid() {
-            // SIGSEGV 的退出码为 128 + 11 = 139
-            // R116-1 FIX: Do NOT return after terminate — IRET would resume the
-            // zombie on freed page tables. On SMP, parent can concurrently reap
-            // via waitpid, freeing CR3 while this CPU is on the IRET path.
-            // R117-1 FIX: Use centralized terminate_self_and_halt().
             // Issue #109 §2.1: page_fault_stub already established kernel GS + KPTI root.
             crate::syscall::assert_kernel_gs_base();
-            // GAP-5 slice 4 G2: SIGSEGV ends the whole thread group.
-            kernel_core::process::terminate_group_self_and_halt(pid, 139);
+            // N3.2b: Accessing a wholly-past-EOF page of a file-backed mmap delivers
+            // SIGBUS (128 + 7 = 135) instead of SIGSEGV (128 + 11 = 139).
+            let exit_code = if is_not_present
+                && fault_addr < USER_SPACE_TOP
+                && kernel_core::fork::is_file_mmap_sigbus_fault(pid, fault_addr) == Some(true)
+            {
+                135
+            } else {
+                139
+            };
+            // GAP-5 slice 4 G2: SIGSEGV/SIGBUS ends the whole thread group.
+            kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
         }
     }
 

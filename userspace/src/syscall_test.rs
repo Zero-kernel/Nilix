@@ -408,6 +408,8 @@ pub extern "C" fn _start() -> ! {
     test_n2_3_vfs_at_setattr_statfs_and_fifo(&mut results);
     // N3.2a: MAP_FIXED replacement (PROT_NONE hole-punch + VMA split), madvise(MADV_DONTNEED), mlock/mlockall.
     test_n3_2a_map_fixed_madvise_mlock(&mut results);
+    // N3.2b: MAP_PRIVATE file-backed mmap, tail-zeroing, CoW isolation, MAP_FIXED overlay, madvise reload, SIGBUS.
+    test_n3_2b_private_file_mmap(&mut results);
 
     // Print summary
     println("");
@@ -4284,6 +4286,443 @@ unsafe fn n3_2a_map_fixed_madvise_mlock_inner() -> Result<(), &'static str> {
         || munmap(adv + 2 * PAGE, PAGE) != 0
     {
         return Err("final N3.2a munmap cleanup failed");
+    }
+    Ok(())
+}
+
+/// N3.2b: `MAP_PRIVATE` file-backed `mmap(2)` — file reads, ELF `.bss`
+/// tail-zeroing, private CoW isolation, `close(fd)` survival, `MAP_FIXED`
+/// `.so` segment overlay, RELRO `mprotect`, `PROT_NONE -> PROT_READ`
+/// materialization, `madvise(MADV_DONTNEED)` file reload, `SIGBUS` past EOF,
+/// `/proc/self/maps` `[file]`, and negative errno contracts.
+fn test_n3_2b_private_file_mmap(results: &mut TestResult) {
+    print("Testing N3.2b MAP_PRIVATE file-backed mmap... ");
+    let name =
+        "N3.2b MAP_PRIVATE file-backed mmap, tail-zeroing, CoW isolation, MAP_FIXED overlay, and SIGBUS";
+    match unsafe { n3_2b_private_file_mmap_inner() } {
+        Ok(()) => results.pass(name),
+        Err(reason) => {
+            print("  N3.2b leg: ");
+            println(reason);
+            results.fail(name);
+        }
+    }
+}
+
+unsafe fn n3_2b_private_file_mmap_inner() -> Result<(), &'static str> {
+    const SYS_MADVISE: u64 = 28;
+    const MADV_DONTNEED: u64 = 4;
+    const MADV_FREE: u64 = 8;
+    const ENODEV: i32 = 19;
+    const SIGBUS_EXIT: u64 = 135;
+    const SIGSEGV_EXIT: u64 = 139;
+    const FILE_LEN: usize = PAGE + 904; // 5000 bytes: 1 full page + 904-byte partial tail page
+    const TEST_PATH: &[u8] = b"/n3_2b_mmap_test\0";
+    const ROOT_DIR: &[u8] = b"/\0";
+    const MAPS_PATH: &[u8] = b"/proc/self/maps\0";
+
+    // Build deterministic 5000-byte fixture payload.
+    let mut payload = [0u8; FILE_LEN];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = if i < PAGE {
+            ((i.wrapping_mul(7).wrapping_add(13)) & 0xff) as u8
+        } else {
+            ((i.wrapping_mul(11).wrapping_add(5)) & 0xff) as u8
+        };
+    }
+
+    let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+    let wfd = sys_open(TEST_PATH.as_ptr(), 0o1101, 0o644); // O_CREAT | O_TRUNC | O_WRONLY
+    if is_error(wfd) {
+        return Err("create /n3_2b_mmap_test failed");
+    }
+    let mut written = 0usize;
+    while written < FILE_LEN {
+        let n = syscall3(
+            SYS_WRITE,
+            wfd,
+            payload[written..].as_ptr() as u64,
+            (FILE_LEN - written) as u64,
+        ) as i64;
+        if n <= 0 {
+            sys_close(wfd);
+            let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+            return Err("write /n3_2b_mmap_test failed");
+        }
+        written += n as usize;
+    }
+
+    // Negative test: O_WRONLY fd cannot be mmap'd for reading -> EACCES.
+    let wo_rc = syscall6(SYS_MMAP, 0, PAGE as u64, PROT_READ, MAP_PRIVATE, wfd, 0) as i64;
+    sys_close(wfd);
+    if err_of(wo_rc) != EACCES {
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("O_WRONLY file mmap was not EACCES");
+    }
+
+    let rfd = sys_open(TEST_PATH.as_ptr(), 0, 0); // O_RDONLY
+    if is_error(rfd) {
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("open O_RDONLY /n3_2b_mmap_test failed");
+    }
+
+    // Negative tests: bad fd, negative offset, unaligned offset, MAP_SHARED file, pipe, dir.
+    if err_of(syscall6(
+        SYS_MMAP,
+        0,
+        PAGE as u64,
+        PROT_READ,
+        MAP_PRIVATE,
+        u64::MAX,
+        0,
+    ) as i64)
+        != EBADF
+    {
+        sys_close(rfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("fd=-1 without MAP_ANONYMOUS was not EBADF");
+    }
+    if err_of(syscall6(
+        SYS_MMAP,
+        0,
+        PAGE as u64,
+        PROT_READ,
+        MAP_PRIVATE,
+        rfd,
+        (-4096i64) as u64,
+    ) as i64)
+        != EINVAL
+        || err_of(syscall6(SYS_MMAP, 0, PAGE as u64, PROT_READ, MAP_PRIVATE, rfd, 0x100) as i64)
+            != EINVAL
+    {
+        sys_close(rfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("negative or unaligned file mmap offset was not EINVAL");
+    }
+    if err_of(syscall6(SYS_MMAP, 0, PAGE as u64, PROT_READ, MAP_SHARED, rfd, 0) as i64)
+        != EOPNOTSUPP
+    {
+        sys_close(rfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("file MAP_SHARED was not EOPNOTSUPP in N3.2b");
+    }
+    let mut pipe_fds = [0i32; 2];
+    if syscall2(SYS_PIPE2, pipe_fds.as_mut_ptr() as u64, 0) != 0 {
+        sys_close(rfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("pipe2 failed");
+    }
+    let pipe_rc = syscall6(
+        SYS_MMAP,
+        0,
+        PAGE as u64,
+        PROT_READ,
+        MAP_PRIVATE,
+        pipe_fds[0] as u64,
+        0,
+    ) as i64;
+    sys_close(pipe_fds[0] as u64);
+    sys_close(pipe_fds[1] as u64);
+    if err_of(pipe_rc) != ENODEV {
+        sys_close(rfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("pipe file mmap was not ENODEV");
+    }
+    let dfd = sys_open(ROOT_DIR.as_ptr(), 0, 0);
+    if !is_error(dfd) {
+        let dir_rc = syscall6(SYS_MMAP, 0, PAGE as u64, PROT_READ, MAP_PRIVATE, dfd, 0) as i64;
+        sys_close(dfd);
+        if err_of(dir_rc) != ENODEV {
+            sys_close(rfd);
+            let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+            return Err("directory mmap was not ENODEV");
+        }
+    }
+
+    // 1) Map 3 pages (12288 B) of the 5000-byte file with MAP_PRIVATE | PROT_READ | PROT_WRITE
+    //    on an O_RDONLY fd: page 0 = full file, page 1 = 904 B file + 3192 B zero tail,
+    //    page 2 = wholly past EOF (SIGBUS).
+    let map_base = PLACEMENT_BASE + 0x78_0000;
+    let mapped = syscall6(
+        SYS_MMAP,
+        map_base as u64,
+        (3 * PAGE) as u64,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+        rfd,
+        0,
+    ) as i64;
+    if mapped != map_base as i64 {
+        sys_close(rfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("MAP_PRIVATE RW file mmap on O_RDONLY fd failed");
+    }
+
+    // Verify exact file bytes across [0..FILE_LEN) and zeroed tail [FILE_LEN..2*PAGE).
+    let slice = core::slice::from_raw_parts(map_base as *const u8, 2 * PAGE);
+    if slice[..FILE_LEN] != payload[..] {
+        let _ = munmap(map_base, 3 * PAGE);
+        sys_close(rfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("mapped file bytes did not match file contents");
+    }
+    if slice[FILE_LEN..2 * PAGE].iter().any(|&b| b != 0) {
+        let _ = munmap(map_base, 3 * PAGE);
+        sys_close(rfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("tail bytes past EOF within final page were not zeroed");
+    }
+
+    // Verify /proc/self/maps reports `[file]` for this mapping.
+    let mfd = sys_open(MAPS_PATH.as_ptr(), 0, 0);
+    if !is_error(mfd) {
+        let mut mbuf = [0u8; 4096];
+        let mut found_file_tag = false;
+        loop {
+            let n = syscall3(SYS_READ, mfd, mbuf.as_mut_ptr() as u64, mbuf.len() as u64) as i64;
+            if n <= 0 {
+                break;
+            }
+            if mbuf[..n as usize].windows(6).any(|w| w == b"[file]") {
+                found_file_tag = true;
+                break;
+            }
+        }
+        sys_close(mfd);
+        if !found_file_tag {
+            let _ = munmap(map_base, 3 * PAGE);
+            sys_close(rfd);
+            let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+            return Err("/proc/self/maps missing [file] tag for file mmap");
+        }
+    }
+
+    // 2) Private CoW write isolation + close(fd) survival.
+    core::ptr::write_volatile(map_base as *mut u64, 0xDEAD_BEEF_1122_3344);
+    core::ptr::write_volatile((map_base + PAGE) as *mut u64, 0xCAFE_BABE_5566_7788);
+    sys_close(rfd);
+
+    // Check file on disk/RamFS is untouched.
+    let check_fd = sys_open(TEST_PATH.as_ptr(), 0, 0);
+    if is_error(check_fd) {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("re-open for private isolation check failed");
+    }
+    let mut disk_head = [0u8; 8];
+    let n = syscall3(SYS_READ, check_fd, disk_head.as_mut_ptr() as u64, 8) as i64;
+    sys_close(check_fd);
+    if n != 8 || disk_head != payload[..8] {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("MAP_PRIVATE write leaked into backing file");
+    }
+
+    // After close(rfd), private mapping retains mutated bytes.
+    if core::ptr::read_volatile(map_base as *const u64) != 0xDEAD_BEEF_1122_3344
+        || core::ptr::read_volatile((map_base + PAGE) as *const u64) != 0xCAFE_BABE_5566_7788
+    {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("file mmap lost contents after close(fd)");
+    }
+
+    // 3) fork() CoW isolation on private file mapping.
+    let child = sys_fork();
+    if is_error(child) {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("fork for private file CoW check failed");
+    }
+    if child == 0 {
+        let saw_parent = core::ptr::read_volatile(map_base as *const u64) == 0xDEAD_BEEF_1122_3344;
+        core::ptr::write_volatile(map_base as *mut u64, 0x1234_5678_9ABC_DEF0);
+        let saw_child = core::ptr::read_volatile(map_base as *const u64) == 0x1234_5678_9ABC_DEF0;
+        raw_exit(SYS_EXIT, if saw_parent && saw_child { 0 } else { 1 });
+    }
+    if reap_pid(child) != Some(0)
+        || core::ptr::read_volatile(map_base as *const u64) != 0xDEAD_BEEF_1122_3344
+    {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("fork child corrupted parent MAP_PRIVATE file page");
+    }
+
+    // 4) madvise(MADV_FREE) on file VMA -> EINVAL; madvise(MADV_DONTNEED) on page 0
+    //    discards private write and reloads original backing-file bytes (leaving page 1 intact).
+    if err_of(syscall3(SYS_MADVISE, map_base as u64, PAGE as u64, MADV_FREE) as i64) != EINVAL {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("madvise(MADV_FREE) on file VMA was not EINVAL");
+    }
+    if syscall3(SYS_MADVISE, map_base as u64, PAGE as u64, MADV_DONTNEED) != 0 {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("madvise(MADV_DONTNEED) on file VMA failed");
+    }
+    let page0_after = core::slice::from_raw_parts(map_base as *const u8, PAGE);
+    if page0_after != &payload[..PAGE]
+        || core::ptr::read_volatile((map_base + PAGE) as *const u64) != 0xCAFE_BABE_5566_7788
+    {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("madvise(MADV_DONTNEED) did not reload original file bytes");
+    }
+
+    // 5) Wholly-past-EOF page (page 2) raises SIGBUS (exit code 128 + 7 = 135).
+    let bus_child = sys_fork();
+    if is_error(bus_child) {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("fork for SIGBUS probe failed");
+    }
+    if bus_child == 0 {
+        let _ = core::ptr::read_volatile((map_base + 2 * PAGE) as *const u8);
+        raw_exit(SYS_EXIT, 0);
+    }
+    if reap_pid(bus_child) != Some(SIGBUS_EXIT) {
+        let _ = munmap(map_base, 3 * PAGE);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("wholly-past-EOF file mmap access did not terminate with SIGBUS (135)");
+    }
+
+    if munmap(map_base, 3 * PAGE) != 0 {
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("munmap of 3-page file VMA failed");
+    }
+
+    // 6) Dynamic-linker `.so` pattern: 4-page PROT_NONE reservation -> MAP_FIXED file segments
+    //    at offset 0 (RW -> RELRO RO via mprotect) and offset PAGE (RO), plus PROT_NONE file
+    //    mapping materialized via mprotect(PROT_READ).
+    let fd2 = sys_open(TEST_PATH.as_ptr(), 0, 0);
+    if is_error(fd2) {
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("re-open fd2 failed");
+    }
+    let so_base = PLACEMENT_BASE + 0x80_0000;
+    if syscall6(
+        SYS_MMAP,
+        so_base as u64,
+        (4 * PAGE) as u64,
+        PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+        u64::MAX,
+        0,
+    ) as i64
+        != so_base as i64
+    {
+        sys_close(fd2);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("PROT_NONE .so reservation failed");
+    }
+    let seg0 = so_base + PAGE;
+    let seg1 = so_base + 2 * PAGE;
+    if syscall6(
+        SYS_MMAP,
+        seg0 as u64,
+        PAGE as u64,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_FIXED,
+        fd2,
+        0,
+    ) as i64
+        != seg0 as i64
+        || syscall6(
+            SYS_MMAP,
+            seg1 as u64,
+            PAGE as u64,
+            PROT_READ,
+            MAP_PRIVATE | MAP_FIXED,
+            fd2,
+            PAGE as u64,
+        ) as i64
+            != seg1 as i64
+    {
+        let _ = munmap(so_base, 4 * PAGE);
+        sys_close(fd2);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("MAP_FIXED file overlay inside PROT_NONE failed");
+    }
+    let s0 = core::slice::from_raw_parts(seg0 as *const u8, PAGE);
+    let s1 = core::slice::from_raw_parts(seg1 as *const u8, PAGE);
+    if s0 != &payload[..PAGE]
+        || s1[..FILE_LEN - PAGE] != payload[PAGE..FILE_LEN]
+        || s1[FILE_LEN - PAGE..].iter().any(|&b| b != 0)
+    {
+        let _ = munmap(so_base, 4 * PAGE);
+        sys_close(fd2);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("MAP_FIXED file overlay segments had wrong bytes");
+    }
+    // RELRO: write while RW, then mprotect(PROT_READ); child write must SIGSEGV.
+    core::ptr::write_volatile(seg0 as *mut u64, 0x0102_0304_0506_0708);
+    if syscall3(SYS_MPROTECT, seg0 as u64, PAGE as u64, PROT_READ) != 0
+        || core::ptr::read_volatile(seg0 as *const u64) != 0x0102_0304_0506_0708
+    {
+        let _ = munmap(so_base, 4 * PAGE);
+        sys_close(fd2);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("RELRO mprotect(RW->RO) on file VMA failed");
+    }
+    let relro_child = sys_fork();
+    if is_error(relro_child) {
+        let _ = munmap(so_base, 4 * PAGE);
+        sys_close(fd2);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("fork for RELRO write probe failed");
+    }
+    if relro_child == 0 {
+        core::ptr::write_volatile(seg0 as *mut u64, 0xFFFF);
+        raw_exit(SYS_EXIT, 0);
+    }
+    if reap_pid(relro_child) != Some(SIGSEGV_EXIT) {
+        let _ = munmap(so_base, 4 * PAGE);
+        sys_close(fd2);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("write to RELRO RO file page did not SIGSEGV");
+    }
+
+    // PROT_NONE file mapping materialized via mprotect(PROT_READ) (Path A).
+    let pnone = PLACEMENT_BASE + 0x90_0000;
+    if syscall6(
+        SYS_MMAP,
+        pnone as u64,
+        PAGE as u64,
+        PROT_NONE,
+        MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+        fd2,
+        0,
+    ) as i64
+        != pnone as i64
+    {
+        let _ = munmap(so_base, 4 * PAGE);
+        sys_close(fd2);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("PROT_NONE file mmap failed");
+    }
+    if syscall3(SYS_MPROTECT, pnone as u64, PAGE as u64, PROT_READ) != 0 {
+        let _ = munmap(pnone, PAGE);
+        let _ = munmap(so_base, 4 * PAGE);
+        sys_close(fd2);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("mprotect(PROT_NONE->PROT_READ) on file VMA failed");
+    }
+    let pnone_slice = core::slice::from_raw_parts(pnone as *const u8, PAGE);
+    let pnone_ok = pnone_slice == &payload[..PAGE];
+
+    let cleanup_ok = munmap(pnone, PAGE) == 0
+        && munmap(so_base, PAGE) == 0
+        && munmap(seg0, PAGE) == 0
+        && munmap(seg1, PAGE) == 0
+        && munmap(so_base + 3 * PAGE, PAGE) == 0;
+    sys_close(fd2);
+    let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+
+    if !pnone_ok {
+        return Err("mprotect(PROT_NONE->PROT_READ) did not materialize file bytes");
+    }
+    if !cleanup_ok {
+        return Err("final N3.2b munmap cleanup failed");
     }
     Ok(())
 }

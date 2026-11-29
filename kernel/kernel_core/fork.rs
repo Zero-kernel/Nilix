@@ -972,6 +972,23 @@ fn fork_prepare_child_state(
             }
         }
 
+        // N3.2b: clone file-backed VMA metadata fallibly into the fork child.
+        let mut child_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+        if parent_mm.file_regions.len() > crate::syscall::MAX_MAP_COUNT {
+            return Err(ForkError::MemoryAllocationFailed);
+        }
+        if child_file_regions
+            .try_reserve(parent_mm.file_regions.len())
+            .is_err()
+        {
+            return Err(ForkError::MemoryAllocationFailed);
+        }
+        for (&base, region) in parent_mm.file_regions.iter() {
+            if child_file_regions.try_insert(base, region.clone()).is_err() {
+                return Err(ForkError::MemoryAllocationFailed);
+            }
+        }
+
         let mut child_mm = crate::process::MmState {
             // next-phase #11 / R165-14 (CLOSED, was AD-02 tech-debt): the
             // child's region map is now a `FallibleOrderedMap`, adopted in
@@ -988,6 +1005,7 @@ fn fork_prepare_child_state(
             // which charges the Vec capacity to CoreProcess before adoption.
             mmap_regions: child_mmap_regions,
             shared_regions: child_shared_regions,
+            file_regions: child_file_regions,
 
             brk_start: parent_mm.brk_start,
             brk: parent_mm.brk,
@@ -2253,6 +2271,39 @@ pub unsafe fn handle_shared_page_fault(pid: ProcessId, fault_addr: usize) -> Sha
 /// `sys_mmap` time; only newly created intermediate PT/PD/PDPT frames are
 /// soft-charged via [`crate::cgroup::FaultMemoryCharge::try_new_soft_deferred`]
 /// and recorded by frame identity in `mm_state.shared_fault_pt_frames`.
+/// N3.2b: Non-blocking, IRQ-safe check whether a user not-present `#PF` at
+/// `fault_addr` landed on a wholly-past-EOF page of a file-backed VMA (which
+/// POSIX `mmap(2)` classifies as `SIGBUS` rather than `SIGSEGV`).
+pub fn is_file_mmap_sigbus_fault(pid: ProcessId, fault_addr: usize) -> Option<bool> {
+    let process_arc = crate::process::try_get_process(pid)??;
+    let proc = process_arc.try_lock()?;
+    if proc.pid != pid {
+        return Some(false);
+    }
+    let mm_state = proc.mm.try_lock()?;
+    let page_base = fault_addr & !0xfff;
+    let Some((&region_base, &entry)) = mm_state.mmap_regions.range(..=page_base).next_back() else {
+        return Some(false);
+    };
+    let region_len = entry.len();
+    if region_len == 0 || page_base >= region_base.saturating_add(region_len) {
+        return Some(false);
+    }
+    if !entry.is_file() || entry.is_prot_none() || entry.has_transient() {
+        return Some(false);
+    }
+    let Some(file_region) = mm_state.file_regions.get(&region_base) else {
+        return Some(false);
+    };
+    let page_in_vma = (page_base - region_base) as u64;
+    let page_file_off = file_region.file_offset.saturating_add(page_in_vma);
+    let eof = file_region
+        .backing
+        .try_file_size()
+        .unwrap_or(file_region.mapped_eof);
+    Some(page_file_off >= eof)
+}
+
 pub unsafe fn handle_private_anon_page_fault(
     pid: ProcessId,
     fault_addr: usize,
