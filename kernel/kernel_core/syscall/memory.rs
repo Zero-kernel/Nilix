@@ -4269,6 +4269,14 @@ pub(super) fn check_mmap_range(
         return Err(MmapRangeError::Occupied);
     }
 
+    // Reject mappings intersecting the committed heap [brk_start, page_align_up(brk)).
+    // During a concurrent CLONE_VM brk-shrink, leaf PTEs are unmapped before mm.brk
+    // drops, so relying solely on `first_occupied_user_page` leaves a TOCTOU window.
+    let brk_hi = page_align_up(mm.brk);
+    if brk_hi > mm.brk_start && base < brk_hi && end > mm.brk_start {
+        return Err(MmapRangeError::Occupied);
+    }
+
     // R192-2 FIX (D0-ISO-1) + LEAD-MMAP-OWN-1: nothing in mmap_regions records
     // the ELF image or the committed heap. A VMA over either would let
     // munmap/mprotect/mremap/exit treat those pages as this mapping's (a

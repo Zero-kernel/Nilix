@@ -132,9 +132,9 @@ const SYSCALL_FRAME_SIZE: usize = SYSCALL_FRAME_QWORDS * 8;
 /// stack switch (e.g. shadow-stack CET verification), revisit this budget.
 const SYSCALL_SCRATCH_SIZE: usize = 4096;
 
-/// FPU/SIMD 保存区大小（FXSAVE/FXRSTOR 需要 512 字节且 16 字节对齐）
-/// Z-1 fix: 用于在 syscall 路径中保存/恢复用户态 FPU 状态
-const FPU_SAVE_AREA_SIZE: usize = 512;
+/// N3.5: FPU/SIMD/XSAVE 保存区大小（832 字节且 64 字节对齐）
+/// Z-1 fix + N3.5: 用于在 syscall 路径中保存/恢复用户态 FPU/SSE/AVX 状态
+const FPU_SAVE_AREA_SIZE: usize = kernel_core::fpu::FPU_STATE_SIZE;
 
 // 帧内各寄存器的偏移量
 const OFF_RAX: usize = 0; // 系统调用号 / 返回值
@@ -1103,6 +1103,31 @@ pub fn publish_gs_percpu_identity(cpu_id: usize) {
 // C ABI 辅助函数
 // ============================================================================
 
+/// N3.5: Save user FPU/SIMD/AVX state into the 64B-aligned syscall stack area.
+///
+/// Kept as an out-of-line `extern "C"` helper invoked via `call` from
+/// `syscall_entry_stub` so the naked syscall stub introduces zero additional
+/// control-flow branches (preserving `mitigation_check.py`'s formal
+/// branch-exhaustiveness proof over KPTI CR3/SYSRET ownership).
+#[inline(never)]
+extern "C" fn syscall_save_fpu_state(ptr: *mut u8) {
+    // SAFETY: `syscall_entry_stub` aligns `r13` to 64 bytes with 832 bytes of
+    // writable kernel stack storage and executes with interrupts disabled.
+    unsafe {
+        kernel_core::fpu::save_fpu_state_syscall(ptr);
+    }
+}
+
+/// N3.5: Restore user FPU/SIMD/AVX state from the 64B-aligned syscall stack area.
+#[inline(never)]
+extern "C" fn syscall_restore_fpu_state(ptr: *const u8) {
+    // SAFETY: `r13` points to the 64B-aligned 832-byte FPU/XSAVE image saved on
+    // entry (or sanitized by `sys_rt_sigreturn` / `execve`), interrupts disabled.
+    unsafe {
+        kernel_core::fpu::restore_fpu_state(ptr);
+    }
+}
+
 /// Scrub hardware debug registers (`DR0..DR3`, `DR6`, `DR7`) when `dr_dirty` is
 /// set on this CPU. Runs from `syscall_get_kernel_rsp0` while interrupts remain
 /// disabled (`IF=0`), keeping `syscall_entry_stub`'s static branch set exact
@@ -1320,12 +1345,13 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "call {get_rsp0}",                          // 返回值在 rax
         "mov rsp, rax",                             // 切换到内核栈
 
-        // Z-1 fix: 在内核栈上分配 FPU 保存区与通用寄存器帧
+        // Z-1 fix + N3.5: 在内核栈上分配 64B 对齐的 FPU/XSAVE 保存区与通用寄存器帧
         // 内存布局（从高到低）：
-        //   [TSS RSP0]        <- 内核栈顶（16B 对齐）
-        //   [FPU save area]   <- 512 字节，16B 对齐
-        //   [syscall frame]   <- 128 字节，通用寄存器
-        "sub rsp, {fpu_save_size}",                 // 512B FPU 保存区
+        //   [TSS RSP0]        <- 内核栈顶（向下对齐到 64B 满足 XSAVE64/XRSTOR64）
+        //   [FPU save area]   <- 832 字节（13 * 64），64B 对齐
+        //   [syscall frame]   <- 128 字节（2 * 64），64B 对齐
+        "and rsp, -64",                             // N3.5: 保证 r13 严格 64B 对齐
+        "sub rsp, {fpu_save_size}",                 // 832B FPU/XSAVE 保存区
         "sub rsp, {frame_size}",                    // 128B 通用寄存器帧
         "mov rdi, rsp",                             // dst = 内核栈帧
         "mov rsi, r12",                             // src = 临时栈帧
@@ -1333,10 +1359,11 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "rep movsq",                                // 复制帧
 
         "mov r12, rsp",                             // r12 = 内核栈帧指针（保留用于恢复）
-        "lea r13, [rsp + {frame_size}]",            // r13 = FPU 保存区指针（位于帧上方）
+        "lea r13, [rsp + {frame_size}]",            // r13 = FPU 保存区指针（64B 对齐，位于帧上方）
 
-        // Z-1 fix: 保存用户 FPU/SIMD 状态
-        "fxsave64 [r13]",
+        // Z-1 fix + N3.5: 保存用户 FPU/SIMD/AVX 状态（无内联分支，保持 KPTI 静态分支完备证明）
+        "mov rdi, r13",
+        "call {save_fpu}",
 
         // R67-8 FIX: 保存 syscall 帧指针供 clone/fork 使用 (via GS)
         "mov qword ptr gs:[{percpu_frame_ptr}], r12",
@@ -1383,8 +1410,10 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // ========================================
         "cli",                                      // 禁用中断
 
-        // Z-1 fix: 恢复用户 FPU/SIMD 状态
-        "fxrstor64 [r13]",
+        // Z-1 fix + N3.5: 恢复用户 FPU/SIMD/AVX 状态（暂存 syscall 返回值 RAX 到 kpti_tmp，无内联分支）
+        "mov qword ptr gs:[{percpu_kpti_tmp}], rax",
+        "mov rdi, r13",
+        "call {restore_fpu}",
 
         // ========================================
         // R67-11 FIX: release the active bit.  Nested entries never reach
@@ -1399,12 +1428,11 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         //     to this CPU's SyscallPerCpu (the correct staged pair);
         //   * RCX/RDX are dead (both reloaded from the frame r12 below), so wrmsr may
         //     freely clobber them;
-        //   * only RAX (the syscall return value, NOT reloaded) must survive, so it is
-        //     parked in the kpti_tmp scratch across the two wrmsr (kpti_tmp is reused by
-        //     the CR3 switch strictly later — no overlap).
+        //   * only RAX (the syscall return value, NOT reloaded) must survive, and it is
+        //     already parked in kpti_tmp above (kpti_tmp is reused by the CR3 switch
+        //     strictly later — no overlap).
         // R172-04: unconditionally commit staged FS/GS bases before returning
         // to Ring-3 (cannot cache MSR state across Ring-3 `mov fs/gs, sel`).
-        "mov qword ptr gs:[{percpu_kpti_tmp}], rax",
         "mov rax, qword ptr gs:[{percpu_pending_fs_base}]",
         "mov rdx, rax",
         "shr rdx, 32",
@@ -1579,6 +1607,8 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         off_r14 = const OFF_R14,
         off_r15 = const OFF_R15,
         get_rsp0 = sym syscall_get_kernel_rsp0,
+        save_fpu = sym syscall_save_fpu_state,
+        restore_fpu = sym syscall_restore_fpu_state,
         dispatcher = sym syscall_dispatcher_bridge,
         bad_return = sym syscall_bad_return,
     );
@@ -1644,9 +1674,9 @@ mod tests {
         assert_eq!(SYSCALL_FRAME_SIZE, 128);
         // 验证所有偏移量都在帧范围内
         assert!(OFF_R15 + 8 <= SYSCALL_FRAME_SIZE);
-        // Z-1 fix: 验证 FPU 保存区大小和对齐要求
-        assert_eq!(FPU_SAVE_AREA_SIZE, 512);
-        assert_eq!(FPU_SAVE_AREA_SIZE % 16, 0); // FXSAVE 需要 16B 对齐
+        // Z-1 fix + N3.5: 验证 FPU/XSAVE 保存区大小和 64B 对齐要求
+        assert_eq!(FPU_SAVE_AREA_SIZE, kernel_core::fpu::FPU_STATE_SIZE);
+        assert_eq!(FPU_SAVE_AREA_SIZE % 64, 0); // XSAVE64/XRSTOR64 需要 64B 对齐
     }
 
     #[test]

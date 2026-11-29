@@ -229,7 +229,8 @@ fn compute_layout(
     auxv.push((AT_EUID, creds.euid as u64));
     auxv.push((AT_GID, creds.gid as u64));
     auxv.push((AT_EGID, creds.egid as u64));
-    auxv.push((AT_HWCAP, 0)); // deferred (not fabricated); avoids leaking CPUID detail.
+    // N3.5: Export sanitized Linux x86-64 AT_HWCAP architectural subset.
+    auxv.push((AT_HWCAP, crate::fpu::at_hwcap()));
     auxv.push((AT_CLKTCK, AUXV_CLK_TCK));
     auxv.push((AT_SECURE, if creds.at_secure { 1 } else { 0 }));
     auxv.push((AT_RANDOM, rand_va)); // POINTER to 16 CSPRNG bytes (filled at assembly).
@@ -546,7 +547,8 @@ fn selftest_auxv_value_whitelist() {
                             && v < vdso_end as u64
                             && (v & 0xfff) == 0
                     }
-                    AT_FLAGS | AT_HWCAP | AT_NULL => v == 0,
+                    AT_FLAGS | AT_NULL => v == 0,
+                    AT_HWCAP => (v & !crate::fpu::SAFE_AT_HWCAP_MASK) == 0,
                     AT_CLKTCK => v == AUXV_CLK_TCK,
                     AT_SECURE => v <= 1,
                     AT_UID | AT_EUID | AT_GID | AT_EGID => v <= u32::MAX as u64,

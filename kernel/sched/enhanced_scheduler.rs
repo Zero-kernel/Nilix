@@ -359,6 +359,7 @@ const READY_INSERT_RETRY_LIMIT: usize = 4;
 /// Note: Uses kernel_core::process::Context which is ABI-compatible with
 /// arch::Context (same #[repr(C, align(64))] layout). Cast to ArchContext
 /// pointer when passing to context switch functions.
+#[repr(C, align(64))]
 struct ContextShadow {
     buf: UnsafeCell<process::Context>,
 }
@@ -367,30 +368,47 @@ unsafe impl Send for ContextShadow {}
 unsafe impl Sync for ContextShadow {}
 
 impl ContextShadow {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            buf: UnsafeCell::new(process::Context::default()),
+            buf: UnsafeCell::new(process::Context::new_zeroed()),
         }
     }
 
-    /// Copy the context into the shadow buffer and return a stable pointer.
+    /// Copy the context register header (`0..offset_of!(Context, fx)`, 192 B)
+    /// into the shadow buffer and return a stable pointer.
+    ///
+    /// Neither `switch_context` nor `switch_to_user` reads `ctx.fx` (both arm
+    /// `CR0.TS = 1` for lazy `#NM` restore from `pcb.context.fx`), so skipping
+    /// the 832-byte `fx` payload saves 13 cache lines of copy per switch.
     ///
     /// Must be called with interrupts disabled to prevent preemption.
-    /// Returns pointer cast to ArchContext for use with context switch functions.
     #[inline]
     fn store(&self, ctx: &process::Context) -> *const ArchContext {
         // Safety: We have exclusive access (per-CPU, interrupts disabled)
-        // process::Context and arch::Context have identical ABI layout
+        // process::Context and arch::Context have identical ABI layout.
+        const HEADER_BYTES: usize = core::mem::offset_of!(process::Context, fx);
         unsafe {
-            *self.buf.get() = *ctx;
+            core::ptr::copy_nonoverlapping(
+                ctx as *const process::Context as *const u8,
+                self.buf.get() as *mut u8,
+                HEADER_BYTES,
+            );
             self.buf.get() as *const ArchContext
         }
     }
 }
 
-/// Per-CPU scratch space for staging the next task's Context before the PCB
-/// lock is released. Prevents use-after-unlock when calling enter_usermode.
-static NEXT_CONTEXT_SHADOW: CpuLocal<ContextShadow> = CpuLocal::new(ContextShadow::new);
+/// N3.5: Per-CPU 64B-aligned scratch space in static `.bss` for staging the next
+/// task's Context before the PCB lock is released. Avoids heap allocation and
+/// `CpuLocal` indirection on every context switch.
+static NEXT_CONTEXT_SHADOW: [ContextShadow; cpu_local::MAX_CPUS] =
+    [const { ContextShadow::new() }; cpu_local::MAX_CPUS];
+
+#[inline]
+fn next_context_shadow() -> &'static ContextShadow {
+    let cpu = current_cpu_id();
+    &NEXT_CONTEXT_SHADOW[cpu.min(cpu_local::MAX_CPUS - 1)]
+}
 
 // Static assert: ensure process::Context and arch::Context have identical size/align
 // This guards against future drift between the two types which would cause UB.
@@ -403,6 +421,7 @@ const _: () = {
 /// Per-CPU no-process context parked while this CPU runs tasks. Its original
 /// AP idle/BSP shell stack lasts for the CPU's lifetime and can receive a
 /// terminal task even when no other task is runnable on this CPU.
+#[repr(C, align(64))]
 struct BootstrapContext {
     buf: UnsafeCell<ArchContext>,
     metadata: UnsafeCell<BootstrapMetadata>,
@@ -429,10 +448,15 @@ unsafe impl Send for BootstrapContext {}
 unsafe impl Sync for BootstrapContext {}
 
 impl BootstrapContext {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             buf: UnsafeCell::new(ArchContext::new()),
-            metadata: UnsafeCell::new(BootstrapMetadata::default()),
+            metadata: UnsafeCell::new(BootstrapMetadata {
+                saved: false,
+                kernel_stack_top: 0,
+                fs_base: 0,
+                gs_base: 0,
+            }),
         }
     }
 
@@ -479,7 +503,15 @@ impl BootstrapContext {
     }
 }
 
-static BOOTSTRAP_CONTEXT: CpuLocal<BootstrapContext> = CpuLocal::new(BootstrapContext::new);
+/// N3.5: Per-CPU 64B-aligned parked idle/bootstrap context in static `.bss`.
+static BOOTSTRAP_CONTEXT: [BootstrapContext; cpu_local::MAX_CPUS] =
+    [const { BootstrapContext::new() }; cpu_local::MAX_CPUS];
+
+#[inline]
+fn bootstrap_context() -> &'static BootstrapContext {
+    let cpu = current_cpu_id();
+    &BOOTSTRAP_CONTEXT[cpu.min(cpu_local::MAX_CPUS - 1)]
+}
 
 /// R67-4 FIX: Per-CPU current process tracking.
 ///
@@ -3396,11 +3428,7 @@ impl Scheduler {
                     new_cr0.remove(Cr0Flags::TASK_SWITCHED);
                     Cr0::write(new_cr0);
                 }
-                core::arch::asm!(
-                    "fxsave64 [{}]",
-                    in(reg) old.context.fx.data.as_mut_ptr(),
-                    options(nostack)
-                );
+                kernel_core::fpu::save_fpu_state(old.context.fx.data.as_mut_ptr());
             }
             old.fpu_used = true;
             per_cpu.set_fpu_owner(NO_FPU_OWNER);
@@ -3475,8 +3503,8 @@ impl Scheduler {
                         // stack. Keep on_cpu set until a real restore returns
                         // to this CPU's permanently parked no-process frame.
                         assert!(old.on_cpu.load(Ordering::Acquire));
-                        let bootstrap = BOOTSTRAP_CONTEXT
-                            .with(BootstrapContext::target)
+                        let bootstrap = bootstrap_context()
+                            .target()
                             .expect("terminal idle handoff lacks a saved kernel context");
                         let old_pid = old.pid;
                         let old_generation = old.generation;
@@ -3534,9 +3562,7 @@ impl Scheduler {
                             }
                         };
                         if need_affinity_idle || disallowed_drain_handoff {
-                            if let Some(bootstrap) =
-                                BOOTSTRAP_CONTEXT.with(BootstrapContext::target)
-                            {
+                            if let Some(bootstrap) = bootstrap_context().target() {
                                 let old_pid = old.pid;
                                 let old_generation = old.generation;
                                 let old_space = old.memory_space;
@@ -3641,8 +3667,7 @@ impl Scheduler {
             let (fs_base, gs_base) =
                 unsafe { (Msr::new(0xC000_0100).read(), Msr::new(0xC000_0102).read()) };
             (
-                BOOTSTRAP_CONTEXT
-                    .with(|context| context.prepare_save(kernel_stack_top, fs_base, gs_base)),
+                bootstrap_context().prepare_save(kernel_stack_top, fs_base, gs_base),
                 0,
                 0,
             )
@@ -3671,7 +3696,7 @@ impl Scheduler {
             event.fire();
         }
 
-        let next_ctx_ptr = NEXT_CONTEXT_SHADOW.with(|shadow| shadow.store(&next.context));
+        let next_ctx_ptr = next_context_shadow().store(&next.context);
         let next_space = next.memory_space;
         let next_user_space = next.user_memory_space;
         let next_kstack_top = next.kernel_stack_top.as_u64();
@@ -5254,8 +5279,6 @@ pub fn run_identity_resume_self_test() {
 fn force_init_sched_locals() {
     READY_QUEUE.force_init();
     CURRENT_PROCESS.force_init();
-    NEXT_CONTEXT_SHADOW.force_init();
-    BOOTSTRAP_CONTEXT.force_init(); // KSA-011: idle save/restore never lazily allocates with IF=0.
     PENDING_PREV_ON_CPU.force_init(); // R172-03: per-CPU finish_task_switch slot
     PENDING_AFFINITY_MIGRATE.force_init(); // Immediate affinity push slot (IF-off writer)
 }

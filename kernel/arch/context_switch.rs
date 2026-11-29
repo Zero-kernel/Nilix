@@ -4,8 +4,8 @@
 
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 
-/// FXSAVE 区域大小（512 字节）
-const FXSAVE_SIZE: usize = 512;
+/// N3.5: FPU/SIMD/XSAVE 区域大小（832 字节 = 512B FXSAVE + 64B XSAVE header + 256B YMM_Hi128，64B 对齐）
+const FXSAVE_SIZE: usize = kernel_core::fpu::FPU_STATE_SIZE;
 
 /// FPU 保存区在 Context 中的偏移量
 /// 原有寄存器占用 0xA0 字节，向上取 64 字节对齐得到 0xC0
@@ -621,10 +621,11 @@ pub unsafe extern "C" fn switch_to_user(
     )
 }
 
-/// 初始化 FPU/SIMD 支持
+/// 初始化 BSP FPU/SIMD/XSAVE 支持
 ///
-/// 必须在使用 FXSAVE/FXRSTOR 之前调用一次。
-/// 设置 CR0 和 CR4 中的相关位以启用 SSE 和 FPU 支持。
+/// 必须在使用 FXSAVE/XSAVE/FXRSTOR/XRSTOR 之前调用一次。
+/// 设置 CR0 和 CR4 中的相关位以启用 SSE/FPU，并在硬件支持时启用 CR4.OSXSAVE + XCR0
+/// （x87 | SSE | AVX，覆盖 AVX/AVX2 与 glibc IFUNC）；不支持 XSAVE 时透明回退 FXSAVE。
 pub fn init_fpu() {
     unsafe {
         // CR0: 关闭 EM（协处理器仿真），开启 MP（监控协处理器），清除 TS（任务切换）
@@ -632,13 +633,115 @@ pub fn init_fpu() {
         cr0.remove(Cr0Flags::EMULATE_COPROCESSOR);
         cr0.remove(Cr0Flags::TASK_SWITCHED); // 清除 TS 防止 #NM
         cr0.insert(Cr0Flags::MONITOR_COPROCESSOR);
-        unsafe { Cr0::write(cr0) };
+        Cr0::write(cr0);
 
         // CR4: 启用 OSFXSR（允许 FXSAVE/FXRSTOR）和 OSXMMEXCPT（SSE 异常处理）
         let mut cr4 = Cr4::read();
         cr4.insert(Cr4Flags::OSFXSR);
         cr4.insert(Cr4Flags::OSXMMEXCPT_ENABLE);
-        unsafe { Cr4::write(cr4) };
+        Cr4::write(cr4);
+
+        #[cfg(not(test))]
+        {
+            let cpuid1 = core::arch::x86_64::__cpuid(1);
+            let cpuid1_ecx = cpuid1.ecx;
+            let cpuid1_edx = cpuid1.edx as u64;
+
+            let mut active_xcr0: u64 = 0;
+            let mut active_xsaveopt = false;
+
+            if (cpuid1_ecx & (1 << 26)) != 0 {
+                // Probe CPUID.0DH subleaves 0 and 1 before enabling OSXSAVE.
+                let leaf0d_0 = core::arch::x86_64::__cpuid_count(0x0D, 0);
+                let leaf0d_1 = core::arch::x86_64::__cpuid_count(0x0D, 1);
+
+                // Candidate XCR0 bounded to x87 | SSE | AVX (max 832 bytes).
+                let (candidate_xcr0, has_xsaveopt) = kernel_core::fpu::select_xsave_config(
+                    cpuid1_ecx,
+                    leaf0d_0.eax,
+                    // Pre-XSETBV check: pass theoretical size for candidate_xcr0;
+                    // we re-verify hardware-reported EBX immediately after XSETBV below.
+                    if (cpuid1_ecx & (1 << 28)) != 0 && (leaf0d_0.eax & 0x4) != 0 {
+                        832
+                    } else {
+                        576
+                    },
+                    leaf0d_1.eax,
+                );
+
+                if candidate_xcr0 != 0 {
+                    cr4.insert(Cr4Flags::OSXSAVE);
+                    Cr4::write(cr4);
+                    // Program XCR0 = candidate_xcr0 via XSETBV (ECX=0).
+                    core::arch::asm!(
+                        "xsetbv",
+                        in("ecx") 0u32,
+                        in("eax") candidate_xcr0 as u32,
+                        in("edx") (candidate_xcr0 >> 32) as u32,
+                        options(nomem, nostack)
+                    );
+                    // Re-read CPUID.0DH:EBX (exact save area size for active XCR0).
+                    let verify = core::arch::x86_64::__cpuid_count(0x0D, 0);
+                    let (verified_xcr0, verified_opt) = kernel_core::fpu::select_xsave_config(
+                        cpuid1_ecx,
+                        leaf0d_0.eax,
+                        verify.ebx,
+                        leaf0d_1.eax,
+                    );
+                    if verified_xcr0 == candidate_xcr0 {
+                        active_xcr0 = verified_xcr0;
+                        active_xsaveopt = verified_opt;
+                    } else {
+                        // Hardware reported an unexpectedly large save area (>832B):
+                        // revert XCR0 to x87|SSE or disable OSXSAVE and fall back to FXSAVE.
+                        core::arch::asm!(
+                            "xsetbv",
+                            in("ecx") 0u32,
+                            in("eax") 1u32,
+                            in("edx") 0u32,
+                            options(nomem, nostack)
+                        );
+                        cr4.remove(Cr4Flags::OSXSAVE);
+                        Cr4::write(cr4);
+                    }
+                }
+            }
+
+            kernel_core::fpu::publish_xsave_caps(active_xcr0, active_xsaveopt, cpuid1_edx);
+        }
+    }
+}
+
+/// N3.5: Initialize FPU/SIMD/XSAVE state on an Application Processor (AP).
+///
+/// Must be called in `ap_rust_entry()` before enabling interrupts so every AP
+/// programs its per-CPU `CR4.OSXSAVE` and `XCR0` to match the BSP.
+pub fn init_fpu_for_ap() {
+    unsafe {
+        let mut cr0 = Cr0::read();
+        cr0.remove(Cr0Flags::EMULATE_COPROCESSOR);
+        cr0.remove(Cr0Flags::TASK_SWITCHED);
+        cr0.insert(Cr0Flags::MONITOR_COPROCESSOR);
+        Cr0::write(cr0);
+
+        let mut cr4 = Cr4::read();
+        cr4.insert(Cr4Flags::OSFXSR);
+        cr4.insert(Cr4Flags::OSXMMEXCPT_ENABLE);
+        let xcr0 = kernel_core::fpu::xcr0_mask();
+        if xcr0 != 0 {
+            cr4.insert(Cr4Flags::OSXSAVE);
+            Cr4::write(cr4);
+            #[cfg(not(test))]
+            core::arch::asm!(
+                "xsetbv",
+                in("ecx") 0u32,
+                in("eax") xcr0 as u32,
+                in("edx") (xcr0 >> 32) as u32,
+                options(nomem, nostack)
+            );
+        } else {
+            Cr4::write(cr4);
+        }
     }
 }
 
@@ -759,7 +862,16 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         "pop rdi",
         "9:",
 
+        // N3.5: Restore extended XSAVE state when enabled, else legacy FXRSTOR64.
+        "mov eax, dword ptr [rip + {xcr0_sym}]",
+        "test eax, eax",
+        "jz 10f",
+        "xor edx, edx",
+        "xrstor64 [rdi + {fxoff}]",
+        "jmp 11f",
+        "10:",
         "fxrstor64 [rdi + {fxoff}]",
+        "11:",
 
         // 恢复通用寄存器（除了 RSP，它由 IRETQ 恢复）
         "mov rax, [rdi + 0x00]",
@@ -841,6 +953,7 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         "ud2",
 
         fxoff = const FXSAVE_OFFSET,
+        xcr0_sym = sym kernel_core::fpu::NILIX_FPU_XCR0_LO,
         rflags_if = const RFLAGS_IF,
         rflags_user_mask = const RFLAGS_USER_MASK,
         // R172-05: bindings for the prologue syscall_active/frame_ptr clears.

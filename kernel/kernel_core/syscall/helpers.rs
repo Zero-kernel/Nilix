@@ -912,6 +912,25 @@ where
     get_current_syscall_frame().map(f)
 }
 
+/// N3.5: Lock-free read-only access to both the active `SyscallFrame` and its
+/// adjacent 64B-aligned 832-byte FPU/XSAVE area on the kernel stack.
+///
+/// Safe to call while holding PCB locks (e.g. `fork_inner` and `sys_clone`).
+pub fn with_current_syscall_frame_and_fpu<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&SyscallFrame, &[u8; crate::fpu::FPU_STATE_SIZE]) -> R,
+{
+    let frame = get_current_syscall_frame()?;
+    // SAFETY: `arch::syscall::syscall_entry_stub` places the 64B-aligned
+    // `FPU_STATE_SIZE`-byte save area immediately above the 128-byte
+    // `SyscallFrame` on the current task's kernel stack for the full syscall duration.
+    let fx = unsafe {
+        &*((frame as *const SyscallFrame as usize + SYSCALL_FRAME_BYTES)
+            as *const [u8; crate::fpu::FPU_STATE_SIZE])
+    };
+    Some(f(frame, fx))
+}
+
 // ============================================================================
 // M0 item 5: MUTABLE syscall-frame access (signal-handler delivery)
 // ============================================================================
@@ -1082,7 +1101,7 @@ pub fn set_syscall_frame_owner(pid: ProcessId) {
 /// are from syscall-return paths where the task is actively executing the syscall.
 pub fn with_current_syscall_frame_mut<F, R>(expected_pid: ProcessId, f: F) -> Option<R>
 where
-    F: FnOnce(&mut SyscallFrame, &mut [u8; 512]) -> R,
+    F: FnOnce(&mut SyscallFrame, &mut [u8; crate::fpu::FPU_STATE_SIZE]) -> R,
 {
     // R175 D0-CROSS-1 FIX: Read frame pointer from PCB (task-bound), not per-CPU slot.
     // This requires locking the Process, which all call sites can do safely.
@@ -1102,10 +1121,11 @@ where
 
     // SAFETY: We validated `frame_ptr` is non-zero and owned by `expected_pid`.
     // The frame is on the task's kernel stack and remains valid during syscall execution.
-    // The FPU area is the 512 bytes immediately above the 128-byte frame.
+    // The 64B-aligned FPU/XSAVE area (832 bytes) sits immediately above the 128-byte frame.
     unsafe {
         let frame = &mut *(frame_ptr as *mut SyscallFrame);
-        let fx = &mut *((frame_ptr as usize + SYSCALL_FRAME_BYTES) as *mut [u8; 512]);
+        let fx = &mut *((frame_ptr as usize + SYSCALL_FRAME_BYTES)
+            as *mut [u8; crate::fpu::FPU_STATE_SIZE]);
         Some(f(frame, fx))
     }
 }
