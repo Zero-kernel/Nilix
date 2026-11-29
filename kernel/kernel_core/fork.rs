@@ -1175,9 +1175,9 @@ fn fork_inner(
     // page-table transaction also prepares KPTI before touching the parent,
     // so nothing below this call can return an error after parent PTEs have
     // become read-only.
-    let mut frame_alloc = FrameAllocator::new();
-    let child_root_frame = frame_alloc
-        .allocate_frame()
+    let mut table_pool = CowTableFramePool::new();
+    let child_root_frame = table_pool
+        .alloc()
         .ok_or(ForkError::MemoryAllocationFailed)?;
     // Buddy order-0 Invariant S2 guarantees every allocated frame is zeroed.
     unsafe {
@@ -1185,13 +1185,15 @@ fn fork_inner(
     }
     let child_memory_space = child_root_frame.start_address().as_u64() as usize;
     let child_user_memory_space = unsafe {
-        match copy_page_table_cow_with_shared(
+        match copy_page_table_cow_with_shared_and_pool(
             parent_root,
             child_memory_space,
             shared_ranges.as_slice(),
+            &mut table_pool,
         ) {
             Ok(user_memory_space) => user_memory_space,
             Err(error) => {
+                drop(table_pool);
                 // copy_page_table_cow guarantees the root's user half is
                 // empty on failure, so the generic teardown releases only
                 // the private root and never touches parent-owned leaves.
@@ -1200,6 +1202,7 @@ fn fork_inner(
             }
         }
     };
+    drop(table_pool);
     let mut child = child_process.lock();
     child.memory_space = child_memory_space;
     child.user_memory_space = child_user_memory_space;
@@ -1407,6 +1410,21 @@ pub unsafe fn copy_page_table_cow_with_shared(
     child_page_table: usize,
     shared_ranges: &[(usize, usize)],
 ) -> Result<usize, ForkError> {
+    let mut table_pool = CowTableFramePool::new();
+    copy_page_table_cow_with_shared_and_pool(
+        parent_page_table,
+        child_page_table,
+        shared_ranges,
+        &mut table_pool,
+    )
+}
+
+unsafe fn copy_page_table_cow_with_shared_and_pool(
+    parent_page_table: usize,
+    child_page_table: usize,
+    shared_ranges: &[(usize, usize)],
+    table_pool: &mut CowTableFramePool,
+) -> Result<usize, ForkError> {
     // R67-6 + Issue #109 §1.1: Hold only the parent address space's PT lock shard
     // during COW cloning so unrelated processes fork concurrently. The child PML4
     // is unpublished until this function returns. High-half PML4[256..512] copy
@@ -1422,13 +1440,35 @@ pub unsafe fn copy_page_table_cow_with_shared(
         let child_pml4 = phys_to_virt_table(child_root.start_address());
 
         // Issue #109 §1.1 (H4): snapshot shared kernel high-half (256..512) under KERNEL_PT_LOCK.
+        // `child_pml4` is pre-zeroed (Buddy Invariant S2), so sparse 4x-u64 copy
+        // writes only the ~5 non-zero kernel high-half slots instead of 2048 bytes.
         with_kernel_pt_lock(|| {
             const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
-            core::ptr::copy_nonoverlapping(
-                (&parent_pml4[256] as *const PageTableEntry).cast::<u64>(),
-                (&mut child_pml4[256] as *mut PageTableEntry).cast::<u64>(),
-                256,
-            );
+            const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
+            let src_raw = &*(parent_pml4 as *const PageTable).cast::<[u64; 512]>();
+            let dst_raw = &mut *(child_pml4 as *mut PageTable).cast::<[u64; 512]>();
+            let mut base = 256usize;
+            while base < 512 {
+                let w0 = src_raw[base];
+                let w1 = src_raw[base + 1];
+                let w2 = src_raw[base + 2];
+                let w3 = src_raw[base + 3];
+                if (w0 | w1 | w2 | w3) != 0 {
+                    if w0 != 0 {
+                        dst_raw[base] = w0;
+                    }
+                    if w1 != 0 {
+                        dst_raw[base + 1] = w1;
+                    }
+                    if w2 != 0 {
+                        dst_raw[base + 2] = w2;
+                    }
+                    if w3 != 0 {
+                        dst_raw[base + 3] = w3;
+                    }
+                }
+                base += 4;
+            }
         });
         // The recursive slot names its own root, as in
         // `create_fresh_address_space`; the copy above named the parent's root,
@@ -1447,22 +1487,19 @@ pub unsafe fn copy_page_table_cow_with_shared(
         // clears child PML4[0..256] and returns all private frames cleanly.
         let mut plan = CowClonePlan::new();
         let mut table_frames = InlineTableFrames::new();
-        let mut table_pool = CowTableFramePool::new();
         if let Err(error) = clone_child_level(
             parent_pml4,
             child_pml4,
-            &mut table_pool,
+            table_pool,
             &mut table_frames,
             &mut plan,
             4,
             0,
             shared_ranges,
         ) {
-            drop(table_pool);
             rollback_prepared_child_clone(child_pml4, &mut table_frames, &mut frame_alloc);
             return Err(error);
         }
-        drop(table_pool);
         #[cfg(debug_assertions)]
         kprintln!(
             "[FORKDIAG] FD5 child-built leaves={} tables={}",
@@ -1471,11 +1508,12 @@ pub unsafe fn copy_page_table_cow_with_shared(
         );
 
         // R180-19 PREPARE: KPTI construction used to happen after parent PTEs
-        // were committed.  Build it over the unpublished child tree now.  Any
-        // failure clears the child root and returns every private table frame;
+        // were committed.  Build it over the unpublished child tree now, reusing
+        // the same pre-zeroed `table_pool` so `fork()` needs only one PCP batch pop.
+        // Any failure clears the child root and returns every private table frame;
         // the parent and COW refcount table are still byte-for-byte unchanged.
         let user_memory_space = if security::is_kpti_enabled() {
-            match create_kpti_user_pml4(child_page_table) {
+            match create_kpti_user_pml4_with_pool(child_page_table, Some(table_pool)) {
                 Ok((_user_frame, user_phys)) => user_phys,
                 Err(error) => {
                     rollback_prepared_child_clone(child_pml4, &mut table_frames, &mut frame_alloc);
@@ -2666,6 +2704,18 @@ impl PhysicalPageRefCount {
         mm::memory::cow_refcount_slot_for_phys(phys_addr as u64)
     }
 
+    #[inline]
+    fn slot_with_zone0(
+        phys_addr: usize,
+        zone0: Option<mm::memory::CowZone0Snapshot>,
+    ) -> Option<&'static AtomicU32> {
+        if let Some(z0) = zone0 {
+            z0.slot_for_phys(phys_addr as u64)
+        } else {
+            Self::slot(phys_addr)
+        }
+    }
+
     /// Atomically add this fork's exact mapping delta to one frame.
     fn stage_slot(slot: &AtomicU32, flags: PageTableFlags) -> Result<u32, ForkError> {
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
@@ -2859,6 +2909,7 @@ impl PhysicalPageRefCount {
     fn stage_clone_refs(&self, plan: &mut CowClonePlan) -> Result<(), ForkError> {
         let leaves = plan.leaf_updates.as_mut_slice();
         debug_assert!(leaves.iter().all(|leaf| leaf.ref_delta == 0));
+        let zone0 = mm::memory::cow_zone0_snapshot();
 
         for index in 0..leaves.len() {
             let (phys_addr, flags, shared) = {
@@ -2876,7 +2927,7 @@ impl PhysicalPageRefCount {
                 continue;
             }
 
-            let Some(slot) = Self::slot(phys_addr) else {
+            let Some(slot) = Self::slot_with_zone0(phys_addr, zone0) else {
                 self.rollback_clone_refs(&mut leaves[..index]);
                 return Err(ForkError::PageTableCopyFailed);
             };
@@ -2918,6 +2969,19 @@ impl PhysicalPageRefCount {
     /// so no allocation, removal, cleanup scan, or split get/decrement race exists.
     pub fn release(&self, phys_addr: usize) -> CowPageRelease {
         match Self::slot(phys_addr) {
+            Some(slot) => Self::release_slot(slot),
+            None => CowPageRelease::Invalid,
+        }
+    }
+
+    /// Batch-walk variant of [`release`] using a pre-snapshotted zone-0 descriptor.
+    #[inline]
+    pub fn release_with_zone0(
+        &self,
+        phys_addr: usize,
+        zone0: Option<mm::memory::CowZone0Snapshot>,
+    ) -> CowPageRelease {
+        match Self::slot_with_zone0(phys_addr, zone0) {
             Some(slot) => Self::release_slot(slot),
             None => CowPageRelease::Invalid,
         }
@@ -3153,6 +3217,8 @@ impl InlineTableFrames {
     }
 }
 
+const COW_MAX_FAST_PARENT_UPDATES: usize = 32;
+
 /// 记录 COW 复制计划
 ///
 /// 包含所有叶子修改与需要失效 TLB 的写保护虚拟地址
@@ -3163,6 +3229,12 @@ struct CowClonePlan {
     write_protected_addrs: [VirtAddr; COW_MAX_TARGETED_FLUSH_PAGES],
     /// Total count of leaves whose WRITABLE bit transitions 1 -> 0.
     write_protected_count: usize,
+    /// Indices into `leaf_updates` for parent PTEs whose flags actually change
+    /// (typically 0..3 pages on steady-state repeated forks), so `commit_parent_cow`
+    /// skips scanning all already-COW-marked leaves.
+    parent_dirty_indices: [u16; COW_MAX_FAST_PARENT_UPDATES],
+    parent_dirty_len: usize,
+    parent_dirty_overflow: bool,
 }
 
 impl CowClonePlan {
@@ -3171,6 +3243,9 @@ impl CowClonePlan {
             leaf_updates: InlineLeafUpdates::new(),
             write_protected_addrs: [VirtAddr::new(0); COW_MAX_TARGETED_FLUSH_PAGES],
             write_protected_count: 0,
+            parent_dirty_indices: [0; COW_MAX_FAST_PARENT_UPDATES],
+            parent_dirty_len: 0,
+            parent_dirty_overflow: false,
         }
     }
 
@@ -3180,7 +3255,7 @@ impl CowClonePlan {
         entry: &mut PageTableEntry,
         virt_addr: usize,
         shared: bool,
-    ) -> Result<LeafUpdate, ForkError> {
+    ) -> Result<(LeafUpdate, PageTableFlags), ForkError> {
         let original_flags = entry.flags();
         let leaf = LeafUpdate {
             entry_ptr: entry as *mut PageTableEntry,
@@ -3189,22 +3264,34 @@ impl CowClonePlan {
             ref_delta: 0,
             shared,
         };
+        let leaf_idx = self.leaf_updates.len();
         self.leaf_updates.try_push(leaf)?;
-        if !shared
-            && original_flags.contains(PageTableFlags::USER_ACCESSIBLE)
-            && original_flags.contains(PageTableFlags::WRITABLE)
-        {
-            if self.write_protected_count < COW_MAX_TARGETED_FLUSH_PAGES {
-                self.write_protected_addrs[self.write_protected_count] =
-                    VirtAddr::new(virt_addr as u64);
+        let new_flags = cloned_leaf_flags(&leaf);
+        if !shared && original_flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+            if original_flags.contains(PageTableFlags::WRITABLE) {
+                if self.write_protected_count < COW_MAX_TARGETED_FLUSH_PAGES {
+                    self.write_protected_addrs[self.write_protected_count] =
+                        VirtAddr::new(virt_addr as u64);
+                }
+                self.write_protected_count = self.write_protected_count.saturating_add(1);
             }
-            self.write_protected_count = self.write_protected_count.saturating_add(1);
+            if new_flags != original_flags {
+                if !self.parent_dirty_overflow
+                    && self.parent_dirty_len < COW_MAX_FAST_PARENT_UPDATES
+                    && leaf_idx <= u16::MAX as usize
+                {
+                    self.parent_dirty_indices[self.parent_dirty_len] = leaf_idx as u16;
+                    self.parent_dirty_len += 1;
+                } else {
+                    self.parent_dirty_overflow = true;
+                }
+            }
         }
-        Ok(leaf)
+        Ok((leaf, new_flags))
     }
 }
 
-const COW_TABLE_POOL_REFILL: usize = 8;
+const COW_TABLE_POOL_REFILL: usize = 12;
 
 /// Stack-inline pre-zeroed frame pool for intermediate COW page-table frames.
 ///
@@ -3269,7 +3356,11 @@ impl CowTableFramePool {
 
 impl Drop for CowTableFramePool {
     fn drop(&mut self) {
-        self.drain_unused_with(mm::buddy_allocator::free_physical_pages_batch);
+        // Unused spares in `frames[next..len]` were freshly allocated pre-zeroed
+        // by Buddy Invariant S2 and never handed out or written to.
+        self.drain_unused_with(|frames| unsafe {
+            mm::buddy_allocator::free_prezeroed_pages_batch(frames);
+        });
     }
 }
 
@@ -3345,8 +3436,8 @@ fn clone_child_level(
                     && shared_ranges
                         .iter()
                         .any(|&(start, end)| entry_base < end && leaf_end > start);
-                let planned = plan.record_leaf(entry, entry_base, shared)?;
-                build_child_leaf(&mut child[idx], &planned);
+                let (planned, child_flags) = plan.record_leaf(entry, entry_base, shared)?;
+                child[idx].set_addr(planned.phys_addr, child_flags);
             } else {
                 // Allocate pre-zeroed intermediate table frame (Buddy Invariant S2).
                 let frame = table_pool
@@ -3417,7 +3508,19 @@ fn build_child_leaf(child_entry: &mut PageTableEntry, planned: &LeafUpdate) {
 /// plan.  The caller has already staged exact refcounts and owns every child
 /// resource; this pass performs no allocation and has no failure branch.
 unsafe fn commit_parent_cow(plan: &CowClonePlan) {
-    for planned in plan.leaf_updates.as_slice().iter() {
+    let leaves = plan.leaf_updates.as_slice();
+    if !plan.parent_dirty_overflow {
+        for &idx in &plan.parent_dirty_indices[..plan.parent_dirty_len] {
+            let planned = &leaves[usize::from(idx)];
+            let new_flags = cloned_leaf_flags(planned);
+            debug_assert!(!planned.entry_ptr.is_null());
+            let parent_entry = &mut *planned.entry_ptr;
+            debug_assert_eq!(parent_entry.addr(), planned.phys_addr);
+            parent_entry.set_addr(planned.phys_addr, new_flags);
+        }
+        return;
+    }
+    for planned in leaves.iter() {
         if planned.shared {
             continue;
         }
@@ -4196,6 +4299,7 @@ fn shared_kpti_island_entries_match(kernel_pdpt: &PageTable) -> bool {
 fn try_get_shared_kpti_island_pdpt(
     src_pdpt_phys: u64,
     kernel_pdpt: &PageTable,
+    table_pool: Option<&mut CowTableFramePool>,
 ) -> Result<Option<PhysFrame<Size4KiB>>, ForkError> {
     if src_pdpt_phys == 0 {
         return Ok(None);
@@ -4234,11 +4338,15 @@ fn try_get_shared_kpti_island_pdpt(
         return Ok(None);
     }
 
-    let mut frame = [PhysFrame::containing_address(PhysAddr::new(0)); 1];
-    if mm::buddy_allocator::alloc_physical_pages_batch(&mut frame) < 1 {
-        return Err(ForkError::MemoryAllocationFailed);
-    }
-    let island_frame = frame[0];
+    let island_frame = if let Some(pool) = table_pool {
+        pool.alloc().ok_or(ForkError::MemoryAllocationFailed)?
+    } else {
+        let mut frame = [PhysFrame::containing_address(PhysAddr::new(0)); 1];
+        if mm::buddy_allocator::alloc_physical_pages_batch(&mut frame) < 1 {
+            return Err(ForkError::MemoryAllocationFailed);
+        }
+        frame[0]
+    };
     unsafe {
         debug_assert_table_zeroed(island_frame);
         let island_pdpt = phys_to_virt_table(island_frame.start_address());
@@ -4303,6 +4411,13 @@ fn try_get_shared_kpti_island_pdpt(
 pub fn create_kpti_user_pml4(
     kernel_pml4_phys: usize,
 ) -> Result<(PhysFrame<Size4KiB>, usize), ForkError> {
+    create_kpti_user_pml4_with_pool(kernel_pml4_phys, None)
+}
+
+fn create_kpti_user_pml4_with_pool(
+    kernel_pml4_phys: usize,
+    mut table_pool: Option<&mut CowTableFramePool>,
+) -> Result<(PhysFrame<Size4KiB>, usize), ForkError> {
     // Mask low 12 bits defensively (PCID bits may be present in raw CR3 values)
     let kernel_pml4_phys = kernel_pml4_phys & !0xFFF;
     if kernel_pml4_phys == 0 {
@@ -4341,18 +4456,40 @@ pub fn create_kpti_user_pml4(
 
     // Fast path: reuse the shared immutable entry-island PDPT for real boot
     // kernel roots (allocating only 1 frame instead of 2). Synthetic probe
-    // roots fall back to a private 2-frame allocation.
-    let shared_island = try_get_shared_kpti_island_pdpt(src_pdpt_phys, kernel_pdpt_ref)?;
+    // roots fall back to a private 2-frame allocation. Both paths consume
+    // frames from `table_pool` when provided so spare pool frames are never
+    // stranded behind an allocator OOM.
+    let shared_island =
+        try_get_shared_kpti_island_pdpt(src_pdpt_phys, kernel_pdpt_ref, table_pool.as_deref_mut())?;
     let (user_pml4_frame, entry_island_pdpt_frame, populate_private_island) =
         if let Some(shared_frame) = shared_island {
-            let mut one = [PhysFrame::containing_address(PhysAddr::new(0)); 1];
-            if mm::buddy_allocator::alloc_physical_pages_batch(&mut one) < 1 {
-                return Err(ForkError::MemoryAllocationFailed);
-            }
+            let user_frame = if let Some(pool) = table_pool {
+                pool.alloc().ok_or(ForkError::MemoryAllocationFailed)?
+            } else {
+                let mut one = [PhysFrame::containing_address(PhysAddr::new(0)); 1];
+                if mm::buddy_allocator::alloc_physical_pages_batch(&mut one) < 1 {
+                    return Err(ForkError::MemoryAllocationFailed);
+                }
+                one[0]
+            };
             unsafe {
-                debug_assert_table_zeroed(one[0]);
+                debug_assert_table_zeroed(user_frame);
             }
-            (one[0], shared_frame, false)
+            (user_frame, shared_frame, false)
+        } else if let Some(pool) = table_pool {
+            let f0 = pool.alloc().ok_or(ForkError::MemoryAllocationFailed)?;
+            let Some(f1) = pool.alloc() else {
+                // SAFETY: `f0` was freshly allocated pre-zeroed and never modified.
+                unsafe {
+                    mm::buddy_allocator::free_prezeroed_pages_batch(&[f0]);
+                }
+                return Err(ForkError::MemoryAllocationFailed);
+            };
+            unsafe {
+                debug_assert_table_zeroed(f0);
+                debug_assert_table_zeroed(f1);
+            }
+            (f0, f1, true)
         } else {
             let mut kpti_frames = [PhysFrame::containing_address(PhysAddr::new(0)); 2];
             let got = mm::buddy_allocator::alloc_physical_pages_batch(&mut kpti_frames);
@@ -4459,36 +4596,80 @@ pub(crate) fn kernel_stack_pdpt_entry_ready(entry: &PageTableEntry) -> bool {
 /// # Safety
 ///
 /// The caller must ensure the user PML4 is not loaded in any CPU's CR3.
-pub fn free_kpti_user_pml4(user_memory_space: usize) {
+/// Detach and sparse-clear a KPTI user PML4 root without returning its frames
+/// to PCP/buddy yet. Returns `(prezeroed_root, optional_private_island_pdpt)`
+/// so `free_address_space_with_kpti` can return the KPTI user PML4 in the exact
+/// same `free_prezeroed_pages_batch` hold as the kernel PML4 and sub-tables.
+///
+/// # Safety
+///
+/// The caller must ensure `user_memory_space` is not loaded in any CPU's CR3
+/// and is exclusively owned by teardown.
+pub(crate) unsafe fn detach_and_zero_kpti_user_pml4(
+    user_memory_space: usize,
+) -> (Option<PhysFrame<Size4KiB>>, Option<PhysFrame<Size4KiB>>) {
     if user_memory_space == 0 {
-        return;
+        return (None, None);
     }
 
     let root_frame: PhysFrame<Size4KiB> =
         PhysFrame::containing_address(PhysAddr::new(user_memory_space as u64));
-    let mut frames = [PhysFrame::containing_address(PhysAddr::new(0)); 2];
-    let mut count = 0usize;
+    let mut private_island_pdpt: Option<PhysFrame<Size4KiB>> = None;
 
-    // R118-5 FIX: Free any privately-owned entry-island PDPT frame (PML4[511])
-    // and user PML4 root in a single batched PCP/buddy release; never free the
-    // permanent boot-shared entry-island PDPT.
+    // R118-5 FIX: Extract any privately-owned entry-island PDPT frame (PML4[511])
+    // without freeing the permanent boot-shared entry-island PDPT, and sparse-
+    // clear every non-zero entry in `user_pml4[0..512]` so the user PML4 root
+    // is provably 100% zeroed before pre-zeroed PCP return.
     let shared_island_phys = SHARED_KPTI_ISLAND_PDPT.load(Ordering::Acquire);
-    unsafe {
-        const ENTRY_ISLAND_INDEX: usize = 511;
-        let user_pml4 = phys_to_virt_table(root_frame.start_address());
-        if !user_pml4[ENTRY_ISLAND_INDEX].is_unused() {
-            let pdpt_phys = user_pml4[ENTRY_ISLAND_INDEX].addr();
-            user_pml4[ENTRY_ISLAND_INDEX].set_unused();
-            if shared_island_phys == 0 || pdpt_phys.as_u64() != shared_island_phys {
-                frames[count] = PhysFrame::containing_address(pdpt_phys);
-                count += 1;
-            }
+    const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
+    const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
+    const ENTRY_ISLAND_INDEX: usize = 511;
+    let user_pml4 = phys_to_virt_table(root_frame.start_address());
+    if !user_pml4[ENTRY_ISLAND_INDEX].is_unused() {
+        let pdpt_phys = user_pml4[ENTRY_ISLAND_INDEX].addr();
+        user_pml4[ENTRY_ISLAND_INDEX].set_unused();
+        if shared_island_phys == 0 || pdpt_phys.as_u64() != shared_island_phys {
+            private_island_pdpt = Some(PhysFrame::containing_address(pdpt_phys));
         }
     }
+    let raw = &mut *(user_pml4 as *mut PageTable).cast::<[u64; 512]>();
+    let mut base = 0usize;
+    while base < 512 {
+        let w0 = raw[base];
+        let w1 = raw[base + 1];
+        let w2 = raw[base + 2];
+        let w3 = raw[base + 3];
+        if (w0 | w1 | w2 | w3) != 0 {
+            if w0 != 0 {
+                raw[base] = 0;
+            }
+            if w1 != 0 {
+                raw[base + 1] = 0;
+            }
+            if w2 != 0 {
+                raw[base + 2] = 0;
+            }
+            if w3 != 0 {
+                raw[base + 3] = 0;
+            }
+        }
+        base += 4;
+    }
+    (Some(root_frame), private_island_pdpt)
+}
 
-    frames[count] = root_frame;
-    count += 1;
-    mm::buddy_allocator::free_physical_pages_batch(&frames[..count]);
+pub fn free_kpti_user_pml4(user_memory_space: usize) {
+    let (root_frame, private_island_pdpt) =
+        unsafe { detach_and_zero_kpti_user_pml4(user_memory_space) };
+    if let Some(root) = root_frame {
+        // SAFETY: `detach_and_zero_kpti_user_pml4` verified/cleared all 512 u64s.
+        unsafe {
+            mm::buddy_allocator::free_prezeroed_pages_batch(&[root]);
+        }
+    }
+    if let Some(pdpt_frame) = private_island_pdpt {
+        mm::buddy_allocator::free_physical_pages_batch(&[pdpt_frame]);
+    }
 }
 
 /// D0-ISO-1 Approach A (R192-RES-1): give a fresh user address space a

@@ -1651,6 +1651,51 @@ pub fn cow_refcount_slot(index: usize) -> Option<&'static core::sync::atomic::At
     Some(slot)
 }
 
+/// Cached descriptor for COW refcount zone 0 (covers low RAM / <= 1 GiB in a
+/// single comparison without repeating `COW_ZONE_COUNT` Acquire loads per leaf).
+#[derive(Clone, Copy)]
+pub struct CowZone0Snapshot {
+    base: u64,
+    pages: usize,
+    virt: usize,
+}
+
+impl CowZone0Snapshot {
+    #[inline]
+    pub fn slot_for_phys(&self, phys: u64) -> Option<&'static core::sync::atomic::AtomicU32> {
+        if phys & (PAGE_SIZE - 1) != 0 {
+            return None;
+        }
+        if phys >= self.base {
+            let idx = ((phys - self.base) / PAGE_SIZE) as usize;
+            if idx < self.pages {
+                // SAFETY: staged and zeroed before `COW_ZONE_COUNT` Release; idx < pages.
+                return Some(unsafe {
+                    &*(self.virt as *const core::sync::atomic::AtomicU32).add(idx)
+                });
+            }
+        }
+        cow_refcount_slot_for_phys(phys)
+    }
+}
+
+/// Snapshot COW refcount zone 0 once for a batch leaf walk (`fork` / teardown).
+#[inline]
+pub fn cow_zone0_snapshot() -> Option<CowZone0Snapshot> {
+    if COW_ZONE_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let virt = COW_ZONES[0].virt.load(Ordering::Relaxed);
+    if virt == 0 {
+        return None;
+    }
+    Some(CowZone0Snapshot {
+        base: COW_ZONES[0].base.load(Ordering::Relaxed),
+        pages: COW_ZONES[0].pages.load(Ordering::Relaxed),
+        virt,
+    })
+}
+
 /// N3.1a (#67): O(zones) lock-free lookup of the COW refcount slot for any
 /// managed physical page address across all published zones.
 #[inline]

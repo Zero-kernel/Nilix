@@ -1498,6 +1498,26 @@ fn scrub_frame_phys(frame: PhysFrame) {
 }
 
 #[inline]
+fn debug_assert_frame_zeroed_phys(frame: PhysFrame) {
+    #[cfg(all(debug_assertions, not(feature = "host_harness")))]
+    {
+        let virt = crate::page_table::phys_to_virt(frame.start_address());
+        // SAFETY: caller proved exclusive ownership (`PAGE_PCP_CACHED`, unmapped
+        // on all CPUs) and guaranteed all 4096 bytes were already cleared to zero.
+        let words = unsafe { core::slice::from_raw_parts(virt.as_ptr::<u64>(), PAGE_SIZE / 8) };
+        debug_assert!(
+            words.iter().all(|&w| w == 0),
+            "free_prezeroed_pages_batch received non-zero frame 0x{:x}",
+            frame.start_address().as_u64()
+        );
+    }
+    #[cfg(not(all(debug_assertions, not(feature = "host_harness"))))]
+    {
+        let _ = frame;
+    }
+}
+
+#[inline]
 fn read_production_cow_refcount_phys(phys: u64, _zone_page_idx: usize) -> u32 {
     crate::memory::cow_refcount_slot_for_phys(phys)
         .map(|slot| slot.load(Ordering::Acquire))
@@ -3403,6 +3423,26 @@ pub fn free_physical_pages_batch(frames: &[PhysFrame]) {
         current_pcp_cpu_id(),
         read_production_cow_refcount_phys,
         scrub_frame_phys,
+    );
+}
+
+/// Free a batch of order-0 physical frames that the caller has already proven
+/// are 100% zero-filled (e.g. sparse-cleared page tables during address-space
+/// teardown or unused pre-zeroed frames from a COW table pool).
+///
+/// Preserves Invariant S1 (refcount == 0), Invariant S2 (all-zero frames in
+/// PCP/buddy, verified in debug builds), and Invariant S3 (`cached_count`).
+///
+/// # Safety
+///
+/// Every frame in `frames` must be exclusively owned, unmapped on all CPUs,
+/// and contain all-zero bytes across its entire 4 KiB span.
+pub unsafe fn free_prezeroed_pages_batch(frames: &[PhysFrame]) {
+    GLOBAL_BUDDY.free_order0_batch_with_phys(
+        frames,
+        current_pcp_cpu_id(),
+        read_production_cow_refcount_phys,
+        debug_assert_frame_zeroed_phys,
     );
 }
 

@@ -808,6 +808,10 @@ pub struct SignalTable {
     /// Bumped on every disposition mutation (rt_sigaction, exec reset,
     /// SA_RESETHAND). Diagnostic/revalidation aid; not a lock.
     generation: AtomicU64,
+    /// Monotonic latch set on the first mutation so `copy_from` can safely
+    /// short-circuit untouched default tables without relying on `generation`
+    /// never wrapping around.
+    mutated: core::sync::atomic::AtomicBool,
 }
 
 impl SignalTable {
@@ -815,6 +819,7 @@ impl SignalTable {
         Self {
             actions: Mutex::new([SigAction::default_action(); NSIG]),
             generation: AtomicU64::new(0),
+            mutated: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -876,6 +881,12 @@ impl SignalTable {
         if core::ptr::eq(self, source) {
             return;
         }
+        // Fast path: untouched default disposition tables (`!mutated`) are
+        // already identical `[SigAction::default_action(); NSIG]`, avoiding
+        // two mutex locks and a 4 KiB stack/heap copy on every default fork.
+        if !source.was_mutated() && !self.was_mutated() {
+            return;
+        }
         let snapshot = *source.lock();
         *self.lock() = snapshot;
         self.note_mutation();
@@ -889,13 +900,20 @@ impl SignalTable {
 
     #[inline]
     pub fn note_mutation(&self) {
+        // Release ordering pairs with `was_mutated()` Acquire in `copy_from`.
+        self.mutated.store(true, Ordering::Release);
         // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn was_mutated(&self) -> bool {
+        self.mutated.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+        self.generation.load(Ordering::Acquire)
     }
 }
 

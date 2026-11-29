@@ -15579,19 +15579,17 @@ fn free_process_resources(
             proc.memory_space = 0;
             proc.user_memory_space = 0;
         } else {
-            // H.3 KPTI: Free user PML4 root BEFORE freeing the kernel PML4.
-            // The user PML4 shares user-half sub-table pointers with the kernel PML4,
-            // so only the root frame is freed (no recursion into shared sub-tables).
-            if proc.user_memory_space != 0 {
-                crate::fork::free_kpti_user_pml4(proc.user_memory_space);
-                proc.user_memory_space = 0;
-            }
+            // H.3 KPTI: Detach and clear the user PML4 root BEFORE freeing the
+            // kernel PML4's shared user-half sub-tables, returning both in one
+            // `free_prezeroed_pages_batch` PCP hold.
+            let user_memory_space = proc.user_memory_space;
+            proc.user_memory_space = 0;
 
             // R104-2 FIX: Capture root before free for debug print, but gate the
             // print behind debug_assertions to avoid leaking PT root addresses.
             #[cfg(debug_assertions)]
             let _saved_root = proc.memory_space;
-            free_address_space(proc.memory_space);
+            free_address_space_with_kpti(proc.memory_space, user_memory_space);
             kprintln!(
                 "  Released page table hierarchy for process {} (root=0x{:x})",
                 proc.pid,
@@ -15788,6 +15786,15 @@ impl AddressSpaceFreeBatch {
     }
 
     #[inline]
+    unsafe fn push_prezeroed(&mut self, frame: PhysFrame<Size4KiB>) {
+        self.push_with(frame, |batch| {
+            // SAFETY: caller proved every frame in this batch is exclusively owned,
+            // unmapped on all CPUs, and 100% zero-filled across all 4096 bytes.
+            unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(batch) };
+        });
+    }
+
+    #[inline]
     fn finish_with(&mut self, mut flush: impl FnMut(&[PhysFrame<Size4KiB>])) {
         if self.len > 0 {
             flush(&self.frames[..self.len]);
@@ -15799,32 +15806,97 @@ impl AddressSpaceFreeBatch {
     fn finish(&mut self) {
         self.finish_with(mm::buddy_allocator::free_physical_pages_batch);
     }
+
+    #[inline]
+    unsafe fn finish_prezeroed(&mut self) {
+        self.finish_with(|batch| {
+            // SAFETY: caller proved every frame in this batch is exclusively owned,
+            // unmapped on all CPUs, and 100% zero-filled across all 4096 bytes.
+            unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(batch) };
+        });
+    }
 }
 
 /// 释放独立用户地址空间（PML4 物理地址）
 ///
 /// - 仅遍历用户空间映射 (PML4[0..255])
-/// - 使用 COW 引用计数安全地释放叶子页
+/// - 使用 COW 引用计数安全地释放叶子页（数据页走完整 4 KiB 归零路径）
+/// - 遍历过程中就地清空每个非零页表项，使中间页表与 PML4 帧在释放前已 100% 归零，
+///   通过 `free_prezeroed_pages_batch` 直接回收至 per-CPU PCP 复用池
 /// - 最后释放 PML4 帧本身
 ///
 /// 调用者必须确保该地址空间不再被任何 CPU 使用。
 pub fn free_address_space(memory_space: usize) {
-    if memory_space == 0 {
+    free_address_space_with_kpti(memory_space, 0);
+}
+
+/// Tear down an independent user address space and its optional KPTI user PML4
+/// in a single batched PCP release.
+///
+/// Preserves H.3 KPTI ordering: the KPTI user PML4 root is detached and cleared
+/// BEFORE recursing into the kernel PML4's user-half sub-tables.
+pub(crate) fn free_address_space_with_kpti(memory_space: usize, user_memory_space: usize) {
+    if memory_space == 0 && user_memory_space == 0 {
         return;
     }
 
     unsafe {
-        let mut free_batch = AddressSpaceFreeBatch::new();
-        let root_frame: PhysFrame<Size4KiB> =
-            PhysFrame::containing_address(PhysAddr::new(memory_space as u64));
-        let root_table = phys_to_virt_table(root_frame.start_address());
+        let mut data_batch = AddressSpaceFreeBatch::new();
+        let mut pt_batch = AddressSpaceFreeBatch::new();
 
-        // 只遍历用户空间映射 (PML4 index 0-255)，内核高半区 (256-511) 共享无需处理
-        free_page_table_level(root_table, 4, &mut free_batch);
+        // H.3 KPTI: detach/clear user PML4 before touching kernel sub-tables.
+        if user_memory_space != 0 {
+            let (kpti_root, private_island_pdpt) =
+                crate::fork::detach_and_zero_kpti_user_pml4(user_memory_space);
+            if let Some(root) = kpti_root {
+                pt_batch.push_prezeroed(root);
+            }
+            if let Some(pdpt) = private_island_pdpt {
+                data_batch.push(pdpt);
+            }
+        }
 
-        // 释放 PML4 帧本身并批量归还物理帧
-        free_batch.push(root_frame);
-        free_batch.finish();
+        if memory_space != 0 {
+            let zone0 = mm::memory::cow_zone0_snapshot();
+            let root_frame: PhysFrame<Size4KiB> =
+                PhysFrame::containing_address(PhysAddr::new(memory_space as u64));
+            let root_table = phys_to_virt_table(root_frame.start_address());
+
+            // 只遍历并清空用户空间映射 (PML4 index 0-255)，内核高半区 (256-511) 共享无需递归释放
+            free_page_table_level(root_table, 4, &mut data_batch, &mut pt_batch, zone0);
+
+            // Sparse-clear shared kernel high-half pointers (PML4[256..512]) so the
+            // root PML4 frame is provably 100% zeroed before pre-zeroed PCP return.
+            let root_raw = &mut *(root_table as *mut PageTable).cast::<[u64; 512]>();
+            let mut base_idx = 256usize;
+            while base_idx < 512 {
+                let w0 = root_raw[base_idx];
+                let w1 = root_raw[base_idx + 1];
+                let w2 = root_raw[base_idx + 2];
+                let w3 = root_raw[base_idx + 3];
+                if (w0 | w1 | w2 | w3) != 0 {
+                    if w0 != 0 {
+                        root_raw[base_idx] = 0;
+                    }
+                    if w1 != 0 {
+                        root_raw[base_idx + 1] = 0;
+                    }
+                    if w2 != 0 {
+                        root_raw[base_idx + 2] = 0;
+                    }
+                    if w3 != 0 {
+                        root_raw[base_idx + 3] = 0;
+                    }
+                }
+                base_idx += 4;
+            }
+
+            // 释放 PML4 帧本身并批量归还物理帧（数据页完整清零，已归零页表帧免冗余清零）
+            pt_batch.push_prezeroed(root_frame);
+        }
+
+        data_batch.finish();
+        pt_batch.finish_prezeroed();
     }
 }
 
@@ -15832,7 +15904,9 @@ pub fn free_address_space(memory_space: usize) {
 ///
 /// level: 4=PML4, 3=PDPT, 2=PD, 1=PT
 ///
-/// 直接使用 memory_space 的物理地址，通过恒等映射访问页表，避免依赖当前 CR3。
+/// 直接使用 memory_space 的物理地址，通过高半区直映访问页表，避免依赖当前 CR3。
+/// 遍历时对 `0..idx_limit` 内每个非零槽位无条件清零，返回后所有 `level < 4`
+/// 的整页 4096 字节以及 `level == 4` 的用户半区 `[0..256]` 均严格为 0。
 ///
 /// # Safety
 ///
@@ -15840,7 +15914,9 @@ pub fn free_address_space(memory_space: usize) {
 unsafe fn free_page_table_level(
     table: &mut PageTable,
     level: u8,
-    free_batch: &mut AddressSpaceFreeBatch,
+    data_batch: &mut AddressSpaceFreeBatch,
+    pt_batch: &mut AddressSpaceFreeBatch,
+    zone0: Option<mm::memory::CowZone0Snapshot>,
 ) {
     // PML4 只处理用户空间条目 (0-255)，其他层级处理全部 512 条目。
     // Fast sparse scan: skip 4 zero 64-bit PTEs at a time.
@@ -15848,37 +15924,38 @@ unsafe fn free_page_table_level(
         core::mem::size_of::<x86_64::structures::paging::page_table::PageTableEntry>() == 8
     );
     const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
+    const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
     let idx_limit = if level == 4 { 256usize } else { 512usize };
-    let raw_ptr = (table as *const PageTable).cast::<u64>();
+    let raw = &mut *(table as *mut PageTable).cast::<[u64; 512]>();
 
     let mut base_idx = 0usize;
     while base_idx < idx_limit {
-        let w0 = *raw_ptr.add(base_idx);
-        let w1 = *raw_ptr.add(base_idx + 1);
-        let w2 = *raw_ptr.add(base_idx + 2);
-        let w3 = *raw_ptr.add(base_idx + 3);
+        let w0 = raw[base_idx];
+        let w1 = raw[base_idx + 1];
+        let w2 = raw[base_idx + 2];
+        let w3 = raw[base_idx + 3];
         if (w0 | w1 | w2 | w3) == 0 {
             base_idx += 4;
             continue;
         }
         for idx in base_idx..base_idx + 4 {
-            if *raw_ptr.add(idx) == 0 {
+            let raw_val = raw[idx];
+            if raw_val == 0 {
                 continue;
             }
-            let entry = &mut table[idx];
-            if entry.is_unused() {
-                continue;
-            }
+            // Clear unconditionally before descending/freeing so every visited
+            // non-zero entry is guaranteed zero when this table frame returns
+            // to `free_prezeroed_pages_batch`.
+            raw[idx] = 0;
 
-            let flags = entry.flags();
-            let entry_phys = entry.addr();
+            let flags = PageTableFlags::from_bits_truncate(raw_val);
+            let entry_phys = PhysAddr::new(raw_val & PTE_ADDR_MASK);
 
             // RF178-31: the low identity map is supervisor-only and shared. COW
             // clones copy those leaves but never own their physical frames; only
             // the private intermediate page-table frames are reclaimed below.
             let is_leaf = level == 1 || flags.contains(PageTableFlags::HUGE_PAGE);
             if is_leaf && !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
-                entry.set_unused();
                 continue;
             }
 
@@ -15890,7 +15967,6 @@ unsafe fn free_page_table_level(
             // User-owned ELF page-table branches retain USER_ACCESSIBLE at every
             // intermediate level and continue through the recursive cleanup below.
             if !is_leaf && !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
-                entry.set_unused();
                 continue;
             }
 
@@ -15903,8 +15979,7 @@ unsafe fn free_page_table_level(
             // table structures are always present when valid).
             if level == 1 && !flags.contains(PageTableFlags::PRESENT) {
                 if entry_phys.as_u64() != 0 {
-                    free_leaf_frame(entry_phys, free_batch);
-                    entry.set_unused();
+                    free_leaf_frame(entry_phys, data_batch, zone0);
                 }
                 continue;
             }
@@ -15928,21 +16003,20 @@ unsafe fn free_page_table_level(
                     "[MM] teardown: dropped an unexpected USER huge leaf (level {}); frame not freed",
                     level
                 );
-                entry.set_unused();
                 continue;
             }
 
             if level == 1 {
-                // PT 层级的叶子节点：释放 4KB 物理帧
-                free_leaf_frame(entry_phys, free_batch);
+                // PT 层级的叶子节点：释放 4KB 物理帧（数据页走完整清零批次）
+                free_leaf_frame(entry_phys, data_batch, zone0);
             } else {
-                // 中间节点：递归处理子页表
+                // 中间节点：递归处理并清空子页表全部 512 项
                 let next_table = phys_to_virt_table(entry_phys);
-                free_page_table_level(next_table, level - 1, free_batch);
+                free_page_table_level(next_table, level - 1, data_batch, pt_batch, zone0);
 
-                // 释放子页表帧本身
+                // 子页表帧现已 100% 归零，走免清零 PCP 复用批次
                 let next_frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(entry_phys);
-                free_batch.push(next_frame);
+                pt_batch.push_prezeroed(next_frame);
             }
         }
         base_idx += 4;
@@ -15953,14 +16027,22 @@ unsafe fn free_page_table_level(
 ///
 /// 使用 COW 引用计数管理：减少引用计数，当计数归零时加入批量释放队列。
 /// 对于未被 COW 跟踪的页面（refcount=0），直接加入批量释放队列。
-fn free_leaf_frame(phys: PhysAddr, free_batch: &mut AddressSpaceFreeBatch) {
+#[inline]
+fn free_leaf_frame(
+    phys: PhysAddr,
+    data_batch: &mut AddressSpaceFreeBatch,
+    zone0: Option<mm::memory::CowZone0Snapshot>,
+) {
     let phys_usize = phys.as_u64() as usize;
 
     // RF178-31: one atomic operation decides ownership. An invalid physical
     // address is retained leak-safe instead of being returned to the buddy.
-    if PAGE_REF_COUNT.release(phys_usize).should_free_unmapped() {
+    if PAGE_REF_COUNT
+        .release_with_zone0(phys_usize, zone0)
+        .should_free_unmapped()
+    {
         let frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(phys);
-        free_batch.push(frame);
+        data_batch.push(frame);
     }
 }
 
