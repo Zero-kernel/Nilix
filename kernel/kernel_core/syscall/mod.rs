@@ -266,6 +266,7 @@ pub enum SyscallError {
     EBUSY = -16,        // 设备或资源忙
     EEXIST = -17,       // 文件已存在
     EXDEV = -18,        // 跨设备链接 (cross-device link)
+    ENODEV = -19,       // 设备不存在或不支持该操作 (no such device / mmap unsupported)
     ENOTDIR = -20,      // 不是目录
     EISDIR = -21,       // 是目录
     EINVAL = -22,       // 无效参数

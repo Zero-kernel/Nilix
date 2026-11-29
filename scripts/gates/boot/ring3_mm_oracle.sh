@@ -157,6 +157,7 @@ N2.4 set*id, supplementary groups, capget/capset, and privilege drop
 N2.7 /dev/urandom, /dev/tty, /proc/mounts, getrusage, times, sysinfo, priority, and getcpu
 N2.3 dirfd/*at family, fchdir, truncate, setattr/chmod/chown/utimensat, hard links, statx, statfs, and FIFOs
 N3.2a MAP_FIXED replacement, madvise(MADV_DONTNEED), and mlock/mlockall
+N3.2b MAP_PRIVATE file-backed mmap, tail-zeroing, CoW isolation, MAP_FIXED overlay, and SIGBUS
 LEGS
 
 # 3. No leg reported a failure, and the suite ran to completion.

@@ -731,6 +731,68 @@ pub trait FileOps: Send + Sync {
     fn poll_arm(&self) -> crate::poll::PollArm {
         crate::poll::PollArm::AlwaysReady
     }
+
+    /// N3.2b: Acquire a regular-file backing handle for `mmap(2)`.
+    ///
+    /// Called OUTSIDE `Process` lock on a cloned `FileDescriptor` so inode stat,
+    /// LSM checks, and fallible Arc allocation never execute under PCB lock.
+    /// Non-mappable descriptor kinds (pipes, sockets, namespaces, devices) fail
+    /// closed with `ENODEV`.
+    fn mmap_backing(&self, require_write: bool) -> Result<Arc<dyn MmapFileBacking>, SyscallError> {
+        let _ = require_write;
+        Err(SyscallError::ENODEV)
+    }
+}
+
+/// N3.2b: Regular-file backing interface stored in `MmState::file_regions`.
+///
+/// Decouples `kernel_core` from `vfs` (avoiding crate cycles) while anchoring
+/// the underlying inode and filesystem lifetime even after the original fd is
+/// closed.
+pub trait MmapFileBacking: Send + Sync {
+    /// Read bytes starting at `offset` into `buf` without moving any fd cursor.
+    /// Returns the number of bytes read (`0` at or beyond EOF).
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError>;
+
+    /// Query current file size in bytes (may refresh cached size snapshot).
+    fn file_size(&self) -> Result<u64, SyscallError>;
+
+    /// Return `(fs_id, ino)` for `/proc/[pid]/maps` and identity checks.
+    fn dev_ino(&self) -> (u64, u64);
+
+    /// Lock-free / IRQ-safe cached file size snapshot for `#PF` SIGBUS checks.
+    fn try_file_size(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// N3.2b: Metadata for one file-backed VMA entry in `MmState::file_regions`.
+#[derive(Clone)]
+pub struct FileMmapRegion {
+    /// Backing regular-file inode + filesystem lifetime anchor.
+    pub backing: Arc<dyn MmapFileBacking>,
+    /// Page-aligned byte offset into the backing file at this VMA's start.
+    pub file_offset: u64,
+    /// Page-aligned byte length of this VMA.
+    pub len: usize,
+    /// `true` for `MAP_SHARED` (N3.2c), `false` for `MAP_PRIVATE` (N3.2b).
+    pub shared: bool,
+    /// File size snapshot captured when the VMA was mapped/populated.
+    pub mapped_eof: u64,
+}
+
+impl core::fmt::Debug for FileMmapRegion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (dev, ino) = self.backing.dev_ino();
+        f.debug_struct("FileMmapRegion")
+            .field("dev", &dev)
+            .field("ino", &ino)
+            .field("file_offset", &self.file_offset)
+            .field("len", &self.len)
+            .field("shared", &self.shared)
+            .field("mapped_eof", &self.mapped_eof)
+            .finish()
+    }
 }
 
 impl core::fmt::Debug for dyn FileOps {
@@ -1511,6 +1573,10 @@ pub struct MmState {
     /// by CLONE_VM siblings through the enclosing MmState Arc.
     pub shared_regions: mm::AdmittedMap<usize, Arc<crate::fork::SharedAnonRegion>>,
 
+    /// N3.2b: file-backed mapping metadata keyed by VMA base address.
+    /// Cloned on `fork()` and split in lockstep with `mmap_regions`.
+    pub file_regions: mm::AdmittedMap<usize, FileMmapRegion>,
+
     /// Heap start address (page-aligned end of ELF BSS)
     pub brk_start: usize,
 
@@ -1731,6 +1797,7 @@ impl MmState {
             // R186-4 FIX: Initialize with CoreProcess HeapClass for admission control
             mmap_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             shared_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             brk_start: 0,
             brk: 0,
             next_mmap_addr,
@@ -15350,6 +15417,7 @@ fn free_process_resources(
     let mm_shared = Arc::strong_count(&proc.mm) > 1;
     let mut mm = proc.mm.lock();
     let mut shared_regions_to_drop = None;
+    let mut file_regions_to_drop = None;
 
     let region_count = mm.mmap_regions.len();
     // R123-5 FIX: Mask low-bit flags (PENDING/PROT_NONE) before summing,
@@ -15403,6 +15471,10 @@ fn free_process_resources(
         // PTE release so a final refcount decision cannot free a mapped frame.
         shared_regions_to_drop = Some(core::mem::replace(
             &mut mm.shared_regions,
+            mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+        ));
+        file_regions_to_drop = Some(core::mem::replace(
+            &mut mm.file_regions,
             mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
         ));
         let mut total_uncharge: u64 = 0;
@@ -15533,6 +15605,7 @@ fn free_process_resources(
     // detached.  This releases each region pin and first-toucher charge in a
     // process context, outside the Process/MmState critical section.
     drop(shared_regions_to_drop);
+    drop(file_regions_to_drop);
 
     // R114-1 FIX: IPC endpoint cleanup and cpuset task accounting are now performed
     // by `cleanup_zombie()` AFTER releasing PROCESS_TABLE, to avoid deadlocks from

@@ -3256,8 +3256,12 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
             .try_reserve_exact(count)
             .map_err(|_| FsError::NoSpace)?;
         for (&start, &entry) in mm.mmap_regions.iter().take(MAX_MAPS_ENTRIES) {
+            let file_meta = mm
+                .file_regions
+                .get(&start)
+                .map(|r| (r.file_offset, r.backing.dev_ino()));
             regions
-                .push_reserved((start, entry.raw()))
+                .push_reserved((start, entry.raw(), file_meta))
                 .map_err(|_| FsError::NoSpace)?;
         }
         let stack = proc.user_stack.map(|s| s.as_u64());
@@ -3271,7 +3275,7 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
     let mut entries = 0usize;
     let mut truncated = false;
 
-    for &(start, size) in &regions {
+    for &(start, size, file_meta) in &regions {
         if entries >= MAX_MAPS_ENTRIES || result.len() > MAX_MAPS_OUTPUT {
             truncated = true;
             break;
@@ -3280,12 +3284,27 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
         let perms = kernel_core::mmap_flags_to_perms(size & 0xfff);
         let perms_str = core::str::from_utf8(&perms).unwrap_or("rw-p");
         let before = result.len();
-        write!(
-            &mut result,
-            "{:016x}-{:016x} {} 00000000 00:00 0    [anon]\n",
-            start, end, perms_str
-        )
-        .map_err(|_| FsError::NoSpace)?;
+        if let Some((file_off, (dev, ino))) = file_meta {
+            write!(
+                &mut result,
+                "{:016x}-{:016x} {} {:08x} {:02x}:{:02x} {}    [file]\n",
+                start,
+                end,
+                perms_str,
+                file_off,
+                (dev >> 8) & 0xff,
+                dev & 0xff,
+                ino
+            )
+            .map_err(|_| FsError::NoSpace)?;
+        } else {
+            write!(
+                &mut result,
+                "{:016x}-{:016x} {} 00000000 00:00 0    [anon]\n",
+                start, end, perms_str
+            )
+            .map_err(|_| FsError::NoSpace)?;
+        }
         if result.len() > MAX_MAPS_OUTPUT {
             result.truncate(before);
             truncated = true;

@@ -972,6 +972,7 @@ pub(super) fn exec_from_bytes(
         cloexec_cgroup_id,
         cloexec_closed,
         old_shared_regions,
+        old_file_regions,
         exec_tgid,
     ) = {
         let mut proc = process.lock();
@@ -997,6 +998,7 @@ pub(super) fn exec_from_bytes(
         let old_space = proc.memory_space;
         let old_user_space = proc.user_memory_space;
         let old_shared_regions;
+        let old_file_regions;
 
         proc.memory_space = new_memory_space;
         // H.3 KPTI: Set user PML4 root (0 if KPTI disabled)
@@ -1157,6 +1159,10 @@ pub(super) fn exec_from_bytes(
                 &mut mm.shared_regions,
                 mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             );
+            old_file_regions = core::mem::replace(
+                &mut mm.file_regions,
+                mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            );
             // exec replaces the whole userspace image, so every VMA the old
             // image owned must be dropped: the uncharge loop above already
             // released their cgroup bytes. Leaving the entries behind lets a
@@ -1300,6 +1306,7 @@ pub(super) fn exec_from_bytes(
             cloexec_cgroup_id,
             cloexec_closed,
             old_shared_regions,
+            old_file_regions,
             exec_tgid,
         )
     };
@@ -1372,6 +1379,7 @@ pub(super) fn exec_from_bytes(
     // Shared-region pins and first-toucher charges outlive the old page-table
     // walk and are released only after every leaf has been detached.
     drop(old_shared_regions);
+    drop(old_file_regions);
 
     // GAP-5 futex parity (review F7): the old image's futex buckets go with it.
     let futex_space = Arc::as_ptr(&process.lock().mm) as usize;
