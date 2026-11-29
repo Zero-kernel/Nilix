@@ -235,12 +235,10 @@ pub(super) fn ensure_exec_stub() -> Result<(), SyscallError> {
             if mgr.translate_addr(page.start_address()).is_some() {
                 return Ok(false);
             }
-            if mgr
-                .translate_addr(VirtAddr::new(EXEC_STUB_VA - 0x1000))
-                .is_none()
-            {
-                return Err(SyscallError::EBUSY);
-            }
+            // N3.4 Stack ASLR: the eager stack lies within the top 2 MiB PT
+            // ([0x7FFF_FFE0_0000, 0x8000_0000_0000)) sharing `EXEC_STUB_VA`, even
+            // when `EXEC_STUB_VA - 0x1000` itself is left unmapped by stack ASLR.
+            // `NoTableFrames` guarantees this succeeds iff that leaf PT exists.
             mgr.map_page(page, frame, flags, &mut NoTableFrames)
                 .map(|()| true)
                 .map_err(|_| SyscallError::EBUSY)
@@ -1187,7 +1185,10 @@ pub(super) fn exec_from_bytes(
             // window minus the guard), so the demand-grow watermark starts there. A
             // future SLICE-5 grow lowers it; a fork COPIES it (the grown region is
             // COW-inherited). Charged DATA below this floor goes to elf_charged_bytes.
-            mm.stack_floor_committed = crate::elf_loader::user_stack_mapped_floor() as usize;
+            mm.stack_floor_committed = load_result.stack_floor as usize;
+            mm.stack_top = load_result.stack_top as usize;
+            mm.vvar_va = load_result.vvar_va;
+            mm.vdso_va = load_result.vdso_va;
             old_shared_regions = core::mem::replace(
                 &mut mm.shared_regions,
                 mm::AdmittedMap::new(mm::HeapClass::CoreProcess),

@@ -326,6 +326,128 @@ pub fn randomized_mmap_base(default_base: usize) -> usize {
 }
 
 // ============================================================================
+// N3.4: Userspace ASLR (PIE, PT_INTERP, Stack, vDSO/vvar)
+// ============================================================================
+
+/// Maximum randomized upward offset for `ET_DYN` PIE main executables (256 MiB).
+///
+/// With `PIE_LOAD_BASE = 1 GiB`, the effective PIE load base sits in
+/// `[1 GiB, 1.25 GiB)`, leaving >62 GiB of contiguous `brk` headroom below
+/// `DEFAULT_MMAP_BASE` (64 GiB) while providing 16 bits of page-aligned entropy.
+pub const PIE_ASLR_MAX_OFFSET: u64 = 256 * 1024 * 1024;
+
+/// Maximum randomized upward offset for `PT_INTERP` dynamic linkers (256 MiB).
+///
+/// With `INTERP_LOAD_BASE = 0x7F00_0000_0000`, the effective interpreter base
+/// sits in `[0x7F00_0000_0000, 0x7F00_1000_0000)` (16 bits of page entropy),
+/// well above `DEFAULT_MMAP_BASE` and well below the vDSO/stack reserved window.
+pub const INTERP_ASLR_MAX_OFFSET: u64 = 256 * 1024 * 1024;
+
+/// Maximum randomized downward offset for the initial user stack top (256 KiB).
+///
+/// Uses 16-byte granularity (`USER_STACK_ASLR_GRANULARITY`), yielding 16384
+/// distinct stack positions (14 bits of entropy: 6 page bits + 8 sub-page bits)
+/// while keeping the eager mapped stack region comfortably inside the 2 MiB
+/// architectural user-stack window above its guard page.
+pub const USER_STACK_ASLR_MAX_OFFSET: u64 = 256 * 1024;
+
+/// Alignment granularity for user stack ASLR (x86-64 SysV ABI 16-byte alignment).
+pub const USER_STACK_ASLR_GRANULARITY: u64 = 16;
+
+/// Size of the paired `[vvar, vdso]` mapping slot (2 x 4 KiB = 8 KiB).
+pub const VDSO_VVAR_PAIR_SIZE: usize = 2 * 4096;
+
+/// Generate a per-exec randomized base address for an `ET_DYN` PIE executable.
+///
+/// Returns `default_base` unchanged when userspace ASLR is disabled or RNG fails.
+pub fn randomized_pie_base(default_base: usize) -> usize {
+    if !PARTIAL_KASLR_USERSPACE.load(Ordering::Acquire) {
+        return default_base;
+    }
+
+    let max_slots = PIE_ASLR_MAX_OFFSET / MMAP_OFFSET_GRANULARITY;
+    if max_slots == 0 {
+        return default_base;
+    }
+
+    match rng::random_range(max_slots) {
+        Ok(slot) => {
+            let offset = slot.saturating_mul(MMAP_OFFSET_GRANULARITY);
+            (default_base as u64).saturating_add(offset) as usize
+        }
+        Err(_) => default_base,
+    }
+}
+
+/// Generate a per-exec randomized base address for a `PT_INTERP` dynamic linker.
+///
+/// Returns `default_base` unchanged when userspace ASLR is disabled or RNG fails.
+pub fn randomized_interp_base(default_base: usize) -> usize {
+    if !PARTIAL_KASLR_USERSPACE.load(Ordering::Acquire) {
+        return default_base;
+    }
+
+    let max_slots = INTERP_ASLR_MAX_OFFSET / MMAP_OFFSET_GRANULARITY;
+    if max_slots == 0 {
+        return default_base;
+    }
+
+    match rng::random_range(max_slots) {
+        Ok(slot) => {
+            let offset = slot.saturating_mul(MMAP_OFFSET_GRANULARITY);
+            (default_base as u64).saturating_add(offset) as usize
+        }
+        Err(_) => default_base,
+    }
+}
+
+/// Generate a per-exec randomized initial user stack top inside the stack window.
+///
+/// Returns a 16-byte-aligned address in
+/// `(default_top - USER_STACK_ASLR_MAX_OFFSET, default_top]`.
+/// Returns `default_top` unchanged when userspace ASLR is disabled or RNG fails.
+pub fn randomized_user_stack_top(default_top: u64) -> u64 {
+    if !PARTIAL_KASLR_USERSPACE.load(Ordering::Acquire) {
+        return default_top;
+    }
+
+    let max_slots = USER_STACK_ASLR_MAX_OFFSET / USER_STACK_ASLR_GRANULARITY;
+    if max_slots == 0 {
+        return default_top;
+    }
+
+    match rng::random_range(max_slots) {
+        Ok(slot) => {
+            let offset = slot.saturating_mul(USER_STACK_ASLR_GRANULARITY);
+            default_top.saturating_sub(offset) & !0xFu64
+        }
+        Err(_) => default_top,
+    }
+}
+
+/// Generate a per-exec randomized `vvar` base inside `[window_start, window_end)`.
+///
+/// The paired `[vvar_va, vvar_va + 0x2000)` (`vvar` followed immediately by `vdso`)
+/// is guaranteed to be page-aligned and strictly contained in `[window_start, window_end)`.
+pub fn randomized_vdso_vvar_base(window_start: usize, window_end: usize) -> usize {
+    let span = window_end.saturating_sub(window_start);
+    if span < VDSO_VVAR_PAIR_SIZE {
+        return window_start;
+    }
+    let slots = (span / VDSO_VVAR_PAIR_SIZE) as u64;
+    if slots <= 1 || !PARTIAL_KASLR_USERSPACE.load(Ordering::Acquire) {
+        return window_start;
+    }
+
+    match rng::random_range(slots) {
+        Ok(slot) => {
+            window_start.saturating_add((slot as usize).saturating_mul(VDSO_VVAR_PAIR_SIZE))
+        }
+        Err(_) => window_start,
+    }
+}
+
+// ============================================================================
 // Kernel Layout
 // ============================================================================
 

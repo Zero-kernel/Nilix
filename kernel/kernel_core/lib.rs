@@ -100,13 +100,15 @@ pub mod tty;
 pub mod user_namespace;
 pub mod user_stack;
 pub mod usercopy;
+pub mod vdso;
 pub mod wait_kick;
 
 pub use elf_loader::{
     compute_load_bias, load_elf, load_elf_image, load_elf_image_with_interp, parse_elf_interp,
-    validate_elf_image, validate_exec_image, ElfLoadError, ElfLoadResult, ExecImage, ExecSetid,
-    INTERP_LOAD_BASE, MAX_ELF_INTERP_PATH_LEN, MAX_ELF_SEGMENT_PAGES, MAX_ELF_TOTAL_PAGES,
-    MAX_EXEC_IMAGE_BYTES, PIE_LOAD_BASE, USER_STACK_SIZE, USER_STACK_TOP,
+    validate_elf_image, validate_exec_image, vdso_reserved_window, ElfLoadError, ElfLoadResult,
+    ExecImage, ExecSetid, INTERP_LOAD_BASE, MAX_ELF_INTERP_PATH_LEN, MAX_ELF_SEGMENT_PAGES,
+    MAX_ELF_TOTAL_PAGES, MAX_EXEC_IMAGE_BYTES, PIE_LOAD_BASE, USER_STACK_SIZE, USER_STACK_TOP,
+    VDSO_REGION_SIZE,
 };
 // M0 #1 (auxv): shared SysV AMD64 initial-user-stack builder, used by both sys_exec
 // and the usermode_test boot diagnostic (the real M0 musl gate path).

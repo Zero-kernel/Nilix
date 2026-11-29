@@ -2235,7 +2235,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         // page-aligned new break (same `page_align_up(addr)` used to compute new_top below)
         // must not exceed the window base. Refusal contract: return the break UNCHANGED
         // (Linux brk-on-failure semantics), matching the USER_SPACE_TOP arm above.
-        if page_align_up(addr) > crate::elf_loader::user_stack_window().0 {
+        if page_align_up(addr) > crate::elf_loader::user_mapping_reserved_window().0 {
             return Ok(mm.brk);
         }
         // A fork owns the shared metadata→PTE snapshot transaction. Linux
@@ -2817,7 +2817,7 @@ pub fn try_demand_grow_user_stack(
     if old_floor == 0 || fault_page_base >= old_floor {
         return Err(SyscallError::EINVAL);
     }
-    if fault_page_base < crate::elf_loader::stack_grow_floor(rlim_cur) {
+    if fault_page_base < crate::elf_loader::stack_grow_floor_from(mm.stack_top, rlim_cur) {
         return Err(SyscallError::ENOMEM);
     }
     if mm.fork_in_progress || mm.stack_grow_in_progress {
@@ -3115,7 +3115,7 @@ pub fn try_grow_user_stack(
         // min() lives in stack_grow_floor). A request past the limit is ENOMEM (Linux
         // delivers SIGSEGV for an over-limit auto-grow; the primitive's caller — SLICE 5
         // — maps ENOMEM to the fatal fault).
-        let grow_floor = crate::elf_loader::stack_grow_floor(rlim_cur);
+        let grow_floor = crate::elf_loader::stack_grow_floor_from(mm.stack_top, rlim_cur);
         if new_floor < grow_floor {
             return Err(SyscallError::ENOMEM);
         }
@@ -5738,7 +5738,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // Ok(0). Complementary to (not redundant with) the Phase-0 coverage<end ENOMEM
     // gap-reject below.
     {
-        let (win_start, win_end) = crate::elf_loader::user_stack_window();
+        let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
         if addr < win_end && end > win_start {
             return Err(SyscallError::EINVAL);
         }
@@ -8460,7 +8460,7 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
         .filter(|&e| e <= USER_SPACE_TOP)
         .ok_or(SyscallError::ENOMEM)?;
 
-    let (win_start, win_end) = crate::elf_loader::user_stack_window();
+    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
     if addr < win_end && end > win_start {
         return Err(SyscallError::EINVAL);
     }
@@ -8699,7 +8699,7 @@ pub(super) fn sys_mlock(addr: usize, len: usize) -> SyscallResult {
     if end > USER_SPACE_TOP {
         return Err(SyscallError::ENOMEM);
     }
-    let (win_start, win_end) = crate::elf_loader::user_stack_window();
+    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
     if start < win_end && end > win_start {
         return Err(SyscallError::ENOMEM);
     }

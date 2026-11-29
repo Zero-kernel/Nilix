@@ -1898,6 +1898,17 @@ pub struct MmState {
     /// `delete_cgroup` fail-closed forever).
     pub stack_floor_committed: usize,
 
+    /// N3.4: Page-aligned randomized stack ceiling (`<= USER_STACK_TOP`) used by
+    /// `stack_grow_floor_from` so `RLIMIT_STACK` is measured from the process's
+    /// actual ASLR stack top.
+    pub stack_top: usize,
+
+    /// N3.4: User VA of the mapped read-only `vvar` page (`0` before ELF load).
+    pub vvar_va: usize,
+
+    /// N3.4: User VA of the mapped read-only executable vDSO ELF page (`0` before ELF load).
+    pub vdso_va: usize,
+
     /// M0-7 item7 SLICE 4: reservation serializing a `try_grow_user_stack` against
     /// siblings, fork, and cgroup migration (the stack-lane twin of
     /// `brk_in_progress`). While set: a sibling grow on the shared `MmState`
@@ -1964,6 +1975,9 @@ impl MmState {
             // exec image-install commit / copied on fork), no grow reservation.
             stack_grow_pending_bytes: 0,
             stack_floor_committed: 0,
+            stack_top: crate::elf_loader::USER_STACK_TOP as usize,
+            vvar_va: 0,
+            vdso_va: 0,
             stack_grow_in_progress: false,
             fork_in_progress: false,
             lazy_anon_cache_valid: true,
@@ -5712,7 +5726,10 @@ impl Process {
             mm.elf_segments
                 .extend_from_slice(&load_result.loaded_segments);
         }
-        mm.stack_floor_committed = crate::elf_loader::user_stack_mapped_floor() as usize;
+        mm.stack_floor_committed = load_result.stack_floor as usize;
+        mm.stack_top = load_result.stack_top as usize;
+        mm.vvar_va = load_result.vvar_va;
+        mm.vdso_va = load_result.vdso_va;
         mm.brk_start = load_result.brk_start;
         mm.brk = load_result.brk_start;
     }

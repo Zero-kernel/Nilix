@@ -54,6 +54,7 @@ const AT_CLKTCK: u64 = 17;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
+const AT_SYSINFO_EHDR: u64 = 33;
 
 /// AT_PAGESZ value — matches `elf_loader`'s `PAGE_SIZE` (0x1000).
 const AUXV_PAGE_SIZE: u64 = 4096;
@@ -133,6 +134,8 @@ struct LayoutPlan {
 fn compute_layout(
     entry: u64,
     interp_base: u64,
+    vdso_ehdr: u64,
+    stack_floor: u64,
     user_stack_top: u64,
     phdr: u64,
     phent: u16,
@@ -142,16 +145,10 @@ fn compute_layout(
     creds: &StackCreds,
     execfn: &[u8],
 ) -> Result<LayoutPlan, SyscallError> {
-    // True mapped stack floor (M0-7): the loader eagerly maps
-    // [USER_STACK_TOP - USER_STACK_SIZE + USER_STACK_GUARD_SIZE, USER_STACK_TOP) — the
-    // reserved window MINUS the one permanently-unmapped low guard page. R172-X-F2:
-    // single-sourced via `user_stack_mapped_floor()` (NOT from `user_stack_top`, which is
-    // pre-biased by -16) so no string/pointer can underflow into the guard or unmapped
-    // memory, and a guard-size change updates this and every other consumer at once. The
-    // helper is an infallible const fn (window_start + GUARD, no underflow), so the prior
-    // `checked_sub().ok_or(EFAULT)?` is dead and dropped. Despite the name, `stack_base`
-    // here is the lowest MAPPED VA (== guard_top).
-    let stack_base = crate::elf_loader::user_stack_mapped_floor();
+    // True mapped stack floor (M0-7 + N3.4 Stack ASLR): `stack_floor` is the
+    // exact lowest eagerly-mapped stack VA for this exec (clamped to never fall
+    // below the architectural guard-exclusive usable floor).
+    let stack_base = stack_floor.max(crate::elf_loader::user_stack_usable_floor());
 
     // The writable ceiling for the string area is `user_stack_top` (= USER_STACK_TOP
     // - 16). All writes land in [buf_base, user_stack_top); the highest written byte
@@ -214,8 +211,8 @@ fn compute_layout(
 
     // --- build the auxv (a_type, a_val) pairs, INCLUDING the trailing AT_NULL ---
     let mut auxv: Vec<(u64, u64)> = Vec::new();
-    // Upper bound: PHDR triple (3) + 13 fixed + AT_NULL (1) = 17.
-    auxv.try_reserve_exact(17)
+    // Upper bound: PHDR triple (3) + 13 fixed + AT_SYSINFO_EHDR (1) + AT_NULL (1) = 18.
+    auxv.try_reserve_exact(18)
         .map_err(|_| SyscallError::ENOMEM)?;
     // AT_PHDR/PHENT/PHNUM are conditional — omitted wholesale when phdr == 0.
     if phdr != 0 {
@@ -237,6 +234,10 @@ fn compute_layout(
     auxv.push((AT_SECURE, if creds.at_secure { 1 } else { 0 }));
     auxv.push((AT_RANDOM, rand_va)); // POINTER to 16 CSPRNG bytes (filled at assembly).
     auxv.push((AT_EXECFN, execfn_va));
+    // N3.4: Advertise mapped vDSO ELF header when present.
+    if vdso_ehdr != 0 {
+        auxv.push((AT_SYSINFO_EHDR, vdso_ehdr));
+    }
     auxv.push((AT_NULL, 0)); // terminator pair — ALWAYS last.
 
     // Pointer/aux area word count:
@@ -372,6 +373,8 @@ pub fn build_initial_user_stack(
     let plan = compute_layout(
         load_result.entry,
         load_result.interp_base,
+        load_result.vdso_va as u64,
+        load_result.stack_floor,
         load_result.user_stack_top,
         load_result.phdr,
         load_result.phent,
@@ -434,43 +437,56 @@ fn selftest_alignment_sweep() {
         egid: 0,
         at_secure: false,
     };
+    let eager_floor = crate::elf_loader::user_stack_mapped_floor();
+    let (vdso_start, _vdso_end) = crate::elf_loader::vdso_reserved_window();
+    let vdso_sample = (vdso_start + 0x1000) as u64;
     for argc in 0..=3usize {
         for envc in 0..=2usize {
             for &phdr in &[0u64, entry + 0x2000] {
-                let argv = synth_args(argc);
-                let envp = synth_args(envc);
-                let plan = compute_layout(
-                    entry,
-                    0,
-                    ust,
-                    phdr,
-                    56,
-                    10,
-                    &argv,
-                    &envp,
-                    &creds,
-                    b"/selftest",
-                )
-                .expect("compute_layout must succeed for small inputs");
-                assert_eq!(
-                    plan.buf_base & 0xF,
-                    0,
-                    "entry RSP not 16-aligned: argc={argc} envc={envc} phdr={phdr:#x}"
-                );
-                assert_eq!(
-                    plan.argv_ptrs.len(),
-                    argc,
-                    "argv_ptrs count must equal argc"
-                );
-                // auxv must always be AT_NULL-terminated.
-                assert_eq!(
-                    *plan.auxv.last().expect("auxv non-empty"),
-                    (AT_NULL, 0),
-                    "auxv must end with AT_NULL"
-                );
-                // The PHDR triple is present iff phdr != 0.
-                let has_phdr = plan.auxv.iter().any(|&(t, _)| t == AT_PHDR);
-                assert_eq!(has_phdr, phdr != 0, "AT_PHDR presence must track phdr!=0");
+                for &vdso_ehdr in &[0u64, vdso_sample] {
+                    let argv = synth_args(argc);
+                    let envp = synth_args(envc);
+                    let plan = compute_layout(
+                        entry,
+                        0,
+                        vdso_ehdr,
+                        eager_floor,
+                        ust,
+                        phdr,
+                        56,
+                        10,
+                        &argv,
+                        &envp,
+                        &creds,
+                        b"/selftest",
+                    )
+                    .expect("compute_layout must succeed for small inputs");
+                    assert_eq!(
+                        plan.buf_base & 0xF,
+                        0,
+                        "entry RSP not 16-aligned: argc={argc} envc={envc} phdr={phdr:#x}"
+                    );
+                    assert_eq!(
+                        plan.argv_ptrs.len(),
+                        argc,
+                        "argv_ptrs count must equal argc"
+                    );
+                    // auxv must always be AT_NULL-terminated.
+                    assert_eq!(
+                        *plan.auxv.last().expect("auxv non-empty"),
+                        (AT_NULL, 0),
+                        "auxv must end with AT_NULL"
+                    );
+                    // The PHDR triple is present iff phdr != 0.
+                    let has_phdr = plan.auxv.iter().any(|&(t, _)| t == AT_PHDR);
+                    assert_eq!(has_phdr, phdr != 0, "AT_PHDR presence must track phdr!=0");
+                    let has_vdso = plan.auxv.iter().any(|&(t, _)| t == AT_SYSINFO_EHDR);
+                    assert_eq!(
+                        has_vdso,
+                        vdso_ehdr != 0,
+                        "AT_SYSINFO_EHDR presence must track vdso_ehdr!=0"
+                    );
+                }
             }
         }
     }
@@ -494,42 +510,55 @@ fn selftest_auxv_value_whitelist() {
     };
     let argv = synth_args(2);
     let envp = synth_args(1);
+    let eager_floor = crate::elf_loader::user_stack_mapped_floor();
+    let (vdso_start, vdso_end) = crate::elf_loader::vdso_reserved_window();
+    let vdso_sample = (vdso_start + 0x1000) as u64;
     for &interp_base in &[0u64, crate::elf_loader::INTERP_LOAD_BASE as u64] {
-        let plan = compute_layout(
-            entry,
-            interp_base,
-            ust,
-            entry + 0x2000,
-            56,
-            10,
-            &argv,
-            &envp,
-            &creds,
-            b"/whoami",
-        )
-        .expect("compute_layout");
-        for &(t, v) in &plan.auxv {
-            let ok = match t {
-                AT_PAGESZ => v == AUXV_PAGE_SIZE,
-                AT_BASE => {
-                    v == interp_base
-                        && (v == 0
-                            || (v >= crate::elf_loader::USER_BASE as u64
-                                && v < USER_SPACE_TOP
-                                && (v & 0xfff) == 0))
-                }
-                AT_FLAGS | AT_HWCAP | AT_NULL => v == 0,
-                AT_CLKTCK => v == AUXV_CLK_TCK,
-                AT_SECURE => v <= 1,
-                AT_UID | AT_EUID | AT_GID | AT_EGID => v <= u32::MAX as u64,
-                AT_PHENT | AT_PHNUM => v <= u16::MAX as u64,
-                // Pointer/VA-valued tags: must be a canonical lower-half user VA inside
-                // the mapped stack (AT_RANDOM/AT_EXECFN) or a validated user entry/phdr.
-                AT_RANDOM | AT_EXECFN => v >= stack_base && v < ust,
-                AT_ENTRY | AT_PHDR => v > 0 && v < USER_SPACE_TOP,
-                _ => false, // an unexpected tag is itself a failure.
-            };
-            assert!(ok, "auxv value out of whitelist: tag={t} val={v:#x}");
+        for &vdso_ehdr in &[0u64, vdso_sample] {
+            let plan = compute_layout(
+                entry,
+                interp_base,
+                vdso_ehdr,
+                eager_floor,
+                ust,
+                entry + 0x2000,
+                56,
+                10,
+                &argv,
+                &envp,
+                &creds,
+                b"/whoami",
+            )
+            .expect("compute_layout");
+            for &(t, v) in &plan.auxv {
+                let ok = match t {
+                    AT_PAGESZ => v == AUXV_PAGE_SIZE,
+                    AT_BASE => {
+                        v == interp_base
+                            && (v == 0
+                                || (v >= crate::elf_loader::USER_BASE as u64
+                                    && v < USER_SPACE_TOP
+                                    && (v & 0xfff) == 0))
+                    }
+                    AT_SYSINFO_EHDR => {
+                        v == vdso_ehdr
+                            && v >= vdso_start as u64
+                            && v < vdso_end as u64
+                            && (v & 0xfff) == 0
+                    }
+                    AT_FLAGS | AT_HWCAP | AT_NULL => v == 0,
+                    AT_CLKTCK => v == AUXV_CLK_TCK,
+                    AT_SECURE => v <= 1,
+                    AT_UID | AT_EUID | AT_GID | AT_EGID => v <= u32::MAX as u64,
+                    AT_PHENT | AT_PHNUM => v <= u16::MAX as u64,
+                    // Pointer/VA-valued tags: must be a canonical lower-half user VA inside
+                    // the mapped stack (AT_RANDOM/AT_EXECFN) or a validated user entry/phdr.
+                    AT_RANDOM | AT_EXECFN => v >= stack_base && v < ust,
+                    AT_ENTRY | AT_PHDR => v > 0 && v < USER_SPACE_TOP,
+                    _ => false, // an unexpected tag is itself a failure.
+                };
+                assert!(ok, "auxv value out of whitelist: tag={t} val={v:#x}");
+            }
         }
     }
 }
@@ -553,6 +582,8 @@ fn selftest_layout_contiguity() {
     let plan = compute_layout(
         entry,
         0,
+        0,
+        crate::elf_loader::user_stack_mapped_floor(),
         ust,
         entry + 0x2000,
         56,
@@ -661,6 +692,8 @@ fn selftest_guard_floor() {
             compute_layout(
                 entry,
                 0,
+                0,
+                eager_floor,
                 eager_floor,
                 entry + 0x2000,
                 56,
@@ -678,6 +711,8 @@ fn selftest_guard_floor() {
     let plan = compute_layout(
         entry,
         0,
+        0,
+        eager_floor,
         eager_floor + USER_STACK_GUARD_SIZE as u64,
         entry + 0x2000,
         56,
