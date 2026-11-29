@@ -94,10 +94,61 @@ class TccGateEvalTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "static hello must have no PT_INTERP"):
                         gate.verify_guest_elf_link_modes(disk, td_path)
 
-    def test_debugfs_quote_handles_whitespace_and_rejects_newlines(self) -> None:
+    def test_debugfs_quote_follows_libss_rules_and_roundtrips_real_debugfs(self) -> None:
         self.assertEqual(gate.debugfs_quote("/tmp/Nilix tests/a b"), '"/tmp/Nilix tests/a b"')
+        self.assertEqual(gate.debugfs_quote(r"/tmp/a\b\c"), r'"/tmp/a\b\c"')
+        self.assertEqual(gate.debugfs_quote('/tmp/say "hi"'), '"/tmp/say ""hi"""')
         with self.assertRaises(RuntimeError):
             gate.debugfs_quote("/tmp/bad\npath")
+        with self.assertRaises(RuntimeError):
+            gate.debugfs_quote("/tmp/bad\0path")
+
+        import shutil
+        import subprocess
+
+        if shutil.which("mkfs.ext2") and shutil.which("debugfs") and shutil.which("dd"):
+            with tempfile.TemporaryDirectory() as td:
+                tricky_dir = Path(td) / 'dir with "quote" and \\slash'
+                tricky_dir.mkdir()
+                src = tricky_dir / "payload.bin"
+                dst = tricky_dir / "dumped.bin"
+                payload = b"\x7fELF-tcc-libss-roundtrip"
+                src.write_bytes(payload)
+                img = tricky_dir / "test.img"
+                subprocess.run(
+                    ["dd", "if=/dev/zero", f"of={img}", "bs=1M", "count=2", "status=none"],
+                    check=True,
+                )
+                subprocess.run(
+                    ["mkfs.ext2", "-q", "-F", "-b", "1024", str(img)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                cmd_file = tricky_dir / "cmds"
+                cmd_file.write_text(
+                    f"mkdir {gate.debugfs_quote('/test')}\n"
+                    f"write {gate.debugfs_quote(src)} {gate.debugfs_quote('/test/p.bin')}\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    ["debugfs", "-w", "-f", str(cmd_file), str(img)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                subprocess.run(
+                    [
+                        "debugfs",
+                        "-R",
+                        f"dump {gate.debugfs_quote('/test/p.bin')} {gate.debugfs_quote(dst)}",
+                        str(img),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self.assertEqual(dst.read_bytes(), payload)
 
 
 if __name__ == "__main__":

@@ -316,10 +316,15 @@ def inspect_elf_link_mode(binary: Path) -> tuple[str | None, list[str]]:
 
 
 def debugfs_quote(value: str | Path) -> str:
+    """Quote a single token for e2fsprogs debugfs/libss (lib/ss/parse.c).
+
+    Inside double quotes, libss copies backslashes literally (never as an
+    escape character) and decodes doubled double-quotes ("") to a single ".
+    """
     text = str(value)
     if "\n" in text or "\r" in text or "\0" in text:
         raise RuntimeError(f"unsupported control character in debugfs path: {text!r}")
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    escaped = text.replace('"', '""')
     return f'"{escaped}"'
 
 
