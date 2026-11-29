@@ -84,8 +84,8 @@ echo "$out_dyn" | grep -q '^TCC-HELLO-DYN-OK pid=[0-9][0-9]* calc=42$'
 tcc /tmp/hello.c -o /mnt/test/hello_persist
 
 echo "=== [3/4] Compile & run static hello.c ==="
-tcc -static /tmp/hello.c -o /tmp/hello_static
-out_static="$(/tmp/hello_static)"
+tcc -static /tmp/hello.c -o /mnt/test/hello_static_persist
+out_static="$(/mnt/test/hello_static_persist)"
 echo "$out_static"
 echo "$out_static" | grep -q '^TCC-HELLO-DYN-OK pid=[0-9][0-9]* calc=42$'
 echo "TCC-HELLO-STATIC-OK"
@@ -286,6 +286,15 @@ def find_ovmf(override: str | None) -> Path:
     raise RuntimeError("OVMF firmware not found (set OVMF_PATH or --ovmf)")
 
 
+REQUIRED_HOST_TOOLS = ("readelf", "mkfs.ext3", "debugfs", "dd", "e2fsck", "qemu-system-x86_64")
+
+
+def check_host_tools(tools: tuple[str, ...] = REQUIRED_HOST_TOOLS) -> None:
+    for tool in tools:
+        if not shutil.which(tool):
+            raise RuntimeError(f"{tool} not found in PATH")
+
+
 def read_elf_interp(binary: Path) -> str:
     hdr = subprocess.check_output(["readelf", "-h", str(binary)], text=True)
     if not re.search(r"Type:\s+DYN\b", hdr):
@@ -295,6 +304,53 @@ def read_elf_interp(binary: Path) -> str:
     if not m:
         raise RuntimeError(f"{binary} has no PT_INTERP dynamic linker")
     return m.group(1).strip()
+
+
+def inspect_elf_link_mode(binary: Path) -> tuple[str | None, list[str]]:
+    phdrs = subprocess.check_output(["readelf", "-l", str(binary)], text=True)
+    m = re.search(r"Requesting program interpreter:\s*([^\]]+)\]", phdrs)
+    interp = m.group(1).strip() if m else None
+    dyn = subprocess.check_output(["readelf", "-d", str(binary)], text=True)
+    needed = re.findall(r"\(NEEDED\)\s+Shared library:\s*\[([^\]]+)\]", dyn)
+    return interp, needed
+
+
+def verify_guest_elf_link_modes(disk_path: Path, scratch_dir: Path) -> None:
+    dyn_out = scratch_dir / "guest_hello_persist.elf"
+    static_out = scratch_dir / "guest_hello_static_persist.elf"
+    try:
+        for img_path, host_out in (
+            ("/test/hello_persist", dyn_out),
+            ("/test/hello_static_persist", static_out),
+        ):
+            res = subprocess.run(
+                ["debugfs", "-R", f"dump {img_path} {host_out}", str(disk_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0 or not host_out.is_file() or host_out.stat().st_size == 0:
+                raise RuntimeError(f"failed to extract {img_path} from Ext3 image: {res.stderr.strip()}")
+
+        dyn_interp, dyn_needed = inspect_elf_link_mode(dyn_out)
+        if not dyn_interp or "ld-musl" not in dyn_interp:
+            raise RuntimeError(
+                f"guest dynamic hello expected musl PT_INTERP, observed {dyn_interp!r}"
+            )
+        if not any("libc" in lib or "ld-musl" in lib for lib in dyn_needed):
+            raise RuntimeError(
+                f"guest dynamic hello expected DT_NEEDED for libc/ld-musl, observed {dyn_needed!r}"
+            )
+
+        static_interp, static_needed = inspect_elf_link_mode(static_out)
+        if static_interp is not None or static_needed:
+            raise RuntimeError(
+                f"guest static hello must have no PT_INTERP/DT_NEEDED, observed "
+                f"interp={static_interp!r} needed={static_needed!r}"
+            )
+    finally:
+        dyn_out.unlink(missing_ok=True)
+        static_out.unlink(missing_ok=True)
 
 
 def resolve_musl_sysroot() -> tuple[Path, Path, Path]:
@@ -654,10 +710,10 @@ def run_boot1(
             pos = sess.wait_for(PROMPT, 15, start_pos=pos)
             sess.send(b"echo 'int main(){puts(\"TCC-INTERACTIVE-OK\");}' >> /tmp/i.c\n")
             pos = sess.wait_for(PROMPT, 15, start_pos=pos)
-            sess.send(b"tcc /tmp/i.c -o /tmp/i && /tmp/i\n")
+            sess.send(b"tcc /tmp/i.c -o /tmp/i && /tmp/i || exit $?\n")
             pos = sess.wait_for("TCC-INTERACTIVE-OK", 20, start_pos=pos)
             pos = sess.wait_for(PROMPT, 15, start_pos=pos)
-            sess.send(b"touch /mnt/test/boot2.flag && sync\n")
+            sess.send(b"touch /mnt/test/boot2.flag && sync || exit $?\n")
             pos = sess.wait_for(PROMPT, 15, start_pos=pos)
             sess.send(b"echo TCC-INTERACTIVE-DONE && exit 0\n")
             pos = sess.wait_for("TCC-INTERACTIVE-DONE", 15, start_pos=pos)
@@ -713,6 +769,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        check_host_tools()
         ovmf = find_ovmf(args.ovmf)
         if not (args.esp / "kernel.elf").is_file():
             raise RuntimeError(f"missing BusyBox gate kernel image: {args.esp / 'kernel.elf'}")
@@ -754,6 +811,7 @@ def main() -> int:
             args.esp.resolve(), disk_path, ovmf, args.cpus, args.mem, args.accel, args.timeout, run_dir
         )
         verify_ext3_clean(disk_path, run_dir, "boot1")
+        verify_guest_elf_link_modes(disk_path, run_dir)
         boot2_log = run_boot2(
             args.esp.resolve(), disk_path, ovmf, args.cpus, args.mem, args.accel, args.timeout, run_dir
         )

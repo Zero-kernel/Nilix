@@ -27,6 +27,7 @@ LAUNCHERS = {
     'scripts/gates/conformance/busybox_gate.py': 1,
     'scripts/gates/conformance/conformance_gate.py': 1,
     'scripts/gates/conformance/dynamic_gate.py': 1,
+    'scripts/gates/conformance/tcc_gate.py': 1,
     'scripts/gates/performance/perf_regression_test.sh': 1,
     'scripts/gates/qemu/fuzz_runner_test.sh': 1,
     'scripts/gates/qemu/iommu_device_probe.py': 1,
