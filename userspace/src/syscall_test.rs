@@ -406,6 +406,8 @@ pub extern "C" fn _start() -> ! {
     test_n2_7_devices_proc_mounts_and_sysinfo_syscalls(&mut results);
     // N2.3: dirfd/*at family, fchdir, truncate, setattr/chmod/chown/utimensat, hard links, statx, statfs, FIFOs.
     test_n2_3_vfs_at_setattr_statfs_and_fifo(&mut results);
+    // N3.2a: MAP_FIXED replacement (PROT_NONE hole-punch + VMA split), madvise(MADV_DONTNEED), mlock/mlockall.
+    test_n3_2a_map_fixed_madvise_mlock(&mut results);
 
     // Print summary
     println("");
@@ -3837,7 +3839,7 @@ const PLACEMENT_SHARED_WORD: u64 = 0x5245_5333_5348_5244;
 
 fn test_mmap_placement_contract(results: &mut TestResult) {
     print("Testing the mmap placement contract... ");
-    let name = "mmap: an unusable hint is placed elsewhere, MAP_FIXED_NOREPLACE maps exactly or refuses without replacing, MAP_FIXED stays rejected";
+    let name = "mmap: an unusable hint is placed elsewhere, MAP_FIXED_NOREPLACE maps exactly or refuses without replacing, MAP_FIXED replaces safely";
     match unsafe { mmap_placement_contract() } {
         Ok(()) => results.pass(name),
         Err(reason) => {
@@ -4045,24 +4047,243 @@ unsafe fn placement_free_ranges() -> Result<(), &'static str> {
     )?;
 
     let fixed = PLACEMENT_BASE + 0x20_0000;
-    for flags in [
-        private | MAP_FIXED,
-        private | MAP_FIXED | MAP_FIXED_NOREPLACE,
-    ] {
-        let got = mmap_raw(fixed, PAGE, flags);
-        if err_of(got) != EOPNOTSUPP {
-            if got >= 0 {
-                munmap(got as usize, PAGE);
-            }
-            return Err("MAP_FIXED was not EOPNOTSUPP");
+    // Combining MAP_FIXED | MAP_FIXED_NOREPLACE remains fail-closed (EOPNOTSUPP).
+    let combined = mmap_raw(fixed, PAGE, private | MAP_FIXED | MAP_FIXED_NOREPLACE);
+    if err_of(combined) != EOPNOTSUPP {
+        if combined >= 0 {
+            munmap(combined as usize, PAGE);
         }
+        return Err("MAP_FIXED | MAP_FIXED_NOREPLACE was not EOPNOTSUPP");
     }
-    // Nothing was mapped: the exact request for the same page succeeds.
-    if mmap_raw(fixed, PAGE, private | MAP_FIXED_NOREPLACE) != fixed as i64 {
-        return Err("MAP_FIXED left something behind");
+    // MAP_FIXED on a free page maps at exact `fixed` and is usable.
+    if mmap_raw(fixed, PAGE, private | MAP_FIXED) != fixed as i64 {
+        return Err("MAP_FIXED at a free address failed");
+    }
+    core::ptr::write_volatile(fixed as *mut u64, 0x1122_3344_5566_7788);
+    // MAP_FIXED over the same page replaces it with a fresh zero-filled frame.
+    if mmap_raw(fixed, PAGE, private | MAP_FIXED) != fixed as i64 {
+        munmap(fixed, PAGE);
+        return Err("MAP_FIXED replacement failed");
+    }
+    if core::ptr::read_volatile(fixed as *const u64) != 0 {
+        munmap(fixed, PAGE);
+        return Err("MAP_FIXED replacement did not yield a fresh zeroed page");
     }
     if munmap(fixed, PAGE) != 0 {
         return Err("munmap after the MAP_FIXED checks");
+    }
+    Ok(())
+}
+
+/// N3.2a: Ring-3 oracle for `MAP_FIXED` (`PROT_NONE` hole-punching + materialized
+/// VMA split/replacement + stack/ELF protection), `madvise(MADV_DONTNEED)`, and
+/// `mlock`/`munlock`/`mlockall`/`munlockall` (including POSIX fork non-inheritance).
+fn test_n3_2a_map_fixed_madvise_mlock(results: &mut TestResult) {
+    print("Testing N3.2a MAP_FIXED, madvise, and mlock/mlockall... ");
+    let name = "N3.2a MAP_FIXED replacement, madvise(MADV_DONTNEED), and mlock/mlockall";
+    match unsafe { n3_2a_map_fixed_madvise_mlock_inner() } {
+        Ok(()) => results.pass(name),
+        Err(reason) => {
+            print("  N3.2a leg: ");
+            println(reason);
+            results.fail(name);
+        }
+    }
+}
+
+unsafe fn n3_2a_map_fixed_madvise_mlock_inner() -> Result<(), &'static str> {
+    const SYS_MADVISE: u64 = 28;
+    const SYS_MLOCK: u64 = 149;
+    const SYS_MUNLOCK: u64 = 150;
+    const SYS_MLOCKALL: u64 = 151;
+    const SYS_MUNLOCKALL: u64 = 152;
+    const MADV_NORMAL: u64 = 0;
+    const MADV_WILLNEED: u64 = 3;
+    const MADV_DONTNEED: u64 = 4;
+    const MADV_FREE: u64 = 8;
+    const MCL_CURRENT: u64 = 1;
+    const MCL_FUTURE: u64 = 2;
+
+    let private = MAP_PRIVATE | MAP_ANONYMOUS;
+    let base = PLACEMENT_BASE + 0x40_0000;
+
+    // 1) Dynamic-linker pattern: 4-page PROT_NONE reservation, then MAP_FIXED
+    //    into middle 2 pages with RW (splits into [left PROT_NONE, mid RW, right PROT_NONE]).
+    let resv = syscall6(
+        SYS_MMAP,
+        base as u64,
+        (4 * PAGE) as u64,
+        PROT_NONE,
+        private | MAP_FIXED_NOREPLACE,
+        u64::MAX,
+        0,
+    ) as i64;
+    if resv != base as i64 {
+        return Err("PROT_NONE reservation failed");
+    }
+    let mid = base + PAGE;
+    let mid_got = mmap_raw(mid, 2 * PAGE, private | MAP_FIXED);
+    if mid_got != mid as i64 {
+        let _ = munmap(base, 4 * PAGE);
+        return Err("MAP_FIXED hole-punch inside PROT_NONE failed");
+    }
+    core::ptr::write_volatile(mid as *mut u64, 0xCAFE_BABE_1234_5678);
+    core::ptr::write_volatile((mid + PAGE) as *mut u64, 0x0BAD_F00D_8765_4321);
+    if core::ptr::read_volatile(mid as *const u64) != 0xCAFE_BABE_1234_5678
+        || core::ptr::read_volatile((mid + PAGE) as *const u64) != 0x0BAD_F00D_8765_4321
+    {
+        return Err("MAP_FIXED hole-punched RW pages did not retain data");
+    }
+    // Unmap left PROT_NONE, middle RW, and right PROT_NONE cleanly.
+    if munmap(base, PAGE) != 0 || munmap(mid, 2 * PAGE) != 0 || munmap(base + 3 * PAGE, PAGE) != 0 {
+        return Err("munmap of split PROT_NONE/RW VMAs failed");
+    }
+
+    // 2) Materialized VMA split + replacement: map 3 RW pages, dirty all 3,
+    //    MAP_FIXED-replace page 1 -> page 1 becomes zeroed while pages 0 & 2 keep data.
+    let tri = PLACEMENT_BASE + 0x50_0000;
+    if mmap_raw(tri, 3 * PAGE, private | MAP_FIXED_NOREPLACE) != tri as i64 {
+        return Err("3-page RW mmap failed");
+    }
+    core::ptr::write_volatile(tri as *mut u64, 0xAAAA_1111);
+    core::ptr::write_volatile((tri + PAGE) as *mut u64, 0xBBBB_2222);
+    core::ptr::write_volatile((tri + 2 * PAGE) as *mut u64, 0xCCCC_3333);
+    if mmap_raw(tri + PAGE, PAGE, private | MAP_FIXED) != (tri + PAGE) as i64 {
+        return Err("MAP_FIXED middle-page replacement failed");
+    }
+    if core::ptr::read_volatile(tri as *const u64) != 0xAAAA_1111
+        || core::ptr::read_volatile((tri + PAGE) as *const u64) != 0
+        || core::ptr::read_volatile((tri + 2 * PAGE) as *const u64) != 0xCCCC_3333
+    {
+        return Err("MAP_FIXED split replacement corrupted neighbor or failed to zero middle");
+    }
+    // MAP_FIXED over below-min / unaligned / past-top must fail closed.
+    if err_of(mmap_raw(0, PAGE, private | MAP_FIXED)) != EPERM {
+        return Err("MAP_FIXED at 0 was not EPERM");
+    }
+    if err_of(mmap_raw(tri + 0x123, PAGE, private | MAP_FIXED)) != EINVAL {
+        return Err("unaligned MAP_FIXED was not EINVAL");
+    }
+    if err_of(mmap_raw(
+        PLACEMENT_USER_TOP - PAGE,
+        2 * PAGE,
+        private | MAP_FIXED,
+    )) != ENOMEM
+    {
+        return Err("past-top MAP_FIXED was not ENOMEM");
+    }
+    if munmap(tri, PAGE) != 0 || munmap(tri + PAGE, PAGE) != 0 || munmap(tri + 2 * PAGE, PAGE) != 0
+    {
+        return Err("munmap of 3-way split VMA failed");
+    }
+
+    // 3) madvise(MADV_DONTNEED) zeroes discarded sub-range while keeping neighbors.
+    let adv = PLACEMENT_BASE + 0x60_0000;
+    if mmap_raw(adv, 3 * PAGE, private | MAP_FIXED_NOREPLACE) != adv as i64 {
+        return Err("madvise test mmap failed");
+    }
+    core::ptr::write_volatile(adv as *mut u64, 0x1111_AAAA);
+    core::ptr::write_volatile((adv + PAGE) as *mut u64, 0x2222_BBBB);
+    core::ptr::write_volatile((adv + 2 * PAGE) as *mut u64, 0x3333_CCCC);
+
+    if syscall3(SYS_MADVISE, adv as u64, (3 * PAGE) as u64, MADV_NORMAL) != 0
+        || syscall3(SYS_MADVISE, adv as u64, (3 * PAGE) as u64, MADV_WILLNEED) != 0
+    {
+        return Err("madvise(NORMAL/WILLNEED) failed");
+    }
+    if err_of(syscall3(SYS_MADVISE, adv as u64, PAGE as u64, 99) as i64) != EINVAL {
+        return Err("invalid madvise advice was not EINVAL");
+    }
+    if err_of(syscall3(
+        SYS_MADVISE,
+        (adv + 4 * PAGE) as u64,
+        PAGE as u64,
+        MADV_DONTNEED,
+    ) as i64)
+        != ENOMEM
+    {
+        return Err("madvise on unmapped range was not ENOMEM");
+    }
+    if syscall3(SYS_MADVISE, (adv + PAGE) as u64, PAGE as u64, MADV_DONTNEED) != 0 {
+        return Err("madvise(MADV_DONTNEED) failed");
+    }
+    if core::ptr::read_volatile(adv as *const u64) != 0x1111_AAAA
+        || core::ptr::read_volatile((adv + PAGE) as *const u64) != 0
+        || core::ptr::read_volatile((adv + 2 * PAGE) as *const u64) != 0x3333_CCCC
+    {
+        return Err("madvise(MADV_DONTNEED) did not zero target page or perturbed neighbors");
+    }
+
+    // 4) mlock/munlock + madvise EINVAL on locked pages + mlockall/munlockall + fork non-inheritance.
+    core::ptr::write_volatile((adv + PAGE) as *mut u64, 0x5555_6666);
+    if syscall2(SYS_MLOCK, (adv + PAGE) as u64, PAGE as u64) != 0 {
+        return Err("mlock failed");
+    }
+    if err_of(syscall3(SYS_MADVISE, (adv + PAGE) as u64, PAGE as u64, MADV_DONTNEED) as i64)
+        != EINVAL
+        || err_of(syscall3(SYS_MADVISE, (adv + PAGE) as u64, PAGE as u64, MADV_FREE) as i64)
+            != EINVAL
+    {
+        return Err("madvise(DONTNEED/FREE) on mlocked page was not EINVAL");
+    }
+    // POSIX mlock(2): child created via fork() does NOT inherit memory locks.
+    let child = sys_fork();
+    if is_error(child) {
+        return Err("fork during mlock test failed");
+    }
+    if child == 0 {
+        let rc = syscall3(SYS_MADVISE, (adv + PAGE) as u64, PAGE as u64, MADV_DONTNEED);
+        let z = core::ptr::read_volatile((adv + PAGE) as *const u64);
+        let code = if rc == 0 && z == 0 { 0 } else { 1 };
+        raw_exit(SYS_EXIT, code);
+    }
+    if reap_pid(child) != Some(0) {
+        return Err("fork child unexpectedly inherited mlock");
+    }
+    // Parent still sees original locked word intact.
+    if core::ptr::read_volatile((adv + PAGE) as *const u64) != 0x5555_6666 {
+        return Err("parent mlocked page was perturbed by child");
+    }
+    if syscall2(SYS_MUNLOCK, (adv + PAGE) as u64, PAGE as u64) != 0 {
+        return Err("munlock failed");
+    }
+    if syscall3(SYS_MADVISE, (adv + PAGE) as u64, PAGE as u64, MADV_DONTNEED) != 0
+        || core::ptr::read_volatile((adv + PAGE) as *const u64) != 0
+    {
+        return Err("madvise(MADV_DONTNEED) after munlock failed");
+    }
+
+    // mlockall(MCL_CURRENT | MCL_FUTURE) locks newly mapped pages too; munlockall clears all.
+    if err_of(syscall1(SYS_MLOCKALL, 0) as i64) != EINVAL {
+        return Err("mlockall(0) was not EINVAL");
+    }
+    if syscall1(SYS_MLOCKALL, MCL_CURRENT | MCL_FUTURE) != 0 {
+        return Err("mlockall(MCL_CURRENT|MCL_FUTURE) failed");
+    }
+    let fut = PLACEMENT_BASE + 0x70_0000;
+    if mmap_raw(fut, PAGE, private | MAP_FIXED_NOREPLACE) != fut as i64 {
+        let _ = syscall0(SYS_MUNLOCKALL);
+        return Err("mmap under MCL_FUTURE failed");
+    }
+    if err_of(syscall3(SYS_MADVISE, fut as u64, PAGE as u64, MADV_DONTNEED) as i64) != EINVAL {
+        let _ = syscall0(SYS_MUNLOCKALL);
+        let _ = munmap(fut, PAGE);
+        return Err("new mmap under MCL_FUTURE was not mlocked");
+    }
+    if syscall0(SYS_MUNLOCKALL) != 0 {
+        return Err("munlockall failed");
+    }
+    if syscall3(SYS_MADVISE, fut as u64, PAGE as u64, MADV_DONTNEED) != 0 {
+        let _ = munmap(fut, PAGE);
+        return Err("madvise(MADV_DONTNEED) after munlockall failed");
+    }
+
+    if munmap(fut, PAGE) != 0
+        || munmap(adv, PAGE) != 0
+        || munmap(adv + PAGE, PAGE) != 0
+        || munmap(adv + 2 * PAGE, PAGE) != 0
+    {
+        return Err("final N3.2a munmap cleanup failed");
     }
     Ok(())
 }

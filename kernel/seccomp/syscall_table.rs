@@ -277,6 +277,7 @@ define_syscall_table! {
         (23,  SYS_SELECT,             Select,            "select",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
         (24,  SYS_SCHED_YIELD,        SchedYield,        "sched_yield",        strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
         (25,  SYS_MREMAP,             Mremap,            "mremap",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_VM),            reason: ""),
+        (28,  SYS_MADVISE,            Madvise,           "madvise",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_VM),            reason: ""),
         (32,  SYS_DUP,                Dup,               "dup",                strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (33,  SYS_DUP2,               Dup2,              "dup2",               strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (35,  SYS_NANOSLEEP,          Nanosleep,         "nanosleep",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -377,6 +378,11 @@ define_syscall_table! {
         // Process scheduling priority (N2.7)
         (140, SYS_GETPRIORITY,        Getpriority,       "getpriority",        strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (141, SYS_SETPRIORITY,        Setpriority,       "setpriority",        strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        // Memory locking (N3.2a)
+        (149, SYS_MLOCK,              Mlock,             "mlock",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (150, SYS_MUNLOCK,            Munlock,           "munlock",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (151, SYS_MLOCKALL,           Mlockall,          "mlockall",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (152, SYS_MUNLOCKALL,         Munlockall,        "munlockall",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // Root/prctl/arch/rlimit/sync
         (155, SYS_PIVOT_ROOT,         PivotRoot,         "pivot_root",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (157, SYS_PRCTL,              Prctl,             "prctl",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),

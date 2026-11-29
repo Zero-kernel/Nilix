@@ -994,6 +994,9 @@ fn fork_prepare_child_state(
             next_mmap_addr: parent_mm.next_mmap_addr,
             vm_charged_bytes: parent_mm.vm_charged_bytes,
             lazy_anon_resident_bytes: parent_mm.lazy_anon_resident_bytes,
+            // POSIX mlock(2): memory locks are not inherited across fork().
+            locked_vm_bytes: 0,
+            mlockall_flags: 0,
             elf_charged_bytes: parent_mm.elf_charged_bytes,
             // J2-9 FIX: inherit the page-table-frame kmem charge. The child
             // builds its OWN page tables (so the value, like elf, is a copy of

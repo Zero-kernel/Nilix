@@ -1119,6 +1119,8 @@ pub(super) fn exec_from_bytes(
             // were fully uncharged above; new ELF image starts with a clean slate.
             mm.vm_charged_bytes = 0;
             mm.lazy_anon_resident_bytes = 0;
+            mm.locked_vm_bytes = 0;
+            mm.mlockall_flags = 0;
             mm.brk_pending_growth = 0; // R144-1 FIX: Clear pending brk growth on exec
                                        // R165-1 FIX: clear any brk reservation on exec image replacement.
                                        // exec already rejects multithreaded/shared-VM callers, so no sibling

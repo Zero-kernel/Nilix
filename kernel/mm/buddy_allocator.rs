@@ -2863,6 +2863,17 @@ impl PcpBuddyPool {
         total_free >= required
     }
 
+    /// Integer-only `(free_pages, total_pages)` snapshot (including PCP cached pages)
+    /// without running `calculate_fragmentation()` floating-point math.
+    fn free_and_total_pages_with_pcp(&self) -> Option<(usize, usize)> {
+        let guard = self.buddy.lock();
+        let (free_pages, total_pages) = guard.free_and_total_pages()?;
+        let total_free = free_pages
+            .saturating_add(self.total_cached_pages())
+            .min(total_pages);
+        Some((total_free, total_pages))
+    }
+
     fn pcp_stats(&self) -> PcpStats {
         let mut hits = 0u64;
         let mut frees_cached = 0u64;
@@ -3509,6 +3520,11 @@ pub fn get_allocator_stats() -> Option<AllocatorStats> {
 /// (skips fragmentation float math and 64-CPU PCP scans in the common case).
 pub fn has_at_least_free_pages(required: usize) -> bool {
     GLOBAL_BUDDY.has_at_least_free_pages(required)
+}
+
+/// Integer-only `(free_pages, total_pages)` snapshot including PCP cached pages.
+pub fn free_and_total_pages() -> Option<(usize, usize)> {
+    GLOBAL_BUDDY.free_and_total_pages_with_pcp()
 }
 
 // 测试代码已移除（no_std环境不支持标准测试框架）

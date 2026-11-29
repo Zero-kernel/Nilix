@@ -1531,6 +1531,14 @@ pub struct MmState {
     /// than untouched virtual reservations.
     pub lazy_anon_resident_bytes: u64,
 
+    /// N3.2a: Total bytes of VMAs currently pinned with `mlock()`/`mlockall()`.
+    /// Cleared in children on `fork()` (POSIX non-inheritance) and reset on `exec()`.
+    pub locked_vm_bytes: u64,
+
+    /// N3.2a: Active `mlockall()` flags (`MCL_CURRENT` / `MCL_FUTURE` / `MCL_ONFAULT`).
+    /// Cleared on `munlockall()`, `fork()`, and `exec()`.
+    pub mlockall_flags: u32,
+
     /// Cgroup memory bytes charged by the ELF loader for PT_LOAD segments
     /// and the initial user stack. Uncharged on last-exit or subsequent exec.
     pub elf_charged_bytes: u64,
@@ -1720,6 +1728,8 @@ impl MmState {
             next_mmap_addr,
             vm_charged_bytes: 0,
             lazy_anon_resident_bytes: 0,
+            locked_vm_bytes: 0,
+            mlockall_flags: 0,
             elf_charged_bytes: 0,
             pt_charged_bytes: 0,
             // R171-CG1x0 FIX (M2-1 SLICE-0): fresh AS — empty ledger, no inherited
@@ -2053,6 +2063,8 @@ pub const RLIMIT_NLIMITS: usize = 16;
 // Linux x86-64 resource indices (the ones referenced by name; the array spans 0..16).
 pub const RLIMIT_STACK: usize = 3;
 pub const RLIMIT_NOFILE: usize = 7;
+pub const RLIMIT_MEMLOCK: usize = 8;
+pub const RLIMIT_AS: usize = 9;
 
 /// Default resource limits for a freshly-created process.
 ///
@@ -9300,6 +9312,7 @@ pub fn set_current_pid(pid: Option<ProcessId>) {
 pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SETPCAP: u32 = 8;
+pub const CAP_IPC_LOCK: u32 = 14;
 pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_LAST_CAP: u32 = 40;
 pub const CAP_VALID_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
@@ -15367,6 +15380,8 @@ fn free_process_resources(
         mm.pt_charged_frames.clear();
         mm.shared_fault_pt_frames.clear();
         mm.lazy_anon_resident_bytes = 0;
+        mm.locked_vm_bytes = 0;
+        mm.mlockall_flags = 0;
         mm.pt_inherited_bytes = 0;
         mm.pt_ledger_authoritative = true;
     } else if (keep_address_space || mm_shared) && proc.memory_space != 0 {
