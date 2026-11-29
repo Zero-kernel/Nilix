@@ -1599,6 +1599,14 @@ impl NsByteBudget {
     }
 
     fn try_charge(&self, bytes: usize) -> Result<(), NsBudgetError> {
+        self.try_charge_with_limit(bytes, self.limit_bytes)
+    }
+
+    pub(super) fn try_charge_with_limit(
+        &self,
+        bytes: usize,
+        limit_bytes: usize,
+    ) -> Result<(), NsBudgetError> {
         // Closed check FIRST — before the zero-byte fast path — so teardown
         // observability can rely on a closed budget admitting NOTHING new.
         if self.closed.load(Ordering::Acquire) {
@@ -1609,7 +1617,7 @@ impl NsByteBudget {
             return Ok(());
         }
         let bytes_u64 = bytes as u64;
-        let limit = self.limit_bytes as u64;
+        let limit = limit_bytes as u64;
         let mut current = self.used_bytes.load(Ordering::Acquire);
         loop {
             let next = match current.checked_add(bytes_u64) {

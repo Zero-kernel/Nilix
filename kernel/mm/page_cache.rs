@@ -691,22 +691,37 @@ impl GlobalPageCache {
     /// Reserve capacity, reclaiming a clean unpinned page before refusing an
     /// admission at the hard cap. No current-total-free observation is used as
     /// a reservation: `allocated_slots` is the concurrency-safe authority.
+    ///
+    /// N3.7: Retry across transient SMP contention where another CPU claims the
+    /// slot freed by `shrink(1)` before our `try_hold_slot()` CAS runs.
     fn reserve_admission(&self, _charge: &CacheCharge) -> Option<CacheAdmission<'_>> {
+        const MAX_RECLAIM_ROUNDS: usize = 32;
+        for _ in 0..MAX_RECLAIM_ROUNDS {
+            if self.try_hold_slot() {
+                return Some(CacheAdmission {
+                    cache: self,
+                    committed: false,
+                });
+            }
+            if self.shrink(1) == 0 {
+                // Re-check once in case a concurrent release freed a slot.
+                if self.try_hold_slot() {
+                    return Some(CacheAdmission {
+                        cache: self,
+                        committed: false,
+                    });
+                }
+                return None;
+            }
+        }
         if self.try_hold_slot() {
-            return Some(CacheAdmission {
+            Some(CacheAdmission {
                 cache: self,
                 committed: false,
-            });
+            })
+        } else {
+            None
         }
-
-        if self.shrink(1) == 0 || !self.try_hold_slot() {
-            return None;
-        }
-
-        Some(CacheAdmission {
-            cache: self,
-            committed: false,
-        })
     }
 
     fn release_slot(&self) {

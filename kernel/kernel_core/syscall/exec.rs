@@ -1663,6 +1663,48 @@ pub(super) fn reconstruct_argv(
 /// (bin_hash, inside `exec_from_bytes`) + the unbypassable EBUSY multithread / CLONE_VM
 /// share-count gates. A future W^X-anonymous-exec / no-anon-exec LSM policy MUST key off
 /// that existing content hook, NOT a fabricated file check.
+/// N3.7: Acquire the global `TransientPeakGuard` cooperatively when another
+/// live `execve()` holds it (e.g. concurrent shell pipeline stages loading a
+/// 1 MiB dynamic linker), while failing closed immediately with `ENOMEM` on
+/// genuine heap exhaustion (`transient_peak_holders() == 0`).
+fn acquire_exec_peak_blocking(
+    pid: crate::process::ProcessId,
+) -> Result<mm::TransientPeakGuard, SyscallError> {
+    const MAX_WAIT_YIELDS: u32 = 500_000;
+    let mut yields = 0u32;
+    loop {
+        match mm::TransientPeakGuard::try_acquire_detailed() {
+            Ok(guard) => return Ok(guard),
+            Err(
+                mm::HeapAdmissionError::ClassLimit
+                | mm::HeapAdmissionError::UidClassLimit
+                | mm::HeapAdmissionError::OwnerClassLimit,
+            ) => {
+                // Contended with another live execve() holding the Exec class slot.
+            }
+            Err(_) => {
+                // Only wait on total-budget refusal (GlobalLimit/UidLimit) if
+                // another live execve() is currently holding the 1 MiB peak.
+                let exec_snap = mm::heap_class_snapshot(mm::HeapClass::Exec);
+                let exec_busy = mm::transient_peak_holders() > 0
+                    || exec_snap.reserved_bytes > 0
+                    || exec_snap.committed_bytes > 0;
+                if !exec_busy {
+                    return Err(SyscallError::ENOMEM);
+                }
+            }
+        }
+        if crate::signal::has_pending_signals(pid) {
+            return Err(SyscallError::EINTR);
+        }
+        yields = yields.saturating_add(1);
+        if yields > MAX_WAIT_YIELDS {
+            return Err(SyscallError::ENOMEM);
+        }
+        super::yield_with_deferred_work();
+    }
+}
+
 pub(super) fn sys_spawn_image(
     image: *const u8,
     image_len: usize,
@@ -1685,9 +1727,9 @@ pub(super) fn sys_spawn_image(
         );
         return Err(SyscallError::E2BIG);
     }
-    // P2-A: single-holder transient-peak admission — concurrent exec staging
-    // must not stack concurrent large exec transactions.
-    let peak = mm::TransientPeakGuard::try_acquire().map_err(|_| SyscallError::ENOMEM)?;
+    // P2-A / N3.7: single-holder transient-peak admission — serialize concurrent
+    // exec transactions cooperatively instead of failing pipelines with ENOMEM.
+    let peak = acquire_exec_peak_blocking(pid)?;
     // N2.1: stage directly into frame-backed ExecImage above 64 KiB so images
     // up to 16 MiB never exhaust the 2 MiB kernel heap.
     let elf_data = crate::elf_loader::ExecImage::try_from_reader(
@@ -1755,7 +1797,7 @@ pub(super) fn sys_execve(
         return Err(SyscallError::EFAULT);
     }
     validate_user_ptr(pathname, 1)?;
-    let peak = mm::TransientPeakGuard::try_acquire().map_err(|_| SyscallError::ENOMEM)?;
+    let peak = acquire_exec_peak_blocking(pid)?;
 
     // FRONT-HALF user copy — runs EXACTLY ONCE; after this, kernel buffers only.
     let path_bytes = copy_user_cstring(pathname)?; // NULL ptr => EFAULT

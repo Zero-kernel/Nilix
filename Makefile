@@ -1,4 +1,4 @@
-.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox busybox-gate test-perf test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
+.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox busybox-gate dynamic-gate test-perf test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
 
 OVMF_PATH = $(shell \
 	if [ -f /usr/share/qemu/OVMF.fd ]; then \
@@ -376,6 +376,21 @@ busybox-gate: build-busybox
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/busybox_gate.py \
 		--esp "$(BUSYBOX_ESP)" \
 		--busybox target/conformance/build/busybox/busybox
+
+# N3.7 (#67): dynamic musl BusyBox + unmodified host glibc coreutils boot gate.
+DYNAMIC_GATE_ACCEL ?= tcg
+DYNAMIC_GATE_CPUS ?= 2
+DYNAMIC_GATE_MEM ?= 512M
+dynamic-gate: build-busybox
+	@echo "=== Building pinned dynamic musl ET_DYN BusyBox ==="
+	bash scripts/conformance/build_dynamic_busybox.sh target/conformance
+	@echo "=== Running N3.7 dynamic BusyBox + unmodified glibc coreutils gate ==="
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/dynamic_gate.py \
+		--esp "$(BUSYBOX_ESP)" \
+		--busybox target/conformance/build/busybox-dyn/busybox \
+		--cpus "$(DYNAMIC_GATE_CPUS)" \
+		--mem "$(DYNAMIC_GATE_MEM)" \
+		--accel "$(DYNAMIC_GATE_ACCEL)"
 
 # Compatibility alias for the deterministic KCOV guest executor build.
 build-fuzz-runner: build-kcov

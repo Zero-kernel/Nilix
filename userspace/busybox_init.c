@@ -123,6 +123,26 @@ static void populate_bin_symlinks(void) {
 int main(void) {
     (void)mkdir("/tmp", 0755);
 
+    /* N3.7: Expose staged dynamic linkers & shared libraries at standard
+     * Linux FHS paths (/lib, /lib64, /usr/lib, /usr/lib64) when present on
+     * the test disk so unmodified dynamic BusyBox and glibc coreutils resolve
+     * PT_INTERP and DT_NEEDED without binary patching. */
+    if (access("/mnt/test/lib", F_OK) == 0) {
+        (void)symlink("/mnt/test/lib", "/lib");
+    }
+    if (access("/mnt/test/lib64", F_OK) == 0) {
+        (void)symlink("/mnt/test/lib64", "/lib64");
+    }
+    if (access("/mnt/test/lib", F_OK) == 0 || access("/mnt/test/lib64", F_OK) == 0) {
+        (void)mkdir("/usr", 0755);
+        if (access("/mnt/test/lib", F_OK) == 0) {
+            (void)symlink("/mnt/test/lib", "/usr/lib");
+        }
+        if (access("/mnt/test/lib64", F_OK) == 0) {
+            (void)symlink("/mnt/test/lib64", "/usr/lib64");
+        }
+    }
+
     if (access(BUSYBOX_PATH, X_OK) != 0) {
         char msg[160];
         snprintf(msg, sizeof(msg), "BB-ERROR missing %s errno=%d", BUSYBOX_PATH, errno);

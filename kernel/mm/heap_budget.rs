@@ -278,6 +278,11 @@ pub const fn transient_peak_bytes() -> usize {
 /// sum fits. The counter is observability and an underflow tripwire, not the
 /// admission decision.
 static TRANSIENT_PEAK_HOLDERS: AtomicUsize = AtomicUsize::new(0);
+/// N3.7: Short syscall-context lock serializing `TransientPeakGuard` acquire/drop
+/// transitions so concurrent `execve()` callers never observe a half-acquired
+/// `budget.total` charge while `TRANSIENT_PEAK_HOLDERS == 0` (which would
+/// misreport contention as `UidLimit` / spurious `ENOMEM`).
+static TRANSIENT_PEAK_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 /// RAII guard for the complete exec-transaction peak.
 #[must_use = "dropping TransientPeakGuard releases the peak slot"]
@@ -288,34 +293,43 @@ pub struct TransientPeakGuard {
 impl TransientPeakGuard {
     /// Try to admit one complete exec transaction before any user staging.
     pub fn try_acquire() -> Result<Self, ()> {
-        Self::try_acquire_bytes(TRANSIENT_PEAK_BYTES)
+        Self::try_acquire_bytes_detailed(TRANSIENT_PEAK_BYTES).map_err(|_| ())
+    }
+
+    /// N3.7: Try to admit one complete exec transaction, preserving the exact
+    /// [`heap_admission::HeapAdmissionError`] so callers can distinguish
+    /// concurrent `Exec`-class contention (`ClassLimit` / `UidClassLimit` /
+    /// `OwnerClassLimit`) from genuine heap exhaustion without race windows.
+    pub fn try_acquire_detailed() -> Result<Self, heap_admission::HeapAdmissionError> {
+        Self::try_acquire_bytes_detailed(TRANSIENT_PEAK_BYTES)
     }
 
     fn try_acquire_bytes(bytes: usize) -> Result<Self, ()> {
-        let reservation =
-            heap_admission::try_reserve(heap_admission::HeapClass::Exec, bytes).map_err(|_| ())?;
-        loop {
-            let cur = TRANSIENT_PEAK_HOLDERS.load(Ordering::Acquire);
-            let next = cur.checked_add(1).ok_or(())?;
-            match TRANSIENT_PEAK_HOLDERS.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(Self {
-                        reservation: Some(reservation),
-                    })
-                }
-                Err(_) => core::hint::spin_loop(),
-            }
+        Self::try_acquire_bytes_detailed(bytes).map_err(|_| ())
+    }
+
+    fn try_acquire_bytes_detailed(
+        bytes: usize,
+    ) -> Result<Self, heap_admission::HeapAdmissionError> {
+        let _guard = TRANSIENT_PEAK_LOCK.lock();
+        if bytes >= TRANSIENT_PEAK_BYTES && TRANSIENT_PEAK_HOLDERS.load(Ordering::Acquire) > 0 {
+            return Err(heap_admission::HeapAdmissionError::ClassLimit);
         }
+        let reservation = heap_admission::try_reserve(heap_admission::HeapClass::Exec, bytes)?;
+        let cur = TRANSIENT_PEAK_HOLDERS.load(Ordering::Acquire);
+        let next = cur
+            .checked_add(1)
+            .ok_or(heap_admission::HeapAdmissionError::ArithmeticOverflow)?;
+        TRANSIENT_PEAK_HOLDERS.store(next, Ordering::Release);
+        Ok(Self {
+            reservation: Some(reservation),
+        })
     }
 }
 
 impl Drop for TransientPeakGuard {
     fn drop(&mut self) {
+        let _guard = TRANSIENT_PEAK_LOCK.lock();
         // Return admitted bytes before publishing the holder-count decrement.
         drop(self.reservation.take());
         let previous = TRANSIENT_PEAK_HOLDERS.fetch_sub(1, Ordering::AcqRel);

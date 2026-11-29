@@ -243,3 +243,48 @@ fn owner_transfer_failure_and_stale_preparation_preserve_both_owners() {
     }
     assert_eq!(snapshot(), before);
 }
+
+#[test]
+fn n3_7_exec_peak_contention_and_scaled_uid_total_budget() {
+    let _serial = TEST_LEDGER_LOCK.lock();
+    publish();
+    let before = snapshot();
+    let prev_scale = admission_scale();
+
+    // 1) TransientPeakGuard::try_acquire_detailed() deterministically classifies
+    //    concurrent exec-peak contention as ClassLimit without racing budget.total.
+    {
+        let first = crate::heap_budget::TransientPeakGuard::try_acquire_detailed()
+            .expect("first exec peak acquire");
+        assert_eq!(crate::heap_budget::transient_peak_holders(), 1);
+        assert_eq!(
+            crate::heap_budget::TransientPeakGuard::try_acquire_detailed().err(),
+            Some(HeapAdmissionError::ClassLimit),
+            "second concurrent exec peak must report ClassLimit"
+        );
+        drop(first);
+    }
+    assert_eq!(crate::heap_budget::transient_peak_holders(), 0);
+    let reacquired = crate::heap_budget::TransientPeakGuard::try_acquire_detailed()
+        .expect("exec peak re-acquire after drop");
+    drop(reacquired);
+
+    // 2) At scale >= 2 (>=512 MiB RAM), a UID holding >256 KiB of non-exec objects
+    //    (e.g. a 4-stage shell pipeline) can still admit one 1 MiB exec peak
+    //    while UID_NON_EXEC_BYTES (768 KiB) remains strictly enforced.
+    configure_for_scale(2);
+    {
+        let a = HeapOwner::try_new_for_uid(41099).unwrap();
+        let b = HeapOwner::try_new_for_uid(41099).unwrap();
+        let non_exec = try_reserve_owned(HeapClass::Pipe, 384 * 1024, Some(a.clone())).unwrap();
+        let exec_res = try_reserve_owned(
+            HeapClass::Exec,
+            crate::heap_budget::EXEC_TRANSACTION_PEAK_BYTES,
+            Some(b.clone()),
+        )
+        .expect("scaled UID total allows 384 KiB non-exec + 1 MiB exec");
+        drop((exec_res, non_exec));
+    }
+    configure_for_scale(prev_scale);
+    assert_eq!(snapshot(), before);
+}
