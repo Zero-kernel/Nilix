@@ -410,6 +410,8 @@ pub extern "C" fn _start() -> ! {
     test_n3_2a_map_fixed_madvise_mlock(&mut results);
     // N3.2b: MAP_PRIVATE file-backed mmap, tail-zeroing, CoW isolation, MAP_FIXED overlay, madvise reload, SIGBUS.
     test_n3_2b_private_file_mmap(&mut results);
+    // N3.2c: MAP_SHARED file-backed mmap, msync(2), and Page Cache coherence.
+    test_n3_2c_shared_file_mmap_and_msync(&mut results);
 
     // Print summary
     println("");
@@ -4399,12 +4401,20 @@ unsafe fn n3_2b_private_file_mmap_inner() -> Result<(), &'static str> {
         let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
         return Err("negative or unaligned file mmap offset was not EINVAL");
     }
-    if err_of(syscall6(SYS_MMAP, 0, PAGE as u64, PROT_READ, MAP_SHARED, rfd, 0) as i64)
-        != EOPNOTSUPP
+    if err_of(syscall6(
+        SYS_MMAP,
+        0,
+        PAGE as u64,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED,
+        rfd,
+        0,
+    ) as i64)
+        != EACCES
     {
         sys_close(rfd);
         let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
-        return Err("file MAP_SHARED was not EOPNOTSUPP in N3.2b");
+        return Err("writable MAP_SHARED on O_RDONLY fd was not EACCES");
     }
     let mut pipe_fds = [0i32; 2];
     if syscall2(SYS_PIPE2, pipe_fds.as_mut_ptr() as u64, 0) != 0 {
@@ -4723,6 +4733,352 @@ unsafe fn n3_2b_private_file_mmap_inner() -> Result<(), &'static str> {
     }
     if !cleanup_ok {
         return Err("final N3.2b munmap cleanup failed");
+    }
+    Ok(())
+}
+
+/// N3.2c: `MAP_SHARED` file-backed `mmap(2)`, `msync(2)`, and Page Cache coherence:
+/// - Cross-mapping & `read(2)`/`write(2)` live Page Cache coherence
+/// - `fork()` shared writability (no CoW split)
+/// - `msync(MS_SYNC/MS_ASYNC/MS_INVALIDATE)` & negative errno contracts (`EINVAL`/`ENOMEM`/`EBUSY`)
+/// - Unmap persistence without explicit `msync`
+/// - `O_RDONLY` `MAP_SHARED | PROT_READ` allowed, `mprotect(PROT_WRITE)` -> `EACCES`
+/// - `MAP_FIXED` split on `MAP_SHARED` file VMA + `SIGBUS` (135) past EOF
+fn test_n3_2c_shared_file_mmap_and_msync(results: &mut TestResult) {
+    print("Testing N3.2c MAP_SHARED file mmap, msync, and Page Cache coherence... ");
+    let name = "N3.2c MAP_SHARED file mmap, msync(2), fork visibility, and Page Cache coherence";
+    match unsafe { n3_2c_shared_file_mmap_and_msync_inner() } {
+        Ok(()) => results.pass(name),
+        Err(reason) => {
+            print("  N3.2c leg: ");
+            println(reason);
+            results.fail(name);
+        }
+    }
+}
+
+unsafe fn n3_2c_shared_file_mmap_and_msync_inner() -> Result<(), &'static str> {
+    const SYS_MSYNC: u64 = 26;
+    const SYS_MLOCK: u64 = 149;
+    const SYS_MUNLOCK: u64 = 150;
+    const MS_ASYNC: u64 = 1;
+    const MS_INVALIDATE: u64 = 2;
+    const MS_SYNC: u64 = 4;
+    const EBUSY: i32 = 16;
+    const SIGBUS_EXIT: u64 = 135;
+    const FILE_LEN: usize = PAGE + 512; // 4608 bytes: 1 full page + 512-byte partial page
+    const TEST_PATH: &[u8] = b"/n3_2c_shared_mmap_test\0";
+    const MAPS_PATH: &[u8] = b"/proc/self/maps\0";
+
+    let mut initial = [0u8; FILE_LEN];
+    for (i, b) in initial.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(13).wrapping_add(3)) & 0xff) as u8;
+    }
+
+    let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+    let rwfd = sys_open(TEST_PATH.as_ptr(), 0o1102, 0o644); // O_CREAT | O_TRUNC | O_RDWR
+    if is_error(rwfd) {
+        return Err("create /n3_2c_shared_mmap_test O_RDWR failed");
+    }
+    let mut written = 0usize;
+    while written < FILE_LEN {
+        let n = syscall3(
+            SYS_WRITE,
+            rwfd,
+            initial[written..].as_ptr() as u64,
+            (FILE_LEN - written) as u64,
+        ) as i64;
+        if n <= 0 {
+            sys_close(rwfd);
+            let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+            return Err("write initial payload failed");
+        }
+        written += n as usize;
+    }
+
+    let rofd = sys_open(TEST_PATH.as_ptr(), 0, 0); // O_RDONLY
+    if is_error(rofd) {
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("open O_RDONLY handle failed");
+    }
+
+    // 1) Map 3 pages with MAP_SHARED RW via O_RDWR fd (`map_a`) and 2 pages RO via O_RDONLY fd (`map_b`).
+    let map_a = PLACEMENT_BASE + 0x98_0000;
+    let map_b = PLACEMENT_BASE + 0xA0_0000;
+    if syscall6(
+        SYS_MMAP,
+        map_a as u64,
+        (3 * PAGE) as u64,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_FIXED_NOREPLACE,
+        rwfd,
+        0,
+    ) as i64
+        != map_a as i64
+    {
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("MAP_SHARED RW mmap failed");
+    }
+    if syscall6(
+        SYS_MMAP,
+        map_b as u64,
+        (2 * PAGE) as u64,
+        PROT_READ,
+        MAP_SHARED | MAP_FIXED_NOREPLACE,
+        rofd,
+        0,
+    ) as i64
+        != map_b as i64
+    {
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("MAP_SHARED PROT_READ on O_RDONLY fd failed");
+    }
+
+    // mprotect(PROT_WRITE) on O_RDONLY-mapped MAP_SHARED VMA must fail closed with EACCES.
+    if err_of(syscall3(
+        SYS_MPROTECT,
+        map_b as u64,
+        PAGE as u64,
+        PROT_READ | PROT_WRITE,
+    ) as i64)
+        != EACCES
+    {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("mprotect(PROT_WRITE) on O_RDONLY MAP_SHARED VMA was not EACCES");
+    }
+
+    // Verify /proc/self/maps reports `rw-s` and `[file]`.
+    let mfd = sys_open(MAPS_PATH.as_ptr(), 0, 0);
+    if !is_error(mfd) {
+        let mut mbuf = [0u8; 4096];
+        let mut found_shared_file = false;
+        loop {
+            let n = syscall3(SYS_READ, mfd, mbuf.as_mut_ptr() as u64, mbuf.len() as u64) as i64;
+            if n <= 0 {
+                break;
+            }
+            if mbuf[..n as usize].windows(4).any(|w| w == b"rw-s") {
+                found_shared_file = true;
+                break;
+            }
+        }
+        sys_close(mfd);
+        if !found_shared_file {
+            let _ = munmap(map_b, 2 * PAGE);
+            let _ = munmap(map_a, 3 * PAGE);
+            sys_close(rofd);
+            sys_close(rwfd);
+            let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+            return Err("/proc/self/maps missing rw-s for MAP_SHARED file VMA");
+        }
+    }
+
+    // 2) Cross-mapping & live Page Cache coherence (MAP_SHARED <-> MAP_SHARED <-> read(2) <-> write(2)).
+    const MAGIC_A: u64 = 0x1122_3344_5566_7788;
+    core::ptr::write_volatile(map_a as *mut u64, MAGIC_A);
+    if core::ptr::read_volatile(map_b as *const u64) != MAGIC_A {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("MAP_SHARED store via map_a not immediately visible in map_b");
+    }
+    // Live read(2) coherence BEFORE msync(2).
+    let mut rd_word = 0u64;
+    let rn = syscall3(SYS_READ, rofd, (&mut rd_word as *mut u64) as u64, 8) as i64;
+    if rn != 8 || rd_word != MAGIC_A {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("read(2) did not observe live MAP_SHARED store before msync");
+    }
+    // Live write(2) coherence: pwrite64 at offset 0x20 -> immediately visible in map_a & map_b.
+    const SYS_PWRITE64: u64 = 18;
+    const MAGIC_W: u64 = 0x9988_7766_5544_3322;
+    let wn = syscall4(SYS_PWRITE64, rwfd, (&MAGIC_W as *const u64) as u64, 8, 0x20) as i64;
+    if wn != 8
+        || core::ptr::read_volatile((map_a + 0x20) as *const u64) != MAGIC_W
+        || core::ptr::read_volatile((map_b + 0x20) as *const u64) != MAGIC_W
+    {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("pwrite64 did not propagate immediately into MAP_SHARED mappings");
+    }
+
+    // 3) fork() shared visibility: child writes to page 1 of map_a -> parent sees it via map_a & map_b.
+    const MAGIC_FORK: u64 = 0xA5A5_5A5A_1234_5678;
+    let child = sys_fork();
+    if is_error(child) {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("fork for MAP_SHARED file visibility failed");
+    }
+    if child == 0 {
+        let saw_a = core::ptr::read_volatile(map_a as *const u64) == MAGIC_A;
+        core::ptr::write_volatile((map_a + PAGE) as *mut u64, MAGIC_FORK);
+        raw_exit(SYS_EXIT, if saw_a { 0 } else { 1 });
+    }
+    if reap_pid(child) != Some(0)
+        || core::ptr::read_volatile((map_a + PAGE) as *const u64) != MAGIC_FORK
+        || core::ptr::read_volatile((map_b + PAGE) as *const u64) != MAGIC_FORK
+    {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("fork child write to MAP_SHARED file was not visible in parent");
+    }
+
+    // 4) msync(2) contract: valid flags + negative checks (EINVAL, ENOMEM, EBUSY with mlock).
+    if syscall3(SYS_MSYNC, map_a as u64, (2 * PAGE) as u64, MS_SYNC) != 0
+        || syscall3(SYS_MSYNC, map_a as u64, PAGE as u64, MS_ASYNC) != 0
+        || syscall3(SYS_MSYNC, map_a as u64, PAGE as u64, MS_INVALIDATE) != 0
+        || syscall3(SYS_MSYNC, map_a as u64, 0, MS_SYNC) != 0
+    {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("valid msync(2) call failed");
+    }
+    if err_of(syscall3(SYS_MSYNC, map_a as u64, PAGE as u64, MS_ASYNC | MS_SYNC) as i64) != EINVAL
+        || err_of(syscall3(SYS_MSYNC, map_a as u64, PAGE as u64, 0x80) as i64) != EINVAL
+        || err_of(syscall3(SYS_MSYNC, (map_a + 1) as u64, PAGE as u64, MS_SYNC) as i64) != EINVAL
+    {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("invalid msync flags/alignment did not return EINVAL");
+    }
+    if err_of(syscall3(SYS_MSYNC, (map_a + 4 * PAGE) as u64, PAGE as u64, MS_SYNC) as i64) != ENOMEM
+    {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("msync on unmapped range was not ENOMEM");
+    }
+    if syscall2(SYS_MLOCK, map_a as u64, PAGE as u64) != 0 {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("mlock on MAP_SHARED file VMA failed");
+    }
+    let busy_rc = syscall3(SYS_MSYNC, map_a as u64, PAGE as u64, MS_INVALIDATE) as i64;
+    let _ = syscall2(SYS_MUNLOCK, map_a as u64, PAGE as u64);
+    if err_of(busy_rc) != EBUSY {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("msync(MS_INVALIDATE) on mlocked VMA was not EBUSY");
+    }
+
+    // 5) Wholly-past-EOF page (page 2 of map_a) raises SIGBUS (135).
+    let bus_child = sys_fork();
+    if is_error(bus_child) {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("fork for MAP_SHARED SIGBUS probe failed");
+    }
+    if bus_child == 0 {
+        let _ = core::ptr::read_volatile((map_a + 2 * PAGE) as *const u8);
+        raw_exit(SYS_EXIT, 0);
+    }
+    if reap_pid(bus_child) != Some(SIGBUS_EXIT) {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("wholly-past-EOF MAP_SHARED access did not SIGBUS (135)");
+    }
+
+    // 6) MAP_FIXED split on MAP_SHARED file VMA (replace page 0 of map_b with anon zero page)
+    //    leaves page 1 of map_b still mapping the shared file.
+    if mmap_raw(map_b, PAGE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) != map_b as i64 {
+        let _ = munmap(map_b, 2 * PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("MAP_FIXED split of MAP_SHARED file VMA failed");
+    }
+    if core::ptr::read_volatile(map_b as *const u64) != 0
+        || core::ptr::read_volatile((map_b + PAGE) as *const u64) != MAGIC_FORK
+    {
+        let _ = munmap(map_b, PAGE);
+        let _ = munmap(map_b + PAGE, PAGE);
+        let _ = munmap(map_a, 3 * PAGE);
+        sys_close(rofd);
+        sys_close(rwfd);
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("MAP_FIXED split corrupted remaining MAP_SHARED file page");
+    }
+
+    // 7) Write through map_a and unmap WITHOUT msync -> fresh read(2) must still see bytes.
+    const MAGIC_UNMAP: u64 = 0xDEAD_C0DE_FEED_FACE;
+    core::ptr::write_volatile((map_a + 0x100) as *mut u64, MAGIC_UNMAP);
+    // Note: mlock(map_a, PAGE) above split map_a into [map_a, PAGE) and [map_a + PAGE, 2*PAGE).
+    let unmap_ok = munmap(map_b, PAGE) == 0
+        && munmap(map_b + PAGE, PAGE) == 0
+        && munmap(map_a, PAGE) == 0
+        && munmap(map_a + PAGE, 2 * PAGE) == 0;
+    sys_close(rofd);
+    sys_close(rwfd);
+    if !unmap_ok {
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("N3.2c munmap cleanup failed");
+    }
+
+    const SYS_PREAD64: u64 = 17;
+    let verify_fd = sys_open(TEST_PATH.as_ptr(), 0, 0);
+    if is_error(verify_fd) {
+        let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+        return Err("re-open after munmap failed");
+    }
+    let mut persisted = 0u64;
+    let pn = syscall4(
+        SYS_PREAD64,
+        verify_fd,
+        (&mut persisted as *mut u64) as u64,
+        8,
+        0x100,
+    ) as i64;
+    sys_close(verify_fd);
+    let _ = syscall1(SYS_UNLINK, TEST_PATH.as_ptr() as u64);
+    if pn != 8 || persisted != MAGIC_UNMAP {
+        return Err("MAP_SHARED store did not persist across munmap without msync");
     }
     Ok(())
 }

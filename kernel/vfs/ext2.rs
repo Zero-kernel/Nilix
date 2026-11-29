@@ -15417,6 +15417,7 @@ impl Ext2Fs {
             size: AtomicU64::new(size),
             write_lock: Mutex::new(()),
             dirty: RwLock::new(Ext2DirtyState::new()),
+            shared_mmap_count: AtomicUsize::new(0),
         })
         .map_err(|_| FsError::NoMem)
     }
@@ -17006,6 +17007,8 @@ pub struct Ext2Inode {
     /// Buffered dirty 4 KiB pages for POSIX non-O_SYNC writeback.
     /// Lock ordering: always acquired strictly inside `write_lock` or `raw`.
     dirty: RwLock<Ext2DirtyState>,
+    /// N3.2c: Active `MAP_SHARED` file mappings attached to this inode.
+    shared_mmap_count: AtomicUsize,
 }
 
 impl Drop for Ext2Inode {
@@ -17174,7 +17177,9 @@ impl Ext2Inode {
 
             // Serve buffered dirty writes directly under the raw read guard so
             // POSIX read-your-writes coherence holds before fsync/writeback.
-            if block_size == PAGE_SIZE {
+            // N3.2c: When a `MAP_SHARED` mapping is attached, resident `PAGE_CACHE`
+            // pages carry live CPU stores and take precedence over stale dirty buffers.
+            if block_size == PAGE_SIZE && self.shared_mmap_count.load(Ordering::Acquire) == 0 {
                 if let Ok(block_idx) = u32::try_from(page_index) {
                     let dirty_guard = self.dirty.read();
                     if let Some(dirty_page) = dirty_guard.find_page(block_idx) {
@@ -19099,6 +19104,152 @@ impl Inode for Ext2Inode {
     fn flush_buffered(&self) -> Result<(), FsError> {
         let _ = self.flush_dirty_to_disk()?;
         Ok(())
+    }
+
+    fn mmap_shared_attach(&self) {
+        let _ = self
+            .shared_mmap_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+    }
+
+    fn mmap_shared_detach(&self) {
+        let _ = self
+            .shared_mmap_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            });
+    }
+
+    fn mmap_get_page(&self, page_index: u64) -> Result<Arc<PageCacheEntry>, FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        fs.ensure_io_healthy()?;
+        if !self.dirty.read().pages.is_empty() {
+            let _ = self.flush_dirty_to_disk()?;
+        }
+        let block_size = fs.block_size as usize;
+        let cache_inode_id = self.cache_id;
+        let raw_guard = self.raw.read();
+        fs.ensure_io_healthy()?;
+        let raw_inode = *raw_guard;
+        if (raw_inode.mode & EXT2_S_IFMT) != EXT2_S_IFREG {
+            return Err(FsError::Invalid);
+        }
+        let file_size = self.size.load(Ordering::Acquire);
+        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let fs_for_io = fs.clone();
+        let alloc_pfn = || -> Option<u64> {
+            let frame = buddy_allocator::alloc_physical_pages(1)?;
+            Some(frame.start_address().as_u64() / PAGE_SIZE as u64)
+        };
+        let page = page_cache::read_page(
+            cache_inode_id,
+            page_index,
+            page_cache_owner,
+            |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
+            kernel_core::cgroup::uncharge_memory,
+            alloc_pfn,
+            |page_entry: &PageCacheEntry| {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let page_phys = page_entry.physical_address();
+                    let page_virt = (page_phys + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+                    unsafe {
+                        core::ptr::write_bytes(page_virt, 0, PAGE_SIZE);
+                    }
+                    let page_start_offset = page_entry.index * PAGE_SIZE as u64;
+                    let mut filled = 0usize;
+                    while filled < PAGE_SIZE {
+                        let global_offset = page_start_offset + filled as u64;
+                        if global_offset >= file_size {
+                            break;
+                        }
+                        let file_block =
+                            u32::try_from(global_offset / block_size as u64).map_err(|_| ())?;
+                        let offset_in_block = (global_offset % block_size as u64) as usize;
+                        let mut block_buf = Vec::new();
+                        if block_buf.try_reserve_exact(block_size).is_err() {
+                            return Err(());
+                        }
+                        block_buf.resize(block_size, 0u8);
+                        let phys_block = match fs_for_io.map_file_block(&raw_inode, file_block) {
+                            Ok(Some(b)) => Some(b),
+                            Ok(None) => None,
+                            Err(_) => return Err(()),
+                        };
+                        if let Some(phys) = phys_block {
+                            if fs_for_io.read_block(phys, &mut block_buf).is_err() {
+                                return Err(());
+                            }
+                        }
+                        let bytes_left_in_block = block_size.saturating_sub(offset_in_block);
+                        let bytes_left_in_page = PAGE_SIZE - filled;
+                        let bytes_left_in_file = (file_size - global_offset) as usize;
+                        let chunk = cmp::min(
+                            cmp::min(bytes_left_in_block, bytes_left_in_page),
+                            bytes_left_in_file,
+                        );
+                        if chunk == 0 {
+                            break;
+                        }
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                block_buf.as_ptr().add(offset_in_block),
+                                page_virt.add(filled),
+                                chunk,
+                            );
+                        }
+                        filled += chunk;
+                    }
+                }
+                #[cfg(any(test, feature = "host_harness"))]
+                {
+                    let _ = (page_entry, &fs_for_io, block_size, file_size, &raw_inode);
+                }
+                Ok(())
+            },
+        )
+        .ok_or(FsError::Io)?;
+        page.put();
+        drop(raw_guard);
+        Ok(page)
+    }
+
+    fn mmap_sync_page(
+        &self,
+        page_index: u64,
+        page: &PageCacheEntry,
+        sync_to_disk: bool,
+    ) -> Result<(), FsError> {
+        let mut tmp = [0u8; PAGE_SIZE];
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let page_virt = (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(page_virt, tmp.as_mut_ptr(), PAGE_SIZE);
+            }
+        }
+        let page_off = page_index
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        let file_size = self.size.load(Ordering::Acquire);
+        let valid_len = file_size.saturating_sub(page_off).min(PAGE_SIZE as u64) as usize;
+        if valid_len > 0 {
+            if sync_to_disk {
+                let _ = self.write_at(page_off, &tmp[..valid_len])?;
+                PAGE_CACHE.clear_dirty(page);
+            } else {
+                let _ = self.write_buffered_at(page_off, &tmp[..valid_len])?;
+            }
+        } else if sync_to_disk {
+            PAGE_CACHE.clear_dirty(page);
+        }
+        Ok(())
+    }
+
+    fn mmap_sync_file(&self) -> Result<(), FsError> {
+        let _ = self.flush_dirty_to_disk()?;
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        fs.sync()
     }
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {

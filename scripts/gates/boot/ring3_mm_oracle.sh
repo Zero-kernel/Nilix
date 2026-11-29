@@ -158,6 +158,7 @@ N2.7 /dev/urandom, /dev/tty, /proc/mounts, getrusage, times, sysinfo, priority, 
 N2.3 dirfd/*at family, fchdir, truncate, setattr/chmod/chown/utimensat, hard links, statx, statfs, and FIFOs
 N3.2a MAP_FIXED replacement, madvise(MADV_DONTNEED), and mlock/mlockall
 N3.2b MAP_PRIVATE file-backed mmap, tail-zeroing, CoW isolation, MAP_FIXED overlay, and SIGBUS
+N3.2c MAP_SHARED file mmap, msync(2), fork visibility, and Page Cache coherence
 LEGS
 
 # 3. No leg reported a failure, and the suite ran to completion.

@@ -76,6 +76,17 @@ const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 /// Global counter tracking total bytes used by all ramfs instances
 static TOTAL_BYTES_USED: AtomicUsize = AtomicUsize::new(0);
 
+/// N3.2c: Globally unique Page Cache inode-ID space for RamFS regular files
+/// (top bit set so it is strictly disjoint from Ext2's `1..` cache IDs).
+static NEXT_RAMFS_CACHE_ID: AtomicU64 = AtomicU64::new((1u64 << 63) | 1);
+
+#[inline]
+fn alloc_ramfs_cache_id() -> Result<u64, FsError> {
+    NEXT_RAMFS_CACHE_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| FsError::NoSpace)
+}
+
 #[cfg(test)]
 static RECORD_DROP_STACK: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
@@ -852,6 +863,10 @@ fn prepare_directory_compaction(
 pub struct RamFsInode {
     fs_id: u64,
     ino: u64,
+    /// N3.2c: Disjoint page-cache key for `MAP_SHARED` file mappings.
+    cache_id: u64,
+    /// N3.2c: Fast-path gate; stays `false` until a shared mapping loads a page.
+    has_cached_pages: AtomicBool,
     meta: RwLock<Meta>,
     kind: NodeKind,
     /// RF178-16 FIX: A removed directory may remain alive through an open file
@@ -918,6 +933,71 @@ impl DirectoryOwnerTransfer {
 }
 
 impl RamFsInode {
+    /// N3.2c: Propagate bytes written via `write_at`/`append_write` into any
+    /// resident `PAGE_CACHE` pages so `MAP_SHARED` mappings observe them immediately.
+    fn publish_write_to_page_cache(&self, offset: usize, data: &[u8]) {
+        if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 || data.is_empty() {
+            return;
+        }
+        let mut cursor = offset as u64;
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let page_index = cursor / mm::PAGE_SIZE as u64;
+            let page_off = (cursor % mm::PAGE_SIZE as u64) as usize;
+            let chunk = (data.len() - pos).min(mm::PAGE_SIZE - page_off);
+            if let Some(page) = mm::PAGE_CACHE.find_get_page(self.cache_id, page_index) {
+                if page.is_uptodate() {
+                    #[cfg(not(any(test, feature = "host_harness")))]
+                    {
+                        let virt = (page.physical_address()
+                            + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                            as *mut u8;
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                data[pos..].as_ptr(),
+                                virt.add(page_off),
+                                chunk,
+                            );
+                        }
+                    }
+                }
+                page.put();
+            }
+            pos += chunk;
+            cursor += chunk as u64;
+        }
+    }
+
+    /// N3.2c: Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate.
+    fn zero_page_cache_range(&self, start: usize, end: usize) {
+        if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 || start >= end {
+            return;
+        }
+        let start_u64 = start as u64;
+        let end_u64 = end as u64;
+        let mut next = start_u64 / mm::PAGE_SIZE as u64;
+        let last = (end_u64 - 1) / mm::PAGE_SIZE as u64;
+        while let Some(page) = mm::PAGE_CACHE.next_inode_page(self.cache_id, next, last) {
+            let page_index = page.index;
+            next = page_index + 1;
+            if page.is_uptodate() {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let page_start = page_index * mm::PAGE_SIZE as u64;
+                    let from = (start_u64.max(page_start) - page_start) as usize;
+                    let to = (end_u64.min(page_start + mm::PAGE_SIZE as u64) - page_start) as usize;
+                    let virt = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                        as *mut u8;
+                    unsafe {
+                        core::ptr::write_bytes(virt.add(from), 0, to - from);
+                    }
+                }
+            }
+            mm::PAGE_CACHE.clear_dirty(&page);
+            page.put();
+        }
+    }
+
     fn parent_record(&self, name: &str) -> Result<ParentState, FsError> {
         Ok(ParentState {
             parent: self.self_weak.get().ok_or(FsError::NotDir)?.clone(),
@@ -973,6 +1053,8 @@ impl RamFsInode {
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
+            cache_id: 0,
+            has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             kind: NodeKind::Dir {
                 state: RwLock::new(DirectoryState {
@@ -1003,9 +1085,12 @@ impl RamFsInode {
         let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, arc_bytes))?;
         let charge = heap_no_space(reservation.commit())?;
+        let cache_id = alloc_ramfs_cache_id()?;
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
+            cache_id,
+            has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             kind: NodeKind::File {
                 state: RwLock::new(FileState {
@@ -1040,6 +1125,8 @@ impl RamFsInode {
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
+            cache_id: 0,
+            has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             kind: NodeKind::Fifo {
                 channel,
@@ -1089,6 +1176,8 @@ impl RamFsInode {
         let inode = Arc::try_new(Self {
             fs_id,
             ino,
+            cache_id: 0,
+            has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             kind: NodeKind::Symlink {
                 state: RwLock::new(SymlinkState {
@@ -1447,6 +1536,10 @@ impl Drop for RamFsInode {
             DROP_STACK_LOW.fetch_min(address, Ordering::Relaxed);
             DROP_STACK_HIGH.fetch_max(address, Ordering::Relaxed);
         }
+        // N3.2c: Retire any resident page-cache pages before dropping file data.
+        if self.has_cached_pages.load(Ordering::Acquire) && self.cache_id != 0 {
+            mm::PAGE_CACHE.retire_inode(self.cache_id);
+        }
         // Release quota for file data when inode is freed
         match &self.kind {
             NodeKind::File { state } => {
@@ -1615,7 +1708,44 @@ impl Inode for RamFsInode {
 
                 let available = data.len() - offset;
                 let to_read = buf.len().min(available);
-                buf[..to_read].copy_from_slice(&data[offset..offset + to_read]);
+                if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 {
+                    buf[..to_read].copy_from_slice(&data[offset..offset + to_read]);
+                } else {
+                    // N3.2c: Prefer resident PageCacheEntry frames so `read(2)`
+                    // observes live `MAP_SHARED` writes immediately.
+                    let mut done = 0usize;
+                    while done < to_read {
+                        let cursor = offset + done;
+                        let page_index = (cursor / mm::PAGE_SIZE) as u64;
+                        let page_off = cursor % mm::PAGE_SIZE;
+                        let chunk = (to_read - done).min(mm::PAGE_SIZE - page_off);
+                        let mut copied_from_cache = false;
+                        if let Some(page) = mm::PAGE_CACHE.find_get_page(self.cache_id, page_index)
+                        {
+                            if page.is_uptodate() {
+                                #[cfg(not(any(test, feature = "host_harness")))]
+                                {
+                                    let virt = (page.physical_address()
+                                        + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                                        as *const u8;
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            virt.add(page_off),
+                                            buf[done..].as_mut_ptr(),
+                                            chunk,
+                                        );
+                                    }
+                                    copied_from_cache = true;
+                                }
+                            }
+                            page.put();
+                        }
+                        if !copied_from_cache {
+                            buf[done..done + chunk].copy_from_slice(&data[cursor..cursor + chunk]);
+                        }
+                        done += chunk;
+                    }
+                }
 
                 // Update atime (optional, can be skipped for performance)
                 // self.meta.write().atime = TimeSpec::now();
@@ -1666,6 +1796,7 @@ impl Inode for RamFsInode {
 
                 // Write data (in-place, no allocation)
                 state.data[offset..offset + data_in.len()].copy_from_slice(data_in);
+                self.publish_write_to_page_cache(offset, data_in);
 
                 // Update metadata
                 let mut meta = self.meta.write();
@@ -1702,6 +1833,7 @@ impl Inode for RamFsInode {
 
                 // Write data at EOF
                 state.data[offset..required_len].copy_from_slice(data_in);
+                self.publish_write_to_page_cache(offset, data_in);
 
                 // Update metadata
                 let mut meta = self.meta.write();
@@ -1728,7 +1860,11 @@ impl Inode for RamFsInode {
                 }
 
                 let mut state = state.write();
+                let old_len = state.data.len();
                 state.resize_data(new_len)?;
+                if new_len < old_len {
+                    self.zero_page_cache_range(new_len, old_len);
+                }
 
                 // Update metadata
                 let mut meta = self.meta.write();
@@ -1765,6 +1901,99 @@ impl Inode for RamFsInode {
             meta.mtime = mtime;
         }
         meta.ctime = TimeSpec::now();
+        Ok(())
+    }
+
+    fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
+        let state_lock = match &self.kind {
+            NodeKind::File { state } => state,
+            NodeKind::Dir { .. } => return Err(FsError::IsDir),
+            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } => return Err(FsError::NotSupported),
+        };
+        if self.cache_id == 0 {
+            return Err(FsError::NotSupported);
+        }
+        self.has_cached_pages.store(true, Ordering::Release);
+        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let alloc_pfn = || -> Option<u64> {
+            let frame = mm::buddy_allocator::alloc_physical_pages(1)?;
+            Some(frame.start_address().as_u64() / mm::PAGE_SIZE as u64)
+        };
+        let page = mm::page_cache::read_page(
+            self.cache_id,
+            page_index,
+            page_cache_owner,
+            |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
+            kernel_core::cgroup::uncharge_memory,
+            alloc_pfn,
+            |page_entry: &mm::PageCacheEntry| {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let virt = (page_entry.physical_address()
+                        + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                        as *mut u8;
+                    unsafe {
+                        core::ptr::write_bytes(virt, 0, mm::PAGE_SIZE);
+                    }
+                    let state = state_lock.read();
+                    let page_start = (page_index as usize).saturating_mul(mm::PAGE_SIZE);
+                    if page_start < state.data.len() {
+                        let copy_len = (state.data.len() - page_start).min(mm::PAGE_SIZE);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                state.data[page_start..].as_ptr(),
+                                virt,
+                                copy_len,
+                            );
+                        }
+                    }
+                }
+                #[cfg(any(test, feature = "host_harness"))]
+                {
+                    let _ = (page_entry, state_lock);
+                }
+                Ok(())
+            },
+        )
+        .ok_or(FsError::NoMem)?;
+        page.put();
+        Ok(page)
+    }
+
+    fn mmap_sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        _sync_to_disk: bool,
+    ) -> Result<(), FsError> {
+        let state_lock = match &self.kind {
+            NodeKind::File { state } => state,
+            _ => return Ok(()),
+        };
+        let mut tmp = [0u8; mm::PAGE_SIZE];
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let virt =
+                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            }
+        }
+        let page_start = usize::try_from(page_index.saturating_mul(mm::PAGE_SIZE as u64))
+            .map_err(|_| FsError::Invalid)?;
+        let mut state = state_lock.write();
+        if page_start < state.data.len() {
+            let valid_len = (state.data.len() - page_start).min(mm::PAGE_SIZE);
+            if valid_len > 0 {
+                state.claim_for_write()?;
+                state.data[page_start..page_start + valid_len].copy_from_slice(&tmp[..valid_len]);
+                let mut meta = self.meta.write();
+                let now = TimeSpec::now();
+                meta.mtime = now;
+                meta.ctime = now;
+            }
+        }
+        mm::PAGE_CACHE.clear_dirty(page);
         Ok(())
     }
 

@@ -2772,6 +2772,35 @@ impl PhysicalPageRefCount {
         }
     }
 
+    /// N3.2c: Atomically add one external owner pin (+1) and one PTE mapping
+    /// reference (+1) for a page-cache frame mapped via `MAP_SHARED`.
+    ///
+    /// Unlike `track_shared_frame`, multiple independent processes may map the
+    /// same `PageCacheEntry` concurrently, so `old` may be `0` or any positive
+    /// count (never `COW_UNIQUE_CLAIMED`). Because every `SharedFilePages`
+    /// holds its owner pin until AFTER all PTEs of its VMA(s) are detached,
+    /// `sys_munmap` / `free_process_resources` never observe `1 -> 0` and never
+    /// free a `PageCacheEntry`-owned physical frame.
+    pub fn acquire_external_shared_pair(&self, phys_addr: usize) -> Result<(), ForkError> {
+        let Some(slot) = Self::slot(phys_addr) else {
+            return Err(ForkError::PageTableCopyFailed);
+        };
+        let mut old = slot.load(Ordering::Acquire);
+        loop {
+            if old == COW_UNIQUE_CLAIMED {
+                return Err(ForkError::PageTableCopyFailed);
+            }
+            let new = old
+                .checked_add(2)
+                .filter(|value| *value != COW_UNIQUE_CLAIMED)
+                .ok_or(ForkError::PageTableCopyFailed)?;
+            match slot.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(actual) => old = actual,
+            }
+        }
+    }
+
     fn rollback_slot(slot: &AtomicU32, delta: u32) {
         let mut current = slot.load(Ordering::Acquire);
         loop {
