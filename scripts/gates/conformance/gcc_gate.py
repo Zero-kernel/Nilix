@@ -121,16 +121,16 @@ int main(void) {
 }
 EOF
 
-gcc -v -specs /mnt/test/musl/musl-gcc.specs -O2 /tmp/hello.c -o /tmp/hello
-out_dyn="$(/tmp/hello)"
+gcc -v -specs /mnt/test/musl/musl-gcc.specs -O2 /tmp/hello.c -o /mnt/test/hello_dyn
+out_dyn="$(/mnt/test/hello_dyn)"
 echo "$out_dyn"
-echo "$out_dyn" | grep -q '^GCC-HELLO-DYN-OK pid=[0-9][0-9]* calc=42 exe=/tmp/hello$'
+echo "$out_dyn" | grep -q '^GCC-HELLO-DYN-OK pid=[0-9][0-9]* calc=42 exe=/mnt/test/hello_dyn$'
 
 echo "=== [4/4] Compile & run static + multi-file C app with gcc -O2 ==="
-gcc -specs /mnt/test/musl/musl-gcc.specs -static -O2 /tmp/hello.c -o /tmp/hello_static
-out_st="$(/tmp/hello_static)"
+gcc -specs /mnt/test/musl/musl-gcc.specs -static -O2 /tmp/hello.c -o /mnt/test/hello_static
+out_st="$(/mnt/test/hello_static)"
 echo "$out_st"
-echo "$out_st" | grep -q '^GCC-HELLO-DYN-OK pid=[0-9][0-9]* calc=42 exe=/tmp/hello_static$'
+echo "$out_st" | grep -q '^GCC-HELLO-DYN-OK pid=[0-9][0-9]* calc=42 exe=/mnt/test/hello_static$'
 echo "GCC-HELLO-STATIC-OK"
 
 cat <<'EOF' > /tmp/math_helper.c
@@ -231,12 +231,68 @@ def find_ovmf(override: str | None) -> Path:
     raise RuntimeError("OVMF firmware not found (set OVMF_PATH or --ovmf)")
 
 
+REQUIRED_HOST_TOOLS = ("readelf", "ldd", "mkfs.ext3", "debugfs", "dd", "e2fsck", "qemu-system-x86_64")
+
+
+def check_host_tools(tools: tuple[str, ...] = REQUIRED_HOST_TOOLS) -> None:
+    for tool in tools:
+        if not shutil.which(tool):
+            raise RuntimeError(f"{tool} not found in PATH")
+
+
 def read_elf_interp(binary: Path) -> str:
     phdrs = subprocess.check_output(["readelf", "-l", str(binary)], text=True)
     m = re.search(r"Requesting program interpreter:\s*([^\]]+)\]", phdrs)
     if not m:
         raise RuntimeError(f"{binary} has no PT_INTERP dynamic linker")
     return m.group(1).strip()
+
+
+def inspect_elf_link_mode(binary: Path) -> tuple[str | None, list[str]]:
+    phdrs = subprocess.check_output(["readelf", "-l", str(binary)], text=True)
+    m = re.search(r"Requesting program interpreter:\s*([^\]]+)\]", phdrs)
+    interp = m.group(1).strip() if m else None
+    dyn = subprocess.check_output(["readelf", "-d", str(binary)], text=True)
+    needed = re.findall(r"\(NEEDED\)\s+Shared library:\s*\[([^\]]+)\]", dyn)
+    return interp, needed
+
+
+def verify_guest_elf_link_modes(disk_path: Path, scratch_dir: Path) -> None:
+    dyn_out = scratch_dir / "guest_hello_dyn.elf"
+    static_out = scratch_dir / "guest_hello_static.elf"
+    try:
+        for img_path, host_out in (
+            ("/test/hello_dyn", dyn_out),
+            ("/test/hello_static", static_out),
+        ):
+            res = subprocess.run(
+                ["debugfs", "-R", f"dump {img_path} {host_out}", str(disk_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0 or not host_out.is_file() or host_out.stat().st_size == 0:
+                raise RuntimeError(f"failed to extract {img_path} from Ext3 image: {res.stderr.strip()}")
+
+        dyn_interp, dyn_needed = inspect_elf_link_mode(dyn_out)
+        if not dyn_interp or "ld-musl" not in dyn_interp:
+            raise RuntimeError(
+                f"guest dynamic hello expected musl PT_INTERP, observed {dyn_interp!r}"
+            )
+        if not any("libc" in lib or "ld-musl" in lib for lib in dyn_needed):
+            raise RuntimeError(
+                f"guest dynamic hello expected DT_NEEDED for libc/ld-musl, observed {dyn_needed!r}"
+            )
+
+        static_interp, static_needed = inspect_elf_link_mode(static_out)
+        if static_interp is not None or static_needed:
+            raise RuntimeError(
+                f"guest static hello must have no PT_INTERP/DT_NEEDED, observed "
+                f"interp={static_interp!r} needed={static_needed!r}"
+            )
+    finally:
+        dyn_out.unlink(missing_ok=True)
+        static_out.unlink(missing_ok=True)
 
 
 def resolve_musl_sysroot() -> tuple[Path, Path, Path]:
@@ -626,6 +682,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        check_host_tools()
         ovmf = find_ovmf(args.ovmf)
         if not (args.esp / "kernel.elf").is_file():
             raise RuntimeError(f"missing BusyBox gate kernel image: {args.esp / 'kernel.elf'}")
@@ -649,6 +706,7 @@ def main() -> int:
         build_disk_image(args.busybox.resolve(), gcc_info, libs, musl_include_dir, musl_lib_dir, ld_musl, disk_path)
         boot1_log = run_boot(args.esp.resolve(), disk_path, ovmf, args.cpus, args.mem, args.accel, args.timeout, run_dir)
         verify_ext3_clean(disk_path, run_dir, "boot1")
+        verify_guest_elf_link_modes(disk_path, run_dir)
     except Exception as exc:  # noqa: BLE001
         extra_errors.append(str(exc))
         log_file = run_dir / "boot1.serial.log"

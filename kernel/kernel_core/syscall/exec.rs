@@ -1082,6 +1082,7 @@ pub(super) fn exec_from_bytes(
         old_file_regions,
         exec_tgid,
         displaced_old_mm,
+        displaced_exe_path,
         vfork_parent_to_wake,
     ) = {
         let mut proc = process.lock();
@@ -1383,7 +1384,7 @@ pub(super) fn exec_from_bytes(
         // The name was built fallibly BEFORE the point of no return; this is a
         // pure move (no allocation) under this same already-held Process lock.
         proc.commit_prepared_name(comm_name);
-        proc.commit_prepared_exe_path(prepared_exe_path);
+        let displaced_exe_path = proc.commit_prepared_exe_path(prepared_exe_path);
         let vfork_parent_to_wake = proc.vfork_parent.take();
 
         (
@@ -1396,9 +1397,11 @@ pub(super) fn exec_from_bytes(
             old_file_regions,
             exec_tgid,
             displaced_old_mm,
+            displaced_exe_path,
             vfork_parent_to_wake,
         )
     };
+    drop(displaced_exe_path);
 
     // N2.4: Commit post-exec saved/effective setuid/setgid credentials outside
     // the Process lock (past the point of no return, so failed execs never

@@ -239,22 +239,14 @@ pub(crate) fn sys_fork_with_parent(
     }
 
     // Initialize unpublished child placement fields before scheduler admission
-    // (preserving canonical READY_QUEUE -> PCB order).
-    let parent_exe_prepared = {
-        let parent_exe = parent_process.lock().exe_path.clone();
-        if parent_exe.is_empty() {
-            None
-        } else {
-            crate::process::PreparedExePath::try_new(&parent_exe).ok()
-        }
-    };
+    // (preserving canonical READY_QUEUE -> PCB order). Share parent's immutable
+    // `/proc/[pid]/exe` Arc with zero heap allocation on fork.
+    let parent_exe = parent_process.lock().exe_path.clone();
     {
         let mut child = child_process.lock();
         child.allowed_cpus = child_allowed_cpus;
         child.cpuset_id = child_cpuset_id;
-        if parent_exe_prepared.is_some() {
-            child.commit_prepared_exe_path(parent_exe_prepared);
-        }
+        child.exe_path = parent_exe;
     }
 
     // R180-19 / review-fix: reserve before taking the parent PCB lock.

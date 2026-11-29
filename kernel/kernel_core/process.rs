@@ -3774,9 +3774,9 @@ pub struct Process {
     pub name: String,
 
     /// N4: Canonical/resolved executable path exposed via `/proc/[pid]/exe`.
-    /// Updated on `execve` and inherited across `fork`/`clone`; empty until
-    /// first path-based `execve` (zero heap allocation at birth).
-    pub exe_path: String,
+    /// Allocated once on `execve` and shared via `Arc::clone` across `fork`/`clone`
+    /// with zero per-fork heap allocation; cleared in `free_process_resources`.
+    pub exe_path: Option<Arc<ExePathEntry>>,
 
     /// 进程状态
     pub state: ProcessState,
@@ -4349,7 +4349,6 @@ pub struct Process {
     /// Declared last so all payload-owned allocations are destroyed before this
     /// payload charge is released.
     _name_heap_charge: Option<HeapCharge>,
-    _exe_path_heap_charge: Option<HeapCharge>,
     _vfork_mm_heap_charge: Option<HeapCharge>,
     _heap_charge: Option<HeapCharge>,
 }
@@ -4767,26 +4766,21 @@ impl Process {
         }
     }
 
+    /// N4: Return the current `/proc/[pid]/exe` path (or `""` before first path execve).
+    #[inline]
+    pub fn exe_path_str(&self) -> &str {
+        self.exe_path.as_ref().map(|e| e.as_str()).unwrap_or("")
+    }
+
     /// N4: Publish an already-admitted `/proc/[pid]/exe` path with no allocation
-    /// or recoverable failure inside exec's post-PONR commit window.
-    pub fn commit_prepared_exe_path(&mut self, prepared: Option<PreparedExePath>) {
-        match prepared {
-            Some(PreparedExePath { path, reservation }) => {
-                let new_charge = reservation.commit().expect("prepared exe-path charge");
-                let old = core::mem::replace(&mut self.exe_path, path);
-                drop(old);
-                if let Some(old_charge) = self._exe_path_heap_charge.replace(new_charge) {
-                    drop(old_charge);
-                }
-            }
-            None => {
-                let old = core::mem::take(&mut self.exe_path);
-                drop(old);
-                if let Some(old_charge) = self._exe_path_heap_charge.take() {
-                    drop(old_charge);
-                }
-            }
-        }
+    /// or recoverable failure inside exec's post-PONR commit window. Returns any
+    /// displaced `Arc<ExePathEntry>` so the caller drops it outside the PCB lock.
+    pub fn commit_prepared_exe_path(
+        &mut self,
+        prepared: Option<PreparedExePath>,
+    ) -> Option<Arc<ExePathEntry>> {
+        let next = prepared.map(|PreparedExePath { entry }| entry);
+        core::mem::replace(&mut self.exe_path, next)
     }
 
     /// N4: Replace a shared `CLONE_VM` `MmState` with a newly admitted private
@@ -4975,7 +4969,6 @@ impl Process {
                 #[cfg(feature = "kcov")]
                     kcov: _,
                 _name_heap_charge: _,
-                _exe_path_heap_charge: _,
                 _vfork_mm_heap_charge: _,
                 _heap_charge: _,
             } = p;
@@ -4989,7 +4982,7 @@ impl Process {
         addr_of_mut!((*dst).ppid).write(ppid);
         addr_of_mut!((*dst).is_thread).write(false);
         addr_of_mut!((*dst).name).write(name);
-        addr_of_mut!((*dst).exe_path).write(String::new());
+        addr_of_mut!((*dst).exe_path).write(None);
         addr_of_mut!((*dst).state).write(ProcessState::Ready);
         addr_of_mut!((*dst).stopped).write(false); // R98-1 FIX: Job-control stop flag starts cleared
         addr_of_mut!((*dst).pending_signals).write(PendingSignals::new());
@@ -5123,7 +5116,6 @@ impl Process {
         #[cfg(feature = "kcov")]
         addr_of_mut!((*dst).kcov).write(None);
         addr_of_mut!((*dst)._name_heap_charge).write(None);
-        addr_of_mut!((*dst)._exe_path_heap_charge).write(None);
         addr_of_mut!((*dst)._vfork_mm_heap_charge).write(None);
         addr_of_mut!((*dst)._heap_charge).write(heap_charge);
     }
@@ -6247,30 +6239,59 @@ impl PreparedProcessName {
     }
 }
 
-/// N4: Fallibly heap-admitted `/proc/[pid]/exe` path staged before exec PONR
-/// or fork/clone publication.
-pub struct PreparedExePath {
+/// N4: Immutable heap-admitted `/proc/[pid]/exe` payload shared via `Arc` across
+/// `fork`/`clone` so process creation incurs zero heap allocation for `exe_path`.
+/// Field order: `path` drops before `_charge` so heap release precedes uncharge.
+#[derive(Debug)]
+pub struct ExePathEntry {
     path: String,
-    reservation: HeapReservation,
+    _charge: HeapCharge,
+}
+
+impl ExePathEntry {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.path.as_str()
+    }
+}
+
+/// N4: Fallibly heap-admitted `/proc/[pid]/exe` path staged before exec PONR.
+pub struct PreparedExePath {
+    entry: Arc<ExePathEntry>,
 }
 
 impl PreparedExePath {
     pub fn try_new(raw: &str) -> Result<Self, ProcessCreateError> {
-        let estimated =
+        let arc_bytes =
+            mm::arc_charge_bytes::<ExePathEntry>().map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let str_est =
             vec_charge_bytes::<u8>(raw.len()).map_err(|_| ProcessCreateError::OutOfMemory)?;
-        let mut reservation = try_reserve_heap(HeapClass::CoreProcess, estimated)
+        let total_est = arc_bytes
+            .checked_add(str_est)
+            .ok_or(ProcessCreateError::OutOfMemory)?;
+        let mut reservation = try_reserve_heap(HeapClass::CoreProcess, total_est)
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
         let mut path = String::new();
         path.try_reserve_exact(raw.len())
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let str_actual =
+            vec_charge_bytes::<u8>(path.capacity()).map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let total_actual = arc_bytes
+            .checked_add(str_actual)
+            .ok_or(ProcessCreateError::OutOfMemory)?;
         reservation
-            .resize(
-                vec_charge_bytes::<u8>(path.capacity())
-                    .map_err(|_| ProcessCreateError::OutOfMemory)?,
-            )
+            .resize(total_actual)
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
         path.push_str(raw);
-        Ok(Self { path, reservation })
+        let charge = reservation
+            .commit()
+            .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let entry = Arc::try_new(ExePathEntry {
+            path,
+            _charge: charge,
+        })
+        .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        Ok(Self { entry })
     }
 }
 
@@ -7000,9 +7021,8 @@ fn try_recycle_reaped_pcb(
             && proc.kernel_stack_rcu.is_none()
             && proc.watchdog_handle.is_none()
             && proc._name_heap_charge.is_none()
-            && proc._exe_path_heap_charge.is_none()
             && proc._vfork_mm_heap_charge.is_none()
-            && proc.exe_path.capacity() == 0
+            && proc.exe_path.is_none()
             && proc.vfork_parent.is_none()
             && proc.vfork_waiting_child.is_none()
             && proc.name.capacity() <= PCB_RECYCLE_MAX_NAME_CAP;
@@ -7319,7 +7339,6 @@ fn try_pop_recycled_pcb_for_fork(
                 #[cfg(feature = "kcov")]
                     kcov: _,
                 _name_heap_charge: _,
-                _exe_path_heap_charge: _,
                 _vfork_mm_heap_charge: _,
                 _heap_charge: _,
             } = p;
@@ -7334,7 +7353,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.is_thread = false;
         proc.name.clear();
         proc.name.push_str(name.as_str());
-        proc.exe_path.clear();
+        proc.exe_path = None;
         proc.state = ProcessState::Ready;
         proc.stopped = false;
         proc.pending_signals = PendingSignals::new();
@@ -16910,6 +16929,7 @@ struct DeferredProcessTeardown {
     user_memory_space: usize,
     shared_regions: Option<AdmittedMap<usize, Arc<crate::SharedAnonRegion>>>,
     file_regions: Option<AdmittedMap<usize, FileMmapRegion>>,
+    exe_path: Option<Arc<ExePathEntry>>,
 }
 
 impl DeferredProcessTeardown {
@@ -16932,6 +16952,7 @@ impl DeferredProcessTeardown {
         // detached so each region pin outlives every PTE release.
         drop(self.shared_regions);
         drop(self.file_regions);
+        drop(self.exe_path);
         // R154-3: run FileOps destructors outside the Process lock, returning
         // the now-empty `AdmittedMap` shell for optional PCB recycle reuse.
         self.fds.clear_retaining_capacity();
@@ -17150,6 +17171,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         user_memory_space: deferred_user_memory_space,
         shared_regions: shared_regions_to_drop,
         file_regions: file_regions_to_drop,
+        exe_path: proc.exe_path.take(),
     }
 }
 

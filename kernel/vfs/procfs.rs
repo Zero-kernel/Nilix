@@ -1148,7 +1148,7 @@ impl Inode for ProcPidExeInode {
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
-        let target_len = process.lock().exe_path.len() as u64;
+        let target_len = process.lock().exe_path_str().len() as u64;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
@@ -1176,11 +1176,14 @@ impl Inode for ProcPidExeInode {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let path = process.lock().exe_path.clone();
+        let Some(entry) = process.lock().exe_path.clone() else {
+            return Err(FsError::NotFound);
+        };
+        let path = entry.as_str();
         if path.is_empty() {
             return Err(FsError::NotFound);
         }
-        read_from_content(&path, offset, buf)
+        read_from_content(path, offset, buf)
     }
 
     fn is_dir(&self) -> bool {

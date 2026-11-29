@@ -1830,19 +1830,11 @@ pub(super) fn sys_clone(
         child_arc.lock().ppid = 0;
     }
 
-    // N4: Inherit `/proc/[pid]/exe` path from parent into the cloned child.
-    let parent_exe_prepared = {
-        let parent_exe = parent_arc.lock().exe_path.clone();
-        if parent_exe.is_empty() {
-            None
-        } else {
-            crate::process::PreparedExePath::try_new(&parent_exe).ok()
-        }
-    };
-    if parent_exe_prepared.is_some() {
-        child_arc
-            .lock()
-            .commit_prepared_exe_path(parent_exe_prepared);
+    // N4: Share parent's immutable `/proc/[pid]/exe` Arc into the cloned child
+    // with zero per-clone heap allocation.
+    let parent_exe = parent_arc.lock().exe_path.clone();
+    if parent_exe.is_some() {
+        child_arc.lock().exe_path = parent_exe;
     }
 
     // N4: Arm CLONE_VFORK parent/child handoff BEFORE publishing the child to

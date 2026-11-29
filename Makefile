@@ -416,9 +416,7 @@ tcc-gate: build-busybox build-dynamic-busybox
 GCC_GATE_ACCEL ?= $(DYNAMIC_GATE_ACCEL)
 GCC_GATE_CPUS ?= $(DYNAMIC_GATE_CPUS)
 GCC_GATE_MEM ?= 1024M
-gcc-gate: build-busybox
-	@echo "=== Building pinned dynamic musl ET_DYN BusyBox ==="
-	bash scripts/conformance/build_dynamic_busybox.sh target/conformance
+gcc-gate: build-busybox build-dynamic-busybox
 	@echo "=== Running unmodified host GCC + GNU Binutils userspace gate ==="
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/gcc_gate.py \
 		--esp "$(BUSYBOX_ESP)" \
