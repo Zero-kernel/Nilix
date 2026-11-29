@@ -608,7 +608,7 @@ pub fn run_fork_reconcile_refcount_self_test() {
 }
 
 /// 最大参数总字节数（argv + envp 字符串总大小上限）
-pub(super) const MAX_ARG_TOTAL: usize = 128 * 1024;
+pub(super) const MAX_ARG_TOTAL: usize = 256 * 1024;
 
 /// 单个参数最大长度
 pub(super) const MAX_ARG_STRLEN: usize = 4096;

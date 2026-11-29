@@ -17457,6 +17457,90 @@ impl Ext2Inode {
     /// EXT2-MUT: set file size through all three indirect levels. Shrink visits
     /// allocated leaves and empty mapping nodes without scanning sparse holes.
     ///
+    /// N4: Persist `chmod` / `chown` / `utimensat` inode metadata mutations
+    /// through the journaled `InodeUpdate` path so changes survive reboot and
+    /// preserve Ext3 crash consistency.
+    fn setattr_mutation(&self, attr: &crate::types::SetAttr) -> Result<(), FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        fs.ensure_io_healthy()?;
+        if fs.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let _inode_guard = self.write_lock.lock();
+        let mut raw_guard = self.raw.write();
+        let _meta = fs.meta_lock.lock();
+        fs.ensure_io_healthy()?;
+        if raw_guard.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
+            return Err(FsError::PermDenied);
+        }
+        let (journal_inum, creator_os) = {
+            let sb = fs.superblock.read();
+            (sb.journal_inum, sb.creator_os)
+        };
+        if self.ino == journal_inum {
+            return Err(FsError::PermDenied);
+        }
+        let inode_target = fs.inode_write_target(self.ino)?;
+        let mut journal_guard = fs.journal.lock();
+        let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+
+        let committed_raw = *raw_guard;
+        let mut next_raw = committed_raw;
+        if let Some(mode) = attr.mode {
+            next_raw.mode = (next_raw.mode & EXT2_S_IFMT) | ((mode & 0o7777) as u16);
+        }
+        if attr.uid.is_some() || attr.gid.is_some() {
+            let (cur_uid, cur_gid) = next_raw.owner_ids(creator_os);
+            next_raw.set_owner_ids(
+                creator_os,
+                attr.uid.unwrap_or(cur_uid),
+                attr.gid.unwrap_or(cur_gid),
+            )?;
+        }
+        if attr.clear_setid && (next_raw.mode & EXT2_S_IFMT) != EXT2_S_IFDIR {
+            next_raw.mode &= !0o6000;
+        }
+        if let Some(atime) = attr.atime {
+            next_raw.atime = atime.sec as u32;
+        }
+        if let Some(mtime) = attr.mtime {
+            next_raw.mtime = mtime.sec as u32;
+        }
+        next_raw.ctime = TimeSpec::now().sec as u32;
+
+        let result = fs.commit_metadata_transaction(
+            journal,
+            JournalMetadataPlan::InodeUpdate {
+                inode_number: self.ino,
+                inode_target,
+                old_inode: committed_raw,
+                new_inode: next_raw,
+            },
+            &mut scratch,
+        );
+        if let Err(failure) = result {
+            if failure.poison {
+                fs.io_faulted.store(true, Ordering::Release);
+            }
+            if !failure.committed {
+                return Err(failure.error);
+            }
+            *raw_guard = next_raw;
+            if attr.mtime.is_some() {
+                let mut dirty = self.dirty.write();
+                dirty.ts_dirty = false;
+            }
+            return Err(failure.error);
+        }
+        *raw_guard = next_raw;
+        if attr.mtime.is_some() {
+            let mut dirty = self.dirty.write();
+            dirty.ts_dirty = false;
+        }
+        Ok(())
+    }
+
     /// Shrinking frees one block per transaction, highest first, lowering the size
     /// past each block before it leaves the bitmap. A crash therefore leaves a
     /// shorter, consistent file, and a retry finishes the job.
@@ -19314,6 +19398,14 @@ impl Inode for Ext2Inode {
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {
         self.truncate_mutation(len)
+    }
+
+    fn setattr(
+        &self,
+        attr: &crate::types::SetAttr,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        self.setattr_mutation(attr)
     }
 
     fn as_any(&self) -> &dyn Any {

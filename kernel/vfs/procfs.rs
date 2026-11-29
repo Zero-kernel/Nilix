@@ -701,16 +701,16 @@ impl Inode for ProcThreadSelfSymlink {
 // /proc/[pid]/ Directory
 // ============================================================================
 
-/// Entries of /proc/[pid]/. `task` is last so the older entries keep their
-/// offsets.
-const PID_DIR_ENTRIES: [&str; 8] = [
-    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "task",
+/// Entries of /proc/[pid]/. New entries are appended so older entries keep
+/// their offsets.
+const PID_DIR_ENTRIES: [&str; 9] = [
+    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "task", "exe",
 ];
 
 /// Entries of /proc/[pid]/task/[tid]/: the per-pid entries without `task`,
 /// as on Linux.
-const TASK_TID_DIR_ENTRIES: [&str; 7] = [
-    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd",
+const TASK_TID_DIR_ENTRIES: [&str; 8] = [
+    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "exe",
 ];
 
 /// One fixed entry of a per-pid or per-task directory.
@@ -724,6 +724,8 @@ fn pid_dir_readdir(
     };
     let file_type = if matches!(name, "fd" | "task") {
         FileType::Directory
+    } else if name == "exe" {
+        FileType::Symlink
     } else {
         FileType::Regular
     };
@@ -798,6 +800,11 @@ impl ProcPidDirInode {
                 _heap_charge: Some(charge),
             })?),
             "task" => Ok(try_new_procfs_arc(|charge| ProcPidTaskDirInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "exe" => Ok(try_new_procfs_arc(|charge| ProcPidExeInode {
                 fs_id: self.fs_id,
                 identity: self.identity.clone(),
                 _heap_charge: Some(charge),
@@ -1107,6 +1114,81 @@ impl Inode for ProcPidStatusInode {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let content = generate_status(&self.identity, &process)?;
         read_from_content(&content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
+// /proc/[pid]/exe (symlink to process executable)
+// ============================================================================
+
+struct ProcPidExeInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidExeInode {
+    fn ino(&self) -> u64 {
+        // Distinct band above uid_map (60000) and gid_map (70000).
+        80000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        let target_len = process.lock().exe_path.len() as u64;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::new(FileType::Symlink, 0o777),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: target_len,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        _flags: OpenFlags,
+        _prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let path = process.lock().exe_path.clone();
+        if path.is_empty() {
+            return Err(FsError::NotFound);
+        }
+        read_from_content(&path, offset, buf)
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        true
     }
 
     fn as_any(&self) -> &dyn Any {

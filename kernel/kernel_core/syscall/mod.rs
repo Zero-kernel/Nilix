@@ -49,8 +49,8 @@ use trace::counters::{increment_counter, TraceCounter};
 extern crate compliance;
 extern crate livepatch;
 
-/// 最大参数数量（防止恶意用户传递过多参数）
-const MAX_ARG_COUNT: usize = 256;
+/// 最大参数数量（防止恶意用户传递过多参数，支持编译工具链长命令行）
+const MAX_ARG_COUNT: usize = 1024;
 
 mod abi;
 mod cgroups;

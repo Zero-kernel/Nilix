@@ -425,12 +425,14 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
         return Err(SyscallError::EINTR);
     };
     let peak = taken.peak;
+    let exe_hint = core::str::from_utf8(&taken.execfn).ok().map(String::from);
     let result = exec_from_bytes(
         process,
         taken.elf_data,
         taken.argv,
         taken.envp,
         taken.execfn,
+        exe_hint,
         ExecEntry::Handoff,
     );
     drop(peak);
@@ -503,12 +505,61 @@ pub(super) fn yield_and_halt() {
 /// never add a divergent second exec-deny seam. If a dedicated discriminator is ever
 /// required, the correct shape is an EXPLICIT default-ALLOW anon-exec policy seam, NOT a
 /// fail-open VFS file-gate.
+/// N4: Normalize an exec leaf pathname into an absolute path for `/proc/[pid]/exe`.
+fn normalize_exec_exe_path(leaf_path: &str) -> Option<String> {
+    if leaf_path.is_empty() {
+        return None;
+    }
+    let combined = if leaf_path.starts_with('/') {
+        String::from(leaf_path)
+    } else {
+        let cwd = crate::fs_context::callbacks()
+            .ok()
+            .and_then(|cb| (cb.getcwd)().ok())
+            .unwrap_or_else(|| String::from("/"));
+        if cwd.ends_with('/') {
+            format!("{}{}", cwd, leaf_path)
+        } else {
+            format!("{}/{}", cwd, leaf_path)
+        }
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => {
+                if parts.try_reserve(1).is_err() {
+                    return None;
+                }
+                parts.push(other);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Some(String::from("/"));
+    }
+    let total_len: usize = parts.iter().map(|s| 1 + s.len()).sum();
+    let mut out = String::new();
+    if out.try_reserve(total_len).is_err() {
+        return None;
+    }
+    for seg in parts {
+        out.push('/');
+        out.push_str(seg);
+    }
+    Some(out)
+}
+
 pub(super) fn exec_from_bytes(
     process: crate::process::ProcessArc,
     elf_data: crate::elf_loader::ExecImage,
     argv_vec: Vec<Vec<u8>>,
     envp_vec: Vec<Vec<u8>>,
     execfn: Vec<u8>,
+    exe_leaf_path: Option<String>,
     entry: ExecEntry,
 ) -> SyscallResult {
     use crate::elf_loader::load_elf_image_with_interp;
@@ -568,6 +619,13 @@ pub(super) fn exec_from_bytes(
     // It is moved (no allocation) into proc.name during the commit.
     let comm_name = crate::process::PreparedProcessName::try_new(exec_comm_name(&execfn))
         .map_err(|_| SyscallError::ENOMEM)?;
+    let prepared_exe_path = match exe_leaf_path.as_deref().and_then(normalize_exec_exe_path) {
+        Some(abs_path) => Some(
+            crate::process::PreparedExePath::try_new(&abs_path)
+                .map_err(|_| SyscallError::ENOMEM)?,
+        ),
+        None => None,
+    };
 
     // The loader's pure header and program-header pre-flight (load_elf_image repeats it).
     crate::elf_loader::validate_exec_image(&elf_data).map_err(|_| SyscallError::ENOEXEC)?;
@@ -630,10 +688,16 @@ pub(super) fn exec_from_bytes(
     // sibling threads are still executing, causing UAF/memory corruption.
     // The drain above already ended a leader's siblings; these gates refuse a
     // non-drained share (a non-leader's group or a racing CLONE_VM child).
-    let (tgid, current_memory_space, files_owners) = {
+    let (tgid, current_memory_space, files_owners, vfork_parent_opt, is_shared_mm) = {
         let proc = process.lock();
         let files_owners = proc.files.lock().owners();
-        (proc.tgid, proc.memory_space, files_owners)
+        (
+            proc.tgid,
+            proc.memory_space,
+            files_owners,
+            proc.vfork_parent,
+            Arc::strong_count(&proc.mm) > 1,
+        )
     };
     // GAP-5 slice 3: exec drains close-on-exec descriptors from the fd table;
     // a table another task still holds must not change under it. Linux would
@@ -651,28 +715,31 @@ pub(super) fn exec_from_bytes(
         return Err(SyscallError::EBUSY);
     }
 
-    // R118-1 FIX: Refuse exec when other tasks share this address space (CLONE_VM).
-    //
-    // thread_group_size(tgid) only counts CLONE_THREAD siblings (same tgid).
-    // A process created via CLONE_VM without CLONE_THREAD has a different tgid
-    // but shares the same memory_space.  If exec freed the old page tables,
-    // that CLONE_VM sibling would still reference the freed CR3 → UAF.
-    //
-    // R136-1 FIX: address_space_share_count() now counts ALL non-Terminated
-    // processes (including Zombies) that share the same memory_space. A Zombie
-    // retains its memory_space reference until reaped by cleanup_zombie(), so
-    // it must be counted to prevent double-free of CR3 page tables.
-    //
-    // P1-D FIX: arm `exec_in_progress` in the SAME Process-lock critical section
-    // as the share_count recheck (count under PROCESS_TABLE, then re-lock Process
-    // and re-validate). A concurrent sys_clone(CLONE_VM) either:
-    //   - publishes child.memory_space first → share_count > 1 → EBUSY here, or
-    //   - sees exec_in_progress after this arm → EBUSY on the clone recheck.
-    // The previous ordering (share_count, then long unlocked work, then arm)
-    // left a window where clone could attach mid-exec and observe a rewritten
-    // MmState / freed CR3.
+    // N4: A single-threaded `CLONE_VFORK | CLONE_VM` child (used by glibc
+    // `posix_spawn`) legitimately shares `memory_space` and `mm` with its
+    // suspended parent. Detach it onto a newly admitted private `MmState`
+    // and fresh address space without touching or freeing the parent's VM,
+    // then wake the vfork parent once the replacement is committed.
+    let detaching_vfork_vm = vfork_parent_opt.is_some() && is_shared_mm;
+    let prepared_detached_mm = if detaching_vfork_vm {
+        let mm_bytes =
+            mm::arc_charge_bytes::<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>()
+                .map_err(|_| SyscallError::ENOMEM)?;
+        let mm_res = mm::try_reserve_heap(mm::HeapClass::CoreProcess, mm_bytes)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let new_mm = Arc::try_new(crate::owner_lock::OwnerCpuMutex::new(
+            crate::process::MmState::new(security::randomized_mmap_base(
+                crate::process::DEFAULT_MMAP_BASE,
+            )),
+        ))
+        .map_err(|_| SyscallError::ENOMEM)?;
+        Some((new_mm, mm_res))
+    } else {
+        None
+    };
+
     let share_count = address_space_share_count(current_memory_space);
-    if share_count > 1 {
+    if !detaching_vfork_vm && share_count > 1 {
         kprintln!(
             "exec_from_bytes: refusing exec with {} CLONE_VM sibling(s) sharing address space (cr3=0x{:x})",
             share_count - 1,
@@ -738,7 +805,9 @@ pub(super) fn exec_from_bytes(
         // P1-D: this arm is also the mutual-exclusion edge against concurrent
         // sys_clone(CLONE_VM) attach (clone rechecks exec_in_progress).
         proc.exec_in_progress = true;
-        proc.mm.lock().exec_pending_bytes = 0; // Clear any stale value
+        if !detaching_vfork_vm {
+            proc.mm.lock().exec_pending_bytes = 0; // Clear any stale value
+        }
         (ms, ums, cg)
     };
     // Armed: from here every sys_exec exit clears the flag.
@@ -749,7 +818,7 @@ pub(super) fn exec_from_bytes(
     // Re-check sole ownership after arming. Any CLONE_VM that published before
     // the arm is visible to the count; any that races after the arm fails its
     // recheck on exec_in_progress.
-    if address_space_share_count(old_memory_space) > 1 {
+    if !detaching_vfork_vm && address_space_share_count(old_memory_space) > 1 {
         kprintln!(
             "exec_from_bytes: refusing exec — CLONE_VM sibling appeared before arm (cr3=0x{:x})",
             old_memory_space
@@ -790,6 +859,9 @@ pub(super) fn exec_from_bytes(
         cgroup_id: cgroup::CgroupId,
         /// R125-1 FIX: Total bytes charged by load_elf() (segments + stack).
         charged_bytes: u64,
+        /// N4: True when `exec_pending_bytes` is tracked in `process.mm` (false
+        /// when detaching a `CLONE_VFORK | CLONE_VM` child from its parent's mm).
+        pending_in_mm: bool,
         committed: bool,
     }
 
@@ -799,6 +871,7 @@ pub(super) fn exec_from_bytes(
             old_space: usize,
             old_user_space: usize,
             new_space: usize,
+            pending_in_mm: bool,
         ) -> Self {
             Self {
                 process,
@@ -808,6 +881,7 @@ pub(super) fn exec_from_bytes(
                 new_user_space: 0,
                 cgroup_id: 0,
                 charged_bytes: 0,
+                pending_in_mm,
                 committed: false,
             }
         }
@@ -841,7 +915,9 @@ pub(super) fn exec_from_bytes(
                 if self.charged_bytes > 0 {
                     let rollback_cgroup_id = {
                         let proc = self.process.lock();
-                        proc.mm.lock().exec_pending_bytes = 0;
+                        if self.pending_in_mm {
+                            proc.mm.lock().exec_pending_bytes = 0;
+                        }
                         proc.cgroup_id
                     };
                     // Use fresh cgroup_id from process (post-migration safe).
@@ -870,6 +946,7 @@ pub(super) fn exec_from_bytes(
         old_memory_space,
         old_user_memory_space,
         new_memory_space,
+        !detaching_vfork_vm,
     );
 
     // 切换到新地址空间 (KPTI user PML4 not yet created — pass 0)
@@ -901,7 +978,7 @@ pub(super) fn exec_from_bytes(
     // R149-3 FIX: Use the same exec_cgroup_id for guard (not re-read).
     // Also set exec_pending_bytes so compute_cgroup_charged_bytes() includes
     // these in-flight charges during any concurrent migration.
-    {
+    if !detaching_vfork_vm {
         let proc = process.lock();
         proc.mm.lock().exec_pending_bytes = load_result.charged_bytes;
     }
@@ -1004,6 +1081,8 @@ pub(super) fn exec_from_bytes(
         old_shared_regions,
         old_file_regions,
         exec_tgid,
+        displaced_old_mm,
+        vfork_parent_to_wake,
     ) = {
         let mut proc = process.lock();
 
@@ -1034,6 +1113,7 @@ pub(super) fn exec_from_bytes(
         let old_user_space = proc.user_memory_space;
         let old_shared_regions;
         let old_file_regions;
+        let displaced_old_mm;
 
         proc.memory_space = new_memory_space;
         // H.3 KPTI: Set user PML4 root (0 if KPTI disabled)
@@ -1083,9 +1163,33 @@ pub(super) fn exec_from_bytes(
         // Skip PROT_NONE reservations: never allocated frames or charged
         // memory (R123-1 invariant INV-MM-PROT-NONE).
         //
-        // D3-ARC-MM-SHARED: Lock MmState once for all mm field accesses in
-        // this block. The mm lock is held inside the proc lock scope.
-        {
+        // D3-ARC-MM-SHARED + N4: When detaching a `CLONE_VFORK | CLONE_VM` child
+        // from its suspended parent's shared `MmState`, install the newly admitted
+        // private `MmState` without uncharging or mutating the parent's `MmState`.
+        if let Some((new_mm, new_mm_res)) = prepared_detached_mm {
+            let cgroup_id = proc.cgroup_id;
+            {
+                let mut mm = new_mm.lock();
+                mm.pt_ledger_authoritative = true;
+                let new_pt_bytes = (load_result.pt_frames.len() as u64).saturating_mul(0x1000);
+                if new_pt_bytes > 0 {
+                    cgroup::charge_memory_forced(cgroup_id, new_pt_bytes);
+                    mm.record_pt_charge(&load_result.pt_frames);
+                }
+                mm.elf_charged_bytes = load_result.charged_bytes;
+                mm.elf_segments = new_elf_segments;
+                mm.stack_floor_committed = load_result.stack_floor as usize;
+                mm.stack_top = load_result.stack_top as usize;
+                mm.vvar_va = load_result.vvar_va;
+                mm.vdso_va = load_result.vdso_va;
+                mm.brk_start = load_result.brk_start;
+                mm.brk = load_result.brk_start;
+            }
+            displaced_old_mm = Some(proc.commit_detached_mm(new_mm, new_mm_res));
+            old_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+            old_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+        } else {
+            displaced_old_mm = None;
             let cgroup_id = proc.cgroup_id;
             let mut mm = proc.mm.lock();
             for (&_base, &len_with_flags) in mm.mmap_regions.iter() {
@@ -1115,81 +1219,39 @@ pub(super) fn exec_from_bytes(
                 cgroup::uncharge_memory(cgroup_id, elf_bytes);
             }
 
-            // J2-9 FIX: Uncharge the old image's page-table-frame kmem. exec()
-            // replaces the whole address space; free_address_space(old_space)
-            // below (~line 4518) SYNCHRONOUSLY frees the old AS's entire
-            // page-table hierarchy, so a stale pt_charged_bytes would leak
-            // memory_current monotonically across every execve() (container DoS)
-            // AND propagate phantom bytes cross-cgroup on a later migration. exec
-            // already rejected shared/CLONE_VM address spaces, so this runs
-            // ungated (the last and only holder).
+            // J2-9 FIX: Uncharge the old image's page-table-frame kmem.
             let pt_bytes = mm.pt_charged_bytes;
             if pt_bytes > 0 {
                 cgroup::uncharge_memory(cgroup_id, pt_bytes);
             }
             mm.pt_charged_bytes = 0;
-            // R171-CG1x0 FIX (M2-1 SLICE-0): the wholesale uncharge above drained
-            // both lanes (INVARIANT I'); clear the frame-identity ledger and reset
-            // the basis so the fresh image starts authoritative with no stale frame
-            // keys (a reused physical frame in the new AS cannot collide).
             mm.pt_charged_frames.clear();
             mm.shared_fault_pt_frames.clear();
             mm.pt_inherited_bytes = 0;
             mm.pt_ledger_authoritative = true;
-            // M2-1 SLICE-4d: charge + ledger the NEW image's page-table-frame kmem — the
-            // intermediate PT/PD/PDPT frames load_elf built for this fresh AS (recorded by
-            // RecordingFrameAllocator). SOFT/forced charge: the count is knowable only
-            // after load_elf ran (a hard reject would orphan already-built tables uncharged
-            // = a worse bypass). Folded HERE, right after the old image's ledger is cleared,
-            // onto the now-fresh authoritative ledger, under this same Process+MmState
-            // commit (exec_in_progress also blocks migration across the whole exec window).
-            // PT is charged ONLY on this success commit; any earlier exec failure tears down
-            // the new AS via ExecSpaceGuard with PT never charged. record_pt_charge bumps
-            // pt_charged_bytes and preserves INVARIANT I'.
             let new_pt_bytes = (load_result.pt_frames.len() as u64).saturating_mul(0x1000);
             if new_pt_bytes > 0 {
                 cgroup::charge_memory_forced(cgroup_id, new_pt_bytes);
                 mm.record_pt_charge(&load_result.pt_frames);
             }
 
-            // R131-6 FIX: Reset per-task charge counter — the old image's charges
-            // were fully uncharged above; new ELF image starts with a clean slate.
             mm.vm_charged_bytes = 0;
             mm.lazy_anon_resident_bytes = 0;
             mm.locked_vm_bytes = 0;
             mm.mlockall_flags = 0;
-            mm.brk_pending_growth = 0; // R144-1 FIX: Clear pending brk growth on exec
-                                       // R165-1 FIX: clear any brk reservation on exec image replacement.
-                                       // exec already rejects multithreaded/shared-VM callers, so no sibling
-                                       // brk can be in flight here; reset defensively for a clean slate.
+            mm.brk_pending_growth = 0;
             mm.brk_in_progress = false;
             mm.fork_in_progress = false;
-            // R172-16: clear the brk-grow VA reservation on exec too (clean slate).
             mm.brk_grow_resv_lo = 0;
             mm.brk_grow_resv_hi = 0;
-            // M0-7 item7 SLICE 4: clear any stack-grow reservation / in-flight lane on
-            // exec image replacement (exec already rejects multithreaded/shared-VM, so no
-            // sibling grow can be in flight; reset defensively). The watermark is set to
-            // the fresh image's mapped floor below, after elf_charged_bytes.
             mm.stack_grow_pending_bytes = 0;
             mm.stack_grow_in_progress = false;
-            mm.mprotect_pending_bytes = 0; // R147-1 FIX: Clear pending mprotect charges on exec
-            mm.mremap_uncharged_reserve_bytes = 0; // LEAD-MREMAP-MIGRATE-1: no mremap survives exec
+            mm.mprotect_pending_bytes = 0;
+            mm.mremap_uncharged_reserve_bytes = 0;
             mm.mremap_lazy_uncharged_reserve_bytes = 0;
-            mm.exec_pending_bytes = 0; // R149-3 FIX: Charge now reflected in elf_charged_bytes
-                                       // R137-1 FIX: Record the new ELF image's cgroup charges (segments + stack)
-                                       // so that process exit and subsequent exec can uncharge them. The old
-                                       // image's elf_charged_bytes were already uncharged above alongside
-                                       // mmap_regions and brk. Safe to set before space_guard.commit() because
-                                       // no fallible operations remain between lock release and commit(); if the
-                                       // guard were to roll back, it uncharges via its own charged_bytes field.
+            mm.exec_pending_bytes = 0;
             mm.elf_charged_bytes = load_result.charged_bytes;
             mm.elf_segments = new_elf_segments;
-            // M0-7 item7 SLICE 4: the fresh image's eager stack is mapped down to the
-            // architectural mapped floor (allocate_user_stack_tracked maps the whole
-            // window minus the guard), so the demand-grow watermark starts there. A
-            // future SLICE-5 grow lowers it; a fork COPIES it (the grown region is
-            // COW-inherited). Charged DATA below this floor goes to elf_charged_bytes.
             mm.stack_floor_committed = load_result.stack_floor as usize;
             mm.stack_top = load_result.stack_top as usize;
             mm.vvar_va = load_result.vvar_va;
@@ -1202,25 +1264,9 @@ pub(super) fn exec_from_bytes(
                 &mut mm.file_regions,
                 mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             );
-            // exec replaces the whole userspace image, so every VMA the old
-            // image owned must be dropped: the uncharge loop above already
-            // released their cgroup bytes. Leaving the entries behind lets a
-            // stale region describe an address the new image now uses, which
-            // makes sys_brk refuse to grow (overlap check) and makes sys_mmap
-            // fail its Phase-1 overlap test with a spurious ENOMEM. It also
-            // re-uncharges those same bytes on every later exec. `clear()`
-            // drops the entries and returns their admission capacity.
             mm.mmap_regions.clear();
             mm.reset_lazy_anon_cache_empty();
-            // H.2 Partial KASLR: Re-randomize mmap base on exec for ASLR
-            // ST-K3 FIX: use the shared constant (was a duplicated 0x4000_0000
-            // literal — the old 1 GiB window collided with the inherited
-            // identity map's huge pages; see process.rs DEFAULT_MMAP_BASE).
             mm.next_mmap_addr = security::randomized_mmap_base(crate::process::DEFAULT_MMAP_BASE);
-
-            // 初始化堆管理（brk）
-            // brk_start 和 brk 初始化为 ELF 最高段末尾（页对齐）
-            // 这确保 brk(0) 返回正确的初始值，malloc 才能正常工作
             mm.brk_start = load_result.brk_start;
             mm.brk = load_result.brk_start;
         }
@@ -1337,6 +1383,8 @@ pub(super) fn exec_from_bytes(
         // The name was built fallibly BEFORE the point of no return; this is a
         // pure move (no allocation) under this same already-held Process lock.
         proc.commit_prepared_name(comm_name);
+        proc.commit_prepared_exe_path(prepared_exe_path);
+        let vfork_parent_to_wake = proc.vfork_parent.take();
 
         (
             old_space,
@@ -1347,6 +1395,8 @@ pub(super) fn exec_from_bytes(
             old_shared_regions,
             old_file_regions,
             exec_tgid,
+            displaced_old_mm,
+            vfork_parent_to_wake,
         )
     };
 
@@ -1427,6 +1477,13 @@ pub(super) fn exec_from_bytes(
     // walk and are released only after every leaf has been detached.
     drop(old_shared_regions);
     drop(old_file_regions);
+    drop(displaced_old_mm);
+
+    // N4: Wake a parent suspended in `sys_clone(CLONE_VFORK)` now that this
+    // child has detached from the parent's address space and activated its own.
+    if let Some(vp) = vfork_parent_to_wake {
+        crate::process::wake_vfork_parent(vp, process_pid);
+    }
 
     // GAP-5 futex parity (review F7): the old image's futex buckets go with it.
     let futex_space = Arc::as_ptr(&process.lock().mm) as usize;
@@ -1765,6 +1822,7 @@ pub(super) fn sys_spawn_image(
         argv_vec,
         envp_vec,
         execfn,
+        None,
         ExecEntry::Caller(peak),
     )
 }
@@ -1822,7 +1880,7 @@ pub(super) fn sys_execve(
     // R172-P6-F5: resolve the shebang chain via the extracted, boot-testable helper. The
     // point of no return (exec_from_bytes) stays the caller's job here, reached EXACTLY ONCE
     // at the leaf — so the PONR-once-at-leaf discipline is unchanged.
-    let (elf_bytes, cur_argv) = resolve_exec_chain(orig_path, argv_vec, exec_read_file)?;
+    let (elf_bytes, cur_argv, leaf_path) = resolve_exec_chain(orig_path, argv_vec, exec_read_file)?;
 
     exec_from_bytes(
         process,
@@ -1830,24 +1888,25 @@ pub(super) fn sys_execve(
         cur_argv,
         envp_vec,
         execfn,
+        Some(leaf_path),
         ExecEntry::Caller(peak),
     )
 }
 
-/// R172-P6-F5: resolve the `#!` shebang interpreter chain to the FINAL image bytes + the
-/// rebuilt argv, BEFORE any address-space mutation, so a mid-chain error
-/// (ENOENT/EACCES/ELOOP/parse) returns with the caller's image INTACT. Parameterized by a
-/// `read` callback so the depth-cap (`MAX_SHEBANG_DEPTH` -> ELOOP) and argv-threading logic —
-/// which a green boot cannot exercise — is unit-testable with a mock path->bytes map. The
-/// PONR (`exec_from_bytes`) is the SOLE caller's job AFTER this returns, kept out of the loop
-/// so the point of no return stays exactly-once-at-the-leaf.
 pub(super) fn resolve_exec_chain<
     F: FnMut(&str) -> Result<crate::elf_loader::ExecImage, SyscallError>,
 >(
     orig_path: alloc::string::String,
     orig_argv: Vec<Vec<u8>>,
     mut read: F,
-) -> Result<(crate::elf_loader::ExecImage, Vec<Vec<u8>>), SyscallError> {
+) -> Result<
+    (
+        crate::elf_loader::ExecImage,
+        Vec<Vec<u8>>,
+        alloc::string::String,
+    ),
+    SyscallError,
+> {
     let mut cur_path = orig_path;
     let mut cur_argv = orig_argv;
     let mut depth: usize = 0;
@@ -1876,7 +1935,7 @@ pub(super) fn resolve_exec_chain<
         cur_path = interp_path; // next hop reads the interpreter file
                                 // `bytes` drops here => at most one MAX_EXEC_IMAGE_SIZE buffer is live.
     };
-    Ok((elf_bytes, cur_argv))
+    Ok((elf_bytes, cur_argv, cur_path))
 }
 
 /// M0-4: pure self-test for the exec-disambiguation helpers. Covers the logic a
@@ -1969,11 +2028,12 @@ pub fn run_exec_disambiguation_self_test() {
     // (i) ELF leaf at hop 0 => bytes returned, argv untouched.
     {
         let argv = alloc::vec![b"prog".to_vec()];
-        let (bytes, out) =
+        let (bytes, out, leaf) =
             resolve_exec_chain(String::from("/bin/elf"), argv.clone(), |_p| Ok(elf()))
                 .expect("ELF leaf at hop 0");
         assert!(bytes.prefix_slice(8).starts_with(b"\x7FELF"));
         assert_eq!(out, argv, "ELF leaf must leave argv untouched");
+        assert_eq!(leaf, "/bin/elf");
     }
     // (ii) 4-deep #! chain terminating in ELF => Ok (depth == MAX_SHEBANG_DEPTH succeeds).
     {
@@ -2015,7 +2075,7 @@ pub fn run_exec_disambiguation_self_test() {
     }
     // (iv) a non-ELF, non-#! leaf returns its bytes (load_elf_image rejects later — must NOT loop).
     {
-        let (bytes, _argv) =
+        let (bytes, _argv, leaf) =
             resolve_exec_chain(String::from("/data"), alloc::vec![b"d".to_vec()], |_p| {
                 Ok(crate::elf_loader::ExecImage::from_vec(
                     b"plain data".to_vec(),
@@ -2023,6 +2083,7 @@ pub fn run_exec_disambiguation_self_test() {
             })
             .expect("non-ELF non-#! leaf returns bytes");
         assert_eq!(bytes.prefix_slice(16), b"plain data");
+        assert_eq!(leaf, "/data");
     }
     // (v) argv reconstruction across one hop: /s (#!/i -a) with argv [s,x] => [/i,-a,/s,x].
     {
@@ -2035,12 +2096,13 @@ pub fn run_exec_disambiguation_self_test() {
                 _ => Err(SyscallError::ENOENT),
             }
         };
-        let (_b, argv) = resolve_exec_chain(
+        let (_b, argv, leaf) = resolve_exec_chain(
             String::from("/s"),
             alloc::vec![b"s".to_vec(), b"x".to_vec()],
             read,
         )
         .expect("one-hop argv reconstruction");
+        assert_eq!(leaf, "/i");
         assert_eq!(
             argv,
             alloc::vec![
@@ -2050,5 +2112,32 @@ pub fn run_exec_disambiguation_self_test() {
                 b"x".to_vec()
             ]
         );
+    }
+
+    // --- N4: normalize_exec_exe_path ---
+    assert_eq!(normalize_exec_exe_path(""), None);
+    assert_eq!(
+        normalize_exec_exe_path("/usr/bin/../bin/./gcc").as_deref(),
+        Some("/usr/bin/gcc")
+    );
+    assert_eq!(normalize_exec_exe_path("///").as_deref(), Some("/"));
+}
+
+#[cfg(test)]
+mod n4_exec_exe_path_tests {
+    use super::normalize_exec_exe_path;
+
+    #[test]
+    fn normalizes_absolute_and_dotdot_paths() {
+        assert_eq!(normalize_exec_exe_path(""), None);
+        assert_eq!(
+            normalize_exec_exe_path("/mnt/test/usr/bin/../bin/./gcc").as_deref(),
+            Some("/mnt/test/usr/bin/gcc")
+        );
+        assert_eq!(
+            normalize_exec_exe_path("/../../bin/busybox").as_deref(),
+            Some("/bin/busybox")
+        );
+        assert_eq!(normalize_exec_exe_path("///").as_deref(), Some("/"));
     }
 }

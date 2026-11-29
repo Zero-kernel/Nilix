@@ -3773,6 +3773,11 @@ pub struct Process {
     /// 进程名称
     pub name: String,
 
+    /// N4: Canonical/resolved executable path exposed via `/proc/[pid]/exe`.
+    /// Updated on `execve` and inherited across `fork`/`clone`; empty until
+    /// first path-based `execve` (zero heap allocation at birth).
+    pub exe_path: String,
+
     /// 进程状态
     pub state: ProcessState,
 
@@ -4018,6 +4023,14 @@ pub struct Process {
 
     /// 等待的子进程（Some(0) 表示等待任意子进程，Some(pid) 表示等待特定子进程）
     pub waiting_child: Option<ProcessId>,
+
+    /// N4: For a `CLONE_VFORK` child, the blocked parent PID to wake when this
+    /// child either replaces its address space via `execve` or terminates.
+    pub vfork_parent: Option<ProcessId>,
+
+    /// N4: For a parent blocked inside `sys_clone(CLONE_VFORK)`, the child PID
+    /// whose `execve` or exit will release this parent.
+    pub vfork_waiting_child: Option<ProcessId>,
 
     /// 子进程列表
     pub children: AdmittedVec<ProcessId>,
@@ -4336,6 +4349,8 @@ pub struct Process {
     /// Declared last so all payload-owned allocations are destroyed before this
     /// payload charge is released.
     _name_heap_charge: Option<HeapCharge>,
+    _exe_path_heap_charge: Option<HeapCharge>,
+    _vfork_mm_heap_charge: Option<HeapCharge>,
     _heap_charge: Option<HeapCharge>,
 }
 
@@ -4383,6 +4398,21 @@ impl Process {
         self.enter_ready_at(now_tick);
         self.waiting_child = None;
         true
+    }
+
+    /// N4: Wake a parent blocked inside `sys_clone(CLONE_VFORK)` once `child_pid`
+    /// has detached via `execve` or terminated.
+    pub fn wake_for_vfork_done(&mut self, child_pid: ProcessId, now_tick: u64) -> bool {
+        if self.vfork_waiting_child != Some(child_pid) {
+            return false;
+        }
+        self.vfork_waiting_child = None;
+        if self.state == ProcessState::Blocked {
+            self.enter_ready_at(now_tick);
+            true
+        } else {
+            false
+        }
     }
 
     /// Wait identity is independent of mutable namespace maps and survives exit.
@@ -4737,6 +4767,44 @@ impl Process {
         }
     }
 
+    /// N4: Publish an already-admitted `/proc/[pid]/exe` path with no allocation
+    /// or recoverable failure inside exec's post-PONR commit window.
+    pub fn commit_prepared_exe_path(&mut self, prepared: Option<PreparedExePath>) {
+        match prepared {
+            Some(PreparedExePath { path, reservation }) => {
+                let new_charge = reservation.commit().expect("prepared exe-path charge");
+                let old = core::mem::replace(&mut self.exe_path, path);
+                drop(old);
+                if let Some(old_charge) = self._exe_path_heap_charge.replace(new_charge) {
+                    drop(old_charge);
+                }
+            }
+            None => {
+                let old = core::mem::take(&mut self.exe_path);
+                drop(old);
+                if let Some(old_charge) = self._exe_path_heap_charge.take() {
+                    drop(old_charge);
+                }
+            }
+        }
+    }
+
+    /// N4: Replace a shared `CLONE_VM` `MmState` with a newly admitted private
+    /// `MmState` when a `CLONE_VFORK` child executes `execve`. Returns the
+    /// displaced shared `Arc` so the caller can drop it outside the PCB lock.
+    pub fn commit_detached_mm(
+        &mut self,
+        new_mm: Arc<OwnerCpuMutex<MmState>>,
+        reservation: HeapReservation,
+    ) -> Arc<OwnerCpuMutex<MmState>> {
+        let new_charge = reservation.commit().expect("prepared detached mm charge");
+        let displaced = core::mem::replace(&mut self.mm, new_mm);
+        if let Some(old_charge) = self._vfork_mm_heap_charge.replace(new_charge) {
+            drop(old_charge);
+        }
+        displaced
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_with_allocations(
         pid: ProcessId,
@@ -4810,6 +4878,7 @@ impl Process {
                 ppid: _,
                 is_thread: _,
                 name: _,
+                exe_path: _,
                 state: _,
                 stopped: _,
                 pending_signals: _,
@@ -4854,6 +4923,8 @@ impl Process {
                 pending_kill: _,
                 pending_exit_code: _,
                 waiting_child: _,
+                vfork_parent: _,
+                vfork_waiting_child: _,
                 children: _,
                 children_reserved: _,
                 children_incomplete: _,
@@ -4904,6 +4975,8 @@ impl Process {
                 #[cfg(feature = "kcov")]
                     kcov: _,
                 _name_heap_charge: _,
+                _exe_path_heap_charge: _,
+                _vfork_mm_heap_charge: _,
                 _heap_charge: _,
             } = p;
         };
@@ -4916,6 +4989,7 @@ impl Process {
         addr_of_mut!((*dst).ppid).write(ppid);
         addr_of_mut!((*dst).is_thread).write(false);
         addr_of_mut!((*dst).name).write(name);
+        addr_of_mut!((*dst).exe_path).write(String::new());
         addr_of_mut!((*dst).state).write(ProcessState::Ready);
         addr_of_mut!((*dst).stopped).write(false); // R98-1 FIX: Job-control stop flag starts cleared
         addr_of_mut!((*dst).pending_signals).write(PendingSignals::new());
@@ -4977,6 +5051,8 @@ impl Process {
         addr_of_mut!((*dst).pending_kill).write(AtomicBool::new(false));
         addr_of_mut!((*dst).pending_exit_code).write(AtomicI32::new(0));
         addr_of_mut!((*dst).waiting_child).write(None);
+        addr_of_mut!((*dst).vfork_parent).write(None);
+        addr_of_mut!((*dst).vfork_waiting_child).write(None);
         addr_of_mut!((*dst).children).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).children_reserved).write(0);
         addr_of_mut!((*dst).children_incomplete).write(false);
@@ -5047,6 +5123,8 @@ impl Process {
         #[cfg(feature = "kcov")]
         addr_of_mut!((*dst).kcov).write(None);
         addr_of_mut!((*dst)._name_heap_charge).write(None);
+        addr_of_mut!((*dst)._exe_path_heap_charge).write(None);
+        addr_of_mut!((*dst)._vfork_mm_heap_charge).write(None);
         addr_of_mut!((*dst)._heap_charge).write(heap_charge);
     }
 
@@ -6169,6 +6247,33 @@ impl PreparedProcessName {
     }
 }
 
+/// N4: Fallibly heap-admitted `/proc/[pid]/exe` path staged before exec PONR
+/// or fork/clone publication.
+pub struct PreparedExePath {
+    path: String,
+    reservation: HeapReservation,
+}
+
+impl PreparedExePath {
+    pub fn try_new(raw: &str) -> Result<Self, ProcessCreateError> {
+        let estimated =
+            vec_charge_bytes::<u8>(raw.len()).map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let mut reservation = try_reserve_heap(HeapClass::CoreProcess, estimated)
+            .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let mut path = String::new();
+        path.try_reserve_exact(raw.len())
+            .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        reservation
+            .resize(
+                vec_charge_bytes::<u8>(path.capacity())
+                    .map_err(|_| ProcessCreateError::OutOfMemory)?,
+            )
+            .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        path.push_str(raw);
+        Ok(Self { path, reservation })
+    }
+}
+
 pub trait IntoProcessNameSnapshot {
     fn into_process_name_snapshot(self) -> ProcessNameSnapshot;
 }
@@ -6895,6 +7000,11 @@ fn try_recycle_reaped_pcb(
             && proc.kernel_stack_rcu.is_none()
             && proc.watchdog_handle.is_none()
             && proc._name_heap_charge.is_none()
+            && proc._exe_path_heap_charge.is_none()
+            && proc._vfork_mm_heap_charge.is_none()
+            && proc.exe_path.capacity() == 0
+            && proc.vfork_parent.is_none()
+            && proc.vfork_waiting_child.is_none()
             && proc.name.capacity() <= PCB_RECYCLE_MAX_NAME_CAP;
 
         // Atomically prove exclusive ownership (`strong == 1 && weak == 0`) of
@@ -7112,6 +7222,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ppid: _,
                 is_thread: _,
                 name: _,
+                exe_path: _,
                 state: _,
                 stopped: _,
                 pending_signals: _,
@@ -7156,6 +7267,8 @@ fn try_pop_recycled_pcb_for_fork(
                 pending_kill: _,
                 pending_exit_code: _,
                 waiting_child: _,
+                vfork_parent: _,
+                vfork_waiting_child: _,
                 children: _,
                 children_reserved: _,
                 children_incomplete: _,
@@ -7206,6 +7319,8 @@ fn try_pop_recycled_pcb_for_fork(
                 #[cfg(feature = "kcov")]
                     kcov: _,
                 _name_heap_charge: _,
+                _exe_path_heap_charge: _,
+                _vfork_mm_heap_charge: _,
                 _heap_charge: _,
             } = p;
         };
@@ -7219,6 +7334,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.is_thread = false;
         proc.name.clear();
         proc.name.push_str(name.as_str());
+        proc.exe_path.clear();
         proc.state = ProcessState::Ready;
         proc.stopped = false;
         proc.pending_signals = PendingSignals::new();
@@ -7258,6 +7374,8 @@ fn try_pop_recycled_pcb_for_fork(
         proc.pending_kill.store(false, Ordering::Release);
         proc.pending_exit_code.store(0, Ordering::Release);
         proc.waiting_child = None;
+        proc.vfork_parent = None;
+        proc.vfork_waiting_child = None;
         // children already cleared on park
         proc.children_reserved = 0;
         proc.children_incomplete = false;
@@ -14689,6 +14807,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let retarget_group: Option<Arc<ThreadGroup>>;
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: AdmittedMap<i32, FileDescriptor>;
+        let vfork_parent: Option<ProcessId>;
         // RF184-1: Removed mmap_snapshot (allocation-free validation)
 
         {
@@ -14722,6 +14841,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             proc.state = ProcessState::Zombie;
             proc.exit_code = Some(exit_code);
             parent_pid = proc.ppid;
+            vfork_parent = proc.vfork_parent.take();
             // R158-10 FIX: take() instead of clone()+clear() — avoids infallible alloc on exit.
             children_to_reparent =
                 core::mem::replace(&mut proc.children, AdmittedVec::new(HeapClass::CoreProcess));
@@ -15071,6 +15191,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             (Arc::clone(&proc.thread_group), self_exit_on_cpu)
         };
 
+        // N4: Release a parent blocked in `sys_clone(CLONE_VFORK)` once this
+        // child has completed teardown and will never touch the shared VM again.
+        if let Some(vp) = vfork_parent {
+            wake_vfork_parent(vp, pid);
+        }
+
         if tgid == pid {
             // GAP-5 slice 4 G1: a group is reported once, when its last member
             // is gone. Decided under PROCESS_TABLE after the teardown_done store
@@ -15213,6 +15339,22 @@ fn notify_parent_of_group_exit(
         }
     }
     if wake_parent {
+        let _ = crate::signal::kernel_kick_published();
+    }
+}
+
+/// N4: Wake a parent blocked in `sys_clone(CLONE_VFORK)` once `child_pid` has
+/// detached its address space via `execve` or completed exit teardown.
+/// Call with NO process lock held.
+pub fn wake_vfork_parent(vfork_parent_pid: ProcessId, child_pid: ProcessId) {
+    let Some(parent) = get_process(vfork_parent_pid) else {
+        return;
+    };
+    let woke = {
+        let mut parent_proc = parent.lock();
+        parent_proc.wake_for_vfork_done(child_pid, crate::get_ticks())
+    };
+    if woke {
         let _ = crate::signal::kernel_kick_published();
     }
 }

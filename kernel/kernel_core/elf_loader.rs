@@ -34,8 +34,8 @@ pub const USER_BASE: usize = 0x0040_0000;
 /// 划出，永不映射。
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_E000;
 
-/// 用户栈保留窗口大小（默认 2MB，含低端 1 页守护）
-pub const USER_STACK_SIZE: usize = 0x20_0000;
+/// 用户栈保留窗口大小（默认 8MB，含低端 1 页守护，对齐 Linux x86_64 默认 RLIMIT_STACK）
+pub const USER_STACK_SIZE: usize = 0x80_0000;
 
 /// M0-7 SLICE 5: Eager-mapped top region size (16 KB = 4 pages).
 ///
@@ -61,31 +61,30 @@ pub const USER_STACK_GUARD_SIZE: usize = 0x1000;
 /// 页大小
 const PAGE_SIZE: usize = 0x1000;
 
-/// N2.1: Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
+/// N2.1 / N4: Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
 ///
-/// Raised from 256 KiB to 16 MiB by backing images larger than
-/// `EXEC_IMAGE_HEAP_FAST_BYTES` with physical 4 KiB frames (`ExecImage::Paged`),
-/// keeping kernel heap usage bounded to ~32 KiB of frame descriptors for a full
-/// 16 MiB static binary (such as unmodified static BusyBox).
-pub const MAX_EXEC_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Raised to 64 MiB (supporting full compiler backends such as GCC `cc1` at ~41 MiB)
+/// by backing images larger than `EXEC_IMAGE_HEAP_FAST_BYTES` with physical 4 KiB
+/// frames (`ExecImage::Paged`), keeping kernel heap usage bounded to ~128 KiB of
+/// frame descriptors for a full 64 MiB binary.
+pub const MAX_EXEC_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Small-image threshold that stays on the kernel heap before spilling to
 /// physical 4 KiB frames (`ExecImage::Paged`). Fits easily inside the 2 MiB
 /// kernel heap alongside argv/envp/stack staging.
 pub const EXEC_IMAGE_HEAP_FAST_BYTES: usize = 64 * 1024;
 
-/// N2.1: Maximum pages per single ELF `PT_LOAD` segment.
+/// N2.1 / N4: Maximum pages per single ELF `PT_LOAD` segment.
 ///
-/// Raised from 256 pages (1 MiB) to 4096 pages (16 MiB). Rollback tracking now
-/// records one `MappedRange` per segment (O(segments), <= 528 bytes total)
-/// instead of a per-page `Vec<(Page, PhysFrame)>`, eliminating the heap pressure
-/// that originally forced the 1 MiB cap.
-pub const MAX_ELF_SEGMENT_PAGES: usize = 4096;
+/// Raised from 4096 pages (16 MiB) to 16384 pages (64 MiB) so large compiler
+/// `.text` segments (e.g. GCC `cc1` ~26.4 MiB) load cleanly while rollback
+/// tracking stays O(segments) (`<= 528` bytes total).
+pub const MAX_ELF_SEGMENT_PAGES: usize = 16384;
 
-/// N2.1: Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
-/// ELF binary (8192 pages = 32 MiB) so a crafted binary with `MAX_ELF_LOAD_SEGMENTS`
+/// N2.1 / N4: Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
+/// ELF binary (32768 pages = 128 MiB) so a crafted binary with `MAX_ELF_LOAD_SEGMENTS`
 /// max-sized segments cannot exhaust physical memory in a single exec.
-pub const MAX_ELF_TOTAL_PAGES: usize = 8192;
+pub const MAX_ELF_TOTAL_PAGES: usize = 32768;
 
 /// Maximum `PT_LOAD` segments permitted in one ELF binary.
 pub const MAX_ELF_LOAD_SEGMENTS: usize = 32;
@@ -1839,7 +1838,7 @@ mod tests {
 
     #[test]
     fn n2_1_exec_image_append_read_and_e2big_limits() {
-        assert_eq!(MAX_EXEC_IMAGE_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_EXEC_IMAGE_BYTES, 64 * 1024 * 1024);
         assert!(MAX_EXEC_IMAGE_BYTES > 256 * 1024);
 
         let mut img = ExecImage::new();
@@ -1880,26 +1879,26 @@ mod tests {
 
     #[test]
     fn n2_1_elf_segment_and_total_page_budgets() {
-        assert_eq!(MAX_ELF_SEGMENT_PAGES, 4096);
-        assert_eq!(MAX_ELF_TOTAL_PAGES, 8192);
+        assert_eq!(MAX_ELF_SEGMENT_PAGES, 16384);
+        assert_eq!(MAX_ELF_TOTAL_PAGES, 32768);
 
-        // 2 MiB (512 pages) and 16 MiB (4096 pages) segments are now accepted.
+        // 2 MiB (512 pages) and 64 MiB (16384 pages) segments are now accepted.
         assert_eq!(check_segment_page_budget(512, 0).unwrap(), 512);
         assert_eq!(
             check_segment_page_budget(MAX_ELF_SEGMENT_PAGES, 0).unwrap(),
             MAX_ELF_SEGMENT_PAGES
         );
-        // Two 16 MiB segments fit within the 32 MiB aggregate cap.
+        // Two 64 MiB segments fit within the 128 MiB aggregate cap.
         assert_eq!(
             check_segment_page_budget(MAX_ELF_SEGMENT_PAGES, MAX_ELF_SEGMENT_PAGES).unwrap(),
             MAX_ELF_TOTAL_PAGES
         );
-        // Single segment > 16 MiB is rejected.
+        // Single segment > 64 MiB is rejected.
         assert!(matches!(
             check_segment_page_budget(MAX_ELF_SEGMENT_PAGES + 1, 0),
             Err(ElfLoadError::SegmentOutOfRange)
         ));
-        // Aggregate > 32 MiB is rejected.
+        // Aggregate > 128 MiB is rejected.
         assert!(matches!(
             check_segment_page_budget(1, MAX_ELF_TOTAL_PAGES),
             Err(ElfLoadError::SegmentOutOfRange)

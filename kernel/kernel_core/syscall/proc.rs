@@ -170,6 +170,11 @@ pub(super) const CLONE_FS: u64 = 0x0000_0200;
 pub(super) const CLONE_FILES: u64 = 0x0000_0400;
 /// 共享信号处理器
 pub(super) const CLONE_SIGHAND: u64 = 0x0000_0800;
+/// N4: Parent suspends until child calls `execve` or exits (required by glibc `posix_spawn`).
+pub(super) const CLONE_VFORK: u64 = 0x0000_4000;
+/// Low 8 bits of `clone(2)` flags: exit signal sent to parent (`0` or `SIGCHLD = 17`).
+pub(super) const CLONE_CSIGNAL_MASK: u64 = 0x0000_00FF;
+pub(super) const CLONE_EXIT_SIGCHLD: u64 = 17;
 /// 加入同一线程组
 pub(super) const CLONE_THREAD: u64 = 0x0001_0000;
 /// Share System V semaphore undo state. This kernel has no SysV semaphores,
@@ -218,6 +223,7 @@ pub(super) const NON_VM_INCOMPATIBLE: u64 = CLONE_NEWNS
     | CLONE_FS
     | CLONE_FILES
     | CLONE_SIGHAND
+    | CLONE_VFORK
     | CLONE_THREAD;
 
 /// GAP-5 slice 4 step 7: thread groups (CLONE_SIGHAND|CLONE_THREAD, which
@@ -233,6 +239,7 @@ pub(super) const SUPPORTED_CLONE_FLAGS: u64 = BASE_CLONE_FLAGS
     | CLONE_DETACHED;
 
 pub(super) const BASE_CLONE_FLAGS: u64 = CLONE_VM
+    | CLONE_VFORK
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID
@@ -245,7 +252,10 @@ pub(super) const BASE_CLONE_FLAGS: u64 = CLONE_VM
 
 #[inline]
 pub(super) fn clone_flags_supported(flags: u64) -> bool {
-    flags & !SUPPORTED_CLONE_FLAGS == 0
+    let exit_sig = flags & CLONE_CSIGNAL_MASK;
+    let sig_ok = exit_sig == 0 || exit_sig == CLONE_EXIT_SIGCHLD;
+    let high_flags = flags & !CLONE_CSIGNAL_MASK;
+    sig_ok && (high_flags & !SUPPORTED_CLONE_FLAGS == 0)
 }
 
 #[cfg(test)]
@@ -258,8 +268,12 @@ mod rf186_clone_contract_tests {
             CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_FS | CLONE_FILES
         ));
         assert!(clone_flags_supported(CLONE_VM | CLONE_SETTLS));
-        // CLONE_PTRACE, CLONE_VFORK and CLONE_PARENT stay outside the set.
-        for flag in [0x0000_2000, 0x0000_4000, 0x0000_8000] {
+        assert!(clone_flags_supported(
+            CLONE_VM | CLONE_VFORK | CLONE_EXIT_SIGCHLD
+        ));
+        assert!(clone_flags_supported(CLONE_EXIT_SIGCHLD));
+        // CLONE_PTRACE, CLONE_PARENT, and unsupported exit signals stay outside the set.
+        for flag in [0x0000_2000, 0x0000_8000, 9] {
             assert!(!clone_flags_supported(CLONE_VM | flag));
         }
     }
@@ -325,6 +339,11 @@ pub(super) fn sys_clone(
     // GAP-5 slice 3: a shared fd table must come with the shared capability
     // table its descriptors' cap ids refer to, which only CLONE_THREAD gives.
     if flags & CLONE_FILES != 0 && flags & CLONE_THREAD == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    // N4: CLONE_VFORK suspends the parent until the child replaces its VM or exits;
+    // combining it with CLONE_THREAD is disallowed.
+    if flags & CLONE_VFORK != 0 && flags & CLONE_THREAD != 0 {
         return Err(SyscallError::EINVAL);
     }
     let share_files = flags & CLONE_FILES != 0;
@@ -1811,6 +1830,30 @@ pub(super) fn sys_clone(
         child_arc.lock().ppid = 0;
     }
 
+    // N4: Inherit `/proc/[pid]/exe` path from parent into the cloned child.
+    let parent_exe_prepared = {
+        let parent_exe = parent_arc.lock().exe_path.clone();
+        if parent_exe.is_empty() {
+            None
+        } else {
+            crate::process::PreparedExePath::try_new(&parent_exe).ok()
+        }
+    };
+    if parent_exe_prepared.is_some() {
+        child_arc
+            .lock()
+            .commit_prepared_exe_path(parent_exe_prepared);
+    }
+
+    // N4: Arm CLONE_VFORK parent/child handoff BEFORE publishing the child to
+    // the scheduler so an immediate child execve/exit on another CPU cannot
+    // race ahead of `vfork_waiting_child` / `vfork_parent` setup.
+    let is_vfork = flags & CLONE_VFORK != 0;
+    if is_vfork {
+        parent_arc.lock().vfork_waiting_child = Some(child_pid);
+        child_arc.lock().vfork_parent = Some(parent_pid);
+    }
+
     // Allocation-free publication of the already-reserved queue entry.
     scheduler_permit.commit();
     if let Some(guard) = new_mount_table_guard.as_mut() {
@@ -1931,6 +1974,35 @@ pub(super) fn sys_clone(
         flags,
         flags & CLONE_THREAD != 0
     );
+
+    // N4: For CLONE_VFORK, suspend the calling parent thread until the child
+    // detaches via execve() or completes exit teardown (Linux TASK_KILLABLE).
+    if is_vfork {
+        loop {
+            let snapshot = crate::wait_kick::snapshot();
+            {
+                let mut parent = parent_arc.lock();
+                if parent.vfork_waiting_child != Some(child_pid) {
+                    if parent.state == ProcessState::Blocked {
+                        parent.enter_ready_at(crate::get_ticks());
+                    }
+                    break;
+                }
+                if crate::process::wait_abort_locked(&parent) {
+                    parent.vfork_waiting_child = None;
+                    if parent.state == ProcessState::Blocked {
+                        parent.enter_ready_at(crate::get_ticks());
+                    }
+                    break;
+                }
+                parent.enter_blocked_at(crate::get_ticks());
+            }
+            crate::force_reschedule();
+            if parent_arc.lock().state == ProcessState::Blocked {
+                crate::wait_kick::halt_blocked_wait(snapshot);
+            }
+        }
+    }
 
     // F.1: Return namespace-local PID to parent (Linux semantics)
     Ok(parent_view_pid)
