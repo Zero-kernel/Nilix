@@ -1709,6 +1709,11 @@ pub struct MmState {
     /// Cloned on `fork()` and split in lockstep with `mmap_regions`.
     pub file_regions: mm::AdmittedMap<usize, FileMmapRegion>,
 
+    /// N3.3: Page-aligned `[start, end)` spans of loaded ELF `PT_LOAD` segments
+    /// (main executable + optional `PT_INTERP` dynamic linker), enabling in-place
+    /// `mprotect(PT_GNU_RELRO, PROT_READ)` without mixing ELF frames into `mmap_regions`.
+    pub elf_segments: Vec<(usize, usize)>,
+
     /// Heap start address (page-aligned end of ELF BSS)
     pub brk_start: usize,
 
@@ -1930,6 +1935,7 @@ impl MmState {
             mmap_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             shared_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            elf_segments: Vec::new(),
             brk_start: 0,
             brk: 0,
             next_mmap_addr,
@@ -5697,6 +5703,15 @@ impl Process {
             mm.record_pt_charge(&load_result.pt_frames);
         }
         mm.elf_charged_bytes = load_result.charged_bytes;
+        mm.elf_segments.clear();
+        if mm
+            .elf_segments
+            .try_reserve_exact(load_result.loaded_segments.len())
+            .is_ok()
+        {
+            mm.elf_segments
+                .extend_from_slice(&load_result.loaded_segments);
+        }
         mm.stack_floor_committed = crate::elf_loader::user_stack_mapped_floor() as usize;
         mm.brk_start = load_result.brk_start;
         mm.brk = load_result.brk_start;

@@ -412,6 +412,8 @@ pub extern "C" fn _start() -> ! {
     test_n3_2b_private_file_mmap(&mut results);
     // N3.2c: MAP_SHARED file-backed mmap, msync(2), and Page Cache coherence.
     test_n3_2c_shared_file_mmap_and_msync(&mut results);
+    // N3.3: ET_DYN PIE, PT_INTERP dynamic linker handoff, AT_BASE/AT_ENTRY/AT_PHDR, and ELF RELRO mprotect.
+    test_n3_3_dynamic_elf_pt_interp(&mut results);
 
     // Print summary
     println("");
@@ -5080,6 +5082,241 @@ unsafe fn n3_2c_shared_file_mmap_and_msync_inner() -> Result<(), &'static str> {
     if pn != 8 || persisted != MAGIC_UNMAP {
         return Err("MAP_SHARED store did not persist across munmap without msync");
     }
+    Ok(())
+}
+
+/// N3.3: Dynamic ELF loading (`ET_DYN` PIE, `PT_INTERP` interpreter handoff,
+/// `AT_BASE`/`AT_ENTRY`/`AT_PHDR`, `brk_start` isolation, ELF RELRO `mprotect`,
+/// and negative `ENOENT`/`EACCES`/`ENOEXEC` checks).
+fn test_n3_3_dynamic_elf_pt_interp(results: &mut TestResult) {
+    print("Testing N3.3 ET_DYN PIE, PT_INTERP, AT_BASE, and RELRO mprotect... ");
+    let name =
+        "N3.3 ET_DYN PIE, PT_INTERP handoff, AT_BASE/AT_ENTRY/AT_PHDR, and ELF RELRO mprotect";
+    match unsafe { n3_3_dynamic_elf_pt_interp_inner() } {
+        Ok(()) => results.pass(name),
+        Err(reason) => {
+            print("  N3.3 leg: ");
+            println(reason);
+            results.fail(name);
+        }
+    }
+}
+
+unsafe fn n3_3_dynamic_elf_pt_interp_inner() -> Result<(), &'static str> {
+    const SYS_EXECVE: u64 = 59;
+    const ENOENT: i32 = 2;
+    const ENOEXEC: i32 = 8;
+
+    // 1. Static PIE: AT_BASE==0, AT_ENTRY==0x40000200, AT_PHDR==0x40000040, mprotect(0x40001000, 4096, PROT_READ)==0 -> exit(55)
+    const N3_3_PIE_CODE: &[u8] = &[
+        0x48, 0x89, 0xe3, 0x48, 0x8b, 0x03, 0x48, 0x8d, 0x5c, 0xc3, 0x10, 0x48, 0x8b, 0x03, 0x48,
+        0x83, 0xc3, 0x08, 0x48, 0x85, 0xc0, 0x75, 0xf4, 0x4d, 0x31, 0xe4, 0x4d, 0x31, 0xed, 0x4d,
+        0x31, 0xf6, 0x48, 0x8b, 0x03, 0x48, 0x8b, 0x4b, 0x08, 0x48, 0x83, 0xc3, 0x10, 0x48, 0x85,
+        0xc0, 0x74, 0x21, 0x48, 0x83, 0xf8, 0x09, 0x75, 0x05, 0x49, 0x89, 0xcc, 0xeb, 0xe5, 0x48,
+        0x83, 0xf8, 0x07, 0x75, 0x05, 0x49, 0x89, 0xcd, 0xeb, 0xda, 0x48, 0x83, 0xf8, 0x03, 0x75,
+        0xd4, 0x49, 0x89, 0xce, 0xeb, 0xcf, 0x4d, 0x85, 0xed, 0x75, 0x3f, 0x48, 0xc7, 0xc0, 0x00,
+        0x02, 0x00, 0x40, 0x49, 0x39, 0xc4, 0x75, 0x3f, 0x48, 0xc7, 0xc0, 0x40, 0x00, 0x00, 0x40,
+        0x49, 0x39, 0xc6, 0x75, 0x3f, 0xb8, 0x0a, 0x00, 0x00, 0x00, 0xbf, 0x00, 0x10, 0x00, 0x40,
+        0xbe, 0x00, 0x10, 0x00, 0x00, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x85, 0xc0,
+        0x75, 0x30, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0xbf, 0x37, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xbf,
+        0x65, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xbf, 0x66, 0x00, 0x00,
+        0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xbf, 0x67, 0x00, 0x00, 0x00, 0xb8, 0x3c,
+        0x00, 0x00, 0x00, 0x0f, 0x05, 0xbf, 0x68, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00,
+        0x0f, 0x05,
+    ];
+
+    // 2. Dynamic linker (PT_INTERP at 0x7F0000000000): verify RIP, AT_BASE, AT_PHDR, AT_ENTRY,
+    //    mprotect own RW segment RO, then jump to AT_ENTRY.
+    const N3_3_INTERP_CODE: &[u8] = &[
+        0x48, 0x89, 0xe3, 0x48, 0x8b, 0x03, 0x48, 0x8d, 0x5c, 0xc3, 0x10, 0x48, 0x8b, 0x03, 0x48,
+        0x83, 0xc3, 0x08, 0x48, 0x85, 0xc0, 0x75, 0xf4, 0x4d, 0x31, 0xe4, 0x4d, 0x31, 0xed, 0x4d,
+        0x31, 0xf6, 0x48, 0x8b, 0x03, 0x48, 0x8b, 0x4b, 0x08, 0x48, 0x83, 0xc3, 0x10, 0x48, 0x85,
+        0xc0, 0x74, 0x21, 0x48, 0x83, 0xf8, 0x09, 0x75, 0x05, 0x49, 0x89, 0xcc, 0xeb, 0xe5, 0x48,
+        0x83, 0xf8, 0x07, 0x75, 0x05, 0x49, 0x89, 0xcd, 0xeb, 0xda, 0x48, 0x83, 0xf8, 0x03, 0x75,
+        0xd4, 0x49, 0x89, 0xce, 0xeb, 0xcf, 0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0xba,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x48, 0x39, 0xd0, 0x72, 0x48, 0x48, 0xb9,
+        0x00, 0x10, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x48, 0x39, 0xc8, 0x73, 0x39, 0x49, 0x39,
+        0xd5, 0x75, 0x40, 0x48, 0xc7, 0xc0, 0x40, 0x00, 0x00, 0x40, 0x49, 0x39, 0xc6, 0x75, 0x40,
+        0x48, 0xc7, 0xc0, 0x00, 0x02, 0x00, 0x40, 0x49, 0x39, 0xc4, 0x75, 0x40, 0xb8, 0x0a, 0x00,
+        0x00, 0x00, 0x48, 0x89, 0xcf, 0xbe, 0x00, 0x10, 0x00, 0x00, 0xba, 0x01, 0x00, 0x00, 0x00,
+        0x0f, 0x05, 0x48, 0x85, 0xc0, 0x75, 0x33, 0x41, 0xff, 0xe4, 0xbf, 0x6f, 0x00, 0x00, 0x00,
+        0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xbf, 0x70, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00,
+        0x00, 0x00, 0x0f, 0x05, 0xbf, 0x71, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f,
+        0x05, 0xbf, 0x72, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xbf, 0x73,
+        0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    ];
+
+    // 3. Dynamic main: verify brk(0)==0x40002000, mprotect(0x40001000, 4096, PROT_READ)==0 -> exit(77)
+    const N3_3_DYN_MAIN_CODE: &[u8] = &[
+        0xb8, 0x0c, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05, 0x48, 0xc7, 0xc1, 0x00, 0x20, 0x00,
+        0x40, 0x48, 0x39, 0xc8, 0x75, 0x27, 0xb8, 0x0a, 0x00, 0x00, 0x00, 0xbf, 0x00, 0x10, 0x00,
+        0x40, 0xbe, 0x00, 0x10, 0x00, 0x00, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x85,
+        0xc0, 0x75, 0x18, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0xbf, 0x4d, 0x00, 0x00, 0x00, 0x0f, 0x05,
+        0xbf, 0x79, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xbf, 0x7a, 0x00,
+        0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    ];
+
+    // Build a 1024-byte ET_DYN ELF64 with:
+    //   PT_LOAD[0] (RX): file [0..1024) -> vaddr [0..4096)
+    //   PT_LOAD[1] (RW): file [0..0)    -> vaddr [4096..8192) (BSS / RELRO test page)
+    //   optional PT_INTERP at file offset 0x180
+    //   code at file offset 0x200 (e_entry = 0x200)
+    let build_et_dyn = |code: &[u8], interp: Option<&[u8]>| -> [u8; 1024] {
+        let mut buf = [0u8; 1024];
+        let phnum: u16 = if interp.is_some() { 3 } else { 2 };
+        buf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        buf[4] = 2; // ELF64
+        buf[5] = 1; // little-endian
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x200u64.to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes()); // e_phnum
+
+        // phdr[0]: PT_LOAD RX vaddr=0, filesz=1024, memsz=4096
+        let p0 = &mut buf[64..120];
+        p0[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        p0[4..8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        p0[8..16].copy_from_slice(&0u64.to_le_bytes());
+        p0[16..24].copy_from_slice(&0u64.to_le_bytes());
+        p0[24..32].copy_from_slice(&0u64.to_le_bytes());
+        p0[32..40].copy_from_slice(&1024u64.to_le_bytes());
+        p0[40..48].copy_from_slice(&4096u64.to_le_bytes());
+        p0[48..56].copy_from_slice(&4096u64.to_le_bytes());
+
+        // phdr[1]: PT_LOAD RW vaddr=4096, filesz=0, memsz=4096 (RELRO target)
+        let p1 = &mut buf[120..176];
+        p1[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        p1[4..8].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W
+        p1[8..16].copy_from_slice(&0u64.to_le_bytes());
+        p1[16..24].copy_from_slice(&4096u64.to_le_bytes());
+        p1[24..32].copy_from_slice(&4096u64.to_le_bytes());
+        p1[32..40].copy_from_slice(&0u64.to_le_bytes());
+        p1[40..48].copy_from_slice(&4096u64.to_le_bytes());
+        p1[48..56].copy_from_slice(&4096u64.to_le_bytes());
+
+        if let Some(ip) = interp {
+            let p2 = &mut buf[176..232];
+            p2[0..4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+            p2[4..8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+            p2[8..16].copy_from_slice(&0x180u64.to_le_bytes());
+            p2[16..24].copy_from_slice(&0x180u64.to_le_bytes());
+            p2[24..32].copy_from_slice(&0x180u64.to_le_bytes());
+            p2[32..40].copy_from_slice(&(ip.len() as u64).to_le_bytes());
+            p2[40..48].copy_from_slice(&(ip.len() as u64).to_le_bytes());
+            p2[48..56].copy_from_slice(&1u64.to_le_bytes());
+            buf[0x180..0x180 + ip.len()].copy_from_slice(ip);
+        }
+
+        buf[0x200..0x200 + code.len()].copy_from_slice(code);
+        buf
+    };
+
+    let write_file = |path: &[u8], data: &[u8], mode: u32| -> bool {
+        let _ = syscall1(SYS_UNLINK, path.as_ptr() as u64);
+        let fd = sys_open(path.as_ptr(), 0o1101, mode); // O_CREAT | O_TRUNC | O_WRONLY
+        if is_error(fd) {
+            return false;
+        }
+        let n = syscall3(SYS_WRITE, fd, data.as_ptr() as u64, data.len() as u64) as i64;
+        sys_close(fd);
+        n == data.len() as i64
+    };
+
+    const PATH_PIE: &[u8] = b"/n3_3_pie\0";
+    const PATH_LD: &[u8] = b"/n3_3_ld\0";
+    const PATH_DYN: &[u8] = b"/n3_3_dyn\0";
+    const PATH_BAD_MISS: &[u8] = b"/n3_3_bad_miss\0";
+    const PATH_BAD_NOEXEC: &[u8] = b"/n3_3_bad_noexec\0";
+    const PATH_LD_NOEXEC: &[u8] = b"/n3_3_ld_noexec\0";
+    const PATH_BAD_NEST: &[u8] = b"/n3_3_bad_nest\0";
+
+    let pie_elf = build_et_dyn(N3_3_PIE_CODE, None);
+    let ld_elf = build_et_dyn(N3_3_INTERP_CODE, None);
+    let dyn_elf = build_et_dyn(N3_3_DYN_MAIN_CODE, Some(PATH_LD));
+    let miss_elf = build_et_dyn(N3_3_DYN_MAIN_CODE, Some(b"/n3_3_missing_interp\0"));
+    let noexec_elf = build_et_dyn(N3_3_DYN_MAIN_CODE, Some(PATH_LD_NOEXEC));
+    let nest_elf = build_et_dyn(N3_3_DYN_MAIN_CODE, Some(PATH_DYN)); // interpreter has PT_INTERP!
+
+    let cleanup = || {
+        for p in [
+            PATH_PIE,
+            PATH_LD,
+            PATH_DYN,
+            PATH_BAD_MISS,
+            PATH_BAD_NOEXEC,
+            PATH_LD_NOEXEC,
+            PATH_BAD_NEST,
+        ] {
+            let _ = syscall1(SYS_UNLINK, p.as_ptr() as u64);
+        }
+    };
+
+    if !write_file(PATH_PIE, &pie_elf, 0o755)
+        || !write_file(PATH_LD, &ld_elf, 0o755)
+        || !write_file(PATH_DYN, &dyn_elf, 0o755)
+        || !write_file(PATH_BAD_MISS, &miss_elf, 0o755)
+        || !write_file(PATH_LD_NOEXEC, &ld_elf, 0o644)
+        || !write_file(PATH_BAD_NOEXEC, &noexec_elf, 0o755)
+        || !write_file(PATH_BAD_NEST, &nest_elf, 0o755)
+    {
+        cleanup();
+        return Err("create N3.3 synthetic ELF fixtures failed");
+    }
+
+    let run_exec = |path: &[u8]| -> Option<u64> {
+        let child = sys_fork();
+        if is_error(child) {
+            return None;
+        }
+        if child == 0 {
+            let argv = [path.as_ptr() as u64, 0];
+            let envp = [0u64];
+            let rc = syscall3(
+                SYS_EXECVE,
+                path.as_ptr() as u64,
+                argv.as_ptr() as u64,
+                envp.as_ptr() as u64,
+            ) as i64;
+            let err = err_of(rc) as u64;
+            raw_exit(SYS_EXIT, 200 + err);
+        }
+        reap_pid(child)
+    };
+
+    // 1) Standalone ET_DYN PIE + RELRO mprotect -> exit(55).
+    if run_exec(PATH_PIE) != Some(55) {
+        cleanup();
+        return Err("ET_DYN PIE exec or auxv/RELRO verification failed");
+    }
+
+    // 2) Dynamic ET_DYN with PT_INTERP="/n3_3_ld" -> interp verifies AT_BASE/AT_PHDR/AT_ENTRY +
+    //    interp RELRO, jumps to AT_ENTRY -> main verifies brk(0) + main RELRO -> exit(77).
+    if run_exec(PATH_DYN) != Some(77) {
+        cleanup();
+        return Err("PT_INTERP dynamic handoff or AT_BASE/brk/RELRO verification failed");
+    }
+
+    // 3) Negative checks: missing PT_INTERP -> ENOENT, non-exec PT_INTERP -> EACCES,
+    //    nested PT_INTERP -> ENOEXEC (all leaving caller intact).
+    if run_exec(PATH_BAD_MISS) != Some(200 + ENOENT as u64) {
+        cleanup();
+        return Err("missing PT_INTERP did not return ENOENT");
+    }
+    if run_exec(PATH_BAD_NOEXEC) != Some(200 + EACCES as u64) {
+        cleanup();
+        return Err("non-executable PT_INTERP did not return EACCES");
+    }
+    if run_exec(PATH_BAD_NEST) != Some(200 + ENOEXEC as u64) {
+        cleanup();
+        return Err("nested PT_INTERP did not fail closed with ENOEXEC");
+    }
+
+    cleanup();
     Ok(())
 }
 

@@ -90,14 +90,31 @@ pub const MAX_ELF_TOTAL_PAGES: usize = 8192;
 /// Maximum `PT_LOAD` segments permitted in one ELF binary.
 pub const MAX_ELF_LOAD_SEGMENTS: usize = 32;
 
+/// N3.3: Default load base for `ET_DYN` PIE main executables (1 GiB).
+///
+/// Placed well above `USER_BASE` (4 MiB) and well below `DEFAULT_MMAP_BASE`
+/// (64 GiB), leaving ~63 GiB of contiguous `brk` headroom without colliding
+/// with the upward-growing `mmap` allocator or the user stack window.
+pub const PIE_LOAD_BASE: usize = 0x0000_0000_4000_0000;
+
+/// N3.3: Default load base for `ET_DYN` dynamic linker (`PT_INTERP`) images
+/// (e.g. `/lib/ld-musl-x86_64.so.1`), placed in the standard high lower-half
+/// range well above `DEFAULT_MMAP_BASE` and well below `USER_STACK_TOP`.
+pub const INTERP_LOAD_BASE: usize = 0x0000_7F00_0000_0000;
+
+/// N3.3: Maximum length (including NUL terminator) of a `PT_INTERP` pathname.
+pub const MAX_ELF_INTERP_PATH_LEN: usize = 256;
+
 /// ELF64 ABI constants used by the panic-free direct header/phdr parser.
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
 const ELF64_CLASS_64: u8 = 2;
 const ELF64_DATA_LSB: u8 = 1;
 const ELF64_ET_EXEC: u16 = 2;
+const ELF64_ET_DYN: u16 = 3;
 const ELF64_EM_X86_64: u16 = 62;
 const ELF64_PT_LOAD: u32 = 1;
+const ELF64_PT_INTERP: u32 = 3;
 const ELF64_PT_PHDR: u32 = 6;
 const ELF64_PF_X: u32 = 1;
 const ELF64_PF_W: u32 = 2;
@@ -512,13 +529,29 @@ impl ElfImageSource for ExecImage {
     }
 }
 
-/// Parsed fields of an ELF64 executable header.
+/// Parsed fields of an ELF64 executable or shared-object header.
 #[derive(Debug, Clone, Copy)]
 struct Elf64Header {
+    e_type: u16,
     entry: u64,
     phoff: u64,
     phentsize: u16,
     phnum: u16,
+}
+
+/// N3.3: Compute load bias for an `ET_EXEC` or `ET_DYN` ELF image.
+#[inline]
+pub const fn compute_load_bias(e_type: u16, is_interp: bool) -> usize {
+    match e_type {
+        ELF64_ET_DYN => {
+            if is_interp {
+                INTERP_LOAD_BASE
+            } else {
+                PIE_LOAD_BASE
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// Parsed fields of an ELF64 program header entry.
@@ -567,7 +600,7 @@ fn parse_and_validate_elf64_header<S: ElfImageSource + ?Sized>(
     if e_machine != ELF64_EM_X86_64 {
         return Err(ElfLoadError::UnsupportedMachine);
     }
-    if e_type != ELF64_ET_EXEC {
+    if e_type != ELF64_ET_EXEC && e_type != ELF64_ET_DYN {
         return Err(ElfLoadError::UnsupportedType);
     }
 
@@ -601,11 +634,59 @@ fn parse_and_validate_elf64_header<S: ElfImageSource + ?Sized>(
     }
 
     Ok(Elf64Header {
+        e_type,
         entry,
         phoff,
         phentsize,
         phnum,
     })
+}
+
+/// N3.3: Extract the `PT_INTERP` interpreter path from an [`ExecImage`], if present.
+pub fn parse_elf_interp(image: &ExecImage) -> Result<Option<alloc::string::String>, ElfLoadError> {
+    parse_elf_interp_source(image)
+}
+
+/// Pure, source-generic `PT_INTERP` extractor (internal + host tests).
+fn parse_elf_interp_source<S: ElfImageSource + ?Sized>(
+    source: &S,
+) -> Result<Option<alloc::string::String>, ElfLoadError> {
+    let hdr = parse_and_validate_elf64_header(source)?;
+    let mut found: Option<Elf64Phdr> = None;
+    for idx in 0..hdr.phnum {
+        let ph = read_elf64_phdr(source, &hdr, idx)?;
+        if ph.p_type == ELF64_PT_INTERP {
+            if found.is_some() {
+                return Err(ElfLoadError::InvalidSegment);
+            }
+            found = Some(ph);
+        }
+    }
+    let Some(ph) = found else {
+        return Ok(None);
+    };
+    if ph.p_filesz == 0 || ph.p_filesz > MAX_ELF_INTERP_PATH_LEN as u64 {
+        return Err(ElfLoadError::OutOfBounds);
+    }
+    let off = usize::try_from(ph.p_offset).map_err(|_| ElfLoadError::OutOfBounds)?;
+    let len = ph.p_filesz as usize;
+    let mut raw = [0u8; MAX_ELF_INTERP_PATH_LEN];
+    source.read_at(off, &mut raw[..len])?;
+    // Strip a single trailing NUL byte (ELF spec: PT_INTERP is NUL-terminated).
+    let trimmed = if raw[len - 1] == 0 {
+        &raw[..len - 1]
+    } else {
+        &raw[..len]
+    };
+    if trimmed.is_empty() || trimmed.contains(&0) {
+        return Err(ElfLoadError::InvalidSegment);
+    }
+    let s = core::str::from_utf8(trimmed).map_err(|_| ElfLoadError::InvalidSegment)?;
+    let mut out = alloc::string::String::new();
+    out.try_reserve_exact(s.len())
+        .map_err(|_| ElfLoadError::OutOfMemory)?;
+    out.push_str(s);
+    Ok(Some(out))
 }
 
 fn read_elf64_phdr<S: ElfImageSource + ?Sized>(
@@ -692,59 +773,50 @@ pub enum ElfLoadError {
 
 /// ELF 加载结果
 pub struct ElfLoadResult {
-    /// 程序入口点地址
+    /// 主程序入口点地址（写入 auxv `AT_ENTRY`，PIE 已含 `PIE_LOAD_BASE` 偏移）
     pub entry: u64,
+    /// N3.3: 动态链接器 (`PT_INTERP`) 入口点地址；存在时作为 Ring-3 初始 `RIP`
+    pub interp_entry: Option<u64>,
+    /// N3.3: 动态链接器装载基址（写入 auxv `AT_BASE`；静态可执行文件为 `0`）
+    pub interp_base: u64,
     /// 用户栈顶地址
     pub user_stack_top: u64,
-    /// 堆起始地址（BSS 末尾，页对齐）
+    /// 堆起始地址（主程序 BSS 末尾，页对齐 — 永远不取自解释器段）
     ///
     /// 这是 brk(0) 的初始返回值，也是 brk_start 的初始值。
-    /// 计算为所有 PT_LOAD 段中 (vaddr + memsz) 的最大值，向上对齐到页边界。
+    /// 计算为主程序所有 PT_LOAD 段中 (vaddr + memsz) 的最大值，向上对齐到页边界。
     pub brk_start: usize,
     /// R125-1 FIX: Total bytes charged to the process's cgroup during ELF
-    /// loading (segments + stack, page-aligned).  The caller uses this to
-    /// roll back cgroup accounting if exec fails after load_elf() succeeds.
+    /// loading (main + interp segments + stack, page-aligned).
     pub charged_bytes: u64,
-    /// M2-1 SLICE-4d: the intermediate PT/PD/PDPT frame identities the ELF loader built
-    /// for this fresh address space (segments + stack), recorded by
-    /// `RecordingFrameAllocator`. sys_exec folds these into the new AS's
-    /// `pt_charged_frames` ledger + a forced cgroup PT-kmem charge AT THE SUCCESS COMMIT
-    /// (after the old image's ledger is cleared). On any pre-commit failure the whole new
-    /// AS is torn down by free_address_space and this Vec is simply dropped (the frames
-    /// were never charged). The OTHER load_elf consumer (kernel/src/usermode_test.rs, a
-    /// root-cgroup boot diagnostic) ignores this field — it field-accesses entry/stack.
+    /// M2-1 SLICE-4d: intermediate PT/PD/PDPT frame identities built for this AS.
     pub pt_frames: Vec<PhysFrame<Size4KiB>>,
     /// M0 #1 (auxv): user-space virtual address of the `Elf64_Phdr` array (AT_PHDR).
-    ///
-    /// `0` is a sentinel meaning "no usable program-header table" — the auxv builder
-    /// then OMITS the entire AT_PHDR/AT_PHENT/AT_PHNUM triple (musl static tolerates
-    /// its absence; only TLS-via-phdr is skipped). Computed by [`compute_phdr_va`].
     pub phdr: u64,
-    /// M0 #1 (auxv): `e_phentsize` (AT_PHENT) — size of one program-header entry
-    /// (56 for ELF64). Read directly from the ELF header.
+    /// M0 #1 (auxv): `e_phentsize` (AT_PHENT) — size of one program-header entry.
     pub phent: u16,
     /// M0 #1 (auxv): `e_phnum` (AT_PHNUM) — number of program-header entries.
     pub phnum: u16,
+    /// N3.3: Page-aligned `[page_base, page_end)` spans of all loaded `PT_LOAD`
+    /// segments (main + interpreter) so `sys_mprotect` can enforce `PT_GNU_RELRO`.
+    pub loaded_segments: Vec<(usize, usize)>,
+}
+
+impl ElfLoadResult {
+    /// Initial Ring-3 instruction pointer (`PT_INTERP` entry when dynamically
+    /// linked, otherwise main executable `AT_ENTRY`).
+    #[inline]
+    pub const fn initial_rip(&self) -> u64 {
+        match self.interp_entry {
+            Some(rip) => rip,
+            None => self.entry,
+        }
+    }
 }
 
 /// 为当前进程地址空间加载 ELF 映像
-///
-/// # 前置条件
-///
-/// - 调用方已切换到目标进程的地址空间（当前 CR3 是目标进程的页表）
-/// - 用户空间未被映射（除内核高半区外）
-///
-/// # Arguments
-///
-/// * `image` - ELF 文件的原始字节
-/// * `cgroup_id` - R149-3 FIX: Cgroup ID for memory accounting, captured by
-///   the caller under process lock to avoid TOCTOU with concurrent migration.
-///
-/// # Returns
-///
-/// 成功返回入口点和用户栈顶，失败返回错误码
 pub fn load_elf(image: &[u8], cgroup_id: cgroup::CgroupId) -> Result<ElfLoadResult, ElfLoadError> {
-    load_elf_source(image, cgroup_id)
+    load_elf_source_with_interp(image, None::<&[u8]>, cgroup_id)
 }
 
 /// N2.1: Load an ELF64 executable from an [`ExecImage`] (either heap-backed or
@@ -753,33 +825,37 @@ pub fn load_elf_image(
     image: &ExecImage,
     cgroup_id: cgroup::CgroupId,
 ) -> Result<ElfLoadResult, ElfLoadError> {
-    load_elf_source(image, cgroup_id)
+    load_elf_source_with_interp(image, None::<&ExecImage>, cgroup_id)
 }
 
-fn load_elf_source<S: ElfImageSource + ?Sized>(
-    source: &S,
+/// N3.3: Load an ELF64 executable (`ET_EXEC` or `ET_DYN` PIE) together with an
+/// optional `PT_INTERP` dynamic linker image into the current address space.
+pub fn load_elf_image_with_interp(
+    image: &ExecImage,
+    interp: Option<&ExecImage>,
     cgroup_id: cgroup::CgroupId,
 ) -> Result<ElfLoadResult, ElfLoadError> {
-    let hdr = parse_and_validate_elf64_header(source)?;
+    load_elf_source_with_interp(image, interp, cgroup_id)
+}
 
-    // Z-10 / N2.1: Track mapped page ranges (O(segments), <= 33 entries = 528 B)
-    // for rollback on any error, eliminating per-page heap tracking vectors.
-    let mut all_mappings: Vec<MappedRange> = Vec::new();
+fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
+    source: &S,
+    is_interp: bool,
+    total_segment_pages: &mut usize,
+    loaded_ranges: &mut Vec<(usize, usize)>,
+    all_mappings: &mut Vec<MappedRange>,
+    pt_frames_acc: &mut Vec<PhysFrame<Size4KiB>>,
+    cgroup_id: cgroup::CgroupId,
+) -> Result<(Elf64Header, usize, usize, u64, u64), ElfLoadError> {
+    let hdr = parse_and_validate_elf64_header(source)?;
+    let load_bias = compute_load_bias(hdr.e_type, is_interp);
     let mut highest_segment_end: usize = 0;
     let mut charged_bytes: u64 = 0;
-    let mut pt_frames_acc: Vec<PhysFrame<Size4KiB>> = Vec::new();
     let mut load_segment_count: usize = 0;
-    let mut total_segment_pages: usize = 0;
-    let mut loaded_ranges: Vec<(usize, usize)> = Vec::new();
+    let seg_range_start = loaded_ranges.len();
 
     for idx in 0..hdr.phnum {
-        let ph = match read_elf64_phdr(source, &hdr, idx) {
-            Ok(p) => p,
-            Err(e) => {
-                rollback_all_mappings(&mut all_mappings, cgroup_id);
-                return Err(e);
-            }
-        };
+        let ph = read_elf64_phdr(source, &hdr, idx)?;
         if ph.p_type == ELF64_PT_LOAD {
             load_segment_count += 1;
             if load_segment_count > MAX_ELF_LOAD_SEGMENTS {
@@ -789,46 +865,43 @@ fn load_elf_source<S: ElfImageSource + ?Sized>(
                     load_segment_count,
                     MAX_ELF_LOAD_SEGMENTS
                 );
-                rollback_all_mappings(&mut all_mappings, cgroup_id);
                 return Err(ElfLoadError::TooManySegments);
             }
 
-            let vaddr = ph.p_vaddr as usize;
-            let memsz = ph.p_memsz as usize;
+            let raw_vaddr =
+                usize::try_from(ph.p_vaddr).map_err(|_| ElfLoadError::InvalidSegment)?;
+            let vaddr = load_bias
+                .checked_add(raw_vaddr)
+                .ok_or(ElfLoadError::InvalidSegment)?;
+            let memsz = usize::try_from(ph.p_memsz).map_err(|_| ElfLoadError::InvalidSegment)?;
             if memsz > 0 {
-                let segment_end = match vaddr.checked_add(memsz) {
-                    Some(end) => end,
-                    None => {
-                        klog!(
-                            Debug,
-                            "ELF loader: PT_LOAD segment vaddr {:#x} + memsz {:#x} overflows",
-                            vaddr,
-                            memsz
-                        );
-                        rollback_all_mappings(&mut all_mappings, cgroup_id);
-                        return Err(ElfLoadError::InvalidSegment);
-                    }
-                };
-
+                let segment_end = vaddr
+                    .checked_add(memsz)
+                    .ok_or(ElfLoadError::InvalidSegment)?;
                 let page_mask: usize = 0xFFF;
                 let page_start = vaddr & !page_mask;
-                let page_end = segment_end.saturating_add(page_mask) & !page_mask;
+                let page_end = segment_end
+                    .checked_add(page_mask)
+                    .ok_or(ElfLoadError::InvalidSegment)?
+                    & !page_mask;
                 for &(prev_start, prev_end) in loaded_ranges.iter() {
                     let prev_page_start = prev_start & !page_mask;
                     let prev_page_end = prev_end.saturating_add(page_mask) & !page_mask;
                     if page_start < prev_page_end && prev_page_start < page_end {
-                        klog!(Debug,
+                        klog!(
+                            Debug,
                             "ELF loader: PT_LOAD segment [{:#x}, {:#x}) overlaps with [{:#x}, {:#x}) at page level",
-                            vaddr, segment_end, prev_start, prev_end
+                            vaddr,
+                            segment_end,
+                            prev_start,
+                            prev_end
                         );
-                        rollback_all_mappings(&mut all_mappings, cgroup_id);
                         return Err(ElfLoadError::OverlappingSegments);
                     }
                 }
-                if loaded_ranges.try_reserve(1).is_err() {
-                    rollback_all_mappings(&mut all_mappings, cgroup_id);
-                    return Err(ElfLoadError::OutOfMemory);
-                }
+                loaded_ranges
+                    .try_reserve(1)
+                    .map_err(|_| ElfLoadError::OutOfMemory)?;
                 loaded_ranges.push((vaddr, segment_end));
 
                 if segment_end > highest_segment_end {
@@ -836,11 +909,106 @@ fn load_elf_source<S: ElfImageSource + ?Sized>(
                 }
             }
 
-            let (seg_charged, seg_pages, seg_pt) = match load_segment_tracked(
+            let (seg_charged, seg_pages, seg_pt) = load_segment_tracked(
                 source,
                 &ph,
-                total_segment_pages,
+                load_bias,
+                *total_segment_pages,
+                all_mappings,
+                cgroup_id,
+            )?;
+            *total_segment_pages = total_segment_pages.saturating_add(seg_pages);
+            charged_bytes = charged_bytes.saturating_add(seg_charged);
+            pt_frames_acc
+                .try_reserve(seg_pt.len())
+                .map_err(|_| ElfLoadError::OutOfMemory)?;
+            pt_frames_acc.extend(seg_pt);
+        }
+    }
+
+    let entry = (load_bias as u64)
+        .checked_add(hdr.entry)
+        .ok_or(ElfLoadError::SegmentOutOfRange)?;
+    if entry < USER_BASE as u64 || entry >= USER_STACK_TOP {
+        klog!(
+            Debug,
+            "ELF loader: invalid entry point 0x{:x} (valid range: 0x{:x}-0x{:x})",
+            entry,
+            USER_BASE,
+            USER_STACK_TOP
+        );
+        return Err(ElfLoadError::SegmentOutOfRange);
+    }
+    let sign_extended = ((entry as i64) >> 47) as u64;
+    if sign_extended != 0 && sign_extended != 0x1FFFF {
+        klog!(Debug, "ELF loader: non-canonical entry point");
+        return Err(ElfLoadError::SegmentOutOfRange);
+    }
+    let entry_in_segment = loaded_ranges[seg_range_start..]
+        .iter()
+        .any(|&(start, end)| (entry as usize) >= start && (entry as usize) < end);
+    if !entry_in_segment {
+        klog!(
+            Debug,
+            "ELF loader: entry point 0x{:x} not within any loaded segment",
+            entry
+        );
+        return Err(ElfLoadError::SegmentOutOfRange);
+    }
+
+    Ok((hdr, load_bias, highest_segment_end, charged_bytes, entry))
+}
+
+fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource + ?Sized>(
+    source: &S1,
+    interp: Option<&S2>,
+    cgroup_id: cgroup::CgroupId,
+) -> Result<ElfLoadResult, ElfLoadError> {
+    let mut all_mappings: Vec<MappedRange> = Vec::new();
+    let mut charged_bytes: u64 = 0;
+    let mut pt_frames_acc: Vec<PhysFrame<Size4KiB>> = Vec::new();
+    let mut total_segment_pages: usize = 0;
+    let mut loaded_ranges: Vec<(usize, usize)> = Vec::new();
+
+    let (main_hdr, main_bias, main_highest_end, main_charged, main_entry) =
+        match load_single_elf_segments(
+            source,
+            false,
+            &mut total_segment_pages,
+            &mut loaded_ranges,
+            &mut all_mappings,
+            &mut pt_frames_acc,
+            cgroup_id,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rollback_all_mappings(&mut all_mappings, cgroup_id);
+                return Err(e);
+            }
+        };
+    charged_bytes = charged_bytes.saturating_add(main_charged);
+
+    let (interp_entry, interp_base) = if let Some(interp_src) = interp {
+        // Security: interpreter must not itself declare PT_INTERP (Linux fs/binfmt_elf.c).
+        match parse_elf_interp_source(interp_src) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                rollback_all_mappings(&mut all_mappings, cgroup_id);
+                return Err(ElfLoadError::InvalidSegment);
+            }
+            Err(e) => {
+                rollback_all_mappings(&mut all_mappings, cgroup_id);
+                return Err(e);
+            }
+        }
+        let (_interp_hdr, interp_bias, _interp_hi, interp_charged, ie) =
+            match load_single_elf_segments(
+                interp_src,
+                true,
+                &mut total_segment_pages,
+                &mut loaded_ranges,
                 &mut all_mappings,
+                &mut pt_frames_acc,
                 cgroup_id,
             ) {
                 Ok(v) => v,
@@ -849,15 +1017,11 @@ fn load_elf_source<S: ElfImageSource + ?Sized>(
                     return Err(e);
                 }
             };
-            total_segment_pages = total_segment_pages.saturating_add(seg_pages);
-            charged_bytes = charged_bytes.saturating_add(seg_charged);
-            if pt_frames_acc.try_reserve(seg_pt.len()).is_err() {
-                rollback_all_mappings(&mut all_mappings, cgroup_id);
-                return Err(ElfLoadError::OutOfMemory);
-            }
-            pt_frames_acc.extend(seg_pt);
-        }
-    }
+        charged_bytes = charged_bytes.saturating_add(interp_charged);
+        (Some(ie), interp_bias as u64)
+    } else {
+        (None, 0)
+    };
 
     let (stack_charged, stack_pt) = match allocate_user_stack_tracked(&mut all_mappings, cgroup_id)
     {
@@ -874,7 +1038,9 @@ fn load_elf_source<S: ElfImageSource + ?Sized>(
     }
     pt_frames_acc.extend(stack_pt);
 
-    let brk_start = (highest_segment_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    // brk_start is ALWAYS derived from the main executable's highest PT_LOAD
+    // segment, never from the dynamic linker loaded at INTERP_LOAD_BASE.
+    let brk_start = (main_highest_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
     let stack_base = USER_STACK_TOP as usize - USER_STACK_SIZE;
     if brk_start > user_stack_window().0 {
         klog!(
@@ -887,51 +1053,40 @@ fn load_elf_source<S: ElfImageSource + ?Sized>(
         return Err(ElfLoadError::OverlapWithStack);
     }
 
+    // Record page-aligned PT_LOAD spans (main + interp) for RELRO mprotect.
+    let mut loaded_segments: Vec<(usize, usize)> = Vec::new();
+    if loaded_segments
+        .try_reserve_exact(loaded_ranges.len())
+        .is_err()
+    {
+        rollback_all_mappings(&mut all_mappings, cgroup_id);
+        return Err(ElfLoadError::OutOfMemory);
+    }
+    for &(seg_start, seg_end) in &loaded_ranges {
+        let p_start = seg_start & !(PAGE_SIZE - 1);
+        let p_end = (seg_end.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+        if p_end > p_start {
+            loaded_segments.push((p_start, p_end));
+        }
+    }
+
     kprintln!(
-        "ELF loaded: entry=0x{:x}, brk_start=0x{:x}",
-        hdr.entry,
+        "ELF loaded: entry=0x{:x}, interp_entry={:?}, interp_base=0x{:x}, brk_start=0x{:x}",
+        main_entry,
+        interp_entry,
+        interp_base,
         brk_start
     );
 
-    let entry = hdr.entry;
-    if entry < USER_BASE as u64 || entry >= USER_STACK_TOP {
-        klog!(
-            Debug,
-            "ELF loader: invalid entry point 0x{:x} (valid range: 0x{:x}-0x{:x})",
-            entry,
-            USER_BASE,
-            USER_STACK_TOP
-        );
-        rollback_all_mappings(&mut all_mappings, cgroup_id);
-        return Err(ElfLoadError::SegmentOutOfRange);
-    }
-    let sign_extended = ((entry as i64) >> 47) as u64;
-    if sign_extended != 0 && sign_extended != 0x1FFFF {
-        klog!(Debug, "ELF loader: non-canonical entry point");
-        rollback_all_mappings(&mut all_mappings, cgroup_id);
-        return Err(ElfLoadError::SegmentOutOfRange);
-    }
-
-    let entry_in_segment = loaded_ranges
-        .iter()
-        .any(|&(start, end)| (entry as usize) >= start && (entry as usize) < end);
-    if !entry_in_segment {
-        klog!(
-            Debug,
-            "ELF loader: entry point 0x{:x} not within any loaded segment",
-            entry
-        );
-        rollback_all_mappings(&mut all_mappings, cgroup_id);
-        return Err(ElfLoadError::SegmentOutOfRange);
-    }
-
     let initial_rsp = USER_STACK_TOP - 16;
-    let phdr = compute_phdr_va_from_source(source, &hdr);
-    let phent = hdr.phentsize;
-    let phnum = hdr.phnum;
+    let phdr = compute_phdr_va_from_source(source, &main_hdr, main_bias as u64);
+    let phent = main_hdr.phentsize;
+    let phnum = main_hdr.phnum;
 
     Ok(ElfLoadResult {
-        entry,
+        entry: main_entry,
+        interp_entry,
+        interp_base,
         user_stack_top: initial_rsp,
         brk_start,
         charged_bytes,
@@ -939,6 +1094,7 @@ fn load_elf_source<S: ElfImageSource + ?Sized>(
         phdr,
         phent,
         phnum,
+        loaded_segments,
     })
 }
 
@@ -967,7 +1123,11 @@ fn load_elf_source<S: ElfImageSource + ?Sized>(
 /// `ET_DYN` is rejected by [`validate_elf_header`], so the load bias is always `0` for
 /// accepted images; if PIE support is added, this is the single site that needs
 /// `+ load_bias`.
-fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(source: &S, hdr: &Elf64Header) -> u64 {
+fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(
+    source: &S,
+    hdr: &Elf64Header,
+    load_bias: u64,
+) -> u64 {
     let e_phoff = hdr.phoff;
     let table_bytes = match (hdr.phentsize as u64).checked_mul(hdr.phnum as u64) {
         Some(b) if b != 0 => b,
@@ -980,7 +1140,10 @@ fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(source: &S, hdr: &Elf
             return 0;
         };
         if ph.p_type == ELF64_PT_PHDR {
-            candidate = ph.p_vaddr;
+            candidate = match ph.p_vaddr.checked_add(load_bias) {
+                Some(va) => va,
+                None => return 0,
+            };
             break;
         }
     }
@@ -999,7 +1162,11 @@ fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(source: &S, hdr: &Elf
                     None => continue,
                 };
                 if seg_off <= e_phoff && table_end <= seg_file_end {
-                    candidate = ph.p_vaddr.checked_add(e_phoff - seg_off).unwrap_or(0);
+                    candidate = ph
+                        .p_vaddr
+                        .checked_add(load_bias)
+                        .and_then(|va| va.checked_add(e_phoff - seg_off))
+                        .unwrap_or(0);
                     break;
                 }
             }
@@ -1025,7 +1192,9 @@ fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(source: &S, hdr: &Elf
         if ph.p_type != ELF64_PT_LOAD {
             continue;
         }
-        let seg_va = ph.p_vaddr;
+        let Some(seg_va) = ph.p_vaddr.checked_add(load_bias) else {
+            continue;
+        };
         let seg_va_file_end = match seg_va.checked_add(ph.p_filesz) {
             Some(e) => e,
             None => continue,
@@ -1043,7 +1212,8 @@ fn validate_elf_source<S: ElfImageSource + ?Sized>(source: &S) -> Result<(), Elf
     for idx in 0..hdr.phnum {
         let _ = read_elf64_phdr(source, &hdr, idx)?;
     }
-    let _ = compute_phdr_va_from_source(source, &hdr);
+    let load_bias = compute_load_bias(hdr.e_type, false) as u64;
+    let _ = compute_phdr_va_from_source(source, &hdr, load_bias);
     Ok(())
 }
 
@@ -1065,14 +1235,18 @@ pub fn validate_exec_image(image: &ExecImage) -> Result<(), ElfLoadError> {
 fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     source: &S,
     ph: &Elf64Phdr,
+    load_bias: usize,
     accumulated_pages: usize,
     tracked: &mut Vec<MappedRange>,
     cgroup_id: cgroup::CgroupId,
 ) -> Result<(u64, usize, Vec<PhysFrame<Size4KiB>>), ElfLoadError> {
-    let vaddr = ph.p_vaddr as usize;
-    let memsz = ph.p_memsz as usize;
-    let filesz = ph.p_filesz as usize;
-    let offset = ph.p_offset as usize;
+    let raw_vaddr = usize::try_from(ph.p_vaddr).map_err(|_| ElfLoadError::InvalidSegment)?;
+    let vaddr = load_bias
+        .checked_add(raw_vaddr)
+        .ok_or(ElfLoadError::InvalidSegment)?;
+    let memsz = usize::try_from(ph.p_memsz).map_err(|_| ElfLoadError::InvalidSegment)?;
+    let filesz = usize::try_from(ph.p_filesz).map_err(|_| ElfLoadError::InvalidSegment)?;
+    let offset = usize::try_from(ph.p_offset).map_err(|_| ElfLoadError::OutOfBounds)?;
 
     if memsz == 0 {
         return Ok((0, 0, Vec::new()));
@@ -1655,7 +1829,7 @@ mod tests {
         validate_exec_image(&img).expect("300 KiB ELF with 2 MiB PT_LOAD must validate");
 
         let hdr = parse_and_validate_elf64_header(&img).expect("header parses");
-        let phdr_va = compute_phdr_va_from_source(&img, &hdr);
+        let phdr_va = compute_phdr_va_from_source(&img, &hdr, 0);
         assert_eq!(phdr_va, USER_BASE as u64 + 64);
 
         // R172-02: bad e_phentsize and unaligned e_phoff still fail closed.
@@ -1670,6 +1844,80 @@ mod tests {
         bad_align[32..40].copy_from_slice(&66u64.to_le_bytes());
         assert!(matches!(
             validate_elf_image(&bad_align),
+            Err(ElfLoadError::OutOfBounds)
+        ));
+    }
+
+    #[test]
+    fn n3_3_pie_et_dyn_and_pt_interp_parser_contract() {
+        // Build an ET_DYN PIE image with PT_LOAD at vaddr=0 and PT_INTERP pointing
+        // to `/lib/ld-musl-x86_64.so.1\0`.
+        let interp = b"/lib/ld-musl-x86_64.so.1\0";
+        let mut buf = alloc::vec![0u8; 512];
+        buf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        buf[4] = ELF64_CLASS_64;
+        buf[5] = ELF64_DATA_LSB;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&ELF64_ET_DYN.to_le_bytes());
+        buf[18..20].copy_from_slice(&ELF64_EM_X86_64.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x180u64.to_le_bytes()); // e_entry (relative to 0)
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        buf[54..56].copy_from_slice(&(ELF64_PHDR_SIZE as u16).to_le_bytes());
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // 2 phdrs: PT_LOAD + PT_INTERP
+
+        // phdr 0: PT_LOAD covering [0..512) at p_vaddr=0
+        let ph0 = &mut buf[64..64 + ELF64_PHDR_SIZE];
+        ph0[0..4].copy_from_slice(&ELF64_PT_LOAD.to_le_bytes());
+        ph0[4..8].copy_from_slice(&(4u32 | ELF64_PF_X).to_le_bytes());
+        ph0[8..16].copy_from_slice(&0u64.to_le_bytes());
+        ph0[16..24].copy_from_slice(&0u64.to_le_bytes());
+        ph0[32..40].copy_from_slice(&512u64.to_le_bytes());
+        ph0[40..48].copy_from_slice(&4096u64.to_le_bytes());
+
+        // phdr 1: PT_INTERP at offset 256
+        let ph1 = &mut buf[64 + ELF64_PHDR_SIZE..64 + 2 * ELF64_PHDR_SIZE];
+        ph1[0..4].copy_from_slice(&ELF64_PT_INTERP.to_le_bytes());
+        ph1[4..8].copy_from_slice(&4u32.to_le_bytes());
+        ph1[8..16].copy_from_slice(&256u64.to_le_bytes());
+        ph1[16..24].copy_from_slice(&256u64.to_le_bytes());
+        ph1[32..40].copy_from_slice(&(interp.len() as u64).to_le_bytes());
+        ph1[40..48].copy_from_slice(&(interp.len() as u64).to_le_bytes());
+        buf[256..256 + interp.len()].copy_from_slice(interp);
+
+        let img = ExecImage::from_vec(buf.clone());
+        validate_exec_image(&img).expect("ET_DYN PIE image must validate");
+        assert_eq!(
+            parse_elf_interp(&img).expect("PT_INTERP must parse"),
+            Some(alloc::string::String::from("/lib/ld-musl-x86_64.so.1"))
+        );
+
+        let hdr = parse_and_validate_elf64_header(&img).unwrap();
+        let pie_bias = compute_load_bias(hdr.e_type, false);
+        let interp_bias = compute_load_bias(hdr.e_type, true);
+        assert_eq!(pie_bias, PIE_LOAD_BASE);
+        assert_eq!(interp_bias, INTERP_LOAD_BASE);
+        assert_eq!(compute_load_bias(ELF64_ET_EXEC, false), 0);
+        assert_eq!(
+            compute_phdr_va_from_source(&img, &hdr, pie_bias as u64),
+            PIE_LOAD_BASE as u64 + 64
+        );
+
+        // Embedded NUL inside PT_INTERP path must fail closed.
+        let mut bad_nul = buf.clone();
+        bad_nul[260] = 0;
+        assert!(matches!(
+            parse_elf_interp_source(&bad_nul[..]),
+            Err(ElfLoadError::InvalidSegment)
+        ));
+
+        // Oversized PT_INTERP (> MAX_ELF_INTERP_PATH_LEN) must fail closed.
+        let mut bad_len = buf;
+        let ph1 = &mut bad_len[64 + ELF64_PHDR_SIZE..64 + 2 * ELF64_PHDR_SIZE];
+        ph1[32..40].copy_from_slice(&((MAX_ELF_INTERP_PATH_LEN + 1) as u64).to_le_bytes());
+        assert!(matches!(
+            parse_elf_interp_source(&bad_len[..]),
             Err(ElfLoadError::OutOfBounds)
         ));
     }

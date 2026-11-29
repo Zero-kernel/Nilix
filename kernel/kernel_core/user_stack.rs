@@ -132,6 +132,7 @@ struct LayoutPlan {
 #[allow(clippy::too_many_arguments)]
 fn compute_layout(
     entry: u64,
+    interp_base: u64,
     user_stack_top: u64,
     phdr: u64,
     phent: u16,
@@ -223,7 +224,8 @@ fn compute_layout(
         auxv.push((AT_PHNUM, phnum as u64));
     }
     auxv.push((AT_PAGESZ, AUXV_PAGE_SIZE));
-    auxv.push((AT_BASE, 0)); // static ET_EXEC has no interpreter base; MUST be 0.
+    // N3.3: AT_BASE carries the PT_INTERP load base (0 for static binaries).
+    auxv.push((AT_BASE, interp_base));
     auxv.push((AT_FLAGS, 0));
     auxv.push((AT_ENTRY, entry));
     auxv.push((AT_UID, creds.uid as u64));
@@ -369,6 +371,7 @@ pub fn build_initial_user_stack(
 ) -> Result<UserStackLayout, SyscallError> {
     let plan = compute_layout(
         load_result.entry,
+        load_result.interp_base,
         load_result.user_stack_top,
         load_result.phdr,
         load_result.phent,
@@ -436,9 +439,19 @@ fn selftest_alignment_sweep() {
             for &phdr in &[0u64, entry + 0x2000] {
                 let argv = synth_args(argc);
                 let envp = synth_args(envc);
-                let plan =
-                    compute_layout(entry, ust, phdr, 56, 10, &argv, &envp, &creds, b"/selftest")
-                        .expect("compute_layout must succeed for small inputs");
+                let plan = compute_layout(
+                    entry,
+                    0,
+                    ust,
+                    phdr,
+                    56,
+                    10,
+                    &argv,
+                    &envp,
+                    &creds,
+                    b"/selftest",
+                )
+                .expect("compute_layout must succeed for small inputs");
                 assert_eq!(
                     plan.buf_base & 0xF,
                     0,
@@ -481,33 +494,43 @@ fn selftest_auxv_value_whitelist() {
     };
     let argv = synth_args(2);
     let envp = synth_args(1);
-    let plan = compute_layout(
-        entry,
-        ust,
-        entry + 0x2000,
-        56,
-        10,
-        &argv,
-        &envp,
-        &creds,
-        b"/whoami",
-    )
-    .expect("compute_layout");
-    for &(t, v) in &plan.auxv {
-        let ok = match t {
-            AT_PAGESZ => v == AUXV_PAGE_SIZE,
-            AT_BASE | AT_FLAGS | AT_HWCAP | AT_NULL => v == 0,
-            AT_CLKTCK => v == AUXV_CLK_TCK,
-            AT_SECURE => v <= 1,
-            AT_UID | AT_EUID | AT_GID | AT_EGID => v <= u32::MAX as u64,
-            AT_PHENT | AT_PHNUM => v <= u16::MAX as u64,
-            // Pointer/VA-valued tags: must be a canonical lower-half user VA inside
-            // the mapped stack (AT_RANDOM/AT_EXECFN) or a validated user entry/phdr.
-            AT_RANDOM | AT_EXECFN => v >= stack_base && v < ust,
-            AT_ENTRY | AT_PHDR => v > 0 && v < USER_SPACE_TOP,
-            _ => false, // an unexpected tag is itself a failure.
-        };
-        assert!(ok, "auxv value out of whitelist: tag={t} val={v:#x}");
+    for &interp_base in &[0u64, crate::elf_loader::INTERP_LOAD_BASE as u64] {
+        let plan = compute_layout(
+            entry,
+            interp_base,
+            ust,
+            entry + 0x2000,
+            56,
+            10,
+            &argv,
+            &envp,
+            &creds,
+            b"/whoami",
+        )
+        .expect("compute_layout");
+        for &(t, v) in &plan.auxv {
+            let ok = match t {
+                AT_PAGESZ => v == AUXV_PAGE_SIZE,
+                AT_BASE => {
+                    v == interp_base
+                        && (v == 0
+                            || (v >= crate::elf_loader::USER_BASE as u64
+                                && v < USER_SPACE_TOP
+                                && (v & 0xfff) == 0))
+                }
+                AT_FLAGS | AT_HWCAP | AT_NULL => v == 0,
+                AT_CLKTCK => v == AUXV_CLK_TCK,
+                AT_SECURE => v <= 1,
+                AT_UID | AT_EUID | AT_GID | AT_EGID => v <= u32::MAX as u64,
+                AT_PHENT | AT_PHNUM => v <= u16::MAX as u64,
+                // Pointer/VA-valued tags: must be a canonical lower-half user VA inside
+                // the mapped stack (AT_RANDOM/AT_EXECFN) or a validated user entry/phdr.
+                AT_RANDOM | AT_EXECFN => v >= stack_base && v < ust,
+                AT_ENTRY | AT_PHDR => v > 0 && v < USER_SPACE_TOP,
+                _ => false, // an unexpected tag is itself a failure.
+            };
+            assert!(ok, "auxv value out of whitelist: tag={t} val={v:#x}");
+        }
     }
 }
 
@@ -529,6 +552,7 @@ fn selftest_layout_contiguity() {
     let envp = synth_args(1); // ["a"]
     let plan = compute_layout(
         entry,
+        0,
         ust,
         entry + 0x2000,
         56,
@@ -636,6 +660,7 @@ fn selftest_guard_floor() {
         matches!(
             compute_layout(
                 entry,
+                0,
                 eager_floor,
                 entry + 0x2000,
                 56,
@@ -652,6 +677,7 @@ fn selftest_guard_floor() {
     // (b) One page higher, the same small layout fits with buf_base at/above guard_top.
     let plan = compute_layout(
         entry,
+        0,
         eager_floor + USER_STACK_GUARD_SIZE as u64,
         entry + 0x2000,
         56,

@@ -1056,7 +1056,12 @@ impl Vfs {
         if stat.mode.is_dir() {
             return Err(SyscallError::EISDIR);
         }
-        if !stat.mode.is_file() || !context.permits(&stat, true, false, true) {
+        // POSIX / Linux execve(2): even root (CAP_DAC_OVERRIDE) cannot execute
+        // a regular file unless at least one execute bit (S_IXUGO = 0o111) is set.
+        if !stat.mode.is_file()
+            || (stat.mode.perm & 0o111) == 0
+            || !context.permits(&stat, true, false, true)
+        {
             return Err(SyscallError::EACCES);
         }
         lsm::hook_file_open(
