@@ -191,14 +191,16 @@ mod r192_res_2_mremap_tests {
     fn lazy_anon_mmap_entry_flag_invariants() {
         use super::{
             mmap_prot_to_flags, validate_mmap_flags, MmapEntry, MmapShape, MAP_ANONYMOUS,
-            MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MMAP_REGION_FLAG_LAZY_ANON,
-            MMAP_REGION_FLAG_PENDING_MAP, MMAP_REGION_FLAG_UNFAULTED, PROT_READ, PROT_WRITE,
+            MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED,
+            MMAP_REGION_FLAG_LAZY_ANON, MMAP_REGION_FLAG_MLOCKED, MMAP_REGION_FLAG_PENDING_MAP,
+            MMAP_REGION_FLAG_UNFAULTED, PROT_READ, PROT_WRITE,
         };
         assert_eq!(
             validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE),
             Ok(MmapShape {
                 shared: false,
                 exact: false,
+                fixed: false,
                 populate: true,
             })
         );
@@ -207,7 +209,17 @@ mod r192_res_2_mremap_tests {
             Ok(MmapShape {
                 shared: false,
                 exact: true,
+                fixed: false,
                 populate: true,
+            })
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED),
+            Ok(MmapShape {
+                shared: false,
+                exact: false,
+                fixed: true,
+                populate: false,
             })
         );
         assert!(validate_mmap_flags(MAP_SHARED | MAP_ANONYMOUS | MAP_POPULATE).is_err());
@@ -220,6 +232,7 @@ mod r192_res_2_mremap_tests {
         );
         assert!(entry.is_lazy_anon());
         assert!(entry.is_unfaulted());
+        assert!(!entry.is_mlocked());
         assert!(entry.prot_read() && entry.prot_write() && !entry.prot_exec());
         assert_eq!(entry.perms(), *b"rw-p");
 
@@ -229,11 +242,15 @@ mod r192_res_2_mremap_tests {
         assert!(entry.is_unfaulted());
         assert!(entry.prot_read() && !entry.prot_write());
 
-        // fork_stripped preserves LAZY_ANON | UNFAULTED while clearing transients.
-        let transient =
-            MmapEntry::from_len_flags(entry.len(), entry.flags() | MMAP_REGION_FLAG_PENDING_MAP);
-        let stripped = transient.fork_stripped();
+        // fork_stripped preserves LAZY_ANON | UNFAULTED while clearing transients and MLOCKED.
+        let locked_transient = MmapEntry::from_len_flags(
+            entry.len(),
+            entry.flags() | MMAP_REGION_FLAG_PENDING_MAP | MMAP_REGION_FLAG_MLOCKED,
+        );
+        assert!(locked_transient.is_mlocked());
+        let stripped = locked_transient.fork_stripped();
         assert!(!stripped.has_transient());
+        assert!(!stripped.is_mlocked());
         assert!(stripped.is_lazy_anon() && stripped.is_unfaulted());
 
         // First page fault clears UNFAULTED while keeping LAZY_ANON.
@@ -241,10 +258,149 @@ mod r192_res_2_mremap_tests {
         assert!(entry.is_lazy_anon());
         assert!(!entry.is_unfaulted());
 
-        // Demotion to PROT_NONE clears both LAZY_ANON and UNFAULTED.
+        // Demotion to PROT_NONE clears LAZY_ANON, UNFAULTED, and MLOCKED.
         let none = MmapEntry::prot_none(entry.len());
         assert!(none.is_prot_none());
-        assert!(!none.is_lazy_anon() && !none.is_unfaulted());
+        assert!(!none.is_lazy_anon() && !none.is_unfaulted() && !none.is_mlocked());
+    }
+
+    #[test]
+    fn n3_2a_overcommit_policy_and_map_fixed_flag_contract() {
+        use super::{
+            check_overcommit_admission, mmap_range_errno, validate_mmap_flags, MmapArm,
+            MmapRangeError, MmapShape, OvercommitPolicy, MAP_ANONYMOUS, MAP_FIXED,
+            MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED,
+        };
+        use crate::syscall::SyscallError;
+
+        // MAP_FIXED works for private (+ optional POPULATE) and shared anonymous,
+        // while combining MAP_FIXED | MAP_FIXED_NOREPLACE fails closed.
+        assert_eq!(
+            validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE),
+            Ok(MmapShape {
+                shared: false,
+                exact: false,
+                fixed: true,
+                populate: true,
+            })
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED),
+            Ok(MmapShape {
+                shared: true,
+                exact: false,
+                fixed: true,
+                populate: false,
+            })
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        assert_eq!(
+            mmap_range_errno(MmapArm::Fixed, MmapRangeError::Unaligned),
+            Some(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            mmap_range_errno(MmapArm::Fixed, MmapRangeError::BelowMin),
+            Some(SyscallError::EPERM)
+        );
+        assert_eq!(
+            mmap_range_errno(MmapArm::Fixed, MmapRangeError::PastTop),
+            Some(SyscallError::ENOMEM)
+        );
+        assert_eq!(
+            mmap_range_errno(MmapArm::Fixed, MmapRangeError::Occupied),
+            Some(SyscallError::ENOMEM)
+        );
+
+        // Overcommit admission policy behavior across Never / Heuristic / Always.
+        // 1000 free, 200 clean page-cache reclaimable, 4000 total managed pages.
+        assert!(check_overcommit_admission(
+            OvercommitPolicy::Never,
+            1200,
+            1000,
+            200,
+            4000
+        ));
+        assert!(!check_overcommit_admission(
+            OvercommitPolicy::Never,
+            1201,
+            1000,
+            200,
+            4000
+        ));
+        // Heuristic admits free + reclaimable + total/2 = 3200 pages.
+        assert!(check_overcommit_admission(
+            OvercommitPolicy::Heuristic,
+            3200,
+            1000,
+            200,
+            4000
+        ));
+        assert!(!check_overcommit_admission(
+            OvercommitPolicy::Heuristic,
+            3201,
+            1000,
+            200,
+            4000
+        ));
+        // Always admits sparse virtual arenas up to 16x RAM cap, rejects absurd wraps.
+        assert!(check_overcommit_admission(
+            OvercommitPolicy::Always,
+            16_000,
+            1000,
+            200,
+            4000
+        ));
+        assert!(!check_overcommit_admission(
+            OvercommitPolicy::Always,
+            usize::MAX / 4096,
+            1000,
+            200,
+            4000
+        ));
+    }
+
+    #[test]
+    fn n3_2a_madvise_and_mlockall_validation_contract() {
+        use super::{
+            validate_madvise_advice, validate_mlockall_flags, MADV_DONTNEED, MADV_FREE,
+            MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MCL_CURRENT, MCL_FUTURE,
+            MCL_ONFAULT,
+        };
+        use crate::syscall::SyscallError;
+
+        for ok_adv in [
+            MADV_NORMAL,
+            MADV_RANDOM,
+            MADV_SEQUENTIAL,
+            MADV_WILLNEED,
+            MADV_DONTNEED,
+            MADV_FREE,
+        ] {
+            assert_eq!(validate_madvise_advice(ok_adv), Ok(()));
+        }
+        for bad_adv in [-1, 5, 7, 10, 99] {
+            assert_eq!(validate_madvise_advice(bad_adv), Err(SyscallError::EINVAL));
+        }
+
+        for ok_flags in [
+            MCL_CURRENT,
+            MCL_FUTURE,
+            MCL_CURRENT | MCL_FUTURE,
+            MCL_CURRENT | MCL_ONFAULT,
+            MCL_FUTURE | MCL_ONFAULT,
+            MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT,
+        ] {
+            assert_eq!(validate_mlockall_flags(ok_flags), Ok(()));
+        }
+        for bad_flags in [0, MCL_ONFAULT, 0x8, -1] {
+            assert_eq!(
+                validate_mlockall_flags(bad_flags),
+                Err(SyscallError::EINVAL)
+            );
+        }
     }
 }
 
@@ -703,12 +859,14 @@ pub(super) fn copy_user_str_array(
 /// 页大小
 pub(super) const PAGE_SIZE: usize = 0x1000;
 
-// ST-K2: mmap flag values and the supported private/shared-anonymous shapes.
+// ST-K2 + N3.2a: mmap flag values and the supported private/shared-anonymous shapes.
 // Keep these values in one place so the syscall, its oracle, and the userspace
-// ABI agree on the fail-closed boundary. R192-RES-3: `addr != 0` is a hint
-// that falls back to automatic placement when it cannot be used, and
-// MAP_FIXED_NOREPLACE places exactly or fails; MAP_FIXED replacement is
-// deliberately not enabled, alone or combined.
+// ABI agree on the fail-closed boundary.
+// - `addr != 0` without `MAP_FIXED`/`MAP_FIXED_NOREPLACE`: hint with auto fallback.
+// - `MAP_FIXED_NOREPLACE`: place exactly at `addr`, or fail with `EEXIST`.
+// - `MAP_FIXED` (N3.2a): place exactly at `addr`, atomically replacing overlapping
+//   `mmap_regions` while still protecting stack, active `brk`, and ELF mappings.
+// - Combining `MAP_FIXED | MAP_FIXED_NOREPLACE` remains fail-closed (`EOPNOTSUPP`).
 pub(super) const MAP_SHARED: i32 = 0x01;
 pub(super) const MAP_PRIVATE: i32 = 0x02;
 pub(super) const MAP_FIXED: i32 = 0x10;
@@ -719,12 +877,139 @@ pub(super) const MAP_SHARED_VALIDATE: i32 = 0x03;
 pub(super) const SUPPORTED_MMAP_FLAGS: i32 = MAP_PRIVATE | MAP_ANONYMOUS;
 pub(super) const SUPPORTED_SHARED_MMAP_FLAGS: i32 = MAP_SHARED | MAP_ANONYMOUS;
 
+/// N3.2a: Linux x86-64 `madvise(2)` advice values.
+pub(super) const MADV_NORMAL: i32 = 0;
+pub(super) const MADV_RANDOM: i32 = 1;
+pub(super) const MADV_SEQUENTIAL: i32 = 2;
+pub(super) const MADV_WILLNEED: i32 = 3;
+pub(super) const MADV_DONTNEED: i32 = 4;
+pub(super) const MADV_FREE: i32 = 8;
+
+/// N3.2a: Linux x86-64 `mlockall(2)` flag bits.
+pub(super) const MCL_CURRENT: i32 = 1;
+pub(super) const MCL_FUTURE: i32 = 2;
+pub(super) const MCL_ONFAULT: i32 = 4;
+
+/// N3.2a: Explicit overcommit admission policy for lazy private-anonymous mappings
+/// (mirrors Linux `vm.overcommit_memory`: 0=Heuristic, 1=Always, 2=Never).
+///
+/// Because Nilix is a swapless kernel, the default stated policy is
+/// `OvercommitPolicy::Never` (strict RAM + reclaimable clean page-cache admission):
+/// - `PROT_NONE` virtual reservations remain free (no RAM or cgroup charge),
+///   supporting dynamic-linker whole-object window reservation + `MAP_FIXED` segments.
+/// - Lazy `MAP_PRIVATE | MAP_ANONYMOUS` mappings still defer physical frame
+///   allocation to first `#PF`, while guaranteeing at `mmap()` time that the
+///   request fits within `free_pages + reclaimable_clean_page_cache` (so N3.1c
+///   page-cache residency never causes false `ENOMEM` and touching an admitted
+///   mapping cannot deadlock a swapless process in OOM).
+/// - Cgroup `memory.max` (`cgroup::try_charge_memory`) and `RLIMIT_AS` are ALWAYS
+///   enforced regardless of policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OvercommitPolicy {
+    /// Linux `vm.overcommit_memory = 0`: allow lazy reservations up to
+    /// `free_pages + reclaimable_clean_page_cache + total_managed_pages / 2`.
+    Heuristic = 0,
+    /// Allow sparse virtual arenas up to `16 * total_managed_pages` (guards only
+    /// against 64-bit wrap/absurd requests).
+    Always = 1,
+    /// Default on swapless Nilix (`vm.overcommit_memory = 2`, ratio 100%):
+    /// require `requested_pages <= free_pages + reclaimable_clean_page_cache`.
+    Never = 2,
+}
+
+static OVERCOMMIT_POLICY: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(OvercommitPolicy::Never as u8);
+
+/// Return the active kernel overcommit admission policy.
+#[inline]
+pub fn current_overcommit_policy() -> OvercommitPolicy {
+    match OVERCOMMIT_POLICY.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => OvercommitPolicy::Heuristic,
+        1 => OvercommitPolicy::Always,
+        _ => OvercommitPolicy::Never,
+    }
+}
+
+/// Pure overcommit admission decision for lazy private-anonymous mappings.
+#[inline]
+pub fn check_overcommit_admission(
+    policy: OvercommitPolicy,
+    requested_pages: usize,
+    free_pages: usize,
+    reclaimable_pages: usize,
+    total_pages: usize,
+) -> bool {
+    if requested_pages == 0 {
+        return true;
+    }
+    match policy {
+        OvercommitPolicy::Always => requested_pages <= total_pages.saturating_mul(16),
+        OvercommitPolicy::Never => requested_pages <= free_pages.saturating_add(reclaimable_pages),
+        OvercommitPolicy::Heuristic => {
+            let ceiling = free_pages
+                .saturating_add(reclaimable_pages)
+                .saturating_add(total_pages / 2);
+            requested_pages <= ceiling
+        }
+    }
+}
+
+/// Live physical-RAM overcommit check for lazy private-anonymous `mmap`/`mremap`.
+fn admit_lazy_anon_overcommit(requested_pages: usize) -> bool {
+    if requested_pages == 0 {
+        return true;
+    }
+    let policy = current_overcommit_policy();
+    // Fast path: when raw buddy free pages already satisfy the request, skip
+    // scanning all 64 PCP slots and reading page-cache counters.
+    if mm::buddy_allocator::has_at_least_free_pages(requested_pages) {
+        return true;
+    }
+    let Some((free_pages, total_pages)) = mm::buddy_allocator::free_and_total_pages() else {
+        return true;
+    };
+    let pc = mm::PAGE_CACHE.stats();
+    let reclaimable = pc.nr_pages.saturating_sub(pc.nr_dirty) as usize;
+    check_overcommit_admission(
+        policy,
+        requested_pages,
+        free_pages,
+        reclaimable,
+        total_pages,
+    )
+}
+
+#[inline]
+pub(super) fn validate_madvise_advice(advice: i32) -> Result<(), SyscallError> {
+    match advice {
+        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED | MADV_FREE => {
+            Ok(())
+        }
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+#[inline]
+pub(super) fn validate_mlockall_flags(flags: i32) -> Result<(), SyscallError> {
+    let valid = MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT;
+    if flags == 0 || (flags & !valid) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & (MCL_CURRENT | MCL_FUTURE)) == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
 /// The mapping a supported flag word asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MmapShape {
     pub(super) shared: bool,
     /// `MAP_FIXED_NOREPLACE`: exactly at `addr`, or fail.
     pub(super) exact: bool,
+    /// `MAP_FIXED` (N3.2a): exactly at `addr`, replacing overlapping `mmap_regions`.
+    pub(super) fixed: bool,
     /// `MAP_POPULATE`: eagerly back private anonymous pages before returning.
     pub(super) populate: bool,
 }
@@ -732,50 +1017,81 @@ pub(super) struct MmapShape {
 #[inline]
 pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError> {
     let exact = flags & MAP_FIXED_NOREPLACE != 0;
+    let fixed = flags & MAP_FIXED != 0;
     let populate = flags & MAP_POPULATE != 0;
-    match flags & !(MAP_FIXED_NOREPLACE | MAP_POPULATE) {
+    if exact && fixed {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    match flags & !(MAP_FIXED_NOREPLACE | MAP_FIXED | MAP_POPULATE) {
         SUPPORTED_MMAP_FLAGS => Ok(MmapShape {
             shared: false,
             exact,
+            fixed,
             populate,
         }),
         SUPPORTED_SHARED_MMAP_FLAGS if !populate => Ok(MmapShape {
             shared: true,
             exact,
+            fixed,
             populate: false,
         }),
         _ => Err(SyscallError::EOPNOTSUPP),
     }
 }
 
-/// ST-K2-P1: pure flag contract oracle used by the hosted/integration gates.
+/// ST-K2-P1 + N3.2a: pure flag contract oracle used by the hosted/integration gates.
 /// The production path invokes the same validator after the LSM hook, before
 /// any address-space state is changed.
 pub fn run_mmap_flags_self_test() {
-    for (flags, shared, exact, populate) in [
-        (MAP_PRIVATE | MAP_ANONYMOUS, false, false, false),
+    for (flags, shared, exact, fixed, populate) in [
+        (MAP_PRIVATE | MAP_ANONYMOUS, false, false, false, false),
         (
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
             false,
             false,
+            false,
             true,
         ),
-        (MAP_SHARED | MAP_ANONYMOUS, true, false, false),
+        (MAP_SHARED | MAP_ANONYMOUS, true, false, false, false),
         (
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
             false,
             true,
+            false,
             false,
         ),
         (
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_POPULATE,
             false,
             true,
+            false,
             true,
         ),
         (
             MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
             true,
+            true,
+            false,
+            false,
+        ),
+        (
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            false,
+            false,
+            true,
+            false,
+        ),
+        (
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE,
+            false,
+            false,
+            true,
+            true,
+        ),
+        (
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+            true,
+            false,
             true,
             false,
         ),
@@ -785,6 +1101,7 @@ pub fn run_mmap_flags_self_test() {
             Ok(MmapShape {
                 shared,
                 exact,
+                fixed,
                 populate,
             }),
             "supported mmap flags: {flags:#x}"
@@ -797,9 +1114,9 @@ pub fn run_mmap_flags_self_test() {
         MAP_SHARED_VALIDATE,
         MAP_FIXED_NOREPLACE,
         MAP_PRIVATE | MAP_FIXED_NOREPLACE,
-        MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS,
-        MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS,
+        MAP_PRIVATE | MAP_FIXED,
         MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+        MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE,
         MAP_PRIVATE | MAP_ANONYMOUS | 0x4000,
         -1,
     ] {
@@ -809,7 +1126,7 @@ pub fn run_mmap_flags_self_test() {
             "unsupported mmap flags must fail closed: {flags:#x}"
         );
     }
-    // R192-RES-3: what each placement arm does with a range it cannot use.
+    // R192-RES-3 + N3.2a: what each placement arm does with a range it cannot use.
     use MmapRangeError::{BelowMin, Corrupt, Occupied, PastTop, Unaligned};
     for (arm, error, expected) in [
         (MmapArm::Auto, PastTop, Some(SyscallError::EFAULT)),
@@ -827,6 +1144,11 @@ pub fn run_mmap_flags_self_test() {
         (MmapArm::Exact, BelowMin, Some(SyscallError::EPERM)),
         (MmapArm::Exact, Occupied, Some(SyscallError::EEXIST)),
         (MmapArm::Exact, Corrupt, Some(SyscallError::EFAULT)),
+        (MmapArm::Fixed, PastTop, Some(SyscallError::ENOMEM)),
+        (MmapArm::Fixed, Unaligned, Some(SyscallError::EINVAL)),
+        (MmapArm::Fixed, BelowMin, Some(SyscallError::EPERM)),
+        (MmapArm::Fixed, Occupied, Some(SyscallError::ENOMEM)),
+        (MmapArm::Fixed, Corrupt, Some(SyscallError::EFAULT)),
     ] {
         assert_eq!(
             mmap_range_errno(arm, error),
@@ -834,6 +1156,21 @@ pub fn run_mmap_flags_self_test() {
             "{arm:?} placement of a {error:?} range"
         );
     }
+    assert_eq!(current_overcommit_policy(), OvercommitPolicy::Never);
+    assert!(check_overcommit_admission(
+        OvercommitPolicy::Heuristic,
+        1500,
+        1000,
+        100,
+        1000
+    ));
+    assert!(!check_overcommit_admission(
+        OvercommitPolicy::Never,
+        1500,
+        1000,
+        100,
+        1000
+    ));
     assert_ne!(MAP_FIXED, 0);
 }
 
@@ -1141,6 +1478,10 @@ pub(crate) const MMAP_REGION_FLAG_LAZY_ANON: usize = 1 << 8;
 /// `sys_munmap` can safely skip `PT_LOCK` / page-table walk / TLB shootdown
 /// whenever this bit is still set.
 pub(crate) const MMAP_REGION_FLAG_UNFAULTED: usize = 1 << 9;
+/// N3.2a: VMA pages are pinned in RAM via `mlock()`/`mlockall()`.
+/// Blocks `madvise(MADV_DONTNEED | MADV_FREE)` with `EINVAL` and is stripped
+/// across `fork()` per POSIX `mlock(2)`.
+pub(crate) const MMAP_REGION_FLAG_MLOCKED: usize = 1 << 10;
 /// R149-6 / R168-1 FIX: Transient ownership token for an mprotect operation
 /// that drops the MmState lock for page-table work. Path A (PROT_NONE → real)
 /// holds it while allocating + mapping frames; Path B (real → PROT_NONE) holds
@@ -1259,6 +1600,21 @@ impl MmapEntry {
         self.0 &= !MMAP_REGION_FLAG_UNFAULTED;
     }
 
+    #[inline]
+    pub const fn is_mlocked(self) -> bool {
+        self.0 & MMAP_REGION_FLAG_MLOCKED != 0
+    }
+
+    #[inline]
+    pub const fn with_mlocked(self) -> Self {
+        MmapEntry(self.0 | MMAP_REGION_FLAG_MLOCKED)
+    }
+
+    #[inline]
+    pub const fn without_mlocked(self) -> Self {
+        MmapEntry(self.0 & !MMAP_REGION_FLAG_MLOCKED)
+    }
+
     /// 4-char Linux-style "rwxp"/"rwxs" permission string for /proc/[pid]/maps.
     /// Shared-anonymous entries use `s`; private entries use `p`.
     #[inline]
@@ -1332,11 +1688,12 @@ impl MmapEntry {
         self.0 = (self.0 & !prot_mask) | new_prot_flags;
     }
 
-    /// Fork transient-strip: clear PENDING_* (bits 0,1,6), preserve PROT_* + length.
+    /// Fork strip: clear PENDING_* (bits 0,1,6) and MLOCKED (bit 10, per POSIX
+    /// `mlock(2)` non-inheritance), preserve PROT_* + LAZY_ANON/UNFAULTED + length.
     /// PRESERVING PROT_NONE (bit 2) is load-bearing for the child's cgroup-charge skip.
     #[inline]
     pub const fn fork_stripped(self) -> Self {
-        MmapEntry(self.0 & !MMAP_REGION_FLAG_TRANSIENT_MASK)
+        MmapEntry(self.0 & !(MMAP_REGION_FLAG_TRANSIENT_MASK | MMAP_REGION_FLAG_MLOCKED))
     }
 
     /// Debug invariant check: page-aligned length + at most one transient flag.
@@ -3467,11 +3824,13 @@ pub(super) fn resolve_auto_mmap_base(
 pub(super) enum MmapArm {
     /// `addr == 0`: the bump pointer `next_mmap_addr`.
     Auto,
-    /// `addr != 0` without `MAP_FIXED_NOREPLACE`: try the hint's page, else
-    /// place automatically.
+    /// `addr != 0` without `MAP_FIXED`/`MAP_FIXED_NOREPLACE`: try the hint's page,
+    /// else place automatically.
     Hint,
-    /// `MAP_FIXED_NOREPLACE`: exactly `addr`, never replacing anything.
+    /// `MAP_FIXED_NOREPLACE`: exactly at `addr`, never replacing anything.
     Exact,
+    /// `MAP_FIXED` (N3.2a): exactly at `addr`, replacing overlapping `mmap_regions`.
+    Fixed,
 }
 
 /// R192-RES-3: why `[base, base + len)` cannot take a new mapping, in the
@@ -3506,6 +3865,10 @@ pub(super) fn mmap_range_errno(arm: MmapArm, error: MmapRangeError) -> Option<Sy
         (MmapArm::Exact, Unaligned) => SyscallError::EINVAL,
         (MmapArm::Exact, BelowMin) => SyscallError::EPERM,
         (MmapArm::Exact, Occupied) => SyscallError::EEXIST,
+        (MmapArm::Fixed, PastTop) => SyscallError::ENOMEM,
+        (MmapArm::Fixed, Unaligned) => SyscallError::EINVAL,
+        (MmapArm::Fixed, BelowMin) => SyscallError::EPERM,
+        (MmapArm::Fixed, Occupied) => SyscallError::ENOMEM,
     })
 }
 
@@ -3903,7 +4266,9 @@ pub(super) fn sys_mmap(
     // Phase 2 (no Process lock): populate through EagerPopulator, whose bounded
     //   with_current_manager() holds acquire PT_LOCK (R192-RES-2).
     // Phase 3 (Process lock): commit (clear pending flag), or rollback on failure.
-    let arm = if shape.exact {
+    let arm = if shape.fixed {
+        MmapArm::Fixed
+    } else if shape.exact {
         MmapArm::Exact
     } else if addr == 0 {
         MmapArm::Auto
@@ -3911,8 +4276,16 @@ pub(super) fn sys_mmap(
         MmapArm::Hint
     };
 
+    // N3.2a: When `MAP_FIXED` targets a valid range that already contains
+    // materialized VMAs in `mmap_regions`, evict those overlapping VMAs first
+    // (outside `Process`/`MmState` locks for PT work) while protecting the user
+    // stack window, active `brk`, and untracked ELF image pages.
+    if shape.fixed {
+        evict_map_fixed_overlaps(&process, pid, addr, length_aligned)?;
+    }
+
     // D3-ARC-MM-SHARED: Phase 1 operates on shared MmState via mm Arc.
-    let (base, end, update_next, cgroup_id, old_next_mmap_addr, mm_arc, shared_region) = {
+    let (base, end, update_next, cgroup_id, old_next_mmap_addr, mm_arc, shared_region, lock_future) = {
         let mut proc = process.lock();
         let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
             Arc::clone(&proc.mm);
@@ -3920,6 +4293,18 @@ pub(super) fn sys_mmap(
 
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
+        }
+
+        // Enforce RLIMIT_AS when finite (N3.2a explicit overcommit boundary).
+        let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+        if rlim_as != crate::process::RLIM_INFINITY {
+            let current_as = mm
+                .vm_charged_bytes
+                .saturating_add(mm.elf_charged_bytes)
+                .saturating_add(length_aligned as u64);
+            if current_as > rlim_as {
+                return Err(SyscallError::ENOMEM);
+            }
         }
 
         // R130-1 FIX: Bound mmap_regions to prevent kernel heap exhaustion DoS.
@@ -3939,20 +4324,16 @@ pub(super) fn sys_mmap(
             return Err(SyscallError::ENOMEM);
         }
 
-        // R192-RES-3: place the mapping. A hint is tried at its page (rounded
-        // down, as Linux's round_hint_to_min) and, when that range is unusable,
-        // the mapping is placed automatically instead; MAP_FIXED_NOREPLACE
-        // takes exactly `addr` or fails without touching anything. Only the
-        // automatic placement moves the bump pointer in this phase.
+        // R192-RES-3 + N3.2a: place the mapping.
         let first = match arm {
             MmapArm::Auto => auto_mmap_base(&mm, length_aligned)?,
             MmapArm::Hint => addr & !0xfff,
-            MmapArm::Exact => addr,
+            MmapArm::Exact | MmapArm::Fixed => addr,
         };
         let (base, end, update_next) = match check_mmap_range(&mm, first, length_aligned) {
             Ok(end) => {
                 #[cfg(feature = "kcov")]
-                if arm == MmapArm::Exact {
+                if matches!(arm, MmapArm::Exact | MmapArm::Fixed) {
                     coverage::trace_pc(1056); // sys_mmap exact placement
                 }
                 (first, end, arm == MmapArm::Auto)
@@ -3960,7 +4341,7 @@ pub(super) fn sys_mmap(
             Err(error) => {
                 if let Some(errno) = mmap_range_errno(arm, error) {
                     #[cfg(feature = "kcov")]
-                    if arm == MmapArm::Exact {
+                    if matches!(arm, MmapArm::Exact | MmapArm::Fixed) {
                         coverage::trace_pc(1057); // sys_mmap exact placement refused
                     }
                     return Err(errno);
@@ -3977,16 +4358,25 @@ pub(super) fn sys_mmap(
             }
         };
 
-        // ST-K2-P2: shared mappings reserve only bounded region metadata here;
+        let lock_future =
+            (mm.mlockall_flags & (MCL_FUTURE as u32)) != 0 && !is_prot_none && !is_shared;
+        let lock_onfault = (mm.mlockall_flags & (MCL_ONFAULT as u32)) != 0;
+        if lock_future {
+            check_mlock_limit(&proc, &mm, length_aligned as u64)?;
+        }
+
+        // ST-K2-P2 + N3.2a: shared mappings reserve only bounded region metadata here;
         // their DATA charge is taken by the first page fault. Private mappings
         // retain the eager whole-range cgroup charge so memory.max / OOM / exact
         // return-to-baseline accounting remain unchanged, while default
-        // `MAP_PRIVATE | MAP_ANONYMOUS` (without `MAP_POPULATE`) defers physical
-        // frame allocation and PTE installation to first page fault.
-        let is_lazy_private = !is_prot_none && !is_shared && !shape.populate;
+        // `MAP_PRIVATE | MAP_ANONYMOUS` (without `MAP_POPULATE` or eager `MCL_FUTURE`)
+        // defers physical frame allocation and PTE installation to first page fault
+        // under the explicit `OvercommitPolicy`.
+        let is_lazy_private =
+            !is_prot_none && !is_shared && !shape.populate && !(lock_future && !lock_onfault);
         if is_lazy_private {
             let pages = length_aligned / 0x1000;
-            if !mm::buddy_allocator::has_at_least_free_pages(pages) {
+            if !admit_lazy_anon_overcommit(pages) {
                 return Err(SyscallError::ENOMEM);
             }
             mm.reserve_shared_fault_pt(Some((base, length_aligned)))
@@ -4005,9 +4395,14 @@ pub(super) fn sys_mmap(
                 return Err(SyscallError::ENOMEM);
             }
             let prot_flags = mmap_prot_to_flags(prot);
+            let mlock_bit = if lock_future {
+                MMAP_REGION_FLAG_MLOCKED
+            } else {
+                0
+            };
             let committed_entry = MmapEntry::from_len_flags(
                 length_aligned,
-                prot_flags | MMAP_REGION_FLAG_LAZY_ANON | MMAP_REGION_FLAG_UNFAULTED,
+                prot_flags | MMAP_REGION_FLAG_LAZY_ANON | MMAP_REGION_FLAG_UNFAULTED | mlock_bit,
             );
             debug_validate_mmap_entry(committed_entry);
             if mm.mmap_regions.try_insert(base, committed_entry).is_err() {
@@ -4016,6 +4411,9 @@ pub(super) fn sys_mmap(
                 return Err(SyscallError::ENOMEM);
             }
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
+            if lock_future {
+                mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
+            }
             if mm.next_mmap_addr < end {
                 mm.next_mmap_addr = end;
             }
@@ -4120,6 +4518,7 @@ pub(super) fn sys_mmap(
             old_next_mmap_addr,
             mm_arc,
             shared_region,
+            lock_future,
         )
     }; // Process lock + MmState lock dropped here — Phase 1 complete
 
@@ -4273,6 +4672,11 @@ pub(super) fn sys_mmap(
                 MMAP_REGION_FLAG_SHARED
             } else {
                 0
+            }
+            | if lock_future {
+                MMAP_REGION_FLAG_MLOCKED
+            } else {
+                0
             },
     );
     {
@@ -4301,6 +4705,9 @@ pub(super) fn sys_mmap(
         // eager VMA-length scalar.
         if !is_shared {
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
+        }
+        if lock_future {
+            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
         }
         if mm.next_mmap_addr < end {
             mm.next_mmap_addr = end;
@@ -4487,6 +4894,9 @@ pub(super) fn sys_munmap(
             let was_present = mm.mmap_regions.remove(&addr).is_some();
             if was_present {
                 mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(recorded_length as u64);
+                if (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
+                    mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(recorded_length as u64);
+                }
                 cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
             }
             mm.reclaim_empty_shared_fault_pt_capacity();
@@ -4705,6 +5115,9 @@ pub(super) fn sys_munmap(
             None
         };
 
+        if was_present && (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
+            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(recorded_length as u64);
+        }
         // DATA leg: uncharge the region bytes only on the first remove and only for
         // a charged (non-PROT_NONE) region.
         if was_present
@@ -5490,6 +5903,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             mm.lazy_anon_resident_bytes = mm
                                 .lazy_anon_resident_bytes
                                 .saturating_sub((removed_leaf_count as u64).saturating_mul(0x1000));
+                        }
+                        if old.is_mlocked() {
+                            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(live_len as u64);
                         }
                         mm.reclaim_empty_shared_fault_pt_capacity();
                         mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(live_len as u64);
@@ -6665,12 +7081,19 @@ pub(super) fn sys_mremap(
         let cgroup_id = proc.cgroup_id;
 
         // An eager grow populated its tail; a lazy grow keeps its tail lazy
-        // (preserving UNFAULTED when the base mapping was untouched).
-        let final_flags = if !is_lazy_anon && tx.new_len > tx.old_len && !prot_none {
+        // (preserving UNFAULTED when the base mapping was untouched). If an
+        // mlocked VMA grows, drop its MLOCKED bit so `locked_vm_bytes` stays exact
+        // until the caller explicitly re-locks the grown range.
+        let was_mlocked = (tx.committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0;
+        let cleared_mlock_on_grow = was_mlocked && tx.new_len > tx.old_len;
+        let mut final_flags = if !is_lazy_anon && tx.new_len > tx.old_len && !prot_none {
             tx.committed_flags & !MMAP_REGION_FLAG_UNFAULTED
         } else {
             tx.committed_flags
         };
+        if cleared_mlock_on_grow {
+            final_flags &= !MMAP_REGION_FLAG_MLOCKED;
+        }
         let committed = MmapEntry::from_len_flags(tx.new_len, final_flags);
         debug_validate_mmap_entry(committed);
         // LEAD-MREMAP-MIGRATE-1: the committed entry counts exactly the charged
@@ -6711,6 +7134,13 @@ pub(super) fn sys_mremap(
             if tx.reserved_base != 0 {
                 mm.mmap_regions.remove(&tx.reserved_base);
             }
+        }
+        if cleared_mlock_on_grow {
+            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(tx.old_len as u64);
+        } else if was_mlocked && tx.new_len < tx.old_len {
+            mm.locked_vm_bytes = mm
+                .locked_vm_bytes
+                .saturating_sub((tx.old_len - tx.new_len) as u64);
         }
         // DATA leg: move the delta between the two lengths.  A PROT_NONE
         // reservation carries no byte charge in either direction.
@@ -6824,4 +7254,1106 @@ pub(super) struct MremapPhase2 {
     pub(super) reclaimed_tables: vec::Vec<x86_64::structures::paging::PhysFrame>,
     /// Present leaf pages unmapped by an in-place shrink (for lazy-anon RSS).
     pub(super) shrunk_leaf_count: usize,
+}
+
+// ============================================================================
+// N3.2a: MAP_FIXED atomic replacement, madvise(2), and mlock(2)/mlockall(2)
+// ============================================================================
+
+/// Check `CAP_IPC_LOCK` / `RLIMIT_MEMLOCK` before locking `delta_bytes` more memory.
+fn check_mlock_limit(
+    proc: &crate::process::Process,
+    mm: &crate::process::MmState,
+    delta_bytes: u64,
+) -> Result<(), SyscallError> {
+    if delta_bytes == 0 {
+        return Ok(());
+    }
+    let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+    let privileged =
+        creds.euid == 0 || (creds.cap_effective & (1u64 << crate::process::CAP_IPC_LOCK)) != 0;
+    drop(creds);
+    if privileged {
+        return Ok(());
+    }
+    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+    if rlim == crate::process::RLIM_INFINITY {
+        return Ok(());
+    }
+    if rlim == 0 {
+        return Err(SyscallError::EPERM);
+    }
+    if mm.locked_vm_bytes.saturating_add(delta_bytes) > rlim {
+        return Err(SyscallError::ENOMEM);
+    }
+    Ok(())
+}
+
+/// Split any `mmap_regions` entries that partially straddle `[addr, end)` so
+/// every overlapping entry after this call is wholly contained in `[addr, end)`.
+///
+/// Must be called under the `MmState` lock. Reserves map capacity upfront so
+/// partial splits cannot occur on OOM.
+fn split_mmap_boundaries(
+    mm: &mut crate::process::MmState,
+    addr: usize,
+    end: usize,
+    reject_shared_split: bool,
+) -> Result<(), SyscallError> {
+    let preceding = mm
+        .mmap_regions
+        .range(..addr)
+        .next_back()
+        .map(|(&base, &lf)| (base, lf));
+    let prev_needs_split = preceding
+        .map(|(base, lf)| {
+            let len = mmap_region_len(lf);
+            len > 0 && base.saturating_add(len) > addr
+        })
+        .unwrap_or(false);
+
+    let trailing = mm
+        .mmap_regions
+        .range(addr..end)
+        .next_back()
+        .map(|(&base, &lf)| (base, lf));
+    let tail_needs_split = trailing
+        .map(|(base, lf)| {
+            let len = mmap_region_len(lf);
+            len > 0 && base.saturating_add(len) > end
+        })
+        .unwrap_or(false);
+
+    if !prev_needs_split && !tail_needs_split {
+        return Ok(());
+    }
+
+    if let Some((_, prev_lf)) = preceding {
+        if prev_needs_split {
+            if prev_lf.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            if reject_shared_split && prev_lf.is_shared() {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+        }
+    }
+    if let Some((_, last_lf)) = trailing {
+        if tail_needs_split {
+            if last_lf.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            if reject_shared_split && last_lf.is_shared() {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+        }
+    }
+
+    if mm.mmap_regions.len() + 2 >= MAX_MAP_COUNT {
+        return Err(SyscallError::ENOMEM);
+    }
+    mm.mmap_regions
+        .try_reserve(2)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    if mm
+        .mmap_regions
+        .values()
+        .any(|e| e.is_lazy_anon() && !e.is_prot_none() && !e.is_shared())
+    {
+        mm.reserve_shared_fault_pt_extra(None, 6)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+
+    if let Some((prev_base, prev_lf)) = preceding {
+        if prev_needs_split {
+            let prev_len = mmap_region_len(prev_lf);
+            let prev_end = prev_base.saturating_add(prev_len);
+            let prev_flags = prev_lf.flags();
+            let left_len = addr - prev_base;
+            mm.mmap_regions
+                .try_insert(prev_base, MmapEntry::from_len_flags(left_len, prev_flags))
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let tail_end = prev_end.min(end);
+            let tail_len = tail_end - addr;
+            mm.mmap_regions
+                .try_insert(addr, MmapEntry::from_len_flags(tail_len, prev_flags))
+                .map_err(|_| SyscallError::ENOMEM)?;
+            if prev_end > end {
+                let right_len = prev_end - end;
+                mm.mmap_regions
+                    .try_insert(end, MmapEntry::from_len_flags(right_len, prev_flags))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+    }
+
+    let trailing_after = mm
+        .mmap_regions
+        .range(addr..end)
+        .next_back()
+        .map(|(&base, &lf)| (base, lf));
+    if let Some((last_base, last_lf)) = trailing_after {
+        let last_len = mmap_region_len(last_lf);
+        let last_end = last_base.saturating_add(last_len);
+        if last_len > 0 && last_end > end {
+            let last_flags = last_lf.flags();
+            let in_range_len = end - last_base;
+            let right_len = last_end - end;
+            mm.mmap_regions
+                .try_insert(
+                    last_base,
+                    MmapEntry::from_len_flags(in_range_len, last_flags),
+                )
+                .map_err(|_| SyscallError::ENOMEM)?;
+            mm.mmap_regions
+                .try_insert(end, MmapEntry::from_len_flags(right_len, last_flags))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+    }
+    Ok(())
+}
+
+/// Unmap all present leaves in `[base, base + len)`, perform cross-CPU TLB
+/// shootdown BEFORE releasing `PAGE_REF_COUNT`, and batch-free last-reference
+/// data frames outside `PT_LOCK`. Optionally prunes empty intermediate PT/PD
+/// tables (caller must reconcile and free reclaimed table frames after Phase 3).
+fn unmap_vma_pt_range(
+    base: usize,
+    len: usize,
+    prune_tables: bool,
+) -> Result<(usize, vec::Vec<x86_64::structures::paging::PhysFrame>), SyscallError> {
+    use mm::memory::FrameAllocator;
+    use mm::page_table::with_current_manager;
+    use x86_64::structures::paging::PhysFrame;
+    use x86_64::{PhysAddr, VirtAddr};
+
+    const UNMAP_INLINE_CAP: usize = crate::populate::POPULATE_CHUNK_PAGES;
+    struct UnmappedBuf {
+        inline: [PhysFrame; UNMAP_INLINE_CAP],
+        inline_len: usize,
+        overflow: vec::Vec<PhysFrame>,
+    }
+
+    let (unmapped, table_frames, removed_leaf_count) = unsafe {
+        with_current_manager(
+            VirtAddr::new(0),
+            |manager| -> (UnmappedBuf, vec::Vec<PhysFrame>, usize) {
+                let mut frame_alloc = FrameAllocator::new();
+                let pages = len / 0x1000;
+                let mut unmapped = UnmappedBuf {
+                    inline: [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP],
+                    inline_len: 0,
+                    overflow: vec::Vec::new(),
+                };
+                if pages > UNMAP_INLINE_CAP {
+                    let _ = unmapped.overflow.try_reserve(pages - UNMAP_INLINE_CAP);
+                }
+
+                let mut removed_leaf = false;
+                let mut removed_leaf_count = 0usize;
+                manager.unmap_user_range_no_flush(
+                    VirtAddr::new(base as u64),
+                    len,
+                    |page, frame| {
+                        removed_leaf = true;
+                        removed_leaf_count += 1;
+                        if unmapped.inline_len < UNMAP_INLINE_CAP {
+                            unmapped.inline[unmapped.inline_len] = frame;
+                            unmapped.inline_len += 1;
+                        } else if unmapped.overflow.try_reserve(1).is_ok() {
+                            unmapped.overflow.push(frame);
+                        } else {
+                            mm::flush_current_as_page(page.start_address());
+                            let phys_addr = frame.start_address().as_u64() as usize;
+                            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                                frame_alloc.deallocate_frame(frame);
+                            }
+                        }
+                    },
+                );
+
+                let mut table_frames: vec::Vec<PhysFrame> = vec::Vec::new();
+                let pruned_any = if prune_tables {
+                    manager.prune_empty_tables_in_range_no_flush(
+                        VirtAddr::new(base as u64),
+                        len,
+                        &mut table_frames,
+                    )
+                } else {
+                    false
+                };
+
+                if removed_leaf || pruned_any {
+                    if pruned_any {
+                        mm::flush_current_as_all();
+                    } else {
+                        mm::flush_current_as_range(VirtAddr::new(base as u64), len);
+                    }
+                }
+
+                (unmapped, table_frames, removed_leaf_count)
+            },
+        )
+    };
+
+    let mut free_batch = [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
+    let mut free_len = 0usize;
+    for &frame in unmapped.inline[..unmapped.inline_len]
+        .iter()
+        .chain(unmapped.overflow.iter())
+    {
+        let phys_addr = frame.start_address().as_u64() as usize;
+        if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+            free_batch[free_len] = frame;
+            free_len += 1;
+            if free_len == UNMAP_INLINE_CAP {
+                mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                free_len = 0;
+            }
+        }
+    }
+    if free_len > 0 {
+        mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+    }
+
+    Ok((removed_leaf_count, table_frames))
+}
+
+/// N3.2a: Evict any existing `mmap_regions` overlapping `[base, base + length_aligned)`
+/// before a `MAP_FIXED` mapping is installed. Protects the reserved user-stack
+/// window, active `brk`, and untracked ELF image pages.
+fn evict_map_fixed_overlaps(
+    process: &ProcessArc,
+    _pid: ProcessId,
+    base: usize,
+    length_aligned: usize,
+) -> Result<(), SyscallError> {
+    if base & 0xfff != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if base < crate::usercopy::MMAP_MIN_ADDR {
+        return Err(SyscallError::EPERM);
+    }
+    let end = base
+        .checked_add(length_aligned)
+        .filter(|&e| e <= USER_SPACE_TOP)
+        .ok_or(SyscallError::ENOMEM)?;
+
+    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+    if base < win_end && end > win_start {
+        return Err(SyscallError::ENOMEM);
+    }
+
+    let (mm_arc, live_unmap) = {
+        let proc = process.lock();
+        let mm_arc = Arc::clone(&proc.mm);
+        let mut mm = mm_arc.lock();
+
+        if mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
+        if mm.brk_grow_resv_lo < mm.brk_grow_resv_hi
+            && base < mm.brk_grow_resv_hi
+            && end > mm.brk_grow_resv_lo
+        {
+            return Err(SyscallError::ENOMEM);
+        }
+        if mm.brk > mm.brk_start && base < mm.brk && end > mm.brk_start {
+            return Err(SyscallError::ENOMEM);
+        }
+
+        // Inspect all overlapping VMAs AND verify no untracked ELF/kernel-owned
+        // leaf PTE exists in any uncovered sub-gap of `[base, end)`.
+        let mut overlaps: vec::Vec<(usize, MmapEntry)> = vec::Vec::new();
+        if let Some((&pb, &pe)) = mm.mmap_regions.range(..base).next_back() {
+            let plen = mmap_region_len(pe);
+            let pend = pb.checked_add(plen).ok_or(SyscallError::EFAULT)?;
+            if plen > 0 && pend > base {
+                overlaps.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+                overlaps.push((pb, pe));
+            }
+        }
+        for (&rb, &re) in mm.mmap_regions.range(base..end) {
+            let rlen = mmap_region_len(re);
+            let _ = rb.checked_add(rlen).ok_or(SyscallError::EFAULT)?;
+            overlaps.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+            overlaps.push((rb, re));
+        }
+
+        // Reject transient or partially-overlapped shared VMAs before any mutation.
+        let mut cursor = base;
+        for &(rb, re) in &overlaps {
+            if re.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            let rlen = mmap_region_len(re);
+            let rend = rb.saturating_add(rlen);
+            if re.is_shared() && (rb < base || rend > end) {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            if rb > cursor {
+                let gap_len = rb - cursor;
+                if mm::page_table::first_occupied_user_page(cursor as u64, gap_len as u64).is_some()
+                {
+                    return Err(SyscallError::ENOMEM);
+                }
+            }
+            cursor = cursor.max(rend.min(end));
+        }
+        if cursor < end {
+            let gap_len = end - cursor;
+            if mm::page_table::first_occupied_user_page(cursor as u64, gap_len as u64).is_some() {
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+
+        if overlaps.is_empty() {
+            return Ok(());
+        }
+
+        split_mmap_boundaries(&mut mm, base, end, true)?;
+
+        let mut fast_remove: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
+        let mut live_unmap: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
+        for (&rb, &re) in mm.mmap_regions.range(base..end) {
+            let rlen = mmap_region_len(re);
+            let rflags = re.flags();
+            let no_live_ptes = re.is_prot_none() || (re.is_unfaulted() && !re.is_shared());
+            if no_live_ptes {
+                fast_remove
+                    .try_reserve(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                fast_remove.push((rb, rlen, rflags));
+            } else {
+                live_unmap
+                    .try_reserve(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                live_unmap.push((rb, rlen, rflags));
+            }
+        }
+
+        let cgroup_id = proc.cgroup_id;
+        for &(rb, rlen, rflags) in &fast_remove {
+            if mm.mmap_regions.remove(&rb).is_some() {
+                if (rflags & MMAP_REGION_FLAG_MLOCKED) != 0 {
+                    mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(rlen as u64);
+                }
+                if (rflags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0 {
+                    mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(rlen as u64);
+                    cgroup::uncharge_memory(cgroup_id, rlen as u64);
+                }
+            }
+        }
+        if !fast_remove.is_empty() {
+            mm.reclaim_empty_shared_fault_pt_capacity();
+        }
+
+        for &(rb, rlen, rflags) in &live_unmap {
+            mm.mmap_regions
+                .try_insert(
+                    rb,
+                    MmapEntry::from_len_flags(rlen, rflags).with_pending_unmap(),
+                )
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+
+        drop(mm);
+        (mm_arc, live_unmap)
+    };
+
+    for (vma_base, vma_len, vma_flags) in live_unmap {
+        let (removed_leaf_count, mut table_frames) = unmap_vma_pt_range(vma_base, vma_len, true)?;
+        let shared_region = {
+            let proc = process.lock();
+            let mut mm = mm_arc.lock();
+            let cgroup_id = proc.cgroup_id;
+            let was_present = mm.mmap_regions.remove(&vma_base).is_some();
+            let shared_region = if (vma_flags & MMAP_REGION_FLAG_SHARED) != 0 {
+                mm.shared_regions.remove(&vma_base)
+            } else {
+                None
+            };
+            if was_present && (vma_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
+                mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(vma_len as u64);
+            }
+            if was_present
+                && (vma_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
+            {
+                mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(vma_len as u64);
+                if (vma_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf_count > 0 {
+                    mm.lazy_anon_resident_bytes = mm
+                        .lazy_anon_resident_bytes
+                        .saturating_sub((removed_leaf_count as u64).saturating_mul(0x1000));
+                }
+                cgroup::uncharge_memory(cgroup_id, vma_len as u64);
+            }
+            if mm.pt_ledger_authoritative {
+                let pt_freed =
+                    mm.reclaim_pt_charges(table_frames.iter().map(|f| f.start_address().as_u64()));
+                if pt_freed > 0 {
+                    mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
+                    cgroup::uncharge_memory(cgroup_id, pt_freed);
+                }
+            }
+            mm.reclaim_empty_shared_fault_pt_capacity();
+            shared_region
+        };
+        {
+            let mut fa = mm::memory::FrameAllocator::new();
+            for f in table_frames.drain(..) {
+                fa.deallocate_frame(f);
+            }
+        }
+        drop(shared_region);
+    }
+
+    Ok(())
+}
+
+/// Populate any absent pages inside `[base, base + len)` with freshly zeroed
+/// frames (used by `sys_mlock` / `sys_mlockall(MCL_CURRENT)` on lazy anonymous VMAs).
+fn populate_absent_pages_in_range(
+    base: usize,
+    len: usize,
+    page_flags: x86_64::structures::paging::PageTableFlags,
+) -> Result<(usize, vec::Vec<x86_64::structures::paging::PhysFrame>), SyscallError> {
+    use mm::page_table::with_current_manager;
+    use x86_64::structures::paging::{Page, PhysFrame};
+    use x86_64::VirtAddr;
+
+    const CHUNK: usize = crate::populate::POPULATE_CHUNK_PAGES;
+    let total_pages = len / 0x1000;
+    let mut newly_mapped = 0usize;
+    let mut all_pt_frames: vec::Vec<PhysFrame> = vec::Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < total_pages {
+        let batch = (total_pages - cursor).min(CHUNK);
+        let mut absent_offsets = [0usize; CHUNK];
+        let mut absent_len = 0usize;
+
+        unsafe {
+            with_current_manager(VirtAddr::new(0), |manager| {
+                for i in 0..batch {
+                    let va = base + (cursor + i) * 0x1000;
+                    if manager
+                        .translate_with_flags(VirtAddr::new(va as u64))
+                        .is_none()
+                    {
+                        absent_offsets[absent_len] = va;
+                        absent_len += 1;
+                    }
+                }
+            });
+        }
+
+        if absent_len > 0 {
+            // Allocate & zero frames outside PT_LOCK.
+            let mut staged = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); CHUNK];
+            let mut staged_len = 0usize;
+            for slot in staged.iter_mut().take(absent_len) {
+                let Some(frame) = mm::buddy_allocator::alloc_physical_pages(1) else {
+                    if staged_len > 0 {
+                        mm::buddy_allocator::free_physical_pages_batch(&staged[..staged_len]);
+                    }
+                    return Err(SyscallError::ENOMEM);
+                };
+                let virt = mm::phys_to_virt(frame.start_address());
+                unsafe {
+                    core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 0x1000);
+                }
+                *slot = frame;
+                staged_len += 1;
+            }
+
+            let mut recorder = RecordingFrameAllocator::new();
+            let mut unused_start = staged_len;
+            let map_res: Result<(), SyscallError> = unsafe {
+                with_current_manager(VirtAddr::new(0), |manager| {
+                    let mut next_frame = 0usize;
+                    for &va in absent_offsets.iter().take(absent_len) {
+                        let virt = VirtAddr::new(va as u64);
+                        if manager.translate_with_flags(virt).is_some() {
+                            continue;
+                        }
+                        let frame = staged[next_frame];
+                        let page = Page::containing_address(virt);
+                        if manager
+                            .map_page(page, frame, page_flags, &mut recorder)
+                            .is_err()
+                        {
+                            unused_start = next_frame;
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        next_frame += 1;
+                        newly_mapped += 1;
+                    }
+                    unused_start = next_frame;
+                    Ok(())
+                })
+            };
+            if unused_start < staged_len {
+                mm::buddy_allocator::free_physical_pages_batch(&staged[unused_start..staged_len]);
+            }
+            let chunk_pt = recorder.take_pt_frames();
+            if all_pt_frames.try_reserve(chunk_pt.len()).is_ok() {
+                all_pt_frames.extend(chunk_pt);
+            }
+            map_res?;
+        }
+
+        cursor += batch;
+    }
+
+    Ok((newly_mapped, all_pt_frames))
+}
+
+/// Check that `[start, end)` is completely covered by `mmap_regions` with no gaps
+/// and no in-flight transient entries.
+fn verify_vma_coverage(
+    mm: &crate::process::MmState,
+    start: usize,
+    end: usize,
+) -> Result<(), SyscallError> {
+    let mut covered = start;
+    if let Some((&pb, &pe)) = mm.mmap_regions.range(..start).next_back() {
+        let pend = pb.saturating_add(mmap_region_len(pe));
+        if pend > start {
+            if pe.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            covered = pend.min(end);
+        }
+    }
+    for (&rb, &re) in mm.mmap_regions.range(start..end) {
+        if rb > covered {
+            return Err(SyscallError::ENOMEM);
+        }
+        if re.has_transient() {
+            return Err(SyscallError::EBUSY);
+        }
+        let rend = rb.saturating_add(mmap_region_len(re));
+        if rend > covered {
+            covered = rend.min(end);
+        }
+    }
+    if covered < end {
+        return Err(SyscallError::ENOMEM);
+    }
+    Ok(())
+}
+
+/// N3.2a: `madvise(2)` - give advice about use of memory.
+pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult {
+    if addr & 0xfff != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    validate_madvise_advice(advice)?;
+    if len == 0 {
+        return Ok(0);
+    }
+    let len_aligned = len.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
+    let end = addr
+        .checked_add(len_aligned)
+        .filter(|&e| e <= USER_SPACE_TOP)
+        .ok_or(SyscallError::ENOMEM)?;
+
+    let (win_start, win_end) = crate::elf_loader::user_stack_window();
+    if addr < win_end && end > win_start {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    let (mm_arc, dontneed_targets) = {
+        let proc = process.lock();
+        let mm_arc = Arc::clone(&proc.mm);
+        let mut mm = mm_arc.lock();
+
+        if mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
+        verify_vma_coverage(&mm, addr, end)?;
+
+        // Check lock/shared restrictions across all overlapping VMAs before mutating.
+        let mut check_vma = |entry: MmapEntry| -> Result<(), SyscallError> {
+            if matches!(advice, MADV_DONTNEED | MADV_FREE) && entry.is_mlocked() {
+                return Err(SyscallError::EINVAL);
+            }
+            if advice == MADV_FREE && entry.is_shared() {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(())
+        };
+        if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
+            if pb.saturating_add(mmap_region_len(pe)) > addr {
+                check_vma(pe)?;
+            }
+        }
+        for (_, &re) in mm.mmap_regions.range(addr..end) {
+            check_vma(re)?;
+        }
+
+        if advice != MADV_DONTNEED {
+            return Ok(0);
+        }
+
+        // Only private anonymous VMAs that are not PROT_NONE and not already
+        // UNFAULTED have frames to discard.
+        let needs_discard = {
+            let prev_hit = mm
+                .mmap_regions
+                .range(..addr)
+                .next_back()
+                .map(|(&pb, &pe)| {
+                    pb.saturating_add(mmap_region_len(pe)) > addr
+                        && !pe.is_prot_none()
+                        && !pe.is_shared()
+                        && !pe.is_unfaulted()
+                })
+                .unwrap_or(false);
+            prev_hit
+                || mm
+                    .mmap_regions
+                    .range(addr..end)
+                    .any(|(_, &re)| !re.is_prot_none() && !re.is_shared() && !re.is_unfaulted())
+        };
+        if !needs_discard {
+            return Ok(0);
+        }
+
+        // Only split boundary VMAs if a straddling boundary is an EAGER (non-lazy)
+        // mapping; already-LAZY_ANON VMAs can discard any interior sub-range
+        // `[clip_start, clip_end)` without fragmenting the VMA (so a subsequent
+        // whole-VMA `munmap()` still matches the original base+length, as musl
+        // `mallocng` expects!).
+        let boundary_needs_split = {
+            let prev_eager = mm
+                .mmap_regions
+                .range(..addr)
+                .next_back()
+                .map(|(&pb, &pe)| {
+                    pb.saturating_add(mmap_region_len(pe)) > addr
+                        && !pe.is_prot_none()
+                        && !pe.is_shared()
+                        && !pe.is_lazy_anon()
+                })
+                .unwrap_or(false);
+            let tail_eager = mm
+                .mmap_regions
+                .range(addr..end)
+                .next_back()
+                .map(|(&rb, &re)| {
+                    rb.saturating_add(mmap_region_len(re)) > end
+                        && !re.is_prot_none()
+                        && !re.is_shared()
+                        && !re.is_lazy_anon()
+                })
+                .unwrap_or(false);
+            prev_eager || tail_eager
+        };
+        if boundary_needs_split {
+            split_mmap_boundaries(&mut mm, addr, end, false)?;
+        }
+
+        // Collect `(vma_base, vma_len, clip_start, clip_len, old_flags)`.
+        let mut targets: vec::Vec<(usize, usize, usize, usize, usize)> = vec::Vec::new();
+        if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
+            let plen = mmap_region_len(pe);
+            let pend = pb.saturating_add(plen);
+            if pend > addr && !pe.is_prot_none() && !pe.is_shared() && !pe.is_unfaulted() {
+                let clip_end = pend.min(end);
+                targets.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+                targets.push((pb, plen, addr, clip_end - addr, pe.flags()));
+            }
+        }
+        for (&rb, &re) in mm.mmap_regions.range(addr..end) {
+            if re.is_prot_none() || re.is_shared() || re.is_unfaulted() {
+                continue;
+            }
+            let rlen = mmap_region_len(re);
+            let clip_end = rb.saturating_add(rlen).min(end);
+            targets.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+            targets.push((rb, rlen, rb, clip_end - rb, re.flags()));
+        }
+
+        // Ensure demand-fault PT ledger headroom before transitioning eager VMAs
+        // into demand-zeroed `LAZY_ANON | UNFAULTED`.
+        for &(rb, rlen, _, _, old_flags) in &targets {
+            if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
+                mm.reserve_shared_fault_pt(Some((rb, rlen)))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+        for &(rb, _, _, _, _) in &targets {
+            if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+                slot.set_pending_mprotect();
+            }
+        }
+
+        drop(mm);
+        (mm_arc, targets)
+    };
+
+    for (vma_base, vma_len, clip_start, clip_len, old_flags) in dontneed_targets {
+        // Keep intermediate PT tables charged in the ledger (M2-1 SLICE-4e):
+        // the next zero-fill fault reuses them without PT churn.
+        let (removed_leaf_count, _tables) = unmap_vma_pt_range(clip_start, clip_len, false)?;
+        let _proc = process.lock();
+        let mut mm = mm_arc.lock();
+        if let Some(slot) = mm.mmap_regions.get_mut(&vma_base) {
+            if slot.is_pending_mprotect() {
+                let full_vma = clip_start == vma_base && clip_len == vma_len;
+                let prot_bits = old_flags
+                    & (MMAP_REGION_FLAG_PROT_READ
+                        | MMAP_REGION_FLAG_PROT_WRITE
+                        | MMAP_REGION_FLAG_PROT_EXEC);
+                let unfaulted_bit = if full_vma {
+                    MMAP_REGION_FLAG_UNFAULTED
+                } else {
+                    0
+                };
+                *slot = MmapEntry::from_len_flags(
+                    vma_len,
+                    prot_bits | MMAP_REGION_FLAG_LAZY_ANON | unfaulted_bit,
+                );
+            }
+        }
+        if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf_count > 0 {
+            mm.lazy_anon_resident_bytes = mm
+                .lazy_anon_resident_bytes
+                .saturating_sub((removed_leaf_count as u64).saturating_mul(0x1000));
+        }
+    }
+
+    Ok(0)
+}
+
+/// N3.2a: `mlock(2)` - lock pages in memory.
+pub(super) fn sys_mlock(addr: usize, len: usize) -> SyscallResult {
+    if len == 0 {
+        return Ok(0);
+    }
+    let start = addr & !0xfff;
+    let raw_end = addr.checked_add(len).ok_or(SyscallError::ENOMEM)?;
+    let end = raw_end.checked_add(0xfff).ok_or(SyscallError::ENOMEM)? & !0xfff;
+    if end > USER_SPACE_TOP {
+        return Err(SyscallError::ENOMEM);
+    }
+    let (win_start, win_end) = crate::elf_loader::user_stack_window();
+    if start < win_end && end > win_start {
+        return Err(SyscallError::ENOMEM);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    let (mm_arc, lazy_to_populate) = {
+        let proc = process.lock();
+        let mm_arc = Arc::clone(&proc.mm);
+        let mut mm = mm_arc.lock();
+
+        if mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
+        verify_vma_coverage(&mm, start, end)?;
+
+        // Cannot lock unreadable PROT_NONE pages (Linux returns ENOMEM).
+        if let Some((&pb, &pe)) = mm.mmap_regions.range(..start).next_back() {
+            if pb.saturating_add(mmap_region_len(pe)) > start && pe.is_prot_none() {
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+        for (_, &re) in mm.mmap_regions.range(start..end) {
+            if re.is_prot_none() {
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+
+        split_mmap_boundaries(&mut mm, start, end, true)?;
+
+        let mut delta_bytes = 0u64;
+        for (_, &re) in mm.mmap_regions.range(start..end) {
+            if !re.is_mlocked() {
+                delta_bytes = delta_bytes.saturating_add(mmap_region_len(re) as u64);
+            }
+        }
+        check_mlock_limit(&proc, &mm, delta_bytes)?;
+
+        let mut lazy_targets: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
+        for (&rb, &re) in mm.mmap_regions.range(start..end) {
+            if re.is_lazy_anon() && !re.is_shared() {
+                lazy_targets
+                    .try_reserve(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                lazy_targets.push((rb, mmap_region_len(re), re.flags()));
+            }
+        }
+
+        if lazy_targets.is_empty() {
+            for (_, slot) in mm.mmap_regions.range_mut(start..end) {
+                if !slot.is_mlocked() {
+                    *slot = slot.with_mlocked();
+                }
+            }
+            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(delta_bytes);
+            return Ok(0);
+        }
+
+        // Claim covered VMAs while we fault in absent lazy pages outside locks.
+        for (_, slot) in mm.mmap_regions.range_mut(start..end) {
+            slot.set_pending_mprotect();
+        }
+        drop(mm);
+        (mm_arc, lazy_targets)
+    };
+
+    let mut populated_pages = 0usize;
+    let mut pt_frames_total: vec::Vec<x86_64::structures::paging::PhysFrame> = vec::Vec::new();
+    let mut pop_err: Option<SyscallError> = None;
+
+    for &(vma_base, vma_len, vma_flags) in &lazy_to_populate {
+        let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+            pflags |= PageTableFlags::WRITABLE;
+        }
+        if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
+            pflags |= PageTableFlags::NO_EXECUTE;
+        }
+        match populate_absent_pages_in_range(vma_base, vma_len, pflags) {
+            Ok((mapped, pt_frames)) => {
+                populated_pages = populated_pages.saturating_add(mapped);
+                if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
+                    pt_frames_total.extend(pt_frames);
+                }
+            }
+            Err(e) => {
+                pop_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    let proc = process.lock();
+    let mut mm = mm_arc.lock();
+    if populated_pages > 0 {
+        mm.lazy_anon_resident_bytes = mm
+            .lazy_anon_resident_bytes
+            .saturating_add((populated_pages as u64).saturating_mul(0x1000));
+    }
+    if !pt_frames_total.is_empty() {
+        let pt_bytes = (pt_frames_total.len() as u64).saturating_mul(0x1000);
+        cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
+        mm.record_pt_charge(&pt_frames_total);
+    }
+
+    if let Some(err) = pop_err {
+        for (_, slot) in mm.mmap_regions.range_mut(start..end) {
+            slot.clear_pending_mprotect();
+            if populated_pages > 0 && slot.is_lazy_anon() {
+                slot.clear_unfaulted();
+            }
+        }
+        return Err(err);
+    }
+
+    let mut newly_locked = 0u64;
+    for (_, slot) in mm.mmap_regions.range_mut(start..end) {
+        slot.clear_pending_mprotect();
+        if slot.is_lazy_anon() {
+            slot.clear_unfaulted();
+        }
+        if !slot.is_mlocked() {
+            newly_locked = newly_locked.saturating_add(slot.len() as u64);
+            *slot = slot.with_mlocked();
+        }
+    }
+    mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
+    Ok(0)
+}
+
+/// N3.2a: `munlock(2)` - unlock pages in memory.
+pub(super) fn sys_munlock(addr: usize, len: usize) -> SyscallResult {
+    if len == 0 {
+        return Ok(0);
+    }
+    let start = addr & !0xfff;
+    let raw_end = addr.checked_add(len).ok_or(SyscallError::ENOMEM)?;
+    let end = raw_end.checked_add(0xfff).ok_or(SyscallError::ENOMEM)? & !0xfff;
+    if end > USER_SPACE_TOP {
+        return Err(SyscallError::ENOMEM);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = process.lock();
+    let mm_arc = Arc::clone(&proc.mm);
+    let mut mm = mm_arc.lock();
+
+    if mm.fork_in_progress {
+        return Err(SyscallError::EAGAIN);
+    }
+    verify_vma_coverage(&mm, start, end)?;
+    split_mmap_boundaries(&mut mm, start, end, true)?;
+
+    let mut unlocked = 0u64;
+    for (_, slot) in mm.mmap_regions.range_mut(start..end) {
+        if slot.is_mlocked() {
+            unlocked = unlocked.saturating_add(slot.len() as u64);
+            *slot = slot.without_mlocked();
+        }
+    }
+    mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(unlocked);
+    Ok(0)
+}
+
+/// N3.2a: `mlockall(2)` - lock current and/or future process mappings in RAM.
+pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
+    validate_mlockall_flags(flags)?;
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    let lock_current = (flags & MCL_CURRENT) != 0;
+    let lock_onfault = (flags & MCL_ONFAULT) != 0;
+
+    let (mm_arc, lazy_to_populate) = {
+        let proc = process.lock();
+        let mm_arc = Arc::clone(&proc.mm);
+        let mut mm = mm_arc.lock();
+
+        if mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
+        if !lock_current {
+            mm.mlockall_flags = flags as u32;
+            return Ok(0);
+        }
+
+        let mut delta_bytes = 0u64;
+        for (_, &re) in mm.mmap_regions.iter() {
+            if re.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            if !re.is_prot_none() && !re.is_mlocked() {
+                delta_bytes = delta_bytes.saturating_add(re.len() as u64);
+            }
+        }
+        check_mlock_limit(&proc, &mm, delta_bytes)?;
+
+        let mut lazy_targets: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
+        if !lock_onfault {
+            for (&rb, &re) in mm.mmap_regions.iter() {
+                if !re.is_prot_none() && re.is_lazy_anon() && !re.is_shared() {
+                    lazy_targets
+                        .try_reserve(1)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    lazy_targets.push((rb, re.len(), re.flags()));
+                }
+            }
+        }
+
+        if lazy_targets.is_empty() {
+            for (_, slot) in mm.mmap_regions.iter_mut() {
+                if !slot.is_prot_none() && !slot.is_mlocked() {
+                    *slot = slot.with_mlocked();
+                }
+            }
+            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(delta_bytes);
+            mm.mlockall_flags = flags as u32;
+            return Ok(0);
+        }
+
+        for &(rb, _, _) in &lazy_targets {
+            if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+                slot.set_pending_mprotect();
+            }
+        }
+        drop(mm);
+        (mm_arc, lazy_targets)
+    };
+
+    let mut populated_pages = 0usize;
+    let mut pt_frames_total: vec::Vec<x86_64::structures::paging::PhysFrame> = vec::Vec::new();
+    let mut pop_err: Option<SyscallError> = None;
+
+    for &(vma_base, vma_len, vma_flags) in &lazy_to_populate {
+        let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+            pflags |= PageTableFlags::WRITABLE;
+        }
+        if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
+            pflags |= PageTableFlags::NO_EXECUTE;
+        }
+        match populate_absent_pages_in_range(vma_base, vma_len, pflags) {
+            Ok((mapped, pt_frames)) => {
+                populated_pages = populated_pages.saturating_add(mapped);
+                if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
+                    pt_frames_total.extend(pt_frames);
+                }
+            }
+            Err(e) => {
+                pop_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    let proc = process.lock();
+    let mut mm = mm_arc.lock();
+    if populated_pages > 0 {
+        mm.lazy_anon_resident_bytes = mm
+            .lazy_anon_resident_bytes
+            .saturating_add((populated_pages as u64).saturating_mul(0x1000));
+    }
+    if !pt_frames_total.is_empty() {
+        let pt_bytes = (pt_frames_total.len() as u64).saturating_mul(0x1000);
+        cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
+        mm.record_pt_charge(&pt_frames_total);
+    }
+
+    for &(rb, _, _) in &lazy_to_populate {
+        if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+            slot.clear_pending_mprotect();
+            if populated_pages > 0 && slot.is_lazy_anon() {
+                slot.clear_unfaulted();
+            }
+        }
+    }
+
+    if let Some(err) = pop_err {
+        return Err(err);
+    }
+
+    let mut newly_locked = 0u64;
+    for (_, slot) in mm.mmap_regions.iter_mut() {
+        if !slot.is_prot_none() && !slot.is_mlocked() {
+            newly_locked = newly_locked.saturating_add(slot.len() as u64);
+            *slot = slot.with_mlocked();
+        }
+    }
+    mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
+    mm.mlockall_flags = flags as u32;
+    Ok(0)
+}
+
+/// N3.2a: `munlockall(2)` - unlock all process mappings.
+pub(super) fn sys_munlockall() -> SyscallResult {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = process.lock();
+    let mm_arc = Arc::clone(&proc.mm);
+    let mut mm = mm_arc.lock();
+
+    if mm.fork_in_progress {
+        return Err(SyscallError::EAGAIN);
+    }
+    for (_, slot) in mm.mmap_regions.iter_mut() {
+        if slot.is_mlocked() {
+            *slot = slot.without_mlocked();
+        }
+    }
+    mm.locked_vm_bytes = 0;
+    mm.mlockall_flags = 0;
+    Ok(0)
 }
