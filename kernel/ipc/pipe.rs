@@ -929,7 +929,19 @@ impl Pipe {
 
     /// 关闭读端
     fn close_read(&self) {
-        // Under `inner`, where every zero check runs.
+        // Lock-free fast path when multiple read ends remain open (`n > 1 -> n - 1 >= 1`):
+        // cannot transition to 0, so no writer wake is possible and `self.inner` need not
+        // be contended across forked children closing inherited pipe ends in parallel.
+        if self
+            .readers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n > 1).then_some(n - 1)
+            })
+            .is_ok()
+        {
+            return;
+        }
+        // Final-end transition (`1 -> 0`) serializes under `inner` against blocked writers.
         let _inner = self.inner.lock();
         if should_wake_on_end_close(saturating_step(&self.readers, false)) {
             // 唤醒所有写者，让它们检测到EPIPE（仅在最后一个读端关闭时唤醒，避免虚假惊群）
@@ -939,7 +951,17 @@ impl Pipe {
 
     /// 关闭写端
     fn close_write(&self) {
-        // Under `inner`, where every zero check runs.
+        // Lock-free fast path when multiple write ends remain open (`n > 1 -> n - 1 >= 1`).
+        if self
+            .writers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n > 1).then_some(n - 1)
+            })
+            .is_ok()
+        {
+            return;
+        }
+        // Final-end transition (`1 -> 0`) serializes under `inner` against blocked readers.
         let _inner = self.inner.lock();
         if should_wake_on_end_close(saturating_step(&self.writers, false)) {
             // 唤醒所有读者，让它们检测到EOF（仅在最后一个写端关闭时唤醒，避免 fork 子进程关闭写端时触发惊群）

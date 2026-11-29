@@ -1736,10 +1736,12 @@ impl Scheduler {
     }
 
     /// Arm the CPU that owns newly published runnable work. Remote publication
-    /// sets the level bit with `SeqCst` first and elides the APIC ICR IPI only
-    /// when Dekker proves the target CPU is actively polling (`!is_halted &&
-    /// is_polling`), so it observes `need_resched=true` within nanoseconds
-    /// without a KVM VMEXIT and never misses a wake.
+    /// sets `need_resched = true` (`SeqCst`) first and elides the APIC ICR IPI
+    /// when Dekker proves the target CPU is not halted AND either actively
+    /// polling in `poll_before_halt` or running in its post-boot idle loop
+    /// (`!is_halted && (is_polling || (cpu_is_idle && process_deferred_work_ready()))`),
+    /// so it observes `need_resched = true` without a KVM VMEXIT and never
+    /// misses a halt wake.
     fn arm_ready_cpu(cpu_id: usize) {
         assert!(
             cpu_local::is_cpu_online(cpu_id),
@@ -1750,9 +1752,17 @@ impl Scheduler {
             .expect("online CPU lacks initialized scheduler state");
         let remote = cpu_id != current_cpu_id();
         Self::publish_ready_signal(&target.need_resched, remote, || {
-            if !kernel_core::wait_kick::kicks().should_elide_remote_ipi(cpu_id) {
+            let kicks = kernel_core::wait_kick::kicks();
+            if kicks.is_halted(cpu_id) {
                 Self::kick_cpu(cpu_id);
+                return;
             }
+            if kicks.is_polling(cpu_id)
+                || (Self::cpu_is_idle(cpu_id) && kernel_core::process_deferred_work_ready())
+            {
+                return;
+            }
+            Self::kick_cpu(cpu_id);
         });
     }
 
@@ -1853,25 +1863,33 @@ impl Scheduler {
         kernel_core::wait_kick::kicks().is_halted_hint(cpu_id)
     }
 
-    /// Select target CPU for new work (idle-aware, staggered placement).
+    /// Advisory polling-state check for new-work placement.
+    #[inline]
+    fn cpu_is_polling_hint(cpu_id: usize) -> bool {
+        kernel_core::wait_kick::kicks().is_polling_hint(cpu_id)
+    }
+
+    /// Select target CPU for new work (idle-aware, polling-preferring, staggered placement).
     ///
-    /// Prefers idle/halted allowed CPUs in staggered ring order after
-    /// `preferred_cpu` when `preferred_cpu` is busy running the spawning task,
-    /// avoiding packing newly spawned threads onto the parent's core where
-    /// remote idle CPUs would otherwise have to steal them.
+    /// Prefers warm actively-polling empty idle CPUs over cold halted CPUs in
+    /// staggered ring order after `preferred_cpu` when `preferred_cpu` is busy
+    /// running the spawning task, avoiding packing newly spawned threads onto
+    /// the parent's core and avoiding waking cold halted cores when a warm
+    /// zero-IPI polling core is available.
     ///
     /// # Arguments
     /// * `preferred_cpu` - Default CPU (usually current CPU)
     /// * `allowed_cpus` - Affinity mask (bit N = CPU N allowed). If 0, all CPUs are considered.
     fn target_cpu_for_new_work(preferred_cpu: usize, allowed_cpus: u64) -> Option<usize> {
         let online_mask = Self::ready_online_cpu_mask();
-        kernel_core::wait_kick::select_target_cpu_for_new_work(
+        kernel_core::wait_kick::select_target_cpu_for_new_work_polling_aware(
             online_mask,
             preferred_cpu,
             allowed_cpus,
             LOAD_IMBALANCE_THRESHOLD,
             Self::cpu_is_idle,
             Self::cpu_is_halted_hint,
+            Self::cpu_is_polling_hint,
             Self::published_queue_len,
         )
     }

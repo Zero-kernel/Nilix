@@ -580,9 +580,10 @@ pub struct VirtioBlkDevice {
 struct LegacyDmaPool {
     headers: [Option<DmaBuffer>; 2],
     data_4k: Option<DmaBuffer>,
-    /// Reusable 32 KiB (8 x 4 KiB) bounce buffer for coalesced multi-block
-    /// journal/checkpoint writes in Legacy mode (`mm::dma::is_iommu_legacy()`).
-    data_32k: Option<DmaBuffer>,
+    /// Reusable 64 KiB (16 x 4 KiB) bounce buffer for coalesced multi-block
+    /// journal/checkpoint writes (e.g., 9-10 block `FileCreate`/`unlink` JBD2
+    /// precommits) in Legacy mode (`mm::dma::is_iommu_legacy()`).
+    data_64k: Option<DmaBuffer>,
 }
 
 impl LegacyDmaPool {
@@ -590,7 +591,7 @@ impl LegacyDmaPool {
         Self {
             headers: [None, None],
             data_4k: None,
-            data_32k: None,
+            data_64k: None,
         }
     }
 
@@ -598,7 +599,7 @@ impl LegacyDmaPool {
         self.headers[0] = None;
         self.headers[1] = None;
         self.data_4k = None;
-        self.data_32k = None;
+        self.data_64k = None;
     }
 }
 
@@ -1491,7 +1492,7 @@ impl VirtioBlkDevice {
         size: usize,
         is_header: bool,
     ) -> Result<DmaBuffer, mm::dma::DmaError> {
-        const LARGE_POOL_BYTES: usize = 32 * 1024;
+        const LARGE_POOL_BYTES: usize = 64 * 1024;
         if mm::dma::is_iommu_legacy() {
             if is_header && size <= 4096 {
                 let mut pool = self.legacy_dma_pool.lock();
@@ -1513,15 +1514,16 @@ impl VirtioBlkDevice {
                 }
             } else if !is_header && size <= LARGE_POOL_BYTES {
                 let mut pool = self.legacy_dma_pool.lock();
-                if let Some(buf) = pool.data_32k.take() {
+                if let Some(buf) = pool.data_64k.take() {
                     if !buf.is_iommu_mapped() && buf.size() >= size {
                         return Ok(buf);
                     }
                     drop(buf);
                 }
                 drop(pool);
-                // Allocate the full 32 KiB pool size so subsequent coalesced
-                // journal/checkpoint writes up to 8 blocks hit the cached slot.
+                // Allocate the full 64 KiB pool size so coalesced multi-block
+                // journal/checkpoint writes up to 16 blocks (including 9-10
+                // block FileCreate/unlink precommits) hit the cached slot.
                 return alloc_dma_buffer(LARGE_POOL_BYTES);
             }
         } else {
@@ -1530,11 +1532,11 @@ impl VirtioBlkDevice {
         alloc_dma_buffer(size)
     }
 
-    /// Return a cleanly retired Legacy-mode 4 KiB or 32 KiB DMA buffer to the
+    /// Return a cleanly retired Legacy-mode 4 KiB or 64 KiB DMA buffer to the
     /// pool. IOMMU-mapped or other-sized buffers are always dropped so
     /// `DmaBuffer::drop()` unmaps and scrubs them immediately (R94-13).
     fn recycle_dma_buffer(&self, buf: DmaBuffer, is_header: bool) {
-        const LARGE_POOL_BYTES: usize = 32 * 1024;
+        const LARGE_POOL_BYTES: usize = 64 * 1024;
         if !buf.is_iommu_mapped() && mm::dma::is_iommu_legacy() {
             if is_header && buf.size() == 4096 {
                 let mut pool = self.legacy_dma_pool.lock();
@@ -1552,8 +1554,8 @@ impl VirtioBlkDevice {
                 }
             } else if !is_header && buf.size() == LARGE_POOL_BYTES {
                 let mut pool = self.legacy_dma_pool.lock();
-                if pool.data_32k.is_none() {
-                    pool.data_32k = Some(buf);
+                if pool.data_64k.is_none() {
+                    pool.data_64k = Some(buf);
                     return;
                 }
             }

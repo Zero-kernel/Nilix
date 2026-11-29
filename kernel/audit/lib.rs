@@ -2387,9 +2387,9 @@ impl PerCpuAuditBuf {
 /// Cache-line-isolated per-CPU audit staging slot.
 ///
 /// Strict lock ordering DAG (all under `interrupts::without_interrupts`):
-/// `AUDIT_RING` -> single `PER_CPU_AUDIT[cpu].buf` (leaf).
-/// No path may acquire `AUDIT_RING` while holding any `PER_CPU_AUDIT[c].buf`,
-/// and no path may hold two `PER_CPU_AUDIT` locks simultaneously.
+/// `AUDIT_RING` -> `AUDIT_DRAIN_SCRATCH` -> single `PER_CPU_AUDIT[cpu].buf` (leaf).
+/// No path may acquire `AUDIT_RING` or `AUDIT_DRAIN_SCRATCH` while holding any
+/// `PER_CPU_AUDIT[c].buf`, and no path may hold two `PER_CPU_AUDIT` locks simultaneously.
 /// Bit `c` of `PENDING_CPU_MASK` is ONLY mutated while holding
 /// `PER_CPU_AUDIT[c].buf`. On empty->non-empty push, bit `c` is set with
 /// `SeqCst` BEFORE `AUDIT_ACCEPT_SEQ.fetch_add(1, SeqCst)`; on empty drain,
@@ -2410,6 +2410,26 @@ impl PerCpuAuditSlot {
 static PENDING_CPU_MASK: AtomicU64 = AtomicU64::new(0);
 static PER_CPU_AUDIT: [PerCpuAuditSlot; MAX_AUDIT_CPUS] =
     [const { PerCpuAuditSlot::new() }; MAX_AUDIT_CPUS];
+
+/// Reusable `.bss` staging scratch for two-phase lock-decoupled per-CPU audit
+/// drains. Acquired strictly under `AUDIT_RING` (zero contention) so Phase 1
+/// copies `< cutoff_seq` events out of each active `PER_CPU_AUDIT[c]` in a
+/// single short lock hold and releases every per-CPU lock BEFORE Phase 2 runs
+/// k-way merge and SHA-NI HMAC computation.
+struct AuditDrainScratch {
+    events: [[core::mem::MaybeUninit<PendingAuditEvent>; PER_CPU_AUDIT_BATCH]; MAX_AUDIT_CPUS],
+}
+
+impl AuditDrainScratch {
+    const fn new() -> Self {
+        Self {
+            events: [[const { core::mem::MaybeUninit::uninit() }; PER_CPU_AUDIT_BATCH];
+                MAX_AUDIT_CPUS],
+        }
+    }
+}
+
+static AUDIT_DRAIN_SCRATCH: Mutex<AuditDrainScratch> = Mutex::new(AuditDrainScratch::new());
 
 #[inline]
 fn current_audit_cpu() -> usize {
@@ -2446,29 +2466,49 @@ fn drain_all_per_cpu_with_token(
         return false;
     }
 
-    // Phase 1: Inspect each marked CPU's front sequence under its leaf lock so
-    // any concurrent emitter that already obtained `seq < cutoff_seq` finishes
-    // writing into its buffer and unlocks before we observe its front entry.
+    // Phase 1: Drain each marked CPU's `< cutoff_seq` prefix in ONE short
+    // per-CPU lock hold into `AUDIT_DRAIN_SCRATCH`, then immediately release
+    // `PER_CPU_AUDIT[cpu]` so remote CPUs never spin while Phase 2 runs SHA-NI.
+    // Lock order: `AUDIT_RING` (held) -> `AUDIT_DRAIN_SCRATCH` -> single `PER_CPU_AUDIT[c]`.
+    let mut drain = AUDIT_DRAIN_SCRATCH.lock();
+    let mut heads = [0usize; MAX_AUDIT_CPUS];
+    let mut lens = [0usize; MAX_AUDIT_CPUS];
     let mut head_seqs = [u64::MAX; MAX_AUDIT_CPUS];
     let mut remaining_mask = 0u64;
     while active_mask != 0 {
         let cpu = active_mask.trailing_zeros() as usize;
         active_mask &= active_mask - 1;
-        let buf = PER_CPU_AUDIT[cpu].buf.lock();
-        if let Some(seq) = buf.peek_front_seq() {
-            if seq < cutoff_seq {
-                head_seqs[cpu] = seq;
-                remaining_mask |= 1u64 << cpu;
+        let mut count = 0usize;
+        {
+            let mut buf = PER_CPU_AUDIT[cpu].buf.lock();
+            while let Some(seq) = buf.peek_front_seq() {
+                if seq >= cutoff_seq {
+                    break;
+                }
+                drain.events[cpu][count].write(buf.pop_front());
+                count += 1;
             }
+            if buf.len == 0 {
+                // Clear bit while holding `PER_CPU_AUDIT[cpu].buf` so no
+                // concurrent empty->non-empty push on this CPU can race it.
+                PENDING_CPU_MASK.fetch_and(!(1u64 << cpu), Ordering::SeqCst);
+            }
+        }
+        if count > 0 {
+            heads[cpu] = 0;
+            lens[cpu] = count;
+            // SAFETY: `drain.events[cpu][0]` was initialized above since `count > 0`.
+            head_seqs[cpu] = unsafe { drain.events[cpu][0].assume_init_ref().accept_seq };
+            remaining_mask |= 1u64 << cpu;
         }
     }
     if remaining_mask == 0 {
         return false;
     }
 
-    // Phase 2: K-way merge all `< cutoff_seq` events in strict ascending
-    // `accept_seq` order, draining contiguous runs per CPU without ever
-    // holding two `PER_CPU_AUDIT` locks simultaneously or allocating.
+    // Phase 2: With ZERO `PER_CPU_AUDIT` locks held, k-way merge all drained
+    // `< cutoff_seq` events in strict ascending `accept_seq` order inside the
+    // active scoped SHA-NI batch.
     let mut used_sha_ni = false;
     while remaining_mask != 0 {
         let mut scan = remaining_mask;
@@ -2490,32 +2530,27 @@ fn drain_all_per_cpu_with_token(
             }
         }
 
-        let mut buf = PER_CPU_AUDIT[best_cpu].buf.lock();
-        while let Some(seq) = buf.peek_front_seq() {
-            if seq >= next_min_seq {
+        let mut idx = heads[best_cpu];
+        let end = lens[best_cpu];
+        while idx < end {
+            // SAFETY: `drain.events[best_cpu][idx]` was initialized in Phase 1.
+            let pending = unsafe { drain.events[best_cpu][idx].assume_init() };
+            if pending.accept_seq >= next_min_seq {
                 break;
             }
-            let pending = buf.pop_front();
+            idx += 1;
             if ring.push_staged_in_session(pending.into_audit_event(), token, sha_scratch) {
                 used_sha_ni = true;
             }
         }
-        match buf.peek_front_seq() {
-            None => {
-                // Clear bit while holding `PER_CPU_AUDIT[best_cpu].buf` so no
-                // concurrent empty->non-empty push on this CPU can race it.
-                PENDING_CPU_MASK.fetch_and(!(1u64 << best_cpu), Ordering::SeqCst);
-                head_seqs[best_cpu] = u64::MAX;
-                remaining_mask &= !(1u64 << best_cpu);
-            }
-            Some(next_seq) if next_seq < cutoff_seq => {
-                head_seqs[best_cpu] = next_seq;
-            }
-            Some(_) => {
-                // Only `>= cutoff_seq` events remain; leave bit set for next drain.
-                head_seqs[best_cpu] = u64::MAX;
-                remaining_mask &= !(1u64 << best_cpu);
-            }
+        heads[best_cpu] = idx;
+        if idx < end {
+            // SAFETY: `drain.events[best_cpu][idx]` was initialized in Phase 1.
+            head_seqs[best_cpu] =
+                unsafe { drain.events[best_cpu][idx].assume_init_ref().accept_seq };
+        } else {
+            head_seqs[best_cpu] = u64::MAX;
+            remaining_mask &= !(1u64 << best_cpu);
         }
     }
     used_sha_ni
@@ -2769,17 +2804,23 @@ pub fn emit(
         timestamp
     };
 
-    // Fast path: stage routine syscall audit events into the current CPU's
-    // cache-line-isolated circular buffer (zero global AUDIT_RING lock
-    // contention, zero CR0.TS/XMM churn on 31/32 syscalls) while stamping a
+    // Fast path: stage routine syscall audit events and routine successful
+    // capability allocations (e.g. pipe/open/socket FD grants) into the current
+    // CPU's cache-line-isolated circular buffer (zero global AUDIT_RING lock
+    // contention, zero CR0.TS/XMM churn on 31/32 events) while stamping a
     // global `SeqCst` acceptance sequence so cross-CPU drains preserve exact
     // happens-before ordering in the HMAC chain.
-    // Security/control/denied events bypass staging and flush immediately.
+    // All denied/error security events, revocations, delegations, LSM/seccomp/
+    // cgroup/control events bypass staging and flush immediately.
     let cpu = current_audit_cpu();
-    if kind == AuditKind::Syscall
-        && matches!(outcome, AuditOutcome::Success | AuditOutcome::Error)
-        && cpu < MAX_AUDIT_CPUS
-    {
+    let stageable = (kind == AuditKind::Syscall
+        && matches!(outcome, AuditOutcome::Success | AuditOutcome::Error))
+        || (kind == AuditKind::Security
+            && outcome == AuditOutcome::Success
+            && matches!(object, AuditObject::Capability { .. })
+            && args.first().copied() == Some(AuditSecurityClass::Capability as u64)
+            && args.get(1).copied() == Some(AuditCapOperation::Allocate as u64));
+    if stageable && cpu < MAX_AUDIT_CPUS {
         let mut pending =
             PendingAuditEvent::from_parts(resolved_ts, kind, outcome, subject, object, args, errno);
         let staged = interrupts::without_interrupts(|| {
@@ -4354,22 +4395,44 @@ mod tests {
         // Draining must merge strictly by `accept_seq` (0,1,2,3,4,5), NOT by
         // CPU index (3 before 7), and leave no stale mask bits.
         let subject = AuditSubject::new(99, 1000, 1000, None);
-        let schedule: [(usize, u64); 6] =
-            [(7, 100), (3, 101), (7, 102), (3, 103), (7, 104), (3, 105)];
-        for &(cpu, marker) in &schedule {
+        let schedule: [(usize, u64, bool); 6] = [
+            (7, 100, false),
+            (3, 101, true),
+            (7, 102, false),
+            (3, 103, false),
+            (7, 104, true),
+            (3, 105, false),
+        ];
+        for &(cpu, marker, is_cap_alloc) in &schedule {
             let mut buf = PER_CPU_AUDIT[cpu].buf.lock();
             if buf.len == 0 {
                 PENDING_CPU_MASK.fetch_or(1u64 << cpu, Ordering::SeqCst);
             }
-            let mut pending = PendingAuditEvent::from_parts(
-                marker,
-                AuditKind::Syscall,
-                AuditOutcome::Success,
-                subject,
-                AuditObject::None,
-                &[24, marker],
-                0,
-            );
+            let mut pending = if is_cap_alloc {
+                PendingAuditEvent::from_parts(
+                    marker,
+                    AuditKind::Security,
+                    AuditOutcome::Success,
+                    subject,
+                    AuditObject::Capability { cap_id: marker },
+                    &[
+                        AuditSecurityClass::Capability as u64,
+                        AuditCapOperation::Allocate as u64,
+                        marker,
+                    ],
+                    0,
+                )
+            } else {
+                PendingAuditEvent::from_parts(
+                    marker,
+                    AuditKind::Syscall,
+                    AuditOutcome::Success,
+                    subject,
+                    AuditObject::None,
+                    &[24, marker],
+                    0,
+                )
+            };
             pending.accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
             let tail = (buf.head + buf.len) & PER_CPU_AUDIT_MASK;
             buf.events[tail].write(pending);
@@ -4393,10 +4456,22 @@ mod tests {
         let mut drained = alloc::vec::Vec::with_capacity(6);
         let _ = ring.drain_into(&mut drained).expect("drain");
         assert_eq!(drained.len(), 6);
-        // Verify strict global happens-before order was preserved in the chain.
+        // Verify strict global happens-before order was preserved across mixed
+        // Syscall + Capability Allocate events in the HMAC chain.
         for (idx, ev) in drained.iter().enumerate() {
             assert_eq!(ev.timestamp, 100 + idx as u64);
-            assert_eq!(ev.args[1], 100 + idx as u64);
+            if idx == 1 || idx == 4 {
+                assert_eq!(ev.kind, AuditKind::Security);
+                assert_eq!(
+                    ev.object,
+                    AuditObject::Capability {
+                        cap_id: 100 + idx as u64
+                    }
+                );
+            } else {
+                assert_eq!(ev.kind, AuditKind::Syscall);
+                assert_eq!(ev.args[1], 100 + idx as u64);
+            }
         }
         assert!(verify_chain_hmac(&drained, &key));
     }

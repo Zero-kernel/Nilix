@@ -5849,7 +5849,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         // ownership and `elf_charged_bytes` remain completely invariant.
         if overlapping_region_count == 0
             && !is_target_prot_none
-            && elf_segments_cover(&mm.elf_segments, addr, end)
+            && mm
+                .elf_segments
+                .as_deref()
+                .is_some_and(|segs| elf_segments_cover(segs, addr, end))
         {
             drop(mm);
             drop(proc);
