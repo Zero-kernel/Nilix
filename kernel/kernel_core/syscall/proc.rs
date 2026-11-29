@@ -4369,20 +4369,46 @@ pub(super) fn apply_capset_locked(
 }
 
 /// `setuid(105)`
+/// Helper: snapshot the current process's shared `(credentials, mm)` pair
+/// before a credential mutation so effective/fs ID changes atomically mark the
+/// address space nondumpable while `CredentialMutationGuard` blocks foreign
+/// `try_credentials_read()` observers.
+fn current_creds_and_mm() -> Result<
+    (
+        Arc<crate::process::SharedCredentials>,
+        Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    ),
+    SyscallError,
+> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = proc_arc.lock();
+    Ok((proc.shared_credentials(), Arc::clone(&proc.mm)))
+}
+
+/// `setuid(105)`
 pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
     if uid == u32::MAX {
         return Err(SyscallError::EINVAL);
     }
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
     lsm::hook_task_setuid(&ctx, uid, u32::MAX).map_err(lsm_error_to_syscall)?;
-    let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
+    let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
-    let res = shared.mutate(|creds| match apply_setuid_locked(creds, uid) {
-        Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
-        Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
-        Err(e) => {
-            inner_err = Some(e);
-            Err(crate::process::CredentialsError::PermissionDenied)
+    let res = shared.mutate(|creds| {
+        let old = (creds.euid, creds.fsuid);
+        match apply_setuid_locked(creds, uid) {
+            Ok(true) => {
+                if (creds.euid, creds.fsuid) != old {
+                    mm_arc.lock().dumpable = false;
+                }
+                Ok(crate::process::CredentialMutation::Changed(()))
+            }
+            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Err(e) => {
+                inner_err = Some(e);
+                Err(crate::process::CredentialsError::PermissionDenied)
+            }
         }
     });
     match res {
@@ -4398,14 +4424,22 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
     }
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
     lsm::hook_task_setuid(&ctx, u32::MAX, gid).map_err(lsm_error_to_syscall)?;
-    let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
+    let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
-    let res = shared.mutate(|creds| match apply_setgid_locked(creds, gid) {
-        Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
-        Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
-        Err(e) => {
-            inner_err = Some(e);
-            Err(crate::process::CredentialsError::PermissionDenied)
+    let res = shared.mutate(|creds| {
+        let old = (creds.egid, creds.fsgid);
+        match apply_setgid_locked(creds, gid) {
+            Ok(true) => {
+                if (creds.egid, creds.fsgid) != old {
+                    mm_arc.lock().dumpable = false;
+                }
+                Ok(crate::process::CredentialMutation::Changed(()))
+            }
+            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Err(e) => {
+                inner_err = Some(e);
+                Err(crate::process::CredentialsError::PermissionDenied)
+            }
         }
     });
     match res {
@@ -4418,14 +4452,22 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
 pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
     lsm::hook_task_setresuid(&ctx, ruid, euid, u32::MAX).map_err(lsm_error_to_syscall)?;
-    let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
+    let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
-    let res = shared.mutate(|creds| match apply_setreuid_locked(creds, ruid, euid) {
-        Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
-        Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
-        Err(e) => {
-            inner_err = Some(e);
-            Err(crate::process::CredentialsError::PermissionDenied)
+    let res = shared.mutate(|creds| {
+        let old = (creds.euid, creds.fsuid);
+        match apply_setreuid_locked(creds, ruid, euid) {
+            Ok(true) => {
+                if (creds.euid, creds.fsuid) != old {
+                    mm_arc.lock().dumpable = false;
+                }
+                Ok(crate::process::CredentialMutation::Changed(()))
+            }
+            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Err(e) => {
+                inner_err = Some(e);
+                Err(crate::process::CredentialsError::PermissionDenied)
+            }
         }
     });
     match res {
@@ -4438,14 +4480,22 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
 pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
     lsm::hook_task_setresuid(&ctx, rgid, egid, u32::MAX).map_err(lsm_error_to_syscall)?;
-    let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
+    let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
-    let res = shared.mutate(|creds| match apply_setregid_locked(creds, rgid, egid) {
-        Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
-        Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
-        Err(e) => {
-            inner_err = Some(e);
-            Err(crate::process::CredentialsError::PermissionDenied)
+    let res = shared.mutate(|creds| {
+        let old = (creds.egid, creds.fsgid);
+        match apply_setregid_locked(creds, rgid, egid) {
+            Ok(true) => {
+                if (creds.egid, creds.fsgid) != old {
+                    mm_arc.lock().dumpable = false;
+                }
+                Ok(crate::process::CredentialMutation::Changed(()))
+            }
+            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Err(e) => {
+                inner_err = Some(e);
+                Err(crate::process::CredentialsError::PermissionDenied)
+            }
         }
     });
     match res {
@@ -4458,18 +4508,24 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
 pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
     lsm::hook_task_setresuid(&ctx, ruid, euid, suid).map_err(lsm_error_to_syscall)?;
-    let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
+    let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
-    let res = shared.mutate(
-        |creds| match apply_setresuid_locked(creds, ruid, euid, suid) {
-            Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
+    let res = shared.mutate(|creds| {
+        let old = (creds.euid, creds.fsuid);
+        match apply_setresuid_locked(creds, ruid, euid, suid) {
+            Ok(true) => {
+                if (creds.euid, creds.fsuid) != old {
+                    mm_arc.lock().dumpable = false;
+                }
+                Ok(crate::process::CredentialMutation::Changed(()))
+            }
             Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
             }
-        },
-    );
+        }
+    });
     match res {
         Ok(()) => Ok(0),
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
@@ -4492,18 +4548,24 @@ pub(super) fn sys_getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> S
 pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
     lsm::hook_task_setresuid(&ctx, rgid, egid, sgid).map_err(lsm_error_to_syscall)?;
-    let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
+    let (shared, mm_arc) = current_creds_and_mm()?;
     let mut inner_err = None;
-    let res = shared.mutate(
-        |creds| match apply_setresgid_locked(creds, rgid, egid, sgid) {
-            Ok(true) => Ok(crate::process::CredentialMutation::Changed(())),
+    let res = shared.mutate(|creds| {
+        let old = (creds.egid, creds.fsgid);
+        match apply_setresgid_locked(creds, rgid, egid, sgid) {
+            Ok(true) => {
+                if (creds.egid, creds.fsgid) != old {
+                    mm_arc.lock().dumpable = false;
+                }
+                Ok(crate::process::CredentialMutation::Changed(()))
+            }
             Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
             }
-        },
-    );
+        }
+    });
     match res {
         Ok(()) => Ok(0),
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
@@ -4530,10 +4592,13 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, fsuid, u32::MAX).is_ok()
     };
-    let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
+    let (shared, mm_arc) = current_creds_and_mm()?;
     let prev = shared
         .mutate(|creds| {
             let (old, changed) = apply_setfsuid_locked(creds, fsuid, lsm_allowed);
+            if changed {
+                mm_arc.lock().dumpable = false;
+            }
             Ok(if changed {
                 crate::process::CredentialMutation::Changed(old)
             } else {
@@ -4552,10 +4617,13 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, u32::MAX, fsgid).is_ok()
     };
-    let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
+    let (shared, mm_arc) = current_creds_and_mm()?;
     let prev = shared
         .mutate(|creds| {
             let (old, changed) = apply_setfsgid_locked(creds, fsgid, lsm_allowed);
+            if changed {
+                mm_arc.lock().dumpable = false;
+            }
             Ok(if changed {
                 crate::process::CredentialMutation::Changed(old)
             } else {

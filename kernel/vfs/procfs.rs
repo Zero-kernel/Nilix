@@ -1175,34 +1175,40 @@ impl ProcPidExeInode {
             caller_user_ns,
             caller_fsuid,
             caller_fsgid,
-            caller_has_ptrace_cap,
+            caller_cap_effective,
             tracer_ctx,
-        ) = {
-            let caller = caller_arc.lock();
-            let creds = caller.try_credentials_read().ok_or(FsError::Again)?;
-            let user_ns = Arc::clone(&caller.user_ns);
-            let fsuid = user_ns.map_uid_from_ns(creds.fsuid);
-            let fsgid = user_ns.map_gid_from_ns(creds.fsgid);
-            let has_ptrace_cap = (creds.cap_effective & CAP_SYS_PTRACE_BIT) != 0;
-            let ctx = lsm::ProcessCtx::new(
-                caller.pid,
-                caller.tgid,
-                creds.uid,
-                creds.gid,
-                creds.euid,
-                creds.egid,
-            );
-            (
-                Arc::clone(&caller.thread_group),
-                user_ns,
-                fsuid,
-                fsgid,
-                has_ptrace_cap,
-                ctx,
-            )
-        };
+        ) =
+            {
+                let caller = caller_arc.lock();
+                let creds = caller.try_credentials_read().ok_or(FsError::Again)?;
+                let user_ns = Arc::clone(&caller.user_ns);
+                let fsuid = user_ns.map_uid_from_ns(creds.fsuid);
+                let fsgid = user_ns.map_gid_from_ns(creds.fsgid);
+                let h_uid = user_ns.map_uid_from_ns(creds.uid);
+                let h_gid = user_ns.map_gid_from_ns(creds.gid);
+                let h_euid = user_ns.map_uid_from_ns(creds.euid);
+                let h_egid = user_ns.map_gid_from_ns(creds.egid);
+                let ctx =
+                    match (h_uid, h_gid, h_euid, h_egid) {
+                        (Some(uid), Some(gid), Some(euid), Some(egid)) => Some(
+                            lsm::ProcessCtx::new(caller.pid, caller.tgid, uid, gid, euid, egid),
+                        ),
+                        _ => None,
+                    };
+                (
+                    Arc::clone(&caller.thread_group),
+                    user_ns,
+                    fsuid,
+                    fsgid,
+                    creds.cap_effective,
+                    ctx,
+                )
+            };
 
-        // Atomically bind `exe_path` and target credentials under one target PCB lock.
+        // Atomically bind `exe_path`, dumpability, and target credentials under
+        // one target PCB lock. While `exec_in_progress` is set, foreign readers
+        // fail closed with `Again` so they can never observe a newly-published
+        // set-ID executable paired with its pre-exec credentials.
         let (exe_entry, foreign_check) = {
             let target = target_bound.lock();
             if target.generation != self.identity.generation || !proc_task_visible(&target) {
@@ -1212,7 +1218,11 @@ impl ProcPidExeInode {
             if Arc::ptr_eq(&target.thread_group, &caller_group) {
                 (entry, None)
             } else {
+                if target.exec_in_progress {
+                    return Err(FsError::Again);
+                }
                 let creds = target.try_credentials_read().ok_or(FsError::Again)?;
+                let target_dumpable = target.mm.lock().dumpable;
                 let user_ns = Arc::clone(&target.user_ns);
                 let t_uid = user_ns.map_uid_from_ns(creds.uid);
                 let t_euid = user_ns.map_uid_from_ns(creds.euid);
@@ -1220,27 +1230,54 @@ impl ProcPidExeInode {
                 let t_gid = user_ns.map_gid_from_ns(creds.gid);
                 let t_egid = user_ns.map_gid_from_ns(creds.egid);
                 let t_sgid = user_ns.map_gid_from_ns(creds.sgid);
-                let target_ctx = lsm::ProcessCtx::new(
-                    target.pid,
-                    target.tgid,
-                    creds.uid,
-                    creds.gid,
-                    creds.euid,
-                    creds.egid,
-                );
+                let target_ctx =
+                    match (t_uid, t_gid, t_euid, t_egid) {
+                        (Some(uid), Some(gid), Some(euid), Some(egid)) => Some(
+                            lsm::ProcessCtx::new(target.pid, target.tgid, uid, gid, euid, egid),
+                        ),
+                        _ => None,
+                    };
                 (
                     entry,
                     Some((
-                        user_ns, t_uid, t_euid, t_suid, t_gid, t_egid, t_sgid, target_ctx,
+                        user_ns,
+                        target_dumpable,
+                        creds.cap_permitted,
+                        t_uid,
+                        t_euid,
+                        t_suid,
+                        t_gid,
+                        t_egid,
+                        t_sgid,
+                        target_ctx,
                     )),
                 )
             }
         };
 
-        if let Some((target_user_ns, t_uid, t_euid, t_suid, t_gid, t_egid, t_sgid, target_ctx)) =
-            foreign_check
+        if let Some((
+            target_user_ns,
+            target_dumpable,
+            target_cap_permitted,
+            t_uid,
+            t_euid,
+            t_suid,
+            t_gid,
+            t_egid,
+            t_sgid,
+            target_ctx,
+        )) = foreign_check
         {
-            let ids_match = Arc::ptr_eq(&caller_user_ns, &target_user_ns)
+            let caller_has_ptrace_cap = (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0;
+            let cap_ok = caller_has_ptrace_cap
+                && is_same_or_ancestor_user_ns(&caller_user_ns, &target_user_ns);
+            // Linux `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`:
+            // - Nondumpable targets require `CAP_SYS_PTRACE` in the target's user ns.
+            // - Same-ID non-privileged reads require caller effective caps to cover
+            //   target permitted caps within the same user namespace.
+            let ids_and_caps_match = target_dumpable
+                && Arc::ptr_eq(&caller_user_ns, &target_user_ns)
+                && (target_cap_permitted & !caller_cap_effective) == 0
                 && match (
                     caller_fsuid,
                     caller_fsgid,
@@ -1263,11 +1300,11 @@ impl ProcPidExeInode {
                     ) => cu == tu && cu == teu && cu == tsu && cg == tg && cg == teg && cg == tsg,
                     _ => false,
                 };
-            let cap_ok = caller_has_ptrace_cap
-                && is_same_or_ancestor_user_ns(&caller_user_ns, &target_user_ns);
-            if !ids_match && !cap_ok {
+            if !ids_and_caps_match && !cap_ok {
                 return Err(FsError::PermDenied);
             }
+            let tracer_ctx = tracer_ctx.ok_or(FsError::PermDenied)?;
+            let target_ctx = target_ctx.ok_or(FsError::PermDenied)?;
             lsm::hook_ptrace(&tracer_ctx, &target_ctx, lsm::ptrace_op::READ)
                 .map_err(|_| FsError::PermDenied)?;
         }

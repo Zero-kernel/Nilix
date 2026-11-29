@@ -94,18 +94,21 @@ impl Vfs {
             if loc.unlinked {
                 deleted = true;
             } else if !deleted {
-                let same_file = loc
+                match loc
                     .parent
                     .mount
                     .fs
                     .lookup(&loc.parent.inode, loc.name.as_str())
-                    .ok()
-                    .is_some_and(|ino| {
-                        ino.fs_id() == handle.target.inode.fs_id()
-                            && ino.ino() == handle.target.inode.ino()
-                    });
-                if !same_file {
-                    deleted = true;
+                {
+                    Ok(ino) => {
+                        if ino.fs_id() != handle.target.inode.fs_id()
+                            || ino.ino() != handle.target.inode.ino()
+                        {
+                            deleted = true;
+                        }
+                    }
+                    Err(FsError::NotFound) => deleted = true,
+                    Err(err) => return Err(err),
                 }
             }
             match path::render_entry(&loc.parent, loc.name.as_str(), &root, &view) {
@@ -1100,13 +1103,20 @@ impl Vfs {
             dest.as_ref().map(|dest| dest.ino()),
             &mutation,
         )?;
-        self.notify_exec_handles_renamed(
-            &current_old,
-            &old_name,
-            &current_new,
-            &prepared_exec_name,
-            &current_source,
-        );
+        // POSIX rename(2): renaming between two distinct hard links to the same
+        // inode is a successful no-op that leaves both directory entries intact.
+        let same_inode_noop = current_dest.as_ref().is_some_and(|dest_inode| {
+            dest_inode.fs_id() == current_source.fs_id() && dest_inode.ino() == current_source.ino()
+        });
+        if !same_inode_noop {
+            self.notify_exec_handles_renamed(
+                &current_old,
+                &old_name,
+                &current_new,
+                &prepared_exec_name,
+                &current_source,
+            );
+        }
         Ok(())
     }
     pub fn rename(&self, old: &str, new: &str, noreplace: bool) -> Result<(), FsError> {
@@ -1801,13 +1811,20 @@ impl Vfs {
             dest.as_ref().map(|dest| dest.ino()),
             &mutation,
         )?;
-        self.notify_exec_handles_renamed(
-            &current_old,
-            &old_name,
-            &current_new,
-            &prepared_exec_name,
-            &current_source,
-        );
+        // POSIX rename(2): renaming between two distinct hard links to the same
+        // inode is a successful no-op that leaves both directory entries intact.
+        let same_inode_noop = current_dest.as_ref().is_some_and(|dest_inode| {
+            dest_inode.fs_id() == current_source.fs_id() && dest_inode.ino() == current_source.ino()
+        });
+        if !same_inode_noop {
+            self.notify_exec_handles_renamed(
+                &current_old,
+                &old_name,
+                &current_new,
+                &prepared_exec_name,
+                &current_source,
+            );
+        }
         Ok(())
     }
 
@@ -4289,8 +4306,25 @@ mod tests {
         let mut rbuf = [0u8; 64];
         assert_eq!(link_inode.read_at(0, &mut rbuf), Err(FsError::PermDenied));
 
-        // When target drops privileges back to uid=euid=suid=1000, gid=egid=sgid=1000,
-        // same-creds caller passes DAC + lsm::hook_ptrace(..., READ).
+        // (A.1) While `exec_in_progress` is set on target, foreign reads MUST
+        //       retry (`Again`) so a newly published set-ID handle cannot be
+        //       authorized against pre-exec credentials.
+        target_arc.lock().exec_in_progress = true;
+        assert!(matches!(
+            vfs.lookup_using(
+                &proc_exe_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            ),
+            Err(FsError::Again)
+        ));
+        assert_eq!(link_inode.read_at(0, &mut rbuf), Err(FsError::Again));
+        target_arc.lock().exec_in_progress = false;
+
+        // (A.2) Target drops IDs back to uid=euid=suid=1000, gid=egid=sgid=1000,
+        //       but retains a permitted capability (CAP_SETUID) caller lacks:
+        //       same-ID non-privileged read MUST be denied.
         target_arc
             .lock()
             .shared_credentials()
@@ -4299,7 +4333,65 @@ mod tests {
                 w.suid = 1000;
                 w.fsuid = 1000;
                 w.cap_effective = 0;
+                w.cap_permitted = 1u64 << 7;
             });
+        assert!(matches!(
+            vfs.lookup_using(
+                &proc_exe_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            ),
+            Err(FsError::PermDenied)
+        ));
+        assert_eq!(link_inode.read_at(0, &mut rbuf), Err(FsError::PermDenied));
+
+        // (A.3) Target clears capabilities too, but its address space is marked
+        //       nondumpable (as happens after set-ID exec / privilege drop):
+        //       unprivileged same-ID caller MUST still be denied; CAP_SYS_PTRACE
+        //       in the target's user namespace succeeds.
+        target_arc
+            .lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|w| {
+                w.cap_permitted = 0;
+            });
+        target_arc.lock().mm.lock().dumpable = false;
+        assert!(matches!(
+            vfs.lookup_using(
+                &proc_exe_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            ),
+            Err(FsError::PermDenied)
+        ));
+        assert_eq!(link_inode.read_at(0, &mut rbuf), Err(FsError::PermDenied));
+
+        caller_arc
+            .lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|w| {
+                w.cap_effective = 1u64 << 19; // CAP_SYS_PTRACE
+            });
+        let followed_ptrace = vfs
+            .lookup_using(
+                &proc_exe_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            )
+            .unwrap();
+        assert_eq!(followed_ptrace.inode.ino(), handle.target.inode.ino());
+
+        // Restore caller cap=0 and target dumpable=true -> ordinary same-ID read succeeds.
+        caller_arc
+            .lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|w| {
+                w.cap_effective = 0;
+            });
+        target_arc.lock().mm.lock().dumpable = true;
         let followed = vfs
             .lookup_using(
                 &proc_exe_path,
@@ -4352,6 +4444,81 @@ mod tests {
             vfs.render_exec_handle_path_using(&handle, "/bin/orig", &root_ctx)
                 .unwrap(),
             "/bin/orig (deleted)"
+        );
+
+        // (D) Same-inode hard-link rename is a POSIX no-op: handles opened
+        //     through both hard-link names MUST keep their original paths and
+        //     MUST NOT be marked deleted.
+        vfs.create_trusted("/bin/hl_a", FileMode::regular(0o755))
+            .unwrap()
+            .write_at(0, b"\x7fELF-SAME")
+            .unwrap();
+        {
+            let ctx = context_at(&vfs, "/", "/", 0);
+            let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+            let topo = topology::write();
+            let view = table.view.read();
+            let dir = path::resolve(
+                &ctx,
+                &view,
+                "/bin",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )
+            .unwrap()
+            .found()
+            .unwrap();
+            let hl_a = dir.mount.fs.lookup(&dir.inode, "hl_a").unwrap();
+            let mutation = topo.context(&ctx);
+            dir.mount
+                .fs
+                .link(&dir.inode, "hl_b", &hl_a, &mutation)
+                .unwrap();
+        }
+        let (_, _, handle_a) = vfs
+            .read_exec_using_sink("/bin/hl_a", context_at(&vfs, "/", "/", 0), |_| Ok(()))
+            .unwrap();
+        let (_, _, handle_b) = vfs
+            .read_exec_using_sink("/bin/hl_b", context_at(&vfs, "/", "/", 0), |_| Ok(()))
+            .unwrap();
+        vfs.rename_trusted("/bin/hl_a", "/bin/hl_b", false).unwrap();
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&handle_a, "", &root_ctx)
+                .unwrap(),
+            "/bin/hl_a"
+        );
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&handle_b, "", &root_ctx)
+                .unwrap(),
+            "/bin/hl_b"
+        );
+
+        // (E) Cross-mount rename of the same filesystem: mounting one RamFs at
+        //     `/one` and `/two`, executing `/one/tool`, then renaming `/two/tool`
+        //     -> `/two/tool2` updates `/one/tool`'s handle while keeping `/one`.
+        vfs.create_trusted("/one", FileMode::directory(0o755))
+            .unwrap();
+        vfs.create_trusted("/two", FileMode::directory(0o755))
+            .unwrap();
+        let shared_fs = RamFs::try_new().unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/one", shared_fs.clone())
+            .unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/two", shared_fs)
+            .unwrap();
+        vfs.create_trusted("/one/tool", FileMode::regular(0o755))
+            .unwrap()
+            .write_at(0, b"\x7fELF-XMNT")
+            .unwrap();
+        let (_, _, xmnt_handle) = vfs
+            .read_exec_using_sink("/one/tool", context_at(&vfs, "/", "/", 0), |_| Ok(()))
+            .unwrap();
+        vfs.rename_trusted("/two/tool", "/two/tool2", false)
+            .unwrap();
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&xmnt_handle, "", &root_ctx)
+                .unwrap(),
+            "/one/tool2"
         );
     }
 

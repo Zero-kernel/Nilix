@@ -293,6 +293,12 @@ impl ResolvedPath {
             && self.inode.ino() == other.inode.ino()
     }
 
+    /// Match the underlying filesystem and inode identity regardless of which
+    /// mount of the same filesystem was used to reach it.
+    pub fn same_inode(&self, other: &Self) -> bool {
+        self.inode.fs_id() == other.inode.fs_id() && self.inode.ino() == other.inode.ino()
+    }
+
     pub fn directory_handle(&self) -> Result<Arc<dyn FsDirectoryHandle>, FsError> {
         if !self.inode.is_dir() {
             return Err(FsError::NotDir);
@@ -320,20 +326,22 @@ impl FsDirectoryHandle for DirectoryHandle {
 
 /// N4: Fallibly heap-admitted shared directory-entry name for [`ExecFileHandle`].
 /// Prepared BEFORE a filesystem rename commits so post-commit rename
-/// publication is allocation-free and infallible.
+/// publication is allocation-free and infallible. Charges BOTH the `Arc`
+/// wrapper and the retained string backing buffer to `HeapClass::Vfs`.
 #[derive(Clone)]
 pub(crate) struct ExecEntryName {
     inner: Arc<ExecEntryNameInner>,
 }
 
 struct ExecEntryNameInner {
-    name: String,
+    name: mm::AdmittedString,
     _charge: HeapCharge,
 }
 
 impl ExecEntryName {
     pub(crate) fn try_new(name: &str) -> Result<Self, FsError> {
-        let owned = crate::types::try_dirent_name(name)?;
+        let owned =
+            mm::AdmittedString::try_from_str(HeapClass::Vfs, name).map_err(|_| FsError::NoMem)?;
         let inner = ExecEntryNameInner {
             name: owned,
             _charge: charge_arc::<ExecEntryNameInner>()?,
@@ -359,7 +367,8 @@ pub(crate) struct ExecLocation {
 /// N4: Pinned VFS identity for a process's executed binary (`/proc/[pid]/exe`).
 /// Keeps the exact `ResolvedPath` (`Mount` + `Inode`) alive across rename,
 /// replacement, and unlink, and tracks `(parent_dir, leaf_name, unlinked)`
-/// across directory mutations even when other hard links keep `nlink > 0`.
+/// across directory mutations (including through another mount of the same
+/// filesystem) even when other hard links keep `nlink > 0`.
 pub(crate) struct ExecFileHandle {
     pub target: ResolvedPath,
     location: RwLock<Option<ExecLocation>>,
@@ -391,7 +400,7 @@ impl ExecFileHandle {
     pub(crate) fn mark_unlinked_if_matches(&self, parent: &ResolvedPath, name: &str) {
         let mut guard = self.location.write();
         if let Some(loc) = guard.as_mut() {
-            if !loc.unlinked && loc.parent.same(parent) && loc.name.as_str() == name {
+            if !loc.unlinked && loc.parent.same_inode(parent) && loc.name.as_str() == name {
                 loc.unlinked = true;
             }
         }
@@ -399,10 +408,13 @@ impl ExecFileHandle {
 
     /// Infallibly apply a committed rename to this handle's tracked directory
     /// entry using a pre-allocated [`ExecEntryName`]:
+    /// - Matches by `(fs_id, parent_ino, name)` so renames through another
+    ///   mount of the same filesystem still update this handle while retaining
+    ///   this handle's original mount for rendering.
     /// - If this handle was attached to the overwritten destination entry,
     ///   mark it unlinked even when other hard links keep `nlink > 0`.
     /// - If this handle was attached to the moved source entry, move its
-    ///   tracked `(parent, name)` to the destination.
+    ///   tracked `(parent_inode, name)` to the destination.
     pub(crate) fn apply_rename(
         &self,
         old_parent: &ResolvedPath,
@@ -411,7 +423,7 @@ impl ExecFileHandle {
         new_name: &ExecEntryName,
         moved_inode: &Arc<dyn Inode>,
     ) {
-        let same_entry = old_parent.same(new_parent) && old_name == new_name.as_str();
+        let same_entry = old_parent.same_inode(new_parent) && old_name == new_name.as_str();
         if same_entry {
             return;
         }
@@ -422,14 +434,18 @@ impl ExecFileHandle {
         if loc.unlinked {
             return;
         }
-        if loc.parent.same(old_parent)
+        if loc.parent.same_inode(old_parent)
             && loc.name.as_str() == old_name
             && self.target.inode.fs_id() == moved_inode.fs_id()
             && self.target.inode.ino() == moved_inode.ino()
         {
-            loc.parent = new_parent.clone();
+            loc.parent = ResolvedPath {
+                mount: loc.parent.mount.clone(),
+                inode: new_parent.inode.clone(),
+                epoch: new_parent.epoch,
+            };
             loc.name = new_name.clone();
-        } else if loc.parent.same(new_parent) && loc.name.as_str() == new_name.as_str() {
+        } else if loc.parent.same_inode(new_parent) && loc.name.as_str() == new_name.as_str() {
             loc.unlinked = true;
         }
     }

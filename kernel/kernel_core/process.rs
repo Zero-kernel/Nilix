@@ -1915,6 +1915,13 @@ pub struct MmState {
     /// Cleared on `munlockall()`, `fork()`, and `exec()`.
     pub mlockall_flags: u32,
 
+    /// N4: Linux address-space dumpability (`SUID_DUMP_USER` = `true`,
+    /// `SUID_DUMP_DISABLE` = `false`). Inherited on `fork()`, reset on `exec()`
+    /// to `!at_secure`, and cleared when effective/fs credentials transition so
+    /// a set-ID process that drops privileges remains nondumpable to unprivileged
+    /// same-UID foreign `/proc/[pid]/exe` readers.
+    pub dumpable: bool,
+
     /// Cgroup memory bytes charged by the ELF loader for PT_LOAD segments
     /// and the initial user stack. Uncharged on last-exit or subsequent exec.
     pub elf_charged_bytes: u64,
@@ -2127,6 +2134,7 @@ impl MmState {
             lazy_anon_resident_bytes: 0,
             locked_vm_bytes: 0,
             mlockall_flags: 0,
+            dumpable: true,
             elf_charged_bytes: 0,
             pt_charged_bytes: 0,
             // R171-CG1x0 FIX (M2-1 SLICE-0): fresh AS — empty ledger, no inherited

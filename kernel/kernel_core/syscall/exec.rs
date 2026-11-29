@@ -1251,6 +1251,7 @@ pub(super) fn exec_from_bytes(
             mm.lazy_anon_resident_bytes = 0;
             mm.locked_vm_bytes = 0;
             mm.mlockall_flags = 0;
+            mm.dumpable = !stack_creds.at_secure;
             mm.brk_pending_growth = 0;
             mm.brk_in_progress = false;
             mm.fork_in_progress = false;
