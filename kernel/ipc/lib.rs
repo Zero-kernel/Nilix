@@ -982,6 +982,10 @@ pub fn init() {
     kernel_core::register_fd_write_callback(fd_write_callback);
     kernel_core::register_fd_close_callback(fd_close_callback);
     kernel_core::register_futex_callback(futex_callback);
+    mm::heap_admission::register_cache_reclaim_callback(pipe::drain_all_recycled_pipe_storage);
+    mm::heap_admission::register_owner_cache_drain_callback(
+        pipe::drain_recycled_pipe_storage_for_owner,
+    );
 
     ipc::init();
     klog_always!("  Synchronization primitives loaded (WaitQueue, KMutex, Semaphore, CondVar)");

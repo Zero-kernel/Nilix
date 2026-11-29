@@ -50,12 +50,13 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Minimum non-zero adaptive pre-halt poll window in TSC cycles (~8–10 us).
 pub const HALT_POLL_MIN_CYCLES: u64 = 24_000;
-/// Maximum adaptive pre-halt poll window in TSC cycles (~120–150 us, below
-/// Linux's 200 us KVM `haltpoll` default so long waits halt promptly).
-pub const HALT_POLL_MAX_CYCLES: u64 = 360_000;
+/// Maximum adaptive pre-halt poll window in TSC cycles (~250–300 us, matching
+/// Linux KVM guest+host combined haltpoll regime while still decaying to 0 on
+/// long waits so truly idle CPUs halt promptly).
+pub const HALT_POLL_MAX_CYCLES: u64 = 720_000;
 /// Hard iteration bound on `pause` spins so non-KVM / slow-TSC environments
 /// never over-spin regardless of TSC calibration.
-const HALT_POLL_MAX_ITERS: u32 = 4_096;
+const HALT_POLL_MAX_ITERS: u32 = 8_192;
 const HALT_POLL_GROW_FACTOR: u64 = 2;
 const HALT_POLL_SHRINK_DIV: u64 = 2;
 

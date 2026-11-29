@@ -699,7 +699,7 @@ pub fn syscall_dispatcher(
             Sc::Setfsgid => sys_setfsgid(arg0 as u32),
             Sc::Capget => sys_capget(arg0 as *mut u8, arg1 as *mut u8),
             Sc::Capset => sys_capset(arg0 as *const u8, arg1 as *const u8),
-            Sc::SetTidAddress => sys_set_tid_address(arg0 as *mut i32),
+            Sc::SetTidAddress => sys_set_tid_address(arg0 as *mut i32, entry_proc.as_ref()),
             Sc::SetRobustList => sys_set_robust_list(arg0 as *const u8, arg1 as usize),
             Sc::GetRobustList => {
                 sys_get_robust_list(arg0 as i32, arg1 as *mut u64, arg2 as *mut u64)
@@ -720,6 +720,7 @@ pub fn syscall_dispatcher(
                 arg1 as *const u8,
                 arg2 as *mut u8,
                 arg3 as usize,
+                entry_proc.as_ref(),
             ),
             Sc::RtSigreturn => sys_rt_sigreturn(),
             // N2.6a: Extended POSIX/Linux RT signal syscalls + alternate signal stack.

@@ -1184,8 +1184,10 @@ pub(super) fn sys_clone(
                 );
                 return Err(SyscallError::EBUSY);
             }
-            // Fresh Arc::clone under the held parent lock.
+            // Fresh Arc::clone under the held parent lock. Clear single-MM fast
+            // path on this CPU BEFORE the CLONE_VM sibling can be scheduled.
             let live_mm = Arc::clone(&parent.mm);
+            mm::tlb_shootdown::clear_current_cpu_single_mm();
             child.memory_space = parent_space;
             child.user_memory_space = parent_user_memory_space;
             let displaced_mm = core::mem::replace(&mut child.mm, live_mm);
@@ -3725,15 +3727,25 @@ pub(super) fn sys_gettid() -> SyscallResult {
 /// 返回调用进程的 TID（当前等于 PID）
 ///
 /// F.1 PID Namespace: Returns the namespace-local TID.
-pub(super) fn sys_set_tid_address(tidptr: *mut i32) -> SyscallResult {
-    let global_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(global_pid).ok_or(SyscallError::ESRCH)?;
-
+pub(super) fn sys_set_tid_address(
+    tidptr: *mut i32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     // 验证用户指针（如果非空）
     if !tidptr.is_null() {
         validate_user_ptr_mut(tidptr as *mut u8, mem::size_of::<i32>())?;
         verify_user_memory(tidptr as *const u8, mem::size_of::<i32>(), true)?;
     }
+
+    let fallback;
+    let process = match entry_proc {
+        Some(arc) => arc,
+        None => {
+            let global_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            fallback = get_process(global_pid).ok_or(SyscallError::ESRCH)?;
+            &fallback
+        }
+    };
 
     // 保存指针到进程控制块
     let ns_tid = {

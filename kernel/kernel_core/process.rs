@@ -2688,13 +2688,11 @@ impl FdState {
 }
 
 /// U.S3-B: decrement the CapEntry refcount carried by `desc` (if any) and
-/// revoke the capability at refcount 0. Leaf: see `Process::decrement_fd_cap`.
+/// revoke the capability at refcount 0 in ONE `CapTable` lock acquisition.
+/// Leaf: see `Process::decrement_fd_cap`.
 fn decrement_fd_cap(cap_table: &CapTable, desc: &dyn FileOps) {
     if let Some(cap_id) = desc.cap_id() {
-        let should_revoke = cap_table.decrement_refcount(cap_id).unwrap_or(false);
-        if should_revoke {
-            let _ = cap_table.revoke(cap_id);
-        }
+        let _ = cap_table.decrement_refcount_or_revoke(cap_id);
     }
 }
 
@@ -12277,6 +12275,18 @@ fn lookup_user_memory_space(kernel_memory_space: usize) -> usize {
 /// - memory_space 指向有效的 PML4 页表
 /// - 内核代码和数据在新旧页表中都有正确映射
 pub fn activate_memory_space(memory_space: usize, user_memory_space: Option<usize>) {
+    activate_memory_space_exclusive(memory_space, user_memory_space, false);
+}
+
+/// Activate `memory_space` / `user_memory_space` and atomically publish whether
+/// the incoming task is the sole owner of its user address space
+/// (`single_mm == true` iff `memory_space != 0 && Arc::strong_count(&proc.mm) == 1`).
+pub fn activate_memory_space_exclusive(
+    memory_space: usize,
+    user_memory_space: Option<usize>,
+    single_mm: bool,
+) {
+    let single_mm = single_mm && memory_space != 0;
     let (boot_frame, boot_flags) = *BOOT_CR3;
     let kpti_pcid = mm::tlb_shootdown::kpti_pcid_active();
     let (current_frame, current_raw) = Cr3::read_raw();
@@ -12400,7 +12410,10 @@ pub fn activate_memory_space(memory_space: usize, user_memory_space: Option<usiz
                     notify_kpti_cr3_update(user_cr3_val, target_cr3_phys);
                 }
             }
+            mm::tlb_shootdown::set_current_cpu_single_mm(single_mm);
         });
+    } else {
+        mm::tlb_shootdown::set_current_cpu_single_mm(single_mm);
     }
 }
 
@@ -12479,17 +12492,21 @@ pub fn leave_lazy_kernel_cr3(pid: ProcessId) {
     let Some(proc_arc) = get_process(pid) else {
         return;
     };
-    let (memory_space, user_memory_space) = {
+    let (memory_space, user_memory_space, single_mm) = {
         let proc = proc_arc.lock();
         if proc.state == ProcessState::Zombie || proc.memory_space == 0 {
             return;
         }
-        (proc.memory_space, proc.user_memory_space)
+        (
+            proc.memory_space,
+            proc.user_memory_space,
+            Arc::strong_count(&proc.mm) == 1,
+        )
     };
     // Re-entering a user address space publishes `memory_space` to
     // `CPU_ACTIVE_CR3` (`SeqCst`) BEFORE writing CR3, serializing against any
     // concurrent remote shootdown and restoring dual KPTI metadata under IF=0.
-    activate_memory_space(memory_space, Some(user_memory_space));
+    activate_memory_space_exclusive(memory_space, Some(user_memory_space), single_mm);
 }
 
 #[cfg(not(target_os = "none"))]
@@ -16472,12 +16489,14 @@ pub fn cleanup_zombie(pid: ProcessId) {
         // member or concurrent Phase-2 reaper remains. Kernel-stack RCU lag is
         // independently guarded by create_process's AlreadyMapped retry path.
         finish_reaping_identity(reaped_pid, tgid, &group);
-        // If this exiting process had parked recycled child PCBs charged to its
-        // own `HeapOwner`, drain them now so the owner's retained charges drop
-        // immediately on exit.
+        // If this exiting process had parked recycled child PCBs or subsystem
+        // caches (e.g. recycled pipe buffers) charged to its own `HeapOwner`,
+        // drain them now so the owner's retained charges and `Arc<HeapOwner>`
+        // references drop immediately on exit.
         let exiting_owner_key = Arc::as_ptr(&group.heap_owner) as usize;
         if Arc::strong_count(&group.heap_owner) > 1 {
             drain_recycled_pcbs_for_owner(exiting_owner_key);
+            mm::heap_admission::drain_owner_caches(exiting_owner_key);
         }
         drop(group);
         try_recycle_reaped_pcb(process, fds_to_drop);

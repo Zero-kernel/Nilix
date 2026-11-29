@@ -462,14 +462,13 @@ pub(super) fn sys_rt_sigprocmask(
     set: *const u8,
     oldset: *mut u8,
     sigsetsize: usize,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
     // M0 item 5 (sub-slice 1a): upgraded from the M0-2 zeroed stub to a REAL per-task
     // blocked mask. SIGKILL/SIGSTOP are force-stripped from any stored mask (POSIX:
     // they can never be blocked). A born-clean process starts with blocked == 0, so
     // the musl crt's startup mask query still observes an all-zero oldset.
     validate_rt_sigprocmask_args(how, set.is_null(), sigsetsize)?;
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     // Read the new mask (if any) BEFORE mutating (fault-before-mutation).
     let new_set: Option<u64> = if !set.is_null() {
@@ -479,32 +478,45 @@ pub(super) fn sys_rt_sigprocmask(
     } else {
         None
     };
-    // Preflight the oldset buffer writable before mutating, so a faulting oldset can
-    // never surface AFTER the mask was already installed.
-    if !oldset.is_null() {
-        verify_user_memory(oldset as *const u8, LINUX_KERNEL_SIGSET_SIZE, true)?;
-    }
 
-    // Apply under the lock; capture the previous mask for oldset.
-    let (old, retarget) = {
-        let mut proc = proc_arc.lock();
-        let old = proc.blocked;
-        if let Some(s) = new_set {
-            proc.blocked = crate::signal::apply_sigprocmask(old, how, s);
+    let fallback;
+    let proc_arc = match entry_proc {
+        Some(arc) => arc,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            fallback = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &fallback
         }
-        // GAP-5 G7 (review D3): group signals this task now blocks are left
-        // to another member, which is woken if it waits.
-        let retarget = (new_set.is_some() && proc.recalc_shared_signals(true))
-            .then(|| Arc::clone(&proc.thread_group));
-        (old, retarget)
     };
-    if let Some(group) = retarget {
-        crate::process::retarget_shared_signals(pid, &group);
-    }
 
+    // Write `oldset` BEFORE mutating `proc.blocked`: only this task ever mutates
+    // its own blocked mask, so writing `old` directly preserves exact
+    // fault-before-mutation semantics without a redundant `verify_user_memory`
+    // (`lock cmpxchg`) preflight pass on every `rt_sigprocmask` call.
     if !oldset.is_null() {
+        let old = proc_arc.lock().blocked;
         copy_to_user(oldset, &old.to_ne_bytes())?;
     }
+
+    if let Some(s) = new_set {
+        let (pid, retarget) = {
+            let mut proc = proc_arc.lock();
+            let old = proc.blocked;
+            proc.blocked = crate::signal::apply_sigprocmask(old, how, s);
+            // GAP-5 G7 (review D3): group signals this task now blocks are left
+            // to another member, which is woken if it waits. Always invoke
+            // `recalc_shared_signals(true)` first so `shared_chosen` / returned
+            // claims stay updated even for single-member groups, and only wake
+            // siblings when `members() > 1`.
+            let retarget = (proc.recalc_shared_signals(true) && proc.thread_group.members() > 1)
+                .then(|| Arc::clone(&proc.thread_group));
+            (proc.pid, retarget)
+        };
+        if let Some(group) = retarget {
+            crate::process::retarget_shared_signals(pid, &group);
+        }
+    }
+
     Ok(0)
 }
 

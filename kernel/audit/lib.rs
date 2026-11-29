@@ -628,23 +628,39 @@ struct PreSerializedKeyedEvent {
 
 impl PreSerializedKeyedEvent {
     #[inline]
+    fn new_reusable() -> Self {
+        Self {
+            buf: [0u8; MAX_SERIALIZED_EVENT_BYTES],
+            padded_len: 0,
+            dropped_offset: 0,
+        }
+    }
+
+    #[inline]
     fn build(event: &AuditEvent) -> Self {
-        let mut buf = [0u8; MAX_SERIALIZED_EVENT_BYTES];
-        let len = serialize_event_payload_raw(&mut buf, b"AUDIT-HMAC-SHA256-V1", [0u8; 32], event);
+        let mut s = Self::new_reusable();
+        s.fill_from_event(event);
+        s
+    }
+
+    /// Serialize and SHA-256-pad `event` into `self.buf` in place, zeroing only
+    /// the padding gap `[len + 1 .. padded_len - 8]` so batch drains reuse one
+    /// stack buffer without re-zeroing 256 bytes per event.
+    #[inline]
+    fn fill_from_event(&mut self, event: &AuditEvent) {
+        let len =
+            serialize_event_payload_raw(&mut self.buf, b"AUDIT-HMAC-SHA256-V1", [0u8; 32], event);
         let arg_count = core::cmp::min(event.arg_count as usize, MAX_ARGS);
         // prefix(20) + prev_hash(32) + header(39) + args(8*arg_count) + errno(4)
-        let dropped_offset = 20 + 32 + 39 + arg_count * 8 + 4;
+        self.dropped_offset = 20 + 32 + 39 + arg_count * 8 + 4;
         // Pad in place for inner HMAC-SHA256 (64-byte ipad block already compressed).
-        buf[len] = 0x80;
+        self.buf[len] = 0x80;
         let padded_len = ((len + 9) + 63) & !63;
         debug_assert!(padded_len <= MAX_SERIALIZED_EVENT_BYTES);
+        self.buf[len + 1..padded_len - 8].fill(0);
         let inner_bits = (64u64).wrapping_add(len as u64).wrapping_mul(8);
-        buf[padded_len - 8..padded_len].copy_from_slice(&inner_bits.to_be_bytes());
-        Self {
-            buf,
-            padded_len,
-            dropped_offset,
-        }
+        self.buf[padded_len - 8..padded_len].copy_from_slice(&inner_bits.to_be_bytes());
+        self.padded_len = padded_len;
     }
 
     #[inline(always)]
@@ -1261,20 +1277,67 @@ impl AuditRing {
         used_sha_ni
     }
 
-    /// Push a staged per-CPU event inside an active [`ShaNiBatchToken`].
+    /// Push a staged per-CPU event inside an active [`ShaNiBatchToken`], reusing
+    /// the caller's `preser` scratch buffer across the entire drain batch.
     #[inline]
     fn push_staged_in_session(
         &mut self,
-        event: AuditEvent,
+        pending: &PendingAuditEvent,
+        preser: &mut PreSerializedKeyedEvent,
         token: Option<&kernel_crypto::sha256::ShaNiBatchToken<'_>>,
         sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
     ) -> bool {
-        if !self.hmac_key.is_set() {
-            self.push(event);
+        if self.buf.is_empty() {
             return false;
         }
-        let mut preser = PreSerializedKeyedEvent::build(&event);
-        self.push_preserialized_in_session(event, &mut preser, token, sha_scratch)
+        if !self.hmac_key.is_set() {
+            self.push(pending.into_audit_event());
+            return false;
+        }
+
+        if self.len == self.buf.len() {
+            self.dropped_total = self.dropped_total.saturating_add(1);
+            self.dropped_since_snapshot = self.dropped_since_snapshot.saturating_add(1);
+            self.dropped_pending = self.dropped_pending.saturating_add(1);
+            self.head = (self.head + 1) % self.buf.len();
+            self.len -= 1;
+        }
+
+        let tail = (self.head + self.len) % self.buf.len();
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1);
+        let prev_hash = self.prev_hash;
+        let dropped = core::mem::take(&mut self.dropped_pending);
+        let slot = self.buf[tail].insert(AuditEvent {
+            id,
+            timestamp: pending.timestamp,
+            kind: pending.kind,
+            outcome: pending.outcome,
+            subject: pending.subject,
+            object: pending.object,
+            args: pending.args,
+            arg_count: pending.arg_count,
+            errno: pending.errno,
+            dropped,
+            prev_hash,
+            hash: [0u8; 32],
+        });
+
+        preser.fill_from_event(slot);
+        preser.patch_chain_fields(prev_hash, id, dropped);
+        let (hash, used_sha_ni) = Sha256::hmac_from_midstates_padded_with_session(
+            &self.hmac_key.ipad_state,
+            &self.hmac_key.opad_state,
+            preser.padded_bytes(),
+            token,
+            sha_scratch,
+        );
+        slot.hash = hash;
+        self.prev_hash = hash;
+
+        self.len += 1;
+        self.content_version = self.content_version.wrapping_add(1);
+        used_sha_ni
     }
 
     /// Push an event into the ring buffer
@@ -2272,9 +2335,40 @@ const MAX_AUDIT_CPUS: usize = 64;
 /// Number of routine syscall events buffered per CPU before batch-committing
 /// into `AUDIT_RING` in a single lock acquisition and single SHA-NI batch.
 /// Must be a power of two for O(1) circular-buffer indexing.
-const PER_CPU_AUDIT_BATCH: usize = 32;
+const PER_CPU_AUDIT_BATCH: usize = 64;
 const PER_CPU_AUDIT_MASK: usize = PER_CPU_AUDIT_BATCH - 1;
 const _: () = assert!(PER_CPU_AUDIT_BATCH.is_power_of_two());
+
+/// Cache-line-isolated atomic counter to prevent cross-CPU false sharing between
+/// `AUDIT_ACCEPT_SEQ`, `PENDING_CPU_MASK`, `AUDIT_RING`, and `AUDIT_TOTAL_EMITTED`.
+#[repr(align(64))]
+struct CacheAlignedAtomicU64(AtomicU64);
+
+impl CacheAlignedAtomicU64 {
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+
+    #[inline(always)]
+    fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    #[inline(always)]
+    fn fetch_add(&self, val: u64, ordering: Ordering) -> u64 {
+        self.0.fetch_add(val, ordering)
+    }
+
+    #[inline(always)]
+    fn fetch_or(&self, val: u64, ordering: Ordering) -> u64 {
+        self.0.fetch_or(val, ordering)
+    }
+
+    #[inline(always)]
+    fn fetch_and(&self, val: u64, ordering: Ordering) -> u64 {
+        self.0.fetch_and(val, ordering)
+    }
+}
 
 /// Global monotonic acceptance sequence for staged per-CPU audit events.
 ///
@@ -2285,7 +2379,7 @@ const _: () = assert!(PER_CPU_AUDIT_BATCH.is_power_of_two());
 ///    `mask` and committed before any later event (`>= cutoff`).
 /// 2. Multi-CPU drains merge all `< cutoff` events in strictly ascending
 ///    `accept_seq` order, preserving global happens-before order in the HMAC chain.
-static AUDIT_ACCEPT_SEQ: AtomicU64 = AtomicU64::new(0);
+static AUDIT_ACCEPT_SEQ: CacheAlignedAtomicU64 = CacheAlignedAtomicU64::new(0);
 
 /// Compact payload for a staged per-CPU audit event (omits chain-assigned
 /// `id`, `dropped`, `prev_hash`, and `hash` which are populated on batch commit).
@@ -2407,7 +2501,7 @@ impl PerCpuAuditSlot {
     }
 }
 
-static PENDING_CPU_MASK: AtomicU64 = AtomicU64::new(0);
+static PENDING_CPU_MASK: CacheAlignedAtomicU64 = CacheAlignedAtomicU64::new(0);
 static PER_CPU_AUDIT: [PerCpuAuditSlot; MAX_AUDIT_CPUS] =
     [const { PerCpuAuditSlot::new() }; MAX_AUDIT_CPUS];
 
@@ -2508,8 +2602,9 @@ fn drain_all_per_cpu_with_token(
 
     // Phase 2: With ZERO `PER_CPU_AUDIT` locks held, k-way merge all drained
     // `< cutoff_seq` events in strict ascending `accept_seq` order inside the
-    // active scoped SHA-NI batch.
+    // active scoped SHA-NI batch, reusing one serialization buffer across the batch.
     let mut used_sha_ni = false;
+    let mut preser = PreSerializedKeyedEvent::new_reusable();
     while remaining_mask != 0 {
         let mut scan = remaining_mask;
         let mut best_cpu = 0usize;
@@ -2534,12 +2629,12 @@ fn drain_all_per_cpu_with_token(
         let end = lens[best_cpu];
         while idx < end {
             // SAFETY: `drain.events[best_cpu][idx]` was initialized in Phase 1.
-            let pending = unsafe { drain.events[best_cpu][idx].assume_init() };
+            let pending = unsafe { drain.events[best_cpu][idx].assume_init_ref() };
             if pending.accept_seq >= next_min_seq {
                 break;
             }
             idx += 1;
-            if ring.push_staged_in_session(pending.into_audit_event(), token, sha_scratch) {
+            if ring.push_staged_in_session(pending, &mut preser, token, sha_scratch) {
                 used_sha_ni = true;
             }
         }
@@ -2823,65 +2918,133 @@ pub fn emit(
     if stageable && cpu < MAX_AUDIT_CPUS {
         let mut pending =
             PendingAuditEvent::from_parts(resolved_ts, kind, outcome, subject, object, args, errno);
-        let staged = interrupts::without_interrupts(|| {
-            let mut buf = PER_CPU_AUDIT[cpu].buf.lock();
-            if buf.len < PER_CPU_AUDIT_BATCH {
-                if buf.len == 0 {
-                    // Publish CPU bit BEFORE taking `accept_seq` so any drainer
-                    // observing `cutoff_seq > accept_seq` MUST observe this bit.
-                    PENDING_CPU_MASK.fetch_or(1u64 << cpu, Ordering::SeqCst);
+        let try_stage_local = |pending: &mut PendingAuditEvent| -> bool {
+            interrupts::without_interrupts(|| {
+                let c = current_audit_cpu();
+                if c >= MAX_AUDIT_CPUS {
+                    return false;
                 }
-                // Monotonic global ordering sequence, never an identity. lint-fetch-add: allow
-                pending.accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
-                let tail = (buf.head + buf.len) & PER_CPU_AUDIT_MASK;
-                buf.events[tail].write(pending);
-                buf.len += 1;
-                true
-            } else {
-                false
-            }
-        });
-        if staged {
+                let mut buf = PER_CPU_AUDIT[c].buf.lock();
+                if buf.len < PER_CPU_AUDIT_BATCH {
+                    if buf.len == 0 {
+                        // Publish CPU bit BEFORE taking `accept_seq` so any drainer
+                        // observing `cutoff_seq > accept_seq` MUST observe this bit.
+                        PENDING_CPU_MASK.fetch_or(1u64 << c, Ordering::SeqCst);
+                    }
+                    // Monotonic global ordering sequence, never an identity. lint-fetch-add: allow
+                    pending.accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
+                    let tail = (buf.head + buf.len) & PER_CPU_AUDIT_MASK;
+                    buf.events[tail].write(*pending);
+                    buf.len += 1;
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        if try_stage_local(&mut pending) {
             return Ok(());
         }
 
-        // Current CPU's batch is full: commit all globally-earlier staged
-        // events across all CPUs + this event in ONE `AUDIT_RING` lock
-        // acquisition and ONE scoped SHA-NI batch.
-        let event = pending.into_audit_event();
-        let mut preser = PreSerializedKeyedEvent::build(&event);
+        // Current CPU's batch is full. Before blocking on `AUDIT_RING.lock()`,
+        // check whether another CPU is ALREADY draining all per-CPU buffers
+        // (including ours!). If `AUDIT_RING` is currently held, spin briefly
+        // and re-stage into our freshly drained per-CPU slot instead of piling
+        // multiple CPUs into redundant 1-event ring flushes behind the lock.
         let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
-        let (emitted, used_sha_ni) = interrupts::without_interrupts(|| {
-            let mut ring = AUDIT_RING.lock();
-            if let Some(ref mut r) = *ring {
-                let used = if r.hmac_key.is_set() {
-                    // SAFETY: Executing under `interrupts::without_interrupts` holding
-                    // `AUDIT_RING`. The callback only drains leaf per-CPU staging rings
-                    // and computes in-memory HMACs; it never re-enables IRQs, reschedules,
-                    // migrates CPUs, or mutates `CR0.TS`/`CR0.EM`.
-                    unsafe {
-                        kernel_crypto::sha256::with_sha_ni_batch_irqs_disabled(|token| {
-                            let mut u = drain_all_per_cpu_with_token(r, token, &mut sha_scratch);
-                            if r.push_preserialized_in_session(
+        let mut maybe_guard: Option<(Result<(), AuditError>, bool)> = None;
+        const TRY_FLUSH_SPINS: usize = 64;
+        for _ in 0..TRY_FLUSH_SPINS {
+            let attempt = interrupts::without_interrupts(|| {
+                let mut ring = AUDIT_RING.0.try_lock()?;
+                let res = if let Some(ref mut r) = *ring {
+                    let event = pending.into_audit_event();
+                    let mut preser = PreSerializedKeyedEvent::build(&event);
+                    let used = if r.hmac_key.is_set() {
+                        // SAFETY: Executing under `interrupts::without_interrupts` holding
+                        // `AUDIT_RING`. The callback only drains leaf per-CPU staging rings
+                        // and computes in-memory HMACs; it never re-enables IRQs, reschedules,
+                        // migrates CPUs, or mutates `CR0.TS`/`CR0.EM`.
+                        unsafe {
+                            kernel_crypto::sha256::with_sha_ni_batch_irqs_disabled(|token| {
+                                let mut u =
+                                    drain_all_per_cpu_with_token(r, token, &mut sha_scratch);
+                                if r.push_preserialized_in_session(
+                                    event,
+                                    &mut preser,
+                                    token,
+                                    &mut sha_scratch,
+                                ) {
+                                    u = true;
+                                }
+                                u
+                            })
+                        }
+                    } else {
+                        let _ = drain_all_per_cpu_with_token(r, None, &mut sha_scratch);
+                        r.push_preserialized_in_session(event, &mut preser, None, &mut sha_scratch)
+                    };
+                    (Ok(()), used)
+                } else {
+                    (Err(AuditError::Uninitialized), false)
+                };
+                Some(res)
+            });
+            if let Some(done) = attempt {
+                maybe_guard = Some(done);
+                break;
+            }
+            core::hint::spin_loop();
+            if try_stage_local(&mut pending) {
+                return Ok(());
+            }
+        }
+
+        let (emitted, used_sha_ni) = match maybe_guard {
+            Some(done) => done,
+            None => {
+                // Bounded try-lock window elapsed: commit via blocking `AUDIT_RING.lock()`.
+                let event = pending.into_audit_event();
+                let mut preser = PreSerializedKeyedEvent::build(&event);
+                interrupts::without_interrupts(|| {
+                    let mut ring = AUDIT_RING.lock();
+                    if let Some(ref mut r) = *ring {
+                        let used = if r.hmac_key.is_set() {
+                            // SAFETY: Executing under `interrupts::without_interrupts` holding
+                            // `AUDIT_RING`. The callback only drains leaf per-CPU staging rings
+                            // and computes in-memory HMACs; it never re-enables IRQs, reschedules,
+                            // migrates CPUs, or mutates `CR0.TS`/`CR0.EM`.
+                            unsafe {
+                                kernel_crypto::sha256::with_sha_ni_batch_irqs_disabled(|token| {
+                                    let mut u =
+                                        drain_all_per_cpu_with_token(r, token, &mut sha_scratch);
+                                    if r.push_preserialized_in_session(
+                                        event,
+                                        &mut preser,
+                                        token,
+                                        &mut sha_scratch,
+                                    ) {
+                                        u = true;
+                                    }
+                                    u
+                                })
+                            }
+                        } else {
+                            let _ = drain_all_per_cpu_with_token(r, None, &mut sha_scratch);
+                            r.push_preserialized_in_session(
                                 event,
                                 &mut preser,
-                                token,
+                                None,
                                 &mut sha_scratch,
-                            ) {
-                                u = true;
-                            }
-                            u
-                        })
+                            )
+                        };
+                        (Ok(()), used)
+                    } else {
+                        (Err(AuditError::Uninitialized), false)
                     }
-                } else {
-                    let _ = drain_all_per_cpu_with_token(r, None, &mut sha_scratch);
-                    r.push_preserialized_in_session(event, &mut preser, None, &mut sha_scratch)
-                };
-                (Ok(()), used)
-            } else {
-                (Err(AuditError::Uninitialized), false)
+                })
             }
-        });
+        };
         if used_sha_ni {
             // R94-10: scrub saved XMM/chaining buffers outside AUDIT_RING.lock().
             kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);

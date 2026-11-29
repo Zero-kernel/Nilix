@@ -1155,6 +1155,7 @@ struct PreparedSwitch {
     old_ctx_ptr: *mut ArchContext,
     next_space: usize,
     next_user_space: usize,
+    next_single_mm: bool,
     next_ctx_ptr: *const ArchContext,
     next_kstack_top: u64,
     next_cs: u64,
@@ -3548,6 +3549,7 @@ impl Scheduler {
                             old_ctx_ptr,
                             next_space: 0,
                             next_user_space: 0,
+                            next_single_mm: false,
                             next_ctx_ptr: bootstrap.context,
                             next_kstack_top: bootstrap.kernel_stack_top,
                             next_cs: bootstrap.cs,
@@ -3609,6 +3611,7 @@ impl Scheduler {
                                     old_ctx_ptr,
                                     next_space: 0,
                                     next_user_space: 0,
+                                    next_single_mm: false,
                                     next_ctx_ptr: bootstrap.context,
                                     next_kstack_top: bootstrap.kernel_stack_top,
                                     next_cs: bootstrap.cs,
@@ -3717,6 +3720,7 @@ impl Scheduler {
         let next_ctx_ptr = next_context_shadow().store(&next.context);
         let next_space = next.memory_space;
         let next_user_space = next.user_memory_space;
+        let next_single_mm = next_space != 0 && Arc::strong_count(&next.mm) == 1;
         let next_kstack_top = next.kernel_stack_top.as_u64();
         let next_cs = next.context.cs;
         let next_fs_base = next.fs_base;
@@ -3754,6 +3758,7 @@ impl Scheduler {
             old_ctx_ptr,
             next_space,
             next_user_space,
+            next_single_mm,
             next_ctx_ptr,
             next_kstack_top,
             next_cs,
@@ -3781,7 +3786,11 @@ impl Scheduler {
             let _ = heartbeat(handle, kernel_core::time::current_timestamp_ms());
         }
 
-        process::activate_memory_space(prepared.next_space, Some(prepared.next_user_space));
+        process::activate_memory_space_exclusive(
+            prepared.next_space,
+            Some(prepared.next_user_space),
+            prepared.next_single_mm,
+        );
         // KSA SMP TLS: stage_pending_tls_bases atomically updates both staged
         // pending_* and live IA32_FS_BASE/IA32_KERNEL_GS_BASE MSRs (skipping
         // redundant wrmsr writes when the incoming task's bases already match).
