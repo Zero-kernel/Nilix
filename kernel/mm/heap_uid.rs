@@ -46,6 +46,25 @@ pub const UID_BLOCKING_IO_BYTES: usize = 256 * 1024;
 const _: () = assert!(UID_HEAP_BYTES + 128 * 1024 <= super::ADMITTED_HEAP_BYTES);
 pub(super) const MAX_UID_DOMAINS: usize = 64;
 
+/// N3.7: Runtime per-UID total ceiling (non-exec + exec transaction peak).
+///
+/// At `admission_scale() == 1` (<=256 MiB RAM, 1408 KiB admitted heap), this
+/// stays pinned at `UID_HEAP_BYTES` (1280 KiB) so at least 128 KiB remains
+/// outside any one UID. At `admission_scale() >= 2` (>=512 MiB RAM, >=3392 KiB
+/// admitted heap), it allows the full `UID_NON_EXEC_BYTES` (768 KiB) to coexist
+/// with one `EXEC_TRANSACTION_PEAK_BYTES` (1024 KiB = 1792 KiB total) so
+/// multi-stage shell pipelines with >256 KiB of live pipes/buffers never fail
+/// `execve` with spurious ENOMEM while `UID_NON_EXEC_BYTES` and
+/// `UID_BLOCKING_IO_BYTES` anti-DoS ceilings remain unchanged.
+#[inline]
+fn runtime_uid_total_bytes() -> usize {
+    if super::admission_scale() >= 2 {
+        UID_NON_EXEC_BYTES + crate::heap_budget::EXEC_TRANSACTION_PEAK_BYTES
+    } else {
+        UID_HEAP_BYTES
+    }
+}
+
 struct Budget {
     total: NsByteBudget,
     non_exec: NsByteBudget,
@@ -122,7 +141,7 @@ impl UidLease {
         let budget = &BUDGETS[self.slot];
         budget
             .total
-            .try_charge(bytes)
+            .try_charge_with_limit(bytes, runtime_uid_total_bytes())
             .map_err(|_| HeapAdmissionError::UidLimit)?;
         if class != HeapClass::Exec && budget.non_exec.try_charge(bytes).is_err() {
             budget.total.release(bytes);

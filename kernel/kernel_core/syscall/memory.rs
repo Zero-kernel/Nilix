@@ -1067,6 +1067,10 @@ pub(super) const MAP_SHARED: i32 = 0x01;
 pub(super) const MAP_PRIVATE: i32 = 0x02;
 pub(super) const MAP_FIXED: i32 = 0x10;
 pub(super) const MAP_ANONYMOUS: i32 = 0x20;
+/// Linux ABI compatibility flags ignored by the kernel since Linux 2.0/2.6
+/// (glibc `ld.so` passes `MAP_DENYWRITE` when mapping shared libraries).
+pub(super) const MAP_DENYWRITE: i32 = 0x0800;
+pub(super) const MAP_EXECUTABLE: i32 = 0x1000;
 pub(super) const MAP_POPULATE: i32 = 0x8000;
 pub(super) const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 pub(super) const MAP_SHARED_VALIDATE: i32 = 0x03;
@@ -1220,7 +1224,8 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
     if exact && fixed {
         return Err(SyscallError::EOPNOTSUPP);
     }
-    match flags & !(MAP_FIXED_NOREPLACE | MAP_FIXED | MAP_POPULATE) {
+    match flags & !(MAP_FIXED_NOREPLACE | MAP_FIXED | MAP_POPULATE | MAP_DENYWRITE | MAP_EXECUTABLE)
+    {
         SUPPORTED_MMAP_FLAGS => Ok(MmapShape {
             anonymous: true,
             shared: false,
@@ -1383,6 +1388,22 @@ pub fn run_mmap_flags_self_test() {
             false,
         ),
         (MAP_SHARED | MAP_POPULATE, false, true, false, false, true),
+        (
+            MAP_PRIVATE | MAP_DENYWRITE,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            MAP_PRIVATE | MAP_FIXED | MAP_DENYWRITE | MAP_EXECUTABLE,
+            false,
+            false,
+            false,
+            true,
+            false,
+        ),
     ] {
         assert_eq!(
             validate_mmap_flags(flags),

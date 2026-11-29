@@ -545,10 +545,24 @@ pub(super) fn sys_read(
     // 获取回调函数指针（无锁原子读取）
     let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
 
-    // R180-10 FIX: ordinary files, pipes, and sockets retain this buffer across
-    // their callback lifetime, which may block. Small transfers (<= 256 B) use
-    // stack storage and consume zero heap bytes.
-    let mut tmp = IoScratchBuffer::try_zeroed(count)?;
+    // R180-10 / N3.7 FIX: ordinary files, pipes, and sockets retain this buffer
+    // across their callback lifetime, which may block. Small transfers (<= 256 B)
+    // use stack storage and consume zero heap bytes. Standard userspace stdio /
+    // GNU coreutils 9.x buffers (128 KiB..512 KiB, e.g. IO_BUFSIZE = 256 KiB)
+    // exceed the 128 KiB per-thread-group BlockingIo ceiling; POSIX read(2)
+    // permits returning a bounded chunk (<= 32 KiB) so concurrent pipeline
+    // stages share the 256 KiB per-UID BlockingIo budget without ENOMEM while
+    // hostile >512 KiB reads (e.g. 1 MiB) still hit the admission ceiling.
+    const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
+    const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
+    const POSIX_READ_CHUNK_MAX_REQUEST: usize = 512 * 1024;
+    let effective_count =
+        if count > POSIX_READ_CHUNK_TRIGGER && count <= POSIX_READ_CHUNK_MAX_REQUEST {
+            POSIX_READ_CHUNK_BYTES
+        } else {
+            count
+        };
+    let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
     let bytes_read = read_fn(
         fd,
         tmp.as_mut_slice(),
@@ -558,7 +572,7 @@ pub(super) fn sys_read(
 
     // Z-4 安全修复：将回调返回值 clamp 到请求的大小
     // 防止恶意/错误回调返回超大值导致切片越界 panic
-    let bytes_read = bytes_read.min(count);
+    let bytes_read = bytes_read.min(effective_count);
 
     // The callback copied out before committing its source transaction.
     Ok(bytes_read)
@@ -597,6 +611,43 @@ pub(super) fn sys_write(
 
     // 预先验证用户缓冲区，避免在分配后发现指针无效
     validate_user_ptr(buf, count)?;
+
+    // N3.7: For large standard userspace writes (64 KiB < count <= 512 KiB,
+    // e.g. GNU coreutils 256 KiB IO_BUFSIZE), stream in 32 KiB chunks with
+    // cond_resched() between chunks so a single write stays well below the
+    // 128 KiB per-thread-group / 256 KiB per-UID BlockingIo ceiling.
+    const POSIX_WRITE_CHUNK_TRIGGER: usize = 64 * 1024;
+    const POSIX_WRITE_CHUNK_BYTES: usize = 32 * 1024;
+    const POSIX_WRITE_CHUNK_MAX_REQUEST: usize = 512 * 1024;
+    if count > POSIX_WRITE_CHUNK_TRIGGER
+        && count <= POSIX_WRITE_CHUNK_MAX_REQUEST
+        && !fd_is_socket(fd, entry_proc)
+    {
+        let mut total_written = 0usize;
+        while total_written < count {
+            let chunk = (count - total_written).min(POSIX_WRITE_CHUNK_BYTES);
+            let ptr = unsafe { buf.add(total_written) };
+            match sys_write(fd, ptr, chunk, entry_proc) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_written += n;
+                    if n < chunk {
+                        break;
+                    }
+                    if total_written < count {
+                        crate::scheduler_hook::cond_resched();
+                    }
+                }
+                Err(e) => {
+                    if total_written > 0 {
+                        return Ok(total_written);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        return Ok(total_written);
+    }
 
     // R180-10 FIX: keep aggregate admission through copyin and any blocking
     // pipe/socket write callback. Small transfers (<= 256 B) use stack storage
@@ -1061,7 +1112,16 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
     }
 
     let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
-    let mut tmp = IoScratchBuffer::try_zeroed(read_cap)?;
+    const POSIX_READV_CHUNK_TRIGGER: usize = 64 * 1024;
+    const POSIX_READV_CHUNK_BYTES: usize = 32 * 1024;
+    const POSIX_READV_CHUNK_MAX_REQUEST: usize = 512 * 1024;
+    let effective_cap =
+        if read_cap > POSIX_READV_CHUNK_TRIGGER && read_cap <= POSIX_READV_CHUNK_MAX_REQUEST {
+            POSIX_READV_CHUNK_BYTES
+        } else {
+            read_cap
+        };
+    let mut tmp = IoScratchBuffer::try_zeroed(effective_cap)?;
     let bytes_read = read_fn(
         fd,
         tmp.as_mut_slice(),
@@ -1069,7 +1129,7 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
         None,
     )?;
 
-    Ok(bytes_read.min(read_cap))
+    Ok(bytes_read.min(effective_cap))
 }
 
 /// sys_open - 打开文件
