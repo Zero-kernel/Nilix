@@ -1856,6 +1856,21 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
         }
     }
 
+    let mut user_file_sigbus = false;
+    if is_user_mode && is_not_present && fault_addr < USER_SPACE_TOP {
+        if let Some(pid) = kernel_core::process::current_pid() {
+            // N3.2b / N3.6: Classify wholly-past-EOF file-mmap faults before
+            // committing to fatal termination. On SMP, a remote CPU (e.g.
+            // parent wait4 or sibling thread) may transiently hold
+            // PROCESS_TABLE / PCB / MmState; retry via IRETQ (matching F14
+            // stack-grow EAGAIN) instead of misclassifying SIGBUS as SIGSEGV.
+            match kernel_core::fork::is_file_mmap_sigbus_fault(pid, fault_addr) {
+                Some(is_bus) => user_file_sigbus = is_bus,
+                None => return,
+            }
+        }
+    }
+
     // Every resolving path (copy-on-write, shared-anonymous and stack demand
     // faults, usercopy fixups) has returned by now.
     trace_unresolved_page_fault(error_code);
@@ -1875,14 +1890,7 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
             crate::syscall::assert_kernel_gs_base();
             // N3.2b: Accessing a wholly-past-EOF page of a file-backed mmap delivers
             // SIGBUS (128 + 7 = 135) instead of SIGSEGV (128 + 11 = 139).
-            let exit_code = if is_not_present
-                && fault_addr < USER_SPACE_TOP
-                && kernel_core::fork::is_file_mmap_sigbus_fault(pid, fault_addr) == Some(true)
-            {
-                135
-            } else {
-                139
-            };
+            let exit_code = if user_file_sigbus { 135 } else { 139 };
             // GAP-5 slice 4 G2: SIGSEGV/SIGBUS ends the whole thread group.
             kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
         }

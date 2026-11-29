@@ -162,6 +162,7 @@ N3.2c MAP_SHARED file mmap, msync(2), fork visibility, and Page Cache coherence
 N3.3 ET_DYN PIE, PT_INTERP handoff, AT_BASE/AT_ENTRY/AT_PHDR, and ELF RELRO mprotect
 N3.4 userspace ASLR (stack/PIE/PT_INTERP/vDSO/mmap) and vDSO (clock_gettime/gettimeofday/time/getcpu)
 N3.5 XSAVE/XSAVEOPT state, AT_HWCAP, and signal fpstate sanitization
+N3.6 voluntary kernel preemption (cond_resched) and bounded-chunk MM loops
 LEGS
 
 # 3. No leg reported a failure, and the suite ran to completion.

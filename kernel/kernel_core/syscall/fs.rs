@@ -774,6 +774,10 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
                 if written < entry.iov_len {
                     break;
                 }
+                // N3.6: Voluntary preemption point across large multi-iovec writes.
+                if total_written >= 65536 {
+                    crate::scheduler_hook::cond_resched();
+                }
             }
             Err(e) => {
                 // 如果已写入部分数据，返回已写入的字节数
