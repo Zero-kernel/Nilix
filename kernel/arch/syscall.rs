@@ -1103,6 +1103,31 @@ pub fn publish_gs_percpu_identity(cpu_id: usize) {
 // C ABI 辅助函数
 // ============================================================================
 
+/// N3.5: Save user FPU/SIMD/AVX state into the 64B-aligned syscall stack area.
+///
+/// Kept as an out-of-line `extern "C"` helper invoked via `call` from
+/// `syscall_entry_stub` so the naked syscall stub introduces zero additional
+/// control-flow branches (preserving `mitigation_check.py`'s formal
+/// branch-exhaustiveness proof over KPTI CR3/SYSRET ownership).
+#[inline(never)]
+extern "C" fn syscall_save_fpu_state(ptr: *mut u8) {
+    // SAFETY: `syscall_entry_stub` aligns `r13` to 64 bytes with 832 bytes of
+    // writable kernel stack storage and executes with interrupts disabled.
+    unsafe {
+        kernel_core::fpu::save_fpu_state_syscall(ptr);
+    }
+}
+
+/// N3.5: Restore user FPU/SIMD/AVX state from the 64B-aligned syscall stack area.
+#[inline(never)]
+extern "C" fn syscall_restore_fpu_state(ptr: *const u8) {
+    // SAFETY: `r13` points to the 64B-aligned 832-byte FPU/XSAVE image saved on
+    // entry (or sanitized by `sys_rt_sigreturn` / `execve`), interrupts disabled.
+    unsafe {
+        kernel_core::fpu::restore_fpu_state(ptr);
+    }
+}
+
 /// Scrub hardware debug registers (`DR0..DR3`, `DR6`, `DR7`) when `dr_dirty` is
 /// set on this CPU. Runs from `syscall_get_kernel_rsp0` while interrupts remain
 /// disabled (`IF=0`), keeping `syscall_entry_stub`'s static branch set exact
@@ -1336,24 +1361,9 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "mov r12, rsp",                             // r12 = 内核栈帧指针（保留用于恢复）
         "lea r13, [rsp + {frame_size}]",            // r13 = FPU 保存区指针（64B 对齐，位于帧上方）
 
-        // Z-1 fix + N3.5: 保存用户 FPU/SIMD/AVX 状态（启用 XSAVE 时清零 64B XSAVE 头并执行 xsave64）
-        "mov eax, dword ptr [rip + {xcr0_sym}]",
-        "test eax, eax",
-        "jz 10f",
-        "xor edx, edx",
-        "mov qword ptr [r13 + 512], rdx",
-        "mov qword ptr [r13 + 520], rdx",
-        "mov qword ptr [r13 + 528], rdx",
-        "mov qword ptr [r13 + 536], rdx",
-        "mov qword ptr [r13 + 544], rdx",
-        "mov qword ptr [r13 + 552], rdx",
-        "mov qword ptr [r13 + 560], rdx",
-        "mov qword ptr [r13 + 568], rdx",
-        "xsave64 [r13]",
-        "jmp 11f",
-        "10:",
-        "fxsave64 [r13]",
-        "11:",
+        // Z-1 fix + N3.5: 保存用户 FPU/SIMD/AVX 状态（无内联分支，保持 KPTI 静态分支完备证明）
+        "mov rdi, r13",
+        "call {save_fpu}",
 
         // R67-8 FIX: 保存 syscall 帧指针供 clone/fork 使用 (via GS)
         "mov qword ptr gs:[{percpu_frame_ptr}], r12",
@@ -1400,18 +1410,10 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // ========================================
         "cli",                                      // 禁用中断
 
-        // Z-1 fix + N3.5: 恢复用户 FPU/SIMD/AVX 状态（暂存 syscall 返回值 RAX 到 kpti_tmp）
+        // Z-1 fix + N3.5: 恢复用户 FPU/SIMD/AVX 状态（暂存 syscall 返回值 RAX 到 kpti_tmp，无内联分支）
         "mov qword ptr gs:[{percpu_kpti_tmp}], rax",
-        "mov eax, dword ptr [rip + {xcr0_sym}]",
-        "test eax, eax",
-        "jz 12f",
-        "xor edx, edx",
-        "xrstor64 [r13]",
-        "jmp 13f",
-        "12:",
-        "fxrstor64 [r13]",
-        "13:",
-        "mov rax, qword ptr gs:[{percpu_kpti_tmp}]",
+        "mov rdi, r13",
+        "call {restore_fpu}",
 
         // ========================================
         // R67-11 FIX: release the active bit.  Nested entries never reach
@@ -1426,12 +1428,11 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         //     to this CPU's SyscallPerCpu (the correct staged pair);
         //   * RCX/RDX are dead (both reloaded from the frame r12 below), so wrmsr may
         //     freely clobber them;
-        //   * only RAX (the syscall return value, NOT reloaded) must survive, so it is
-        //     parked in the kpti_tmp scratch across the two wrmsr (kpti_tmp is reused by
-        //     the CR3 switch strictly later — no overlap).
+        //   * only RAX (the syscall return value, NOT reloaded) must survive, and it is
+        //     already parked in kpti_tmp above (kpti_tmp is reused by the CR3 switch
+        //     strictly later — no overlap).
         // R172-04: unconditionally commit staged FS/GS bases before returning
         // to Ring-3 (cannot cache MSR state across Ring-3 `mov fs/gs, sel`).
-        "mov qword ptr gs:[{percpu_kpti_tmp}], rax",
         "mov rax, qword ptr gs:[{percpu_pending_fs_base}]",
         "mov rdx, rax",
         "shr rdx, 32",
@@ -1606,9 +1607,10 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         off_r14 = const OFF_R14,
         off_r15 = const OFF_R15,
         get_rsp0 = sym syscall_get_kernel_rsp0,
+        save_fpu = sym syscall_save_fpu_state,
+        restore_fpu = sym syscall_restore_fpu_state,
         dispatcher = sym syscall_dispatcher_bridge,
         bad_return = sym syscall_bad_return,
-        xcr0_sym = sym kernel_core::fpu::NILIX_FPU_XCR0_LO,
     );
 }
 

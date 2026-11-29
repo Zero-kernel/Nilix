@@ -148,6 +148,38 @@ pub fn copy_fpu_state_into_default(
     }
 }
 
+/// Save live hardware FPU/SIMD/AVX state into a 64-byte-aligned 832-byte kernel
+/// stack frame on syscall entry (`arch::syscall::syscall_entry_stub`).
+///
+/// Unlike [`save_fpu_state`], this helper explicitly zeroes the 64-byte XSAVE
+/// header (`[512..576)`) and uses `xsave64` (never `xsaveopt64`) because the
+/// target buffer lives on a reusable kernel stack whose header may hold stack
+/// residue and whose address may have been overwritten by an intervening IRQ.
+///
+/// # Safety
+/// `ptr` must point to a writable, 64-byte-aligned 832-byte buffer.
+#[inline]
+pub unsafe fn save_fpu_state_syscall(ptr: *mut u8) {
+    debug_assert_eq!(ptr as usize & 63, 0, "FPU save buffer must be 64B-aligned");
+    let xcr0_lo = NILIX_FPU_XCR0_LO.load(Ordering::Relaxed);
+    if xcr0_lo != 0 {
+        core::ptr::write_bytes(ptr.add(XSAVE_HEADER_OFFSET), 0, XSAVE_HEADER_SIZE);
+        core::arch::asm!(
+            "xsave64 [{ptr}]",
+            ptr = in(reg) ptr,
+            in("eax") xcr0_lo,
+            in("edx") 0u32,
+            options(nostack),
+        );
+    } else {
+        core::arch::asm!(
+            "fxsave64 [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack),
+        );
+    }
+}
+
 /// Save live hardware FPU/SIMD/AVX state into a 64-byte-aligned 832-byte buffer.
 ///
 /// # Safety
