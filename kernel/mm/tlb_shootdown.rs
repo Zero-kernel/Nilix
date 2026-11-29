@@ -144,6 +144,32 @@ impl AlignedActiveCr3 {
 static CPU_ACTIVE_CR3: [AlignedActiveCr3; cpu_local::max_cpus()] =
     [const { AlignedActiveCr3::new() }; cpu_local::max_cpus()];
 
+/// Cache-line-isolated per-CPU flag indicating that the currently running task
+/// on this CPU is the sole owner of its user address space (`Arc::strong_count(&mm) == 1`
+/// and `memory_space != 0`). Always cleared fail-closed by `track_cr3_switch()` and
+/// before publishing any `CLONE_VM` sibling.
+#[repr(align(64))]
+struct AlignedAtomicBool(AtomicBool);
+
+impl AlignedAtomicBool {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+}
+
+static CURRENT_CPU_SINGLE_MM: [AlignedAtomicBool; cpu_local::max_cpus()] =
+    [const { AlignedAtomicBool::new() }; cpu_local::max_cpus()];
+
+/// Global count of CPUs currently inside `with_temporary_address_space()`.
+/// Incremented with `SeqCst` BEFORE switching CR3 and decremented AFTER restoring
+/// CR3 and draining pending shootdowns. Paired with a `SeqCst` fence in the
+/// single-MM local-flush fast path so temporary foreign-CR3 accesses never miss
+/// a shootdown even under x86-64 TSO store-buffer reordering.
+#[repr(align(64))]
+struct AlignedAtomicUsize(AtomicUsize);
+
+static TEMP_AS_ACTIVE_COUNT: AlignedAtomicUsize = AlignedAtomicUsize(AtomicUsize::new(0));
+
 /// H4 fail-closed guard (Issue #109 §1.2): latched true if any non-zero PCID
 /// (1..=4095) is ever allocated or observed in hardware CR3.
 ///
@@ -530,9 +556,60 @@ pub fn track_cr3_switch(new_cr3: u64) {
     }
     let canonical = new_cr3 & !0x0FFF;
     let cpu_id = current_cpu_id();
+    if let Some(slot) = CURRENT_CPU_SINGLE_MM.get(cpu_id) {
+        slot.0.store(false, Ordering::Release);
+    }
     if let Some(slot) = CPU_ACTIVE_CR3.get(cpu_id) {
         slot.0.store(canonical, Ordering::SeqCst);
     }
+}
+
+/// Record whether the user address space just activated on this CPU is owned
+/// exclusively by the current task (`Arc::strong_count(&mm) == 1 && space != 0`).
+///
+/// Must only be set `true` after `activate_memory_space()` has switched to that
+/// task's CR3, and cleared via [`clear_current_cpu_single_mm`] before any
+/// `CLONE_VM` sibling sharing the `MmState` can be scheduled.
+#[inline]
+pub fn set_current_cpu_single_mm(exclusive: bool) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu_id = current_cpu_id();
+        if let Some(slot) = CURRENT_CPU_SINGLE_MM.get(cpu_id) {
+            slot.0.store(exclusive, Ordering::Release);
+        }
+    });
+}
+
+/// Clear the current CPU's single-owner address-space fast-path hint (fail-closed).
+#[inline]
+pub fn clear_current_cpu_single_mm() {
+    set_current_cpu_single_mm(false);
+}
+
+/// Fast local-only eligibility check for single-owner user address spaces.
+///
+/// Soundness:
+/// - `CURRENT_CPU_SINGLE_MM[self_id] == true` guarantees no other task shares
+///   this `MmState` / CR3 (cleared fail-closed on every `track_cr3_switch`,
+///   idle/boot CR3, `exec`, and before publishing any `CLONE_VM` sibling).
+/// - Prior CPUs that ever ran this task flushed its TLB via `NOFLUSH=0` CR3
+///   load + `invpcid_single_context(KPTI_USER_PCID)` before releasing `on_cpu`.
+/// - `fence(SeqCst)` + `TEMP_AS_ACTIVE_COUNT.load(SeqCst) == 0` forms a Dekker
+///   pair with `with_temporary_address_space()`'s `fetch_add(1, SeqCst)` before
+///   loading a foreign CR3.
+#[inline]
+fn can_use_single_mm_local_flush(self_id: usize) -> bool {
+    if !CURRENT_CPU_SINGLE_MM
+        .get(self_id)
+        .is_some_and(|slot| slot.0.load(Ordering::Acquire))
+    {
+        return false;
+    }
+    if is_nonzero_pcid_active() {
+        return false;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    TEMP_AS_ACTIVE_COUNT.0.load(Ordering::SeqCst) == 0
 }
 
 /// Publish this CPU's currently active CR3 root and serialize with a local
@@ -574,7 +651,26 @@ pub unsafe fn with_temporary_address_space<R>(
     target: x86_64::structures::paging::PhysFrame,
     f: impl FnOnce() -> R,
 ) -> R {
+    struct TempAsCountGuard;
+    impl TempAsCountGuard {
+        #[inline]
+        fn enter() -> Self {
+            // lint-fetch-add: allow (paired temporary-AS active refcount, bounded by MAX_CPUS)
+            TEMP_AS_ACTIVE_COUNT.0.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+    impl Drop for TempAsCountGuard {
+        #[inline]
+        fn drop(&mut self) {
+            TEMP_AS_ACTIVE_COUNT.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     x86_64::instructions::interrupts::without_interrupts(|| {
+        // Declared FIRST so it drops LAST — strictly AFTER CR3 is restored and
+        // `handle_shootdown_ipi()` has drained any queued shootdowns.
+        let _temp_guard = TempAsCountGuard::enter();
         if kpti_pcid_active() {
             struct RestoreRootPcid(u64, u16);
             impl Drop for RestoreRootPcid {
@@ -582,7 +678,10 @@ pub unsafe fn with_temporary_address_space<R>(
                     track_cr3_switch(self.0);
                     unsafe {
                         write_cr3_pcid(self.0, self.1, false);
-                        invpcid_single_context(KPTI_USER_PCID);
+                        // Flush all non-global PCIDs (including PCID 0 where
+                        // `target_phys` ran and `KPTI_USER_PCID`), leaving zero
+                        // stale foreign-AS entries in any PCID.
+                        invpcid_all_nonglobal();
                     }
                     // A request queued while IF=0 must be acknowledged before the
                     // caller resumes; this also handles foreign-root COW faults.
@@ -1315,6 +1414,7 @@ fn flush_range_local(start: u64, len: u64) {
 /// preempt_disable(). Preemption is re-enabled on drop.
 struct ShootdownCpuPin {
     cpu_id: usize,
+    preempt_pinned: bool,
     /// PhantomData<*const ()> makes this type !Send + !Sync, preventing
     /// accidental cross-thread/cross-CPU movement or drop.
     _not_send: core::marker::PhantomData<*const ()>,
@@ -1323,6 +1423,17 @@ struct ShootdownCpuPin {
 impl ShootdownCpuPin {
     #[inline]
     fn new() -> Self {
+        // Fast path: when interrupts are already disabled (e.g. inside `#PF`
+        // CoW/demand fault handlers), preemption and CPU migration are
+        // impossible on x86-64, so skip `preempt_disable`/`preempt_enable`.
+        if !x86_64::instructions::interrupts::are_enabled() {
+            return Self {
+                cpu_id: current_cpu_id(),
+                preempt_pinned: false,
+                _not_send: core::marker::PhantomData,
+            };
+        }
+
         loop {
             let cpu_id = current_cpu_id();
 
@@ -1344,6 +1455,7 @@ impl ShootdownCpuPin {
             if current_cpu_id() == cpu_id {
                 return Self {
                     cpu_id,
+                    preempt_pinned: true,
                     _not_send: core::marker::PhantomData,
                 };
             }
@@ -1364,6 +1476,9 @@ impl ShootdownCpuPin {
 impl Drop for ShootdownCpuPin {
     #[inline]
     fn drop(&mut self) {
+        if !self.preempt_pinned {
+            return;
+        }
         let per_cpu = PER_CPU_DATA.get_cpu(self.cpu_id).unwrap_or_else(|| {
             panic!(
                 "TLB shootdown: missing per-CPU slot for CPU {}",
@@ -1419,6 +1534,12 @@ fn flush_all_impl(broadcast: bool) {
     // any unexpected mismatch).
     let target_cr3 = if broadcast {
         0
+    } else if can_use_single_mm_local_flush(_pin.cpu_id()) {
+        flush_all_local();
+        STATS_TARGETED_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+        STATS_TARGETED_ZERO_IPI.fetch_add(1, Ordering::Relaxed);
+        STATS_FULL_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        return;
     } else {
         canonical_shootdown_cr3(_pin.cpu_id())
     };
@@ -1488,6 +1609,15 @@ pub fn flush_current_as_range(start: VirtAddr, len: usize) {
         } => {
             // P2-7 FIX: Pin to a stable CPU for the entire range shootdown.
             let _pin = ShootdownCpuPin::new();
+
+            if can_use_single_mm_local_flush(_pin.cpu_id()) {
+                flush_range_local(aligned_start, aligned_len);
+                STATS_TARGETED_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+                STATS_TARGETED_ZERO_IPI.fetch_add(1, Ordering::Relaxed);
+                STATS_RANGE_FLUSHES.fetch_add(1, Ordering::Relaxed);
+                STATS_PAGES_FLUSHED.fetch_add(pages, Ordering::Relaxed);
+                return;
+            }
 
             // Dispatch to remote CPUs
             let shoot = dispatch_shootdown(_pin.cpu_id(), aligned_start, aligned_len);
@@ -1571,6 +1701,17 @@ pub fn flush_current_as_pages(addrs: &[VirtAddr]) {
     }
 
     let _pin = ShootdownCpuPin::new();
+    if can_use_single_mm_local_flush(_pin.cpu_id()) {
+        for &va in addrs {
+            let aligned = VirtAddr::new(va.as_u64() & !(PAGE_SIZE - 1));
+            flush_page_local(aligned);
+        }
+        STATS_TARGETED_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+        STATS_TARGETED_ZERO_IPI.fetch_add(1, Ordering::Relaxed);
+        STATS_RANGE_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        STATS_PAGES_FLUSHED.fetch_add(addrs.len() as u64, Ordering::Relaxed);
+        return;
+    }
     let target_cr3 = canonical_shootdown_cr3(_pin.cpu_id());
     let targets = collect_target_cpus(target_cr3);
     if targets.is_empty() {

@@ -420,9 +420,10 @@ pub struct Pipe {
     /// 等待写入的进程队列
     write_wait: WaitQueue,
     /// R180-13/RF180-42: exact lifetime charge for the allocator's actual pipe
-    /// buffer capacity. The separate Arc charge lives in `PipeArcAllocator`
-    /// until the final Weak deallocates the control block.
-    _buffer_charge: HeapCharge,
+    /// buffer capacity. Stored in `Option` solely so `Drop for Pipe` can
+    /// transfer `(buffer, charge)` atomically into `PIPE_STORAGE_POOLS` while
+    /// preserving field-drop order (`inner` dropped before `buffer_charge`).
+    buffer_charge: Option<HeapCharge>,
     /// Allocator token used to reconstruct a raw poll strong owner without
     /// erasing the Arc allocator.
     arc_allocator: PipeArcAllocator,
@@ -434,6 +435,272 @@ pub struct Pipe {
 struct PreparedPipeStorage {
     inner: PipeInner,
     buffer_charge: HeapCharge,
+}
+
+// ============================================================================
+// Bounded per-CPU 4 KiB pipe buffer recycle pool (P10-4)
+// ============================================================================
+
+const PIPE_STORAGE_POOL_CAP: usize = 4;
+const PIPE_STORAGE_POOL_GLOBAL_CAP: usize = 16;
+
+#[repr(align(64))]
+struct PerCpuPipeStoragePool {
+    count: AtomicUsize,
+    entries: Mutex<[Option<PreparedPipeStorage>; PIPE_STORAGE_POOL_CAP]>,
+}
+
+impl PerCpuPipeStoragePool {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            entries: Mutex::new([const { None }; PIPE_STORAGE_POOL_CAP]),
+        }
+    }
+}
+
+static PIPE_STORAGE_POOLS: [PerCpuPipeStoragePool; kernel_core::MAX_CPUS] =
+    [const { PerCpuPipeStoragePool::new() }; kernel_core::MAX_CPUS];
+static PIPE_STORAGE_POOL_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static PIPE_STORAGE_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+#[inline]
+fn pipe_pool_cpu_idx() -> usize {
+    #[cfg(target_os = "none")]
+    {
+        kernel_core::current_cpu_id().min(kernel_core::MAX_CPUS - 1)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+/// Non-blocking heap-admission reclaim callback: drains all cached 4 KiB pipe
+/// buffers across all per-CPU slots so `HeapClass::Pipe` and global heap
+/// pressure never fail prematurely due to parked pipe buffers.
+pub(crate) fn drain_all_recycled_pipe_storage() -> usize {
+    if PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    for slot in &PIPE_STORAGE_POOLS {
+        if slot.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut drained: [Option<PreparedPipeStorage>; PIPE_STORAGE_POOL_CAP] =
+            [const { None }; PIPE_STORAGE_POOL_CAP];
+        let mut local_count = 0usize;
+        if let Some(mut entries) = slot.entries.try_lock() {
+            for entry in entries.iter_mut() {
+                if let Some(storage) = entry.take() {
+                    drained[local_count] = Some(storage);
+                    local_count += 1;
+                }
+            }
+            if local_count != 0 {
+                slot.count.fetch_sub(local_count, Ordering::AcqRel);
+                PIPE_STORAGE_POOL_TOTAL.fetch_sub(local_count, Ordering::AcqRel);
+            }
+        }
+        // Drop outside pool lock (frees buffer before releasing HeapCharge).
+        for item in drained.iter_mut().take(local_count) {
+            drop(item.take());
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
+/// Per-owner heap-cache drain callback invoked on process reap: drains every
+/// parked 4 KiB pipe buffer whose `HeapCharge` belongs to `owner_key` so an
+/// exiting process releases its `Arc<HeapOwner>` reference, UID/Pipe quota,
+/// and global pool slots immediately.
+pub(crate) fn drain_recycled_pipe_storage_for_owner(owner_key: usize) -> usize {
+    if owner_key == 0 || PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    for slot in &PIPE_STORAGE_POOLS {
+        if slot.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut drained: [Option<PreparedPipeStorage>; PIPE_STORAGE_POOL_CAP] =
+            [const { None }; PIPE_STORAGE_POOL_CAP];
+        let mut local_count = 0usize;
+        {
+            let mut entries = slot.entries.lock();
+            for entry in entries.iter_mut() {
+                let matches = entry
+                    .as_ref()
+                    .is_some_and(|s| s.buffer_charge.owner_key() == owner_key);
+                if matches {
+                    if let Some(storage) = entry.take() {
+                        drained[local_count] = Some(storage);
+                        local_count += 1;
+                    }
+                }
+            }
+            if local_count != 0 {
+                slot.count.fetch_sub(local_count, Ordering::AcqRel);
+                PIPE_STORAGE_POOL_TOTAL.fetch_sub(local_count, Ordering::AcqRel);
+            }
+        }
+        // Drop outside pool lock (frees buffer before releasing HeapCharge).
+        for item in drained.iter_mut().take(local_count) {
+            drop(item.take());
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
+fn try_pop_recycled_pipe_storage(owner_key: usize) -> Option<PreparedPipeStorage> {
+    if owner_key == 0 || PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let local = pipe_pool_cpu_idx();
+    let try_slot = |idx: usize| -> Option<PreparedPipeStorage> {
+        let slot = &PIPE_STORAGE_POOLS[idx];
+        if slot.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut entries = slot.entries.try_lock()?;
+        for entry in entries.iter_mut() {
+            let matches = entry
+                .as_ref()
+                .is_some_and(|s| s.buffer_charge.owner_key() == owner_key);
+            if matches {
+                let taken = entry.take();
+                if taken.is_some() {
+                    slot.count.fetch_sub(1, Ordering::AcqRel);
+                    PIPE_STORAGE_POOL_TOTAL.fetch_sub(1, Ordering::AcqRel);
+                }
+                return taken;
+            }
+        }
+        None
+    };
+
+    if let Some(hit) = try_slot(local) {
+        return Some(hit);
+    }
+    #[cfg(target_os = "none")]
+    {
+        let online = kernel_core::online_cpu_mask();
+        let mut mask = online & !(1u64 << local);
+        while mask != 0 {
+            let cpu = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if cpu < kernel_core::MAX_CPUS {
+                if let Some(hit) = try_slot(cpu) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_push_recycled_pipe_storage(mut storage: PreparedPipeStorage) {
+    let owner_key = storage.buffer_charge.owner_key();
+    if owner_key == 0 || mm::heap_admission::current_owner_key() != owner_key {
+        return;
+    }
+    if storage.inner.capacity != DEFAULT_PIPE_CAPACITY
+        || storage.inner.buffer.len() != DEFAULT_PIPE_CAPACITY
+        || storage.inner.buffer.capacity() != DEFAULT_PIPE_CAPACITY
+    {
+        return;
+    }
+
+    // Reserve a global slot atomically before touching per-CPU storage.
+    let mut cur = PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire);
+    loop {
+        if cur >= PIPE_STORAGE_POOL_GLOBAL_CAP {
+            return;
+        }
+        match PIPE_STORAGE_POOL_TOTAL.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+
+    PIPE_STORAGE_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_cache_reclaim_callback(drain_all_recycled_pipe_storage);
+        mm::heap_admission::register_owner_cache_drain_callback(
+            drain_recycled_pipe_storage_for_owner,
+        );
+    });
+
+    // Security: zero the entire 4 KiB buffer before caching so no payload byte
+    // from a closed pipe can ever survive into a future pipe.
+    storage.inner.buffer.fill(0);
+    storage.inner.read_pos = 0;
+    storage.inner.len = 0;
+    storage.inner.read_inflight = false;
+
+    let slot = &PIPE_STORAGE_POOLS[pipe_pool_cpu_idx()];
+    if let Some(mut entries) = slot.entries.try_lock() {
+        for entry in entries.iter_mut() {
+            if entry.is_none() {
+                *entry = Some(storage);
+                // lint-fetch-add: allow (bounded per-CPU pipe storage pool count <= PIPE_STORAGE_POOL_CAP)
+                slot.count.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+    }
+    PIPE_STORAGE_POOL_TOTAL.fetch_sub(1, Ordering::AcqRel);
+    drop(storage);
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        if let Some(charge) = self.buffer_charge.take() {
+            let owner_key = charge.owner_key();
+            if owner_key != 0
+                && mm::heap_admission::current_owner_key() == owner_key
+                && PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire) < PIPE_STORAGE_POOL_GLOBAL_CAP
+            {
+                let mut inner = self.inner.lock();
+                if inner.capacity == DEFAULT_PIPE_CAPACITY
+                    && inner.buffer.len() == DEFAULT_PIPE_CAPACITY
+                    && inner.buffer.capacity() == DEFAULT_PIPE_CAPACITY
+                {
+                    let buffer = core::mem::take(&mut inner.buffer);
+                    inner.capacity = 0;
+                    inner.read_pos = 0;
+                    inner.len = 0;
+                    inner.read_inflight = false;
+                    drop(inner);
+                    try_push_recycled_pipe_storage(PreparedPipeStorage {
+                        inner: PipeInner {
+                            buffer,
+                            capacity: DEFAULT_PIPE_CAPACITY,
+                            read_pos: 0,
+                            len: 0,
+                            read_inflight: false,
+                        },
+                        buffer_charge: charge,
+                    });
+                    return;
+                }
+            }
+            // Non-recycled path: free buffer BEFORE dropping `charge`.
+            {
+                let mut inner = self.inner.lock();
+                let buf = core::mem::take(&mut inner.buffer);
+                drop(buf);
+            }
+            drop(charge);
+        }
+    }
 }
 
 impl Pipe {
@@ -448,7 +715,7 @@ impl Pipe {
             writers: AtomicUsize::new(1),
             read_wait: WaitQueue::new(HeapClass::Pipe),
             write_wait: WaitQueue::new(HeapClass::Pipe),
-            _buffer_charge: storage.buffer_charge,
+            buffer_charge: Some(storage.buffer_charge),
             arc_allocator,
         }
     }
@@ -1433,27 +1700,48 @@ pub fn create_pipe_with_capacity(
         return Err(PipeError::InvalidCapacity);
     }
 
+    // Fast path: pop a scrubbed, pre-charged 4 KiB buffer owned by the same
+    // HeapOwner before falling back to heap admission + allocation.
+    let recycled_storage = if capacity == DEFAULT_PIPE_CAPACITY {
+        try_pop_recycled_pipe_storage(mm::heap_admission::current_owner_key())
+    } else {
+        None
+    };
+
     // R180-13 FIX: reserve the complete retained allocation set before either
     // the buffer or Arc is allocated. The reservation participates in the
     // whole-kernel ledger, so many individually valid pipes cannot jointly
     // exhaust the normal heap.
     let arc_bytes = arc_charge_bytes::<Pipe>().map_err(|_| PipeError::NoMemory)?;
-    let estimated_buffer = vec_charge_bytes::<u8>(capacity).map_err(|_| PipeError::NoMemory)?;
     let arc_reservation =
         try_reserve_heap(HeapClass::Pipe, arc_bytes).map_err(|_| PipeError::NoMemory)?;
-    let mut buffer_reservation =
-        try_reserve_heap(HeapClass::Pipe, estimated_buffer).map_err(|_| PipeError::NoMemory)?;
 
-    // Allocation is fallible and remains private. Reconcile the allocator's
-    // actual capacity before the object can become reachable (skip when exact).
-    let inner = PipeInner::new(capacity)?;
-    let actual_buffer =
-        vec_charge_bytes::<u8>(inner.buffer.capacity()).map_err(|_| PipeError::NoMemory)?;
-    if actual_buffer != estimated_buffer {
-        buffer_reservation
-            .resize(actual_buffer)
-            .map_err(|_| PipeError::NoMemory)?;
-    }
+    let storage = match recycled_storage {
+        Some(storage) => storage,
+        None => {
+            let estimated_buffer =
+                vec_charge_bytes::<u8>(capacity).map_err(|_| PipeError::NoMemory)?;
+            let mut buffer_reservation = try_reserve_heap(HeapClass::Pipe, estimated_buffer)
+                .map_err(|_| PipeError::NoMemory)?;
+
+            // Allocation is fallible and remains private. Reconcile the allocator's
+            // actual capacity before the object can become reachable (skip when exact).
+            let inner = PipeInner::new(capacity)?;
+            let actual_buffer =
+                vec_charge_bytes::<u8>(inner.buffer.capacity()).map_err(|_| PipeError::NoMemory)?;
+            if actual_buffer != estimated_buffer {
+                buffer_reservation
+                    .resize(actual_buffer)
+                    .map_err(|_| PipeError::NoMemory)?;
+            }
+            PreparedPipeStorage {
+                inner,
+                buffer_charge: buffer_reservation
+                    .commit()
+                    .map_err(|_| PipeError::NoMemory)?,
+            }
+        }
+    };
 
     // R111-3 FIX: Use fetch_update + checked_add to prevent wrapping to 0
     // on usize overflow.  Follows the R105-5 pattern established for IPC
@@ -1464,12 +1752,6 @@ pub fn create_pipe_with_capacity(
     // Split the buffer and control-block lifetimes. The private storage owner
     // keeps rollback drop order exact; the Arc allocator retains its independent
     // charge until the final Weak actually frees the control block.
-    let storage = PreparedPipeStorage {
-        inner,
-        buffer_charge: buffer_reservation
-            .commit()
-            .map_err(|_| PipeError::NoMemory)?,
-    };
     let arc_charge = arc_reservation.commit().map_err(|_| PipeError::NoMemory)?;
     let allocator = PipeArcAllocator::try_install(arc_charge).map_err(|charge| {
         drop(charge);
@@ -1694,6 +1976,91 @@ mod tests {
         assert_eq!(saturating_step(&count, false), 0);
         assert_eq!(saturating_step(&count, true), 1);
         assert!(!should_wake_on_end_close(1));
+
+        // P10-4: verify bounded per-CPU 4 KiB pipe buffer recycle pool scrubs,
+        // enforces exact HeapOwner isolation, and reclaims completely.
+        assert_pipe_storage_pool_recycles_scrubs_isolates_and_reclaims();
+    }
+
+    fn assert_pipe_storage_pool_recycles_scrubs_isolates_and_reclaims() {
+        use mm::heap_admission::{set_current_owner, HeapOwner};
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let _ = drain_all_recycled_pipe_storage();
+        let before = mm::heap_class_snapshot(HeapClass::Pipe);
+
+        let owner_a = HeapOwner::try_new_for_uid(1000).expect("owner A");
+        let owner_b = HeapOwner::try_new_for_uid(1001).expect("owner B");
+        let key_a = Arc::as_ptr(&owner_a) as usize;
+        let key_b = Arc::as_ptr(&owner_b) as usize;
+
+        // 1. Allocate a 4 KiB PreparedPipeStorage under owner_a, dirty it with
+        // non-zero bytes, and push it into the recycle pool.
+        set_current_owner(Some(Arc::clone(&owner_a)));
+        let est = vec_charge_bytes::<u8>(DEFAULT_PIPE_CAPACITY).expect("charge bytes");
+        let resv = try_reserve_heap(HeapClass::Pipe, est).expect("reserve pipe buf");
+        let mut inner = PipeInner::new(DEFAULT_PIPE_CAPACITY).expect("pipe inner");
+        inner.buffer[..128].fill(0xA5);
+        inner.len = 128;
+        inner.read_pos = 16;
+        let orig_ptr = inner.buffer.as_ptr() as usize;
+        let storage = PreparedPipeStorage {
+            inner,
+            buffer_charge: resv.commit().expect("commit pipe buf"),
+        };
+        try_push_recycled_pipe_storage(storage);
+        assert!(
+            PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire) >= 1,
+            "pipe buffer should be parked in recycle pool for owner_a"
+        );
+
+        // 2. Owner B must NOT reuse Owner A's cached storage.
+        set_current_owner(Some(Arc::clone(&owner_b)));
+        assert!(
+            try_pop_recycled_pipe_storage(key_b).is_none(),
+            "cross-owner pipe buffer reuse forbidden"
+        );
+
+        // 3. Owner A pops the exact 4 KiB buffer, scrubbed completely to zero.
+        set_current_owner(Some(Arc::clone(&owner_a)));
+        let reused = try_pop_recycled_pipe_storage(key_a).expect("same-owner pipe recycle hit");
+        assert_eq!(reused.inner.buffer.as_ptr() as usize, orig_ptr);
+        assert_eq!(reused.inner.len, 0);
+        assert_eq!(reused.inner.read_pos, 0);
+        assert!(
+            reused.inner.buffer.iter().all(|&b| b == 0),
+            "recycled pipe buffer must be completely zero-scrubbed"
+        );
+
+        // 4. Re-park owner A's buffer and park a buffer for owner B, then verify
+        // per-owner drain (`drain_owner_caches(key_a)`) releases owner A's entry
+        // and `Arc<HeapOwner>` refcount immediately while leaving owner B intact.
+        try_push_recycled_pipe_storage(reused);
+        set_current_owner(Some(Arc::clone(&owner_b)));
+        let resv_b = try_reserve_heap(HeapClass::Pipe, est).expect("reserve pipe buf B");
+        let storage_b = PreparedPipeStorage {
+            inner: PipeInner::new(DEFAULT_PIPE_CAPACITY).expect("pipe inner B"),
+            buffer_charge: resv_b.commit().expect("commit pipe buf B"),
+        };
+        try_push_recycled_pipe_storage(storage_b);
+        set_current_owner(None);
+        assert!(Arc::strong_count(&owner_a) > 1);
+        assert!(Arc::strong_count(&owner_b) > 1);
+
+        let drained_a = mm::heap_admission::drain_owner_caches(key_a);
+        assert_eq!(drained_a, 1);
+        assert_eq!(Arc::strong_count(&owner_a), 1);
+        assert!(Arc::strong_count(&owner_b) > 1);
+        assert!(try_pop_recycled_pipe_storage(key_a).is_none());
+
+        // 5. Verify drain_all_recycled_pipe_storage reclaims remaining owner B
+        // entries and returns Pipe class accounting to exact baseline.
+        let reclaimed = drain_all_recycled_pipe_storage();
+        assert!(reclaimed >= 1);
+        assert_eq!(Arc::strong_count(&owner_b), 1);
+        assert_eq!(PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire), 0);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Pipe), before);
     }
 
     // 基本管道测试（在内核环境中运行）

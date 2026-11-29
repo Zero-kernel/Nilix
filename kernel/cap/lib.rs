@@ -593,6 +593,29 @@ impl CapTable {
         })
     }
 
+    /// Atomically decrement a capability's refcount and revoke it under ONE
+    /// `CapTable` lock acquisition if the refcount reaches zero.
+    ///
+    /// Eliminates the second `cli/sti` + spinlock round-trip on every last-close
+    /// of a cap-bearing file descriptor (`decrement_fd_cap`).
+    pub fn decrement_refcount_or_revoke(
+        &self,
+        cap_id: CapId,
+    ) -> Result<Option<CapEntry>, CapError> {
+        interrupts::without_interrupts(|| {
+            let mut inner = self.inner.lock();
+            let should_revoke = {
+                let entry = inner.lookup(cap_id)?;
+                entry.decrement_refcount()
+            };
+            if should_revoke {
+                inner.revoke(cap_id).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
     /// U.S3-SLICE-2: Get the current refcount for a capability (self-test only).
     ///
     /// # Arguments

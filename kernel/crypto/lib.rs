@@ -200,12 +200,19 @@ pub mod sha256 {
 
         /// Core SHA-NI fused HMAC-SHA256 assembly.
         ///
+        /// On bare metal (`target_os = "none"`), `xmm0..xmm7` save/restore is
+        /// amortized ONCE per batch by `with_sha_ni_batch_irqs_disabled` (the
+        /// kernel compiles with `-sse,-sse2`, so Rust code between events never
+        /// touches XMM registers). Hosted builds retain per-call XMM save/restore
+        /// because host Rust code uses SSE registers freely inside batch closures.
+        ///
         /// # Safety
         ///
         /// Caller must ensure:
         /// - `is_available()` is true (CPUID verified FXSR+SSE2+SSSE3+SSE4.1+SHA-NI
         ///   and `CR0.EM == 0 && CR4.OSFXSR == 1` on all online CPUs),
-        /// - On bare metal (`target_os = "none"`): `RFLAGS.IF == 0` and `CR0.TS == 0`,
+        /// - On bare metal (`target_os = "none"`): `RFLAGS.IF == 0`, `CR0.TS == 0`,
+        ///   and the enclosing [`ShaNiBatchToken`] owns `xmm0..xmm7` save/restore,
         /// - `!padded_blocks.is_empty() && padded_blocks.len() % 64 == 0`,
         /// - Caller invokes [`ShaNiScratch::scrub`] on `scratch` after completion.
         #[inline(never)]
@@ -218,18 +225,12 @@ pub mod sha256 {
             let mut out = [0u8; 32];
             let block_count = padded_blocks.len() / 64;
 
-            core::arch::asm!(
-                // Save xmm0..xmm7
-                "movdqu [r8 + 0], xmm0",
-                "movdqu [r8 + 16], xmm1",
-                "movdqu [r8 + 32], xmm2",
-                "movdqu [r8 + 48], xmm3",
-                "movdqu [r8 + 64], xmm4",
-                "movdqu [r8 + 80], xmm5",
-                "movdqu [r8 + 96], xmm6",
-                "movdqu [r8 + 112], xmm7",
+            macro_rules! run_hmac_sha_ni_asm {
+                ($save_xmm:literal, $restore_xmm:literal) => {
+                    core::arch::asm!(
+                        $save_xmm,
 
-                // Pack ipad_state ([a,b,c,d], [e,f,g,h]) -> xmm1=[f,e,b,a], xmm2=[h,g,d,c]
+                        // Pack ipad_state ([a,b,c,d], [e,f,g,h]) -> xmm1=[f,e,b,a], xmm2=[h,g,d,c]
                 "movdqu xmm7, [rdi + 0]",
                 "movdqu xmm2, [rdi + 16]",
                 "pshufd xmm7, xmm7, 0xB1",
@@ -474,30 +475,47 @@ pub mod sha256 {
                 "movdqa xmm7, [r10]",
                 "pshufb xmm3, xmm7",
                 "pshufb xmm4, xmm7",
-                "movdqu [r12 + 0], xmm3",
-                "movdqu [r12 + 16], xmm4",
+                        "movdqu [r12 + 0], xmm3",
+                        "movdqu [r12 + 16], xmm4",
 
-                // Restore xmm0..xmm7 verbatim (also erases all key/state from XMM)
-                "movdqu xmm0, [r8 + 0]",
-                "movdqu xmm1, [r8 + 16]",
-                "movdqu xmm2, [r8 + 32]",
-                "movdqu xmm3, [r8 + 48]",
-                "movdqu xmm4, [r8 + 64]",
-                "movdqu xmm5, [r8 + 80]",
-                "movdqu xmm6, [r8 + 96]",
-                "movdqu xmm7, [r8 + 112]",
+                        $restore_xmm,
 
-                in("rdi") ipad_state.as_ptr(),
-                in("rsi") opad_state.as_ptr(),
-                inout("rdx") padded_blocks.as_ptr() => _,
-                inout("rcx") block_count => _,
-                in("r8") scratch.as_mut_ptr(),
-                in("r9") K_ALIGNED.0.as_ptr(),
-                in("r10") BSWAP_32_MASK.0.as_ptr(),
-                in("r11") OUTER_HMAC_TAIL.0.as_ptr(),
-                in("r12") out.as_mut_ptr(),
-                out("eax") _,
-                options(nostack),
+                        in("rdi") ipad_state.as_ptr(),
+                        in("rsi") opad_state.as_ptr(),
+                        inout("rdx") padded_blocks.as_ptr() => _,
+                        inout("rcx") block_count => _,
+                        in("r8") scratch.as_mut_ptr(),
+                        in("r9") K_ALIGNED.0.as_ptr(),
+                        in("r10") BSWAP_32_MASK.0.as_ptr(),
+                        in("r11") OUTER_HMAC_TAIL.0.as_ptr(),
+                        in("r12") out.as_mut_ptr(),
+                        out("eax") _,
+                        options(nostack),
+                    );
+                };
+            }
+
+            #[cfg(target_os = "none")]
+            run_hmac_sha_ni_asm!("", "");
+
+            #[cfg(not(target_os = "none"))]
+            run_hmac_sha_ni_asm!(
+                "movdqu [r8 + 0], xmm0\n\
+                 movdqu [r8 + 16], xmm1\n\
+                 movdqu [r8 + 32], xmm2\n\
+                 movdqu [r8 + 48], xmm3\n\
+                 movdqu [r8 + 64], xmm4\n\
+                 movdqu [r8 + 80], xmm5\n\
+                 movdqu [r8 + 96], xmm6\n\
+                 movdqu [r8 + 112], xmm7",
+                "movdqu xmm0, [r8 + 0]\n\
+                 movdqu xmm1, [r8 + 16]\n\
+                 movdqu xmm2, [r8 + 32]\n\
+                 movdqu xmm3, [r8 + 48]\n\
+                 movdqu xmm4, [r8 + 64]\n\
+                 movdqu xmm5, [r8 + 80]\n\
+                 movdqu xmm6, [r8 + 96]\n\
+                 movdqu xmm7, [r8 + 112]"
             );
             out
         }
@@ -546,8 +564,12 @@ pub mod sha256 {
             }
         }
 
-        /// Internal RAII guard restoring `CR0.TS` on scope exit (including unwind).
+        /// Internal RAII guard saving/restoring `xmm0..xmm7` (bare metal) and
+        /// `CR0.TS` once per SHA-NI batch on scope exit (including unwind).
+        #[repr(C, align(16))]
         struct Cr0TsRestoreGuard {
+            #[cfg(target_os = "none")]
+            xmm_save: core::mem::MaybeUninit<[u128; 8]>,
             #[cfg(target_os = "none")]
             cr0_saved: u64,
         }
@@ -556,16 +578,42 @@ pub mod sha256 {
             #[inline]
             fn drop(&mut self) {
                 #[cfg(target_os = "none")]
-                if (self.cr0_saved & (1 << 3)) != 0 {
-                    // SAFETY: Restores prior CR0.TS Lazy-FPU state on the same
-                    // CPU while interrupts remain disabled.
+                {
+                    // SAFETY: Interrupts remain disabled and CR0.TS == 0 until
+                    // restored below. Restoring `xmm0..xmm7` verbatim also erases
+                    // all SHA-NI key/chaining material from XMM registers.
                     unsafe {
                         core::arch::asm!(
-                            "mov cr0, {}",
-                            in(reg) self.cr0_saved,
-                            options(nomem, nostack, preserves_flags),
+                            "movdqu xmm0, [rax + 0]",
+                            "movdqu xmm1, [rax + 16]",
+                            "movdqu xmm2, [rax + 32]",
+                            "movdqu xmm3, [rax + 48]",
+                            "movdqu xmm4, [rax + 64]",
+                            "movdqu xmm5, [rax + 80]",
+                            "movdqu xmm6, [rax + 96]",
+                            "movdqu xmm7, [rax + 112]",
+                            in("rax") self.xmm_save.as_ptr(),
+                            options(nostack, preserves_flags),
                         );
                     }
+                    if (self.cr0_saved & (1 << 3)) != 0 {
+                        // SAFETY: Restores prior CR0.TS Lazy-FPU state on the same
+                        // CPU while interrupts remain disabled.
+                        unsafe {
+                            core::arch::asm!(
+                                "mov cr0, {}",
+                                in(reg) self.cr0_saved,
+                                options(nomem, nostack, preserves_flags),
+                            );
+                        }
+                    }
+                    // R94-10 defense in depth: volatile-scrub saved user XMM stack buffer.
+                    let p = self.xmm_save.as_mut_ptr().cast::<u64>();
+                    for i in 0..16 {
+                        // SAFETY: `xmm_save` is 128 bytes (16 u64s), 16-byte aligned.
+                        unsafe { core::ptr::write_volatile(p.add(i), 0) };
+                    }
+                    core::sync::atomic::compiler_fence(Ordering::SeqCst);
                 }
             }
         }
@@ -597,7 +645,7 @@ pub mod sha256 {
                 return f(None);
             }
             #[cfg(target_os = "none")]
-            let _cr0_guard = {
+            let cr0 = {
                 let rflags: u64;
                 // SAFETY: Reading RFLAGS has no side effects.
                 unsafe {
@@ -632,8 +680,33 @@ pub mod sha256 {
                         core::arch::asm!("clts", options(nomem, nostack, preserves_flags));
                     }
                 }
-                Cr0TsRestoreGuard { cr0_saved: cr0 }
+                cr0
             };
+            // Construct the guard in-place at function scope and save `xmm0..xmm7`
+            // directly into `_cr0_guard.xmm_save` so no by-value move can leave an
+            // unscrubbed stack copy of caller XMM state (R94-10).
+            #[cfg(target_os = "none")]
+            let mut _cr0_guard = Cr0TsRestoreGuard {
+                xmm_save: core::mem::MaybeUninit::uninit(),
+                cr0_saved: cr0,
+            };
+            #[cfg(target_os = "none")]
+            // SAFETY: `CR0.TS == 0`, `CR0.EM == 0`, `CR4.OSFXSR == 1`, `IF == 0`,
+            // and `_cr0_guard.xmm_save` is 16-byte aligned for 128 bytes.
+            unsafe {
+                core::arch::asm!(
+                    "movdqu [rax + 0], xmm0",
+                    "movdqu [rax + 16], xmm1",
+                    "movdqu [rax + 32], xmm2",
+                    "movdqu [rax + 48], xmm3",
+                    "movdqu [rax + 64], xmm4",
+                    "movdqu [rax + 80], xmm5",
+                    "movdqu [rax + 96], xmm6",
+                    "movdqu [rax + 112], xmm7",
+                    in("rax") _cr0_guard.xmm_save.as_mut_ptr(),
+                    options(nostack, preserves_flags),
+                );
+            }
             #[cfg(not(target_os = "none"))]
             let _cr0_guard = Cr0TsRestoreGuard {};
 

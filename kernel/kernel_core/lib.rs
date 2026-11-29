@@ -195,6 +195,7 @@ pub use cap::{
     CapEntry, CapError, CapFlags, CapId, CapObject, CapRights, CapTable, EndpointId, NamespaceId,
     Shm, Socket, Timer, DEFAULT_CAP_SLOTS,
 };
+pub use cpu_local::{current_cpu_id, online_cpu_mask, MAX_CPUS};
 pub use scheduler_hook::{
     cond_resched, cond_resched_switches, drain_and_force_reschedule, drain_and_yield_reschedule,
     drain_requested_soft_progress, force_init_resched_locals, force_reschedule,

@@ -718,17 +718,89 @@ pub fn current_owner_key() -> usize {
     })
 }
 
-/// Single-slot callback invoked once when heap admission hits a global, class,
-/// or per-owner limit so bounded kernel caches (e.g. recycled PCB pools) can
-/// release retained charges before an allocation fails with `ENOMEM`.
-static HEAP_CACHE_RECLAIM_CB: spin::Once<fn() -> usize> = spin::Once::new();
+/// Fixed lock-free registry of callbacks invoked when heap admission hits a
+/// global, class, owner, or UID limit so bounded kernel caches (e.g. recycled
+/// PCB pools and recycled pipe buffer pools) can release retained charges before
+/// an allocation fails with `ENOMEM`.
+const MAX_HEAP_CACHE_RECLAIM_CBS: usize = 4;
+static HEAP_CACHE_RECLAIM_CBS: [AtomicUsize; MAX_HEAP_CACHE_RECLAIM_CBS] =
+    [const { AtomicUsize::new(0) }; MAX_HEAP_CACHE_RECLAIM_CBS];
+static HEAP_OWNER_CACHE_DRAIN_CBS: [AtomicUsize; MAX_HEAP_CACHE_RECLAIM_CBS] =
+    [const { AtomicUsize::new(0) }; MAX_HEAP_CACHE_RECLAIM_CBS];
 
-/// Register a non-blocking heap-cache reclaim callback.
+/// Register a non-blocking heap-cache reclaim callback (idempotent by pointer).
 ///
 /// The callback MUST use `try_lock()` on its internal pools and MUST NOT acquire
 /// subsystem locks that could already be held across `try_reserve_heap`.
 pub fn register_cache_reclaim_callback(reclaim: fn() -> usize) {
-    HEAP_CACHE_RECLAIM_CB.call_once(|| reclaim);
+    let addr = reclaim as usize;
+    if addr == 0 {
+        return;
+    }
+    for slot in &HEAP_CACHE_RECLAIM_CBS {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == addr {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+        if slot.load(Ordering::Acquire) == addr {
+            return;
+        }
+    }
+    debug_assert!(false, "heap cache reclaim callback table full");
+}
+
+/// Register a per-owner heap-cache drain callback invoked on process reap so
+/// bounded caches holding `HeapCharge`s for an exiting `HeapOwner` release
+/// their retained charges and owner references immediately.
+pub fn register_owner_cache_drain_callback(drain: fn(usize) -> usize) {
+    let addr = drain as usize;
+    if addr == 0 {
+        return;
+    }
+    for slot in &HEAP_OWNER_CACHE_DRAIN_CBS {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == addr {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+        if slot.load(Ordering::Acquire) == addr {
+            return;
+        }
+    }
+    debug_assert!(false, "heap owner cache drain callback table full");
+}
+
+/// Drain all registered per-owner kernel caches matching `owner_key`.
+#[inline]
+pub fn drain_owner_caches(owner_key: usize) -> usize {
+    if owner_key == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    for slot in &HEAP_OWNER_CACHE_DRAIN_CBS {
+        let addr = slot.load(Ordering::Acquire);
+        if addr == 0 {
+            continue;
+        }
+        // SAFETY: `addr` was stored from a valid `fn(usize) -> usize` in
+        // `register_owner_cache_drain_callback`.
+        let drain: fn(usize) -> usize = unsafe { core::mem::transmute(addr) };
+        reclaimed = reclaimed.saturating_add(drain(owner_key));
+    }
+    reclaimed
 }
 
 #[inline]
@@ -743,7 +815,18 @@ fn try_reclaim_heap_caches() -> usize {
             return 0;
         }
     }
-    HEAP_CACHE_RECLAIM_CB.get().map_or(0, |reclaim| reclaim())
+    let mut reclaimed = 0usize;
+    for slot in &HEAP_CACHE_RECLAIM_CBS {
+        let addr = slot.load(Ordering::Acquire);
+        if addr == 0 {
+            continue;
+        }
+        // SAFETY: `addr` was stored from a valid `fn() -> usize` in
+        // `register_cache_reclaim_callback`.
+        let reclaim: fn() -> usize = unsafe { core::mem::transmute(addr) };
+        reclaimed = reclaimed.saturating_add(reclaim());
+    }
+    reclaimed
 }
 
 fn current_owner() -> Option<Arc<HeapOwner>> {
