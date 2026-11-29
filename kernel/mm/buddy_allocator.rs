@@ -42,15 +42,21 @@ fn is_free_page_state(state: u8) -> bool {
     state == PAGE_FREE || state == PAGE_FREE_ZEROED
 }
 
-/// Per-CPU page cache tuning (Issue #109 §1.3).
+/// Per-CPU page cache tuning (Issue #109 §1.3 / P9).
 ///
-/// Hysteresis band (`REFILL=16`, `DRAIN=32`, `HIGH=64`) prevents refill/drain
-/// oscillation while bounding idle per-CPU memory to 256 KiB (reclaimed
-/// synchronously across all CPUs before any allocation fails or enters OOM).
-const PCP_HIGH_WATERMARK: usize = 64;
-const PCP_REFILL_BATCH: usize = 16;
-const PCP_DRAIN_BATCH: usize = 32;
+/// Hysteresis band (`REFILL=24`, `DRAIN=48`, `HIGH=192`) absorbs full 8-child
+/// fork/reap waves (~88–96 order-0 page-table + COW frames per wave) inside the
+/// local CPU's pre-zeroed magazine without spilling into global buddy coalescing
+/// and 4 KiB re-zeroing, while bounding idle per-CPU memory to 768 KiB
+/// (reclaimed synchronously across all CPUs before any allocation fails or OOM).
+const PCP_HIGH_WATERMARK: usize = 192;
+const PCP_REFILL_BATCH: usize = 24;
+const PCP_DRAIN_BATCH: usize = 48;
+/// Stack-buffer chunk size for PCP drain/batch operations so raising
+/// `PCP_HIGH_WATERMARK` does not inflate kernel stack frames.
+const PCP_STACK_CHUNK: usize = 64;
 const _: () = assert!(PCP_REFILL_BATCH <= 32);
+const _: () = assert!(PCP_DRAIN_BATCH <= PCP_STACK_CHUNK);
 
 #[inline]
 fn allocation_start_state(order: usize) -> Option<u8> {
@@ -1965,6 +1971,41 @@ impl PcpBuddyPool {
     }
 
     #[inline]
+    fn zone0_state_snapshot(&self) -> Option<(u64, usize, *const AtomicU8)> {
+        if self.zone_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let view = &self.zone_views[0];
+        let base = view.base.load(Ordering::Relaxed);
+        let len = view.pages.load(Ordering::Relaxed);
+        let ptr = view.page_state_ptr.load(Ordering::Relaxed) as *const AtomicU8;
+        if ptr.is_null() || len == 0 {
+            return None;
+        }
+        Some((base, len, ptr))
+    }
+
+    #[inline]
+    fn state_slot_for_phys_with_zone0(
+        &self,
+        phys: u64,
+        zone0: Option<(u64, usize, *const AtomicU8)>,
+    ) -> Result<(&AtomicU8, usize), FreeError> {
+        if let Some((base, len, ptr)) = zone0 {
+            if phys & (PAGE_SIZE as u64 - 1) == 0 && phys >= base {
+                let page_idx = ((phys - base) >> 12) as usize;
+                if page_idx < len {
+                    // SAFETY: `publish_zones` stores fixed non-moving `page_state`
+                    // storage before releasing `zone_count`; accessed strictly via
+                    // shared `&AtomicU8`.
+                    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+                    return Ok((&slice[page_idx], page_idx));
+                }
+            }
+        }
+        self.state_slot_for_phys(phys)
+    }
+
     fn state_slot_for_phys(&self, phys: u64) -> Result<(&AtomicU8, usize), FreeError> {
         let count = self.zone_count.load(Ordering::Acquire);
         if count == 0 {
@@ -2067,21 +2108,26 @@ impl PcpBuddyPool {
     /// ascending CPU index order, copies frames into a stack buffer, releases
     /// `pcp[cpu]`, and only then acquires `self.buddy`.
     fn drain_all_pcp(&self, cpu_limit: usize) -> usize {
+        const MAX_CHUNKS_PER_CPU: usize = PCP_HIGH_WATERMARK.div_ceil(PCP_STACK_CHUNK);
         let mut total_drained = 0usize;
         let limit = core::cmp::min(cpu_limit, self.pcp.len());
-        let mut buf = [0u64; PCP_HIGH_WATERMARK];
+        let mut buf = [0u64; PCP_STACK_CHUNK];
 
         for cpu in 0..limit {
-            let drained = with_irqs_disabled(|| {
-                let mut mag = self.pcp[cpu].lock.lock();
-                let n = mag.len;
-                if n > 0 {
-                    buf[..n].copy_from_slice(&mag.frames[..n]);
-                    mag.len = 0;
+            for _ in 0..MAX_CHUNKS_PER_CPU {
+                let drained = with_irqs_disabled(|| {
+                    let mut mag = self.pcp[cpu].lock.lock();
+                    let n = mag.len.min(PCP_STACK_CHUNK);
+                    if n > 0 {
+                        let start = mag.len - n;
+                        buf[..n].copy_from_slice(&mag.frames[start..mag.len]);
+                        mag.len = start;
+                    }
+                    n
+                });
+                if drained == 0 {
+                    break;
                 }
-                n
-            });
-            if drained > 0 {
                 self.return_pcp_frames_to_buddy(cpu, &buf[..drained], true);
                 total_drained += drained;
             }
@@ -2280,48 +2326,54 @@ impl PcpBuddyPool {
         let mut filled = 0usize;
 
         // Fast path: pop as many pre-zeroed frames as possible from this CPU's
-        // PCP magazine in a single lock hold (zero global atomics per frame).
-        if self.zone_count.load(Ordering::Acquire) > 0 {
-            let mut popped_phys = [0u64; PCP_HIGH_WATERMARK];
-            let max_pop = out.len().min(PCP_HIGH_WATERMARK);
-            let popped = with_irqs_disabled(|| {
-                let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
-                    return 0;
-                };
-                let take = mag.len.min(max_pop);
-                if take == 0 {
-                    return 0;
+        // PCP magazine in chunked lock holds (zero global atomics per frame).
+        if let Some(zone0) = self.zone0_state_snapshot() {
+            let mut popped_phys = [0u64; PCP_STACK_CHUNK];
+            while filled < out.len() {
+                let max_pop = (out.len() - filled).min(PCP_STACK_CHUNK);
+                let popped = with_irqs_disabled(|| {
+                    let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
+                        return 0;
+                    };
+                    let take = mag.len.min(max_pop);
+                    if take == 0 {
+                        return 0;
+                    }
+                    let start = mag.len - take;
+                    popped_phys[..take].copy_from_slice(&mag.frames[start..mag.len]);
+                    mag.len = start;
+                    self.pcp[cpu].cached_count.fetch_sub(take, Ordering::AcqRel);
+                    let prev_hits = self.pcp[cpu].hits.load(Ordering::Relaxed);
+                    self.pcp[cpu]
+                        .hits
+                        .store(prev_hits.wrapping_add(take as u64), Ordering::Relaxed);
+                    take
+                });
+                if popped == 0 {
+                    break;
                 }
-                let start = mag.len - take;
-                popped_phys[..take].copy_from_slice(&mag.frames[start..mag.len]);
-                mag.len = start;
-                self.pcp[cpu].cached_count.fetch_sub(take, Ordering::AcqRel);
-                let prev_hits = self.pcp[cpu].hits.load(Ordering::Relaxed);
-                self.pcp[cpu]
-                    .hits
-                    .store(prev_hits.wrapping_add(take as u64), Ordering::Relaxed);
-                take
-            });
 
-            for &phys in &popped_phys[..popped] {
-                let Ok((slot, _)) = self.state_slot_for_phys(phys) else {
-                    self.mark_poisoned();
-                    return Err(AllocError::MetadataCorrupt);
-                };
-                if slot
-                    .compare_exchange(
-                        PAGE_PCP_CACHED,
-                        PAGE_ALLOC_ORDER0,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_err()
-                {
-                    self.mark_poisoned();
-                    return Err(AllocError::MetadataCorrupt);
+                for &phys in &popped_phys[..popped] {
+                    let Ok((slot, _)) = self.state_slot_for_phys_with_zone0(phys, Some(zone0))
+                    else {
+                        self.mark_poisoned();
+                        return Err(AllocError::MetadataCorrupt);
+                    };
+                    if slot
+                        .compare_exchange(
+                            PAGE_PCP_CACHED,
+                            PAGE_ALLOC_ORDER0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                    {
+                        self.mark_poisoned();
+                        return Err(AllocError::MetadataCorrupt);
+                    }
+                    out[filled] = PhysFrame::containing_address(PhysAddr::new(phys));
+                    filled += 1;
                 }
-                out[filled] = PhysFrame::containing_address(PhysAddr::new(phys));
-                filled += 1;
             }
         }
 
@@ -2449,18 +2501,18 @@ impl PcpBuddyPool {
         if frames.is_empty() || self.poisoned.load(Ordering::Acquire) {
             return;
         }
-        if self.zone_count.load(Ordering::Acquire) == 0 {
+        let Some(zone0) = self.zone0_state_snapshot() else {
             return;
-        }
+        };
 
         let cpu = cpu_id % self.pcp.len();
-        let mut claimed = [0u64; PCP_HIGH_WATERMARK];
+        let mut claimed = [0u64; PCP_STACK_CHUNK];
 
-        for chunk in frames.chunks(PCP_HIGH_WATERMARK) {
+        for chunk in frames.chunks(PCP_STACK_CHUNK) {
             let mut claimed_len = 0usize;
             for &frame in chunk {
                 let addr = frame.start_address().as_u64();
-                let Ok((slot, idx)) = self.state_slot_for_phys(addr) else {
+                let Ok((slot, idx)) = self.state_slot_for_phys_with_zone0(addr, Some(zone0)) else {
                     continue;
                 };
                 if read_refcount(addr, idx) != 0 {
@@ -2962,8 +3014,9 @@ impl PcpBuddyPool {
         if zones.total_free_pages() >= PCP_HIGH_WATERMARK || self.total_cached_pages() == 0 {
             return false;
         }
+        const MAX_CHUNKS_PER_CPU: usize = PCP_HIGH_WATERMARK.div_ceil(PCP_STACK_CHUNK);
         let limit = core::cmp::min(cpu_limit, self.pcp.len());
-        let mut buf = [0u64; PCP_HIGH_WATERMARK];
+        let mut buf = [0u64; PCP_STACK_CHUNK];
         let mut total_drained = 0usize;
         let mut saw_contention = false;
 
@@ -2971,34 +3024,38 @@ impl PcpBuddyPool {
             if self.pcp[cpu].cached_count.load(Ordering::Acquire) == 0 {
                 continue;
             }
-            let drained = with_irqs_disabled(|| {
-                let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
-                    return None;
-                };
-                let n = mag.len;
-                if n > 0 {
-                    buf[..n].copy_from_slice(&mag.frames[..n]);
-                    mag.len = 0;
-                }
-                Some(n)
-            });
-            match drained {
-                None => {
-                    saw_contention = true;
-                }
-                Some(0) => {}
-                Some(n) => {
-                    self.pcp[cpu].cached_count.fetch_sub(n, Ordering::AcqRel);
-                    for &phys in &buf[..n] {
-                        let frame = PhysFrame::containing_address(PhysAddr::new(phys));
-                        if let Err(err) = zones.try_free_pcp_page(frame) {
-                            if err.is_metadata_corruption() {
-                                self.poisoned.store(true, Ordering::Release);
-                            }
-                            kprintln!("[buddy][pcp] fault drain return failed: {:?}", err);
-                        }
+            for _ in 0..MAX_CHUNKS_PER_CPU {
+                let drained = with_irqs_disabled(|| {
+                    let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
+                        return None;
+                    };
+                    let n = mag.len.min(PCP_STACK_CHUNK);
+                    if n > 0 {
+                        let start = mag.len - n;
+                        buf[..n].copy_from_slice(&mag.frames[start..mag.len]);
+                        mag.len = start;
                     }
-                    total_drained += n;
+                    Some(n)
+                });
+                match drained {
+                    None => {
+                        saw_contention = true;
+                        break;
+                    }
+                    Some(0) => break,
+                    Some(n) => {
+                        self.pcp[cpu].cached_count.fetch_sub(n, Ordering::AcqRel);
+                        for &phys in &buf[..n] {
+                            let frame = PhysFrame::containing_address(PhysAddr::new(phys));
+                            if let Err(err) = zones.try_free_pcp_page(frame) {
+                                if err.is_metadata_corruption() {
+                                    self.poisoned.store(true, Ordering::Release);
+                                }
+                                kprintln!("[buddy][pcp] fault drain return failed: {:?}", err);
+                            }
+                        }
+                        total_drained += n;
+                    }
                 }
             }
         }
@@ -4339,11 +4396,13 @@ mod tests {
 
     #[test]
     fn pcp_batch_alloc_and_free_preserves_zeroing_and_conservation() {
-        let pool = make_test_pool(0x5000_0000, 128 * PAGE_SIZE, &[]);
+        const BATCH: usize = PCP_HIGH_WATERMARK + 16;
+        const POOL_PAGES: usize = 512;
+        let pool = make_test_pool(0x5000_0000, POOL_PAGES * PAGE_SIZE, &[]);
         let initial_free = pool.stats().unwrap().free_pages;
-        assert_eq!(initial_free, 128);
+        assert_eq!(initial_free, POOL_PAGES);
 
-        let mut frames = [PhysFrame::containing_address(PhysAddr::new(0)); 80];
+        let mut frames = [PhysFrame::containing_address(PhysAddr::new(0)); BATCH];
         let scrubbed = AtomicUsize::new(0);
         let got = pool
             .try_alloc_order0_batch_with(
@@ -4355,13 +4414,13 @@ mod tests {
                 },
                 false,
             )
-            .expect("batch alloc 80 frames");
-        assert_eq!(got, 80);
-        assert_eq!(scrubbed.load(Ordering::Relaxed), 80);
-        assert_eq!(pool.stats().unwrap().free_pages, initial_free - 80);
+            .expect("batch alloc frames");
+        assert_eq!(got, BATCH);
+        assert_eq!(scrubbed.load(Ordering::Relaxed), BATCH);
+        assert_eq!(pool.stats().unwrap().free_pages, initial_free - BATCH);
 
-        // Batch-free all 80 frames: 64 enter PCP, 16 overflow directly to buddy
-        // as PAGE_FREE_ZEROED. Keep one frame referenced to verify Invariant S1.
+        // Batch-free all frames: PCP_HIGH_WATERMARK enter PCP, remainder overflow
+        // directly to buddy as PAGE_FREE_ZEROED. Keep one frame referenced to verify Invariant S1.
         let ref_frame = frames[10];
         let ref_idx =
             ((ref_frame.start_address().as_u64() - 0x5000_0000) / PAGE_SIZE as u64) as usize;
@@ -4374,13 +4433,13 @@ mod tests {
                 free_scrubs.fetch_add(1, Ordering::Relaxed);
             },
         );
-        assert_eq!(free_scrubs.load(Ordering::Relaxed), 79);
+        assert_eq!(free_scrubs.load(Ordering::Relaxed), BATCH - 1);
         assert_eq!(pool.pcp_stats().cached_pages, PCP_HIGH_WATERMARK);
         assert_eq!(pool.stats().unwrap().free_pages, initial_free - 1);
 
-        // Re-allocating 79 frames hits PCP for 64 + buddy PAGE_FREE_ZEROED for 15:
+        // Re-allocating BATCH-1 frames hits PCP + buddy PAGE_FREE_ZEROED:
         // ZERO redundant scrubs needed!
-        let mut again = [PhysFrame::containing_address(PhysAddr::new(0)); 79];
+        let mut again = [PhysFrame::containing_address(PhysAddr::new(0)); BATCH - 1];
         let second_scrubs = AtomicUsize::new(0);
         let got2 = pool
             .try_alloc_order0_batch_with(
@@ -4392,14 +4451,14 @@ mod tests {
                 },
                 false,
             )
-            .expect("second batch alloc 79 frames");
-        assert_eq!(got2, 79);
+            .expect("second batch alloc frames");
+        assert_eq!(got2, BATCH - 1);
         assert_eq!(
             second_scrubs.load(Ordering::Relaxed),
             0,
             "PCP hits and PCP-drained PAGE_FREE_ZEROED frames must skip redundant scrubs"
         );
-        assert_eq!(pool.stats().unwrap().free_pages, initial_free - 80);
+        assert_eq!(pool.stats().unwrap().free_pages, initial_free - BATCH);
 
         // Free everything cleanly (refcount now 0) and verify full conservation.
         pool.free_order0_batch_with(&again, 0, |_| 0, |_| {});

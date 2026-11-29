@@ -4255,17 +4255,79 @@ pub fn try_charge_fds(cgroup_id: CgroupId, count: u64) -> Result<(), CgroupError
     // zero, remove the node, and strand ancestor charges keyed to its ID.
     let origin = {
         let registry = CGROUP_REGISTRY.read();
-        let node = registry
-            .get(&cgroup_id)
-            .cloned()
-            .ok_or(CgroupError::NotFound)?;
+        let node = registry.get(&cgroup_id).ok_or(CgroupError::NotFound)?;
         if node.deleted.load(Ordering::Acquire) {
             return Err(CgroupError::NotFound);
         }
         // R170-2 FIX: pin at the ORIGIN node first, controller-independent —
         // twin of try_charge_ports' pin (see CgroupStats::fds_pinned).
         node.stats.pin_origin(&node.stats.fds_pinned, count);
-        node
+        if node.depth == 1 {
+            let root = &*ROOT_CGROUP;
+            let node_fds = node.controllers.contains(CgroupControllers::FILES);
+            let root_fds = root.controllers.contains(CgroupControllers::FILES);
+            if !node_fds && !root_fds {
+                return Ok(());
+            }
+            let node_max = if node_fds {
+                node.limits.lock().fds_max
+            } else {
+                None
+            };
+            let root_max = if root_fds {
+                root.limits.lock().fds_max
+            } else {
+                None
+            };
+            let mut node_charged = false;
+            if node_fds {
+                match node.stats.fds_current.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                    |current| {
+                        let new = current.saturating_add(count);
+                        if let Some(max) = node_max {
+                            if new > max {
+                                return None;
+                            }
+                        }
+                        Some(new)
+                    },
+                ) {
+                    Ok(_) => node_charged = true,
+                    Err(_) => {
+                        node.stats.record_fds_max_event();
+                        node.stats.unpin_origin(&node.stats.fds_pinned, count);
+                        return Err(CgroupError::FdsLimitExceeded);
+                    }
+                }
+            }
+            if root_fds {
+                if root
+                    .stats
+                    .fds_current
+                    .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
+                        let new = current.saturating_add(count);
+                        if let Some(max) = root_max {
+                            if new > max {
+                                return None;
+                            }
+                        }
+                        Some(new)
+                    })
+                    .is_err()
+                {
+                    root.stats.record_fds_max_event();
+                    if node_charged {
+                        node.stats.decrement_fds(count);
+                    }
+                    node.stats.unpin_origin(&node.stats.fds_pinned, count);
+                    return Err(CgroupError::FdsLimitExceeded);
+                }
+            }
+            return Ok(());
+        }
+        node.clone()
     };
     // Collect the chain after publication; the pin now keeps the origin
     // registry-resident. Roll it back if the bounded ancestry is invalid.
@@ -4348,8 +4410,28 @@ pub fn uncharge_fds(cgroup_id: CgroupId, count: u64) {
         return;
     }
 
+    let cursor_opt: Option<CgroupArc> = {
+        let registry = CGROUP_REGISTRY.read();
+        if let Some(node) = registry.get(&cgroup_id) {
+            if node.depth == 1 {
+                let root = &*ROOT_CGROUP;
+                node.stats.unpin_origin(&node.stats.fds_pinned, count);
+                if node.controllers.contains(CgroupControllers::FILES) {
+                    node.stats.decrement_fds(count);
+                }
+                if root.controllers.contains(CgroupControllers::FILES) {
+                    root.stats.decrement_fds(count);
+                }
+                return;
+            }
+            Some(node.clone())
+        } else {
+            None
+        }
+    };
+
     let mut depth: u32 = 0;
-    let mut cursor = lookup_cgroup(cgroup_id);
+    let mut cursor = cursor_opt;
     // R170-2 FIX: unpin at the ORIGIN node (controller-independent, symmetric
     // with try_charge_fds' pin; saturating).
     if let Some(o) = &cursor {
@@ -4365,6 +4447,199 @@ pub fn uncharge_fds(cgroup_id: CgroupId, count: u64) {
         depth = depth.saturating_add(1);
         cursor = cgroup.parent();
     }
+}
+
+/// Batched `fork()` cgroup charge for both `FILES` and `MEMORY` controllers in
+/// one `CGROUP_REGISTRY.read()` hold on the dominant `depth == 1` non-root
+/// cgroup path, preserving exact per-controller failure codes (`FdsLimitExceeded`
+/// checked first, then `MemoryLimitExceeded` with exact FD rollback).
+pub fn try_charge_fork_resources(
+    cgroup_id: CgroupId,
+    fd_count: u64,
+    memory_bytes: u64,
+) -> Result<(), CgroupError> {
+    if cgroup_id != 0 && fd_count != 0 && memory_bytes != 0 {
+        let handled = {
+            let registry = CGROUP_REGISTRY.read();
+            let node = registry.get(&cgroup_id).ok_or(CgroupError::NotFound)?;
+            if node.deleted.load(Ordering::Acquire) {
+                return Err(CgroupError::NotFound);
+            }
+            if node.depth == 1 {
+                let root = &*ROOT_CGROUP;
+                let node_fds = node.controllers.contains(CgroupControllers::FILES);
+                let root_fds = root.controllers.contains(CgroupControllers::FILES);
+                let node_mem = node.controllers.contains(CgroupControllers::MEMORY);
+                let root_mem = root.controllers.contains(CgroupControllers::MEMORY);
+
+                let (node_fds_max, node_mem_max, node_mem_high) = if node_fds || node_mem {
+                    let l = node.limits.lock();
+                    (l.fds_max, l.memory_max, l.memory_high)
+                } else {
+                    (None, None, None)
+                };
+                let (root_fds_max, root_mem_max, root_mem_high) = if root_fds || root_mem {
+                    let l = root.limits.lock();
+                    (l.fds_max, l.memory_max, l.memory_high)
+                } else {
+                    (None, None, None)
+                };
+
+                // Phase 1: FDs (mirrors try_charge_fds error precedence).
+                node.stats.pin_origin(&node.stats.fds_pinned, fd_count);
+                let mut node_fds_charged = false;
+                if node_fds {
+                    match node.stats.fds_current.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                        |current| {
+                            let new = current.saturating_add(fd_count);
+                            if let Some(max) = node_fds_max {
+                                if new > max {
+                                    return None;
+                                }
+                            }
+                            Some(new)
+                        },
+                    ) {
+                        Ok(_) => node_fds_charged = true,
+                        Err(_) => {
+                            node.stats.record_fds_max_event();
+                            node.stats.unpin_origin(&node.stats.fds_pinned, fd_count);
+                            return Err(CgroupError::FdsLimitExceeded);
+                        }
+                    }
+                }
+                let mut root_fds_charged = false;
+                if root_fds {
+                    match root.stats.fds_current.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                        |current| {
+                            let new = current.saturating_add(fd_count);
+                            if let Some(max) = root_fds_max {
+                                if new > max {
+                                    return None;
+                                }
+                            }
+                            Some(new)
+                        },
+                    ) {
+                        Ok(_) => root_fds_charged = true,
+                        Err(_) => {
+                            root.stats.record_fds_max_event();
+                            if node_fds_charged {
+                                node.stats.decrement_fds(fd_count);
+                            }
+                            node.stats.unpin_origin(&node.stats.fds_pinned, fd_count);
+                            return Err(CgroupError::FdsLimitExceeded);
+                        }
+                    }
+                }
+
+                // Phase 2: Memory (rollback FDs on failure).
+                node.stats.pin_origin(&node.stats.mem_pinned, memory_bytes);
+                let mut node_mem_charged = false;
+                if node_mem {
+                    match node.stats.memory_current.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                        |current| {
+                            let new = current.saturating_add(memory_bytes);
+                            if let Some(max) = node_mem_max {
+                                if new > max {
+                                    return None;
+                                }
+                            }
+                            Some(new)
+                        },
+                    ) {
+                        Ok(old) => {
+                            if let Some(high) = node_mem_high {
+                                if old.saturating_add(memory_bytes) > high {
+                                    node.stats.record_memory_high();
+                                }
+                            }
+                            node_mem_charged = true;
+                        }
+                        Err(_) => {
+                            node.stats.record_memory_max();
+                            node.stats.unpin_origin_mem(memory_bytes);
+                            if root_fds_charged {
+                                root.stats.decrement_fds(fd_count);
+                            }
+                            if node_fds_charged {
+                                node.stats.decrement_fds(fd_count);
+                            }
+                            node.stats.unpin_origin(&node.stats.fds_pinned, fd_count);
+                            return Err(CgroupError::MemoryLimitExceeded);
+                        }
+                    }
+                }
+                if root_mem {
+                    match root.stats.memory_current.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                        |current| {
+                            let new = current.saturating_add(memory_bytes);
+                            if let Some(max) = root_mem_max {
+                                if new > max {
+                                    return None;
+                                }
+                            }
+                            Some(new)
+                        },
+                    ) {
+                        Ok(old) => {
+                            if let Some(high) = root_mem_high {
+                                if old.saturating_add(memory_bytes) > high {
+                                    root.stats.record_memory_high();
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            root.stats.record_memory_max();
+                            if node_mem_charged {
+                                let _ = node.stats.memory_current.fetch_update(
+                                    Ordering::SeqCst,
+                                    Ordering::Relaxed,
+                                    |current| Some(current.saturating_sub(memory_bytes)),
+                                );
+                            }
+                            node.stats.unpin_origin_mem(memory_bytes);
+                            if root_fds_charged {
+                                root.stats.decrement_fds(fd_count);
+                            }
+                            if node_fds_charged {
+                                node.stats.decrement_fds(fd_count);
+                            }
+                            node.stats.unpin_origin(&node.stats.fds_pinned, fd_count);
+                            return Err(CgroupError::MemoryLimitExceeded);
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if handled {
+            return Ok(());
+        }
+    }
+
+    if fd_count != 0 {
+        try_charge_fds(cgroup_id, fd_count)?;
+    }
+    if memory_bytes != 0 {
+        if let Err(err) = try_charge_memory(cgroup_id, memory_bytes) {
+            if fd_count != 0 {
+                uncharge_fds(cgroup_id, fd_count);
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// Transfers `count` FD charges from one cgroup to another on task migration.

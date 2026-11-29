@@ -953,6 +953,16 @@ impl<K: Ord, V> AdmittedMap<K, V> {
     }
 
     #[inline]
+    pub fn charge_owner_key(&self) -> usize {
+        self.charge.as_ref().map_or(0, HeapCharge::owner_key)
+    }
+
+    #[inline]
+    pub fn clear_retaining_capacity(&mut self) {
+        self.map.clear();
+    }
+
+    #[inline]
     pub fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -1415,6 +1425,16 @@ impl<K: Ord> AdmittedSet<K> {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.map.capacity()
+    }
+
+    #[inline]
+    pub fn charge_owner_key(&self) -> usize {
+        self.map.charge_owner_key()
+    }
+
+    #[inline]
+    pub fn clear_retaining_capacity(&mut self) {
+        self.map.clear_retaining_capacity();
     }
 
     #[inline]

@@ -174,6 +174,17 @@ impl FsContextHandle {
         core::mem::replace(&mut self.inner.lock().state, replacement)
     }
 
+    /// Drop any retained root/cwd inode references and reset `umask` to the
+    /// default `0o022` before parking this handle in the PCB recycle pool.
+    pub fn clear_for_recycle(&self) {
+        let displaced = {
+            let mut shared = self.inner.lock();
+            shared.umask = 0o022;
+            core::mem::replace(&mut shared.state, FsContextState::empty())
+        };
+        drop(displaced);
+    }
+
     /// Copy another handle's bindings into this private handle (fork, and a
     /// clone without CLONE_FS). Source and destination are never held together.
     pub fn copy_from(&self, source: &FsContextHandle) {

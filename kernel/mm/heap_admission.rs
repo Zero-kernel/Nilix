@@ -600,6 +600,11 @@ impl HeapOwner {
         self.total.snapshot()
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.total.snapshot().used_bytes == 0
+    }
+
     fn reserve(&self, class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError> {
         self.total
             .try_charge(bytes)
@@ -696,6 +701,51 @@ pub fn current_host_uid() -> Option<u32> {
     current_owner().and_then(|owner| owner.host_uid())
 }
 
+/// Stable pointer identity of the current task's `HeapOwner` (`0` for boot/IRQ
+/// context), avoiding an `Arc::clone` + `Arc::drop` on fast-path cache checks.
+#[inline]
+pub fn current_owner_key() -> usize {
+    with_owner_slot(|slot| {
+        let guard = slot.lock();
+        let Some(owner) = guard.as_ref() else {
+            return 0;
+        };
+        let cpu = cpu_local::current_cpu();
+        if cpu.in_irq() || cpu.in_soft_progress() {
+            return 0;
+        }
+        Arc::as_ptr(owner) as usize
+    })
+}
+
+/// Single-slot callback invoked once when heap admission hits a global, class,
+/// or per-owner limit so bounded kernel caches (e.g. recycled PCB pools) can
+/// release retained charges before an allocation fails with `ENOMEM`.
+static HEAP_CACHE_RECLAIM_CB: spin::Once<fn() -> usize> = spin::Once::new();
+
+/// Register a non-blocking heap-cache reclaim callback.
+///
+/// The callback MUST use `try_lock()` on its internal pools and MUST NOT acquire
+/// subsystem locks that could already be held across `try_reserve_heap`.
+pub fn register_cache_reclaim_callback(reclaim: fn() -> usize) {
+    HEAP_CACHE_RECLAIM_CB.call_once(|| reclaim);
+}
+
+#[inline]
+fn try_reclaim_heap_caches() -> usize {
+    #[cfg(not(feature = "host_harness"))]
+    {
+        if !x86_64::instructions::interrupts::are_enabled() {
+            return 0;
+        }
+        let cpu = cpu_local::current_cpu();
+        if cpu.in_irq() || cpu.in_soft_progress() {
+            return 0;
+        }
+    }
+    HEAP_CACHE_RECLAIM_CB.get().map_or(0, |reclaim| reclaim())
+}
+
 fn current_owner() -> Option<Arc<HeapOwner>> {
     with_owner_slot(|slot| {
         let owner = slot.lock().clone();
@@ -755,7 +805,22 @@ pub fn try_reserve_owned(
     if !is_published() {
         return Err(HeapAdmissionError::NotPublished);
     }
-    reserve_owned_pair(class, bytes, &owner)?;
+    if let Err(err) = reserve_owned_pair(class, bytes, &owner) {
+        if matches!(
+            err,
+            HeapAdmissionError::GlobalLimit
+                | HeapAdmissionError::ClassLimit
+                | HeapAdmissionError::OwnerLimit
+                | HeapAdmissionError::OwnerClassLimit
+                | HeapAdmissionError::UidLimit
+                | HeapAdmissionError::UidClassLimit
+        ) && try_reclaim_heap_caches() > 0
+        {
+            reserve_owned_pair(class, bytes, &owner)?;
+        } else {
+            return Err(err);
+        }
+    }
     Ok(HeapReservation {
         owner,
         class,
@@ -883,6 +948,13 @@ impl HeapCharge {
 
     pub fn owner(&self) -> Option<Arc<HeapOwner>> {
         self.owner.clone()
+    }
+
+    #[inline]
+    pub fn owner_key(&self) -> usize {
+        self.owner
+            .as_ref()
+            .map_or(0, |owner| Arc::as_ptr(owner) as usize)
     }
 
     /// Prepare transfer of ALL live capacity, including boot-created capacity.
