@@ -48,8 +48,8 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts/gates/stress"))
 import stress_protocol  # noqa: E402
 
-CPU_MODEL_TCG = "qemu64,+smep,+smap,+umip,+rdrand,+rdtscp"
-CPU_MODEL_KVM = "qemu64,+smep,+smap,+umip,+rdrand,+rdtscp,+xsave,+xsaveopt,+avx,+avx2"
+CPU_MODEL = "qemu64,+smep,+smap,+umip,+rdrand,+rdtscp"
+KVM_EXTRA_FEATURES = ",+xsave,+xsaveopt,+avx,+avx2"
 PROMPT = "BB-PROMPT> "
 PID1_EXIT_RE = re.compile(r"^Process 1 terminated with exit code (\d+)\r?$", re.MULTILINE)
 FATAL_RE = re.compile(
@@ -453,9 +453,9 @@ def qemu_cmd(esp: Path, disk: Path, ovmf: Path, cpus: int, mem: str, accel: str)
         "stdio",
     ]
     if accel == "kvm":
-        cmd += ["-accel", "kvm", "-cpu", CPU_MODEL_KVM]
+        cmd += ["-accel", "kvm", "-cpu", CPU_MODEL + KVM_EXTRA_FEATURES]
     else:
-        cmd += ["-cpu", CPU_MODEL_TCG]
+        cmd += ["-cpu", CPU_MODEL]
     return cmd
 
 
