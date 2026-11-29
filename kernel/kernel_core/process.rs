@@ -10926,6 +10926,14 @@ impl SharedCredentials {
         body()
     }
 
+    /// Hosted cross-crate regression seam: mutate credentials directly on a test PCB.
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    pub fn hosted_mutate_credentials(&self, body: impl FnOnce(&mut Credentials)) {
+        let mut guard = self.credentials.write();
+        body(&mut guard);
+        self.publish_mutation();
+    }
+
     pub(crate) fn mutate<T>(
         &self,
         mutation: impl FnOnce(&mut Credentials) -> Result<CredentialMutation<T>, CredentialsError>,

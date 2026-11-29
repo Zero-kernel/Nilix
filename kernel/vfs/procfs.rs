@@ -1135,23 +1135,171 @@ pub(crate) struct ProcPidExeInode {
     _heap_charge: Option<HeapCharge>,
 }
 
+/// Linux `CAP_SYS_PTRACE` capability bit (19).
+const CAP_SYS_PTRACE_BIT: u64 = 1u64 << 19;
+
+fn is_same_or_ancestor_user_ns(
+    candidate: &Arc<kernel_core::UserNamespace>,
+    target: &Arc<kernel_core::UserNamespace>,
+) -> bool {
+    let mut cursor = Some(Arc::clone(target));
+    while let Some(ns) = cursor {
+        if Arc::ptr_eq(&ns, candidate) {
+            return true;
+        }
+        cursor = ns.parent();
+    }
+    false
+}
+
 impl ProcPidExeInode {
+    /// N4: Enforce Linux `PTRACE_MODE_READ_FSCREDS` + `lsm::hook_ptrace(..., READ)`
+    /// atomically bound to the exact `(exe_path, credentials)` snapshot observed
+    /// under the target PCB lock.
+    fn authorize_proc_exe_read(&self) -> Result<Arc<kernel_core::process::ExePathEntry>, FsError> {
+        let target_bound =
+            validate_proc_identity_binding(&self.identity).ok_or(FsError::PermDenied)?;
+        let caller_pid = process::current_pid().ok_or(FsError::PermDenied)?;
+        let caller_arc = {
+            let table = PROCESS_TABLE.lock();
+            table
+                .get(caller_pid)
+                .and_then(|slot| slot.as_ref())
+                .cloned()
+                .ok_or(FsError::PermDenied)?
+        };
+
+        // Snapshot caller identity first (never nest two PCB locks).
+        let (
+            caller_group,
+            caller_user_ns,
+            caller_fsuid,
+            caller_fsgid,
+            caller_has_ptrace_cap,
+            tracer_ctx,
+        ) = {
+            let caller = caller_arc.lock();
+            let creds = caller.try_credentials_read().ok_or(FsError::Again)?;
+            let user_ns = Arc::clone(&caller.user_ns);
+            let fsuid = user_ns.map_uid_from_ns(creds.fsuid);
+            let fsgid = user_ns.map_gid_from_ns(creds.fsgid);
+            let has_ptrace_cap = (creds.cap_effective & CAP_SYS_PTRACE_BIT) != 0;
+            let ctx = lsm::ProcessCtx::new(
+                caller.pid,
+                caller.tgid,
+                creds.uid,
+                creds.gid,
+                creds.euid,
+                creds.egid,
+            );
+            (
+                Arc::clone(&caller.thread_group),
+                user_ns,
+                fsuid,
+                fsgid,
+                has_ptrace_cap,
+                ctx,
+            )
+        };
+
+        // Atomically bind `exe_path` and target credentials under one target PCB lock.
+        let (exe_entry, foreign_check) = {
+            let target = target_bound.lock();
+            if target.generation != self.identity.generation || !proc_task_visible(&target) {
+                return Err(FsError::PermDenied);
+            }
+            let entry = target.exe_path.clone();
+            if Arc::ptr_eq(&target.thread_group, &caller_group) {
+                (entry, None)
+            } else {
+                let creds = target.try_credentials_read().ok_or(FsError::Again)?;
+                let user_ns = Arc::clone(&target.user_ns);
+                let t_uid = user_ns.map_uid_from_ns(creds.uid);
+                let t_euid = user_ns.map_uid_from_ns(creds.euid);
+                let t_suid = user_ns.map_uid_from_ns(creds.suid);
+                let t_gid = user_ns.map_gid_from_ns(creds.gid);
+                let t_egid = user_ns.map_gid_from_ns(creds.egid);
+                let t_sgid = user_ns.map_gid_from_ns(creds.sgid);
+                let target_ctx = lsm::ProcessCtx::new(
+                    target.pid,
+                    target.tgid,
+                    creds.uid,
+                    creds.gid,
+                    creds.euid,
+                    creds.egid,
+                );
+                (
+                    entry,
+                    Some((
+                        user_ns, t_uid, t_euid, t_suid, t_gid, t_egid, t_sgid, target_ctx,
+                    )),
+                )
+            }
+        };
+
+        if let Some((target_user_ns, t_uid, t_euid, t_suid, t_gid, t_egid, t_sgid, target_ctx)) =
+            foreign_check
+        {
+            let ids_match = Arc::ptr_eq(&caller_user_ns, &target_user_ns)
+                && match (
+                    caller_fsuid,
+                    caller_fsgid,
+                    t_uid,
+                    t_euid,
+                    t_suid,
+                    t_gid,
+                    t_egid,
+                    t_sgid,
+                ) {
+                    (
+                        Some(cu),
+                        Some(cg),
+                        Some(tu),
+                        Some(teu),
+                        Some(tsu),
+                        Some(tg),
+                        Some(teg),
+                        Some(tsg),
+                    ) => cu == tu && cu == teu && cu == tsu && cg == tg && cg == teg && cg == tsg,
+                    _ => false,
+                };
+            let cap_ok = caller_has_ptrace_cap
+                && is_same_or_ancestor_user_ns(&caller_user_ns, &target_user_ns);
+            if !ids_match && !cap_ok {
+                return Err(FsError::PermDenied);
+            }
+            lsm::hook_ptrace(&tracer_ctx, &target_ctx, lsm::ptrace_op::READ)
+                .map_err(|_| FsError::PermDenied)?;
+        }
+
+        exe_entry.ok_or(FsError::NotFound)
+    }
+
     /// N4: Resolve `/proc/[pid]/exe` as a magiclink directly to the pinned
-    /// executed file object so rename/replacement/unlink never redirect opens.
-    pub(crate) fn resolve_target(&self) -> Result<crate::path::ResolvedPath, FsError> {
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let entry = process.lock().exe_path.clone().ok_or(FsError::NotFound)?;
+    /// executed file handle so rename/replacement/unlink never redirect opens
+    /// and re-exec through `/proc/self/exe` preserves the original identity.
+    pub(crate) fn resolve_handle(
+        &self,
+    ) -> Result<(Arc<crate::path::ExecFileHandle>, String), FsError> {
+        let entry = self.authorize_proc_exe_read()?;
         let handle_any = entry.file_handle().ok_or(FsError::NotFound)?;
-        let handle = handle_any
-            .as_any()
-            .downcast_ref::<crate::path::ExecFileHandle>()
-            .ok_or(FsError::NotFound)?;
-        Ok(handle.target.clone())
+        let handle = Arc::clone(handle_any)
+            .as_any_arc()
+            .downcast::<crate::path::ExecFileHandle>()
+            .map_err(|_| FsError::NotFound)?;
+        let mut fallback = String::new();
+        let raw = entry.as_str();
+        if !raw.is_empty() {
+            fallback
+                .try_reserve_exact(raw.len())
+                .map_err(|_| FsError::NoMem)?;
+            fallback.push_str(raw);
+        }
+        Ok((handle, fallback))
     }
 
     fn render_link_target(&self) -> Result<String, FsError> {
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let entry = process.lock().exe_path.clone().ok_or(FsError::NotFound)?;
+        let entry = self.authorize_proc_exe_read()?;
         if let Some(handle_any) = entry.file_handle() {
             if let Some(handle) = handle_any
                 .as_any()
@@ -1185,10 +1333,10 @@ impl Inode for ProcPidExeInode {
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
-        let target_len = self
-            .render_link_target()
-            .map(|s| s.len() as u64)
-            .unwrap_or(0);
+        // Linux `/proc/[pid]/exe` reports `st_size == 0` for `lstat(2)`;
+        // computing the dynamic rendered target here would acquire
+        // `topology::read()` while metadata operations may already hold
+        // `topology::write()`.
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
@@ -1197,7 +1345,7 @@ impl Inode for ProcPidExeInode {
             uid,
             gid,
             rdev: 0,
-            size: target_len,
+            size: 0,
             blksize: 4096,
             blocks: 0,
             atime: TimeSpec::now(),
