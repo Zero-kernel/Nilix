@@ -13629,12 +13629,13 @@ impl Ext2Fs {
         plan: JournalMetadataPlan<'_>,
         index: usize,
         post_image: &[u8],
+        preimage_buf: Option<&mut [u8]>,
     ) -> Result<[u8; 32], FsError> {
         if post_image.len() != self.block_size as usize {
             return Err(FsError::Invalid);
         }
         if let Some((plan, index)) = Self::delegated_block_plan(plan, index) {
-            return self.metadata_preimage_hash(plan, index, post_image);
+            return self.metadata_preimage_hash(plan, index, post_image, preimage_buf);
         }
         let freeing = matches!(plan, JournalMetadataPlan::DirectFree(_));
         match plan {
@@ -13720,11 +13721,20 @@ impl Ext2Fs {
                 // stay byte-identical to the recovery-side reversal in
                 // `validate_recovery_grammar` (verified by the 5/6-block
                 // FileCreate round-trip self-test).
-                let mut pre: Vec<u8> = Vec::new();
-                pre.try_reserve_exact(self.block_size as usize)
-                    .map_err(|_| FsError::NoMem)?;
-                pre.resize(self.block_size as usize, 0);
-                pre.copy_from_slice(post_image);
+                let mut fallback_pre: Vec<u8> = Vec::new();
+                let pre: &mut [u8] = match preimage_buf {
+                    Some(buf) if buf.len() == self.block_size as usize => {
+                        buf.copy_from_slice(post_image);
+                        buf
+                    }
+                    _ => {
+                        fallback_pre
+                            .try_reserve_exact(self.block_size as usize)
+                            .map_err(|_| FsError::NoMem)?;
+                        fallback_pre.extend_from_slice(post_image);
+                        &mut fallback_pre
+                    }
+                };
                 match role {
                     FileCreateHomeRole::Bitmap => {
                         let byte = pre.get_mut(plan.bitmap_byte).ok_or(FsError::Invalid)?;
@@ -13770,7 +13780,7 @@ impl Ext2Fs {
                             .fill(0);
                         if role == FileCreateHomeRole::CoalescedInode {
                             Self::replace_inode_in_block(
-                                &mut pre,
+                                pre,
                                 plan.parent_inode_target,
                                 &plan.old_parent_inode,
                             )?;
@@ -13778,7 +13788,7 @@ impl Ext2Fs {
                     }
                     FileCreateHomeRole::ParentInode => {
                         Self::replace_inode_in_block(
-                            &mut pre,
+                            pre,
                             plan.parent_inode_target,
                             &plan.old_parent_inode,
                         )?;
@@ -13809,11 +13819,20 @@ impl Ext2Fs {
                 // post-image, then hash the whole block.  This is the exact
                 // inverse of `write_rename_dirent` and must match the
                 // recovery-side reversal in `validate_recovery_rename`.
-                let mut pre: Vec<u8> = Vec::new();
-                pre.try_reserve_exact(self.block_size as usize)
-                    .map_err(|_| FsError::NoMem)?;
-                pre.resize(self.block_size as usize, 0);
-                pre.copy_from_slice(post_image);
+                let mut fallback_pre: Vec<u8> = Vec::new();
+                let pre: &mut [u8] = match preimage_buf {
+                    Some(buf) if buf.len() == self.block_size as usize => {
+                        buf.copy_from_slice(post_image);
+                        buf
+                    }
+                    _ => {
+                        fallback_pre
+                            .try_reserve_exact(self.block_size as usize)
+                            .map_err(|_| FsError::NoMem)?;
+                        fallback_pre.extend_from_slice(post_image);
+                        &mut fallback_pre
+                    }
+                };
                 match index {
                     0 => {
                         // Dir data: restore the old name at dir_off and zero the
@@ -13842,7 +13861,7 @@ impl Ext2Fs {
                     }
                     1 => {
                         Self::replace_inode_in_block(
-                            &mut pre,
+                            pre,
                             plan.parent_target,
                             &plan.old_parent_inode,
                         )?;
@@ -14588,7 +14607,13 @@ impl Ext2Fs {
                 })?;
             escaped[index] = read_be_u32(scratch.block(), 0).ok() == Some(JBD2_MAGIC);
             preimage_hashes[index] = self
-                .metadata_preimage_hash(plan, index, scratch.block())
+                .metadata_preimage_hash(
+                    plan,
+                    index,
+                    scratch.block(),
+                    (journal.checkpoint_buf.len() >= block_len)
+                        .then(|| &mut journal.checkpoint_buf[..block_len]),
+                )
                 .map_err(|error| JournalTxFailure {
                     error,
                     committed: false,
@@ -16287,9 +16312,14 @@ impl Ext2Fs {
             return Err(FsError::NoSpace);
         }
         // The legacy recovery grammar requires this name to be absent across
-        // the entire parent. Revalidate under the same lock as publication,
-        // including callers that enter the filesystem without a VFS lookup.
-        fs.require_absent_name(&committed_parent, name, &mut scratch)?;
+        // the entire parent. For single-block directories (`last_block_idx == 0`
+        // and `dir_size == block_size`), verify name absence and locate the
+        // tail entry in one block read; multi-block directories validate all
+        // blocks via `require_absent_name`.
+        let single_block_dir = last_block_idx == 0 && dir_size == block_size;
+        if !single_block_dir {
+            fs.require_absent_name(&committed_parent, name, &mut scratch)?;
+        }
         let dir_block_home = match fs.map_file_block_with_scratch(
             &committed_parent,
             last_block_idx,
@@ -16298,6 +16328,10 @@ impl Ext2Fs {
             Some(phys) => phys,
             None => return Err(FsError::NotSupported),
         };
+        let sb_inodes_count = fs.superblock.read().inodes_count;
+        if single_block_dir && fs.is_structural_metadata_block(dir_block_home)? {
+            return Err(FsError::Invalid);
+        }
         fs.read_block(dir_block_home, scratch.block_mut())?;
         let dir_block = scratch.block();
         let head_size = size_of::<Ext2DirEntryHead>();
@@ -16305,6 +16339,7 @@ impl Ext2Fs {
         let mut last_off = 0usize;
         let mut last_rec_len = 0u16;
         let mut last_name_len = 0u8;
+        let mut found_existing = false;
         while off
             .checked_add(head_size)
             .map_or(false, |end| end <= block_size_us)
@@ -16314,18 +16349,44 @@ impl Ext2Fs {
             let rec_len = usize::from(head.rec_len);
             // ext2 requires rec_len to be 4-aligned; reject a corrupt block up
             // front so the carved entry stays 4-aligned.
+            let Some(entry_end) = off.checked_add(rec_len) else {
+                return Err(FsError::Invalid);
+            };
+            let Some(name_end) = off.checked_add(head_size + usize::from(head.name_len)) else {
+                return Err(FsError::Invalid);
+            };
             if rec_len < head_size
                 || rec_len % 4 != 0
-                || off
-                    .checked_add(rec_len)
-                    .map_or(true, |end| end > block_size_us)
+                || entry_end > block_size_us
+                || name_end > entry_end
+                || (single_block_dir && head.inode > sb_inodes_count)
             {
                 return Err(FsError::Invalid);
+            }
+            if single_block_dir
+                && head.inode != 0
+                && &dir_block[off + head_size..name_end] == name.as_bytes()
+            {
+                // Continue validating the full directory block so duplicate
+                // matching entries or trailing corruption still report
+                // `FsError::Invalid` (matching `walk_namespace_directory`).
+                if found_existing {
+                    return Err(FsError::Invalid);
+                }
+                found_existing = true;
             }
             last_off = off;
             last_rec_len = head.rec_len;
             last_name_len = head.name_len;
-            off = off.checked_add(rec_len).ok_or(FsError::Invalid)?;
+            off = entry_end;
+        }
+        if single_block_dir {
+            if off != block_size_us {
+                return Err(FsError::Invalid);
+            }
+            if found_existing {
+                return Err(FsError::Exists);
+            }
         }
         // The last entry must extend to the end of the block (Carve Case A).
         if last_off
@@ -16368,7 +16429,6 @@ impl Ext2Fs {
             return Err(FsError::Invalid);
         }
         let first_ino = fs.superblock.read().first_ino;
-        let sb_inodes_count = fs.superblock.read().inodes_count;
         fs.read_block(bitmap_block, scratch.block_mut())?;
         let bitmap = scratch.block();
         let mut new_ino = 0u32;

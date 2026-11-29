@@ -694,13 +694,17 @@ impl CapTable {
     ) -> Result<CapTableInner, ()> {
         interrupts::without_interrupts(|| {
             let inner = self.inner.lock();
-            let capacity = inner.slots.len().min(MAX_CAP_SLOTS);
-            let has_inheritable = inner.slots[..capacity].iter().any(|slot_opt| {
+            let scan_len = inner.slots.len().min(MAX_CAP_SLOTS);
+            // Shrink cloned table to the highest inheritable slot index + 1 so
+            // processes with only a few live descriptors allocate a tiny slab
+            // instead of a 64-slot (~3-4 KiB) buddy page on every fork.
+            // Exact slot indices (CapId values) and INV-CAP-FREELIST-CAP
+            // (`free.capacity() >= slots.len()`) are strictly preserved.
+            let Some(last_inheritable) = inner.slots[..scan_len].iter().rposition(|slot_opt| {
                 slot_opt
                     .as_ref()
                     .is_some_and(|s| s.entry.inherits_on_fork())
-            });
-            if !has_inheritable {
+            }) else {
                 return Ok(CapTableInner {
                     slots: Vec::new(),
                     free: Vec::new(),
@@ -709,7 +713,8 @@ impl CapTable {
                     next_generation: inner.next_generation,
                     reserved_allocations: 0,
                 });
-            }
+            };
+            let capacity = last_inheritable + 1;
 
             let mut slots_prepared =
                 prepare_cap_vec::<Option<CapSlot>>(capacity).map_err(|_| ())?;

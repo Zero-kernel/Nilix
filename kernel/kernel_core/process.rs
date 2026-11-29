@@ -4319,7 +4319,11 @@ impl Process {
         let sigactions = crate::signal::SignalTable::try_new_arc()
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
         let fs = Arc::try_new(crate::fs_context::FsContextHandle::new(
-            crate::fs_context::FsContextState::default(),
+            if prealloc_cap_slots {
+                crate::fs_context::FsContextState::default()
+            } else {
+                crate::fs_context::FsContextState::empty()
+            },
             0o022,
         ))
         .map_err(|_| ProcessCreateError::OutOfMemory)?;
