@@ -18,6 +18,9 @@ klog = { path = "../klog" }
 # Aliased to avoid shadowing the existing `pub mod crypto` FIPS API submodule.
 kernel_crypto = { package = "crypto", path = "../crypto" }
 
+[target.'cfg(target_os = "none")'.dependencies]
+cpu_local = { path = "../cpu_local" }
+
 [features]
 default = []
 # Enable detailed audit logging (more verbose)

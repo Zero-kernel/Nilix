@@ -40,7 +40,7 @@ pub const MAX_LARGE_BUDDY_ORDER: usize = 10;
 pub const MAX_LARGE_BUDDY_PAGES: usize = 1 << MAX_LARGE_BUDDY_ORDER;
 
 /// Number of slab size classes (all 4 KiB single-page slabs).
-pub const SLAB_CLASS_COUNT: usize = 14;
+pub const SLAB_CLASS_COUNT: usize = 15;
 
 /// Hysteresis limit of empty slabs retained per size class before returning
 /// pages directly to the buddy allocator.
@@ -88,9 +88,11 @@ impl SlabClassSpec {
     }
 }
 
-/// Ordered table of 4 KiB slab size classes (`16 B` .. `2016 B`).
-/// Intermediate classes (`48, 96, 192, 384, 768, 1344, 2016`) keep internal
-/// fragmentation low (<= 33% up to 1 KiB, 2–3 objects/page up to 2016 B).
+/// Ordered table of 4 KiB slab size classes (`16 B` .. `4032 B`).
+/// Intermediate classes (`48, 96, 192, 384, 768, 1344, 2016, 4032`) keep internal
+/// fragmentation low while allowing 2-4 KiB hot objects (such as `SignalTable`
+/// and `OwnerCpuMutex<Process>`) to reuse cached 4 KiB slabs without hitting
+/// the buddy allocator and full-page zeroing on every fork/reap cycle.
 /// Keeping every slab strictly 1 page (4 KiB) guarantees `ptr & !0xFFF`
 /// locates the [`SlabPageHeader`] in O(1) regardless of buddy zone base
 /// parity; larger or higher-aligned allocations route directly to buddy pages.
@@ -109,6 +111,7 @@ pub const SLAB_CLASSES: [SlabClassSpec; SLAB_CLASS_COUNT] = [
     SlabClassSpec::new(1024, 1024, 1),
     SlabClassSpec::new(1344, 64, 1),
     SlabClassSpec::new(2016, 32, 1),
+    SlabClassSpec::new(4032, 64, 1),
 ];
 
 /// Exact 64-byte intrusive slab page header placed at offset 0 of every slab.
@@ -476,16 +479,16 @@ unsafe fn alloc_slot_from_page(header: *mut SlabPageHeader) -> NonNull<u8> {
 }
 
 #[inline]
-fn with_bin_lock<R>(bin: &Mutex<SlabBin>, f: impl FnOnce(&mut SlabBin) -> R) -> R {
+fn with_bin_lock<R>(bin: &AlignedSlabBin, f: impl FnOnce(&mut SlabBin) -> R) -> R {
     #[cfg(feature = "host_harness")]
     {
-        let mut guard = bin.lock();
+        let mut guard = bin.0.lock();
         f(&mut guard)
     }
     #[cfg(not(feature = "host_harness"))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
-            let mut guard = bin.lock();
+            let mut guard = bin.0.lock();
             f(&mut guard)
         })
     }
@@ -504,6 +507,17 @@ pub struct SlabStats {
     pub class_pages: [usize; SLAB_CLASS_COUNT],
 }
 
+/// Cache-line-isolated per-size-class bin to prevent cross-class false sharing
+/// across CPUs during concurrent slab alloc/dealloc (e.g. fork/reap/fd churn).
+#[repr(align(64))]
+struct AlignedSlabBin(Mutex<SlabBin>);
+
+impl AlignedSlabBin {
+    const fn new() -> Self {
+        Self(Mutex::new(SlabBin::new()))
+    }
+}
+
 /// Buddy-backed slab + large-page allocator parameterized over [`PageBackend`].
 pub struct SlabHeap<B: PageBackend> {
     backend: B,
@@ -513,7 +527,7 @@ pub struct SlabHeap<B: PageBackend> {
     large_live_bytes: AtomicUsize,
     backing_pages: AtomicUsize,
     reclaimed_pages: AtomicUsize,
-    bins: [Mutex<SlabBin>; SLAB_CLASS_COUNT],
+    bins: [AlignedSlabBin; SLAB_CLASS_COUNT],
 }
 
 impl<B: PageBackend> SlabHeap<B> {
@@ -526,7 +540,7 @@ impl<B: PageBackend> SlabHeap<B> {
             large_live_bytes: AtomicUsize::new(0),
             backing_pages: AtomicUsize::new(0),
             reclaimed_pages: AtomicUsize::new(0),
-            bins: [const { Mutex::new(SlabBin::new()) }; SLAB_CLASS_COUNT],
+            bins: [const { AlignedSlabBin::new() }; SLAB_CLASS_COUNT],
         }
     }
 

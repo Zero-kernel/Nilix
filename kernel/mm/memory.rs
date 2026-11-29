@@ -301,7 +301,9 @@ unsafe impl GlobalAlloc for InstrumentedKernelHeap {
             match crate::slab::alloc(layout, early_used) {
                 Some(ptr) => {
                     let used = early_used.saturating_add(crate::slab::live_bytes());
-                    HEAP_PEAK_USED_BYTES.fetch_max(used, Ordering::Relaxed);
+                    if used > HEAP_PEAK_USED_BYTES.load(Ordering::Relaxed) {
+                        HEAP_PEAK_USED_BYTES.fetch_max(used, Ordering::Relaxed);
+                    }
                     ptr.as_ptr()
                 }
                 None => core::ptr::null_mut(),

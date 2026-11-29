@@ -69,6 +69,18 @@ impl Default for FsContextState {
 }
 
 impl FsContextState {
+    /// Unbound empty state for child-PCB placeholders that unconditionally
+    /// inherit or replace their filesystem bindings before publication,
+    /// avoiding two redundant `INITIAL_DIRECTORY` Arc refcount bounces per fork.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            root: None,
+            cwd: None,
+            generation: 0,
+        }
+    }
+
     /// Compare the exact snapshot used to authorize a root/cwd publication.
     pub fn matches(&self, previous: &Self) -> bool {
         fn same(
