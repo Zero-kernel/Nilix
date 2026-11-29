@@ -315,6 +315,14 @@ def inspect_elf_link_mode(binary: Path) -> tuple[str | None, list[str]]:
     return interp, needed
 
 
+def debugfs_quote(value: str | Path) -> str:
+    text = str(value)
+    if "\n" in text or "\r" in text or "\0" in text:
+        raise RuntimeError(f"unsupported control character in debugfs path: {text!r}")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def verify_guest_elf_link_modes(disk_path: Path, scratch_dir: Path) -> None:
     dyn_out = scratch_dir / "guest_hello_persist.elf"
     static_out = scratch_dir / "guest_hello_static_persist.elf"
@@ -324,7 +332,12 @@ def verify_guest_elf_link_modes(disk_path: Path, scratch_dir: Path) -> None:
             ("/test/hello_static_persist", static_out),
         ):
             res = subprocess.run(
-                ["debugfs", "-R", f"dump {img_path} {host_out}", str(disk_path)],
+                [
+                    "debugfs",
+                    "-R",
+                    f"dump {debugfs_quote(img_path)} {debugfs_quote(host_out)}",
+                    str(disk_path),
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -448,24 +461,24 @@ def build_disk_image(
                     continue
                 cur += "/" + part
                 if cur not in dirs_created:
-                    cmds.append(f"mkdir {cur}")
+                    cmds.append(f"mkdir {debugfs_quote(cur)}")
                     dirs_created.add(cur)
 
         ensure_dir("/test/bin")
         ensure_dir("/test/lib/tcc/include")
         ensure_dir("/test/include")
 
-        cmds.append(f"write {busybox_bin} /test/bin/busybox")
+        cmds.append(f"write {debugfs_quote(busybox_bin)} /test/bin/busybox")
         cmds.append("set_inode_field /test/bin/busybox mode 0100755")
-        cmds.append(f"write {tcc_bin} /test/bin/tcc")
+        cmds.append(f"write {debugfs_quote(tcc_bin)} /test/bin/tcc")
         cmds.append("set_inode_field /test/bin/tcc mode 0100755")
-        cmds.append(f"write {gate_script} /test/gate_script.sh")
+        cmds.append(f"write {debugfs_quote(gate_script)} /test/gate_script.sh")
         cmds.append("set_inode_field /test/gate_script.sh mode 0100755")
-        cmds.append(f"write {persist_script} /test/verify_persist.sh")
+        cmds.append(f"write {debugfs_quote(persist_script)} /test/verify_persist.sh")
         cmds.append("set_inode_field /test/verify_persist.sh mode 0100755")
 
         # musl dynamic linker + libc.so + CRT + static archives
-        cmds.append(f"write {ld_musl} /test/lib/ld-musl-x86_64.so.1")
+        cmds.append(f"write {debugfs_quote(ld_musl)} /test/lib/ld-musl-x86_64.so.1")
         cmds.append("set_inode_field /test/lib/ld-musl-x86_64.so.1 mode 0100755")
         cmds.append("symlink /test/lib/libc.so ld-musl-x86_64.so.1")
 
@@ -490,14 +503,14 @@ def build_disk_image(
             src = musl_lib_dir / fname
             if src.is_file():
                 dst = f"/test/lib/{fname}"
-                cmds.append(f"write {src.resolve()} {dst}")
-                cmds.append(f"set_inode_field {dst} mode 0100644")
+                cmds.append(f"write {debugfs_quote(src.resolve())} {debugfs_quote(dst)}")
+                cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100644")
                 staged_libs += 1
 
         # TinyCC runtime lib & internal headers
-        cmds.append(f"write {libtcc1_a} /test/lib/libtcc1.a")
+        cmds.append(f"write {debugfs_quote(libtcc1_a)} /test/lib/libtcc1.a")
         cmds.append("set_inode_field /test/lib/libtcc1.a mode 0100644")
-        cmds.append(f"write {libtcc1_a} /test/lib/tcc/libtcc1.a")
+        cmds.append(f"write {debugfs_quote(libtcc1_a)} /test/lib/tcc/libtcc1.a")
         cmds.append("set_inode_field /test/lib/tcc/libtcc1.a mode 0100644")
 
         tcc_headers = 0
@@ -507,8 +520,8 @@ def build_disk_image(
             rel = src.relative_to(tcc_include_dir).as_posix()
             dst = f"/test/lib/tcc/include/{rel}"
             ensure_dir(str(Path(dst).parent))
-            cmds.append(f"write {src.resolve()} {dst}")
-            cmds.append(f"set_inode_field {dst} mode 0100644")
+            cmds.append(f"write {debugfs_quote(src.resolve())} {debugfs_quote(dst)}")
+            cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100644")
             tcc_headers += 1
 
         # musl system headers
@@ -518,14 +531,14 @@ def build_disk_image(
                 rel = src.relative_to(musl_include_dir).as_posix()
                 dst = f"/test/include/{rel}"
                 ensure_dir(str(Path(dst).parent))
-                cmds.append(f"symlink {dst} {os.readlink(src)}")
+                cmds.append(f"symlink {debugfs_quote(dst)} {debugfs_quote(os.readlink(src))}")
                 musl_headers += 1
             elif src.is_file():
                 rel = src.relative_to(musl_include_dir).as_posix()
                 dst = f"/test/include/{rel}"
                 ensure_dir(str(Path(dst).parent))
-                cmds.append(f"write {src.resolve()} {dst}")
-                cmds.append(f"set_inode_field {dst} mode 0100644")
+                cmds.append(f"write {debugfs_quote(src.resolve())} {debugfs_quote(dst)}")
+                cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100644")
                 musl_headers += 1
 
         cmd_file = td_path / "debugfs.cmds"

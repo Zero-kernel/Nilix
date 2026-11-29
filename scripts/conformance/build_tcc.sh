@@ -36,7 +36,12 @@ BUILD_SIG="$(printf '%s\n' \
 STAMP="$BUILD_DIR/.built-$BUILD_SIG"
 
 if [ -x "$BIN_OUT" ] && [ -f "$LIB_OUT" ] && [ -d "$INC_OUT" ] && [ -f "$STAMP" ]; then
-    echo "TCC-BUILD CACHED bin=$BIN_OUT size=$(stat -c '%s' "$BIN_OUT")"
+    sz="$(stat -c '%s' "$BIN_OUT")"
+    if [ "$sz" -gt "$MAX_EXEC_BYTES" ]; then
+        echo "TCC-BUILD ERROR: $BIN_OUT size $sz exceeds ceiling $MAX_EXEC_BYTES" >&2
+        exit 1
+    fi
+    echo "TCC-BUILD CACHED bin=$BIN_OUT size=$sz"
     exit 0
 fi
 

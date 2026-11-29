@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shlex
 import tempfile
 import unittest
 from unittest import mock
@@ -58,14 +59,17 @@ class TccGateEvalTests(unittest.TestCase):
                 gate.check_host_tools()
 
     def test_verify_guest_elf_link_modes_rejects_wrong_link_modes(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix="Nilix tests ") as td:
             td_path = Path(td)
             disk = td_path / "disk.img"
             disk.write_bytes(b"")
 
             def fake_debugfs(cmd, **_kwargs):
-                # cmd = ["debugfs", "-R", "dump /test/... <host_out>", str(disk)]
-                out_path = Path(cmd[2].split()[-1])
+                # cmd = ["debugfs", "-R", 'dump "/test/..." "<host_out>"', str(disk)]
+                tokens = shlex.split(cmd[2])
+                self.assertEqual(len(tokens), 3)
+                self.assertEqual(tokens[0], "dump")
+                out_path = Path(tokens[2])
                 out_path.write_bytes(b"\x7fELF")
                 return mock.Mock(returncode=0, stderr="")
 
@@ -89,6 +93,11 @@ class TccGateEvalTests(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(RuntimeError, "static hello must have no PT_INTERP"):
                         gate.verify_guest_elf_link_modes(disk, td_path)
+
+    def test_debugfs_quote_handles_whitespace_and_rejects_newlines(self) -> None:
+        self.assertEqual(gate.debugfs_quote("/tmp/Nilix tests/a b"), '"/tmp/Nilix tests/a b"')
+        with self.assertRaises(RuntimeError):
+            gate.debugfs_quote("/tmp/bad\npath")
 
 
 if __name__ == "__main__":
