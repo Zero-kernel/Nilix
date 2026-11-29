@@ -671,15 +671,118 @@ impl CapTable {
         })
     }
 
+    /// Clear all capability entries in a uniquely owned table before parking its
+    /// owning `Process` PCB in the recycle pool.
+    ///
+    /// Drops any lingering `CapSlot` entries outside the table spinlock, resets
+    /// `next_generation` and `reserved_allocations`, and retains small backing
+    /// vectors (`capacity <= max_retain_slots`) whose charges belong to
+    /// `expected_owner_key` so subsequent `fork()` calls by the same parent
+    /// reuse them with zero `HeapClass::Capability` reservations or slab locks.
+    pub fn clear_for_recycle(&self, expected_owner_key: usize, max_retain_slots: usize) {
+        let (displaced_slots, displaced_backing) = interrupts::without_interrupts(|| {
+            let mut inner = self.inner.lock();
+            inner.next_generation = 1;
+            inner.reserved_allocations = 0;
+
+            let can_retain = expected_owner_key != 0
+                && !inner.slots.is_empty()
+                && inner.slots.capacity() <= max_retain_slots
+                && inner.free.capacity() <= max_retain_slots
+                && inner
+                    .slots_charge
+                    .as_ref()
+                    .is_some_and(|c| c.owner_key() == expected_owner_key)
+                && inner
+                    .free_charge
+                    .as_ref()
+                    .is_some_and(|c| c.owner_key() == expected_owner_key);
+
+            if can_retain {
+                let mut had_any = false;
+                for slot in inner.slots.iter() {
+                    if slot.is_some() {
+                        had_any = true;
+                        break;
+                    }
+                }
+                if !had_any {
+                    inner.slots.clear();
+                    inner.free.clear();
+                    return (Vec::new(), None);
+                }
+                // Move occupied slots out so CapObject destructors never run under lock.
+                let old_slots = core::mem::take(&mut inner.slots);
+                let old_free = core::mem::take(&mut inner.free);
+                let old_sc = inner.slots_charge.take();
+                let old_fc = inner.free_charge.take();
+                return (old_slots, Some((old_free, old_sc, old_fc)));
+            }
+
+            let old_slots = core::mem::take(&mut inner.slots);
+            let old_free = core::mem::take(&mut inner.free);
+            let old_sc = inner.slots_charge.take();
+            let old_fc = inner.free_charge.take();
+            (old_slots, Some((old_free, old_sc, old_fc)))
+        });
+        drop(displaced_slots);
+        if let Some((old_free, old_sc, old_fc)) = displaced_backing {
+            drop(old_free);
+            drop(old_sc);
+            drop(old_fc);
+        }
+    }
+
     /// Populate an already-allocated unpublished empty child `CapTable` directly
-    /// for `fork()`, avoiding a second `Arc<CapTable>` allocation/charge cycle
-    /// and skipping all vector allocations when no capability is inheritable.
+    /// for `fork()`, avoiding a second `Arc<CapTable>` allocation/charge cycle,
+    /// reusing pre-retained recycled vector backing when it fits, and skipping
+    /// all vector allocations when no capability is inheritable.
     pub fn try_clone_into_empty_for_fork(
         &self,
         target: &CapTable,
         reconciled_refcounts: Option<&[(CapId, usize)]>,
     ) -> Result<(), ()> {
-        let new_inner = self.build_cloned_inner_for_fork(reconciled_refcounts)?;
+        // Detach any pre-retained empty backing from a recycled target before
+        // locking `self.inner` (never nest two CapTable locks).
+        let spare = interrupts::without_interrupts(|| {
+            let mut dst = target.inner.lock();
+            if dst.slots.is_empty()
+                && dst.free.is_empty()
+                && dst.reserved_allocations == 0
+                && dst.slots.capacity() > 0
+                && dst.free.capacity() > 0
+                && dst.slots_charge.is_some()
+                && dst.free_charge.is_some()
+            {
+                Some((
+                    core::mem::take(&mut dst.slots),
+                    core::mem::take(&mut dst.free),
+                    dst.slots_charge.take(),
+                    dst.free_charge.take(),
+                ))
+            } else {
+                None
+            }
+        });
+        let (new_inner, leftover_spare) =
+            match self.build_cloned_inner_for_fork_with_spare(reconciled_refcounts, spare) {
+                Ok(ok) => ok,
+                Err((err, returned_spare)) => {
+                    if let Some((s, f, sc, fc)) = returned_spare {
+                        drop(s);
+                        drop(f);
+                        drop(sc);
+                        drop(fc);
+                    }
+                    return Err(err);
+                }
+            };
+        if let Some((s, f, sc, fc)) = leftover_spare {
+            drop(s);
+            drop(f);
+            drop(sc);
+            drop(fc);
+        }
         let old_inner = interrupts::without_interrupts(|| {
             let mut dst = target.inner.lock();
             core::mem::replace(&mut *dst, new_inner)
@@ -692,6 +795,41 @@ impl CapTable {
         &self,
         reconciled_refcounts: Option<&[(CapId, usize)]>,
     ) -> Result<CapTableInner, ()> {
+        self.build_cloned_inner_for_fork_with_spare(reconciled_refcounts, None)
+            .map(|(inner, _)| inner)
+            .map_err(|(err, _)| err)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_cloned_inner_for_fork_with_spare(
+        &self,
+        reconciled_refcounts: Option<&[(CapId, usize)]>,
+        mut spare: Option<(
+            Vec<Option<CapSlot>>,
+            Vec<u16>,
+            Option<HeapCharge>,
+            Option<HeapCharge>,
+        )>,
+    ) -> Result<
+        (
+            CapTableInner,
+            Option<(
+                Vec<Option<CapSlot>>,
+                Vec<u16>,
+                Option<HeapCharge>,
+                Option<HeapCharge>,
+            )>,
+        ),
+        (
+            (),
+            Option<(
+                Vec<Option<CapSlot>>,
+                Vec<u16>,
+                Option<HeapCharge>,
+                Option<HeapCharge>,
+            )>,
+        ),
+    > {
         interrupts::without_interrupts(|| {
             let inner = self.inner.lock();
             let scan_len = inner.slots.len().min(MAX_CAP_SLOTS);
@@ -705,31 +843,66 @@ impl CapTable {
                     .as_ref()
                     .is_some_and(|s| s.entry.inherits_on_fork())
             }) else {
-                return Ok(CapTableInner {
-                    slots: Vec::new(),
-                    free: Vec::new(),
-                    slots_charge: None,
-                    free_charge: None,
-                    next_generation: inner.next_generation,
-                    reserved_allocations: 0,
-                });
+                return Ok((
+                    CapTableInner {
+                        slots: Vec::new(),
+                        free: Vec::new(),
+                        slots_charge: None,
+                        free_charge: None,
+                        next_generation: inner.next_generation,
+                        reserved_allocations: 0,
+                    },
+                    spare,
+                ));
             };
             let capacity = last_inheritable + 1;
 
-            let mut slots_prepared =
-                prepare_cap_vec::<Option<CapSlot>>(capacity).map_err(|_| ())?;
-            for _ in 0..capacity {
-                slots_prepared.values.push(None);
-            }
-            let free_prepared = prepare_cap_vec::<u16>(capacity).map_err(|_| ())?;
+            let reuse_fits = spare
+                .as_ref()
+                .is_some_and(|(s, f, _, _)| s.capacity() >= capacity && f.capacity() >= capacity);
 
-            let mut new_inner = CapTableInner {
-                slots: slots_prepared.values,
-                free: free_prepared.values,
-                slots_charge: Some(slots_prepared.reservation.commit().map_err(|_| ())?),
-                free_charge: Some(free_prepared.reservation.commit().map_err(|_| ())?),
-                next_generation: inner.next_generation,
-                reserved_allocations: 0,
+            let mut new_inner = if reuse_fits {
+                let (mut slots, free, slots_charge, free_charge) = spare.take().unwrap();
+                slots.resize_with(capacity, || None);
+                CapTableInner {
+                    slots,
+                    free,
+                    slots_charge,
+                    free_charge,
+                    next_generation: inner.next_generation,
+                    reserved_allocations: 0,
+                }
+            } else {
+                let mut slots_prepared = match prepare_cap_vec::<Option<CapSlot>>(capacity) {
+                    Ok(p) => p,
+                    Err(_) => return Err(((), spare)),
+                };
+                for _ in 0..capacity {
+                    slots_prepared.values.push(None);
+                }
+                let free_prepared = match prepare_cap_vec::<u16>(capacity) {
+                    Ok(p) => p,
+                    Err(_) => return Err(((), spare)),
+                };
+                let slots_charge = match slots_prepared.reservation.commit() {
+                    Ok(c) => c,
+                    Err(_) => return Err(((), spare)),
+                };
+                let free_charge = match free_prepared.reservation.commit() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        drop(slots_charge);
+                        return Err(((), spare));
+                    }
+                };
+                CapTableInner {
+                    slots: slots_prepared.values,
+                    free: free_prepared.values,
+                    slots_charge: Some(slots_charge),
+                    free_charge: Some(free_charge),
+                    next_generation: inner.next_generation,
+                    reserved_allocations: 0,
+                }
             };
 
             for (idx, slot_opt) in inner.slots[..capacity].iter().enumerate() {
@@ -750,7 +923,7 @@ impl CapTable {
                 new_inner.reclaim_if_unused();
             }
 
-            Ok(new_inner)
+            Ok((new_inner, spare))
         })
     }
 

@@ -898,6 +898,18 @@ impl SignalTable {
         self.note_mutation();
     }
 
+    /// Reset a uniquely owned table back to clean default dispositions before
+    /// parking its `Process` PCB in the recycle pool. Untouched default tables
+    /// (`!mutated`) return immediately with zero locking and zero writes.
+    pub fn reset_for_recycle(&self) {
+        if !self.was_mutated() {
+            return;
+        }
+        *self.lock() = [SigAction::default_action(); NSIG];
+        self.generation.store(0, Ordering::Release);
+        self.mutated.store(false, Ordering::Release);
+    }
+
     #[inline]
     pub fn note_mutation(&self) {
         // Release ordering pairs with `was_mutated()` Acquire in `copy_from`.

@@ -192,8 +192,19 @@ impl ProcessArcAllocator {
         };
 
         let mut table = PROCESS_ARC_CHARGES.lock();
-        let slot = table.install(generation, charge)?;
-        Ok(Self { slot, generation })
+        match table.install(generation, charge) {
+            Ok(slot) => Ok(Self { slot, generation }),
+            Err(returned_charge) => {
+                drop(table);
+                if drain_all_recycled_pcbs() > 0 {
+                    let mut table = PROCESS_ARC_CHARGES.lock();
+                    let slot = table.install(generation, returned_charge)?;
+                    Ok(Self { slot, generation })
+                } else {
+                    Err(returned_charge)
+                }
+            }
+        }
     }
 
     fn take_charge(self) -> HeapCharge {
@@ -937,60 +948,174 @@ impl core::fmt::Debug for dyn FileOps {
 /// Detached, admitted backing for one concrete file-operations value.
 ///
 /// RF180-37: the allocation and its lifetime charge are acquired before the
+const INLINE_FD_WORDS: usize = 5;
+const INLINE_FD_SIZE: usize = INLINE_FD_WORDS * core::mem::size_of::<u64>();
+const INLINE_FD_ALIGN: usize = core::mem::align_of::<u64>();
+
+#[inline]
+const fn fd_fits_inline<T: FileOps + 'static>() -> bool {
+    core::mem::size_of::<T>() <= INLINE_FD_SIZE && core::mem::align_of::<T>() <= INLINE_FD_ALIGN
+}
+
+/// Static vtable for inline small-buffer-optimized [`FileDescriptor`] values.
+///
+/// Avoids heap allocation, slab locking, and per-descriptor `HeapCharge`
+/// overhead for small `FileOps` handles (`ConsoleFile`, `PipeHandle`,
+/// `SocketFile`, namespace descriptors). Storage inside `FilesTable.fd_table`
+/// is already admitted under `HeapClass::CoreProcess` via `AdmittedMap`.
+struct InlineFileOpsVtable {
+    as_ref: unsafe fn(*const u8) -> *const (dyn FileOps + 'static),
+    as_mut: unsafe fn(*mut u8) -> *mut (dyn FileOps + 'static),
+    drop_in_place: unsafe fn(*mut u8),
+}
+
+impl InlineFileOpsVtable {
+    #[inline]
+    const fn for_type<T: FileOps + 'static>() -> &'static Self {
+        unsafe fn as_ref_impl<T: FileOps + 'static>(
+            ptr: *const u8,
+        ) -> *const (dyn FileOps + 'static) {
+            let r: &T = &*ptr.cast::<T>();
+            let dyn_ref: &(dyn FileOps + 'static) = r;
+            dyn_ref as *const (dyn FileOps + 'static)
+        }
+        unsafe fn as_mut_impl<T: FileOps + 'static>(ptr: *mut u8) -> *mut (dyn FileOps + 'static) {
+            let r: &mut T = &mut *ptr.cast::<T>();
+            let dyn_mut: &mut (dyn FileOps + 'static) = r;
+            dyn_mut as *mut (dyn FileOps + 'static)
+        }
+        unsafe fn drop_impl<T: FileOps + 'static>(ptr: *mut u8) {
+            core::ptr::drop_in_place(ptr.cast::<T>());
+        }
+        &Self {
+            as_ref: as_ref_impl::<T>,
+            as_mut: as_mut_impl::<T>,
+            drop_in_place: drop_impl::<T>,
+        }
+    }
+}
+
+enum PreparedFileDescriptorInner<T: FileOps + 'static> {
+    Inline,
+    Boxed {
+        storage: Box<core::mem::MaybeUninit<T>>,
+        charge: Option<HeapCharge>,
+    },
+}
+
 /// caller performs externally visible work. Finalization only initializes the
-/// already-allocated slot and unsizes its Box; it cannot allocate or fail.
+/// already-allocated slot and unsizes its Box (or writes into the inline SBO
+/// buffer); it cannot allocate or fail.
 #[must_use = "dropping a prepared descriptor releases its private allocation and admission"]
 pub struct PreparedFileDescriptor<T: FileOps + 'static> {
-    storage: Box<core::mem::MaybeUninit<T>>,
-    charge: Option<HeapCharge>,
+    inner: PreparedFileDescriptorInner<T>,
 }
 
 impl<T: FileOps + 'static> PreparedFileDescriptor<T> {
     pub fn try_new(class: HeapClass) -> Result<Self, ()> {
+        if fd_fits_inline::<T>() {
+            return Ok(Self {
+                inner: PreparedFileDescriptorInner::Inline,
+            });
+        }
         let bytes = allocation_charge_bytes(core::mem::size_of::<T>(), core::mem::align_of::<T>())
             .map_err(|_| ())?;
         let reservation = try_reserve_heap(class, bytes).map_err(|_| ())?;
         let storage = Box::<T>::try_new_uninit().map_err(|_| ())?;
         let charge = reservation.commit().map_err(|_| ())?;
         Ok(Self {
-            storage,
-            charge: Some(charge),
+            inner: PreparedFileDescriptorInner::Boxed {
+                storage,
+                charge: Some(charge),
+            },
         })
     }
 
     /// Initialize and publish the already-admitted descriptor allocation.
     ///
-    /// This function is intentionally infallible. `storage` is declared before
-    /// `charge` both here and in [`FileDescriptor`], so every rollback and live
-    /// drop destroys/deallocates the concrete value before releasing admission.
-    pub fn finalize(mut self, value: T) -> FileDescriptor {
-        unsafe {
-            self.storage.as_mut_ptr().write(value);
-        }
-        let storage = self.storage;
-        let concrete = unsafe { storage.assume_init() };
-        let ops: Box<dyn FileOps> = concrete;
-        let charge = self
-            .charge
-            .take()
-            .expect("prepared file descriptor lost its heap charge");
-        FileDescriptor {
-            ops,
-            _charge: charge,
+    /// This function is intentionally infallible. For boxed descriptors,
+    /// `storage` is declared before `charge` both here and in [`FileDescriptor`],
+    /// so every rollback and live drop destroys/deallocates the concrete value
+    /// before releasing admission.
+    pub fn finalize(self, value: T) -> FileDescriptor {
+        match self.inner {
+            PreparedFileDescriptorInner::Inline => {
+                debug_assert!(fd_fits_inline::<T>());
+                let mut storage = [core::mem::MaybeUninit::<u64>::uninit(); INLINE_FD_WORDS];
+                unsafe {
+                    storage.as_mut_ptr().cast::<T>().write(value);
+                }
+                FileDescriptor {
+                    storage: FileDescriptorStorage::Inline {
+                        buf: core::cell::UnsafeCell::new(storage),
+                        vtable: InlineFileOpsVtable::for_type::<T>(),
+                    },
+                }
+            }
+            PreparedFileDescriptorInner::Boxed {
+                mut storage,
+                mut charge,
+            } => {
+                unsafe {
+                    storage.as_mut_ptr().write(value);
+                }
+                let concrete = unsafe { storage.assume_init() };
+                let ops: Box<dyn FileOps> = concrete;
+                let charge = charge
+                    .take()
+                    .expect("prepared file descriptor lost its heap charge");
+                FileDescriptor {
+                    storage: FileDescriptorStorage::Boxed {
+                        ops,
+                        _charge: charge,
+                    },
+                }
+            }
         }
     }
 }
 
-/// Exact-lifetime owner for a heap-allocated file-operations value.
+enum FileDescriptorStorage {
+    Inline {
+        /// Wrapped in `UnsafeCell` so `FileOps` implementations that use
+        /// interior mutability through `&self` (e.g. `PipeHandle::cap_id` via
+        /// `spin::once::Once`, or atomic status flags) remain sound under
+        /// Rust's aliasing rules when reached through `Deref` / `AsRef`.
+        buf: core::cell::UnsafeCell<[core::mem::MaybeUninit<u64>; INLINE_FD_WORDS]>,
+        vtable: &'static InlineFileOpsVtable,
+    },
+    Boxed {
+        ops: Box<dyn FileOps>,
+        _charge: HeapCharge,
+    },
+}
+
+/// Exact-lifetime owner for a file-operations descriptor.
 ///
-/// RF180-37: this replaces the raw `Box<dyn FileOps>` alias. The trait object is
-/// the first field, so its concrete value is dropped and its Box is deallocated
-/// before the second field releases the whole-heap charge. Embedding the charge
-/// inside the concrete FileOps value is not exact: that field is destroyed while
-/// the outer Box allocation is still live.
+/// Small `FileOps` handles (`<= 40` bytes, `align <= 8`, including
+/// `ConsoleFile`, `PipeHandle`, `SocketFile`, and namespace FDs) are stored
+/// inline without heap allocation or per-descriptor slab/admission overhead.
+/// Larger handles (`FileHandle`) use the boxed variant where `ops` is declared
+/// before `_charge` (RF180-37) so deallocation precedes admission release.
 pub struct FileDescriptor {
-    ops: Box<dyn FileOps>,
-    _charge: HeapCharge,
+    storage: FileDescriptorStorage,
+}
+
+// SAFETY: Every concrete `T` placed into `FileDescriptorStorage::Inline`
+// implements `FileOps: Send + Sync + 'static`, and the `Boxed` variant holds
+// `Box<dyn FileOps>` (`Send + Sync`) and `HeapCharge` (`Send + Sync`).
+unsafe impl Send for FileDescriptor {}
+unsafe impl Sync for FileDescriptor {}
+
+impl Drop for FileDescriptor {
+    #[inline]
+    fn drop(&mut self) {
+        if let FileDescriptorStorage::Inline { buf, vtable } = &mut self.storage {
+            unsafe {
+                (vtable.drop_in_place)(buf.get_mut().as_mut_ptr().cast::<u8>());
+            }
+        }
+    }
 }
 
 impl FileDescriptor {
@@ -1011,7 +1136,7 @@ impl FileDescriptor {
 
     #[inline]
     pub fn try_clone(&self) -> Result<Self, ()> {
-        self.ops.try_clone_box()
+        (**self).try_clone_box()
     }
 }
 
@@ -1020,27 +1145,42 @@ impl core::ops::Deref for FileDescriptor {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.ops.as_ref()
+        match &self.storage {
+            FileDescriptorStorage::Inline { buf, vtable } => unsafe {
+                &*(vtable.as_ref)(buf.get().cast::<u8>())
+            },
+            FileDescriptorStorage::Boxed { ops, .. } => ops.as_ref(),
+        }
     }
 }
 
 impl core::ops::DerefMut for FileDescriptor {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.ops.as_mut()
+        match &mut self.storage {
+            FileDescriptorStorage::Inline { buf, vtable } => unsafe {
+                &mut *(vtable.as_mut)(buf.get_mut().as_mut_ptr().cast::<u8>())
+            },
+            FileDescriptorStorage::Boxed { ops, .. } => ops.as_mut(),
+        }
     }
 }
 
 impl AsRef<dyn FileOps> for FileDescriptor {
     #[inline]
     fn as_ref(&self) -> &(dyn FileOps + 'static) {
-        self.ops.as_ref()
+        match &self.storage {
+            FileDescriptorStorage::Inline { buf, vtable } => unsafe {
+                &*(vtable.as_ref)(buf.get().cast::<u8>())
+            },
+            FileDescriptorStorage::Boxed { ops, .. } => ops.as_ref(),
+        }
     }
 }
 
 impl core::fmt::Debug for FileDescriptor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.ops.fmt(f)
+        (**self).fmt(f)
     }
 }
 
@@ -2581,6 +2721,33 @@ impl FilesTable {
     pub fn lock(&self) -> spin::MutexGuard<'_, FdState> {
         self.inner.lock()
     }
+
+    /// Reset a uniquely owned `FilesTable` before parking its PCB in the
+    /// recycle pool, optionally reinstalling an already-emptied small
+    /// `fd_table` backing allocation whose charge belongs to the same parent
+    /// `HeapOwner`.
+    fn reset_for_recycle(&self, reused_fd_table: Option<AdmittedMap<i32, FileDescriptor>>) {
+        let (old_fds, old_cloexec) = {
+            let mut state = self.inner.lock();
+            let old_fds = core::mem::replace(
+                &mut state.fd_table,
+                reused_fd_table.unwrap_or_else(|| AdmittedMap::new(HeapClass::CoreProcess)),
+            );
+            let old_cloexec = core::mem::replace(
+                &mut state.cloexec_fds,
+                AdmittedSet::new(HeapClass::CoreProcess),
+            );
+            state.fd_reservations.fill(0);
+            state.fd_cloexec_reservations.fill(0);
+            state.fd_reservations_charged_count = 0;
+            state.fds_charged_count = 0;
+            state.charge_cgroup = 0;
+            state.owners = 1;
+            (old_fds, old_cloexec)
+        };
+        drop(old_fds);
+        drop(old_cloexec);
+    }
 }
 
 impl Default for FilesTable {
@@ -3230,6 +3397,26 @@ impl ThreadGroup {
             has_ctty: AtomicBool::new(false),
             job_wait_state: core::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// Reset a uniquely owned `ThreadGroup` (whose `heap_owner` has zero live
+    /// charges and `strong_count == 1`) back to clean single-member birth state
+    /// before parking its PCB in the recycle pool.
+    fn reset_for_recycle(&self) {
+        self.exiting.store(false, Ordering::Release);
+        self.exec_draining.store(false, Ordering::Release);
+        self.members.store(1, Ordering::Release);
+        self.parent_notified.store(false, Ordering::Release);
+        self.shared_pending.store(0, Ordering::Release);
+        *self.shared_rt_sigqueue.lock() = crate::signal::RtSigQueue::new();
+        self.live.store(1, Ordering::Release);
+        self.child_events.store(0, Ordering::Release);
+        self.child_waiters.store(0, Ordering::Release);
+        self.pgid.store(0, Ordering::Release);
+        self.sid.store(0, Ordering::Release);
+        self.has_execed.store(false, Ordering::Release);
+        self.has_ctty.store(false, Ordering::Release);
+        self.job_wait_state.store(0, Ordering::Release);
     }
 
     // ── N2.5: Process group, session, ctty, and job-control wait ledger ──
@@ -6520,8 +6707,595 @@ pub fn init() {
     let boot_phys = boot_frame.start_address().as_u64() & !0x0FFF;
     BOOT_CR3_PHYS.store(boot_phys, Ordering::Release);
     mm::register_boot_root(boot_phys);
+    mm::heap_admission::register_cache_reclaim_callback(drain_all_recycled_pcbs);
     prepare_kernel_stack_region();
     klog_always!("  Process subsystem initialized (boot CR3 cached)");
+}
+
+// ============================================================================
+// P9: Bounded Per-CPU Recyclable Process PCB Pool
+// ============================================================================
+
+/// Per-CPU slot bound: holds a full 8-child fork/reap wave locally with zero
+/// cross-CPU lock contention.
+const PCB_RECYCLE_PER_CPU_CAP: usize = 8;
+/// System-wide cap on parked recycled PCBs (~160 KiB total across all CPUs),
+/// drained immediately on parent exit or `HeapClass` admission pressure.
+const PCB_RECYCLE_GLOBAL_CAP: usize = 16;
+const PCB_RECYCLE_MAX_NAME_CAP: usize = 64;
+const PCB_RECYCLE_MAX_FD_CAP: usize = 32;
+const PCB_RECYCLE_MAX_CAP_SLOTS: usize = 32;
+
+struct RecycledPcbEntry {
+    process: ProcessArc,
+    charger_owner_key: usize,
+    child_host_uid: u32,
+    name_cap: usize,
+}
+
+struct PcbRecycleSlot {
+    entries: [Option<RecycledPcbEntry>; PCB_RECYCLE_PER_CPU_CAP],
+    len: usize,
+}
+
+impl PcbRecycleSlot {
+    const fn new() -> Self {
+        Self {
+            entries: [const { None }; PCB_RECYCLE_PER_CPU_CAP],
+            len: 0,
+        }
+    }
+}
+
+#[repr(align(64))]
+struct CacheAlignedPcbRecycleSlot {
+    lock: Mutex<PcbRecycleSlot>,
+    count: AtomicUsize,
+}
+
+impl CacheAlignedPcbRecycleSlot {
+    const fn new() -> Self {
+        Self {
+            lock: Mutex::new(PcbRecycleSlot::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+static PCB_RECYCLE_POOLS: [CacheAlignedPcbRecycleSlot; 64] =
+    [const { CacheAlignedPcbRecycleSlot::new() }; 64];
+static PCB_RECYCLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn pcb_recycle_cpu_index() -> usize {
+    cpu_local::current_cpu_id() % PCB_RECYCLE_POOLS.len()
+}
+
+/// Drain every recycled PCB across all CPUs using non-blocking `try_lock()`,
+/// dropping detached `ProcessArc`s outside slot locks.
+///
+/// Registered with `mm::heap_admission::register_cache_reclaim_callback` so
+/// parked PCBs never cause a false `HeapClass::CoreProcess` or global-heap
+/// admission failure, and also invoked if `PROCESS_ARC_CHARGES` fills.
+pub(crate) fn drain_all_recycled_pcbs() -> usize {
+    if PCB_RECYCLE_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    let max_slots = cpu_local::max_cpus().min(PCB_RECYCLE_POOLS.len());
+    for cpu in 0..max_slots {
+        if PCB_RECYCLE_POOLS[cpu].count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut detached: [Option<RecycledPcbEntry>; PCB_RECYCLE_PER_CPU_CAP] =
+            [const { None }; PCB_RECYCLE_PER_CPU_CAP];
+        let taken = x86_64::instructions::interrupts::without_interrupts(|| {
+            let Some(mut slot) = PCB_RECYCLE_POOLS[cpu].lock.try_lock() else {
+                return 0;
+            };
+            let n = slot.len;
+            for i in 0..n {
+                detached[i] = slot.entries[i].take();
+            }
+            slot.len = 0;
+            PCB_RECYCLE_POOLS[cpu].count.store(0, Ordering::Release);
+            if n > 0 {
+                PCB_RECYCLE_COUNT.fetch_sub(n, Ordering::AcqRel);
+            }
+            n
+        });
+        if taken > 0 {
+            reclaimed += taken;
+            drop(detached);
+        }
+    }
+    reclaimed
+}
+
+/// Drain any recycled PCBs whose `HeapCharge` belongs to an exiting parent's
+/// `HeapOwner` (`owner_key`), releasing its retained owner bytes immediately
+/// on parent teardown.
+fn drain_recycled_pcbs_for_owner(owner_key: usize) {
+    if owner_key == 0 || PCB_RECYCLE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let max_slots = cpu_local::max_cpus().min(PCB_RECYCLE_POOLS.len());
+    for cpu in 0..max_slots {
+        if PCB_RECYCLE_POOLS[cpu].count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut detached: [Option<RecycledPcbEntry>; PCB_RECYCLE_PER_CPU_CAP] =
+            [const { None }; PCB_RECYCLE_PER_CPU_CAP];
+        let taken = x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut slot = PCB_RECYCLE_POOLS[cpu].lock.lock();
+            let mut dst = 0usize;
+            let mut out = 0usize;
+            let old_len = slot.len;
+            for i in 0..old_len {
+                let entry = slot.entries[i].take();
+                if let Some(e) = entry {
+                    if e.charger_owner_key == owner_key {
+                        detached[out] = Some(e);
+                        out += 1;
+                    } else {
+                        slot.entries[dst] = Some(e);
+                        dst += 1;
+                    }
+                }
+            }
+            slot.len = dst;
+            PCB_RECYCLE_POOLS[cpu].count.store(dst, Ordering::Release);
+            if out > 0 {
+                PCB_RECYCLE_COUNT.fetch_sub(out, Ordering::AcqRel);
+            }
+            out
+        });
+        if taken > 0 {
+            drop(detached);
+        }
+    }
+}
+
+/// Scrub and park a uniquely owned, fully torn-down child `ProcessArc` into
+/// this CPU's bounded recycle slot so the next `fork()` by the same parent
+/// skips 8 separate `Arc` allocations/frees and `HeapClass::CoreProcess`
+/// admission churn.
+fn try_recycle_reaped_pcb(
+    mut process: ProcessArc,
+    mut fds_to_drop: AdmittedMap<i32, FileDescriptor>,
+) {
+    // Run every FileOps destructor BEFORE touching any lock or eligibility check.
+    fds_to_drop.clear_retaining_capacity();
+
+    if PCB_RECYCLE_COUNT.load(Ordering::Acquire) >= PCB_RECYCLE_GLOBAL_CAP {
+        drop(fds_to_drop);
+        drop(process);
+        return;
+    }
+
+    // RF180-40 / Codex P2 fix: use `Arc::get_mut` to atomically prove both
+    // `strong_count == 1` and `weak_count == 0` without racing a concurrent
+    // `Weak::upgrade()` + `Weak::drop()` interleaving.
+    let (eligible, charger_owner_key, child_host_uid, name_cap) = {
+        let Some(process_mutex) = Arc::get_mut(&mut process) else {
+            drop(fds_to_drop);
+            drop(process);
+            return;
+        };
+        let mut proc = process_mutex.lock();
+        let owner_key = proc
+            ._heap_charge
+            .as_ref()
+            .map_or(0, mm::HeapCharge::owner_key);
+        let child_uid = proc.thread_group.heap_owner.host_uid();
+        let basic_ok = owner_key != 0
+            && child_uid.is_some()
+            && proc.memory_space == 0
+            && proc.user_memory_space == 0
+            && proc.kernel_stack.as_u64() == 0
+            && proc.kernel_stack_phys.is_none()
+            && proc.kernel_stack_rcu.is_none()
+            && proc.watchdog_handle.is_none()
+            && proc._name_heap_charge.is_none()
+            && proc.name.capacity() <= PCB_RECYCLE_MAX_NAME_CAP;
+
+        // Atomically prove exclusive ownership (`strong == 1 && weak == 0`) of
+        // every sub-Arc via `Arc::get_mut` before mutating or scrubbing state.
+        let unique_sub_arcs = basic_ok
+            && Arc::get_mut(&mut proc.mm).is_some()
+            && Arc::get_mut(&mut proc.cap_table).is_some()
+            && Arc::get_mut(&mut proc.thread_group).is_some()
+            && Arc::get_mut(&mut proc.files).is_some()
+            && Arc::get_mut(&mut proc.sigactions).is_some()
+            && Arc::get_mut(&mut proc.fs).is_some()
+            && Arc::get_mut(&mut proc.credentials).is_some();
+
+        if !unique_sub_arcs {
+            (false, 0, 0, 0)
+        } else {
+            // Clear owned sub-structures first so any child-owned heap charges
+            // are released before verifying `heap_owner` uniqueness and emptiness.
+            proc.cap_table
+                .clear_for_recycle(owner_key, PCB_RECYCLE_MAX_CAP_SLOTS);
+            *proc.mm.lock() = MmState::new(DEFAULT_MMAP_BASE);
+            proc.sigactions.reset_for_recycle();
+            proc.fs.clear_for_recycle();
+            proc.credentials.reset_for_recycle();
+            proc.children.clear();
+            proc.pid_ns_chain.clear();
+            proc.exit_pid_identity = crate::pid_namespace::ExitPidIdentity::empty();
+            proc.pi_boosts = crate::fallible_map::FallibleOrderedMap::new();
+            proc.pi_boost_reservation = None;
+            proc.seccomp_state = SeccompState::new();
+            proc.pledge_state = None;
+            proc.rt_sigqueue = crate::signal::RtSigQueue::new();
+            #[cfg(feature = "kcov")]
+            {
+                proc.kcov = None;
+            }
+
+            let reused_fd_table = if fds_to_drop.capacity() > 0
+                && fds_to_drop.capacity() <= PCB_RECYCLE_MAX_FD_CAP
+                && fds_to_drop.charge_owner_key() == owner_key
+            {
+                Some(core::mem::replace(
+                    &mut fds_to_drop,
+                    AdmittedMap::new(HeapClass::CoreProcess),
+                ))
+            } else {
+                None
+            };
+            proc.files.reset_for_recycle(reused_fd_table);
+
+            // Atomically verify the child's own `HeapOwner` has no remaining
+            // strong/weak references AND zero live charges before recycling.
+            let heap_owner_exclusive_empty = Arc::get_mut(&mut proc.thread_group)
+                .and_then(|tg| Arc::get_mut(&mut tg.heap_owner))
+                .is_some_and(|ho| ho.is_empty());
+            if !heap_owner_exclusive_empty {
+                (false, 0, 0, 0)
+            } else {
+                proc.thread_group.reset_for_recycle();
+                proc.name.clear();
+                // Scrub CPU/FPU register state and rlimits off the fork critical path.
+                unsafe {
+                    Context::init_in_place(&mut proc.context as *mut Context);
+                    init_default_rlimits_in_place(&mut proc.rlimits as *mut _);
+                }
+                proc.fpu_used = false;
+                // Detach non-root namespaces so container namespaces are never pinned.
+                proc.pid_ns_for_children = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
+                proc.mount_ns = crate::mount_namespace::ROOT_MNT_NAMESPACE.clone();
+                proc.mount_ns_for_children = crate::mount_namespace::ROOT_MNT_NAMESPACE.clone();
+                proc.ipc_ns = crate::ipc_namespace::ROOT_IPC_NAMESPACE.clone();
+                proc.ipc_ns_for_children = crate::ipc_namespace::ROOT_IPC_NAMESPACE.clone();
+                proc.net_ns = crate::net_namespace::ROOT_NET_NAMESPACE.clone();
+                proc.net_ns_for_children = crate::net_namespace::ROOT_NET_NAMESPACE.clone();
+                proc.user_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+                proc.user_ns_for_children = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+                (true, owner_key, child_uid.unwrap(), proc.name.capacity())
+            }
+        }
+    };
+
+    drop(fds_to_drop);
+    if !eligible {
+        drop(process);
+        return;
+    }
+
+    // Reserve one slot in the global cap before locking the local CPU pool.
+    if PCB_RECYCLE_COUNT
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            (c < PCB_RECYCLE_GLOBAL_CAP).then_some(c + 1)
+        })
+        .is_err()
+    {
+        drop(process);
+        return;
+    }
+
+    let entry = RecycledPcbEntry {
+        process,
+        charger_owner_key,
+        child_host_uid,
+        name_cap,
+    };
+    let cpu = pcb_recycle_cpu_index();
+    let rejected = x86_64::instructions::interrupts::without_interrupts(|| {
+        let Some(mut slot) = PCB_RECYCLE_POOLS[cpu].lock.try_lock() else {
+            return Some(entry);
+        };
+        if slot.len >= PCB_RECYCLE_PER_CPU_CAP {
+            return Some(entry);
+        }
+        let idx = slot.len;
+        slot.entries[idx] = Some(entry);
+        slot.len = idx + 1;
+        PCB_RECYCLE_POOLS[cpu]
+            .count
+            .store(idx + 1, Ordering::Release);
+        None
+    });
+    if let Some(rejected_entry) = rejected {
+        PCB_RECYCLE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        drop(rejected_entry);
+    }
+}
+
+#[inline]
+fn try_pop_recycled_entry_from_slot(
+    cpu: usize,
+    owner_key: usize,
+    target_uid: u32,
+    needed_name: usize,
+) -> Option<RecycledPcbEntry> {
+    if PCB_RECYCLE_POOLS[cpu].count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let Some(mut slot) = PCB_RECYCLE_POOLS[cpu].lock.try_lock() else {
+            return None;
+        };
+        let mut found_idx = None;
+        for i in (0..slot.len).rev() {
+            if let Some(e) = slot.entries[i].as_ref() {
+                if e.charger_owner_key == owner_key
+                    && e.child_host_uid == target_uid
+                    && e.name_cap >= needed_name
+                {
+                    found_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        let idx = found_idx?;
+        let entry = slot.entries[idx].take();
+        let last = slot.len - 1;
+        if idx != last {
+            slot.entries[idx] = slot.entries[last].take();
+        }
+        slot.len = last;
+        PCB_RECYCLE_POOLS[cpu].count.store(last, Ordering::Release);
+        PCB_RECYCLE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        entry
+    })
+}
+
+/// Try to pop and reinitialize a scrubbed recycled `ProcessArc` from this CPU's
+/// local recycle slot (falling back to non-blocking cross-CPU steal when the
+/// parent migrated across CPUs between `waitpid` and `fork`), matching the
+/// caller's exact `HeapOwner`, `host_uid`, and `name` buffer capacity.
+fn try_pop_recycled_pcb_for_fork(
+    pid: ProcessId,
+    ppid: ProcessId,
+    name: &ProcessNameSnapshot,
+    priority: Priority,
+) -> Option<ProcessArc> {
+    if PCB_RECYCLE_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let owner_key = mm::heap_admission::current_owner_key();
+    if owner_key == 0 {
+        return None;
+    }
+    let target_uid = mm::heap_admission::current_host_uid().unwrap_or(65534);
+    let needed_name = name.as_str().len();
+
+    let local_cpu = pcb_recycle_cpu_index();
+    let mut popped =
+        try_pop_recycled_entry_from_slot(local_cpu, owner_key, target_uid, needed_name);
+    if popped.is_none() && PCB_RECYCLE_COUNT.load(Ordering::Acquire) > 0 {
+        let max_slots = cpu_local::max_cpus().min(PCB_RECYCLE_POOLS.len());
+        for offset in 1..max_slots {
+            let cpu = (local_cpu + offset) % max_slots;
+            if let Some(stolen) =
+                try_pop_recycled_entry_from_slot(cpu, owner_key, target_uid, needed_name)
+            {
+                popped = Some(stolen);
+                break;
+            }
+        }
+    }
+    let popped = popped?;
+
+    let process = popped.process;
+    {
+        let mut proc = process.lock();
+        // Compile-time exhaustiveness guard matching `init_with_allocations_in_place`:
+        // fails to compile if any field is added to `Process` without being handled here.
+        let _exhaustiveness_guard = |p: &Process| {
+            let Process {
+                pid: _,
+                generation: _,
+                tid: _,
+                tgid: _,
+                ns_tgid: _,
+                ppid: _,
+                is_thread: _,
+                name: _,
+                state: _,
+                stopped: _,
+                pending_signals: _,
+                blocked: _,
+                sigactions: _,
+                saved_blocked: _,
+                saved_frame_ptr: _,
+                saved_frame_owner: _,
+                in_signal_handler: _,
+                poll_restore_blocked: _,
+                sigaltstack: _,
+                rt_sigqueue: _,
+                priority: _,
+                dynamic_priority: _,
+                base_dynamic_priority: _,
+                pi_boosts: _,
+                pi_boost_reservation: _,
+                waiting_on_futex: _,
+                time_slice: _,
+                context: _,
+                fpu_used: _,
+                kernel_stack: _,
+                kernel_stack_top: _,
+                kernel_stack_phys: _,
+                kernel_stack_rcu: _,
+                user_stack: _,
+                memory_space: _,
+                user_memory_space: _,
+                mm: _,
+                files: _,
+                files_released: _,
+                rlimits: _,
+                cap_table: _,
+                exit_code: _,
+                thread_group: _,
+                group_fatal: _,
+                group_live: _,
+                wait_claimed: _,
+                exec_handoff: _,
+                group_claimed: _,
+                shared_chosen: _,
+                pending_kill: _,
+                pending_exit_code: _,
+                waiting_child: _,
+                children: _,
+                children_reserved: _,
+                children_incomplete: _,
+                cpu_time: _,
+                wait_ticks: _,
+                wait_age_tick: _,
+                allowed_cpus: _,
+                cpuset_id: _,
+                created_at: _,
+                credentials: _,
+                fs: _,
+                nice: _,
+                oom_score_adj: _,
+                fs_base: _,
+                gs_base: _,
+                clear_child_tid: _,
+                set_child_tid: _,
+                robust_list_head: _,
+                robust_list_len: _,
+                pid_ns_chain: _,
+                exit_pid_identity: _,
+                pid_ns_for_children: _,
+                mount_ns: _,
+                mount_ns_for_children: _,
+                ipc_ns: _,
+                ipc_ns_for_children: _,
+                net_ns: _,
+                net_ns_for_children: _,
+                user_ns: _,
+                user_ns_for_children: _,
+                cgroup_id: _,
+                exec_in_progress: _,
+                cpu_quota_debt_ns: _,
+                cpu_quota_debt_cgid: _,
+                seccomp_state: _,
+                pledge_state: _,
+                seccomp_installing: _,
+                has_seccomp_or_pledge: _,
+                seccomp_generation: _,
+                watchdog_handle: _,
+                teardown_claimed: _,
+                teardown_done: _,
+                socket_timeout_marker: _,
+                wq_timeout_marker: _,
+                active_wait_seq: _,
+                on_cpu: _,
+                switch_reap_pending: _,
+                #[cfg(feature = "kcov")]
+                    kcov: _,
+                _name_heap_charge: _,
+                _heap_charge: _,
+            } = p;
+        };
+
+        proc.pid = pid;
+        proc.generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst); // lint-fetch-add: allow (generation counter)
+        proc.tid = pid;
+        proc.tgid = pid;
+        proc.ns_tgid = 0;
+        proc.ppid = ppid;
+        proc.is_thread = false;
+        proc.name.clear();
+        proc.name.push_str(name.as_str());
+        proc.state = ProcessState::Ready;
+        proc.stopped = false;
+        proc.pending_signals = PendingSignals::new();
+        proc.blocked = 0;
+        // sigactions already reset on park
+        proc.saved_blocked = 0;
+        proc.saved_frame_ptr = 0;
+        proc.saved_frame_owner = 0;
+        proc.in_signal_handler = false;
+        proc.poll_restore_blocked = None;
+        proc.sigaltstack = crate::signal::SigAltStack::disabled();
+        // rt_sigqueue already reset on park
+        proc.priority = priority;
+        proc.dynamic_priority = priority;
+        proc.base_dynamic_priority = priority;
+        // pi_boosts / pi_boost_reservation already reset on park
+        proc.waiting_on_futex = None;
+        proc.time_slice = calculate_time_slice(priority);
+        // context & fpu_used & rlimits already scrubbed/initialized on park
+        proc.kernel_stack = VirtAddr::new(0);
+        proc.kernel_stack_top = VirtAddr::new(0);
+        proc.kernel_stack_phys = None;
+        proc.kernel_stack_rcu = None;
+        proc.user_stack = None;
+        proc.memory_space = 0;
+        proc.user_memory_space = 0;
+        // mm, files, cap_table, fs, credentials already reset on park
+        proc.files_released = false;
+        proc.exit_code = None;
+        proc.thread_group.init_job_control(pid);
+        proc.group_fatal = false;
+        proc.group_live = true;
+        proc.wait_claimed.store(false, Ordering::Release);
+        proc.exec_handoff = None;
+        proc.group_claimed = 0;
+        proc.shared_chosen = 0;
+        proc.pending_kill.store(false, Ordering::Release);
+        proc.pending_exit_code.store(0, Ordering::Release);
+        proc.waiting_child = None;
+        // children already cleared on park
+        proc.children_reserved = 0;
+        proc.children_incomplete = false;
+        proc.cpu_time = 0;
+        proc.cpu_quota_debt_ns = 0;
+        proc.cpu_quota_debt_cgid = 0;
+        proc.wait_ticks = 0;
+        proc.wait_age_tick = crate::get_ticks();
+        proc.allowed_cpus = 0xFFFFFFFFFFFFFFFF;
+        proc.cpuset_id = 0;
+        proc.created_at = time::current_timestamp_ms();
+        proc.nice = 0;
+        proc.oom_score_adj = 0;
+        proc.fs_base = 0;
+        proc.gs_base = 0;
+        proc.clear_child_tid = 0;
+        proc.set_child_tid = 0;
+        proc.robust_list_head = 0;
+        proc.robust_list_len = 0;
+        // pid_ns_chain, exit_pid_identity, namespaces already reset on park
+        proc.cgroup_id = 0;
+        proc.exec_in_progress = false;
+        // seccomp_state, pledge_state already reset on park
+        proc.seccomp_installing = false;
+        proc.has_seccomp_or_pledge.store(false, Ordering::Release);
+        proc.seccomp_generation = 0;
+        proc.watchdog_handle = None;
+        proc.teardown_claimed.store(false, Ordering::Release);
+        proc.teardown_done.store(false, Ordering::Release);
+        proc.socket_timeout_marker.store(0, Ordering::Release);
+        proc.wq_timeout_marker.store(0, Ordering::Release);
+        proc.active_wait_seq.store(0, Ordering::Release);
+        proc.on_cpu.store(false, Ordering::Release);
+        proc.switch_reap_pending.store(false, Ordering::Release);
+    }
+    Some(process)
 }
 
 /// LEAD-KSTACK-WINDOW-1: create the kernel-stack region's page directories
@@ -6969,11 +7743,25 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         }
     };
 
-    let process = match Process::try_new_pcb_inner(pid, ppid, name, priority, ppid == 0) {
-        Ok(process) => process,
-        Err(error) => {
-            free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
-            return Err(error);
+    let process = if ppid != 0 {
+        if let Some(recycled) = try_pop_recycled_pcb_for_fork(pid, ppid, &name, priority) {
+            recycled
+        } else {
+            match Process::try_new_pcb_inner(pid, ppid, name, priority, false) {
+                Ok(process) => process,
+                Err(error) => {
+                    free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
+                    return Err(error);
+                }
+            }
+        }
+    } else {
+        match Process::try_new_pcb_inner(pid, ppid, name, priority, true) {
+            Ok(process) => process,
+            Err(error) => {
+                free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
+                return Err(error);
+            }
         }
     };
     if ppid == 0 {
@@ -7201,11 +7989,25 @@ pub fn create_process_in_namespace<N: IntoProcessNameSnapshot>(
         }
     };
 
-    let process = match Process::try_new_pcb_inner(pid, ppid, name, priority, ppid == 0) {
-        Ok(process) => process,
-        Err(error) => {
-            free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
-            return Err(error);
+    let process = if ppid != 0 {
+        if let Some(recycled) = try_pop_recycled_pcb_for_fork(pid, ppid, &name, priority) {
+            recycled
+        } else {
+            match Process::try_new_pcb_inner(pid, ppid, name, priority, false) {
+                Ok(process) => process,
+                Err(error) => {
+                    free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
+                    return Err(error);
+                }
+            }
+        }
+    } else {
+        match Process::try_new_pcb_inner(pid, ppid, name, priority, true) {
+            Ok(process) => process,
+            Err(error) => {
+                free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
+                return Err(error);
+            }
         }
     };
     if ppid == 0 {
@@ -9984,6 +10786,15 @@ impl SharedCredentials {
         );
         *self.credentials.write() = credentials;
     }
+
+    /// Scrub and reset a uniquely owned credential handle back to clean
+    /// nobody defaults (`generation == 0`) before parking its PCB in the
+    /// recycle pool.
+    fn reset_for_recycle(&self) {
+        self.authorization_state.store(0, Ordering::Release);
+        *self.credentials.write() = Credentials::with_ids(65534, 65534, 65534, 65534);
+        self.generation.store(0, Ordering::Release);
+    }
 }
 
 /// Owned proof that one exact credential identity cannot mutate for the
@@ -12449,6 +13260,134 @@ mod thread_group_tests {
             "second allocation on single-use ProcessArcAllocator must fail closed"
         );
         drop(first);
+
+        // Verify inline SBO FileDescriptor (<= 40 B) stores values inline with
+        // interior-mutability soundness (`UnsafeCell`) and runs Drop cleanly,
+        // while oversized FileOps (> 40 B) uses the boxed HeapCharge variant.
+        let drops = Arc::new(AtomicUsize::new(0));
+        struct SmallFd {
+            drops: Arc<AtomicUsize>,
+            flags: core::sync::atomic::AtomicU32,
+        }
+        impl Drop for SmallFd {
+            fn drop(&mut self) {
+                // lint-fetch-add: allow (unit-test drop counter)
+                self.drops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        impl FileOps for SmallFd {
+            fn status_flags(&self) -> Result<u32, SyscallError> {
+                Ok(self.flags.load(Ordering::Acquire))
+            }
+            fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+                self.flags.store(flags, Ordering::Release);
+                Ok(())
+            }
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(
+                    SmallFd {
+                        drops: Arc::clone(&self.drops),
+                        flags: core::sync::atomic::AtomicU32::new(
+                            self.flags.load(Ordering::Acquire),
+                        ),
+                    },
+                    HeapClass::CoreProcess,
+                )
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "SmallFd"
+            }
+        }
+        struct LargeFd {
+            drops: Arc<AtomicUsize>,
+            _pad: [u64; 8],
+        }
+        impl Drop for LargeFd {
+            fn drop(&mut self) {
+                // lint-fetch-add: allow (unit-test drop counter)
+                self.drops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        impl FileOps for LargeFd {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(
+                    LargeFd {
+                        drops: Arc::clone(&self.drops),
+                        _pad: self._pad,
+                    },
+                    HeapClass::CoreProcess,
+                )
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "LargeFd"
+            }
+        }
+
+        assert!(fd_fits_inline::<SmallFd>());
+        assert!(!fd_fits_inline::<LargeFd>());
+
+        let mut small_fd = FileDescriptor::try_new(
+            SmallFd {
+                drops: Arc::clone(&drops),
+                flags: core::sync::atomic::AtomicU32::new(42),
+            },
+            HeapClass::CoreProcess,
+        )
+        .expect("inline SBO fd");
+        assert!(
+            matches!(small_fd.storage, FileDescriptorStorage::Inline { .. }),
+            "small FileOps must use the inline SBO variant"
+        );
+        assert_eq!(small_fd.type_name(), "SmallFd");
+        assert_eq!(small_fd.status_flags().unwrap(), 42);
+        // Exercise interior mutability through `&FileDescriptor` (`UnsafeCell` backing).
+        small_fd.set_status_flags(99).unwrap();
+        assert_eq!(small_fd.status_flags().unwrap(), 99);
+        assert_eq!(
+            small_fd
+                .as_any_mut()
+                .downcast_mut::<SmallFd>()
+                .unwrap()
+                .flags
+                .load(Ordering::Acquire),
+            99
+        );
+        let small_clone = small_fd.try_clone().expect("inline SBO clone");
+        assert!(matches!(
+            small_clone.storage,
+            FileDescriptorStorage::Inline { .. }
+        ));
+        assert_eq!(small_clone.status_flags().unwrap(), 99);
+        drop(small_fd);
+        drop(small_clone);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+
+        let large_fd = FileDescriptor::try_new(
+            LargeFd {
+                drops: Arc::clone(&drops),
+                _pad: [0; 8],
+            },
+            HeapClass::CoreProcess,
+        )
+        .expect("boxed fd");
+        assert!(
+            matches!(large_fd.storage, FileDescriptorStorage::Boxed { .. }),
+            "oversized FileOps must use the boxed HeapCharge variant"
+        );
+        drop(large_fd);
+        assert_eq!(drops.load(Ordering::Acquire), 3);
     }
 
     #[test]
@@ -15505,14 +16444,15 @@ pub fn cleanup_zombie(pid: ProcessId) {
         // the table slot was cleared in Phase 1c.
         // R154-3 / N3.6 FIX: Extract fd_table, dying address space, and region
         // pins under lock, then tear down page tables (with cond_resched) and
-        // run FileOps destructors OUTSIDE the Process lock.
+        // run FileOps destructors OUTSIDE the Process lock while retaining the
+        // small empty `AdmittedMap` shell for PCB recycling.
         let teardown = {
             let mut proc = process.lock();
             free_process_resources(&mut proc, keep_address_space)
         };
         // Process lock is released; tear down page tables preemptibly, release
         // region pins, and run FileOps destructors while PID/TGID pins are held.
-        teardown.finish(true);
+        let fds_to_drop = teardown.finish_returning_fd_shell(true);
 
         // Cross-subsystem cleanup: IPC endpoint teardown + futex waiter cleanup.
         // These callbacks may re-lock PROCESS_TABLE (e.g., thread_group_size(),
@@ -15532,7 +16472,15 @@ pub fn cleanup_zombie(pid: ProcessId) {
         // member or concurrent Phase-2 reaper remains. Kernel-stack RCU lag is
         // independently guarded by create_process's AlreadyMapped retry path.
         finish_reaping_identity(reaped_pid, tgid, &group);
+        // If this exiting process had parked recycled child PCBs charged to its
+        // own `HeapOwner`, drain them now so the owner's retained charges drop
+        // immediately on exit.
+        let exiting_owner_key = Arc::as_ptr(&group.heap_owner) as usize;
+        if Arc::strong_count(&group.heap_owner) > 1 {
+            drain_recycled_pcbs_for_owner(exiting_owner_key);
+        }
         drop(group);
+        try_recycle_reaped_pcb(process, fds_to_drop);
         klog!(Info, "Cleaned up zombie process {}", reaped_pid);
 
         // GAP-5 slice 4 G1: report the group only after this thread is fully
@@ -15805,6 +16753,13 @@ struct DeferredProcessTeardown {
 
 impl DeferredProcessTeardown {
     fn finish(self, allow_preempt: bool) {
+        drop(self.finish_returning_fd_shell(allow_preempt));
+    }
+
+    fn finish_returning_fd_shell(
+        mut self,
+        allow_preempt: bool,
+    ) -> AdmittedMap<i32, FileDescriptor> {
         if self.memory_space != 0 || self.user_memory_space != 0 {
             if allow_preempt {
                 free_address_space_with_kpti_preemptible(self.memory_space, self.user_memory_space);
@@ -15816,8 +16771,10 @@ impl DeferredProcessTeardown {
         // detached so each region pin outlives every PTE release.
         drop(self.shared_regions);
         drop(self.file_regions);
-        // R154-3: drop FileOps destructors outside the Process lock.
-        drop(self.fds);
+        // R154-3: run FileOps destructors outside the Process lock, returning
+        // the now-empty `AdmittedMap` shell for optional PCB recycle reuse.
+        self.fds.clear_retaining_capacity();
+        self.fds
     }
 }
 
@@ -16312,7 +17269,11 @@ fn free_address_space_with_kpti_inner(
                 let w1 = root_raw[base_idx + 1];
                 let w2 = root_raw[base_idx + 2];
                 let w3 = root_raw[base_idx + 3];
-                if (w0 | w1 | w2 | w3) != 0 {
+                let w4 = root_raw[base_idx + 4];
+                let w5 = root_raw[base_idx + 5];
+                let w6 = root_raw[base_idx + 6];
+                let w7 = root_raw[base_idx + 7];
+                if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0 {
                     if w0 != 0 {
                         root_raw[base_idx] = 0;
                     }
@@ -16325,8 +17286,20 @@ fn free_address_space_with_kpti_inner(
                     if w3 != 0 {
                         root_raw[base_idx + 3] = 0;
                     }
+                    if w4 != 0 {
+                        root_raw[base_idx + 4] = 0;
+                    }
+                    if w5 != 0 {
+                        root_raw[base_idx + 5] = 0;
+                    }
+                    if w6 != 0 {
+                        root_raw[base_idx + 6] = 0;
+                    }
+                    if w7 != 0 {
+                        root_raw[base_idx + 7] = 0;
+                    }
                 }
-                base_idx += 4;
+                base_idx += 8;
             }
 
             // 释放 PML4 帧本身并批量归还物理帧（数据页完整清零，已归零页表帧免冗余清零）
@@ -16335,6 +17308,74 @@ fn free_address_space_with_kpti_inner(
 
         data_batch.finish();
         pt_batch.finish_prezeroed();
+    }
+}
+
+/// Specialized leaf-level (PT, level 1) page-table teardown using 8x-u64
+/// cache-line zero-skipping, direct raw-u64 PTE inspection, and software
+/// prefetching across each cache line's `PAGE_REF_COUNT` slots.
+///
+/// Clears every non-zero entry unconditionally so the entire 4 KiB PT frame is
+/// guaranteed all-zero before returning to `free_prezeroed_pages_batch`.
+/// Preserves RF178-31 (skip supervisor identity-map leaves) and R123-1 (free
+/// non-present user leaves that still encode a non-zero physical address).
+#[inline]
+unsafe fn free_leaf_pt(
+    table: &mut PageTable,
+    data_batch: &mut AddressSpaceFreeBatch,
+    zone0: Option<mm::memory::CowZone0Snapshot>,
+) {
+    const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+    const PTE_PRESENT_BIT: u64 = 1 << 0;
+    const PTE_USER_BIT: u64 = 1 << 2;
+    let raw = &mut *(table as *mut PageTable).cast::<[u64; 512]>();
+
+    let mut base_idx = 0usize;
+    while base_idx < 512 {
+        let w0 = raw[base_idx];
+        let w1 = raw[base_idx + 1];
+        let w2 = raw[base_idx + 2];
+        let w3 = raw[base_idx + 3];
+        let w4 = raw[base_idx + 4];
+        let w5 = raw[base_idx + 5];
+        let w6 = raw[base_idx + 6];
+        let w7 = raw[base_idx + 7];
+        if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) == 0 {
+            base_idx += 8;
+            continue;
+        }
+        let words = [w0, w1, w2, w3, w4, w5, w6, w7];
+        let mut phys_line = [0u64; 8];
+        let mut phys_len = 0usize;
+        for (off, &raw_val) in words.iter().enumerate() {
+            if raw_val == 0 {
+                continue;
+            }
+            raw[base_idx + off] = 0;
+            if (raw_val & PTE_USER_BIT) == 0 {
+                continue;
+            }
+            let entry_phys = raw_val & PTE_ADDR_MASK;
+            if (raw_val & PTE_PRESENT_BIT) != 0 || entry_phys != 0 {
+                phys_line[phys_len] = entry_phys;
+                phys_len += 1;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(z0) = zone0 {
+            for &p in &phys_line[..phys_len] {
+                if let Some(slot) = z0.slot_for_phys(p) {
+                    core::arch::x86_64::_mm_prefetch(
+                        (slot as *const core::sync::atomic::AtomicU32).cast::<i8>(),
+                        core::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        }
+        for &p in &phys_line[..phys_len] {
+            free_leaf_frame(PhysAddr::new(p), data_batch, zone0);
+        }
+        base_idx += 8;
     }
 }
 
@@ -16357,13 +17398,20 @@ unsafe fn free_page_table_level(
     zone0: Option<mm::memory::CowZone0Snapshot>,
     allow_preempt: bool,
 ) {
+    if level == 1 {
+        free_leaf_pt(table, data_batch, zone0);
+        return;
+    }
     // PML4 只处理用户空间条目 (0-255)，其他层级处理全部 512 条目。
-    // Fast sparse scan: skip 4 zero 64-bit PTEs at a time.
+    // Fast sparse scan: skip 8 zero 64-bit PTEs (one 64-byte cache line) at a time.
     const _: () = assert!(
         core::mem::size_of::<x86_64::structures::paging::page_table::PageTableEntry>() == 8
     );
     const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
     const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+    const PTE_PRESENT_BIT: u64 = 1 << 0;
+    const PTE_USER_BIT: u64 = 1 << 2;
+    const PTE_HUGE_BIT: u64 = 1 << 7;
     let idx_limit = if level == 4 { 256usize } else { 512usize };
     let raw = &mut *(table as *mut PageTable).cast::<[u64; 512]>();
 
@@ -16373,71 +17421,32 @@ unsafe fn free_page_table_level(
         let w1 = raw[base_idx + 1];
         let w2 = raw[base_idx + 2];
         let w3 = raw[base_idx + 3];
-        if (w0 | w1 | w2 | w3) == 0 {
-            base_idx += 4;
+        let w4 = raw[base_idx + 4];
+        let w5 = raw[base_idx + 5];
+        let w6 = raw[base_idx + 6];
+        let w7 = raw[base_idx + 7];
+        if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) == 0 {
+            base_idx += 8;
             continue;
         }
-        for idx in base_idx..base_idx + 4 {
-            let raw_val = raw[idx];
+        let words = [w0, w1, w2, w3, w4, w5, w6, w7];
+        for (off, &raw_val) in words.iter().enumerate() {
             if raw_val == 0 {
                 continue;
             }
             // Clear unconditionally before descending/freeing so every visited
             // non-zero entry is guaranteed zero when this table frame returns
             // to `free_prezeroed_pages_batch`.
-            raw[idx] = 0;
-
-            let flags = PageTableFlags::from_bits_truncate(raw_val);
-            let entry_phys = PhysAddr::new(raw_val & PTE_ADDR_MASK);
-
-            // RF178-31: the low identity map is supervisor-only and shared. COW
-            // clones copy those leaves but never own their physical frames; only
-            // the private intermediate page-table frames are reclaimed below.
-            let is_leaf = level == 1 || flags.contains(PageTableFlags::HUGE_PAGE);
-            if is_leaf && !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
-                continue;
-            }
+            raw[base_idx + off] = 0;
 
             // RF180-20 FIX: supervisor-only intermediate entries in the user-half
-            // are shared kernel tables (until D0-ISO-1 Approach A, the identity map
-            // `deep_copy_identity_for_user` copied in; user address spaces now have
-            // none). Such an entry is never walked or returned to the buddy
-            // allocator during private user-AS teardown.
-            // User-owned ELF page-table branches retain USER_ACCESSIBLE at every
-            // intermediate level and continue through the recursive cleanup below.
-            if !is_leaf && !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+            // are shared kernel tables and never walked or freed.
+            if (raw_val & PTE_USER_BIT) == 0 || (raw_val & PTE_PRESENT_BIT) == 0 {
                 continue;
             }
 
-            // R123-1 defense-in-depth: Reclaim leaf frames referenced by non-present
-            // PTEs. A buggy PROT_NONE mmap path could install non-present leaf entries
-            // that still encode a physical frame address. Older code skipped all
-            // non-PRESENT entries, leaking those frames permanently. At level 1 (PT),
-            // if the PTE is non-present but encodes a non-zero physical address, free
-            // the frame. At higher levels, skip non-present entries (intermediate page
-            // table structures are always present when valid).
-            if level == 1 && !flags.contains(PageTableFlags::PRESENT) {
-                if entry_phys.as_u64() != 0 {
-                    free_leaf_frame(entry_phys, data_batch, zone0);
-                }
-                continue;
-            }
-
-            if !flags.contains(PageTableFlags::PRESENT) {
-                continue;
-            }
-
-            // 检查是否是大页 (2MB 或 1GB)
-            //
-            // R192 FIX (LEAD-TEARDOWN-HUGE-1), superseding R49-2: no path maps a
-            // user huge page (every user mapping is 4 KiB, and fork refuses a USER
-            // huge leaf), so one here is an anomaly, such as a supervisor identity
-            // leaf that gained USER through `map_to`'s parent-flag OR before the
-            // R192-2 guard. Its frames are not this address space's: freeing the
-            // base frame (R49-2) could hand a live kernel or MMIO frame to the
-            // allocator. Drop the entry and leak the frame, failing safe.
-            // Bit 7 of a PT entry is PAT, not a page size: only levels 2-3 map huge.
-            if level > 1 && flags.contains(PageTableFlags::HUGE_PAGE) {
+            // R192 FIX (LEAD-TEARDOWN-HUGE-1): no path maps a user huge page.
+            if (raw_val & PTE_HUGE_BIT) != 0 {
                 klog_force!(
                     "[MM] teardown: dropped an unexpected USER huge leaf (level {}); frame not freed",
                     level
@@ -16445,12 +17454,11 @@ unsafe fn free_page_table_level(
                 continue;
             }
 
-            if level == 1 {
-                // PT 层级的叶子节点：释放 4KB 物理帧（数据页走完整清零批次）
-                free_leaf_frame(entry_phys, data_batch, zone0);
+            let entry_phys = PhysAddr::new(raw_val & PTE_ADDR_MASK);
+            let next_table = phys_to_virt_table(entry_phys);
+            if level == 2 {
+                free_leaf_pt(next_table, data_batch, zone0);
             } else {
-                // 中间节点：递归处理并清空子页表全部 512 项
-                let next_table = phys_to_virt_table(entry_phys);
                 free_page_table_level(
                     next_table,
                     level - 1,
@@ -16459,20 +17467,20 @@ unsafe fn free_page_table_level(
                     zone0,
                     allow_preempt,
                 );
+            }
 
-                // 子页表帧现已 100% 归零，走免清零 PCP 复用批次
-                let next_frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(entry_phys);
-                pt_batch.push_prezeroed(next_frame);
-                // N3.6: Voluntary preemption safepoint after tearing down each
-                // 2 MiB PT subtree (level == 2, strictly when caller holds zero
-                // spinlocks and zero global admission guards) so exiting large
-                // address spaces never starve runnable tasks on this CPU.
-                if allow_preempt && level == 2 {
-                    crate::scheduler_hook::cond_resched();
-                }
+            // 子页表帧现已 100% 归零，走免清零 PCP 复用批次
+            let next_frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(entry_phys);
+            pt_batch.push_prezeroed(next_frame);
+            // N3.6: Voluntary preemption safepoint after tearing down each
+            // 2 MiB PT subtree (level == 2, strictly when caller holds zero
+            // spinlocks and zero global admission guards) so exiting large
+            // address spaces never starve runnable tasks on this CPU.
+            if allow_preempt && level == 2 {
+                crate::scheduler_hook::cond_resched();
             }
         }
-        base_idx += 4;
+        base_idx += 8;
     }
 }
 

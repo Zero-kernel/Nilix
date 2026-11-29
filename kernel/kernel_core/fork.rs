@@ -1208,14 +1208,17 @@ fn fork_prepare_child_state(
     // memory.max amount.
     let child_fd_count = child.files.lock().fd_table.len() as u64;
     let mut charge_guard = ForkChargeGuard::new(parent.cgroup_id);
-    if child_fd_count != 0 {
-        crate::cgroup::try_charge_fds(parent.cgroup_id, child_fd_count)
-            .map_err(|_| ForkError::CgroupFilesLimitExceeded)?;
+    if child_fd_count != 0 || fork_charge_bytes != 0 {
+        crate::cgroup::try_charge_fork_resources(
+            parent.cgroup_id,
+            child_fd_count,
+            fork_charge_bytes,
+        )
+        .map_err(|err| match err {
+            crate::cgroup::CgroupError::FdsLimitExceeded => ForkError::CgroupFilesLimitExceeded,
+            _ => ForkError::MemoryAllocationFailed,
+        })?;
         charge_guard.fd_count = child_fd_count;
-    }
-    if fork_charge_bytes != 0 {
-        crate::cgroup::try_charge_memory(parent.cgroup_id, fork_charge_bytes)
-            .map_err(|_| ForkError::MemoryAllocationFailed)?;
         charge_guard.memory_bytes = fork_charge_bytes;
     }
 
@@ -1256,7 +1259,7 @@ fn fork_inner(
     // page-table transaction also prepares KPTI before touching the parent,
     // so nothing below this call can return an error after parent PTEs have
     // become read-only.
-    let mut table_pool = CowTableFramePool::new();
+    let mut table_pool = CowTableFramePool::new_for_fork();
     let child_root_frame = table_pool
         .alloc()
         .ok_or(ForkError::MemoryAllocationFailed)?;
@@ -1521,8 +1524,8 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
         let child_pml4 = phys_to_virt_table(child_root.start_address());
 
         // Issue #109 §1.1 (H4): snapshot shared kernel high-half (256..512) under KERNEL_PT_LOCK.
-        // `child_pml4` is pre-zeroed (Buddy Invariant S2), so sparse 4x-u64 copy
-        // writes only the ~5 non-zero kernel high-half slots instead of 2048 bytes.
+        // `child_pml4` is pre-zeroed (Buddy Invariant S2), so sparse 8x-u64
+        // (cache-line) copy writes only the ~5 non-zero kernel high-half slots.
         with_kernel_pt_lock(|| {
             const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
             const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
@@ -1534,7 +1537,11 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
                 let w1 = src_raw[base + 1];
                 let w2 = src_raw[base + 2];
                 let w3 = src_raw[base + 3];
-                if (w0 | w1 | w2 | w3) != 0 {
+                let w4 = src_raw[base + 4];
+                let w5 = src_raw[base + 5];
+                let w6 = src_raw[base + 6];
+                let w7 = src_raw[base + 7];
+                if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0 {
                     if w0 != 0 {
                         dst_raw[base] = w0;
                     }
@@ -1547,8 +1554,20 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
                     if w3 != 0 {
                         dst_raw[base + 3] = w3;
                     }
+                    if w4 != 0 {
+                        dst_raw[base + 4] = w4;
+                    }
+                    if w5 != 0 {
+                        dst_raw[base + 5] = w5;
+                    }
+                    if w6 != 0 {
+                        dst_raw[base + 6] = w6;
+                    }
+                    if w7 != 0 {
+                        dst_raw[base + 7] = w7;
+                    }
                 }
-                base += 4;
+                base += 8;
             }
         });
         // The recursive slot names its own root, as in
@@ -1649,6 +1668,11 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             plan.leaf_updates.len(),
             table_frames.len()
         );
+
+        let total_pt_frames = 1usize
+            .saturating_add(table_frames.len())
+            .saturating_add(usize::from(user_memory_space != 0));
+        record_fork_pt_frame_hint(total_pt_frames);
 
         Ok(user_memory_space)
     })
@@ -3029,8 +3053,24 @@ impl PhysicalPageRefCount {
         let leaves = plan.leaf_updates.as_mut_slice();
         debug_assert!(leaves.iter().all(|leaf| leaf.ref_delta == 0));
         let zone0 = mm::memory::cow_zone0_snapshot();
+        let len = leaves.len();
 
-        for index in 0..leaves.len() {
+        for index in 0..len {
+            // Prefetch the scattered PAGE_REF_COUNT slot 4 leaves ahead so
+            // L2/DRAM cache misses overlap across consecutive atomic updates.
+            #[cfg(target_arch = "x86_64")]
+            if index + 4 < len {
+                let pf_phys = leaves[index + 4].phys_addr.as_u64() as usize;
+                if let Some(pf_slot) = Self::slot_with_zone0(pf_phys, zone0) {
+                    unsafe {
+                        core::arch::x86_64::_mm_prefetch(
+                            (pf_slot as *const AtomicU32).cast::<i8>(),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+            }
+
             let (phys_addr, flags, shared) = {
                 let leaf = &leaves[index];
                 (
@@ -3410,30 +3450,68 @@ impl CowClonePlan {
     }
 }
 
-const COW_TABLE_POOL_REFILL: usize = 12;
+const COW_TABLE_POOL_REFILL: usize = 16;
+const COW_TABLE_POOL_MIN_HINT: usize = 4;
+const COW_TABLE_POOL_DEFAULT_HINT: u8 = 10;
+
+/// Per-CPU adaptive page-table frame-count hint for `CowTableFramePool`.
+///
+/// Recording the exact number of frames consumed by the previous `fork()` on
+/// this CPU lets steady-state forks pop the exact frame count (e.g., 9 frames:
+/// kernel PML4 + 7 intermediates + KPTI user PML4) in one PCP batch hold so
+/// `Drop` returns 0 unused spares.
+static LAST_FORK_PT_COUNT: [core::sync::atomic::AtomicU8; 64] =
+    [const { core::sync::atomic::AtomicU8::new(COW_TABLE_POOL_DEFAULT_HINT) }; 64];
+
+#[inline]
+fn load_fork_pt_frame_hint() -> usize {
+    let cpu = cpu_local::current_cpu_id() % LAST_FORK_PT_COUNT.len();
+    let hint = LAST_FORK_PT_COUNT[cpu].load(Ordering::Relaxed) as usize;
+    hint.clamp(COW_TABLE_POOL_MIN_HINT, COW_TABLE_POOL_REFILL)
+}
+
+#[inline]
+fn record_fork_pt_frame_hint(used_frames: usize) {
+    let cpu = cpu_local::current_cpu_id() % LAST_FORK_PT_COUNT.len();
+    let clamped = used_frames.clamp(COW_TABLE_POOL_MIN_HINT, COW_TABLE_POOL_REFILL) as u8;
+    LAST_FORK_PT_COUNT[cpu].store(clamped, Ordering::Relaxed);
+}
 
 /// Stack-inline pre-zeroed frame pool for intermediate COW page-table frames.
 ///
-/// Refills up to `COW_TABLE_POOL_REFILL` frames in one best-effort batched
-/// PCP/buddy call (`alloc_physical_pages_batch_best_effort`) so optional spares
-/// never trigger the global OOM killer, falling back to a single mandatory
-/// OOM-capable allocation (`alloc_physical_pages(1)`) only when zero frames
-/// could be obtained. Returns any unused remainder on `Drop` in one
-/// `free_physical_pages_batch` call so fork never leaks frames on early
+/// Refills up to `initial_refill` (or `COW_TABLE_POOL_REFILL` on overflow)
+/// frames in one best-effort batched PCP/buddy call
+/// (`alloc_physical_pages_batch_best_effort`) so optional spares never trigger
+/// the global OOM killer, falling back to a single mandatory OOM-capable
+/// allocation (`alloc_physical_pages(1)`) only when zero frames could be
+/// obtained. Returns any unused remainder on `Drop` in one
+/// `free_prezeroed_pages_batch` call so fork never leaks frames on early
 /// completion or rollback.
 struct CowTableFramePool {
     frames: [PhysFrame<Size4KiB>; COW_TABLE_POOL_REFILL],
     next: usize,
     len: usize,
+    refill_target: usize,
 }
 
 impl CowTableFramePool {
     #[inline]
     fn new() -> Self {
+        Self::with_refill_target(COW_TABLE_POOL_REFILL)
+    }
+
+    #[inline]
+    fn new_for_fork() -> Self {
+        Self::with_refill_target(load_fork_pt_frame_hint())
+    }
+
+    #[inline]
+    fn with_refill_target(refill_target: usize) -> Self {
         Self {
             frames: [PhysFrame::containing_address(PhysAddr::new(0)); COW_TABLE_POOL_REFILL],
             next: 0,
             len: 0,
+            refill_target: refill_target.clamp(1, COW_TABLE_POOL_REFILL),
         }
     }
 
@@ -3445,7 +3523,11 @@ impl CowTableFramePool {
     ) -> Option<PhysFrame<Size4KiB>> {
         if self.next == self.len {
             self.next = 0;
-            self.len = refill_best_effort(&mut self.frames).min(COW_TABLE_POOL_REFILL);
+            let want = self.refill_target;
+            self.len = refill_best_effort(&mut self.frames[..want]).min(want);
+            // If a larger address space exhausts the initial exact-sized hint,
+            // widen subsequent refills to full batch capacity.
+            self.refill_target = COW_TABLE_POOL_REFILL;
             if self.len == 0 {
                 return alloc_mandatory_one();
             }
@@ -3483,10 +3565,131 @@ impl Drop for CowTableFramePool {
     }
 }
 
+const RAW_PTE_PRESENT: u64 = 1 << 0;
+const RAW_PTE_WRITABLE: u64 = 1 << 1;
+const RAW_PTE_USER: u64 = 1 << 2;
+const RAW_PTE_HUGE: u64 = 1 << 7;
+const RAW_PTE_COW: u64 = 1 << 9;
+const RAW_PTE_COW_RO: u64 = 1 << 10;
+const RAW_PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+/// Specialized leaf-level (PT, level 1) COW clone using 8x-u64 cache-line
+/// zero-skipping and direct raw-u64 PTE flag manipulation.
+///
+/// Supervisor-only identity-map leaves are copied directly without entering
+/// `CowClonePlan` (they neither stage refcounts nor mutate parent flags).
+/// When `shared_ranges` is empty (pruned at level 2 whenever the 2 MiB PD span
+/// has no shared overlap), skips per-leaf range checks completely.
+#[inline]
+fn clone_leaf_pt(
+    parent: &mut PageTable,
+    child: &mut PageTable,
+    plan: &mut CowClonePlan,
+    virt_base: usize,
+    shared_ranges: &[(usize, usize)],
+) -> Result<(), ForkError> {
+    const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
+    const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
+    let parent_ptr = (parent as *mut PageTable).cast::<u64>();
+    let child_ptr = (child as *mut PageTable).cast::<u64>();
+    let has_shared = !shared_ranges.is_empty();
+
+    let mut base_idx = 0usize;
+    while base_idx < 512 {
+        let (w0, w1, w2, w3, w4, w5, w6, w7) = unsafe {
+            (
+                *parent_ptr.add(base_idx),
+                *parent_ptr.add(base_idx + 1),
+                *parent_ptr.add(base_idx + 2),
+                *parent_ptr.add(base_idx + 3),
+                *parent_ptr.add(base_idx + 4),
+                *parent_ptr.add(base_idx + 5),
+                *parent_ptr.add(base_idx + 6),
+                *parent_ptr.add(base_idx + 7),
+            )
+        };
+        if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) == 0 {
+            base_idx += 8;
+            continue;
+        }
+        let words = [w0, w1, w2, w3, w4, w5, w6, w7];
+        for (off, &raw) in words.iter().enumerate() {
+            if (raw & RAW_PTE_PRESENT) == 0 {
+                continue;
+            }
+            let idx = base_idx + off;
+            if (raw & RAW_PTE_USER) == 0 {
+                // Supervisor-only leaf: copy verbatim, no refcount or parent mutation.
+                unsafe {
+                    *child_ptr.add(idx) = raw;
+                }
+                continue;
+            }
+            let entry_base = virt_base | (idx << 12);
+            let shared = if has_shared {
+                let leaf_end = entry_base
+                    .checked_add(0x1000)
+                    .ok_or(ForkError::PageTableCopyFailed)?;
+                shared_ranges
+                    .iter()
+                    .any(|&(start, end)| entry_base < end && leaf_end > start)
+            } else {
+                false
+            };
+
+            let original_flags = PageTableFlags::from_bits_truncate(raw);
+            let phys_addr = PhysAddr::new(raw & RAW_PTE_ADDR_MASK);
+            let child_raw = if shared {
+                raw & !(RAW_PTE_COW | RAW_PTE_COW_RO)
+            } else if (raw & (RAW_PTE_WRITABLE | RAW_PTE_COW)) != 0 {
+                (raw & !(RAW_PTE_WRITABLE | RAW_PTE_COW_RO)) | RAW_PTE_COW
+            } else {
+                (raw & !RAW_PTE_COW) | RAW_PTE_COW_RO
+            };
+
+            let leaf_idx = plan.leaf_updates.len();
+            plan.leaf_updates.try_push(LeafUpdate {
+                entry_ptr: unsafe { parent_ptr.add(idx).cast::<PageTableEntry>() },
+                original_flags,
+                phys_addr,
+                ref_delta: 0,
+                shared,
+            })?;
+            if !shared {
+                if (raw & RAW_PTE_WRITABLE) != 0 {
+                    if plan.write_protected_count < COW_MAX_TARGETED_FLUSH_PAGES {
+                        plan.write_protected_addrs[plan.write_protected_count] =
+                            VirtAddr::new(entry_base as u64);
+                    }
+                    plan.write_protected_count = plan.write_protected_count.saturating_add(1);
+                }
+                if child_raw != raw {
+                    if !plan.parent_dirty_overflow
+                        && plan.parent_dirty_len < COW_MAX_FAST_PARENT_UPDATES
+                        && leaf_idx <= u16::MAX as usize
+                    {
+                        plan.parent_dirty_indices[plan.parent_dirty_len] = leaf_idx as u16;
+                        plan.parent_dirty_len += 1;
+                    } else {
+                        plan.parent_dirty_overflow = true;
+                    }
+                }
+            }
+            unsafe {
+                *child_ptr.add(idx) = child_raw;
+            }
+        }
+        base_idx += 8;
+    }
+    Ok(())
+}
+
 /// R180-19 PREPARE: single-pass child page-table tree construction without
-/// touching any parent PTE. Uses 4x u64 zero-skipping and pre-zeroed order-0
-/// table frames (Buddy Invariant S2). On any allocation failure, callers roll
-/// back `child_pml4[0..256]` and every frame recorded in `table_frames`.
+/// touching any parent PTE. Uses 8x-u64 (64-byte cache-line) zero-skipping,
+/// 2 MiB `shared_ranges` pruning at level 2, specialized leaf-PT cloning, and
+/// pre-zeroed order-0 table frames (Buddy Invariant S2). On any allocation
+/// failure, callers roll back `child_pml4[0..256]` and every frame recorded in
+/// `table_frames`.
 fn clone_child_level(
     parent: &mut PageTable,
     child: &mut PageTable,
@@ -3497,6 +3700,9 @@ fn clone_child_level(
     virt_base: usize,
     shared_ranges: &[(usize, usize)],
 ) -> Result<(), ForkError> {
+    if level == 1 {
+        return clone_leaf_pt(parent, child, plan, virt_base, shared_ranges);
+    }
     const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
     const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
     let idx_limit = if level == 4 { 256usize } else { 512usize };
@@ -3504,50 +3710,47 @@ fn clone_child_level(
         4 => 39,
         3 => 30,
         2 => 21,
-        1 => 12,
         _ => return Err(ForkError::PageTableCopyFailed),
     };
     let raw_ptr = (parent as *const PageTable).cast::<u64>();
 
     let mut base_idx = 0usize;
     while base_idx < idx_limit {
-        let (w0, w1, w2, w3) = unsafe {
+        let (w0, w1, w2, w3, w4, w5, w6, w7) = unsafe {
             (
                 *raw_ptr.add(base_idx),
                 *raw_ptr.add(base_idx + 1),
                 *raw_ptr.add(base_idx + 2),
                 *raw_ptr.add(base_idx + 3),
+                *raw_ptr.add(base_idx + 4),
+                *raw_ptr.add(base_idx + 5),
+                *raw_ptr.add(base_idx + 6),
+                *raw_ptr.add(base_idx + 7),
             )
         };
-        if (w0 | w1 | w2 | w3) == 0 {
-            base_idx += 4;
+        if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) == 0 {
+            base_idx += 8;
             continue;
         }
-        for idx in base_idx..base_idx + 4 {
-            if unsafe { *raw_ptr.add(idx) } == 0 {
+        let words = [w0, w1, w2, w3, w4, w5, w6, w7];
+        for (off, &raw) in words.iter().enumerate() {
+            if (raw & RAW_PTE_PRESENT) == 0 {
                 continue;
             }
-            let entry = &mut parent[idx];
-            let entry_flags = entry.flags();
-            if entry.is_unused() || !entry_flags.contains(PageTableFlags::PRESENT) {
-                continue;
-            }
+            let idx = base_idx + off;
 
             // RF180-20 FIX: preserve supervisor-only identity-map intermediates as
             // shared pointers. Allocating private copies here would make teardown
             // ambiguous and either corrupt the shared tree or leak the private one.
-            if level > 1 && !entry_flags.contains(PageTableFlags::USER_ACCESSIBLE) {
-                child[idx] = entry.clone();
+            if (raw & RAW_PTE_USER) == 0 {
+                child[idx] = parent[idx].clone();
                 continue;
             }
 
             let entry_base = virt_base | (idx << shift);
-            if level == 1 || entry_flags.contains(PageTableFlags::HUGE_PAGE) {
-                let leaf_len = if entry_flags.contains(PageTableFlags::HUGE_PAGE) {
-                    1usize << shift
-                } else {
-                    1usize << 12
-                };
+            if (raw & RAW_PTE_HUGE) != 0 {
+                let entry = &mut parent[idx];
+                let leaf_len = 1usize << shift;
                 let leaf_end = entry_base
                     .checked_add(leaf_len)
                     .ok_or(ForkError::PageTableCopyFailed)?;
@@ -3570,23 +3773,39 @@ fn clone_child_level(
                     debug_assert_table_zeroed(frame);
                 }
 
+                let entry_flags = PageTableFlags::from_bits_truncate(raw);
                 child[idx].set_addr(frame.start_address(), entry_flags);
 
-                let parent_next = unsafe { phys_to_virt_table(entry.addr()) };
+                let parent_next =
+                    unsafe { phys_to_virt_table(PhysAddr::new(raw & RAW_PTE_ADDR_MASK)) };
                 let child_next = unsafe { phys_to_virt_table(frame.start_address()) };
-                clone_child_level(
-                    parent_next,
-                    child_next,
-                    table_pool,
-                    table_frames,
-                    plan,
-                    level - 1,
-                    entry_base,
-                    shared_ranges,
-                )?;
+                if level == 2 {
+                    let pd_end = entry_base.saturating_add(1usize << 21);
+                    let leaf_shared = if shared_ranges.is_empty()
+                        || !shared_ranges
+                            .iter()
+                            .any(|&(start, end)| entry_base < end && pd_end > start)
+                    {
+                        &[]
+                    } else {
+                        shared_ranges
+                    };
+                    clone_leaf_pt(parent_next, child_next, plan, entry_base, leaf_shared)?;
+                } else {
+                    clone_child_level(
+                        parent_next,
+                        child_next,
+                        table_pool,
+                        table_frames,
+                        plan,
+                        level - 1,
+                        entry_base,
+                        shared_ranges,
+                    )?;
+                }
             }
         }
-        base_idx += 4;
+        base_idx += 8;
     }
     Ok(())
 }
@@ -4643,7 +4862,11 @@ fn create_kpti_user_pml4_with_pool(
             let w1 = *src_ptr.add(base + 1);
             let w2 = *src_ptr.add(base + 2);
             let w3 = *src_ptr.add(base + 3);
-            if (w0 | w1 | w2 | w3) != 0 {
+            let w4 = *src_ptr.add(base + 4);
+            let w5 = *src_ptr.add(base + 5);
+            let w6 = *src_ptr.add(base + 6);
+            let w7 = *src_ptr.add(base + 7);
+            if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0 {
                 if w0 != 0 {
                     *dst_ptr.add(base) = w0;
                 }
@@ -4656,8 +4879,20 @@ fn create_kpti_user_pml4_with_pool(
                 if w3 != 0 {
                     *dst_ptr.add(base + 3) = w3;
                 }
+                if w4 != 0 {
+                    *dst_ptr.add(base + 4) = w4;
+                }
+                if w5 != 0 {
+                    *dst_ptr.add(base + 5) = w5;
+                }
+                if w6 != 0 {
+                    *dst_ptr.add(base + 6) = w6;
+                }
+                if w7 != 0 {
+                    *dst_ptr.add(base + 7) = w7;
+                }
             }
-            base += 4;
+            base += 8;
         }
 
         // ── Ensure no recursive mapping ──
@@ -4758,7 +4993,11 @@ pub(crate) unsafe fn detach_and_zero_kpti_user_pml4(
         let w1 = raw[base + 1];
         let w2 = raw[base + 2];
         let w3 = raw[base + 3];
-        if (w0 | w1 | w2 | w3) != 0 {
+        let w4 = raw[base + 4];
+        let w5 = raw[base + 5];
+        let w6 = raw[base + 6];
+        let w7 = raw[base + 7];
+        if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0 {
             if w0 != 0 {
                 raw[base] = 0;
             }
@@ -4771,8 +5010,20 @@ pub(crate) unsafe fn detach_and_zero_kpti_user_pml4(
             if w3 != 0 {
                 raw[base + 3] = 0;
             }
+            if w4 != 0 {
+                raw[base + 4] = 0;
+            }
+            if w5 != 0 {
+                raw[base + 5] = 0;
+            }
+            if w6 != 0 {
+                raw[base + 6] = 0;
+            }
+            if w7 != 0 {
+                raw[base + 7] = 0;
+            }
         }
-        base += 4;
+        base += 8;
     }
     (Some(root_frame), private_island_pdpt)
 }
