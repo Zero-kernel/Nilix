@@ -15492,15 +15492,16 @@ pub fn cleanup_zombie(pid: ProcessId) {
         // Free kernel-internal resources (stack, mmap, fd_table, address space).
         // This is safe because the Arc we hold is the only remaining reference —
         // the table slot was cleared in Phase 1c.
-        // R154-3 FIX: Extract fd_table under lock, drop destructors outside to
-        // prevent lock inversion (socket close → wake_all → other Process lock).
-        let fds_to_drop = {
+        // R154-3 / N3.6 FIX: Extract fd_table, dying address space, and region
+        // pins under lock, then tear down page tables (with cond_resched) and
+        // run FileOps destructors OUTSIDE the Process lock.
+        let teardown = {
             let mut proc = process.lock();
             free_process_resources(&mut proc, keep_address_space)
         };
-        // Process lock is released; run FileOps destructors while the PID/TGID
-        // pins are still held because they can wake PID-keyed waiters.
-        drop(fds_to_drop);
+        // Process lock is released; tear down page tables preemptibly, release
+        // region pins, and run FileOps destructors while PID/TGID pins are held.
+        teardown.finish(true);
 
         // Cross-subsystem cleanup: IPC endpoint teardown + futex waiter cleanup.
         // These callbacks may re-lock PROCESS_TABLE (e.g., thread_group_size(),
@@ -15672,12 +15673,12 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
         }
 
         // Free kernel-internal resources (stack, mmap, fd_table, address space).
-        // R154-3 FIX: Extract fd_table under lock, drop destructors outside.
-        let _fds_to_drop = {
+        // R154-3 / N3.6 FIX: Extract fd_table + address space under lock, tear down outside.
+        let teardown = {
             let mut proc = process.lock();
             free_process_resources(&mut proc, keep_address_space)
         };
-        // _fds_to_drop dropped here — safe for socket destructors outside lock.
+        teardown.finish(false);
 
         // F.1 PID Namespace: Detach from all namespaces.
         crate::pid_namespace::detach_pid_chain(&pid_ns_chain, pid);
@@ -15780,10 +15781,36 @@ fn release_files_owner_locked(
 ///
 /// * `proc` - 进程引用
 /// * `keep_address_space` - R24-1 fix: 如果为 true，不释放地址空间（其他线程仍在使用）
-fn free_process_resources(
-    proc: &mut Process,
-    keep_address_space: bool,
-) -> AdmittedMap<i32, FileDescriptor> {
+/// N3.6: Resources detached from a dying `Process` under `proc.lock()` whose
+/// heavy teardown (page-table walk, region pin release, and FileOps drop)
+/// runs strictly AFTER `proc.lock()` and `proc.mm.lock()` are released.
+struct DeferredProcessTeardown {
+    fds: AdmittedMap<i32, FileDescriptor>,
+    memory_space: usize,
+    user_memory_space: usize,
+    shared_regions: Option<AdmittedMap<usize, Arc<crate::SharedAnonRegion>>>,
+    file_regions: Option<AdmittedMap<usize, FileMmapRegion>>,
+}
+
+impl DeferredProcessTeardown {
+    fn finish(self, allow_preempt: bool) {
+        if self.memory_space != 0 || self.user_memory_space != 0 {
+            if allow_preempt {
+                free_address_space_with_kpti_preemptible(self.memory_space, self.user_memory_space);
+            } else {
+                free_address_space_with_kpti(self.memory_space, self.user_memory_space);
+            }
+        }
+        // Drop shared/file regions only after all address-space leaves have been
+        // detached so each region pin outlives every PTE release.
+        drop(self.shared_regions);
+        drop(self.file_regions);
+        // R154-3: drop FileOps destructors outside the Process lock.
+        drop(self.fds);
+    }
+}
+
+fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> DeferredProcessTeardown {
     // D3-ARC-MM-SHARED: Lock the shared MmState to access mmap/brk metadata.
     // For shared MmState (CLONE_VM), Arc::strong_count > 1 means other tasks
     // still reference this mm — non-last exit must NOT uncharge cgroup memory.
@@ -15937,9 +15964,11 @@ fn free_process_resources(
         release_files_owner_locked(proc, &files)
     };
 
-    // 如果进程拥有独立的页表（memory_space != 0），释放页表及其管理的物理帧
+    // 如果进程拥有独立的页表（memory_space != 0），提取后在释放 proc.lock() 之外再回收
     // R24-1 fix: 检查是否有其他线程共享地址空间，只有在无共享引用时才释放
     // 如果该线程是最后持有者（keep_address_space 为 false），也要释放地址空间避免泄漏
+    let mut deferred_memory_space = 0usize;
+    let mut deferred_user_memory_space = 0usize;
     if proc.memory_space != 0 {
         if keep_address_space {
             // 线程或被共享的地址空间不释放，只清零引用
@@ -15952,31 +15981,23 @@ fn free_process_resources(
             proc.memory_space = 0;
             proc.user_memory_space = 0;
         } else {
-            // H.3 KPTI: Detach and clear the user PML4 root BEFORE freeing the
-            // kernel PML4's shared user-half sub-tables, returning both in one
-            // `free_prezeroed_pages_batch` PCP hold.
-            let user_memory_space = proc.user_memory_space;
+            // H.3 KPTI / N3.6: Detach roots from the PCB under lock, then free
+            // page tables after dropping proc.lock() so long address-space walks
+            // never hold the PCB spinlock and can call cond_resched() safely.
+            deferred_memory_space = proc.memory_space;
+            deferred_user_memory_space = proc.user_memory_space;
+            proc.memory_space = 0;
             proc.user_memory_space = 0;
 
-            // R104-2 FIX: Capture root before free for debug print, but gate the
-            // print behind debug_assertions to avoid leaking PT root addresses.
             #[cfg(debug_assertions)]
-            let _saved_root = proc.memory_space;
-            free_address_space_with_kpti(proc.memory_space, user_memory_space);
+            let _saved_root = deferred_memory_space;
             kprintln!(
-                "  Released page table hierarchy for process {} (root=0x{:x})",
+                "  Releasing page table hierarchy for process {} (root=0x{:x})",
                 proc.pid,
                 _saved_root
             );
-            proc.memory_space = 0;
         }
     }
-
-    // Drop shared regions only after all address-space leaves have been
-    // detached.  This releases each region pin and first-toucher charge in a
-    // process context, outside the Process/MmState critical section.
-    drop(shared_regions_to_drop);
-    drop(file_regions_to_drop);
 
     // R114-1 FIX: IPC endpoint cleanup and cpuset task accounting are now performed
     // by `cleanup_zombie()` AFTER releasing PROCESS_TABLE, to avoid deadlocks from
@@ -15992,9 +16013,15 @@ fn free_process_resources(
         );
     }
 
-    // R154-3 FIX: Return extracted fd_table so caller drops destructors
-    // OUTSIDE the Process lock, preventing socket close lock inversion.
-    extracted_fds
+    // R154-3 / N3.6 FIX: Return detached page tables, region pins, and fd_table
+    // so caller runs teardown strictly OUTSIDE the Process lock.
+    DeferredProcessTeardown {
+        fds: extracted_fds,
+        memory_space: deferred_memory_space,
+        user_memory_space: deferred_user_memory_space,
+        shared_regions: shared_regions_to_drop,
+        file_regions: file_regions_to_drop,
+    }
 }
 
 /// 释放指定进程的内核栈
@@ -16204,11 +16231,31 @@ pub fn free_address_space(memory_space: usize) {
 }
 
 /// Tear down an independent user address space and its optional KPTI user PML4
-/// in a single batched PCP release.
+/// in a single batched PCP release (non-preemptible fail-closed default for
+/// error/rollback paths that may still hold locks or global admission guards).
 ///
 /// Preserves H.3 KPTI ordering: the KPTI user PML4 root is detached and cleared
 /// BEFORE recursing into the kernel PML4's user-half sub-tables.
 pub(crate) fn free_address_space_with_kpti(memory_space: usize, user_memory_space: usize) {
+    free_address_space_with_kpti_inner(memory_space, user_memory_space, false);
+}
+
+/// N3.6: Preemptible variant of `free_address_space_with_kpti` for callers that
+/// hold ZERO spinlocks and ZERO global admission guards (e.g. `TransientPeakGuard`).
+/// Calls `cond_resched()` after tearing down each 2 MiB PT subtree so exiting or
+/// exec'ing large address spaces never starve runnable tasks on this CPU.
+pub(crate) fn free_address_space_with_kpti_preemptible(
+    memory_space: usize,
+    user_memory_space: usize,
+) {
+    free_address_space_with_kpti_inner(memory_space, user_memory_space, true);
+}
+
+fn free_address_space_with_kpti_inner(
+    memory_space: usize,
+    user_memory_space: usize,
+    allow_preempt: bool,
+) {
     if memory_space == 0 && user_memory_space == 0 {
         return;
     }
@@ -16236,7 +16283,14 @@ pub(crate) fn free_address_space_with_kpti(memory_space: usize, user_memory_spac
             let root_table = phys_to_virt_table(root_frame.start_address());
 
             // 只遍历并清空用户空间映射 (PML4 index 0-255)，内核高半区 (256-511) 共享无需递归释放
-            free_page_table_level(root_table, 4, &mut data_batch, &mut pt_batch, zone0);
+            free_page_table_level(
+                root_table,
+                4,
+                &mut data_batch,
+                &mut pt_batch,
+                zone0,
+                allow_preempt,
+            );
 
             // Sparse-clear shared kernel high-half pointers (PML4[256..512]) so the
             // root PML4 frame is provably 100% zeroed before pre-zeroed PCP return.
@@ -16290,6 +16344,7 @@ unsafe fn free_page_table_level(
     data_batch: &mut AddressSpaceFreeBatch,
     pt_batch: &mut AddressSpaceFreeBatch,
     zone0: Option<mm::memory::CowZone0Snapshot>,
+    allow_preempt: bool,
 ) {
     // PML4 只处理用户空间条目 (0-255)，其他层级处理全部 512 条目。
     // Fast sparse scan: skip 4 zero 64-bit PTEs at a time.
@@ -16385,11 +16440,25 @@ unsafe fn free_page_table_level(
             } else {
                 // 中间节点：递归处理并清空子页表全部 512 项
                 let next_table = phys_to_virt_table(entry_phys);
-                free_page_table_level(next_table, level - 1, data_batch, pt_batch, zone0);
+                free_page_table_level(
+                    next_table,
+                    level - 1,
+                    data_batch,
+                    pt_batch,
+                    zone0,
+                    allow_preempt,
+                );
 
                 // 子页表帧现已 100% 归零，走免清零 PCP 复用批次
                 let next_frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(entry_phys);
                 pt_batch.push_prezeroed(next_frame);
+                // N3.6: Voluntary preemption safepoint after tearing down each
+                // 2 MiB PT subtree (level == 2, strictly when caller holds zero
+                // spinlocks and zero global admission guards) so exiting large
+                // address spaces never starve runnable tasks on this CPU.
+                if allow_preempt && level == 2 {
+                    crate::scheduler_hook::cond_resched();
+                }
             }
         }
         base_idx += 4;

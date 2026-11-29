@@ -3596,73 +3596,90 @@ pub(super) fn sys_getppid() -> SyscallResult {
     #[cfg(feature = "kcov")]
     coverage::trace_pc(1120); // sys_getppid process resolved
 
-    let proc = proc_arc.lock();
-    let own_ppid = proc.ppid;
-    let tgid = proc.tgid;
-    let is_group_member = tgid != proc.pid;
+    // N3.6 / SMP TOCTOU fix: If our parent exits, reparents us, and is reaped
+    // between dropping `proc.lock()` and `ns.lookup_ns_pid(parent_global_pid)`,
+    // the stale PID lookup returns `None`. Re-check `proc.ppid` before
+    // concluding ancestor-namespace orphan (`0`) so SMP callers never observe a
+    // spurious `ppid == 0` during reparenting.
+    for _ in 0..4 {
+        let proc = proc_arc.lock();
+        let own_ppid = proc.ppid;
+        let tgid = proc.tgid;
+        let is_group_member = tgid != proc.pid;
 
-    // F.1: Get owning namespace for translation
-    let owning_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain);
-    drop(proc); // Release lock before looking up parent
+        // F.1: Get owning namespace for translation
+        let owning_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain);
+        drop(proc); // Release lock before looking up parent
 
-    // GAP-5 slice 4 G5: a thread's parent is its group leader's parent, read
-    // from the leader so a later reparent of the group is visible to every
-    // thread. G1 keeps the leader PCB until the group is empty; if it is
-    // already gone the thread falls back to its own recorded parent.
-    let parent_global_pid = if is_group_member {
-        get_process(tgid).map_or(own_ppid, |leader| leader.lock().ppid)
-    } else {
-        own_ppid
-    };
+        // GAP-5 slice 4 G5: a thread's parent is its group leader's parent, read
+        // from the leader so a later reparent of the group is visible to every
+        // thread. G1 keeps the leader PCB until the group is empty; if it is
+        // already gone the thread falls back to its own recorded parent.
+        let parent_global_pid = if is_group_member {
+            get_process(tgid).map_or(own_ppid, |leader| leader.lock().ppid)
+        } else {
+            own_ppid
+        };
 
-    // If parent_pid is 0, the process has no parent (init)
-    if parent_global_pid == 0 {
-        #[cfg(feature = "kcov")]
-        coverage::trace_pc(1121); // sys_getppid init/no-parent path
-        return Ok(0);
-    }
-
-    // GAP-5 G8: a parent that is a non-leader thread (it forked this task, or
-    // took it over from an exiting sibling) is reported as its process, as
-    // Linux reports real_parent->tgid. The group's cached id in its own
-    // namespace covers a leader whose mapping is already gone.
-    let (parent_global_pid, parent_group) = match get_process(parent_global_pid) {
-        Some(parent) => {
-            let parent = parent.lock();
-            if parent.tgid != parent.pid {
-                let parent_ns = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain);
-                (parent.tgid, Some((parent.ns_tgid, parent_ns)))
-            } else {
-                (parent_global_pid, None)
-            }
-        }
-        None => (parent_global_pid, None),
-    };
-
-    // Try to translate parent's global PID to namespace-local PID
-    if let Some(ns) = owning_ns {
-        // Look up parent's PID in our namespace
-        if let Some(ns_ppid) = ns.lookup_ns_pid(parent_global_pid) {
+        // If parent_pid is 0, the process has no parent (init)
+        if parent_global_pid == 0 {
             #[cfg(feature = "kcov")]
-            coverage::trace_pc(1122); // sys_getppid parent visible
-            return Ok(ns_ppid);
+            coverage::trace_pc(1121); // sys_getppid init/no-parent path
+            return Ok(0);
         }
-        if let Some((ns_tgid, Some(parent_ns))) = parent_group {
-            if ns_tgid != 0 && Arc::ptr_eq(&parent_ns, &ns) {
-                return Ok(ns_tgid);
+
+        // GAP-5 G8: a parent that is a non-leader thread (it forked this task, or
+        // took it over from an exiting sibling) is reported as its process, as
+        // Linux reports real_parent->tgid. The group's cached id in its own
+        // namespace covers a leader whose mapping is already gone.
+        let (parent_global_pid, parent_group) = match get_process(parent_global_pid) {
+            Some(parent) => {
+                let parent = parent.lock();
+                if parent.tgid != parent.pid {
+                    let parent_ns = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain);
+                    (parent.tgid, Some((parent.ns_tgid, parent_ns)))
+                } else {
+                    (parent_global_pid, None)
+                }
             }
+            None => (parent_global_pid, None),
+        };
+
+        // Try to translate parent's global PID to namespace-local PID
+        if let Some(ns) = owning_ns {
+            // Look up parent's PID in our namespace
+            if let Some(ns_ppid) = ns.lookup_ns_pid(parent_global_pid) {
+                #[cfg(feature = "kcov")]
+                coverage::trace_pc(1122); // sys_getppid parent visible
+                return Ok(ns_ppid);
+            }
+            if let Some((ns_tgid, Some(parent_ns))) = parent_group {
+                if ns_tgid != 0 && Arc::ptr_eq(&parent_ns, &ns) {
+                    return Ok(ns_tgid);
+                }
+            }
+            // Retry if we were reparented concurrently while unlocked.
+            let latest_ppid = if is_group_member {
+                get_process(tgid).map_or_else(|| proc_arc.lock().ppid, |leader| leader.lock().ppid)
+            } else {
+                proc_arc.lock().ppid
+            };
+            if latest_ppid != own_ppid {
+                continue;
+            }
+            // Parent not visible in our namespace - return 0 (orphan semantics)
+            // This happens when parent is in an ancestor namespace
+            #[cfg(feature = "kcov")]
+            coverage::trace_pc(1123); // sys_getppid orphaned namespace path
+            return Ok(0);
+        } else {
+            // No namespace chain - return global PID (root namespace)
+            #[cfg(feature = "kcov")]
+            coverage::trace_pc(1124); // sys_getppid root namespace path
+            return Ok(parent_global_pid);
         }
-        // Parent not visible in our namespace - return 0 (orphan semantics)
-        // This happens when parent is in an ancestor namespace
-        #[cfg(feature = "kcov")]
-        coverage::trace_pc(1123); // sys_getppid orphaned namespace path
-        Ok(0)
-    } else {
-        // No namespace chain - return global PID (root namespace)
-        #[cfg(feature = "kcov")]
-        coverage::trace_pc(1124); // sys_getppid root namespace path
-        Ok(parent_global_pid)
     }
+    Ok(0)
 }
 
 /// Issue #109 §4.1: Read-only `gettid` fast path reusing the namespace TID

@@ -417,6 +417,8 @@ pub extern "C" fn _start() -> ! {
     test_n3_4_aslr_and_vdso(&mut results);
     // N3.5: XSAVE/XSAVEOPT/XRSTOR extended FPU/SIMD/AVX state, AT_HWCAP, and rt_sigframe sanitization.
     test_n3_5_xsave_avx_and_hwcap(&mut results);
+    // N3.6: Voluntary kernel preemption (cond_resched) and bounded-chunk MM/teardown/writev loops.
+    test_n3_6_kernel_preempt_and_chunked_mm(&mut results);
 
     // Print summary
     println("");
@@ -6278,6 +6280,378 @@ unsafe fn n3_5_xsave_avx_and_hwcap_inner() -> Result<bool, &'static str> {
             Err("AVX YMM0-YMM7 state corrupted across timer preemption")
         }
         _ => Err("N3.5 worker exited abnormally"),
+    }
+}
+
+static N3_6_PEER_READY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static N3_6_STOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static N3_6_HEARTBEAT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn n3_6_preempt_peer() -> ! {
+    use core::sync::atomic::Ordering;
+    let mask_cpu0: u64 = 1;
+    let _ = unsafe {
+        syscall3(
+            S4_SYS_SCHED_SETAFFINITY,
+            0,
+            core::mem::size_of::<u64>() as u64,
+            &mask_cpu0 as *const u64 as u64,
+        )
+    };
+    N3_6_PEER_READY.store(1, Ordering::Release);
+    while N3_6_STOP.load(Ordering::Acquire) == 0 {
+        N3_6_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+        unsafe { userspace::syscall::sys_yield() };
+    }
+    unsafe { raw_exit(SYS_EXIT, 0) }
+}
+
+fn test_n3_6_kernel_preempt_and_chunked_mm(results: &mut TestResult) {
+    const LEG: &str = "N3.6 voluntary kernel preemption (cond_resched) and bounded-chunk MM loops";
+    print("Testing N3.6 voluntary kernel preemption and bounded-chunk MM loops... ");
+    match unsafe { n3_6_kernel_preempt_and_chunked_mm_inner() } {
+        Ok(()) => results.pass(LEG),
+        Err(reason) => {
+            print("\n  N3.6 leg: ");
+            println(reason);
+            results.fail(LEG);
+        }
+    }
+}
+
+unsafe fn n3_6_kernel_preempt_and_chunked_mm_inner() -> Result<(), &'static str> {
+    use core::sync::atomic::Ordering;
+
+    const SYS_WRITEV: u64 = 20;
+    const SYS_MADVISE: u64 = 28;
+    const SYS_CLOCK_GETTIME: u64 = 228;
+    const CLOCK_MONOTONIC: u64 = 1;
+    const MADV_DONTNEED: u64 = 4;
+    const MULTI_CHUNK_BYTES: usize = 6 * 1024 * 1024; // 6 MiB = 3 x 2 MiB PT_LOCK chunks = 24 x 256 KiB populate chunks
+    const MULTI_CHUNK_PAGES: usize = MULTI_CHUNK_BYTES / PAGE;
+    const BRK_CHUNK_BYTES: usize = 4 * 1024 * 1024; // 4 MiB = 4 x 1 MiB brk-shrink chunks
+    const BRK_CHUNK_PAGES: usize = BRK_CHUNK_BYTES / PAGE;
+
+    const O_RDWR: u64 = 2;
+    const O_CREAT: u64 = 0o100;
+    const O_TRUNC: u64 = 0o1000;
+
+    let worker = syscall0(N27_SYS_FORK);
+    if is_error(worker) {
+        return Err("fork worker failed");
+    }
+    if worker == 0 {
+        // 1) Multi-chunk mmap(MAP_POPULATE) -> mprotect(RO) -> mprotect(RW) -> madvise(DONTNEED) -> munmap.
+        let addr = syscall6(
+            SYS_MMAP,
+            0,
+            MULTI_CHUNK_BYTES as u64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
+            u64::MAX,
+            0,
+        );
+        if is_error(addr) {
+            raw_exit(SYS_EXIT_GROUP, 11);
+        }
+        let base = addr as usize;
+        for p in 0..MULTI_CHUNK_PAGES {
+            let ptr = (base + p * PAGE) as *mut u64;
+            core::ptr::write_volatile(ptr, 0x3600_0000_0000_0000u64 | (p as u64));
+        }
+        if syscall3(
+            SYS_MPROTECT,
+            base as u64,
+            MULTI_CHUNK_BYTES as u64,
+            PROT_READ,
+        ) != 0
+        {
+            raw_exit(SYS_EXIT_GROUP, 12);
+        }
+        for p in 0..MULTI_CHUNK_PAGES {
+            let ptr = (base + p * PAGE) as *const u64;
+            if core::ptr::read_volatile(ptr) != (0x3600_0000_0000_0000u64 | (p as u64)) {
+                raw_exit(SYS_EXIT_GROUP, 13);
+            }
+        }
+        if syscall3(
+            SYS_MPROTECT,
+            base as u64,
+            MULTI_CHUNK_BYTES as u64,
+            PROT_READ | PROT_WRITE,
+        ) != 0
+        {
+            raw_exit(SYS_EXIT_GROUP, 14);
+        }
+        for p in 0..MULTI_CHUNK_PAGES {
+            let ptr = (base + p * PAGE) as *mut u64;
+            core::ptr::write_volatile(ptr, 0x36AA_0000_0000_0000u64 ^ (p as u64));
+        }
+        if syscall3(
+            SYS_MADVISE,
+            base as u64,
+            MULTI_CHUNK_BYTES as u64,
+            MADV_DONTNEED,
+        ) != 0
+        {
+            raw_exit(SYS_EXIT_GROUP, 15);
+        }
+        // Every page across all 3 x 2 MiB chunks must now demand-zero cleanly.
+        for p in 0..MULTI_CHUNK_PAGES {
+            let ptr = (base + p * PAGE) as *const u64;
+            if core::ptr::read_volatile(ptr) != 0 {
+                raw_exit(SYS_EXIT_GROUP, 16);
+            }
+        }
+        if munmap(base, MULTI_CHUNK_BYTES) != 0 {
+            raw_exit(SYS_EXIT_GROUP, 17);
+        }
+
+        // 2) Multi-chunk brk() grow -> stamp -> shrink (4 x 1 MiB PT_LOCK chunks) -> re-grow -> verify zeroed.
+        let old_brk = syscall1(SYS_BRK, 0) as usize;
+        if old_brk == 0 {
+            raw_exit(SYS_EXIT_GROUP, 21);
+        }
+        let aligned_base = (old_brk + PAGE - 1) & !(PAGE - 1);
+        let top_brk = aligned_base + BRK_CHUNK_BYTES;
+        if syscall1(SYS_BRK, top_brk as u64) as usize != top_brk {
+            raw_exit(SYS_EXIT_GROUP, 22);
+        }
+        for p in 0..BRK_CHUNK_PAGES {
+            let ptr = (aligned_base + p * PAGE) as *mut u64;
+            core::ptr::write_volatile(ptr, 0xB360_0000u64 | (p as u64));
+        }
+        if syscall1(SYS_BRK, old_brk as u64) as usize != old_brk {
+            raw_exit(SYS_EXIT_GROUP, 23);
+        }
+        if syscall1(SYS_BRK, top_brk as u64) as usize != top_brk {
+            raw_exit(SYS_EXIT_GROUP, 24);
+        }
+        for p in 0..BRK_CHUNK_PAGES {
+            let ptr = (aligned_base + p * PAGE) as *const u64;
+            if core::ptr::read_volatile(ptr) != 0 {
+                raw_exit(SYS_EXIT_GROUP, 25);
+            }
+        }
+        if syscall1(SYS_BRK, old_brk as u64) as usize != old_brk {
+            raw_exit(SYS_EXIT_GROUP, 26);
+        }
+
+        // 3) Multi-segment writev (>64 KiB) exercising sys_writev cond_resched() threshold.
+        let path = b"/n3_6_writev.bin\0";
+        let fd = syscall4(
+            N23_SYS_OPENAT,
+            N23_AT_FDCWD,
+            path.as_ptr() as u64,
+            O_CREAT | O_RDWR | O_TRUNC,
+            0o644,
+        );
+        if is_error(fd) {
+            raw_exit(SYS_EXIT_GROUP, 31);
+        }
+        let seg_buf = syscall6(
+            SYS_MMAP,
+            0,
+            (32 * 1024) as u64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
+            u64::MAX,
+            0,
+        );
+        if is_error(seg_buf) {
+            let _ = syscall1(N27_SYS_CLOSE, fd);
+            let _ = syscall3(N23_SYS_UNLINKAT, N23_AT_FDCWD, path.as_ptr() as u64, 0);
+            raw_exit(SYS_EXIT_GROUP, 32);
+        }
+        core::ptr::write_bytes(seg_buf as *mut u8, 0x5A, 32 * 1024);
+        #[repr(C)]
+        struct IoVec {
+            base: u64,
+            len: u64,
+        }
+        let iov = [
+            IoVec {
+                base: seg_buf,
+                len: 32 * 1024,
+            },
+            IoVec {
+                base: seg_buf,
+                len: 32 * 1024,
+            },
+            IoVec {
+                base: seg_buf,
+                len: 32 * 1024,
+            },
+            IoVec {
+                base: seg_buf,
+                len: 32 * 1024,
+            },
+        ];
+        let written = syscall3(SYS_WRITEV, fd, iov.as_ptr() as u64, iov.len() as u64);
+        let _ = munmap(seg_buf as usize, 32 * 1024);
+        let _ = syscall1(N27_SYS_CLOSE, fd);
+        let _ = syscall3(N23_SYS_UNLINKAT, N23_AT_FDCWD, path.as_ptr() as u64, 0);
+        if written != (128 * 1024) as u64 {
+            raw_exit(SYS_EXIT_GROUP, 33);
+        }
+
+        // 4) Single-CPU voluntary preemption responsiveness: pin both threads to CPU 0
+        //    and run multi-MiB MM waves in the main thread WITHOUT explicit sys_yield();
+        //    verify the peer thread makes forward progress during the kernel MM waves.
+        let mask_cpu0: u64 = 1;
+        if is_error(syscall3(
+            S4_SYS_SCHED_SETAFFINITY,
+            0,
+            core::mem::size_of::<u64>() as u64,
+            &mask_cpu0 as *const u64 as u64,
+        )) {
+            raw_exit(SYS_EXIT_GROUP, 41);
+        }
+        N3_6_PEER_READY.store(0, Ordering::Release);
+        N3_6_STOP.store(0, Ordering::Release);
+        N3_6_HEARTBEAT.store(0, Ordering::Release);
+        GROUP_TID_WORD.store(-1, Ordering::SeqCst);
+        let tid = raw_clone(
+            THREAD_FLAGS | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID,
+            group_stack_top(),
+            core::ptr::null_mut(),
+            GROUP_TID_WORD.as_ptr(),
+            n3_6_preempt_peer,
+        );
+        if is_error(tid) || tid == 0 {
+            raw_exit(SYS_EXIT_GROUP, 42);
+        }
+        for _ in 0..THREAD_POLL_YIELDS {
+            if N3_6_PEER_READY.load(Ordering::Acquire) != 0 {
+                break;
+            }
+            userspace::syscall::sys_yield();
+        }
+        if N3_6_PEER_READY.load(Ordering::Acquire) == 0 {
+            N3_6_STOP.store(1, Ordering::Release);
+            let _ = g8_join_thread();
+            raw_exit(SYS_EXIT_GROUP, 43);
+        }
+
+        let mut ts_start = [0i64; 2];
+        let _ = syscall2(
+            SYS_CLOCK_GETTIME,
+            CLOCK_MONOTONIC,
+            ts_start.as_mut_ptr() as u64,
+        );
+        let start_ns = (ts_start[0] as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts_start[1] as u64);
+        let hb_before = N3_6_HEARTBEAT.load(Ordering::Acquire);
+        let mut wave_err: u64 = 0;
+        for wave in 0..48u64 {
+            let w_addr = syscall6(
+                SYS_MMAP,
+                0,
+                MULTI_CHUNK_BYTES as u64,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
+                u64::MAX,
+                0,
+            );
+            if is_error(w_addr) {
+                wave_err = 44;
+                break;
+            }
+            core::ptr::write_volatile(w_addr as *mut u64, wave);
+            core::ptr::write_volatile(
+                (w_addr as usize + MULTI_CHUNK_BYTES - PAGE) as *mut u64,
+                wave,
+            );
+            if syscall3(SYS_MPROTECT, w_addr, MULTI_CHUNK_BYTES as u64, PROT_READ) != 0 {
+                let _ = munmap(w_addr as usize, MULTI_CHUNK_BYTES);
+                wave_err = 45;
+                break;
+            }
+            if syscall3(SYS_MADVISE, w_addr, MULTI_CHUNK_BYTES as u64, MADV_DONTNEED) != 0 {
+                let _ = munmap(w_addr as usize, MULTI_CHUNK_BYTES);
+                wave_err = 46;
+                break;
+            }
+            if munmap(w_addr as usize, MULTI_CHUNK_BYTES) != 0 {
+                wave_err = 47;
+                break;
+            }
+            let hb_now = N3_6_HEARTBEAT.load(Ordering::Acquire);
+            if wave >= 3 && hb_now > hb_before + 1 {
+                break;
+            }
+            let mut ts_now = [0i64; 2];
+            let _ = syscall2(
+                SYS_CLOCK_GETTIME,
+                CLOCK_MONOTONIC,
+                ts_now.as_mut_ptr() as u64,
+            );
+            let now_ns = (ts_now[0] as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts_now[1] as u64);
+            if wave >= 3 && now_ns.saturating_sub(start_ns) >= 120_000_000 && hb_now > hb_before {
+                break;
+            }
+        }
+        let hb_after = N3_6_HEARTBEAT.load(Ordering::Acquire);
+        N3_6_STOP.store(1, Ordering::Release);
+        let joined = g8_join_thread();
+        if wave_err != 0 {
+            raw_exit(SYS_EXIT_GROUP, wave_err);
+        }
+        if !joined || hb_after <= hb_before {
+            raw_exit(SYS_EXIT_GROUP, 48);
+        }
+
+        // 5) Multi-PD-entry address-space teardown via exit() (exercises free_page_table_level cond_resched).
+        let tear = syscall0(N27_SYS_FORK);
+        if is_error(tear) {
+            raw_exit(SYS_EXIT_GROUP, 51);
+        }
+        if tear == 0 {
+            let big = syscall6(
+                SYS_MMAP,
+                0,
+                (8 * 1024 * 1024) as u64,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
+                u64::MAX,
+                0,
+            );
+            if is_error(big) {
+                raw_exit(SYS_EXIT_GROUP, 52);
+            }
+            for p in 0..(8 * 1024 * 1024 / PAGE) {
+                core::ptr::write_volatile((big as usize + p * PAGE) as *mut u64, p as u64);
+            }
+            raw_exit(SYS_EXIT_GROUP, 0);
+        }
+        match reap_pid(tear) {
+            Some(0) => {}
+            _ => raw_exit(SYS_EXIT_GROUP, 53),
+        }
+
+        raw_exit(SYS_EXIT_GROUP, 0);
+    }
+
+    match reap_pid(worker) {
+        Some(0) => Ok(()),
+        Some(11) => Err("6 MiB mmap(MAP_POPULATE) failed"),
+        Some(12) | Some(13) | Some(14) => Err("6 MiB chunked mprotect failed or corrupted pages"),
+        Some(15) | Some(16) => Err("6 MiB chunked madvise(MADV_DONTNEED) failed to zero pages"),
+        Some(17) => Err("6 MiB chunked munmap failed"),
+        Some(21) | Some(22) | Some(23) | Some(24) | Some(25) | Some(26) => {
+            Err("4 MiB chunked brk grow/shrink failed or leaked stale pages")
+        }
+        Some(31) | Some(32) | Some(33) => Err("128 KiB multi-iovec writev failed"),
+        Some(41) | Some(42) | Some(43) => Err("single-CPU affinity/peer setup failed"),
+        Some(44) | Some(45) | Some(46) | Some(47) => {
+            Err("multi-MiB preemption wave syscall failed")
+        }
+        Some(48) => Err("peer thread starved on CPU 0 during multi-MiB kernel MM waves"),
+        Some(51) | Some(52) | Some(53) => Err("8 MiB address-space exit teardown failed"),
+        _ => Err("N3.6 worker exited abnormally"),
     }
 }
 

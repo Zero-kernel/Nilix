@@ -514,8 +514,8 @@ pub(super) fn exec_from_bytes(
     use crate::elf_loader::load_elf_image_with_interp;
     use crate::fork::create_fresh_address_space;
     use crate::process::{
-        activate_memory_space, address_space_share_count, current_pid, free_address_space,
-        thread_group_size, ProcessState,
+        activate_memory_space, address_space_share_count, current_pid, thread_group_size,
+        ProcessState,
     };
 
     // M0-4 (Codex Fix A): enforce the current-task-only contract. The body below
@@ -1397,6 +1397,13 @@ pub(super) fn exec_from_bytes(
     // sync_kpti_cr3() call that scanned PROCESS_TABLE.
     activate_memory_space(new_memory_space, Some(new_user_memory_space));
 
+    // N3.6: The new image and address space are committed and all staged ELF
+    // buffers have already been dropped. Release the single-holder global
+    // `TransientPeakGuard` BEFORE tearing down the old address space so
+    // concurrent `execve` callers in shell pipelines never hit transient ENOMEM
+    // if `free_address_space_with_kpti_preemptible` yields via `cond_resched()`.
+    drop(_peak);
+
     // 释放旧地址空间
     // H.3 KPTI: Free old user PML4 before old kernel PML4 (shared sub-tables).
     // R162-4 FIX: Re-verify that no CLONE_VM sibling was created during the
@@ -1405,10 +1412,11 @@ pub(super) fn exec_from_bytes(
     // the initial share_count check at line ~3848, freeing old_space here
     // would cause UAF of the sibling's page tables.
     if old_space != 0 && address_space_share_count(old_space) == 0 {
-        if old_user_space != 0 {
-            crate::fork::free_kpti_user_pml4(old_user_space);
+        if !via_handoff {
+            crate::process::free_address_space_with_kpti_preemptible(old_space, old_user_space);
+        } else {
+            crate::process::free_address_space_with_kpti(old_space, old_user_space);
         }
-        free_address_space(old_space);
     }
     // Shared-region pins and first-toucher charges outlive the old page-table
     // walk and are released only after every leaf has been detached.

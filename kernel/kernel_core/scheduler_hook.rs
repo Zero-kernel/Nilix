@@ -4,8 +4,8 @@
 //! - arch 模块通过此钩子调用调度器的定时器处理
 //! - syscall 模块通过此钩子触发重调度检查
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use cpu_local::{current_cpu, CpuLocal};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use cpu_local::{current_cpu, current_cpu_id, CpuLocal, MAX_CPUS};
 use spin::{Mutex, Once};
 
 /// 定时器回调类型：在定时器中断时调用
@@ -99,11 +99,48 @@ pub fn assert_kernel_entry_state() {
 /// 【关键修复】从中断上下文延迟的抢占请求标志
 ///
 /// 在中断上下文中不能直接调用 switch_context（会导致栈和特权级问题），
-/// 只设置此标志，由安全路径（syscall 返回）消费
+/// 只设置此标志，由安全路径（syscall 返回或 `cond_resched()` 自愿抢占点）消费。
 ///
-/// R67-4 FIX: Now per-CPU to avoid cross-CPU races where one CPU
-/// sets the flag and another clears it.
-static IRQ_RESCHED_PENDING: CpuLocal<AtomicBool> = CpuLocal::new(|| AtomicBool::new(false));
+/// R67-4 + N3.6: Per-CPU static `.bss` array indexed by `current_cpu_id()`,
+/// giving `cond_resched()` a single-load fast path with zero `Once`/heap indirection.
+static IRQ_RESCHED_PENDING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+#[inline]
+fn irq_resched_pending_slot() -> &'static AtomicBool {
+    let cpu = current_cpu_id();
+    &IRQ_RESCHED_PENDING[cpu.min(MAX_CPUS - 1)]
+}
+
+/// N3.6: Total voluntary kernel-loop preemption points that triggered a reschedule.
+static COND_RESCHED_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+/// N3.6: RAII guard that disables voluntary kernel preemption (`cond_resched()`)
+/// for the guard's lexical scope by incrementing/decrementing `preempt_count`.
+pub struct PreemptDisableGuard {
+    _private: (),
+}
+
+impl PreemptDisableGuard {
+    #[inline]
+    pub fn new() -> Self {
+        current_cpu().preempt_disable();
+        Self { _private: () }
+    }
+}
+
+impl Default for PreemptDisableGuard {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PreemptDisableGuard {
+    #[inline]
+    fn drop(&mut self) {
+        current_cpu().preempt_enable();
+    }
+}
 
 /// Level-triggered request for process-safe deferred callbacks. IRQ producers
 /// set it; a CPL3-return soft progress point or ordinary process scheduling
@@ -136,7 +173,6 @@ static PORT_CHARGE_SWEEP_TICK: CpuLocal<AtomicU32> = CpuLocal::new(|| AtomicU32:
 /// and keyboard interrupt handlers. Without pre-initialization, the first IRQ on
 /// a CPU can deadlock inside `Once::call_once()` heap allocation.
 pub fn force_init_resched_locals() {
-    IRQ_RESCHED_PENDING.force_init();
     PORT_CHARGE_SWEEP_TICK.force_init();
 }
 
@@ -472,8 +508,8 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
 
     // R67-4 FIX: Consume this CPU's IRQ-triggered reschedule request (load-first
     // avoids an unconditional `xchg` SeqCst RMW on every syscall return).
-    let irq_pending = IRQ_RESCHED_PENDING
-        .with(|flag| flag.load(Ordering::Acquire) && flag.swap(false, Ordering::SeqCst));
+    let slot = irq_resched_pending_slot();
+    let irq_pending = slot.load(Ordering::Acquire) && slot.swap(false, Ordering::SeqCst);
 
     // RF180-54: this is the exact completion boundary for one full deferred
     // drain. Run the AP acknowledgement before a scheduler callback can switch
@@ -549,7 +585,84 @@ pub fn force_reschedule_from_irq() {
 /// 此函数可从中断上下文安全调用
 #[inline]
 pub fn request_resched_from_irq() {
-    IRQ_RESCHED_PENDING.with(|flag| flag.store(true, Ordering::SeqCst));
+    irq_resched_pending_slot().store(true, Ordering::SeqCst);
+}
+
+/// N3.6: Pure fail-closed decision predicate for [`cond_resched`].
+#[inline]
+pub(crate) const fn should_cond_resched(
+    need_resched: bool,
+    irq_pending: bool,
+    interrupts_enabled: bool,
+    in_irq: bool,
+    preemptible: bool,
+    ready: bool,
+) -> bool {
+    (need_resched || irq_pending) && interrupts_enabled && !in_irq && preemptible && ready
+}
+
+/// N3.6: Voluntary kernel preemption safepoint for long-running Ring-0 loops.
+///
+/// Must be called ONLY when the caller holds **zero spinlocks** and runs in
+/// process context with interrupts enabled (`IF=1`).
+///
+/// - **Fast path** (no reschedule pending): two relaxed per-CPU loads (~1 ns),
+///   zero locks and zero deferred-work drains.
+/// - **Safety guard** (fail-closed): refuses to yield if `IF=0`, `in_irq()`,
+///   `preempt_count != 0`, or early boot (`!process_deferred_work_ready()`),
+///   leaving `need_resched` armed for the next safe boundary.
+/// - **Slow path** (reschedule pending and safe): drains process-context deferred
+///   work and invokes the scheduler via [`reschedule_if_needed`].
+#[inline]
+pub fn cond_resched() -> bool {
+    if !process_deferred_work_ready() {
+        return false;
+    }
+    let cpu = current_cpu();
+    let need = cpu.need_resched.load(Ordering::Relaxed);
+    let irq_pending = !need && irq_resched_pending_slot().load(Ordering::Relaxed);
+    if !need && !irq_pending {
+        return false;
+    }
+    cond_resched_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn cond_resched_slow() -> bool {
+    let cpu = current_cpu();
+    let need = cpu.need_resched.load(Ordering::Acquire);
+    let irq_pending = irq_resched_pending_slot().load(Ordering::Acquire);
+    let interrupts_enabled = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::are_enabled()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            true
+        }
+    };
+    if !should_cond_resched(
+        need,
+        irq_pending,
+        interrupts_enabled,
+        cpu.in_irq(),
+        cpu.preemptible(),
+        process_deferred_work_ready(),
+    ) {
+        return false;
+    }
+    // lint-fetch-add: allow
+    COND_RESCHED_SWITCHES.fetch_add(1, Ordering::Relaxed);
+    reschedule_if_needed();
+    true
+}
+
+/// N3.6: Total count of voluntary [`cond_resched`] preemption points taken.
+#[inline]
+pub fn cond_resched_switches() -> u64 {
+    COND_RESCHED_SWITCHES.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -649,5 +762,44 @@ mod tests {
             resolve_resched_dispatch(true, Some(ReschedOrigin::VoluntaryYield)),
             (true, ReschedOrigin::Process)
         );
+    }
+
+    #[test]
+    fn n3_6_cond_resched_policy_and_guard_contract() {
+        // Pure decision table: requires (need || irq_pending) AND IF=1 AND !in_irq AND preemptible AND ready.
+        assert!(should_cond_resched(true, false, true, false, true, true));
+        assert!(should_cond_resched(false, true, true, false, true, true));
+        assert!(!should_cond_resched(false, false, true, false, true, true));
+        assert!(!should_cond_resched(true, true, false, false, true, true)); // IF=0 blocked
+        assert!(!should_cond_resched(true, true, true, true, true, true)); // in_irq blocked
+        assert!(!should_cond_resched(true, true, true, false, false, true)); // preempt_count!=0 blocked
+        assert!(!should_cond_resched(true, true, true, false, true, false)); // pre-boot blocked
+
+        // Nested PreemptDisableGuard balances preempt_count and blocks cond_resched() fail-closed.
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let cpu = current_cpu();
+        assert!(cpu.preemptible());
+        PROCESS_DEFERRED_WORK_READY.store(true, Ordering::Release);
+        cpu.set_need_resched();
+        {
+            let _g1 = PreemptDisableGuard::new();
+            assert!(!cpu.preemptible());
+            {
+                let _g2 = PreemptDisableGuard::new();
+                assert!(
+                    !cond_resched(),
+                    "cond_resched must refuse under nested PreemptDisableGuard"
+                );
+            }
+            assert!(!cpu.preemptible());
+            assert!(
+                !cond_resched(),
+                "cond_resched must refuse while outer guard active"
+            );
+        }
+        assert!(cpu.preemptible());
+        // Flag must remain armed after fail-closed refusal.
+        assert!(cpu.clear_need_resched());
+        PROCESS_DEFERRED_WORK_READY.store(false, Ordering::Release);
     }
 }

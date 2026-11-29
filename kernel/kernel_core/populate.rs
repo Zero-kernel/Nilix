@@ -79,6 +79,9 @@ pub trait PopulateBackend {
     /// one hold: flush them, free their frames and prune the tables of the
     /// range.
     fn unmap_hold(&mut self, first: usize, count: usize);
+    /// N3.6: Voluntary preemption safepoint invoked between bounded chunks,
+    /// with no page-table or VMA lock held and interrupts enabled.
+    fn maybe_resched(&mut self) {}
 }
 
 /// Back pages `0..pages` with fresh zeroed frames, at most
@@ -121,6 +124,9 @@ pub fn populate<B: PopulateBackend>(backend: &mut B, pages: usize) -> Result<(),
             return Err(PopulateError::NoMemory(PopulateStage::MapPage));
         }
         done += count;
+        if done < pages {
+            backend.maybe_resched();
+        }
     }
     Ok(())
 }
@@ -135,6 +141,9 @@ pub fn rollback<B: PopulateBackend>(backend: &mut B, mapped: usize) {
         let start = (end - 1) / POPULATE_CHUNK_PAGES * POPULATE_CHUNK_PAGES;
         backend.unmap_hold(start, end - start);
         end = start;
+        if end > 0 {
+            backend.maybe_resched();
+        }
     }
 }
 
@@ -176,6 +185,7 @@ mod tests {
         fail_alloc_at: Option<usize>,
         fail_map_at: Option<usize>,
         signal_after_holds: Option<usize>,
+        resched_calls: usize,
     }
 
     impl Model {
@@ -192,6 +202,7 @@ mod tests {
                 fail_alloc_at: None,
                 fail_map_at: None,
                 signal_after_holds: None,
+                resched_calls: 0,
             }
         }
 
@@ -281,6 +292,10 @@ mod tests {
                 self.unmap(page);
             }
             self.pruned.push((first, count));
+        }
+
+        fn maybe_resched(&mut self) {
+            self.resched_calls += 1;
         }
     }
 
@@ -399,5 +414,22 @@ mod tests {
         );
         assert_eq!(model.pruned.last(), Some(&(0, POPULATE_CHUNK_PAGES)));
         assert!(model.largest_hold <= POPULATE_CHUNK_PAGES);
+    }
+
+    #[test]
+    fn n3_6_populate_and_rollback_invoke_resched_between_chunks() {
+        // Single chunk: zero inter-chunk resched calls.
+        let mut single = Model::new(POPULATE_CHUNK_PAGES);
+        assert_eq!(populate(&mut single, POPULATE_CHUNK_PAGES), Ok(()));
+        assert_eq!(single.resched_calls, 0);
+
+        // Multi-chunk (4 chunks for 200 pages): 3 inter-chunk resched calls on populate,
+        // plus 3 more on top-down rollback.
+        let mut multi = Model::new(PAGES);
+        assert_eq!(populate(&mut multi, PAGES), Ok(()));
+        let expected_chunks = PAGES.div_ceil(POPULATE_CHUNK_PAGES);
+        assert_eq!(multi.resched_calls, expected_chunks - 1);
+        rollback(&mut multi, PAGES);
+        assert_eq!(multi.resched_calls, 2 * (expected_chunks - 1));
     }
 }

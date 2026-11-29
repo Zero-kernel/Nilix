@@ -2472,90 +2472,128 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         // SAFETY: the brk reservation pins this range in the current address
         // space. with_current_manager holds PT_LOCK; removed leaves are flushed
         // on all participating CPUs before any last-reference frame is freed.
-        let table_frames: alloc::vec::Vec<x86_64::structures::paging::PhysFrame> = unsafe {
+        // N3.6: Bound each PT_LOCK (IF=0) hold to at most BRK_SHRINK_CHUNK_BYTES (1 MiB)
+        // and release PAGE_REF_COUNT + batch-free data frames OUTSIDE PT_LOCK with
+        // interrupts enabled, calling cond_resched() between chunks so shrinking a large
+        // heap never starves runnable tasks or timers on this CPU.
+        const BRK_SHRINK_CHUNK_BYTES: usize = 256 * PAGE_SIZE; // 1 MiB
+        const BRK_FREE_BATCH: usize = crate::populate::POPULATE_CHUNK_PAGES;
+        let table_frames: alloc::vec::Vec<x86_64::structures::paging::PhysFrame> = {
             use x86_64::structures::paging::PhysFrame;
-            with_current_manager(VirtAddr::new(0), |manager| -> alloc::vec::Vec<PhysFrame> {
-                let mut frame_alloc = FrameAllocator::new();
-                // R159-2 + Issue #109 §1.1 (H1): collect ALL unmapped leaf frames first,
-                // complete the cross-CPU TLB shootdown BEFORE releasing PAGE_REF_COUNT,
-                // and only then decrement refcounts and free last-reference frames.
-                // Releasing before flush under split PT_LOCK would allow a peer AS to
-                // claim unique COW ownership or free a frame while a sibling CPU still
-                // holds a stale TLB entry.
-                let mut unmapped_frames = Vec::new();
-                let _ = unmapped_frames.try_reserve(shrink_size / PAGE_SIZE);
+            use x86_64::PhysAddr;
 
-                #[cfg(feature = "syscall_test")]
-                let flushes_before = mm::tlb_shootdown::get_stats();
-                let mut removed_leaf = false;
-                for offset in (0..shrink_size).step_by(PAGE_SIZE) {
-                    let vaddr = VirtAddr::new((new_top + offset) as u64);
-                    let page = Page::containing_address(vaddr);
+            let mut all_tables: alloc::vec::Vec<PhysFrame> = alloc::vec::Vec::new();
+            let _ = all_tables.try_reserve((shrink_size / 0x20_0000) + 2);
+            let mut chunk_off = 0usize;
+            while chunk_off < shrink_size {
+                let chunk_len = (shrink_size - chunk_off).min(BRK_SHRINK_CHUNK_BYTES);
+                let chunk_start = new_top + chunk_off;
 
-                    // R142-2 FIX: Mirror sys_munmap() fallback for non-present PTEs.
-                    let frame_opt = match manager.unmap_page(page) {
-                        Ok(frame) => Some(frame),
-                        Err(mm::page_table::UnmapError::PageNotMapped) => {
-                            manager.take_nonpresent_leaf_frame(page)
-                        }
-                        Err(_) => None,
-                    };
+                let (unmapped_frames, chunk_tables) = unsafe {
+                    with_current_manager(
+                        VirtAddr::new(0),
+                        |manager| -> (alloc::vec::Vec<PhysFrame>, alloc::vec::Vec<PhysFrame>) {
+                            let mut frame_alloc = FrameAllocator::new();
+                            let mut unmapped_frames = Vec::new();
+                            let _ = unmapped_frames.try_reserve(chunk_len / PAGE_SIZE);
 
-                    if let Some(frame) = frame_opt {
-                        removed_leaf = true;
-                        if unmapped_frames.try_reserve(1).is_ok() {
-                            unmapped_frames.push(frame);
-                        } else {
-                            // OOM fallback: flush this page FIRST, then release & free.
-                            mm::flush_current_as_page(page.start_address());
-                            let phys_addr = frame.start_address().as_u64() as usize;
-                            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                                frame_alloc.deallocate_frame(frame);
+                            #[cfg(feature = "syscall_test")]
+                            let flushes_before = mm::tlb_shootdown::get_stats();
+                            let mut removed_leaf = false;
+                            for offset in (0..chunk_len).step_by(PAGE_SIZE) {
+                                let vaddr = VirtAddr::new((chunk_start + offset) as u64);
+                                let page = Page::containing_address(vaddr);
+
+                                // R142-2 FIX: Mirror sys_munmap() fallback for non-present PTEs.
+                                let frame_opt = match manager.unmap_page(page) {
+                                    Ok(frame) => Some(frame),
+                                    Err(mm::page_table::UnmapError::PageNotMapped) => {
+                                        manager.take_nonpresent_leaf_frame(page)
+                                    }
+                                    Err(_) => None,
+                                };
+
+                                if let Some(frame) = frame_opt {
+                                    removed_leaf = true;
+                                    if unmapped_frames.try_reserve(1).is_ok() {
+                                        unmapped_frames.push(frame);
+                                    } else {
+                                        // OOM fallback: flush this page FIRST, then release & free.
+                                        mm::flush_current_as_page(page.start_address());
+                                        let phys_addr = frame.start_address().as_u64() as usize;
+                                        if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped()
+                                        {
+                                            frame_alloc.deallocate_frame(frame);
+                                        }
+                                    }
+                                }
                             }
+
+                            // Every removed translation must be invalidated before PAGE_REF_COUNT
+                            // release, including COW leaves retained by another address space.
+                            if removed_leaf && !unmapped_frames.is_empty() {
+                                mm::flush_current_as_range(
+                                    VirtAddr::new(chunk_start as u64),
+                                    chunk_len,
+                                );
+                            }
+
+                            #[cfg(feature = "syscall_test")]
+                            if removed_leaf {
+                                let after = mm::tlb_shootdown::get_stats();
+                                assert!(
+                                    after.pages_flushed > flushes_before.pages_flushed
+                                        || after.range_flushes > flushes_before.range_flushes
+                                        || after.full_flushes > flushes_before.full_flushes,
+                                    "brk removed a leaf without completing a cross-CPU flush"
+                                );
+                            }
+
+                            // M2-1 SLICE-4c: reclaim now-empty intermediate PT/PD tables without
+                            // freeing them inside PT_LOCK (free-after-remove after folded commit).
+                            let mut chunk_tables: alloc::vec::Vec<PhysFrame> =
+                                alloc::vec::Vec::new();
+                            let _ = chunk_tables.try_reserve((chunk_len / 0x20_0000) + 2);
+                            manager.prune_empty_tables_in_range(
+                                VirtAddr::new(chunk_start as u64),
+                                chunk_len,
+                                &mut chunk_tables,
+                            );
+                            (unmapped_frames, chunk_tables)
+                        },
+                    )
+                };
+
+                // Release PAGE_REF_COUNT and batch-free data frames OUTSIDE PT_LOCK (IF=1).
+                let mut free_batch =
+                    [PhysFrame::containing_address(PhysAddr::new(0)); BRK_FREE_BATCH];
+                let mut free_len = 0usize;
+                for frame in unmapped_frames {
+                    let phys_addr = frame.start_address().as_u64() as usize;
+                    if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                        free_batch[free_len] = frame;
+                        free_len += 1;
+                        if free_len == BRK_FREE_BATCH {
+                            mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                            free_len = 0;
                         }
                     }
                 }
-
-                // Every removed translation must be invalidated before PAGE_REF_COUNT
-                // release, including COW leaves retained by another address space.
-                if removed_leaf {
-                    if !unmapped_frames.is_empty() {
-                        mm::flush_current_as_range(VirtAddr::new(new_top as u64), shrink_size);
-                        for frame in unmapped_frames {
-                            let phys_addr = frame.start_address().as_u64() as usize;
-                            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                                frame_alloc.deallocate_frame(frame);
-                            }
-                        }
-                    }
+                if free_len > 0 {
+                    mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
                 }
 
-                #[cfg(feature = "syscall_test")]
-                if removed_leaf {
-                    let after = mm::tlb_shootdown::get_stats();
-                    assert!(
-                        after.pages_flushed > flushes_before.pages_flushed
-                            || after.range_flushes > flushes_before.range_flushes
-                            || after.full_flushes > flushes_before.full_flushes,
-                        "brk removed a leaf without completing a cross-CPU flush"
-                    );
+                if !chunk_tables.is_empty() {
+                    let _ = all_tables.try_reserve(chunk_tables.len());
+                    all_tables.extend(chunk_tables);
                 }
 
-                // M2-1 SLICE-4c: reclaim the now-empty intermediate PT/PD tables this
-                // shrink emptied — but DO NOT free them here. prune clears the parent
-                // entries + issues the all-CPU paging-structure shootdown under PT_LOCK
-                // (clear -> flush stays in this phase); the carried frames are published
-                // to the buddy strictly AFTER the folded commit removes them from the
-                // per-AS ledger (free-after-remove).
-                let mut table_frames: alloc::vec::Vec<PhysFrame> = alloc::vec::Vec::new();
-                let _ = table_frames.try_reserve((shrink_size / 0x20_0000) + 2);
-                manager.prune_empty_tables_in_range(
-                    VirtAddr::new(new_top as u64),
-                    shrink_size,
-                    &mut table_frames,
-                );
-                table_frames
-            })
+                chunk_off += chunk_len;
+                if chunk_off < shrink_size {
+                    crate::scheduler_hook::cond_resched();
+                }
+            }
+            all_tables
         };
 
         // M2-1 SLICE-4c: a leak-safe carrier for the reclaimed PT/PD table frames. They
@@ -3938,6 +3976,10 @@ impl crate::populate::PopulateBackend for EagerPopulator {
         {
             self.live -= _freed;
         }
+    }
+
+    fn maybe_resched(&mut self) {
+        crate::scheduler_hook::cond_resched();
     }
 }
 
@@ -5365,143 +5407,169 @@ pub(super) fn sys_munmap(
     // release PAGE_REF_COUNT and batch-free last-reference data frames OUTSIDE
     // PT_LOCK (with interrupts enabled). Reclaimed PT/PD frames are published
     // to the buddy strictly AFTER Phase 3 removes them from the per-AS ledger.
+    // N3.6: Bound each PT_LOCK (IF=0) hold in sys_munmap to at most 2 MiB (512 pages,
+    // one full PT table). Normal ranges <= 2 MiB execute in a single hold with zero
+    // extra overhead (preserving ST-K2-P2(b) remote-holder oracle); larger ranges
+    // flush, batch-free data frames outside PT_LOCK, and cond_resched() per 2 MiB chunk.
     const UNMAP_INLINE_CAP: usize = crate::populate::POPULATE_CHUNK_PAGES;
+    const MUNMAP_HOLD_CHUNK_BYTES: usize = 512 * 0x1000; // 2 MiB
     struct UnmappedFrameBuf {
         inline: [x86_64::structures::paging::PhysFrame; UNMAP_INLINE_CAP],
         inline_len: usize,
         overflow: alloc::vec::Vec<x86_64::structures::paging::PhysFrame>,
     }
 
-    let unmap_result: Result<
-        (
-            UnmappedFrameBuf,
-            alloc::vec::Vec<x86_64::structures::paging::PhysFrame>,
-            usize,
-        ),
-        SyscallError,
-    > = unsafe {
-        with_current_manager(
-            VirtAddr::new(0),
-            |manager| -> Result<
-                (
-                    UnmappedFrameBuf,
-                    alloc::vec::Vec<x86_64::structures::paging::PhysFrame>,
-                    usize,
-                ),
-                SyscallError,
-            > {
-                use alloc::vec::Vec;
-                use x86_64::structures::paging::PhysFrame;
-                use x86_64::PhysAddr;
+    let mut table_frames: alloc::vec::Vec<x86_64::structures::paging::PhysFrame> =
+        alloc::vec::Vec::new();
+    let mut removed_leaf_count = 0usize;
+    let mut chunk_off = 0usize;
+    while chunk_off < length_aligned {
+        let chunk_len = (length_aligned - chunk_off).min(MUNMAP_HOLD_CHUNK_BYTES);
+        let chunk_addr = addr + chunk_off;
 
-                let mut frame_alloc = FrameAllocator::new();
-                let pages = length_aligned / 0x1000;
-                let mut unmapped = UnmappedFrameBuf {
-                    inline: [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP],
-                    inline_len: 0,
-                    overflow: Vec::new(),
-                };
-                if pages > UNMAP_INLINE_CAP {
-                    let _ = unmapped.overflow.try_reserve(pages - UNMAP_INLINE_CAP);
-                }
+        let unmap_result: Result<
+            (
+                UnmappedFrameBuf,
+                alloc::vec::Vec<x86_64::structures::paging::PhysFrame>,
+                usize,
+            ),
+            SyscallError,
+        > = unsafe {
+            with_current_manager(
+                VirtAddr::new(0),
+                |manager| -> Result<
+                    (
+                        UnmappedFrameBuf,
+                        alloc::vec::Vec<x86_64::structures::paging::PhysFrame>,
+                        usize,
+                    ),
+                    SyscallError,
+                > {
+                    use alloc::vec::Vec;
+                    use x86_64::structures::paging::PhysFrame;
+                    use x86_64::PhysAddr;
 
-                let mut removed_leaf = false;
-                let mut removed_leaf_count = 0usize;
-                manager.unmap_user_range_no_flush(
-                    VirtAddr::new(addr as u64),
-                    length_aligned,
-                    |page, frame| {
-                        removed_leaf = true;
-                        removed_leaf_count += 1;
-                        if unmapped.inline_len < UNMAP_INLINE_CAP {
-                            unmapped.inline[unmapped.inline_len] = frame;
-                            unmapped.inline_len += 1;
-                        } else if unmapped.overflow.try_reserve(1).is_ok() {
-                            unmapped.overflow.push(frame);
-                        } else {
-                            // OOM fallback: flush this page FIRST, then release & free.
-                            mm::flush_current_as_page(page.start_address());
-                            let phys_addr = frame.start_address().as_u64() as usize;
-                            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                                frame_alloc.deallocate_frame(frame);
-                            }
-                        }
-                    },
-                );
-
-                // Detach now-empty PT/PD tables BEFORE the flush so that when a
-                // table is collapsed, ONE `flush_current_as_all()` invalidates
-                // both the cleared leaves and the cleared parent PDE/PDPTEs.
-                let mut table_frames: Vec<PhysFrame> = Vec::new();
-                let pruned_any = manager.prune_empty_tables_in_range_no_flush(
-                    VirtAddr::new(addr as u64),
-                    length_aligned,
-                    &mut table_frames,
-                );
-
-                // Shared and COW leaves retain peer references, so every removed leaf
-                // and detached table must be invalidated across all participating CPUs
-                // BEFORE releasing PAGE_REF_COUNT or dropping any Phase-3 pin.
-                if removed_leaf || pruned_any {
-                    // ST-K2-P2(b): the remote-holder oracle pauses here, holding
-                    // the AS PT lock, until a sibling's IF=0 shared fault is spinning.
-                    #[cfg(feature = "syscall_test")]
-                    crate::fork::shared_fault_test::before_unmap_flush(pid, addr);
-                    if pruned_any {
-                        mm::flush_current_as_all();
-                    } else {
-                        mm::flush_current_as_range(VirtAddr::new(addr as u64), length_aligned);
+                    let mut frame_alloc = FrameAllocator::new();
+                    let pages = chunk_len / 0x1000;
+                    let mut unmapped = UnmappedFrameBuf {
+                        inline: [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP],
+                        inline_len: 0,
+                        overflow: Vec::new(),
+                    };
+                    if pages > UNMAP_INLINE_CAP {
+                        let _ = unmapped.overflow.try_reserve(pages - UNMAP_INLINE_CAP);
                     }
-                    #[cfg(feature = "syscall_test")]
-                    crate::fork::shared_fault_test::after_unmap_flush(pid, addr);
-                }
 
-                Ok((unmapped, table_frames, removed_leaf_count))
-            },
-        )
-    };
+                    let mut removed_leaf = false;
+                    let mut chunk_leaf_count = 0usize;
+                    manager.unmap_user_range_no_flush(
+                        VirtAddr::new(chunk_addr as u64),
+                        chunk_len,
+                        |page, frame| {
+                            removed_leaf = true;
+                            chunk_leaf_count += 1;
+                            if unmapped.inline_len < UNMAP_INLINE_CAP {
+                                unmapped.inline[unmapped.inline_len] = frame;
+                                unmapped.inline_len += 1;
+                            } else if unmapped.overflow.try_reserve(1).is_ok() {
+                                unmapped.overflow.push(frame);
+                            } else {
+                                // OOM fallback: flush this page FIRST, then release & free.
+                                mm::flush_current_as_page(page.start_address());
+                                let phys_addr = frame.start_address().as_u64() as usize;
+                                if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                                    frame_alloc.deallocate_frame(frame);
+                                }
+                            }
+                        },
+                    );
 
-    let (unmapped_frames, table_frames, removed_leaf_count) = match unmap_result {
-        Ok(pair) => pair,
-        Err(e) => {
-            // Roll back the PENDING_UNMAP marker so the region remains usable.
-            // Preserve committed per-region flags (e.g. PROT_NONE).
-            // next-phase #11: `addr` still carries its PENDING_UNMAP marker here, so
-            // this is an in-place replace that cannot allocate; ignore the result so
-            // the original unmap error `e` is the one returned.
-            let _ = mm_arc.lock().mmap_regions.try_insert(
-                addr,
-                MmapEntry::from_len_flags(recorded_length, committed_flags),
-            );
-            return Err(e);
+                    // Detach now-empty PT/PD tables BEFORE the flush so that when a
+                    // table is collapsed, ONE `flush_current_as_all()` invalidates
+                    // both the cleared leaves and the cleared parent PDE/PDPTEs.
+                    let mut chunk_tables: Vec<PhysFrame> = Vec::new();
+                    let pruned_any = manager.prune_empty_tables_in_range_no_flush(
+                        VirtAddr::new(chunk_addr as u64),
+                        chunk_len,
+                        &mut chunk_tables,
+                    );
+
+                    // Shared and COW leaves retain peer references, so every removed leaf
+                    // and detached table must be invalidated across all participating CPUs
+                    // BEFORE releasing PAGE_REF_COUNT or dropping any Phase-3 pin.
+                    if removed_leaf || pruned_any {
+                        // ST-K2-P2(b): the remote-holder oracle pauses here, holding
+                        // the AS PT lock, until a sibling's IF=0 shared fault is spinning.
+                        #[cfg(feature = "syscall_test")]
+                        if chunk_off == 0 {
+                            crate::fork::shared_fault_test::before_unmap_flush(pid, addr);
+                        }
+                        if pruned_any {
+                            mm::flush_current_as_all();
+                        } else {
+                            mm::flush_current_as_range(VirtAddr::new(chunk_addr as u64), chunk_len);
+                        }
+                        #[cfg(feature = "syscall_test")]
+                        if chunk_off == 0 {
+                            crate::fork::shared_fault_test::after_unmap_flush(pid, addr);
+                        }
+                    }
+
+                    Ok((unmapped, chunk_tables, chunk_leaf_count))
+                },
+            )
+        };
+
+        let (unmapped_frames, chunk_tables, chunk_leaf_count) = match unmap_result {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Roll back the PENDING_UNMAP marker so the region remains usable.
+                let _ = mm_arc.lock().mmap_regions.try_insert(
+                    addr,
+                    MmapEntry::from_len_flags(recorded_length, committed_flags),
+                );
+                return Err(e);
+            }
+        };
+
+        removed_leaf_count += chunk_leaf_count;
+        if !chunk_tables.is_empty() {
+            let _ = table_frames.try_reserve(chunk_tables.len());
+            table_frames.extend(chunk_tables);
         }
-    };
 
-    // Release PAGE_REF_COUNT and batch-scrub/free last-reference data frames
-    // OUTSIDE PT_LOCK (with interrupts enabled), strictly after the cross-CPU
-    // TLB shootdown completed above.
-    {
-        use x86_64::structures::paging::PhysFrame;
-        use x86_64::PhysAddr;
-
-        let mut free_batch = [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
-        let mut free_len = 0usize;
-        for &frame in unmapped_frames.inline[..unmapped_frames.inline_len]
-            .iter()
-            .chain(unmapped_frames.overflow.iter())
+        // Release PAGE_REF_COUNT and batch-scrub/free last-reference data frames
+        // OUTSIDE PT_LOCK (with interrupts enabled), strictly after the cross-CPU
+        // TLB shootdown completed above.
         {
-            let phys_addr = frame.start_address().as_u64() as usize;
-            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                free_batch[free_len] = frame;
-                free_len += 1;
-                if free_len == UNMAP_INLINE_CAP {
-                    mm::buddy_allocator::free_physical_pages_batch(&free_batch);
-                    free_len = 0;
+            use x86_64::structures::paging::PhysFrame;
+            use x86_64::PhysAddr;
+
+            let mut free_batch =
+                [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
+            let mut free_len = 0usize;
+            for &frame in unmapped_frames.inline[..unmapped_frames.inline_len]
+                .iter()
+                .chain(unmapped_frames.overflow.iter())
+            {
+                let phys_addr = frame.start_address().as_u64() as usize;
+                if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                    free_batch[free_len] = frame;
+                    free_len += 1;
+                    if free_len == UNMAP_INLINE_CAP {
+                        mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                        free_len = 0;
+                    }
                 }
             }
+            if free_len > 0 {
+                mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+            }
         }
-        if free_len > 0 {
-            mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+
+        chunk_off += chunk_len;
+        if chunk_off < length_aligned {
+            crate::scheduler_hook::cond_resched();
         }
     }
 
@@ -6546,32 +6614,42 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
     };
 
-    let result: Result<(), SyscallError> = unsafe {
-        with_current_manager(VirtAddr::new(0), |manager| -> Result<(), SyscallError> {
-            for offset in (0..len_aligned).step_by(0x1000) {
-                let vaddr = VirtAddr::new((addr + offset) as u64);
-                let page = Page::containing_address(vaddr);
-                let Some((_phys, current_flags)) = manager.translate_with_flags(vaddr) else {
-                    continue;
-                };
-                previous_pte_flags.push((page, current_flags));
-                let new_flags = reconcile_cow_mprotect_flags(current_flags, flags);
-                if manager.update_flags(page, new_flags).is_err() {
-                    // Restore every page already touched before releasing the
-                    // VMA claim. Capacity was reserved up front, so rollback
-                    // itself cannot allocate or fail for lack of bookkeeping.
-                    for &(rollback_page, rollback_flags) in previous_pte_flags.iter().rev() {
-                        let _ = manager.update_flags(rollback_page, rollback_flags);
+    // N3.6: Bound each PT_LOCK (IF=0) hold in mprotect Path B to 2 MiB (512 pages)
+    // and cond_resched() between chunks while `MprotectPteReservation` pins the VMA.
+    const MPROTECT_HOLD_CHUNK_BYTES: usize = 512 * 0x1000; // 2 MiB
+    let mut chunk_off = 0usize;
+    while chunk_off < len_aligned {
+        let chunk_end = (chunk_off + MPROTECT_HOLD_CHUNK_BYTES).min(len_aligned);
+        let chunk_res: Result<(), SyscallError> = unsafe {
+            with_current_manager(VirtAddr::new(0), |manager| -> Result<(), SyscallError> {
+                for offset in (chunk_off..chunk_end).step_by(0x1000) {
+                    let vaddr = VirtAddr::new((addr + offset) as u64);
+                    let page = Page::containing_address(vaddr);
+                    let Some((_phys, current_flags)) = manager.translate_with_flags(vaddr) else {
+                        continue;
+                    };
+                    previous_pte_flags.push((page, current_flags));
+                    let new_flags = reconcile_cow_mprotect_flags(current_flags, flags);
+                    if manager.update_flags(page, new_flags).is_err() {
+                        // Restore every page already touched before releasing the
+                        // VMA claim. Capacity was reserved up front, so rollback
+                        // itself cannot allocate or fail for lack of bookkeeping.
+                        for &(rollback_page, rollback_flags) in previous_pte_flags.iter().rev() {
+                            let _ = manager.update_flags(rollback_page, rollback_flags);
+                        }
+                        mm::flush_current_as_range(VirtAddr::new(addr as u64), chunk_end);
+                        return Err(SyscallError::EFAULT);
                     }
-                    mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
-                    return Err(SyscallError::EFAULT);
                 }
-            }
-            Ok(())
-        })
-    };
-
-    result?;
+                Ok(())
+            })
+        };
+        chunk_res?;
+        chunk_off = chunk_end;
+        if chunk_off < len_aligned {
+            crate::scheduler_hook::cond_resched();
+        }
+    }
 
     // 刷新 TLB
     mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
@@ -8029,95 +8107,115 @@ fn unmap_vma_pt_range(
     use x86_64::{PhysAddr, VirtAddr};
 
     const UNMAP_INLINE_CAP: usize = crate::populate::POPULATE_CHUNK_PAGES;
+    const UNMAP_HOLD_CHUNK_BYTES: usize = 512 * 0x1000; // 2 MiB
     struct UnmappedBuf {
         inline: [PhysFrame; UNMAP_INLINE_CAP],
         inline_len: usize,
         overflow: vec::Vec<PhysFrame>,
     }
 
-    let (unmapped, table_frames, removed_leaf_count) = unsafe {
-        with_current_manager(
-            VirtAddr::new(0),
-            |manager| -> (UnmappedBuf, vec::Vec<PhysFrame>, usize) {
-                let mut frame_alloc = FrameAllocator::new();
-                let pages = len / 0x1000;
-                let mut unmapped = UnmappedBuf {
-                    inline: [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP],
-                    inline_len: 0,
-                    overflow: vec::Vec::new(),
-                };
-                if pages > UNMAP_INLINE_CAP {
-                    let _ = unmapped.overflow.try_reserve(pages - UNMAP_INLINE_CAP);
-                }
+    let mut all_table_frames: vec::Vec<PhysFrame> = vec::Vec::new();
+    let mut total_removed_leaves = 0usize;
+    let mut chunk_off = 0usize;
+    while chunk_off < len {
+        let chunk_len = (len - chunk_off).min(UNMAP_HOLD_CHUNK_BYTES);
+        let chunk_base = base + chunk_off;
 
-                let mut removed_leaf = false;
-                let mut removed_leaf_count = 0usize;
-                manager.unmap_user_range_no_flush(
-                    VirtAddr::new(base as u64),
-                    len,
-                    |page, frame| {
-                        removed_leaf = true;
-                        removed_leaf_count += 1;
-                        if unmapped.inline_len < UNMAP_INLINE_CAP {
-                            unmapped.inline[unmapped.inline_len] = frame;
-                            unmapped.inline_len += 1;
-                        } else if unmapped.overflow.try_reserve(1).is_ok() {
-                            unmapped.overflow.push(frame);
-                        } else {
-                            mm::flush_current_as_page(page.start_address());
-                            let phys_addr = frame.start_address().as_u64() as usize;
-                            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                                frame_alloc.deallocate_frame(frame);
-                            }
-                        }
-                    },
-                );
-
-                let mut table_frames: vec::Vec<PhysFrame> = vec::Vec::new();
-                let pruned_any = if prune_tables {
-                    manager.prune_empty_tables_in_range_no_flush(
-                        VirtAddr::new(base as u64),
-                        len,
-                        &mut table_frames,
-                    )
-                } else {
-                    false
-                };
-
-                if removed_leaf || pruned_any {
-                    if pruned_any {
-                        mm::flush_current_as_all();
-                    } else {
-                        mm::flush_current_as_range(VirtAddr::new(base as u64), len);
+        let (unmapped, chunk_tables, chunk_removed) = unsafe {
+            with_current_manager(
+                VirtAddr::new(0),
+                |manager| -> (UnmappedBuf, vec::Vec<PhysFrame>, usize) {
+                    let mut frame_alloc = FrameAllocator::new();
+                    let pages = chunk_len / 0x1000;
+                    let mut unmapped = UnmappedBuf {
+                        inline: [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP],
+                        inline_len: 0,
+                        overflow: vec::Vec::new(),
+                    };
+                    if pages > UNMAP_INLINE_CAP {
+                        let _ = unmapped.overflow.try_reserve(pages - UNMAP_INLINE_CAP);
                     }
+
+                    let mut removed_leaf = false;
+                    let mut removed_leaf_count = 0usize;
+                    manager.unmap_user_range_no_flush(
+                        VirtAddr::new(chunk_base as u64),
+                        chunk_len,
+                        |page, frame| {
+                            removed_leaf = true;
+                            removed_leaf_count += 1;
+                            if unmapped.inline_len < UNMAP_INLINE_CAP {
+                                unmapped.inline[unmapped.inline_len] = frame;
+                                unmapped.inline_len += 1;
+                            } else if unmapped.overflow.try_reserve(1).is_ok() {
+                                unmapped.overflow.push(frame);
+                            } else {
+                                mm::flush_current_as_page(page.start_address());
+                                let phys_addr = frame.start_address().as_u64() as usize;
+                                if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                                    frame_alloc.deallocate_frame(frame);
+                                }
+                            }
+                        },
+                    );
+
+                    let mut table_frames: vec::Vec<PhysFrame> = vec::Vec::new();
+                    let pruned_any = if prune_tables {
+                        manager.prune_empty_tables_in_range_no_flush(
+                            VirtAddr::new(chunk_base as u64),
+                            chunk_len,
+                            &mut table_frames,
+                        )
+                    } else {
+                        false
+                    };
+
+                    if removed_leaf || pruned_any {
+                        if pruned_any {
+                            mm::flush_current_as_all();
+                        } else {
+                            mm::flush_current_as_range(VirtAddr::new(chunk_base as u64), chunk_len);
+                        }
+                    }
+
+                    (unmapped, table_frames, removed_leaf_count)
+                },
+            )
+        };
+
+        total_removed_leaves += chunk_removed;
+        if !chunk_tables.is_empty() {
+            let _ = all_table_frames.try_reserve(chunk_tables.len());
+            all_table_frames.extend(chunk_tables);
+        }
+
+        let mut free_batch = [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
+        let mut free_len = 0usize;
+        for &frame in unmapped.inline[..unmapped.inline_len]
+            .iter()
+            .chain(unmapped.overflow.iter())
+        {
+            let phys_addr = frame.start_address().as_u64() as usize;
+            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                free_batch[free_len] = frame;
+                free_len += 1;
+                if free_len == UNMAP_INLINE_CAP {
+                    mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                    free_len = 0;
                 }
-
-                (unmapped, table_frames, removed_leaf_count)
-            },
-        )
-    };
-
-    let mut free_batch = [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
-    let mut free_len = 0usize;
-    for &frame in unmapped.inline[..unmapped.inline_len]
-        .iter()
-        .chain(unmapped.overflow.iter())
-    {
-        let phys_addr = frame.start_address().as_u64() as usize;
-        if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-            free_batch[free_len] = frame;
-            free_len += 1;
-            if free_len == UNMAP_INLINE_CAP {
-                mm::buddy_allocator::free_physical_pages_batch(&free_batch);
-                free_len = 0;
             }
         }
-    }
-    if free_len > 0 {
-        mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+        if free_len > 0 {
+            mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+        }
+
+        chunk_off += chunk_len;
+        if chunk_off < len {
+            crate::scheduler_hook::cond_resched();
+        }
     }
 
-    Ok((removed_leaf_count, table_frames))
+    Ok((total_removed_leaves, all_table_frames))
 }
 
 /// N3.2a: Evict any existing `mmap_regions` overlapping `[base, base + length_aligned)`
@@ -8422,6 +8520,9 @@ fn populate_absent_pages_in_range(
         }
 
         cursor += batch;
+        if cursor < total_pages {
+            crate::scheduler_hook::cond_resched();
+        }
     }
 
     Ok((newly_mapped, all_pt_frames))

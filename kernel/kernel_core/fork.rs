@@ -2341,8 +2341,17 @@ pub unsafe fn handle_shared_page_fault(pid: ProcessId, fault_addr: usize) -> Sha
 /// N3.2b: Non-blocking, IRQ-safe check whether a user not-present `#PF` at
 /// `fault_addr` landed on a wholly-past-EOF page of a file-backed VMA (which
 /// POSIX `mmap(2)` classifies as `SIGBUS` rather than `SIGSEGV`).
+///
+/// Returns `None` strictly on transient lock contention (`PROCESS_TABLE`, PCB,
+/// or `MmState`) so the `#PF` handler can retry via `IRETQ` instead of
+/// misclassifying a contended `SIGBUS` as `SIGSEGV`.
 pub fn is_file_mmap_sigbus_fault(pid: ProcessId, fault_addr: usize) -> Option<bool> {
-    let process_arc = crate::process::try_get_process(pid)??;
+    let Some(maybe_proc) = crate::process::try_get_process(pid) else {
+        return None;
+    };
+    let Some(process_arc) = maybe_proc else {
+        return Some(false);
+    };
     let proc = process_arc.try_lock()?;
     if proc.pid != pid {
         return Some(false);
