@@ -369,6 +369,34 @@ pub trait Inode: Send + Sync {
         Ok(())
     }
 
+    /// N3.2c: Load or fetch the shared `PageCacheEntry` backing `page_index`
+    /// for a `MAP_SHARED` file mapping.
+    fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
+        let _ = page_index;
+        Err(FsError::NotSupported)
+    }
+
+    /// N3.2c: Flush modified bytes from a shared `PageCacheEntry` back to this
+    /// inode without extending file size past current EOF.
+    fn mmap_sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        sync_to_disk: bool,
+    ) -> Result<(), FsError> {
+        let _ = (page_index, page, sync_to_disk);
+        Ok(())
+    }
+
+    /// N3.2c: Durably flush file data & metadata for `msync(MS_SYNC)`.
+    fn mmap_sync_file(&self) -> Result<(), FsError> {
+        self.flush_buffered()
+    }
+
+    /// N3.2c: Track active `MAP_SHARED` attachments on this inode.
+    fn mmap_shared_attach(&self) {}
+    fn mmap_shared_detach(&self) {}
+
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn Any;
 
@@ -1134,6 +1162,7 @@ impl FileOps for FileHandle {
         let backing = VfsMmapBacking {
             inode: Arc::clone(&self.inode),
             _owner: self.owner.clone(),
+            writable: self.flags.is_writable(),
             cached_size: core::sync::atomic::AtomicU64::new(inode_stat.size),
         };
         let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
@@ -1141,11 +1170,12 @@ impl FileOps for FileHandle {
     }
 }
 
-/// N3.2b: Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
+/// N3.2b/N3.2c: Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
 /// into `kernel_core::process::MmapFileBacking`.
 struct VfsMmapBacking {
     inode: Arc<dyn Inode>,
     _owner: FileLifetime,
+    writable: bool,
     cached_size: core::sync::atomic::AtomicU64,
 }
 
@@ -1166,6 +1196,39 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 
     fn try_file_size(&self) -> Option<u64> {
         Some(self.cached_size.load(Ordering::Acquire))
+    }
+
+    fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
+        self.inode
+            .mmap_get_page(page_index)
+            .map_err(SyscallError::from)
+    }
+
+    fn sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        sync_to_disk: bool,
+    ) -> Result<(), SyscallError> {
+        self.inode
+            .mmap_sync_page(page_index, page, sync_to_disk)
+            .map_err(SyscallError::from)
+    }
+
+    fn sync_file(&self) -> Result<(), SyscallError> {
+        self.inode.mmap_sync_file().map_err(SyscallError::from)
+    }
+
+    fn on_shared_mmap_attach(&self) {
+        self.inode.mmap_shared_attach();
+    }
+
+    fn on_shared_mmap_detach(&self) {
+        self.inode.mmap_shared_detach();
     }
 }
 

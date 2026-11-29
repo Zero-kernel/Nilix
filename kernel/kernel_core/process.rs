@@ -744,7 +744,7 @@ pub trait FileOps: Send + Sync {
     }
 }
 
-/// N3.2b: Regular-file backing interface stored in `MmState::file_regions`.
+/// N3.2b/N3.2c: Regular-file backing interface stored in `MmState::file_regions`.
 ///
 /// Decouples `kernel_core` from `vfs` (avoiding crate cycles) while anchoring
 /// the underlying inode and filesystem lifetime even after the original fd is
@@ -764,9 +764,138 @@ pub trait MmapFileBacking: Send + Sync {
     fn try_file_size(&self) -> Option<u64> {
         None
     }
+
+    /// N3.2c: Whether the originating file descriptor permitted writes (`O_RDWR`).
+    fn is_writable(&self) -> bool {
+        false
+    }
+
+    /// N3.2c: Load or fetch the shared `PageCacheEntry` backing `page_index`.
+    fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
+        let _ = page_index;
+        Err(SyscallError::EOPNOTSUPP)
+    }
+
+    /// N3.2c: Flush modified bytes from a shared `PageCacheEntry` back to the
+    /// backing inode without extending the file past its current EOF.
+    fn sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        sync_to_disk: bool,
+    ) -> Result<(), SyscallError> {
+        let _ = (page_index, page, sync_to_disk);
+        Ok(())
+    }
+
+    /// N3.2c: Durably flush backing file data & metadata (`msync(MS_SYNC)`).
+    fn sync_file(&self) -> Result<(), SyscallError> {
+        Ok(())
+    }
+
+    /// N3.2c: Notify backing inode when a `MAP_SHARED` mapping attaches/detaches.
+    fn on_shared_mmap_attach(&self) {}
+    fn on_shared_mmap_detach(&self) {}
 }
 
-/// N3.2b: Metadata for one file-backed VMA entry in `MmState::file_regions`.
+/// N3.2c: Pinned `PageCacheEntry` slots owned by a `MAP_SHARED` file mapping.
+///
+/// Each `Some(entry)` slot carries one `PAGE_REF_COUNT` owner pin acquired via
+/// `acquire_external_shared_pair` alongside the initial PTE mapping reference.
+/// Shared across `fork()` and VMA boundary splits via `Arc<SharedFilePages>`,
+/// and ALWAYS dropped outside `Process`/`MmState`/`PT_LOCK` AFTER every PTE
+/// referencing these frames has been unmapped. On final drop:
+/// 1. Flushes writable pages back to the backing inode so `munmap` / `exit`
+///    never lose `MAP_SHARED` writes even without an explicit `msync(2)`.
+/// 2. Releases each slot's `PAGE_REF_COUNT` owner pin (never freeing the frame,
+///    since `PageCacheEntry::Drop` owns the physical frame).
+/// 3. Drops the `Arc<PageCacheEntry>` references so `PAGE_CACHE` can reclaim
+///    clean entries once no other mapping pins them.
+pub struct SharedFilePages {
+    pub backing: Arc<dyn MmapFileBacking>,
+    pub writable: AtomicBool,
+    pub base_file_page: u64,
+    pub pages: Vec<Option<Arc<mm::PageCacheEntry>>>,
+}
+
+impl SharedFilePages {
+    pub fn try_new(
+        backing: Arc<dyn MmapFileBacking>,
+        writable: bool,
+        base_file_page: u64,
+        page_count: usize,
+    ) -> Result<Self, SyscallError> {
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(page_count)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        pages.resize(page_count, None);
+        backing.on_shared_mmap_attach();
+        Ok(Self {
+            backing,
+            writable: AtomicBool::new(writable),
+            base_file_page,
+            pages,
+        })
+    }
+
+    /// N3.2c: Upgrade a read-only `MAP_SHARED` mapping on an `O_RDWR` fd to
+    /// writable after `mprotect(..., PROT_WRITE)`, pinning pages dirty in LRU.
+    pub fn mark_writable(&self) {
+        self.writable.store(true, Ordering::Release);
+        for slot in &self.pages {
+            if let Some(ref page) = slot {
+                mm::PAGE_CACHE.mark_dirty(page);
+            }
+        }
+    }
+
+    /// Sync all resident pages intersecting `[file_page_start, file_page_end)`.
+    pub fn sync_range(
+        &self,
+        file_page_start: u64,
+        file_page_end: u64,
+        sync_to_disk: bool,
+    ) -> Result<(), SyscallError> {
+        if !self.writable.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let region_start = self.base_file_page;
+        let region_end = region_start.saturating_add(self.pages.len() as u64);
+        let from = file_page_start.max(region_start);
+        let to = file_page_end.min(region_end);
+        for page_idx in from..to {
+            let slot_idx = (page_idx - region_start) as usize;
+            if let Some(ref page) = self.pages[slot_idx] {
+                self.backing.sync_page(page_idx, page, sync_to_disk)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SharedFilePages {
+    fn drop(&mut self) {
+        if self.writable.load(Ordering::Acquire) {
+            for (idx, slot) in self.pages.iter().enumerate() {
+                if let Some(ref page) = slot {
+                    let page_idx = self.base_file_page.saturating_add(idx as u64);
+                    let _ = self.backing.sync_page(page_idx, page, false);
+                }
+            }
+        }
+        for slot in self.pages.drain(..) {
+            if let Some(page) = slot {
+                let phys_addr = page.physical_address() as usize;
+                let _ = crate::fork::PAGE_REF_COUNT.release(phys_addr);
+                drop(page);
+            }
+        }
+        self.backing.on_shared_mmap_detach();
+    }
+}
+
+/// N3.2b/N3.2c: Metadata for one file-backed VMA entry in `MmState::file_regions`.
 #[derive(Clone)]
 pub struct FileMmapRegion {
     /// Backing regular-file inode + filesystem lifetime anchor.
@@ -779,6 +908,8 @@ pub struct FileMmapRegion {
     pub shared: bool,
     /// File size snapshot captured when the VMA was mapped/populated.
     pub mapped_eof: u64,
+    /// N3.2c: Pinned `PageCacheEntry` backing slots for `MAP_SHARED` file VMAs.
+    pub shared_pages: Option<Arc<SharedFilePages>>,
 }
 
 impl core::fmt::Debug for FileMmapRegion {
@@ -791,6 +922,7 @@ impl core::fmt::Debug for FileMmapRegion {
             .field("len", &self.len)
             .field("shared", &self.shared)
             .field("mapped_eof", &self.mapped_eof)
+            .field("has_shared_pages", &self.shared_pages.is_some())
             .finish()
     }
 }

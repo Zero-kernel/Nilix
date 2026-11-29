@@ -1114,6 +1114,7 @@ pub fn syscall_dispatcher(
                 arg4 as u64,
             ),
             Sc::Madvise => sys_madvise(arg0 as usize, arg1 as usize, arg2 as i32),
+            Sc::Msync => sys_msync(arg0 as usize, arg1 as usize, arg2 as i32),
             Sc::Mlock => sys_mlock(arg0 as usize, arg1 as usize),
             Sc::Munlock => sys_munlock(arg0 as usize, arg1 as usize),
             Sc::Mlockall => sys_mlockall(arg0 as i32),

@@ -448,13 +448,44 @@ mod r192_res_2_mremap_tests {
                 populate: true,
             })
         );
-        // File-backed MAP_SHARED stays fail-closed until N3.2c.
+        // N3.2c: File-backed MAP_SHARED is accepted across auto/hint, MAP_FIXED,
+        // MAP_FIXED_NOREPLACE, and MAP_POPULATE.
         assert_eq!(
             validate_mmap_flags(MAP_SHARED),
-            Err(SyscallError::EOPNOTSUPP)
+            Ok(MmapShape {
+                anonymous: false,
+                shared: true,
+                exact: false,
+                fixed: false,
+                populate: false,
+            })
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_SHARED | MAP_FIXED),
+            Ok(MmapShape {
+                anonymous: false,
+                shared: true,
+                exact: false,
+                fixed: true,
+                populate: false,
+            })
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_SHARED | MAP_FIXED_NOREPLACE | MAP_POPULATE),
+            Ok(MmapShape {
+                anonymous: false,
+                shared: true,
+                exact: true,
+                fixed: false,
+                populate: true,
+            })
         );
         assert_eq!(
             validate_mmap_flags(MAP_PRIVATE | MAP_FIXED | MAP_FIXED_NOREPLACE),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_SHARED | MAP_FIXED | MAP_FIXED_NOREPLACE),
             Err(SyscallError::EOPNOTSUPP)
         );
 
@@ -508,6 +539,64 @@ mod r192_res_2_mremap_tests {
         // Non-zero file_offset (4096) on 5000-byte file: page 0 gets 904 bytes.
         assert_eq!(file_page_copy_len(4096, 0, 5000), Some(904));
         assert_eq!(file_page_copy_len(4096, 1, 5000), None);
+    }
+
+    #[test]
+    fn n3_2c_msync_args_and_flags_validation_contract() {
+        use super::{validate_msync_args, MS_ASYNC, MS_INVALIDATE, MS_SYNC, USER_SPACE_TOP};
+        use crate::syscall::SyscallError;
+
+        // Valid flag combinations and page-aligned ranges.
+        assert_eq!(
+            validate_msync_args(0x40_0000, 0x1000, 0),
+            Ok(Some(0x40_1000))
+        );
+        assert_eq!(
+            validate_msync_args(0x40_0000, 0x1234, MS_SYNC),
+            Ok(Some(0x40_2000))
+        );
+        assert_eq!(
+            validate_msync_args(0x40_0000, 0x1000, MS_ASYNC | MS_INVALIDATE),
+            Ok(Some(0x40_1000))
+        );
+        assert_eq!(
+            validate_msync_args(0x40_0000, 0x1000, MS_SYNC | MS_INVALIDATE),
+            Ok(Some(0x40_1000))
+        );
+        // len == 0 returns Ok(None) after validating flags and alignment.
+        assert_eq!(validate_msync_args(0x40_0000, 0, MS_SYNC), Ok(None));
+
+        // Mutually exclusive MS_ASYNC | MS_SYNC or unknown bits -> EINVAL.
+        assert_eq!(
+            validate_msync_args(0x40_0000, 0x1000, MS_ASYNC | MS_SYNC),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_msync_args(0x40_0000, 0x1000, 0x80),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_msync_args(0x40_0000, 0, MS_ASYNC | MS_SYNC),
+            Err(SyscallError::EINVAL)
+        );
+        // Unaligned addr -> EINVAL (even for len == 0).
+        assert_eq!(
+            validate_msync_args(0x40_0001, 0x1000, MS_SYNC),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_msync_args(0x40_0001, 0, MS_SYNC),
+            Err(SyscallError::EINVAL)
+        );
+        // Overflow or past USER_SPACE_TOP -> ENOMEM (Linux mm/msync.c contract).
+        assert_eq!(
+            validate_msync_args(USER_SPACE_TOP, 0x1000, MS_SYNC),
+            Err(SyscallError::ENOMEM)
+        );
+        assert_eq!(
+            validate_msync_args(usize::MAX & !0xfff, 0x2000, MS_SYNC),
+            Err(SyscallError::ENOMEM)
+        );
     }
 }
 
@@ -1154,6 +1243,14 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
             fixed,
             populate,
         }),
+        // N3.2c: file-backed shared mapping (`MAP_SHARED` without `MAP_ANONYMOUS`).
+        MAP_SHARED => Ok(MmapShape {
+            anonymous: false,
+            shared: true,
+            exact,
+            fixed,
+            populate,
+        }),
         _ => Err(SyscallError::EOPNOTSUPP),
     }
 }
@@ -1275,6 +1372,17 @@ pub fn run_mmap_flags_self_test() {
             false,
         ),
         (MAP_PRIVATE | MAP_POPULATE, false, false, false, false, true),
+        (MAP_SHARED, false, true, false, false, false),
+        (MAP_SHARED | MAP_FIXED, false, true, false, true, false),
+        (
+            MAP_SHARED | MAP_FIXED_NOREPLACE,
+            false,
+            true,
+            true,
+            false,
+            false,
+        ),
+        (MAP_SHARED | MAP_POPULATE, false, true, false, false, true),
     ] {
         assert_eq!(
             validate_mmap_flags(flags),
@@ -1290,10 +1398,10 @@ pub fn run_mmap_flags_self_test() {
     }
     for flags in [
         0,
-        MAP_SHARED,
         MAP_SHARED_VALIDATE,
         MAP_FIXED_NOREPLACE,
         MAP_PRIVATE | MAP_FIXED | MAP_FIXED_NOREPLACE,
+        MAP_SHARED | MAP_FIXED | MAP_FIXED_NOREPLACE,
         MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
         MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE,
         MAP_PRIVATE | MAP_ANONYMOUS | 0x4000,
@@ -4425,7 +4533,8 @@ pub(super) fn sys_mmap(
             let fd_ref = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
             fd_ref.try_clone_box().map_err(|_| SyscallError::ENOMEM)?
         };
-        let backing = cloned_fd.mmap_backing(is_shared)?;
+        let require_write = is_shared && (prot & PROT_WRITE != 0);
+        let backing = cloned_fd.mmap_backing(require_write)?;
         let file_size = backing.file_size()?;
         drop(cloned_fd);
         Some(crate::process::FileMmapRegion {
@@ -4434,6 +4543,7 @@ pub(super) fn sys_mmap(
             len: length_aligned,
             shared: is_shared,
             mapped_eof: file_size,
+            shared_pages: None,
         })
     } else {
         #[cfg(feature = "kcov")]
@@ -4637,7 +4747,7 @@ pub(super) fn sys_mmap(
             return Ok(base);
         }
 
-        let shared_region = if is_shared {
+        let shared_region = if is_shared && !is_file {
             let region = crate::fork::SharedAnonRegion::try_new(base, length_aligned, prot)
                 .map_err(|_| SyscallError::ENOMEM)?;
             mm.reserve_shared_fault_pt(Some((base, length_aligned)))
@@ -4814,16 +4924,39 @@ pub(super) fn sys_mmap(
     // ST-K2-P2: shared-anonymous mappings are demand-paged. The VMA and side
     // map were committed in Phase 1; leaf PTEs stay absent until a first
     // access invokes `handle_shared_page_fault`.
-    let pt_frames = if let Some(ref fr) = file_region {
-        match populate_file_private_pages(
-            base,
-            length_aligned,
-            page_flags,
-            fr.backing.as_ref(),
-            fr.file_offset,
-            fr.mapped_eof,
-        ) {
-            Ok(frames) => frames,
+    let (pt_frames, shared_file_pages) = if let Some(ref fr) = file_region {
+        let pop_res: Result<
+            (
+                vec::Vec<x86_64::structures::paging::PhysFrame>,
+                Option<Arc<crate::process::SharedFilePages>>,
+            ),
+            (
+                SyscallError,
+                vec::Vec<x86_64::structures::paging::PhysFrame>,
+            ),
+        > = if fr.shared {
+            populate_file_shared_pages(
+                base,
+                length_aligned,
+                page_flags,
+                &fr.backing,
+                fr.file_offset,
+                fr.mapped_eof,
+            )
+            .map(|(frames, sfp)| (frames, Some(sfp)))
+        } else {
+            populate_file_private_pages(
+                base,
+                length_aligned,
+                page_flags,
+                fr.backing.as_ref(),
+                fr.file_offset,
+                fr.mapped_eof,
+            )
+            .map(|frames| (frames, None))
+        };
+        match pop_res {
+            Ok((frames, sfp)) => (frames, sfp),
             Err((error, mut rollback_tables)) => {
                 let (rollback_cgroup_id, removed_file) = {
                     let proc = process.lock();
@@ -4844,7 +4977,9 @@ pub(super) fn sys_mmap(
                     }
                     (proc.cgroup_id, removed_file)
                 };
-                cgroup::uncharge_memory(rollback_cgroup_id, length_aligned as u64);
+                if !is_shared {
+                    cgroup::uncharge_memory(rollback_cgroup_id, length_aligned as u64);
+                }
                 {
                     let mut fa = mm::memory::FrameAllocator::new();
                     for f in rollback_tables.drain(..) {
@@ -4908,7 +5043,7 @@ pub(super) fn sys_mmap(
                 drop(shared_region);
                 return Err(error);
             }
-            Ok(frames) => frames,
+            Ok(frames) => (frames, None),
         }
     };
 
@@ -4975,6 +5110,11 @@ pub(super) fn sys_mmap(
                 );
                 SyscallError::ENOMEM
             })?;
+        if let Some(sfp) = shared_file_pages {
+            if let Some(fr) = mm.file_regions.get_mut(&base) {
+                fr.shared_pages = Some(sfp);
+            }
+        }
         // R131-6 FIX: Track per-address-space cgroup DATA charge. Shared
         // anonymous bytes are charged per materialized page by the fault
         // receipt and released by the region owner, so they never enter this
@@ -5609,15 +5749,29 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             return Err(SyscallError::EAGAIN);
         }
 
-        // ST-K2-P2 boundary: shared-anonymous permissions are immutable in
-        // this slice. Reject before any boundary split so a failed mprotect
-        // cannot leave partially rewritten shared metadata.
-        if mm.mmap_regions.iter().any(|(&base, &entry)| {
+        // ST-K2-P2 + N3.2c: shared-anonymous permissions and PROT_NONE transitions
+        // on shared VMAs remain immutable (EOPNOTSUPP). For `MAP_SHARED` file VMAs,
+        // non-PROT_NONE permission changes are permitted provided `PROT_WRITE` is
+        // backed by a writable fd (otherwise EACCES, per POSIX mprotect(2)).
+        for (&base, &entry) in mm.mmap_regions.iter() {
             let region_len = mmap_region_len(entry);
             let region_end = base.saturating_add(region_len);
-            entry.is_shared() && base < end && region_end > addr
-        }) {
-            return Err(SyscallError::EOPNOTSUPP);
+            if entry.is_shared() && base < end && region_end > addr {
+                if !entry.is_file() || is_target_prot_none {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                if (prot & PROT_WRITE) != 0 {
+                    let Some(fr) = mm.file_regions.get(&base) else {
+                        return Err(SyscallError::EACCES);
+                    };
+                    if !fr.backing.is_writable() {
+                        return Err(SyscallError::EACCES);
+                    }
+                    if let Some(ref sp) = fr.shared_pages {
+                        sp.mark_writable();
+                    }
+                }
+            }
         }
 
         // R161-10 FIX: Split regions that partially overlap [addr, end) at the
@@ -7644,7 +7798,7 @@ fn split_mmap_boundaries(
             if prev_lf.has_transient() {
                 return Err(SyscallError::EBUSY);
             }
-            if reject_shared_split && prev_lf.is_shared() {
+            if reject_shared_split && prev_lf.is_shared() && !prev_lf.is_file() {
                 return Err(SyscallError::EOPNOTSUPP);
             }
         }
@@ -7654,7 +7808,7 @@ fn split_mmap_boundaries(
             if last_lf.has_transient() {
                 return Err(SyscallError::EBUSY);
             }
-            if reject_shared_split && last_lf.is_shared() {
+            if reject_shared_split && last_lf.is_shared() && !last_lf.is_file() {
                 return Err(SyscallError::EOPNOTSUPP);
             }
         }
@@ -7939,7 +8093,7 @@ fn evict_map_fixed_overlaps(
             }
             let rlen = mmap_region_len(re);
             let rend = rb.saturating_add(rlen);
-            if re.is_shared() && (rb < base || rend > end) {
+            if re.is_shared() && !re.is_file() && (rb < base || rend > end) {
                 return Err(SyscallError::EOPNOTSUPP);
             }
             if rb > cursor {
@@ -8943,4 +9097,322 @@ fn reload_file_private_range(
             }
             err
         })
+}
+
+/// N3.2c: Populate `MAP_SHARED` file-backed pages directly from `PAGE_CACHE`
+/// in bounded chunks (`POPULATE_CHUNK_PAGES = 64`), strictly outside `Process`,
+/// `MmState`, and `PT_LOCK` (IF=1).
+///
+/// Each page within `file_size` is fetched via `backing.get_or_load_page`,
+/// pinned with `PAGE_REF_COUNT.acquire_external_shared_pair` (+1 owner pin held
+/// by `SharedFilePages` + 1 PTE mapping pin), and mapped directly into the
+/// process page table. Pages wholly beyond EOF stay unmapped (`SIGBUS` 135).
+fn populate_file_shared_pages(
+    base: usize,
+    len: usize,
+    page_flags: x86_64::structures::paging::PageTableFlags,
+    backing: &Arc<dyn crate::process::MmapFileBacking>,
+    file_offset: u64,
+    file_size: u64,
+) -> Result<
+    (
+        vec::Vec<x86_64::structures::paging::PhysFrame>,
+        Arc<crate::process::SharedFilePages>,
+    ),
+    (
+        SyscallError,
+        vec::Vec<x86_64::structures::paging::PhysFrame>,
+    ),
+> {
+    use mm::page_table::with_current_manager;
+    use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame};
+    use x86_64::{PhysAddr, VirtAddr};
+
+    const CHUNK: usize = crate::populate::POPULATE_CHUNK_PAGES;
+    let total_pages = len / 0x1000;
+    let base_file_page = file_offset / 0x1000;
+    let writable = page_flags.contains(PageTableFlags::WRITABLE) && backing.is_writable();
+    let mut shared_pages = match crate::process::SharedFilePages::try_new(
+        Arc::clone(backing),
+        writable,
+        base_file_page,
+        total_pages,
+    ) {
+        Ok(sp) => sp,
+        Err(err) => return Err((err, vec::Vec::new())),
+    };
+
+    let mut all_pt_frames: vec::Vec<PhysFrame> = vec::Vec::new();
+    let mut mapped_prefix_bytes = 0usize;
+    let mut cursor = 0usize;
+
+    let rollback = |mapped_bytes: usize,
+                    err: SyscallError,
+                    shared_pages: crate::process::SharedFilePages|
+     -> (SyscallError, vec::Vec<PhysFrame>) {
+        // Detach all installed PTEs FIRST so `PAGE_REF_COUNT` drops PTE pins
+        // while `shared_pages` still holds every owner pin, then drop `shared_pages`.
+        let tables = if mapped_bytes > 0 {
+            unmap_vma_pt_range(base, mapped_bytes, true)
+                .map(|(_, t)| t)
+                .unwrap_or_default()
+        } else {
+            vec::Vec::new()
+        };
+        drop(shared_pages);
+        (err, tables)
+    };
+
+    while cursor < total_pages {
+        let batch = (total_pages - cursor).min(CHUNK);
+        let mut staged_frames = [PhysFrame::containing_address(PhysAddr::new(0)); CHUNK];
+        let mut staged_vas = [0usize; CHUNK];
+        let mut staged_len = 0usize;
+
+        for i in 0..batch {
+            let page_idx = cursor + i;
+            if file_page_copy_len(file_offset, page_idx, file_size).is_none() {
+                // Wholly beyond EOF: leave unmapped so Ring-3 access raises SIGBUS.
+                continue;
+            }
+            let file_page_idx = base_file_page.saturating_add(page_idx as u64);
+            let page_entry = match backing.get_or_load_page(file_page_idx) {
+                Ok(p) => p,
+                Err(err) => {
+                    for idx in 0..staged_len {
+                        let _ = crate::fork::PAGE_REF_COUNT
+                            .release(staged_frames[idx].start_address().as_u64() as usize);
+                    }
+                    return Err(rollback(mapped_prefix_bytes, err, shared_pages));
+                }
+            };
+            let phys = page_entry.physical_address() as usize;
+            if crate::fork::PAGE_REF_COUNT
+                .acquire_external_shared_pair(phys)
+                .is_err()
+            {
+                drop(page_entry);
+                for idx in 0..staged_len {
+                    let _ = crate::fork::PAGE_REF_COUNT
+                        .release(staged_frames[idx].start_address().as_u64() as usize);
+                }
+                return Err(rollback(
+                    mapped_prefix_bytes,
+                    SyscallError::ENOMEM,
+                    shared_pages,
+                ));
+            }
+            if writable {
+                mm::PAGE_CACHE.mark_dirty(&page_entry);
+            }
+            shared_pages.pages[page_idx] = Some(page_entry);
+            staged_frames[staged_len] = PhysFrame::containing_address(PhysAddr::new(phys as u64));
+            staged_vas[staged_len] = base + page_idx * 0x1000;
+            staged_len += 1;
+        }
+
+        if staged_len > 0 {
+            let mut recorder = RecordingFrameAllocator::new();
+            let mut mapped_in_chunk = 0usize;
+            let map_res: Result<(), SyscallError> = unsafe {
+                with_current_manager(VirtAddr::new(0), |manager| {
+                    for idx in 0..staged_len {
+                        let page = Page::containing_address(VirtAddr::new(staged_vas[idx] as u64));
+                        if manager
+                            .map_page(page, staged_frames[idx], page_flags, &mut recorder)
+                            .is_err()
+                        {
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        mapped_in_chunk += 1;
+                    }
+                    Ok(())
+                })
+            };
+            // Release the PTE pin (+1) for any staged page whose PTE was not installed;
+            // its owner pin (+1) will be released when `shared_pages` drops on rollback.
+            for idx in mapped_in_chunk..staged_len {
+                let _ = crate::fork::PAGE_REF_COUNT
+                    .release(staged_frames[idx].start_address().as_u64() as usize);
+            }
+            let chunk_pt = recorder.take_pt_frames();
+            if all_pt_frames.try_reserve(chunk_pt.len()).is_ok() {
+                all_pt_frames.extend(chunk_pt);
+            }
+            if let Err(err) = map_res {
+                let fail_span = (cursor + batch) * 0x1000;
+                return Err(rollback(fail_span, err, shared_pages));
+            }
+        }
+
+        cursor += batch;
+        mapped_prefix_bytes = cursor * 0x1000;
+    }
+
+    let arc = match Arc::try_new(shared_pages) {
+        Ok(a) => a,
+        Err(_) => {
+            // Unreachable rollback: unmap installed PTEs before returning ENOMEM.
+            let tables = unmap_vma_pt_range(base, len, true)
+                .map(|(_, t)| t)
+                .unwrap_or_default();
+            return Err((SyscallError::ENOMEM, tables));
+        }
+    };
+    Ok((all_pt_frames, arc))
+}
+
+/// Linux `msync(2)` flags.
+pub const MS_ASYNC: i32 = 1;
+pub const MS_INVALIDATE: i32 = 2;
+pub const MS_SYNC: i32 = 4;
+
+/// N3.2c: Pure `msync(2)` argument & flag validator matching Linux `mm/msync.c`.
+/// Returns `Ok(None)` when `len == 0` (no-op after flag/alignment validation),
+/// or `Ok(Some(end))` for a non-empty page-aligned span `[addr, end)`.
+#[inline]
+pub(super) fn validate_msync_args(
+    addr: usize,
+    len: usize,
+    flags: i32,
+) -> Result<Option<usize>, SyscallError> {
+    let valid_mask = MS_ASYNC | MS_INVALIDATE | MS_SYNC;
+    if (flags & !valid_mask) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & MS_ASYNC) != 0 && (flags & MS_SYNC) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (addr & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    let len_aligned = len.checked_add(0xfff).ok_or(SyscallError::ENOMEM)? & !0xfff;
+    let end = addr.checked_add(len_aligned).ok_or(SyscallError::ENOMEM)?;
+    if end > USER_SPACE_TOP {
+        return Err(SyscallError::ENOMEM);
+    }
+    Ok(Some(end))
+}
+
+/// N3.2c: `msync(2)` — synchronize a file-backed `MAP_SHARED` memory region
+/// with its backing inode/filesystem (`SYS_MSYNC = 26`).
+pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
+    let Some(end) = validate_msync_args(addr, len, flags)? else {
+        return Ok(0);
+    };
+    let sync_to_disk = (flags & MS_SYNC) != 0;
+    let invalidate = (flags & MS_INVALIDATE) != 0;
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    // Snapshot overlapping shared file regions under `MmState` lock, verifying
+    // full contiguous VMA coverage (`ENOMEM` on any unmapped hole) and POSIX
+    // `MS_INVALIDATE` vs `mlock` (`EBUSY`).
+    struct SyncSlice {
+        shared_pages: Arc<crate::process::SharedFilePages>,
+        file_page_start: u64,
+        file_page_end: u64,
+    }
+
+    let slices: vec::Vec<SyncSlice> = {
+        let proc = process.lock();
+        let mm_arc = Arc::clone(&proc.mm);
+        let mm = mm_arc.lock();
+        if mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
+
+        let mut cursor = addr;
+        let mut out: vec::Vec<SyncSlice> = vec::Vec::new();
+
+        // Check preceding VMA whose tail overlaps `addr`.
+        if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
+            let plen = mmap_region_len(pe);
+            let pend = pb.saturating_add(plen);
+            if plen > 0 && pend > addr {
+                if pe.has_transient() {
+                    return Err(SyscallError::EBUSY);
+                }
+                if invalidate && pe.is_mlocked() {
+                    return Err(SyscallError::EBUSY);
+                }
+                let clip_end = pend.min(end);
+                if pe.is_shared() && pe.is_file() {
+                    if let Some(fr) = mm.file_regions.get(&pb) {
+                        if let Some(ref sp) = fr.shared_pages {
+                            let delta = (addr - pb) as u64;
+                            let fp_start = fr.file_offset.saturating_add(delta) / 0x1000;
+                            let fp_end =
+                                fp_start.saturating_add(((clip_end - addr) / 0x1000) as u64);
+                            out.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+                            out.push(SyncSlice {
+                                shared_pages: Arc::clone(sp),
+                                file_page_start: fp_start,
+                                file_page_end: fp_end,
+                            });
+                        }
+                    }
+                }
+                cursor = clip_end;
+            }
+        }
+
+        for (&rb, &re) in mm.mmap_regions.range(addr..end) {
+            let rlen = mmap_region_len(re);
+            if rlen == 0 {
+                continue;
+            }
+            if rb > cursor {
+                return Err(SyscallError::ENOMEM);
+            }
+            if re.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            if invalidate && re.is_mlocked() {
+                return Err(SyscallError::EBUSY);
+            }
+            let clip_start = rb.max(addr);
+            let clip_end = rb.saturating_add(rlen).min(end);
+            if re.is_shared() && re.is_file() {
+                if let Some(fr) = mm.file_regions.get(&rb) {
+                    if let Some(ref sp) = fr.shared_pages {
+                        let delta = (clip_start - rb) as u64;
+                        let fp_start = fr.file_offset.saturating_add(delta) / 0x1000;
+                        let fp_end =
+                            fp_start.saturating_add(((clip_end - clip_start) / 0x1000) as u64);
+                        out.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+                        out.push(SyncSlice {
+                            shared_pages: Arc::clone(sp),
+                            file_page_start: fp_start,
+                            file_page_end: fp_end,
+                        });
+                    }
+                }
+            }
+            if clip_end > cursor {
+                cursor = clip_end;
+            }
+        }
+
+        if cursor < end {
+            return Err(SyscallError::ENOMEM);
+        }
+        out
+    };
+
+    // Perform all file writeback and fsync strictly outside `Process`/`MmState`/`PT_LOCK` (IF=1).
+    for slice in &slices {
+        slice
+            .shared_pages
+            .sync_range(slice.file_page_start, slice.file_page_end, sync_to_disk)?;
+        if sync_to_disk {
+            slice.shared_pages.backing.sync_file()?;
+        }
+    }
+    drop(slices);
+    Ok(0)
 }
