@@ -513,7 +513,7 @@ pub(super) fn exec_from_bytes(
     execfn: Vec<u8>,
     entry: ExecEntry,
 ) -> SyscallResult {
-    use crate::elf_loader::load_elf_image;
+    use crate::elf_loader::load_elf_image_with_interp;
     use crate::fork::create_fresh_address_space;
     use crate::process::{
         activate_memory_space, address_space_share_count, current_pid, free_address_space,
@@ -573,6 +573,35 @@ pub(super) fn exec_from_bytes(
 
     // The loader's pure header and program-header pre-flight (load_elf_image repeats it).
     crate::elf_loader::validate_exec_image(&elf_data).map_err(|_| SyscallError::ENOEXEC)?;
+
+    // N3.3: Resolve optional `PT_INTERP` dynamic linker BEFORE draining threads
+    // or mutating the address space so missing/unreadable/invalid interpreters
+    // return ENOENT/EACCES/ENOEXEC with the caller's image intact.
+    let interp_data = match crate::elf_loader::parse_elf_interp(&elf_data) {
+        Ok(None) => None,
+        Ok(Some(interp_path)) => {
+            let interp_img = exec_read_file(&interp_path)?;
+            if !via_handoff {
+                let interp_hash = audit::hash_binary_prefix(
+                    interp_img.prefix_slice(EXEC_HASH_WINDOW),
+                    EXEC_HASH_WINDOW,
+                );
+                let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+                if let Err(err) = lsm::hook_task_exec(&exec_ctx, interp_hash) {
+                    return Err(lsm_error_to_syscall(err));
+                }
+            }
+            crate::elf_loader::validate_exec_image(&interp_img)
+                .map_err(|_| SyscallError::ENOEXEC)?;
+            // Reject nested PT_INTERP inside the interpreter itself (Linux fs/binfmt_elf.c).
+            match crate::elf_loader::parse_elf_interp(&interp_img) {
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) => return Err(SyscallError::ENOEXEC),
+            }
+            Some(interp_img)
+        }
+        Err(_) => return Err(SyscallError::ENOEXEC),
+    };
 
     // GAP-5 exec step 2: a non-leader hands the exec to its group leader, which
     // runs it under the group's PID (`ExecEntry::Handoff`).
@@ -856,13 +885,15 @@ pub(super) fn exec_from_bytes(
     // leaf ELF interpreter, so `#!` scripts never carry setuid/setgid bits).
     let exec_setid = elf_data.setid();
 
-    let load_result = load_elf_image(&elf_data, exec_cgroup_id).map_err(|e| {
+    let load_result = load_elf_image_with_interp(&elf_data, interp_data.as_ref(), exec_cgroup_id)
+        .map_err(|e| {
         klog!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
         SyscallError::ENOEXEC
     })?;
     // R180-10: load_elf has consumed every byte it needs. Release the image
-    // allocation before building argv/envp/auxv staging so the admitted peak is
+    // allocations before building argv/envp/auxv staging so the admitted peak is
     // a conservative bound rather than an unnecessarily simultaneous footprint.
+    drop(interp_data);
     drop(elf_data);
 
     // R125-1 FIX: Record cgroup charges from load_elf() in the guard.  If
@@ -962,6 +993,7 @@ pub(super) fn exec_from_bytes(
 
     // Entry RSP points at argc (lowest address of the on-stack control block),
     // 16-byte aligned (SysV AMD64: RSP%16==0 at _start). Delivered by the builder.
+    let initial_rip = load_result.initial_rip();
     let final_rsp = stack_layout.rsp;
 
     // 更新进程 PCB
@@ -1008,7 +1040,7 @@ pub(super) fn exec_from_bytes(
         proc.user_stack = Some(VirtAddr::new(final_rsp));
 
         // 设置上下文
-        proc.context.rip = load_result.entry;
+        proc.context.rip = initial_rip;
         proc.context.rsp = final_rsp;
         proc.context.rbp = final_rsp;
 
@@ -1149,6 +1181,7 @@ pub(super) fn exec_from_bytes(
                                        // no fallible operations remain between lock release and commit(); if the
                                        // guard were to roll back, it uncharges via its own charged_bytes field.
             mm.elf_charged_bytes = load_result.charged_bytes;
+            mm.elf_segments = load_result.loaded_segments;
             // M0-7 item7 SLICE 4: the fresh image's eager stack is mapped down to the
             // architectural mapped floor (allocate_user_stack_tracked maps the whole
             // window minus the guard), so the demand-grow watermark starts there. A
@@ -1388,8 +1421,10 @@ pub(super) fn exec_from_bytes(
     // R101-2 FIX: Gate exec entry/rsp/argc debug print behind debug_assertions.
     // These leak user entry point and stack pointer addresses.
     kprintln!(
-        "exec_from_bytes: entry=0x{:x}, rsp=0x{:x}, argc={}",
+        "exec_from_bytes: entry=0x{:x}, rip=0x{:x}, interp_base=0x{:x}, rsp=0x{:x}, argc={}",
         load_result.entry,
+        initial_rip,
+        load_result.interp_base,
         final_rsp,
         stack_layout.argc
     );
@@ -1399,7 +1434,7 @@ pub(super) fn exec_from_bytes(
     let redirected = with_current_syscall_frame_mut(process_pid, |frame, fx| {
         *frame = SyscallFrame {
             rax: 0,
-            rcx: load_result.entry,
+            rcx: initial_rip,
             rdx: 0,
             rbx: 0,
             rsp: final_rsp,

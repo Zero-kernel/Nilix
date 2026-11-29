@@ -989,6 +989,17 @@ fn fork_prepare_child_state(
             }
         }
 
+        // N3.3: clone loaded ELF PT_LOAD spans fallibly so fork children retain
+        // RELRO mprotect visibility over inherited ELF segments.
+        let mut child_elf_segments = Vec::new();
+        if child_elf_segments
+            .try_reserve_exact(parent_mm.elf_segments.len())
+            .is_err()
+        {
+            return Err(ForkError::MemoryAllocationFailed);
+        }
+        child_elf_segments.extend_from_slice(&parent_mm.elf_segments);
+
         let mut child_mm = crate::process::MmState {
             // next-phase #11 / R165-14 (CLOSED, was AD-02 tech-debt): the
             // child's region map is now a `FallibleOrderedMap`, adopted in
@@ -1006,6 +1017,7 @@ fn fork_prepare_child_state(
             mmap_regions: child_mmap_regions,
             shared_regions: child_shared_regions,
             file_regions: child_file_regions,
+            elf_segments: child_elf_segments,
 
             brk_start: parent_mm.brk_start,
             brk: parent_mm.brk,

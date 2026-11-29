@@ -5670,6 +5670,32 @@ pub fn run_cow_mprotect_self_test() {
 ///
 /// # Returns
 /// 成功返回 0，失败返回错误码
+/// N3.3: Return true iff `[addr, end)` is completely covered by one or more
+/// page-aligned ELF `PT_LOAD` segments in `segments` (used for `PT_GNU_RELRO`
+/// `mprotect` support).
+#[inline]
+fn elf_segments_cover(segments: &[(usize, usize)], addr: usize, end: usize) -> bool {
+    if addr >= end || segments.is_empty() {
+        return false;
+    }
+    let mut cursor = addr;
+    loop {
+        let mut advanced = false;
+        for &(s, e) in segments {
+            if s <= cursor && e > cursor {
+                cursor = e;
+                advanced = true;
+                if cursor >= end {
+                    return true;
+                }
+            }
+        }
+        if !advanced {
+            return false;
+        }
+    }
+}
+
 pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult {
     use mm::page_table::with_current_manager;
     use x86_64::structures::paging::{Page, PageTableFlags};
@@ -5807,6 +5833,59 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             .count()
             .checked_add(usize::from(preceding_overlaps))
             .ok_or(SyscallError::ENOMEM)?;
+
+        // N3.3: Support in-place `mprotect(PT_GNU_RELRO, PROT_READ)` on loaded
+        // ELF `PT_LOAD` segments (main executable + `PT_INTERP` dynamic linker).
+        // Only non-PROT_NONE permission updates are allowed here so ELF frame
+        // ownership and `elf_charged_bytes` remain completely invariant.
+        if overlapping_region_count == 0
+            && !is_target_prot_none
+            && elf_segments_cover(&mm.elf_segments, addr, end)
+        {
+            drop(mm);
+            drop(proc);
+            let mut elf_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if prot & PROT_WRITE != 0 {
+                elf_flags |= PageTableFlags::WRITABLE;
+            }
+            if prot & PROT_EXEC == 0 {
+                elf_flags |= PageTableFlags::NO_EXECUTE;
+            }
+            let page_count = len_aligned / 0x1000;
+            let mut previous_pte_flags: Vec<(Page, PageTableFlags)> = Vec::new();
+            previous_pte_flags
+                .try_reserve_exact(page_count)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let res: Result<(), SyscallError> = unsafe {
+                with_current_manager(VirtAddr::new(0), |manager| {
+                    for offset in (0..len_aligned).step_by(0x1000) {
+                        let vaddr = VirtAddr::new((addr + offset) as u64);
+                        let page = Page::containing_address(vaddr);
+                        let Some((_phys, current_flags)) = manager.translate_with_flags(vaddr)
+                        else {
+                            for &(rb_page, rb_flags) in previous_pte_flags.iter().rev() {
+                                let _ = manager.update_flags(rb_page, rb_flags);
+                            }
+                            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+                            return Err(SyscallError::ENOMEM);
+                        };
+                        previous_pte_flags.push((page, current_flags));
+                        let new_flags = reconcile_cow_mprotect_flags(current_flags, elf_flags);
+                        if manager.update_flags(page, new_flags).is_err() {
+                            for &(rb_page, rb_flags) in previous_pte_flags.iter().rev() {
+                                let _ = manager.update_flags(rb_page, rb_flags);
+                            }
+                            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+                            return Err(SyscallError::EFAULT);
+                        }
+                    }
+                    Ok(())
+                })
+            };
+            res?;
+            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+            return Ok(0);
+        }
         let classification_capacity = overlapping_region_count
             .checked_add(2)
             .ok_or(SyscallError::ENOMEM)?;

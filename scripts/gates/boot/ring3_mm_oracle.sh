@@ -159,6 +159,7 @@ N2.3 dirfd/*at family, fchdir, truncate, setattr/chmod/chown/utimensat, hard lin
 N3.2a MAP_FIXED replacement, madvise(MADV_DONTNEED), and mlock/mlockall
 N3.2b MAP_PRIVATE file-backed mmap, tail-zeroing, CoW isolation, MAP_FIXED overlay, and SIGBUS
 N3.2c MAP_SHARED file mmap, msync(2), fork visibility, and Page Cache coherence
+N3.3 ET_DYN PIE, PT_INTERP handoff, AT_BASE/AT_ENTRY/AT_PHDR, and ELF RELRO mprotect
 LEGS
 
 # 3. No leg reported a failure, and the suite ran to completion.
