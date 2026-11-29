@@ -1166,6 +1166,7 @@ pub(super) fn exec_from_bytes(
             // re-uncharges those same bytes on every later exec. `clear()`
             // drops the entries and returns their admission capacity.
             mm.mmap_regions.clear();
+            mm.reset_lazy_anon_cache_empty();
             // H.2 Partial KASLR: Re-randomize mmap base on exec for ASLR
             // ST-K3 FIX: use the shared constant (was a duplicated 0x4000_0000
             // literal — the old 1 GiB window collided with the inherited

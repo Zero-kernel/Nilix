@@ -4410,6 +4410,7 @@ pub(super) fn sys_mmap(
                 mm.reclaim_empty_shared_fault_pt_capacity();
                 return Err(SyscallError::ENOMEM);
             }
+            mm.note_lazy_anon_inserted(base, length_aligned);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
             if lock_future {
                 mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
@@ -4893,6 +4894,7 @@ pub(super) fn sys_munmap(
         {
             let was_present = mm.mmap_regions.remove(&addr).is_some();
             if was_present {
+                mm.note_lazy_anon_removed(addr, recorded_length);
                 mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(recorded_length as u64);
                 if (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
                     mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(recorded_length as u64);
@@ -5109,6 +5111,9 @@ pub(super) fn sys_munmap(
         // Under shared MmState the first remover wins; a racing CLONE_VM sibling
         // sees the entry gone (the shared Mutex serializes; no double-remove).
         let was_present = mm.mmap_regions.remove(&addr).is_some();
+        if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
+            mm.invalidate_lazy_anon_cache();
+        }
         let shared_region = if committed_flags & MMAP_REGION_FLAG_SHARED != 0 {
             mm.shared_regions.remove(&addr)
         } else {
@@ -5394,9 +5399,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             .values()
             .any(|e| e.is_lazy_anon() && !e.is_prot_none() && !e.is_shared())
         {
+            mm.invalidate_lazy_anon_cache();
             mm.reserve_shared_fault_pt_extra(None, 6)
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
+        // Any split/flag transition below may add or remove lazy-anon VMAs.
+        mm.invalidate_lazy_anon_cache();
 
         // Split preceding region whose tail extends into [addr, end).
         // next-phase #11: `preceding` was copied into an owned Option above, so
@@ -5899,6 +5907,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                             *slot = MmapEntry::prot_none(live_len);
                         }
+                        mm.invalidate_lazy_anon_cache();
                         if old.is_lazy_anon() && removed_leaf_count > 0 {
                             mm.lazy_anon_resident_bytes = mm
                                 .lazy_anon_resident_bytes
@@ -6582,6 +6591,12 @@ pub(super) fn sys_mremap(
             {
                 return Err(SyscallError::ENOMEM);
             }
+            if is_lazy_grow {
+                // Keep lazy PT cache exact while the temporary PENDING_MAP |
+                // LAZY_ANON reservation is visible to concurrent CLONE_VM
+                // siblings (and across any Phase-1 rollback under this lock).
+                mm.invalidate_lazy_anon_cache();
+            }
 
             // Charge the delta under the same lock, exactly like sys_mmap's
             // Phase-1 DATA charge.  A PROT_NONE reservation is never charged.
@@ -7014,6 +7029,9 @@ pub(super) fn sys_mremap(
 
                 if tx.reserved_base != 0 {
                     mm.mmap_regions.remove(&tx.reserved_base);
+                    if is_lazy_anon {
+                        mm.invalidate_lazy_anon_cache();
+                    }
                 }
                 // Clear the source claim, restoring the pre-call entry verbatim.
                 // `old_base` is still present, so this is an in-place replace.
@@ -7142,6 +7160,7 @@ pub(super) fn sys_mremap(
                 .locked_vm_bytes
                 .saturating_sub((tx.old_len - tx.new_len) as u64);
         }
+        mm.invalidate_lazy_anon_cache();
         // DATA leg: move the delta between the two lengths.  A PROT_NONE
         // reservation carries no byte charge in either direction.
         if !prot_none {
@@ -7363,6 +7382,8 @@ fn split_mmap_boundaries(
         mm.reserve_shared_fault_pt_extra(None, 6)
             .map_err(|_| SyscallError::ENOMEM)?;
     }
+
+    mm.invalidate_lazy_anon_cache();
 
     if let Some((prev_base, prev_lf)) = preceding {
         if prev_needs_split {
@@ -7645,6 +7666,7 @@ fn evict_map_fixed_overlaps(
             }
         }
         if !fast_remove.is_empty() {
+            mm.invalidate_lazy_anon_cache();
             mm.reclaim_empty_shared_fault_pt_capacity();
         }
 
@@ -7694,6 +7716,9 @@ fn evict_map_fixed_overlaps(
                     mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
                     cgroup::uncharge_memory(cgroup_id, pt_freed);
                 }
+            }
+            if was_present {
+                mm.invalidate_lazy_anon_cache();
             }
             mm.reclaim_empty_shared_fault_pt_capacity();
             shared_region
@@ -8018,6 +8043,9 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
                     vma_len,
                     prot_bits | MMAP_REGION_FLAG_LAZY_ANON | unfaulted_bit,
                 );
+                if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
+                    mm.invalidate_lazy_anon_cache();
+                }
             }
         }
         if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf_count > 0 {

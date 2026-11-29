@@ -1020,9 +1020,20 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // Attempt to bring up Application Processors (APs)
         // This will enumerate CPUs via ACPI MADT and send INIT-SIPI-SIPI
         // RF178-23 FIX: arch cannot depend on security. Register the AP-local
-        // Spectre/MSR initializer before any AP is allowed to start.
-        arch::register_ap_security_init(security::spectre::init_cpu);
+        // Spectre/MSR initializer before any AP is allowed to start, and
+        // intersect SHA-NI capability across BSP and every admitted AP before
+        // publishing hardware SHA-NI acceleration.
+        fn ap_security_and_crypto_init() -> bool {
+            if !security::spectre::init_cpu() {
+                return false;
+            }
+            audit::record_cpu_sha_ni_support();
+            true
+        }
+        audit::record_cpu_sha_ni_support();
+        arch::register_ap_security_init(ap_security_and_crypto_init);
         let num_cpus = arch::start_aps();
+        let _ = audit::finalize_boot_sha_ni();
         if num_cpus > 1 {
             klog_always!("      ✓ SMP enabled: {} CPU(s) online", num_cpus);
         } else {

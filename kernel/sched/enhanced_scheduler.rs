@@ -1727,16 +1727,19 @@ impl Scheduler {
     where
         F: FnOnce(),
     {
-        // Queue publication is level-triggered. The target must observe the
-        // pending bit before an IPI can make it enter the scheduling path.
-        need_resched.store(true, Ordering::Release);
+        // Queue publication is level-triggered. Use `SeqCst` so remote callers
+        // can pair this with a Dekker check against `wait_kick::is_halted`.
+        need_resched.store(true, Ordering::SeqCst);
         if remote {
             kick();
         }
     }
 
     /// Arm the CPU that owns newly published runnable work. Remote publication
-    /// sets the level bit first and sends the edge-triggered IPI last.
+    /// sets the level bit with `SeqCst` first and elides the APIC ICR IPI only
+    /// when Dekker proves the target CPU is actively polling (`!is_halted &&
+    /// is_polling`), so it observes `need_resched=true` within nanoseconds
+    /// without a KVM VMEXIT and never misses a wake.
     fn arm_ready_cpu(cpu_id: usize) {
         assert!(
             cpu_local::is_cpu_online(cpu_id),
@@ -1746,7 +1749,11 @@ impl Scheduler {
             .get_cpu(cpu_id)
             .expect("online CPU lacks initialized scheduler state");
         let remote = cpu_id != current_cpu_id();
-        Self::publish_ready_signal(&target.need_resched, remote, || Self::kick_cpu(cpu_id));
+        Self::publish_ready_signal(&target.need_resched, remote, || {
+            if !kernel_core::wait_kick::kicks().should_elide_remote_ipi(cpu_id) {
+                Self::kick_cpu(cpu_id);
+            }
+        });
     }
 
     /// Wake idle CPUs that are allowed to run the given work.

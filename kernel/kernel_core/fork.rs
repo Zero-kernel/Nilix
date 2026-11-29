@@ -1046,6 +1046,9 @@ fn fork_prepare_child_state(
             stack_floor_committed: parent_mm.stack_floor_committed,
             stack_grow_in_progress: false,
             fork_in_progress: false,
+            lazy_anon_cache_valid: false,
+            lazy_anon_region_count: 0,
+            lazy_pt_bound_slots: 0,
         };
         child_mm
             .reserve_shared_fault_pt(None)

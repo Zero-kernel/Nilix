@@ -443,6 +443,18 @@ impl<T: ?Sized> OwnerCpuRwLock<T> {
         })
     }
 
+    /// Alias for [`Self::lock`] matching `spin::RwLock::write`.
+    #[inline]
+    pub fn write(&self) -> OwnerCpuRwWriteGuard<'_, T> {
+        self.lock()
+    }
+
+    /// Alias for [`Self::try_lock`] matching `spin::RwLock::try_write`.
+    #[inline]
+    pub fn try_write(&self) -> Option<OwnerCpuRwWriteGuard<'_, T>> {
+        self.try_lock()
+    }
+
     /// Whether the calling CPU currently holds either the write lock or an
     /// admitted read guard.
     #[inline]
