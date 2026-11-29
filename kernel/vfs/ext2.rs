@@ -200,6 +200,25 @@ const ZERO_INTENT_KIND_INDIRECT_ROOT_FREE: u8 = 8;
 const ZERO_INTENT_KIND_INDIRECT_DATA_ALLOCATION: u8 = 9;
 /// EXT2-MUT: free a data block through the mapping block. Five homes.
 const ZERO_INTENT_KIND_INDIRECT_DATA_FREE: u8 = 10;
+/// N4: update inode attributes (`mode` perm bits, `uid`/`gid`, `atime`/`mtime`/`ctime`)
+/// without altering file type, size, link count, flags, or block mappings. One home.
+const ZERO_INTENT_KIND_INODE_SETATTR: u8 = 20;
+
+/// N4: Encode POSIX signed 64-bit seconds into Ext2/Ext3's 32-bit signed on-disk
+/// timestamp (`i32::MIN..=i32::MAX`). Rejects out-of-range values instead of wrapping.
+#[inline]
+fn encode_ext2_timestamp(sec: i64) -> Result<u32, FsError> {
+    i32::try_from(sec)
+        .map(|signed| signed as u32)
+        .map_err(|_| FsError::Invalid)
+}
+
+/// N4: Decode Ext2/Ext3's 32-bit signed on-disk timestamp into POSIX `i64` seconds,
+/// preserving pre-epoch timestamps (e.g. `-1`) identically across `setattr`/`stat`.
+#[inline]
+fn decode_ext2_timestamp(raw: u32) -> i64 {
+    (raw as i32) as i64
+}
 /// Metadata homes of an indirect data transaction: bitmap, group descriptor,
 /// superblock, mapping block, inode.
 const INDIRECT_DATA_METADATA_BLOCKS: usize = 5;
@@ -5812,6 +5831,14 @@ enum JournalMetadataPlan<'a> {
         old_inode: Ext2InodeRaw,
         new_inode: Ext2InodeRaw,
     },
+    /// N4: one inode home, mutating mode perm bits / uid / gid / timestamps
+    /// without altering file type, size, link count, flags, or block mappings.
+    InodeSetAttr {
+        inode_number: u32,
+        inode_target: InodeWriteTarget,
+        old_inode: Ext2InodeRaw,
+        new_inode: Ext2InodeRaw,
+    },
     /// EXT2-MUT: same homes and edits as `DirectAllocation`, on pointer 12.
     IndirectRootAllocation(&'a DirectAllocationPlan),
     /// EXT2-MUT: same homes and edits as `DirectFree`, on pointer 12.
@@ -5833,7 +5860,7 @@ impl JournalMetadataPlan<'_> {
             | Self::IndirectRootAllocation(_)
             | Self::IndirectRootFree(_) => DIRECT_ALLOCATION_METADATA_BLOCKS,
             Self::IndirectData { .. } => INDIRECT_DATA_METADATA_BLOCKS,
-            Self::InodeUpdate { .. } | Self::InodeShrink { .. } => 1,
+            Self::InodeUpdate { .. } | Self::InodeShrink { .. } | Self::InodeSetAttr { .. } => 1,
             Self::FileCreate(plan) => plan.home_count(),
             Self::Rename(_) => 2,
         }
@@ -8528,6 +8555,7 @@ impl Ext2Fs {
                 intent.kind,
                 ZERO_INTENT_KIND_INODE_UPDATE
                     | ZERO_INTENT_KIND_INODE_SHRINK
+                    | ZERO_INTENT_KIND_INODE_SETATTR
                     | ZERO_INTENT_KIND_DIRECT_ALLOCATION
                     | ZERO_INTENT_KIND_FILE_CREATE
                     | ZERO_INTENT_KIND_FILE_RENAME
@@ -10086,6 +10114,34 @@ impl Ext2Fs {
         let old = &intent.old_inode;
         let orphan = old.links_count == 0 && new.links_count == 0;
         let kind = old.mode & EXT2_S_IFMT;
+        if intent.kind == ZERO_INTENT_KIND_INODE_SETATTR {
+            let creator_os = self.superblock.read().creator_os;
+            let owner_ok = if creator_os == EXT2_OS_LINUX {
+                old.osd2[0..4] == new.osd2[0..4] && old.osd2[8..12] == new.osd2[8..12]
+            } else {
+                old.uid == new.uid && old.gid == new.gid && old.osd2 == new.osd2
+            };
+            if !matches!(kind, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK)
+                || (new.mode & EXT2_S_IFMT) != kind
+                || (!orphan && old.dtime != 0)
+                || old.dtime != new.dtime
+                || old.links_count != new.links_count
+                || old.flags != new.flags
+                || old.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0
+                || old.size_lo != new.size_lo
+                || old.size_high_or_dir_acl != new.size_high_or_dir_acl
+                || old.blocks_lo != new.blocks_lo
+                || old.block != new.block
+                || old.osd1 != new.osd1
+                || old.generation != new.generation
+                || old.file_acl != new.file_acl
+                || old.faddr != new.faddr
+                || !owner_ok
+            {
+                return Err(FsError::NotSupported);
+            }
+            return Ok(());
+        }
         if (!orphan && kind != EXT2_S_IFREG)
             || (orphan && !matches!(kind, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK))
             || new.mode & EXT2_S_IFMT != kind
@@ -10368,7 +10424,9 @@ impl Ext2Fs {
                 ZERO_INTENT_KIND_INDIRECT_DATA_ALLOCATION | ZERO_INTENT_KIND_INDIRECT_DATA_FREE
             );
         match intent.kind {
-            ZERO_INTENT_KIND_INODE_UPDATE | ZERO_INTENT_KIND_INODE_SHRINK => {
+            ZERO_INTENT_KIND_INODE_UPDATE
+            | ZERO_INTENT_KIND_INODE_SHRINK
+            | ZERO_INTENT_KIND_INODE_SETATTR => {
                 if overlay.len() != 1 || inode_entry.order != 0 {
                     return Err(FsError::NotSupported);
                 }
@@ -11991,7 +12049,8 @@ impl Ext2Fs {
             && tree_level <= 3
             && (kind != tree::DIR_GROW || tree_level == 0);
         let valid_update = (kind == ZERO_INTENT_KIND_INODE_UPDATE
-            || kind == ZERO_INTENT_KIND_INODE_SHRINK)
+            || kind == ZERO_INTENT_KIND_INODE_SHRINK
+            || kind == ZERO_INTENT_KIND_INODE_SETATTR)
             && metadata_count == 1
             && file_block == u32::MAX
             && physical == 0;
@@ -13316,7 +13375,8 @@ impl Ext2Fs {
                 }
             }
             JournalMetadataPlan::InodeUpdate { inode_target, .. }
-            | JournalMetadataPlan::InodeShrink { inode_target, .. } => {
+            | JournalMetadataPlan::InodeShrink { inode_target, .. }
+            | JournalMetadataPlan::InodeSetAttr { inode_target, .. } => {
                 if index == 0 {
                     Ok(inode_target.block)
                 } else {
@@ -13435,6 +13495,11 @@ impl Ext2Fs {
                 ..
             }
             | JournalMetadataPlan::InodeShrink {
+                inode_target,
+                new_inode,
+                ..
+            }
+            | JournalMetadataPlan::InodeSetAttr {
                 inode_target,
                 new_inode,
                 ..
@@ -13703,6 +13768,11 @@ impl Ext2Fs {
                 inode_target,
                 old_inode,
                 ..
+            }
+            | JournalMetadataPlan::InodeSetAttr {
+                inode_target,
+                old_inode,
+                ..
             } => {
                 if index != 0 {
                     return Err(FsError::Invalid);
@@ -13922,10 +13992,10 @@ impl Ext2Fs {
             }
             plan => plan,
         };
-        let inode_kind = if matches!(plan, JournalMetadataPlan::InodeShrink { .. }) {
-            ZERO_INTENT_KIND_INODE_SHRINK
-        } else {
-            ZERO_INTENT_KIND_INODE_UPDATE
+        let inode_kind = match plan {
+            JournalMetadataPlan::InodeShrink { .. } => ZERO_INTENT_KIND_INODE_SHRINK,
+            JournalMetadataPlan::InodeSetAttr { .. } => ZERO_INTENT_KIND_INODE_SETATTR,
+            _ => ZERO_INTENT_KIND_INODE_UPDATE,
         };
         match plan {
             JournalMetadataPlan::Namespace(plan) => {
@@ -13958,6 +14028,11 @@ impl Ext2Fs {
                 ..
             }
             | JournalMetadataPlan::InodeShrink {
+                inode_number,
+                old_inode,
+                ..
+            }
+            | JournalMetadataPlan::InodeSetAttr {
                 inode_number,
                 old_inode,
                 ..
@@ -14568,6 +14643,7 @@ impl Ext2Fs {
                 plan,
                 JournalMetadataPlan::InodeUpdate { .. }
                     | JournalMetadataPlan::InodeShrink { .. }
+                    | JournalMetadataPlan::InodeSetAttr { .. }
                     | JournalMetadataPlan::DirectAllocation(_)
                     | JournalMetadataPlan::FileCreate(_)
                     | JournalMetadataPlan::Namespace(_)
@@ -17458,9 +17534,18 @@ impl Ext2Inode {
     /// allocated leaves and empty mapping nodes without scanning sparse holes.
     ///
     /// N4: Persist `chmod` / `chown` / `utimensat` inode metadata mutations
-    /// through the journaled `InodeUpdate` path so changes survive reboot and
-    /// preserve Ext3 crash consistency.
+    /// through the dedicated replayable `InodeSetAttr` journal intent so
+    /// changes survive crash recovery and reboot while preserving Ext3 crash
+    /// consistency and explicit-timestamp ordering across buffered writeback.
     fn setattr_mutation(&self, attr: &crate::types::SetAttr) -> Result<(), FsError> {
+        let encoded_atime = match attr.atime {
+            Some(ts) => Some(encode_ext2_timestamp(ts.sec)?),
+            None => None,
+        };
+        let encoded_mtime = match attr.mtime {
+            Some(ts) => Some(encode_ext2_timestamp(ts.sec)?),
+            None => None,
+        };
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
         if fs.dev.is_read_only() {
@@ -17469,8 +17554,6 @@ impl Ext2Inode {
         let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
         let _inode_guard = self.write_lock.lock();
         let mut raw_guard = self.raw.write();
-        let _meta = fs.meta_lock.lock();
-        fs.ensure_io_healthy()?;
         if raw_guard.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
             return Err(FsError::PermDenied);
         }
@@ -17479,6 +17562,23 @@ impl Ext2Inode {
             (sb.journal_inum, sb.creator_os)
         };
         if self.ino == journal_inum {
+            return Err(FsError::PermDenied);
+        }
+        if fs.journal.lock().is_none() {
+            return Err(FsError::ReadOnly);
+        }
+        // Flush pending buffered writeback BEFORE committing setattr so a later
+        // `fsync()` cannot overwrite an explicit `utimensat()` mtime/ctime with
+        // the earlier buffered write's timestamp.
+        if (raw_guard.mode & EXT2_S_IFMT) == EXT2_S_IFREG && !self.dirty.read().is_empty() {
+            drop(raw_guard);
+            let _ =
+                self.flush_dirty_holding_write_lock_with_scratch(&fs, &mut scratch, None, None)?;
+            raw_guard = self.raw.write();
+        }
+        let _meta = fs.meta_lock.lock();
+        fs.ensure_io_healthy()?;
+        if raw_guard.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
             return Err(FsError::PermDenied);
         }
         let inode_target = fs.inode_write_target(self.ino)?;
@@ -17501,17 +17601,20 @@ impl Ext2Inode {
         if attr.clear_setid && (next_raw.mode & EXT2_S_IFMT) != EXT2_S_IFDIR {
             next_raw.mode &= !0o6000;
         }
-        if let Some(atime) = attr.atime {
-            next_raw.atime = atime.sec as u32;
+        if let Some(atime) = encoded_atime {
+            next_raw.atime = atime;
         }
-        if let Some(mtime) = attr.mtime {
-            next_raw.mtime = mtime.sec as u32;
+        if let Some(mtime) = encoded_mtime {
+            next_raw.mtime = mtime;
         }
-        next_raw.ctime = TimeSpec::now().sec as u32;
+        let realtime_sec = TimeSpec::realtime_now().sec;
+        next_raw.ctime =
+            encode_ext2_timestamp(realtime_sec.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
+                .unwrap_or(i32::MAX as u32);
 
         let result = fs.commit_metadata_transaction(
             journal,
-            JournalMetadataPlan::InodeUpdate {
+            JournalMetadataPlan::InodeSetAttr {
                 inode_number: self.ino,
                 inode_target,
                 old_inode: committed_raw,
@@ -17527,14 +17630,14 @@ impl Ext2Inode {
                 return Err(failure.error);
             }
             *raw_guard = next_raw;
-            if attr.mtime.is_some() {
+            if encoded_mtime.is_some() {
                 let mut dirty = self.dirty.write();
                 dirty.ts_dirty = false;
             }
             return Err(failure.error);
         }
         *raw_guard = next_raw;
-        if attr.mtime.is_some() {
+        if encoded_mtime.is_some() {
             let mut dirty = self.dirty.write();
             dirty.ts_dirty = false;
         }
@@ -18990,9 +19093,9 @@ impl Inode for Ext2Inode {
             size,
             blksize: fs.block_size,
             blocks: raw.blocks_lo as u64,
-            atime: TimeSpec::new(raw.atime as i64, 0),
-            mtime: TimeSpec::new(mtime as i64, 0),
-            ctime: TimeSpec::new(ctime as i64, 0),
+            atime: TimeSpec::new(decode_ext2_timestamp(raw.atime), 0),
+            mtime: TimeSpec::new(decode_ext2_timestamp(mtime), 0),
+            ctime: TimeSpec::new(decode_ext2_timestamp(ctime), 0),
         })
     }
 
@@ -20725,5 +20828,91 @@ mod ext2_fastpath_tests {
         let mut check = [0u8; BLK];
         assert_eq!(rec_fs.read_block(phys, &mut check), Ok(()));
         assert_eq!(check, payload2);
+    }
+
+    #[test]
+    fn n4_ext3_setattr_crash_replay_writeback_and_timestamp_range() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+        let root_dir = fs.load_inode(EXT2_ROOT_INO).unwrap();
+
+        // 1) Out-of-range 64-bit timestamps are rejected explicitly without wrapping.
+        let mut bad_hi = crate::types::SetAttr::default();
+        bad_hi.mtime = Some(TimeSpec::new(i64::from(i32::MAX) + 1, 0));
+        assert_eq!(file.setattr_mutation(&bad_hi), Err(FsError::Invalid));
+        let mut bad_lo = crate::types::SetAttr::default();
+        bad_lo.atime = Some(TimeSpec::new(i64::from(i32::MIN) - 1, 0));
+        assert_eq!(file.setattr_mutation(&bad_lo), Err(FsError::Invalid));
+
+        // 2) Buffered write followed by explicit setattr (including pre-epoch atime=-1
+        //    and upper-boundary mtime=i32::MAX) on file + chmod/chown on directory,
+        //    then crash BEFORE checkpointing (no fs.sync() yet).
+        assert_eq!(file.write_buffered_at(0, &[0x5Au8; 64]), Ok(64));
+        let file_attr = crate::types::SetAttr {
+            mode: Some(0o755),
+            uid: Some(1001),
+            gid: Some(2002),
+            atime: Some(TimeSpec::new(-1, 0)),
+            mtime: Some(TimeSpec::new(i64::from(i32::MAX), 0)),
+            clear_setid: false,
+        };
+        assert_eq!(file.setattr_mutation(&file_attr), Ok(()));
+
+        let dir_attr = crate::types::SetAttr {
+            mode: Some(0o750),
+            uid: Some(500),
+            gid: Some(600),
+            atime: Some(TimeSpec::new(1_700_000_000, 0)),
+            mtime: Some(TimeSpec::new(1_700_000_123, 0)),
+            clear_setid: false,
+        };
+        assert_eq!(root_dir.setattr_mutation(&dir_attr), Ok(()));
+
+        // Crash before checkpoint: verify active journal (s_start != 0) so mount
+        // genuinely replays the `InodeSetAttr` transactions for file & directory.
+        let crash_snap = dev.durable_snapshot();
+        let jsb_off = JOURNAL_FIRST_PHYS as usize * BLK;
+        let s_start = read_be_u32(&crash_snap[jsb_off..jsb_off + BLK], 28).unwrap();
+        assert_ne!(
+            s_start, 0,
+            "expected uncheckpointed journal before crash replay"
+        );
+        let rec_dev = Arc::try_new(CoalescingCrashDevice::new(crash_snap)).unwrap();
+        let rec_fs = Ext2Fs::mount(rec_dev).unwrap();
+        let rec_file = rec_fs.load_inode(FILE_INO).unwrap();
+        let rec_fstat = rec_file.stat().unwrap();
+        assert_eq!(rec_fstat.mode.perm, 0o755);
+        assert_eq!(rec_fstat.uid, 1001);
+        assert_eq!(rec_fstat.gid, 2002);
+        assert_eq!(rec_fstat.atime.sec, -1);
+        assert_eq!(rec_fstat.mtime.sec, i64::from(i32::MAX));
+        assert_eq!(rec_fstat.size, 64);
+
+        let rec_dir = rec_fs.load_inode(EXT2_ROOT_INO).unwrap();
+        let rec_dstat = rec_dir.stat().unwrap();
+        assert_eq!(rec_dstat.mode.perm, 0o750);
+        assert_eq!(rec_dstat.uid, 500);
+        assert_eq!(rec_dstat.gid, 600);
+        assert_eq!(rec_dstat.atime.sec, 1_700_000_000);
+        assert_eq!(rec_dstat.mtime.sec, 1_700_000_123);
+
+        // 3) Buffered write -> explicit mtime -> fsync -> remount preserves explicit mtime.
+        assert_eq!(file.write_buffered_at(64, &[0xA5u8; 64]), Ok(64));
+        let explicit_mtime = crate::types::SetAttr {
+            mtime: Some(TimeSpec::new(1_650_000_000, 0)),
+            ..crate::types::SetAttr::default()
+        };
+        assert_eq!(file.setattr_mutation(&explicit_mtime), Ok(()));
+        assert_eq!(FileSystem::sync(&*fs), Ok(()));
+        let post_sync_snap = dev.durable_snapshot();
+        let remount_fs =
+            Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(post_sync_snap)).unwrap())
+                .unwrap();
+        let remount_stat = remount_fs.load_inode(FILE_INO).unwrap().stat().unwrap();
+        assert_eq!(remount_stat.size, 128);
+        assert_eq!(remount_stat.mtime.sec, 1_650_000_000);
     }
 }

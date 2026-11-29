@@ -147,7 +147,10 @@ int fib(int n) {
 EOF
 
 cat <<'EOF' > /tmp/app.c
+#define _GNU_SOURCE
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -160,6 +163,11 @@ static void *worker(void *arg) {
     return NULL;
 }
 
+static int vfork_exit_child(void *arg) {
+    (void)arg;
+    _exit(0);
+}
+
 int main(void) {
     int val = 10;
     pthread_t th;
@@ -170,6 +178,20 @@ int main(void) {
     if (pid == 0) _exit(val);
     int st = 0;
     if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return 4;
+    /* Verify exiting CLONE_VFORK|CLONE_VM child detaches shared VM before parent execve while unreaped. */
+    pid_t holder = fork();
+    if (holder < 0) return 5;
+    if (holder == 0) {
+        static char vstack[16384] __attribute__((aligned(16)));
+        pid_t vc = clone(vfork_exit_child, vstack + sizeof(vstack), CLONE_VM | CLONE_VFORK | SIGCHLD, NULL);
+        if (vc < 0) _exit(10);
+        char *const argv_true[] = { "true", NULL };
+        char *const envp_empty[] = { NULL };
+        execve("/mnt/test/bin/busybox", argv_true, envp_empty);
+        _exit(11);
+    }
+    int hst = 0;
+    if (waitpid(holder, &hst, 0) != holder || !WIFEXITED(hst) || WEXITSTATUS(hst) != 0) return 6;
     printf("GCC-MULTIFILE-OK fib10=%d\n", WEXITSTATUS(st));
     return 0;
 }
@@ -257,6 +279,34 @@ def inspect_elf_link_mode(binary: Path) -> tuple[str | None, list[str]]:
     return interp, needed
 
 
+def debugfs_quote(arg: str | Path) -> str:
+    """Quote a single token for e2fsprogs debugfs/libss (lib/ss/parse.c).
+
+    Inside double quotes, libss copies backslashes literally (never as an
+    escape character) and decodes doubled double-quotes ("") to a single ".
+    """
+    text = str(arg)
+    if any(ch in text for ch in ("\n", "\r", "\0")):
+        raise ValueError(f"debugfs argument contains control character: {text!r}")
+    return '"' + text.replace('"', '""') + '"'
+
+
+def host_to_guest_stage_path(host_path: Path | str) -> str:
+    """Map a host filesystem path into the staged Ext3 `/test` tree.
+
+    Unifies `/usr/lib/...` -> `/test/lib/...` and `/usr/lib64/...` -> `/test/lib64/...`
+    so distros that place GCC helpers (`cc1`, `collect2`, `liblto_plugin.so`) under
+    `/usr/lib/gcc/...` never create a real `/test/usr/lib` directory that collides
+    with the `/test/usr/lib -> /mnt/test/lib` symlink.
+    """
+    posix = host_path.as_posix() if isinstance(host_path, Path) else str(host_path)
+    if posix == "/usr/lib" or posix.startswith("/usr/lib/"):
+        return "/test/lib" + posix[len("/usr/lib") :]
+    if posix == "/usr/lib64" or posix.startswith("/usr/lib64/"):
+        return "/test/lib64" + posix[len("/usr/lib64") :]
+    return "/test" + posix
+
+
 def verify_guest_elf_link_modes(disk_path: Path, scratch_dir: Path) -> None:
     dyn_out = scratch_dir / "guest_hello_dyn.elf"
     static_out = scratch_dir / "guest_hello_static.elf"
@@ -266,7 +316,7 @@ def verify_guest_elf_link_modes(disk_path: Path, scratch_dir: Path) -> None:
             ("/test/hello_static", static_out),
         ):
             res = subprocess.run(
-                ["debugfs", "-R", f"dump {img_path} {host_out}", str(disk_path)],
+                ["debugfs", "-R", f"dump {debugfs_quote(img_path)} {debugfs_quote(host_out)}", str(disk_path)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -409,60 +459,61 @@ def build_disk_image(
                     continue
                 cur += "/" + part
                 if cur not in dirs_created:
-                    cmds.append(f"mkdir {cur}")
+                    cmds.append(f"mkdir {debugfs_quote(cur)}")
                     dirs_created.add(cur)
 
         ensure_dir("/test/bin")
         ensure_dir("/test/lib")
         ensure_dir("/test/lib64")
         ensure_dir("/test/usr/bin")
+        ensure_dir("/test/usr/libexec")
         ensure_dir("/test/musl/include")
         ensure_dir("/test/musl/lib")
 
-        cmds.append(f"write {busybox_bin} /test/bin/busybox")
-        cmds.append("set_inode_field /test/bin/busybox mode 0100755")
-        cmds.append(f"write {gate_script} /test/gate_script.sh")
-        cmds.append("set_inode_field /test/gate_script.sh mode 0100755")
-        cmds.append(f"write {specs_file} /test/musl/musl-gcc.specs")
-        cmds.append("set_inode_field /test/musl/musl-gcc.specs mode 0100644")
+        cmds.append(f"write {debugfs_quote(busybox_bin)} {debugfs_quote('/test/bin/busybox')}")
+        cmds.append(f"set_inode_field {debugfs_quote('/test/bin/busybox')} mode 0100755")
+        cmds.append(f"write {debugfs_quote(gate_script)} {debugfs_quote('/test/gate_script.sh')}")
+        cmds.append(f"set_inode_field {debugfs_quote('/test/gate_script.sh')} mode 0100755")
+        cmds.append(f"write {debugfs_quote(specs_file)} {debugfs_quote('/test/musl/musl-gcc.specs')}")
+        cmds.append(f"set_inode_field {debugfs_quote('/test/musl/musl-gcc.specs')} mode 0100644")
 
-        # Stage host gcc, as, ld, cc1, collect2 at their canonical /usr/... paths under /test
+        # Stage host gcc, as, ld, cc1, collect2 via unified host->guest staging paths
         for key in ("gcc", "as", "ld"):
             src = gcc_info[key].resolve()
             dst = f"/test/usr/bin/{key}"
-            cmds.append(f"write {src} {dst}")
-            cmds.append(f"set_inode_field {dst} mode 0100755")
+            cmds.append(f"write {debugfs_quote(src)} {debugfs_quote(dst)}")
+            cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100755")
 
         for key in ("cc1", "collect2"):
             orig = gcc_info[key]
-            dst = "/test" + orig.as_posix()
+            dst = host_to_guest_stage_path(orig)
             ensure_dir(str(Path(dst).parent))
-            cmds.append(f"write {orig.resolve()} {dst}")
-            cmds.append(f"set_inode_field {dst} mode 0100755")
+            cmds.append(f"write {debugfs_quote(orig.resolve())} {debugfs_quote(dst)}")
+            cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100755")
 
         lto_plugin = gcc_info["cc1"].parent / "liblto_plugin.so"
         if lto_plugin.is_file():
-            dst = "/test" + lto_plugin.as_posix()
+            dst = host_to_guest_stage_path(lto_plugin)
             ensure_dir(str(Path(dst).parent))
-            cmds.append(f"write {lto_plugin.resolve()} {dst}")
-            cmds.append(f"set_inode_field {dst} mode 0100755")
+            cmds.append(f"write {debugfs_quote(lto_plugin.resolve())} {debugfs_quote(dst)}")
+            cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100755")
 
         # Expose /mnt/test/usr/lib -> /mnt/test/lib so gcc's relative
-        # /proc/self/exe-derived `-iprefix ../lib/gcc/...` resolves libgcc/CRT.
-        cmds.append("symlink /test/usr/lib /mnt/test/lib")
+        # /proc/self/exe-derived `-iprefix ../lib/gcc/...` resolves libgcc/CRT
+        # and Debian/Ubuntu `/usr/lib/gcc/...` helpers without directory collision.
+        cmds.append(f"symlink {debugfs_quote('/test/usr/lib')} {debugfs_quote('/mnt/test/lib')}")
 
         # Stage GCC CRT objects, libgcc, and compiler-internal include headers
         # under /test/lib/... so /usr/lib -> /mnt/test/lib exposes /usr/lib/gcc/...
         gcc_libdir = gcc_info["gcc_libdir"]
-        gcc_rel = gcc_libdir.as_posix()[4:] if gcc_libdir.as_posix().startswith("/usr/") else gcc_libdir.as_posix()
-        dst_gcc_libdir = "/test" + gcc_rel
+        dst_gcc_libdir = host_to_guest_stage_path(gcc_libdir)
         ensure_dir(dst_gcc_libdir)
         for fname in ("crtbegin.o", "crtbeginS.o", "crtbeginT.o", "crtend.o", "crtendS.o", "libgcc.a", "libgcc_eh.a"):
             src = gcc_libdir / fname
             if src.is_file():
                 dst = f"{dst_gcc_libdir}/{fname}"
-                cmds.append(f"write {src.resolve()} {dst}")
-                cmds.append(f"set_inode_field {dst} mode 0100644")
+                cmds.append(f"write {debugfs_quote(src.resolve())} {debugfs_quote(dst)}")
+                cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100644")
         gcc_inc = gcc_libdir / "include"
         if gcc_inc.is_dir():
             for src in sorted(gcc_inc.rglob("*")):
@@ -470,39 +521,38 @@ def build_disk_image(
                     rel = src.relative_to(gcc_inc).as_posix()
                     dst = f"{dst_gcc_libdir}/include/{rel}"
                     ensure_dir(str(Path(dst).parent))
-                    cmds.append(f"write {src.resolve()} {dst}")
-                    cmds.append(f"set_inode_field {dst} mode 0100644")
+                    cmds.append(f"write {debugfs_quote(src.resolve())} {debugfs_quote(dst)}")
+                    cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100644")
 
         # Stage transitive shared libraries (glibc + musl ld.so)
         for guest_path, real_src in sorted(libs.items()):
-            rel = guest_path[4:] if guest_path.startswith("/usr/") else guest_path
-            dst = "/test" + rel
+            dst = host_to_guest_stage_path(guest_path)
             ensure_dir(str(Path(dst).parent))
-            cmds.append(f"write {real_src} {dst}")
-            cmds.append(f"set_inode_field {dst} mode 0100755")
+            cmds.append(f"write {debugfs_quote(real_src)} {debugfs_quote(dst)}")
+            cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100755")
 
         # Stage musl target libs & headers
-        cmds.append(f"write {ld_musl} /test/musl/lib/ld-musl-x86_64.so.1")
-        cmds.append("set_inode_field /test/musl/lib/ld-musl-x86_64.so.1 mode 0100755")
-        cmds.append("symlink /test/musl/lib/libc.so ld-musl-x86_64.so.1")
+        cmds.append(f"write {debugfs_quote(ld_musl)} {debugfs_quote('/test/musl/lib/ld-musl-x86_64.so.1')}")
+        cmds.append(f"set_inode_field {debugfs_quote('/test/musl/lib/ld-musl-x86_64.so.1')} mode 0100755")
+        cmds.append(f"symlink {debugfs_quote('/test/musl/lib/libc.so')} {debugfs_quote('ld-musl-x86_64.so.1')}")
         for fname in ("crt1.o", "crti.o", "crtn.o", "Scrt1.o", "rcrt1.o", "libc.a", "libm.a", "libpthread.a", "libdl.a", "librt.a"):
             src = musl_lib_dir / fname
             if src.is_file():
                 dst = f"/test/musl/lib/{fname}"
-                cmds.append(f"write {src.resolve()} {dst}")
-                cmds.append(f"set_inode_field {dst} mode 0100644")
+                cmds.append(f"write {debugfs_quote(src.resolve())} {debugfs_quote(dst)}")
+                cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100644")
         for src in sorted(musl_include_dir.rglob("*")):
             if src.is_symlink():
                 rel = src.relative_to(musl_include_dir).as_posix()
                 dst = f"/test/musl/include/{rel}"
                 ensure_dir(str(Path(dst).parent))
-                cmds.append(f"symlink {dst} {os.readlink(src)}")
+                cmds.append(f"symlink {debugfs_quote(dst)} {debugfs_quote(os.readlink(src))}")
             elif src.is_file():
                 rel = src.relative_to(musl_include_dir).as_posix()
                 dst = f"/test/musl/include/{rel}"
                 ensure_dir(str(Path(dst).parent))
-                cmds.append(f"write {src.resolve()} {dst}")
-                cmds.append(f"set_inode_field {dst} mode 0100644")
+                cmds.append(f"write {debugfs_quote(src.resolve())} {debugfs_quote(dst)}")
+                cmds.append(f"set_inode_field {debugfs_quote(dst)} mode 0100644")
 
         cmd_file = td_path / "debugfs.cmds"
         cmd_file.write_text("\n".join(cmds) + "\n", encoding="utf-8")

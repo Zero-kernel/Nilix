@@ -258,6 +258,21 @@ pub(super) fn clone_flags_supported(flags: u64) -> bool {
     sig_ok && (high_flags & !SUPPORTED_CLONE_FLAGS == 0)
 }
 
+/// N4: Linux `copy_process` rule for `sigaltstack` inheritance across `clone(2)`:
+/// `CLONE_VM` without `CLONE_VFORK` disables the child's alternate signal stack,
+/// whereas `CLONE_VM | CLONE_VFORK` (and non-`CLONE_VM` fork) inherits it.
+#[inline]
+pub(super) const fn child_sigaltstack_for_clone(
+    flags: u64,
+    parent_sigaltstack: crate::signal::SigAltStack,
+) -> crate::signal::SigAltStack {
+    if flags & CLONE_VM != 0 && flags & CLONE_VFORK == 0 {
+        crate::signal::SigAltStack::disabled()
+    } else {
+        parent_sigaltstack
+    }
+}
+
 #[cfg(test)]
 mod rf186_clone_contract_tests {
     use super::*;
@@ -276,6 +291,31 @@ mod rf186_clone_contract_tests {
         for flag in [0x0000_2000, 0x0000_8000, 9] {
             assert!(!clone_flags_supported(CLONE_VM | flag));
         }
+    }
+
+    #[test]
+    fn n4_clone_vfork_inherits_sigaltstack_while_plain_clone_vm_disables() {
+        let active = crate::signal::SigAltStack {
+            sp: 0x0000_7000_1000,
+            size: 16 * 1024,
+            flags: 0,
+        };
+        assert_eq!(
+            child_sigaltstack_for_clone(CLONE_VM | CLONE_VFORK | CLONE_EXIT_SIGCHLD, active),
+            active
+        );
+        assert_eq!(
+            child_sigaltstack_for_clone(CLONE_EXIT_SIGCHLD, active),
+            active
+        );
+        assert_eq!(
+            child_sigaltstack_for_clone(CLONE_VM | CLONE_EXIT_SIGCHLD, active),
+            crate::signal::SigAltStack::disabled()
+        );
+        assert_eq!(
+            child_sigaltstack_for_clone(CLONE_VM | CLONE_THREAD | CLONE_SIGHAND, active),
+            crate::signal::SigAltStack::disabled()
+        );
     }
 }
 
@@ -536,6 +576,7 @@ pub(super) fn sys_clone(
         parent_rlimits,         // M0-6: inherit rlimits on the CLONE_VM/THREAD manual path
         parent_sigactions,      // GAP-5: parent's disposition handle (shared or copied below)
         parent_blocked,         // M0 item 5: inherit blocked mask
+        parent_sigaltstack,     // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
         parent_seccomp_state,
         parent_seccomp_generation,
         parent_pledge_state,
@@ -687,6 +728,7 @@ pub(super) fn sys_clone(
             parent.rlimits, // M0-6: [RLimit; N] is Copy — snapshot under parent lock
             Arc::clone(&parent.sigactions), // GAP-5: handle; shared under CLONE_SIGHAND
             parent.blocked, // M0 item 5: u64 mask
+            parent.sigaltstack, // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
             parent
                 .seccomp_state
                 .try_clone()
@@ -1379,9 +1421,10 @@ pub(super) fn sys_clone(
             None
         };
         child.blocked = parent_blocked;
-        // N2.6a: Linux clone(2) disables sigaltstack when CLONE_VM is set
-        // (without CLONE_VFORK), which matches born-clean `SigAltStack::disabled()`.
-        child.sigaltstack = crate::signal::SigAltStack::disabled();
+        // N2.6a + N4: Linux clone(2) disables sigaltstack when CLONE_VM is set
+        // without CLONE_VFORK, while CLONE_VM | CLONE_VFORK inherits it (execve
+        // still clears it on image replacement).
+        child.sigaltstack = child_sigaltstack_for_clone(flags, parent_sigaltstack);
 
         // RF180-1 FIX: publish the snapshotted sandbox state only while holding
         // parent -> child in canonical order and only if the committed seccomp

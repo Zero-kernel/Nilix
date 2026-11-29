@@ -123,6 +123,57 @@ struct LayoutPlan {
     auxv: Vec<(u64, u64)>,
 }
 
+/// N4: Compute the minimum initial eager stack size (bytes) required to place
+/// `argv`, `envp`, `execfn`, `AT_RANDOM`, pointer tables, the maximum-size auxv
+/// (18 pairs), and alignment slack inside `[stack_floor, initial_rsp)`.
+///
+/// Called before `load_elf` so large command lines / environments (up to
+/// `MAX_ARG_TOTAL` = 256 KiB) eagerly map and cgroup-charge enough initial stack
+/// pages rather than failing `compute_layout` against the default 16 KiB floor.
+pub fn required_initial_stack_bytes(
+    argv: &[Vec<u8>],
+    envp: &[Vec<u8>],
+    execfn: &[u8],
+) -> Result<usize, SyscallError> {
+    let mut string_bytes: usize = AT_RANDOM_LEN
+        .checked_add(execfn.len())
+        .and_then(|n| n.checked_add(1))
+        .ok_or(SyscallError::E2BIG)?;
+    for s in argv {
+        string_bytes = string_bytes
+            .checked_add(s.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(SyscallError::E2BIG)?;
+    }
+    for s in envp {
+        string_bytes = string_bytes
+            .checked_add(s.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(SyscallError::E2BIG)?;
+    }
+    // Upper bound on auxv pairs: PHDR triple (3) + 13 fixed + AT_SYSINFO_EHDR (1) + AT_NULL (1) = 18.
+    let pointer_words: usize = 1usize
+        .checked_add(argv.len())
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(envp.len()))
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(2 * 18))
+        .ok_or(SyscallError::E2BIG)?;
+    let pointer_bytes = pointer_words
+        .checked_mul(WORD as usize)
+        .ok_or(SyscallError::E2BIG)?;
+    // Account for initial_rsp = clamped_top - 16 plus two 16-byte mask-downs (<= 48 B).
+    let total = string_bytes
+        .checked_add(pointer_bytes)
+        .and_then(|n| n.checked_add(64))
+        .ok_or(SyscallError::E2BIG)?;
+    let max_usable = USER_STACK_SIZE - USER_STACK_GUARD_SIZE;
+    if total > max_usable {
+        return Err(SyscallError::E2BIG);
+    }
+    Ok(total)
+}
+
 /// Compute the full stack layout (addresses only — no user-memory access).
 ///
 /// Validates every bound with checked arithmetic and the true mapped-stack floor,
@@ -737,4 +788,63 @@ pub fn run_user_stack_builder_self_test() {
     selftest_auxv_value_whitelist();
     selftest_layout_contiguity();
     selftest_guard_floor();
+}
+
+#[cfg(test)]
+mod n4_large_argv_stack_tests {
+    use super::*;
+    use crate::elf_loader::{compute_eager_stack_window, USER_STACK_EAGER_SIZE, USER_STACK_TOP};
+
+    #[test]
+    fn large_argv_grows_initial_eager_stack_mapping_and_fits_layout() {
+        // 48 KiB argv (> default 16 KiB eager stack floor, well within 256 KiB MAX_ARG_TOTAL).
+        let mut argv: Vec<Vec<u8>> = Vec::new();
+        argv.push(b"/usr/bin/gcc".to_vec());
+        let arg = alloc::vec![b'a'; 1024];
+        for _ in 0..48 {
+            argv.push(arg.clone());
+        }
+        let envp = alloc::vec![b"PATH=/usr/bin:/bin".to_vec()];
+        let execfn = b"/usr/bin/gcc";
+        let creds = StackCreds {
+            uid: 0,
+            euid: 0,
+            gid: 0,
+            egid: 0,
+            at_secure: false,
+        };
+
+        let required = required_initial_stack_bytes(&argv, &envp, execfn)
+            .expect("48 KiB argv must be accepted");
+        assert!(required > USER_STACK_EAGER_SIZE);
+
+        // Verify across both page-aligned and unaligned ASLR stack tops.
+        for effective_top in [
+            USER_STACK_TOP,
+            USER_STACK_TOP - 0x370,
+            USER_STACK_TOP - 0x1000,
+        ] {
+            let (eager_floor, eager_pages, _clamped_top, initial_rsp) =
+                compute_eager_stack_window(effective_top, required)
+                    .expect("eager stack window must accommodate 48 KiB argv");
+            assert!(eager_pages * 4096 >= required);
+            let plan = compute_layout(
+                0x40_1000,
+                0,
+                0,
+                eager_floor as u64,
+                initial_rsp,
+                0x40_0040,
+                56,
+                6,
+                &argv,
+                &envp,
+                &creds,
+                execfn,
+            )
+            .expect("compute_layout must succeed inside dynamically sized eager stack");
+            assert!(plan.buf_base >= eager_floor as u64);
+            assert_eq!(plan.buf_base & 0xF, 0);
+        }
+    }
 }

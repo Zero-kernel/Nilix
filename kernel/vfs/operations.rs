@@ -305,6 +305,20 @@ impl Vfs {
         path::resolve(context, &view, name, flags, final_link, false)?.found()
     }
 
+    fn lookup_using_with_canonical_path(
+        &self,
+        name: &str,
+        flags: ResolveFlags,
+        final_link: FinalLink,
+        context: &OperationContext,
+    ) -> Result<(ResolvedPath, Option<String>), FsError> {
+        let table = self.ensure_namespace_table(&context.namespace)?;
+        let _topology = topology::read();
+        let view = table.view.read();
+        context.revalidate()?;
+        path::resolve_with_canonical_path(context, &view, name, flags, final_link)
+    }
+
     fn observe<R>(
         &self,
         context: &OperationContext,
@@ -986,20 +1000,20 @@ impl Vfs {
         )
     }
 
-    /// N2.1 + N2.4: Read an executable file directly into a page-backed [`kernel_core::ExecImage`]
-    /// so binaries up to 16 MiB bypass the 2 MiB kernel heap, while capturing any
-    /// `S_ISUID` / `S_ISGID` inode bits for setuid/setgid exec.
+    /// N2.1 + N2.4 + N4: Read an executable file directly into a page-backed
+    /// [`kernel_core::ExecImage`] while capturing any `S_ISUID` / `S_ISGID` inode
+    /// bits and the symlink-resolved VFS canonical path for `/proc/[pid]/exe`.
     pub fn read_file_for_exec_image(
         &self,
         name: &str,
         max: usize,
-    ) -> Result<kernel_core::ExecImage, SyscallError> {
+    ) -> Result<(kernel_core::ExecImage, Option<String>), SyscallError> {
         let context = OperationContext::current().map_err(fs_error_to_syscall)?;
         let mut image = kernel_core::ExecImage::new();
-        let setid =
+        let (setid, canonical_path) =
             self.read_exec_using_sink(name, context, |chunk| image.try_append(chunk, max))?;
         image.set_setid(setid);
-        Ok(image)
+        Ok((image, canonical_path))
     }
 
     pub fn read_file_for_exec_trusted(
@@ -1045,12 +1059,17 @@ impl Vfs {
         name: &str,
         context: OperationContext,
         mut sink: F,
-    ) -> Result<kernel_core::ExecSetid, SyscallError>
+    ) -> Result<(kernel_core::ExecSetid, Option<String>), SyscallError>
     where
         F: FnMut(&[u8]) -> Result<(), SyscallError>,
     {
-        let path = self
-            .lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)
+        let (path, canonical_path) = self
+            .lookup_using_with_canonical_path(
+                name,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context,
+            )
             .map_err(fs_error_to_syscall)?;
         let stat = path.inode.stat().map_err(fs_error_to_syscall)?;
         if stat.mode.is_dir() {
@@ -1087,7 +1106,7 @@ impl Vfs {
                 return Err(SyscallError::EIO);
             }
             if count == 0 {
-                return Ok(setid);
+                return Ok((setid, canonical_path));
             }
             sink(&bytes[..count])?;
             offset += count as u64;
@@ -3696,5 +3715,48 @@ mod tests {
         }
         assert_eq!(mm::heap_class_snapshot(HeapClass::Vfs), vfs_baseline);
         assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), ramfs_baseline);
+    }
+
+    #[test]
+    fn n4_exec_canonical_path_follows_symlinks_and_dotdot() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+
+        // Build /real/dir/sub, executable /real/dir/target, and symlink /alias/link -> /real/dir/sub.
+        for dir in ["/real", "/real/dir", "/real/dir/sub", "/alias"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755)).unwrap();
+        }
+        vfs.create_trusted("/real/dir/target", FileMode::regular(0o755))
+            .unwrap()
+            .write_at(0, b"\x7fELF")
+            .unwrap();
+        vfs.symlink_trusted("/alias/link", "/real/dir/sub").unwrap();
+
+        // Lexical `..` collapse of `/alias/link/../target` would wrongly yield
+        // `/alias/target`; VFS resolution must follow `link` first and return
+        // `/real/dir/target`.
+        let root_ctx = context_at(&vfs, "/", "/", 0);
+        let (_resolved, canonical) = vfs
+            .lookup_using_with_canonical_path(
+                "/alias/link/../target",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            )
+            .unwrap();
+        assert_eq!(canonical.as_deref(), Some("/real/dir/target"));
+
+        // Relative exec lookup from /alias must also produce the true canonical path.
+        let alias_ctx = context_at(&vfs, "/", "/alias", 0);
+        let (_resolved_rel, canonical_rel) = vfs
+            .lookup_using_with_canonical_path(
+                "link/../target",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &alias_ctx,
+            )
+            .unwrap();
+        assert_eq!(canonical_rel.as_deref(), Some("/real/dir/target"));
     }
 }

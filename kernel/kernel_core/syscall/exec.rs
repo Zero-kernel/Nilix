@@ -266,6 +266,7 @@ pub(super) enum ExecEntry {
 /// return it posts its own exit and returns `EINTR`, so the syscall return
 /// path ends it after every caller has unwound; `EBUSY` if the leader died
 /// before taking the handoff.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn begin_exec_handoff(
     process: &crate::process::ProcessArc,
     pid: ProcessId,
@@ -273,6 +274,7 @@ pub(super) fn begin_exec_handoff(
     argv_vec: Vec<Vec<u8>>,
     envp_vec: Vec<Vec<u8>>,
     execfn: Vec<u8>,
+    exe_path: Option<crate::process::PreparedExePath>,
     peak: mm::TransientPeakGuard,
 ) -> SyscallResult {
     use crate::process::{
@@ -346,6 +348,7 @@ pub(super) fn begin_exec_handoff(
         argv_vec,
         envp_vec,
         execfn,
+        exe_path,
         thread,
         Some(peak),
         EXEC_STUB_VA,
@@ -425,14 +428,13 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
         return Err(SyscallError::EINTR);
     };
     let peak = taken.peak;
-    let exe_hint = core::str::from_utf8(&taken.execfn).ok().map(String::from);
     let result = exec_from_bytes(
         process,
         taken.elf_data,
         taken.argv,
         taken.envp,
         taken.execfn,
-        exe_hint,
+        taken.exe_path,
         ExecEntry::Handoff,
     );
     drop(peak);
@@ -505,64 +507,16 @@ pub(super) fn yield_and_halt() {
 /// never add a divergent second exec-deny seam. If a dedicated discriminator is ever
 /// required, the correct shape is an EXPLICIT default-ALLOW anon-exec policy seam, NOT a
 /// fail-open VFS file-gate.
-/// N4: Normalize an exec leaf pathname into an absolute path for `/proc/[pid]/exe`.
-fn normalize_exec_exe_path(leaf_path: &str) -> Option<String> {
-    if leaf_path.is_empty() {
-        return None;
-    }
-    let combined = if leaf_path.starts_with('/') {
-        String::from(leaf_path)
-    } else {
-        let cwd = crate::fs_context::callbacks()
-            .ok()
-            .and_then(|cb| (cb.getcwd)().ok())
-            .unwrap_or_else(|| String::from("/"));
-        if cwd.ends_with('/') {
-            format!("{}{}", cwd, leaf_path)
-        } else {
-            format!("{}/{}", cwd, leaf_path)
-        }
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in combined.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => {
-                if parts.try_reserve(1).is_err() {
-                    return None;
-                }
-                parts.push(other);
-            }
-        }
-    }
-    if parts.is_empty() {
-        return Some(String::from("/"));
-    }
-    let total_len: usize = parts.iter().map(|s| 1 + s.len()).sum();
-    let mut out = String::new();
-    if out.try_reserve(total_len).is_err() {
-        return None;
-    }
-    for seg in parts {
-        out.push('/');
-        out.push_str(seg);
-    }
-    Some(out)
-}
-
 pub(super) fn exec_from_bytes(
     process: crate::process::ProcessArc,
     elf_data: crate::elf_loader::ExecImage,
     argv_vec: Vec<Vec<u8>>,
     envp_vec: Vec<Vec<u8>>,
     execfn: Vec<u8>,
-    exe_leaf_path: Option<String>,
+    prepared_exe_path: Option<crate::process::PreparedExePath>,
     entry: ExecEntry,
 ) -> SyscallResult {
-    use crate::elf_loader::load_elf_image_with_interp;
+    use crate::elf_loader::load_elf_image_with_interp_and_stack_bytes;
     use crate::fork::create_fresh_address_space;
     use crate::process::{
         activate_memory_space, address_space_share_count, current_pid, thread_group_size,
@@ -619,16 +573,14 @@ pub(super) fn exec_from_bytes(
     // It is moved (no allocation) into proc.name during the commit.
     let comm_name = crate::process::PreparedProcessName::try_new(exec_comm_name(&execfn))
         .map_err(|_| SyscallError::ENOMEM)?;
-    let prepared_exe_path = match exe_leaf_path.as_deref().and_then(normalize_exec_exe_path) {
-        Some(abs_path) => Some(
-            crate::process::PreparedExePath::try_new(&abs_path)
-                .map_err(|_| SyscallError::ENOMEM)?,
-        ),
-        None => None,
-    };
 
     // The loader's pure header and program-header pre-flight (load_elf_image repeats it).
     crate::elf_loader::validate_exec_image(&elf_data).map_err(|_| SyscallError::ENOEXEC)?;
+
+    // N4: Validate and compute the minimum eager initial stack size for
+    // argv/envp/auxv before draining threads or mutating the address space.
+    let min_initial_stack_bytes =
+        crate::user_stack::required_initial_stack_bytes(&argv_vec, &envp_vec, &execfn)?;
 
     // N3.3: Resolve optional `PT_INTERP` dynamic linker BEFORE draining threads
     // or mutating the address space so missing/unreadable/invalid interpreters
@@ -636,7 +588,7 @@ pub(super) fn exec_from_bytes(
     let interp_data = match crate::elf_loader::parse_elf_interp(&elf_data) {
         Ok(None) => None,
         Ok(Some(interp_path)) => {
-            let interp_img = exec_read_file(&interp_path)?;
+            let (interp_img, _interp_canon) = exec_read_file(&interp_path)?;
             if !via_handoff {
                 let interp_hash = audit::hash_binary_prefix(
                     interp_img.prefix_slice(EXEC_HASH_WINDOW),
@@ -671,6 +623,7 @@ pub(super) fn exec_from_bytes(
                 argv_vec,
                 envp_vec,
                 execfn,
+                prepared_exe_path,
                 peak,
             );
         }
@@ -960,8 +913,13 @@ pub(super) fn exec_from_bytes(
     // leaf ELF interpreter, so `#!` scripts never carry setuid/setgid bits).
     let exec_setid = elf_data.setid();
 
-    let load_result = load_elf_image_with_interp(&elf_data, interp_data.as_ref(), exec_cgroup_id)
-        .map_err(|e| {
+    let load_result = load_elf_image_with_interp_and_stack_bytes(
+        &elf_data,
+        interp_data.as_ref(),
+        exec_cgroup_id,
+        min_initial_stack_bytes,
+    )
+    .map_err(|e| {
         klog!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
         SyscallError::ENOEXEC
     })?;
@@ -1071,54 +1029,73 @@ pub(super) fn exec_from_bytes(
     let initial_rip = load_result.initial_rip();
     let final_rsp = stack_layout.rsp;
 
+    // R169-4 FIX + N4: Complete ALL fallible commit-time allocations BEFORE
+    // swapping `proc.memory_space` under `PROCESS_TABLE.lock()` (point of no
+    // return). Because `files_owners == 1` was verified above, no other task
+    // can insert into `cloexec_fds` before the commit block drains them.
+    let mut cloexec_removed: Vec<crate::process::FileDescriptor> = Vec::new();
+    {
+        let cloexec_count = process.lock().files.lock().cloexec_fds.len();
+        if cloexec_removed.try_reserve(cloexec_count).is_err() {
+            return Err(SyscallError::ENOMEM);
+        }
+    }
+    let new_elf_segments = if load_result.loaded_segments.is_empty() {
+        None
+    } else {
+        Some(Arc::try_new(load_result.loaded_segments).map_err(|_| SyscallError::ENOMEM)?)
+    };
+
+    // N4: Pre-populate the detached private `MmState` before publishing it under
+    // `PROCESS_TABLE.lock()` so the table-locked swap is allocation-free and leaf-pure.
+    let detached_mm_to_publish = if let Some((new_mm, new_mm_res)) = prepared_detached_mm {
+        {
+            let mut mm = new_mm.lock();
+            mm.pt_ledger_authoritative = true;
+            mm.elf_charged_bytes = load_result.charged_bytes;
+            mm.elf_segments = new_elf_segments.clone();
+            mm.stack_floor_committed = load_result.stack_floor as usize;
+            mm.stack_top = load_result.stack_top as usize;
+            mm.vvar_va = load_result.vvar_va;
+            mm.vdso_va = load_result.vdso_va;
+            mm.brk_start = load_result.brk_start;
+            mm.brk = load_result.brk_start;
+        }
+        Some((new_mm, new_mm_res))
+    } else {
+        None
+    };
+
+    // N4: Linearize `memory_space` / `user_memory_space` (and optional vfork
+    // `mm`) replacement against `cleanup_zombie()` and `detach_vfork_child_shared_vm()`
+    // under `PROCESS_TABLE.lock()` (`PROCESS_TABLE -> PCB` canonical order),
+    // establishing an exact single-owner decision `owns_old_space` for releasing
+    // `old_space` / `old_user_space`. No fallible operations follow this point.
+    let (old_space, old_user_space, owns_old_space, owned_old_mm) =
+        crate::process::commit_exec_memory_space_swap(
+            process_pid,
+            &process,
+            new_memory_space,
+            new_user_memory_space,
+            detached_mm_to_publish,
+        );
+
     // 更新进程 PCB
     let (
-        old_space,
-        old_user_space,
-        cloexec_removed,
         cloexec_cgroup_id,
         cloexec_closed,
         old_shared_regions,
         old_file_regions,
         exec_tgid,
-        displaced_old_mm,
         displaced_exe_path,
         vfork_parent_to_wake,
     ) = {
         let mut proc = process.lock();
-
-        // R169-4 FIX: Reserve the close-on-exec drop buffer to the CURRENT
-        // cloexec-fd count BEFORE any irreversible exec mutation (capability
-        // revocation at cap_table.apply_cloexec(), fd close). On allocation
-        // failure we return ENOMEM here — nothing has been mutated yet, so the
-        // exec rolls back cleanly via space_guard. The fd table is private
-        // (a future shared table is unshared before this; GAP-5 slice 3) and nothing in this lock
-        // hold adds cloexec marks, so this capacity is EXACTLY sufficient for
-        // take_cloexec_fds_into() below: every push fits without realloc,
-        // guaranteeing no FileDescriptor ever drops inline under the Process
-        // lock (the R169-4 lock-inversion class) — with no fatal-OOM residual.
-        let mut cloexec_removed: Vec<crate::process::FileDescriptor> = Vec::new();
-        if cloexec_removed
-            .try_reserve(proc.files.lock().cloexec_fds.len())
-            .is_err()
-        {
-            return Err(SyscallError::ENOMEM);
-        }
-        let new_elf_segments = if load_result.loaded_segments.is_empty() {
-            None
-        } else {
-            Some(Arc::try_new(load_result.loaded_segments).map_err(|_| SyscallError::ENOMEM)?)
-        };
-
-        let old_space = proc.memory_space;
-        let old_user_space = proc.user_memory_space;
+        debug_assert_eq!(proc.memory_space, new_memory_space);
+        debug_assert_eq!(proc.user_memory_space, new_user_memory_space);
         let old_shared_regions;
         let old_file_regions;
-        let displaced_old_mm;
 
-        proc.memory_space = new_memory_space;
-        // H.3 KPTI: Set user PML4 root (0 if KPTI disabled)
-        proc.user_memory_space = new_user_memory_space;
         // M0 #1: store the actual entry stack pointer (matches the CLONE-with-stack
         // convention at sys_clone, and what procfs reports), not the loader's top.
         proc.user_stack = Some(VirtAddr::new(final_rsp));
@@ -1165,32 +1142,64 @@ pub(super) fn exec_from_bytes(
         // memory (R123-1 invariant INV-MM-PROT-NONE).
         //
         // D3-ARC-MM-SHARED + N4: When detaching a `CLONE_VFORK | CLONE_VM` child
-        // from its suspended parent's shared `MmState`, install the newly admitted
-        // private `MmState` without uncharging or mutating the parent's `MmState`.
-        if let Some((new_mm, new_mm_res)) = prepared_detached_mm {
+        // from its suspended parent's shared `MmState`, charge the newly admitted
+        // private `MmState`'s PT frames without mutating the parent's `MmState`
+        // (unless the parent was already reaped before our swap and we became the
+        // sole final owner `owned_old_mm.is_some()`, in which case we uncharge
+        // the orphaned `old_mm` here and drop its region pins after PT teardown).
+        if detaching_vfork_vm {
             let cgroup_id = proc.cgroup_id;
             {
-                let mut mm = new_mm.lock();
-                mm.pt_ledger_authoritative = true;
+                let mut mm = proc.mm.lock();
                 let new_pt_bytes = (load_result.pt_frames.len() as u64).saturating_mul(0x1000);
                 if new_pt_bytes > 0 {
                     cgroup::charge_memory_forced(cgroup_id, new_pt_bytes);
                     mm.record_pt_charge(&load_result.pt_frames);
                 }
-                mm.elf_charged_bytes = load_result.charged_bytes;
-                mm.elf_segments = new_elf_segments;
-                mm.stack_floor_committed = load_result.stack_floor as usize;
-                mm.stack_top = load_result.stack_top as usize;
-                mm.vvar_va = load_result.vvar_va;
-                mm.vdso_va = load_result.vdso_va;
-                mm.brk_start = load_result.brk_start;
-                mm.brk = load_result.brk_start;
             }
-            displaced_old_mm = Some(proc.commit_detached_mm(new_mm, new_mm_res));
-            old_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
-            old_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+            if let Some(ref old_mm_arc) = owned_old_mm {
+                let mut old_mm = old_mm_arc.lock();
+                for (&_base, &len_with_flags) in old_mm.mmap_regions.iter() {
+                    if len_with_flags.is_prot_none() || len_with_flags.is_shared() {
+                        continue;
+                    }
+                    let len = mmap_region_len(len_with_flags) as u64;
+                    if len > 0 {
+                        cgroup::uncharge_memory(cgroup_id, len);
+                    }
+                }
+                let heap_bytes = page_align_up(old_mm.brk)
+                    .saturating_sub(page_align_up(old_mm.brk_start))
+                    as u64;
+                if heap_bytes > 0 {
+                    cgroup::uncharge_memory(cgroup_id, heap_bytes);
+                }
+                if old_mm.elf_charged_bytes > 0 {
+                    cgroup::uncharge_memory(cgroup_id, old_mm.elf_charged_bytes);
+                    old_mm.elf_charged_bytes = 0;
+                }
+                if old_mm.pt_charged_bytes > 0 {
+                    cgroup::uncharge_memory(cgroup_id, old_mm.pt_charged_bytes);
+                    old_mm.pt_charged_bytes = 0;
+                }
+                old_mm.pt_charged_frames.clear();
+                old_mm.shared_fault_pt_frames.clear();
+                old_mm.pt_inherited_bytes = 0;
+                old_mm.mmap_regions.clear();
+                old_mm.reset_lazy_anon_cache_empty();
+                old_shared_regions = core::mem::replace(
+                    &mut old_mm.shared_regions,
+                    mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+                );
+                old_file_regions = core::mem::replace(
+                    &mut old_mm.file_regions,
+                    mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+                );
+            } else {
+                old_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+                old_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+            }
         } else {
-            displaced_old_mm = None;
             let cgroup_id = proc.cgroup_id;
             let mut mm = proc.mm.lock();
             for (&_base, &len_with_flags) in mm.mmap_regions.iter() {
@@ -1388,15 +1397,11 @@ pub(super) fn exec_from_bytes(
         let vfork_parent_to_wake = proc.vfork_parent.take();
 
         (
-            old_space,
-            old_user_space,
-            cloexec_removed,
             cloexec_cgroup_id,
             cloexec_closed,
             old_shared_regions,
             old_file_regions,
             exec_tgid,
-            displaced_old_mm,
             displaced_exe_path,
             vfork_parent_to_wake,
         )
@@ -1463,13 +1468,11 @@ pub(super) fn exec_from_bytes(
     drop(_peak);
 
     // 释放旧地址空间
-    // H.3 KPTI: Free old user PML4 before old kernel PML4 (shared sub-tables).
-    // R162-4 FIX: Re-verify that no CLONE_VM sibling was created during the
-    // lock-free exec window (ELF loading, CR3 switch). If a concurrent
-    // sys_clone(CLONE_VM) created a new sibling referencing old_space after
-    // the initial share_count check at line ~3848, freeing old_space here
-    // would cause UAF of the sibling's page tables.
-    if old_space != 0 && address_space_share_count(old_space) == 0 {
+    // H.3 KPTI + N4: Release old page tables if and only if
+    // `commit_exec_memory_space_swap` (linearized under `PROCESS_TABLE.lock()`
+    // against `cleanup_zombie` and `detach_vfork_child_shared_vm`) granted us
+    // exclusive final ownership (`owns_old_space == true`).
+    if owns_old_space {
         if !via_handoff {
             crate::process::free_address_space_with_kpti_preemptible(old_space, old_user_space);
         } else {
@@ -1480,7 +1483,7 @@ pub(super) fn exec_from_bytes(
     // walk and are released only after every leaf has been detached.
     drop(old_shared_regions);
     drop(old_file_regions);
-    drop(displaced_old_mm);
+    drop(owned_old_mm);
 
     // N4: Wake a parent suspended in `sys_clone(CLONE_VFORK)` now that this
     // child has detached from the parent's address space and activated its own.
@@ -1580,7 +1583,9 @@ pub(super) fn utf8_path(b: &[u8]) -> Result<alloc::string::String, SyscallError>
 /// M0-4: read an entire file by path for exec, via the registered VFS callback.
 /// The callback resolves once, enforces +x/DAC/LSM, and bounds the read to
 /// MAX_EXEC_IMAGE_SIZE. MUST be called with NO Process/PT/COW lock held.
-pub(super) fn exec_read_file(path: &str) -> Result<crate::elf_loader::ExecImage, SyscallError> {
+pub(super) fn exec_read_file(
+    path: &str,
+) -> Result<(crate::elf_loader::ExecImage, Option<alloc::string::String>), SyscallError> {
     if path.is_empty() {
         return Err(SyscallError::ENOENT);
     }
@@ -1883,7 +1888,15 @@ pub(super) fn sys_execve(
     // R172-P6-F5: resolve the shebang chain via the extracted, boot-testable helper. The
     // point of no return (exec_from_bytes) stays the caller's job here, reached EXACTLY ONCE
     // at the leaf — so the PONR-once-at-leaf discipline is unchanged.
-    let (elf_bytes, cur_argv, leaf_path) = resolve_exec_chain(orig_path, argv_vec, exec_read_file)?;
+    let (elf_bytes, cur_argv, leaf_canonical_path) =
+        resolve_exec_chain(orig_path, argv_vec, exec_read_file)?;
+    let prepared_exe_path = match leaf_canonical_path.as_deref() {
+        Some(abs_path) if !abs_path.is_empty() => Some(
+            crate::process::PreparedExePath::try_new(abs_path).map_err(|_| SyscallError::ENOMEM)?,
+        ),
+        _ => None,
+    };
+    drop(leaf_canonical_path);
 
     exec_from_bytes(
         process,
@@ -1891,13 +1904,16 @@ pub(super) fn sys_execve(
         cur_argv,
         envp_vec,
         execfn,
-        Some(leaf_path),
+        prepared_exe_path,
         ExecEntry::Caller(peak),
     )
 }
 
 pub(super) fn resolve_exec_chain<
-    F: FnMut(&str) -> Result<crate::elf_loader::ExecImage, SyscallError>,
+    F: FnMut(
+        &str,
+    )
+        -> Result<(crate::elf_loader::ExecImage, Option<alloc::string::String>), SyscallError>,
 >(
     orig_path: alloc::string::String,
     orig_argv: Vec<Vec<u8>>,
@@ -1906,23 +1922,23 @@ pub(super) fn resolve_exec_chain<
     (
         crate::elf_loader::ExecImage,
         Vec<Vec<u8>>,
-        alloc::string::String,
+        Option<alloc::string::String>,
     ),
     SyscallError,
 > {
     let mut cur_path = orig_path;
     let mut cur_argv = orig_argv;
     let mut depth: usize = 0;
-    let elf_bytes: crate::elf_loader::ExecImage = loop {
-        let bytes = read(&cur_path)?;
+    let (elf_bytes, leaf_canonical_path) = loop {
+        let (bytes, canonical_path) = read(&cur_path)?;
         let prefix = bytes.prefix_slice(MAX_SHEBANG_LINE);
         if prefix.starts_with(b"\x7FELF") {
-            break bytes; // ELF leaf
+            break (bytes, canonical_path); // ELF leaf
         }
         if !prefix.starts_with(b"#!") {
             // Not a shebang and not ELF — let load_elf_image reject it (ENOEXEC) inside the core,
             // after a single clean entry.
-            break bytes;
+            break (bytes, canonical_path);
         }
         depth += 1;
         if depth > MAX_SHEBANG_DEPTH {
@@ -1938,7 +1954,7 @@ pub(super) fn resolve_exec_chain<
         cur_path = interp_path; // next hop reads the interpreter file
                                 // `bytes` drops here => at most one MAX_EXEC_IMAGE_SIZE buffer is live.
     };
-    Ok((elf_bytes, cur_argv, cur_path))
+    Ok((elf_bytes, cur_argv, leaf_canonical_path))
 }
 
 /// M0-4: pure self-test for the exec-disambiguation helpers. Covers the logic a
@@ -2028,46 +2044,76 @@ pub fn run_exec_disambiguation_self_test() {
     let elf = || {
         crate::elf_loader::ExecImage::from_vec(alloc::vec![0x7Fu8, b'E', b'L', b'F', 0, 0, 0, 0])
     };
-    // (i) ELF leaf at hop 0 => bytes returned, argv untouched.
+    // (i) ELF leaf at hop 0 => bytes returned, argv untouched, canonical path preserved.
     {
         let argv = alloc::vec![b"prog".to_vec()];
-        let (bytes, out, leaf) =
-            resolve_exec_chain(String::from("/bin/elf"), argv.clone(), |_p| Ok(elf()))
-                .expect("ELF leaf at hop 0");
+        let (bytes, out, leaf) = resolve_exec_chain(String::from("/bin/elf"), argv.clone(), |_p| {
+            Ok((elf(), Some(String::from("/mnt/real/bin/elf"))))
+        })
+        .expect("ELF leaf at hop 0");
         assert!(bytes.prefix_slice(8).starts_with(b"\x7FELF"));
         assert_eq!(out, argv, "ELF leaf must leave argv untouched");
-        assert_eq!(leaf, "/bin/elf");
+        assert_eq!(leaf.as_deref(), Some("/mnt/real/bin/elf"));
     }
     // (ii) 4-deep #! chain terminating in ELF => Ok (depth == MAX_SHEBANG_DEPTH succeeds).
     {
-        let read = |p: &str| -> Result<crate::elf_loader::ExecImage, SyscallError> {
-            match p {
-                "/s" => Ok(crate::elf_loader::ExecImage::from_vec(b"#!/i1\n".to_vec())),
-                "/i1" => Ok(crate::elf_loader::ExecImage::from_vec(b"#!/i2\n".to_vec())),
-                "/i2" => Ok(crate::elf_loader::ExecImage::from_vec(b"#!/i3\n".to_vec())),
-                "/i3" => Ok(crate::elf_loader::ExecImage::from_vec(b"#!/elf\n".to_vec())),
-                "/elf" => Ok(elf()),
-                _ => Err(SyscallError::ENOENT),
-            }
-        };
-        assert!(
-            resolve_exec_chain(String::from("/s"), alloc::vec![b"s".to_vec()], read).is_ok(),
-            "4-deep shebang chain (== MAX_SHEBANG_DEPTH) must succeed"
-        );
+        let read =
+            |p: &str| -> Result<(crate::elf_loader::ExecImage, Option<String>), SyscallError> {
+                match p {
+                    "/s" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/i1\n".to_vec()),
+                        Some(String::from("/s")),
+                    )),
+                    "/i1" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/i2\n".to_vec()),
+                        Some(String::from("/i1")),
+                    )),
+                    "/i2" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/i3\n".to_vec()),
+                        Some(String::from("/i2")),
+                    )),
+                    "/i3" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/elf\n".to_vec()),
+                        Some(String::from("/i3")),
+                    )),
+                    "/elf" => Ok((elf(), Some(String::from("/real/elf")))),
+                    _ => Err(SyscallError::ENOENT),
+                }
+            };
+        let (_b, _a, leaf) =
+            resolve_exec_chain(String::from("/s"), alloc::vec![b"s".to_vec()], read)
+                .expect("4-deep shebang chain (== MAX_SHEBANG_DEPTH) must succeed");
+        assert_eq!(leaf.as_deref(), Some("/real/elf"));
     }
     // (iii) 5-deep #! chain exceeds the cap => ELOOP.
     {
-        let read = |p: &str| -> Result<crate::elf_loader::ExecImage, SyscallError> {
-            match p {
-                "/s" => Ok(crate::elf_loader::ExecImage::from_vec(b"#!/i1\n".to_vec())),
-                "/i1" => Ok(crate::elf_loader::ExecImage::from_vec(b"#!/i2\n".to_vec())),
-                "/i2" => Ok(crate::elf_loader::ExecImage::from_vec(b"#!/i3\n".to_vec())),
-                "/i3" => Ok(crate::elf_loader::ExecImage::from_vec(b"#!/i4\n".to_vec())),
-                "/i4" => Ok(crate::elf_loader::ExecImage::from_vec(b"#!/elf\n".to_vec())),
-                "/elf" => Ok(elf()),
-                _ => Err(SyscallError::ENOENT),
-            }
-        };
+        let read =
+            |p: &str| -> Result<(crate::elf_loader::ExecImage, Option<String>), SyscallError> {
+                match p {
+                    "/s" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/i1\n".to_vec()),
+                        Some(String::from("/s")),
+                    )),
+                    "/i1" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/i2\n".to_vec()),
+                        Some(String::from("/i1")),
+                    )),
+                    "/i2" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/i3\n".to_vec()),
+                        Some(String::from("/i2")),
+                    )),
+                    "/i3" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/i4\n".to_vec()),
+                        Some(String::from("/i3")),
+                    )),
+                    "/i4" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/elf\n".to_vec()),
+                        Some(String::from("/i4")),
+                    )),
+                    "/elf" => Ok((elf(), Some(String::from("/elf")))),
+                    _ => Err(SyscallError::ENOENT),
+                }
+            };
         assert!(
             matches!(
                 resolve_exec_chain(String::from("/s"), alloc::vec![b"s".to_vec()], read),
@@ -2080,32 +2126,35 @@ pub fn run_exec_disambiguation_self_test() {
     {
         let (bytes, _argv, leaf) =
             resolve_exec_chain(String::from("/data"), alloc::vec![b"d".to_vec()], |_p| {
-                Ok(crate::elf_loader::ExecImage::from_vec(
-                    b"plain data".to_vec(),
+                Ok((
+                    crate::elf_loader::ExecImage::from_vec(b"plain data".to_vec()),
+                    Some(String::from("/data")),
                 ))
             })
             .expect("non-ELF non-#! leaf returns bytes");
         assert_eq!(bytes.prefix_slice(16), b"plain data");
-        assert_eq!(leaf, "/data");
+        assert_eq!(leaf.as_deref(), Some("/data"));
     }
     // (v) argv reconstruction across one hop: /s (#!/i -a) with argv [s,x] => [/i,-a,/s,x].
     {
-        let read = |p: &str| -> Result<crate::elf_loader::ExecImage, SyscallError> {
-            match p {
-                "/s" => Ok(crate::elf_loader::ExecImage::from_vec(
-                    b"#!/i -a\n".to_vec(),
-                )),
-                "/i" => Ok(elf()),
-                _ => Err(SyscallError::ENOENT),
-            }
-        };
+        let read =
+            |p: &str| -> Result<(crate::elf_loader::ExecImage, Option<String>), SyscallError> {
+                match p {
+                    "/s" => Ok((
+                        crate::elf_loader::ExecImage::from_vec(b"#!/i -a\n".to_vec()),
+                        Some(String::from("/s")),
+                    )),
+                    "/i" => Ok((elf(), Some(String::from("/mnt/bin/real-i")))),
+                    _ => Err(SyscallError::ENOENT),
+                }
+            };
         let (_b, argv, leaf) = resolve_exec_chain(
             String::from("/s"),
             alloc::vec![b"s".to_vec(), b"x".to_vec()],
             read,
         )
         .expect("one-hop argv reconstruction");
-        assert_eq!(leaf, "/i");
+        assert_eq!(leaf.as_deref(), Some("/mnt/bin/real-i"));
         assert_eq!(
             argv,
             alloc::vec![
@@ -2116,31 +2165,44 @@ pub fn run_exec_disambiguation_self_test() {
             ]
         );
     }
-
-    // --- N4: normalize_exec_exe_path ---
-    assert_eq!(normalize_exec_exe_path(""), None);
-    assert_eq!(
-        normalize_exec_exe_path("/usr/bin/../bin/./gcc").as_deref(),
-        Some("/usr/bin/gcc")
-    );
-    assert_eq!(normalize_exec_exe_path("///").as_deref(), Some("/"));
 }
 
 #[cfg(test)]
 mod n4_exec_exe_path_tests {
-    use super::normalize_exec_exe_path;
+    use super::resolve_exec_chain;
+    use crate::elf_loader::ExecImage;
+    use crate::syscall::SyscallError;
+    use alloc::string::String;
 
     #[test]
-    fn normalizes_absolute_and_dotdot_paths() {
-        assert_eq!(normalize_exec_exe_path(""), None);
+    fn resolve_exec_chain_carries_canonical_vfs_leaf_path_across_shebangs() {
+        let read = |p: &str| -> Result<(ExecImage, Option<String>), SyscallError> {
+            match p {
+                "/usr/bin/script" => Ok((
+                    ExecImage::from_vec(b"#!/usr/bin/sh\n".to_vec()),
+                    Some(String::from("/mnt/test/usr/bin/script")),
+                )),
+                "/usr/bin/sh" => Ok((
+                    ExecImage::from_vec(alloc::vec![0x7Fu8, b'E', b'L', b'F', 0, 0, 0, 0]),
+                    Some(String::from("/mnt/test/bin/busybox")),
+                )),
+                _ => Err(SyscallError::ENOENT),
+            }
+        };
+        let (_img, argv, leaf) = resolve_exec_chain(
+            String::from("/usr/bin/script"),
+            alloc::vec![b"script".to_vec(), b"arg1".to_vec()],
+            read,
+        )
+        .expect("shebang chain resolves to canonical leaf");
+        assert_eq!(leaf.as_deref(), Some("/mnt/test/bin/busybox"));
         assert_eq!(
-            normalize_exec_exe_path("/mnt/test/usr/bin/../bin/./gcc").as_deref(),
-            Some("/mnt/test/usr/bin/gcc")
+            argv,
+            alloc::vec![
+                b"/usr/bin/sh".to_vec(),
+                b"/usr/bin/script".to_vec(),
+                b"arg1".to_vec()
+            ]
         );
-        assert_eq!(
-            normalize_exec_exe_path("/../../bin/busybox").as_deref(),
-            Some("/bin/busybox")
-        );
-        assert_eq!(normalize_exec_exe_path("///").as_deref(), Some("/"));
     }
 }

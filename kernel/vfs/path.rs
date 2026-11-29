@@ -492,19 +492,22 @@ pub(crate) fn is_beneath(
     Err(FsError::NameTooLong)
 }
 
-pub(crate) fn render_cwd(context: &OperationContext, view: &MountView) -> Result<String, FsError> {
-    let root = handle_path(&context.fs.root, view)?;
-    let mut path = handle_path(&context.fs.cwd, view)?;
+pub(crate) fn render_directory(
+    start: &ResolvedPath,
+    root: &ResolvedPath,
+    view: &MountView,
+) -> Result<String, FsError> {
+    let mut path = start.clone();
     let mut rendered = String::new();
     for _ in 0..MAX_ANCESTORS {
-        if path.same(&root) {
+        if path.same(root) {
             if rendered.is_empty() {
                 rendered.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
                 rendered.push('/');
             }
             return Ok(rendered);
         }
-        let Some((up, name, _)) = parent(&path, &root, view, true, false)? else {
+        let Some((up, name, _)) = parent(&path, root, view, true, false)? else {
             return Err(FsError::NotFound);
         };
         if !name.is_empty() {
@@ -528,6 +531,40 @@ pub(crate) fn render_cwd(context: &OperationContext, view: &MountView) -> Result
         path = up;
     }
     Err(FsError::NameTooLong)
+}
+
+/// N4: Fallibly render the canonical absolute path of `leaf` inside `parent_dir`
+/// relative to the process `root` under the held mount view.
+pub(crate) fn render_entry(
+    parent_dir: &ResolvedPath,
+    leaf: &str,
+    root: &ResolvedPath,
+    view: &MountView,
+) -> Result<String, FsError> {
+    let dir = render_directory(parent_dir, root, view)?;
+    let needs_slash = !dir.ends_with('/');
+    let length = dir
+        .len()
+        .checked_add(usize::from(needs_slash))
+        .and_then(|n| n.checked_add(leaf.len()))
+        .ok_or(FsError::NameTooLong)?;
+    if length > 4096 {
+        return Err(FsError::NameTooLong);
+    }
+    let mut out = String::new();
+    out.try_reserve_exact(length).map_err(|_| FsError::NoMem)?;
+    out.push_str(&dir);
+    if needs_slash {
+        out.push('/');
+    }
+    out.push_str(leaf);
+    Ok(out)
+}
+
+pub(crate) fn render_cwd(context: &OperationContext, view: &MountView) -> Result<String, FsError> {
+    let root = handle_path(&context.fs.root, view)?;
+    let cwd = handle_path(&context.fs.cwd, view)?;
+    render_directory(&cwd, &root, view)
 }
 
 /// N2.7: Format active mounts visible under the caller's process root in Linux
@@ -606,7 +643,31 @@ pub(crate) fn resolve(
     final_link: FinalLink,
     allow_missing: bool,
 ) -> Result<Resolution, FsError> {
-    resolve_at(context, view, None, input, flags, final_link, allow_missing)
+    resolve_at_inner(
+        context,
+        view,
+        None,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        false,
+    )
+    .map(|(res, _)| res)
+}
+
+/// N4: Resolve `input` and render the canonical symlink-followed path from the
+/// resolved VFS parent directory + leaf name under the same held mount view.
+pub(crate) fn resolve_with_canonical_path(
+    context: &OperationContext,
+    view: &MountView,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+) -> Result<(ResolvedPath, Option<String>), FsError> {
+    let (res, canonical) =
+        resolve_at_inner(context, view, None, input, flags, final_link, false, true)?;
+    Ok((res.found()?, canonical))
 }
 
 /// N2.3: General path resolution starting either from `cwd` (`base == None`,
@@ -620,6 +681,30 @@ pub(crate) fn resolve_at(
     final_link: FinalLink,
     allow_missing: bool,
 ) -> Result<Resolution, FsError> {
+    resolve_at_inner(
+        context,
+        view,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        false,
+    )
+    .map(|(res, _)| res)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_at_inner(
+    context: &OperationContext,
+    view: &MountView,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+    want_canonical: bool,
+) -> Result<(Resolution, Option<String>), FsError> {
     validate_path(input)?;
     if flags.bits() & !0x3f != 0 || (flags.beneath() && flags.in_root()) {
         return Err(FsError::Invalid);
@@ -665,6 +750,7 @@ pub(crate) fn resolve_at(
     let mut pending = crate::types::try_dirent_name(input)?;
     let mut cursor = 0;
     let mut symlinks = 0;
+    let mut last_step: Option<(ResolvedPath, String)> = None;
     loop {
         while pending.as_bytes().get(cursor) == Some(&b'/') {
             cursor += 1;
@@ -673,7 +759,26 @@ pub(crate) fn resolve_at(
             if pending.ends_with('/') && !current.inode.is_dir() {
                 return Err(FsError::NotDir);
             }
-            return Ok(Resolution::Found(current));
+            let canonical = if want_canonical {
+                if let Some((ref parent_dir, ref leaf)) = last_step {
+                    match render_entry(parent_dir, leaf, &root, view) {
+                        Ok(path) => Some(path),
+                        Err(FsError::NotFound) => None,
+                        Err(err) => return Err(err),
+                    }
+                } else if current.inode.is_dir() {
+                    match render_directory(&current, &root, view) {
+                        Ok(path) => Some(path),
+                        Err(FsError::NotFound) => None,
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            return Ok((Resolution::Found(current), canonical));
         }
         let end = pending[cursor..]
             .find('/')
@@ -693,10 +798,12 @@ pub(crate) fn resolve_at(
             return Err(FsError::NameTooLong);
         }
         if component == "." {
+            last_step = None;
             cursor = end;
             continue;
         }
         if component == ".." {
+            last_step = None;
             if current.same(&boundary) {
                 if flags.beneath() {
                     return Err(FsError::CrossDev);
@@ -724,10 +831,13 @@ pub(crate) fn resolve_at(
         let inode = match current.mount.fs.lookup(&current.inode, component) {
             Ok(inode) => inode,
             Err(FsError::NotFound) if allow_missing && is_last && !trailing_slash => {
-                return Ok(Resolution::Missing {
-                    parent: current,
-                    name: crate::types::try_dirent_name(component)?,
-                });
+                return Ok((
+                    Resolution::Missing {
+                        parent: current,
+                        name: crate::types::try_dirent_name(component)?,
+                    },
+                    None,
+                ));
             }
             Err(error) => return Err(error),
         };
@@ -750,7 +860,18 @@ pub(crate) fn resolve_at(
             }
             if is_last && !trailing_slash {
                 match final_link {
-                    FinalLink::Return => return Ok(Resolution::Found(next)),
+                    FinalLink::Return => {
+                        let canonical = if want_canonical {
+                            match render_entry(&current, component, &root, view) {
+                                Ok(path) => Some(path),
+                                Err(FsError::NotFound) => None,
+                                Err(err) => return Err(err),
+                            }
+                        } else {
+                            None
+                        };
+                        return Ok((Resolution::Found(next), canonical));
+                    }
                     FinalLink::Reject => return Err(FsError::SymlinkLoop),
                     FinalLink::Follow => {}
                 }
@@ -797,9 +918,13 @@ pub(crate) fn resolve_at(
                 expanded.push('/');
                 expanded.push_str(rest);
             }
+            last_step = None;
             pending = expanded;
             cursor = 0;
         } else {
+            if want_canonical {
+                last_step = Some((current.clone(), crate::types::try_dirent_name(component)?));
+            }
             current = next;
             cursor = end;
         }
