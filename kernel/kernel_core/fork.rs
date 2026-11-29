@@ -893,6 +893,18 @@ fn fork_prepare_child_state(
                     charge_bytes.saturating_add(crate::syscall::mmap_region_len(*entry) as u64);
             }
         }
+        // N3.4: Treat the global read-only [vvar, vdso] pair as shared mappings
+        // during COW page-table cloning so child address spaces inherit their
+        // exact read-only flags and PAGE_REF_COUNT mapping references cleanly.
+        if parent_mm.vvar_va != 0 {
+            let vdso_pair_end = parent_mm
+                .vvar_va
+                .checked_add(2 * 0x1000)
+                .ok_or(ForkError::MemoryAllocationFailed)?;
+            shared_ranges
+                .try_push((parent_mm.vvar_va, vdso_pair_end))
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        }
         const PAGE_SIZE: usize = 0x1000;
         let brk_aligned = parent_mm.brk.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let brk_start_aligned =
@@ -1074,6 +1086,9 @@ fn fork_prepare_child_state(
             // via fork_charge_bytes), so the child's last-exit uncharges it symmetrically.
             stack_grow_pending_bytes: 0,
             stack_floor_committed: parent_mm.stack_floor_committed,
+            stack_top: parent_mm.stack_top,
+            vvar_va: parent_mm.vvar_va,
+            vdso_va: parent_mm.vdso_va,
             stack_grow_in_progress: false,
             fork_in_progress: false,
             lazy_anon_cache_valid: false,

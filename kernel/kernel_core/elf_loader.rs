@@ -105,6 +105,11 @@ pub const INTERP_LOAD_BASE: usize = 0x0000_7F00_0000_0000;
 /// N3.3: Maximum length (including NUL terminator) of a `PT_INTERP` pathname.
 pub const MAX_ELF_INTERP_PATH_LEN: usize = 256;
 
+/// N3.4: Reserved virtual-address window size for randomized `[vvar, vdso]`
+/// mappings immediately below the user-stack guard page (2 MiB = 256 paired
+/// 8 KiB slots = 8 bits of vDSO ASLR entropy).
+pub const VDSO_REGION_SIZE: usize = 0x20_0000;
+
 /// ELF64 ABI constants used by the panic-free direct header/phdr parser.
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
@@ -779,8 +784,16 @@ pub struct ElfLoadResult {
     pub interp_entry: Option<u64>,
     /// N3.3: 动态链接器装载基址（写入 auxv `AT_BASE`；静态可执行文件为 `0`）
     pub interp_base: u64,
-    /// 用户栈顶地址
+    /// 用户栈初始写入上界（16B 对齐，N3.4 栈 ASLR 随机化后 `<= USER_STACK_TOP - 16`）
     pub user_stack_top: u64,
+    /// N3.4: 当前进程页对齐的用户栈逻辑上界（`<= USER_STACK_TOP`，供 `RLIMIT_STACK` 按需扩展计算）
+    pub stack_top: u64,
+    /// N3.4: 当前进程启动时 eager 映射的用户栈最低 VA（初始化 `MmState::stack_floor_committed`）
+    pub stack_floor: u64,
+    /// N3.4: 只读 `vvar` 时钟共享页用户 VA（`vdso_va - 0x1000`）
+    pub vvar_va: usize,
+    /// N3.4: 只读可执行 vDSO ELF 用户 VA（写入 auxv `AT_SYSINFO_EHDR`）
+    pub vdso_va: usize,
     /// 堆起始地址（主程序 BSS 末尾，页对齐 — 永远不取自解释器段）
     ///
     /// 这是 brk(0) 的初始返回值，也是 brk_start 的初始值。
@@ -838,6 +851,17 @@ pub fn load_elf_image_with_interp(
     load_elf_source_with_interp(image, interp, cgroup_id)
 }
 
+fn compute_randomized_load_bias(e_type: u16, is_interp: bool) -> usize {
+    if e_type != ELF64_ET_DYN {
+        return 0;
+    }
+    if is_interp {
+        security::randomized_interp_base(INTERP_LOAD_BASE)
+    } else {
+        security::randomized_pie_base(PIE_LOAD_BASE)
+    }
+}
+
 fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
     source: &S,
     is_interp: bool,
@@ -848,7 +872,7 @@ fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
     cgroup_id: cgroup::CgroupId,
 ) -> Result<(Elf64Header, usize, usize, u64, u64), ElfLoadError> {
     let hdr = parse_and_validate_elf64_header(source)?;
-    let load_bias = compute_load_bias(hdr.e_type, is_interp);
+    let load_bias = compute_randomized_load_bias(hdr.e_type, is_interp);
     let mut highest_segment_end: usize = 0;
     let mut charged_bytes: u64 = 0;
     let mut load_segment_count: usize = 0;
@@ -1023,14 +1047,15 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
         (None, 0)
     };
 
-    let (stack_charged, stack_pt) = match allocate_user_stack_tracked(&mut all_mappings, cgroup_id)
-    {
-        Ok(v) => v,
-        Err(e) => {
-            rollback_all_mappings(&mut all_mappings, cgroup_id);
-            return Err(e);
-        }
-    };
+    let effective_stack_top = security::randomized_user_stack_top(USER_STACK_TOP);
+    let (stack_charged, stack_pt, stack_floor, stack_top_aligned, initial_rsp) =
+        match allocate_user_stack_tracked(effective_stack_top, &mut all_mappings, cgroup_id) {
+            Ok(v) => v,
+            Err(e) => {
+                rollback_all_mappings(&mut all_mappings, cgroup_id);
+                return Err(e);
+            }
+        };
     charged_bytes = charged_bytes.saturating_add(stack_charged);
     if pt_frames_acc.try_reserve(stack_pt.len()).is_err() {
         rollback_all_mappings(&mut all_mappings, cgroup_id);
@@ -1041,13 +1066,13 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
     // brk_start is ALWAYS derived from the main executable's highest PT_LOAD
     // segment, never from the dynamic linker loaded at INTERP_LOAD_BASE.
     let brk_start = (main_highest_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    let stack_base = USER_STACK_TOP as usize - USER_STACK_SIZE;
-    if brk_start > user_stack_window().0 {
+    let reserved_floor = user_mapping_reserved_window().0;
+    if brk_start > reserved_floor {
         klog!(
             Debug,
-            "ELF loader: brk_start 0x{:x} overlaps with stack at 0x{:x}",
+            "ELF loader: brk_start 0x{:x} overlaps reserved vDSO/stack window at 0x{:x}",
             brk_start,
-            stack_base
+            reserved_floor
         );
         rollback_all_mappings(&mut all_mappings, cgroup_id);
         return Err(ElfLoadError::OverlapWithStack);
@@ -1070,6 +1095,24 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
         }
     }
 
+    // N3.4: Reserve space for up to 4 intermediate PT frames, then map the
+    // randomized read-only [vvar, vdso] pair as the final fallible step.
+    if pt_frames_acc.try_reserve(4).is_err() {
+        rollback_all_mappings(&mut all_mappings, cgroup_id);
+        return Err(ElfLoadError::OutOfMemory);
+    }
+    let (vdso_win_start, vdso_win_end) = vdso_reserved_window();
+    let vvar_va = security::randomized_vdso_vvar_base(vdso_win_start, vdso_win_end);
+    let vdso_va = vvar_va + PAGE_SIZE;
+    let vdso_pt = match crate::vdso::map_vdso_into_current_as(vvar_va, vdso_va) {
+        Ok(frames) => frames,
+        Err(_) => {
+            rollback_all_mappings(&mut all_mappings, cgroup_id);
+            return Err(ElfLoadError::MapFailed);
+        }
+    };
+    pt_frames_acc.extend(vdso_pt);
+
     kprintln!(
         "ELF loaded: entry=0x{:x}, interp_entry={:?}, interp_base=0x{:x}, brk_start=0x{:x}",
         main_entry,
@@ -1078,7 +1121,6 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
         brk_start
     );
 
-    let initial_rsp = USER_STACK_TOP - 16;
     let phdr = compute_phdr_va_from_source(source, &main_hdr, main_bias as u64);
     let phent = main_hdr.phentsize;
     let phnum = main_hdr.phnum;
@@ -1088,6 +1130,10 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
         interp_entry,
         interp_base,
         user_stack_top: initial_rsp,
+        stack_top: stack_top_aligned,
+        stack_floor,
+        vvar_va,
+        vdso_va,
         brk_start,
         charged_bytes,
         pt_frames: pt_frames_acc,
@@ -1181,7 +1227,7 @@ fn compute_phdr_va_from_source<S: ElfImageSource + ?Sized>(
         None => return 0,
     };
     let user_floor = USER_BASE as u64;
-    let user_ceiling = user_stack_window().0 as u64;
+    let user_ceiling = user_mapping_reserved_window().0 as u64;
     if candidate < user_floor || cand_end > user_ceiling {
         return 0;
     }
@@ -1259,7 +1305,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     if vaddr < USER_BASE {
         return Err(ElfLoadError::SegmentOutOfRange);
     }
-    if end > user_stack_window().0 {
+    if end > user_mapping_reserved_window().0 {
         return Err(ElfLoadError::OverlapWithStack);
     }
     if offset.checked_add(filesz).is_none_or(|e| e > source.len()) {
@@ -1457,12 +1503,22 @@ pub const fn user_stack_mapped_floor() -> u64 {
     eager_floor as u64
 }
 
-/// GAP-5 exec step 2: the range user mappings (`mmap`, `mremap`) must stay
-/// out of: the stack window plus the page just above it, where a non-leader
-/// exec maps the leader's trampoline (`syscall.rs`, `EXEC_STUB_VA`).
+/// N3.4: Reserved virtual-address window for randomized `[vvar, vdso]` mappings,
+/// separated from the user-stack guard page by one unmapped 4 KiB guard page.
+pub const fn vdso_reserved_window() -> (usize, usize) {
+    let end = user_stack_window().0 - PAGE_SIZE;
+    let start = end - VDSO_REGION_SIZE;
+    (start, end)
+}
+
+/// GAP-5 exec step 2 + N3.4: the range user mappings (`mmap`, `mremap`, `brk`,
+/// `mprotect`, `madvise`, `mlock`) must stay out of: the randomized vDSO/vvar
+/// window, the 1-page gap, the user stack window, and the `EXEC_STUB_VA` page
+/// just above `USER_STACK_TOP`.
 pub const fn user_mapping_reserved_window() -> (usize, usize) {
-    let (start, end) = user_stack_window();
-    (start, end + PAGE_SIZE)
+    let (vdso_start, _vdso_end) = vdso_reserved_window();
+    let (_stack_start, stack_end) = user_stack_window();
+    (vdso_start, stack_end + PAGE_SIZE)
 }
 
 /// R178-13 FIX: the lowest VA that COULD be mapped (guard-exclusive, the usable base).
@@ -1498,14 +1554,23 @@ pub const fn user_stack_usable_floor() -> u64 {
 /// clamped to never go below the architectural usable floor (guard-exclusive). With the
 /// default `rlim_cur == SIZE - GUARD`, it equals `user_stack_usable_floor()` exactly.
 pub(crate) fn stack_grow_floor(rlim_cur: u64) -> usize {
+    stack_grow_floor_from(USER_STACK_TOP as usize, rlim_cur)
+}
+
+/// N3.4: Stack-ASLR-aware variant of [`stack_grow_floor`] that measures
+/// `RLIMIT_STACK` downward from the process's randomized page-aligned `stack_top`,
+/// clamped to never go below `user_stack_usable_floor()` or above `stack_top`.
+pub(crate) fn stack_grow_floor_from(stack_top: usize, rlim_cur: u64) -> usize {
+    let clamped_top = (stack_top & !(PAGE_SIZE - 1))
+        .clamp(user_stack_usable_floor() as usize, USER_STACK_TOP as usize);
     let max_extent = (USER_STACK_SIZE - USER_STACK_GUARD_SIZE) as u64;
     let extent = if rlim_cur < max_extent {
         rlim_cur
     } else {
         max_extent
     };
-    let extent_pages = extent & !((PAGE_SIZE as u64) - 1);
-    let computed_floor = (USER_STACK_TOP - extent_pages) as usize;
+    let extent_pages = (extent & !((PAGE_SIZE as u64) - 1)) as usize;
+    let computed_floor = clamped_top.saturating_sub(extent_pages);
 
     // R178-13 FIX: Clamp to architectural hard floor (guard-exclusive usable base).
     // Prevents RLIMIT_STACK from pushing below the guard page or into brk heap.
@@ -1564,10 +1629,24 @@ pub fn run_user_stack_guard_range_self_test() {
 /// R125-1 FIX: Returns the number of bytes charged to the cgroup for the
 /// stack so the caller can accumulate the total for exec rollback.
 fn allocate_user_stack_tracked(
+    effective_top: u64,
     tracked: &mut Vec<MappedRange>,
     cgroup_id: cgroup::CgroupId,
-) -> Result<(u64, Vec<PhysFrame<Size4KiB>>), ElfLoadError> {
-    let (_, usable_base, eager_floor, eager_page_count) = user_stack_layout();
+) -> Result<(u64, Vec<PhysFrame<Size4KiB>>, u64, u64, u64), ElfLoadError> {
+    let (_, usable_base, _, _) = user_stack_layout();
+
+    // N3.4: Clamp the 16-byte-aligned randomized top inside the usable stack window,
+    // leaving at least USER_STACK_EAGER_SIZE + 16 bytes above the guard page.
+    let min_top = (usable_base + USER_STACK_EAGER_SIZE + 16) as u64;
+    let clamped_top = (effective_top & !0xFu64).clamp(min_top, USER_STACK_TOP);
+    let top_page_end = ((clamped_top as usize).saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1))
+        .min(USER_STACK_TOP as usize);
+    let top_page_start = (clamped_top as usize) & !(PAGE_SIZE - 1);
+    let eager_floor = top_page_start
+        .saturating_sub(USER_STACK_EAGER_SIZE)
+        .max(usable_base);
+    let eager_page_count = (top_page_end - eager_floor) / PAGE_SIZE;
+    let initial_rsp = clamped_top - 16;
 
     if tracked.try_reserve(1).is_err() {
         return Err(ElfLoadError::OutOfMemory);
@@ -1647,7 +1726,13 @@ fn allocate_user_stack_tracked(
         "stack mapped-page count must equal page_count (charge/zero lockstep)"
     );
 
-    Ok((charge_bytes, frame_alloc.take_pt_frames()))
+    Ok((
+        charge_bytes,
+        frame_alloc.take_pt_frames(),
+        eager_floor as u64,
+        top_page_end as u64,
+        initial_rsp,
+    ))
 }
 
 fn rollback_all_mappings(tracked: &mut Vec<MappedRange>, cgroup_id: cgroup::CgroupId) {

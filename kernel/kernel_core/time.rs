@@ -99,7 +99,9 @@ pub fn register_monotonic_ns_provider(provider: MonotonicNsProvider, resolution_
 pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
     let epoch_ns = unix_secs.saturating_mul(1_000_000_000);
     let mono = monotonic_ns();
-    WALL_CLOCK_OFFSET_NS.store(epoch_ns.saturating_sub(mono), Ordering::Release);
+    let wall_off = epoch_ns.saturating_sub(mono);
+    WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
+    crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
 }
 
 /// N2.6b: Current wall-clock offset (`realtime_ns - monotonic_ns`).
@@ -148,12 +150,26 @@ pub fn clock_resolution_ns(coarse: bool) -> u64 {
 pub fn on_timer_tick() {
     let current = TICK_COUNT.fetch_add(1, Ordering::SeqCst) + 1; // lint-fetch-add: allow (monotonic counter)
 
+    // N3.4: Periodically resync the shared vvar timekeeping page (every 8 ticks
+    // = ~8 ms) rather than reading the virtual HPET MMIO register on every 1 kHz
+    // tick, avoiding unnecessary VM-exits while keeping vDSO timekeeping fresh
+    // on both Invariant-TSC (KVM/hardware) and non-invariant-TSC (QEMU TCG) CPUs.
+    let mut cached_mono: Option<u64> = None;
+    if (current & 0x7) == 0 && crate::vdso::is_initialized() {
+        let mono = monotonic_ns();
+        cached_mono = Some(mono);
+        crate::vdso::update_vvar_time(mono, wall_clock_offset_ns(), read_tsc());
+    }
+
     // N2.6b: Lock-free single-load check for expired process itimers / POSIX timers.
     // Delivery runs in safe process context via `drain_deferred_process_timers()`.
     let next_exp = NEXT_TIMER_EXPIRY_NS.load(Ordering::Acquire);
-    if next_exp != u64::MAX && monotonic_ns() >= next_exp {
-        PROCESS_TIMER_DEFERRED.store(true, Ordering::Release);
-        crate::request_resched_from_irq();
+    if next_exp != u64::MAX {
+        let now_mono = cached_mono.unwrap_or_else(monotonic_ns);
+        if now_mono >= next_exp {
+            PROCESS_TIMER_DEFERRED.store(true, Ordering::Release);
+            crate::request_resched_from_irq();
+        }
     }
 
     // R53-3 FIX: Drive TCP timers at two frequencies:
