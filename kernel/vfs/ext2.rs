@@ -19737,6 +19737,7 @@ mod ext2_fastpath_tests {
         batch_writes: AtomicUsize,
         flushes: AtomicUsize,
         fail_writes: AtomicBool,
+        fail_read_sector: AtomicU64,
     }
 
     impl CoalescingCrashDevice {
@@ -19751,6 +19752,7 @@ mod ext2_fastpath_tests {
                 batch_writes: AtomicUsize::new(0),
                 flushes: AtomicUsize::new(0),
                 fail_writes: AtomicBool::new(false),
+                fail_read_sector: AtomicU64::new(u64::MAX),
             }
         }
 
@@ -19790,6 +19792,9 @@ mod ext2_fastpath_tests {
         fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
             // lint-fetch-add: allow (test-only counter)
             self.reads.fetch_add(1, Ordering::SeqCst);
+            if sector == self.fail_read_sector.load(Ordering::SeqCst) {
+                return Err(BlockError::Io);
+            }
             let start = (sector as usize) * 512;
             let state = self.state.lock();
             buf.copy_from_slice(&state.live[start..start + buf.len()]);
@@ -20841,6 +20846,93 @@ mod ext2_fastpath_tests {
         let mut check = [0u8; BLK];
         assert_eq!(rec_fs.read_block(phys, &mut check), Ok(()));
         assert_eq!(check, payload2);
+    }
+
+    #[test]
+    fn n4_exec_path_propagates_ancestor_read_failure_after_rename() {
+        use crate::path::{ExecEntryName, ExecFileHandle, ResolvedPath};
+        use kernel_core::mount_namespace::ROOT_MNT_NAMESPACE;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let vfs = crate::manager::Vfs::new();
+        vfs.mount_in_namespace(
+            &ROOT_MNT_NAMESPACE,
+            "/",
+            crate::ramfs::RamFs::try_new().unwrap(),
+        )
+        .unwrap();
+        vfs.create_trusted("/before", FileMode::directory(0o755))
+            .unwrap();
+        vfs.create_trusted("/before/mnt", FileMode::directory(0o755))
+            .unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/before/mnt", fs.clone())
+            .unwrap();
+        let ancestor = vfs
+            .create_trusted("/before/mnt/tools", FileMode::directory(0o755))
+            .unwrap();
+        fs.sync().unwrap();
+        let bin = vfs
+            .create_trusted("/before/mnt/tools/bin", FileMode::directory(0o755))
+            .unwrap();
+        fs.sync().unwrap();
+        let app = vfs
+            .create_trusted("/before/mnt/tools/bin/app", FileMode::regular(0o755))
+            .unwrap();
+        fs.sync().unwrap();
+        let (root, context) = vfs.exec_path_test_context("/before/mnt").unwrap();
+        let parent = ResolvedPath {
+            inode: bin.clone(),
+            ..root.clone()
+        };
+        let target = ResolvedPath {
+            inode: app.clone(),
+            ..root
+        };
+        let handle = ExecFileHandle::try_new(
+            target,
+            Some((parent, ExecEntryName::try_new("app").unwrap())),
+        )
+        .unwrap();
+        let saved_path = "/before/mnt/tools/bin/app";
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&handle, saved_path, &context)
+                .unwrap(),
+            saved_path
+        );
+        // Ext2 itself supports file renames only. Rename the RAMFS ancestor
+        // of its mount so the pinned executable's full path changes.
+        vfs.rename_trusted("/before", "/after", false).unwrap();
+        fs.sync().unwrap();
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&handle, saved_path, &context)
+                .unwrap(),
+            "/after/mnt/tools/bin/app"
+        );
+
+        // Fault only the root directory block. The executable's own lookup
+        // and its immediate parent's ancestry still succeed; walking the
+        // next Ext2 ancestor reaches the failed root readdir.
+        let root_block = fs.load_inode(EXT2_ROOT_INO).unwrap().raw.read().block[0];
+        fs.meta_cache_enabled.store(false, Ordering::Release);
+        dev.fail_read_sector
+            .store(u64::from(root_block) * (BLK as u64 / 512), Ordering::SeqCst);
+        assert_eq!(fs.lookup(&bin, "app").unwrap().ino(), app.ino());
+        assert!(fs.directory_parent(&bin).unwrap().is_some());
+        assert!(matches!(fs.directory_parent(&ancestor), Err(FsError::Io)));
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&handle, saved_path, &context),
+            Err(FsError::Io),
+            "ancestor I/O errors must not return the stale exec-time pathname"
+        );
+        dev.fail_read_sector.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&handle, saved_path, &context)
+                .unwrap(),
+            "/after/mnt/tools/bin/app"
+        );
     }
 
     #[test]

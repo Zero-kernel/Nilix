@@ -10,9 +10,10 @@
 use crate::cgroup;
 use crate::fork::{cow_flag, cow_readonly_flag, PAGE_REF_COUNT};
 use crate::process::{
-    cleanup_unscheduled_process, cleanup_zombie, create_process, create_process_in_namespace,
-    current_has_cap_rights, current_net_ns_id, current_pid, get_process, terminate_self_and_halt,
-    try_get_process, wait_should_abort, FileDescriptor, ProcessArc, ProcessId, ProcessState,
+    cleanup_unscheduled_process, cleanup_zombie, create_process_for_clone,
+    create_process_in_namespace_for_clone, current_has_cap_rights, current_net_ns_id, current_pid,
+    get_process, terminate_self_and_halt, try_get_process, wait_should_abort, FileDescriptor,
+    ProcessArc, ProcessId, ProcessState,
 };
 use alloc::format;
 use alloc::string::{String, ToString};

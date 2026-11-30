@@ -1050,10 +1050,14 @@ pub(super) fn exec_from_bytes(
 
     // N4: Pre-populate the detached private `MmState` before publishing it under
     // `PROCESS_TABLE.lock()` so the table-locked swap is allocation-free and leaf-pure.
+    // Apply BOTH `dumpable` (`!stack_creds.at_secure`) and `user_ns` here so a
+    // secure vfork exec gets its own nondumpable state while preserving the parent's.
     let detached_mm_to_publish = if let Some((new_mm, new_mm_res)) = prepared_detached_mm {
+        let exec_user_ns = Arc::clone(&process.lock().user_ns);
         {
             let mut mm = new_mm.lock();
             mm.pt_ledger_authoritative = true;
+            mm.apply_exec_access(stack_creds.at_secure, &exec_user_ns);
             mm.elf_charged_bytes = load_result.charged_bytes;
             mm.elf_segments = new_elf_segments.clone();
             mm.stack_floor_committed = load_result.stack_floor as usize;
@@ -1251,7 +1255,7 @@ pub(super) fn exec_from_bytes(
             mm.lazy_anon_resident_bytes = 0;
             mm.locked_vm_bytes = 0;
             mm.mlockall_flags = 0;
-            mm.dumpable = !stack_creds.at_secure;
+            mm.apply_exec_access(stack_creds.at_secure, &proc.user_ns);
             mm.brk_pending_growth = 0;
             mm.brk_in_progress = false;
             mm.fork_in_progress = false;

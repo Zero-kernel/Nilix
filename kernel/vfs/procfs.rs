@@ -1222,7 +1222,10 @@ impl ProcPidExeInode {
                     return Err(FsError::Again);
                 }
                 let creds = target.try_credentials_read().ok_or(FsError::Again)?;
-                let target_dumpable = target.mm.lock().dumpable;
+                let (target_dumpable, mm_user_ns) = {
+                    let mm = target.mm.lock();
+                    (mm.dumpable, Arc::clone(&mm.user_ns))
+                };
                 let user_ns = Arc::clone(&target.user_ns);
                 let t_uid = user_ns.map_uid_from_ns(creds.uid);
                 let t_euid = user_ns.map_uid_from_ns(creds.euid);
@@ -1242,6 +1245,7 @@ impl ProcPidExeInode {
                     Some((
                         user_ns,
                         target_dumpable,
+                        mm_user_ns,
                         creds.cap_permitted,
                         t_uid,
                         t_euid,
@@ -1258,6 +1262,7 @@ impl ProcPidExeInode {
         if let Some((
             target_user_ns,
             target_dumpable,
+            mm_user_ns,
             target_cap_permitted,
             t_uid,
             t_euid,
@@ -1271,8 +1276,17 @@ impl ProcPidExeInode {
             let caller_has_ptrace_cap = (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0;
             let cap_ok = caller_has_ptrace_cap
                 && is_same_or_ancestor_user_ns(&caller_user_ns, &target_user_ns);
+            // A CLONE_VM child may move into a new user namespace while its
+            // nondumpable image still belongs to an ancestor. Authority over
+            // the task's credentials does not grant authority over that image.
+            if !target_dumpable
+                && !(caller_has_ptrace_cap
+                    && is_same_or_ancestor_user_ns(&caller_user_ns, &mm_user_ns))
+            {
+                return Err(FsError::PermDenied);
+            }
             // Linux `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`:
-            // - Nondumpable targets require `CAP_SYS_PTRACE` in the target's user ns.
+            // - Nondumpable images independently require authority in mm.user_ns.
             // - Same-ID non-privileged reads require caller effective caps to cover
             //   target permitted caps within the same user namespace.
             let ids_and_caps_match = target_dumpable
@@ -3033,6 +3047,9 @@ fn list_pids() -> Result<AdmittedVec<u32>, FsError> {
 /// task still being created is hidden too, as Linux attaches a new task's ids
 /// only when it is complete.
 fn proc_task_visible(task: &kernel_core::process::Process) -> bool {
+    if task.procfs_unpublished {
+        return false;
+    }
     match task.state {
         ProcessState::Provisioning | ProcessState::Terminated => false,
         ProcessState::Zombie => {

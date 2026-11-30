@@ -56,6 +56,16 @@ impl Vfs {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn exec_path_test_context(
+        &self,
+        name: &str,
+    ) -> Result<(ResolvedPath, OperationContext), FsError> {
+        let context = self.trusted_context(&ROOT_MNT_NAMESPACE)?;
+        let path = self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
+        Ok((path, context))
+    }
+
     pub(crate) fn render_exec_handle_path(
         &self,
         handle: &crate::path::ExecFileHandle,
@@ -113,8 +123,8 @@ impl Vfs {
             }
             match path::render_entry(&loc.parent, loc.name.as_str(), &root, &view) {
                 Ok(rendered) => Some(rendered),
-                Err(FsError::NoMem) => return Err(FsError::NoMem),
-                Err(_) => None,
+                Err(FsError::NotFound | FsError::NameTooLong) => None,
+                Err(err) => return Err(err),
             }
         } else {
             None
@@ -4384,6 +4394,73 @@ mod tests {
             .unwrap();
         assert_eq!(followed_ptrace.inode.ino(), handle.target.inode.ino());
 
+        // (A.4) CLONE_VM | CLONE_NEWUSER: credentials belong to a child
+        // namespace while the nondumpable image is still owned by root.
+        // Test authority in only the credential namespace, only the mm
+        // namespace, and both, through readlink and magiclink dereference.
+        let root_user_ns = kernel_core::ROOT_USER_NAMESPACE.clone();
+        let child_user_ns = kernel_core::UserNamespace::new_child(root_user_ns.clone()).unwrap();
+        let mapping = kernel_core::user_namespace::UidGidMapping {
+            ns_id: 1000,
+            host_id: 1000,
+            count: 1,
+        };
+        // lint-fallible: BOUNDED(hosted test fixture with exactly one UID mapping)
+        child_user_ns
+            .set_uid_map_from_parent(alloc::vec![mapping], &root_user_ns, 0, true, true)
+            .unwrap();
+        // lint-fallible: BOUNDED(hosted test fixture with exactly one GID mapping)
+        child_user_ns
+            .set_gid_map_from_parent(alloc::vec![mapping], &root_user_ns, 0, true, true)
+            .unwrap();
+        caller_arc.lock().user_ns = child_user_ns.clone();
+        for (task_ns, image_ns) in [
+            (&child_user_ns, &root_user_ns),
+            (&root_user_ns, &child_user_ns),
+        ] {
+            {
+                let mut target = target_arc.lock();
+                target.user_ns = task_ns.clone();
+                target.mm.lock().user_ns = image_ns.clone();
+            }
+            assert!(matches!(
+                vfs.lookup_using(
+                    &proc_exe_path,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx,
+                ),
+                Err(FsError::PermDenied)
+            ));
+            assert_eq!(link_inode.read_at(0, &mut rbuf), Err(FsError::PermDenied));
+        }
+        target_arc.lock().user_ns = child_user_ns.clone();
+        assert_eq!(
+            vfs.lookup_using(
+                &proc_exe_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            )
+            .unwrap()
+            .inode
+            .ino(),
+            handle.target.inode.ino()
+        );
+        assert_eq!(link_inode.read_at(0, &mut rbuf).unwrap(), "/bin/orig".len());
+        // An ancestor reader with CAP_SYS_PTRACE has authority in both.
+        caller_arc.lock().user_ns = root_user_ns.clone();
+        assert!(vfs
+            .lookup_using(
+                &proc_exe_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            )
+            .is_ok());
+        target_arc.lock().user_ns = root_user_ns.clone();
+        target_arc.lock().mm.lock().user_ns = root_user_ns;
+
         // Restore caller cap=0 and target dumpable=true -> ordinary same-ID read succeeds.
         caller_arc
             .lock()
@@ -4401,6 +4478,58 @@ mod tests {
             )
             .unwrap();
         assert_eq!(followed.inode.ino(), handle.target.inode.ino());
+
+        // (A.5) A clone starts Ready before scheduler reservation, then
+        // Provisioning while credentials and the executable are installed.
+        // Neither interval may expose its PID; the first visible read must
+        // return the parent's pinned executable.
+        let inherited_exe = target_arc.lock().exe_path.take().unwrap();
+        caller_arc.lock().exe_path = Some(inherited_exe.clone());
+        target_arc.lock().procfs_unpublished = true;
+        let pid_path = alloc::format!("/proc/{}", target_pid);
+        for state in [
+            kernel_core::process::ProcessState::Ready,
+            kernel_core::process::ProcessState::Provisioning,
+        ] {
+            target_arc.lock().state = state;
+            assert!(matches!(
+                vfs.lookup_using(
+                    &pid_path,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx,
+                ),
+                Err(FsError::NotFound)
+            ));
+            assert_eq!(link_inode.read_at(0, &mut rbuf), Err(FsError::PermDenied));
+        }
+        let parent_exe = caller_arc.lock().exe_path.clone();
+        target_arc.lock().exe_path = parent_exe;
+        assert!(matches!(
+            vfs.lookup_using(
+                &pid_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            ),
+            Err(FsError::NotFound)
+        ));
+        target_arc.lock().publish_ready_at(1);
+        assert!(Arc::ptr_eq(
+            target_arc.lock().exe_path.as_ref().unwrap(),
+            &inherited_exe,
+        ));
+        let first_visible = vfs
+            .lookup_using(
+                &proc_exe_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            )
+            .unwrap();
+        assert_eq!(first_visible.inode.ino(), handle.target.inode.ino());
+        assert_eq!(link_inode.read_at(0, &mut rbuf).unwrap(), "/bin/orig".len());
+        assert_eq!(&rbuf[.."/bin/orig".len()], b"/bin/orig");
 
         // (B) openat2 confinement: RESOLVE_IN_ROOT and RESOLVE_NO_XDEV starting on procfs
         //     must both reject the `/proc/<pid>/exe` magiclink jump with EXDEV (CrossDev).

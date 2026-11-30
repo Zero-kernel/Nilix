@@ -1097,6 +1097,7 @@ fn fork_prepare_child_state(
             locked_vm_bytes: 0,
             mlockall_flags: 0,
             dumpable: parent_mm.dumpable,
+            user_ns: Arc::clone(&parent_mm.user_ns),
             elf_charged_bytes: parent_mm.elf_charged_bytes,
             // J2-9 FIX: inherit the page-table-frame kmem charge. The child
             // builds its OWN page tables (so the value, like elf, is a copy of

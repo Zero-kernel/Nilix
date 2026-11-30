@@ -1014,7 +1014,7 @@ pub(super) fn sys_clone(
             new_ns.level()
         );
         // Create process in the new namespace
-        let child_pid = create_process_in_namespace(
+        let child_pid = create_process_in_namespace_for_clone(
             child_name,
             parent_pid,
             parent_priority,
@@ -1025,7 +1025,7 @@ pub(super) fn sys_clone(
     } else {
         // Regular process creation - inherits parent's pid_ns_for_children
         (
-            create_process(child_name, parent_pid, parent_priority)
+            create_process_for_clone(child_name, parent_pid, parent_priority)
                 .map_err(|_| SyscallError::ENOMEM)?,
             None,
         )
@@ -1606,6 +1606,8 @@ pub(super) fn sys_clone(
             .unwrap_or_else(|| parent_user_ns_for_children.clone());
         child.user_ns = child_user_ns.clone();
         child.user_ns_for_children = child_user_ns;
+        // This CLONE_VM path keeps the parent's mm.user_ns. Non-CLONE_VM
+        // creation returns through sys_fork above, which copies the mm owner.
 
         // 设置进程状态为就绪
         child.enter_ready_at(crate::get_ticks());

@@ -1922,6 +1922,12 @@ pub struct MmState {
     /// same-UID foreign `/proc/[pid]/exe` readers.
     pub dumpable: bool,
 
+    /// N4: Owning user namespace of this address space (`mm->user_ns` in Linux).
+    /// Checked independently of `target.user_ns` when authorizing foreign access
+    /// to a nondumpable image (e.g. a `CLONE_VM | CLONE_NEWUSER` task whose
+    /// image still belongs to an ancestor user namespace).
+    pub user_ns: Arc<crate::user_namespace::UserNamespace>,
+
     /// Cgroup memory bytes charged by the ELF loader for PT_LOAD segments
     /// and the initial user stack. Uncharged on last-exit or subsequent exec.
     pub elf_charged_bytes: u64,
@@ -2135,6 +2141,7 @@ impl MmState {
             locked_vm_bytes: 0,
             mlockall_flags: 0,
             dumpable: true,
+            user_ns: crate::user_namespace::root_user_namespace(),
             elf_charged_bytes: 0,
             pt_charged_bytes: 0,
             // R171-CG1x0 FIX (M2-1 SLICE-0): fresh AS — empty ledger, no inherited
@@ -2165,6 +2172,17 @@ impl MmState {
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
         }
+    }
+
+    /// Install exec's access policy on the address space receiving the image.
+    /// For vfork this must run on the detached private mm before publication.
+    pub(crate) fn apply_exec_access(
+        &mut self,
+        at_secure: bool,
+        user_ns: &Arc<crate::user_namespace::UserNamespace>,
+    ) {
+        self.dumpable = !at_secure;
+        self.user_ns = Arc::clone(user_ns);
     }
 
     /// M2-1 SLICE-4a: record `pt_frames` (the intermediate PT/PD frames a
@@ -4214,6 +4232,11 @@ pub struct Process {
     /// the Process lock; a RAII guard clears it on every `sys_exec` exit.
     pub exec_in_progress: bool,
 
+    /// N4: Set on `clone`/`fork` children before `PROCESS_TABLE` insertion so
+    /// `procfs` keeps the PID hidden until inherited credentials, namespaces,
+    /// and `exe_path` are all installed and `publish_ready_at()` commits it.
+    pub procfs_unpublished: bool,
+
     /// R170-3 FIX: contention-deferred CPU-quota debt (ns) not yet landed on
     /// `cpu_quota_debt_cgid`'s quota windows. `on_clock_tick` folds TICK_NS in
     /// here when `charge_cpu_quota` returns `ContentionDeferred` (which
@@ -4959,6 +4982,7 @@ impl Process {
                 user_ns_for_children: _,
                 cgroup_id: _,
                 exec_in_progress: _,
+                procfs_unpublished: _,
                 cpu_quota_debt_ns: _,
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
@@ -5106,6 +5130,7 @@ impl Process {
         addr_of_mut!((*dst).cgroup_id).write(0);
         // R171 M2-1 SLICE-1: not mid-exec at construction.
         addr_of_mut!((*dst).exec_in_progress).write(false);
+        addr_of_mut!((*dst).procfs_unpublished).write(false);
         // Seccomp/Pledge 沙箱 (默认无限制)
         addr_of_mut!((*dst).seccomp_state).write(SeccompState::new());
         addr_of_mut!((*dst).pledge_state).write(None);
@@ -5589,6 +5614,7 @@ impl Process {
     #[inline]
     pub fn publish_ready_at(&mut self, now_tick: u64) {
         self.state = ProcessState::Ready;
+        self.procfs_unpublished = false;
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
         note_publication(self.pid);
@@ -7350,6 +7376,7 @@ fn try_pop_recycled_pcb_for_fork(
                 user_ns_for_children: _,
                 cgroup_id: _,
                 exec_in_progress: _,
+                procfs_unpublished: _,
                 cpu_quota_debt_ns: _,
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
@@ -7446,6 +7473,7 @@ fn try_pop_recycled_pcb_for_fork(
         // pid_ns_chain, exit_pid_identity, namespaces already reset on park
         proc.cgroup_id = 0;
         proc.exec_in_progress = false;
+        proc.procfs_unpublished = false;
         // seccomp_state, pledge_state already reset on park
         proc.seccomp_installing = false;
         proc.has_seccomp_or_pledge.store(false, Ordering::Release);
@@ -7786,7 +7814,19 @@ pub(crate) fn create_process_arc<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None)
+    create_process_arc_inner(name, ppid, priority, None, None, false)
+}
+
+/// N4: Counterpart to [`create_process`] for `sys_clone` that marks the child
+/// `procfs_unpublished = true` BEFORE `PROCESS_TABLE` insertion so procfs hides
+/// the PID until inherited credentials and `exe_path` are installed and
+/// `publish_ready_at()` commits it.
+pub(crate) fn create_process_for_clone<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+) -> Result<ProcessId, ProcessCreateError> {
+    create_process_arc_inner(name, ppid, priority, None, None, true).map(|(pid, _)| pid)
 }
 
 /// Fast path for `sys_fork_with_parent` which already holds `parent_process`
@@ -7802,7 +7842,14 @@ pub(crate) fn create_process_arc_for_fork<N: IntoProcessNameSnapshot>(
         Arc<crate::mount_namespace::MountNamespace>,
     ),
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, Some(parent_process), Some(parent_ns))
+    create_process_arc_inner(
+        name,
+        ppid,
+        priority,
+        Some(parent_process),
+        Some(parent_ns),
+        true,
+    )
 }
 
 fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
@@ -7814,6 +7861,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         crate::pid_namespace::PidNamespaceArc,
         Arc<crate::mount_namespace::MountNamespace>,
     )>,
+    procfs_unpublished: bool,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
     let name = name.into_process_name_snapshot();
     // R158-4 FIX: Reserve parent child slot BEFORE allocating any resources.
@@ -7991,6 +8039,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                 proc.pid_ns_for_children = target_ns;
                 proc.mount_ns = target_mnt_ns.clone();
                 proc.mount_ns_for_children = target_mnt_ns;
+                proc.procfs_unpublished = procfs_unpublished;
                 publication_sources
             }
             Err(e) => {
@@ -8091,6 +8140,27 @@ pub fn create_process_in_namespace<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
     target_ns: crate::pid_namespace::PidNamespaceArc,
+) -> Result<ProcessId, ProcessCreateError> {
+    create_process_in_namespace_inner(name, ppid, priority, target_ns, false)
+}
+
+/// N4: Counterpart to [`create_process_in_namespace`] for `sys_clone` that
+/// marks the child `procfs_unpublished = true` before `PROCESS_TABLE` insertion.
+pub(crate) fn create_process_in_namespace_for_clone<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+    target_ns: crate::pid_namespace::PidNamespaceArc,
+) -> Result<ProcessId, ProcessCreateError> {
+    create_process_in_namespace_inner(name, ppid, priority, target_ns, true)
+}
+
+fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+    target_ns: crate::pid_namespace::PidNamespaceArc,
+    procfs_unpublished: bool,
 ) -> Result<ProcessId, ProcessCreateError> {
     let name = name.into_process_name_snapshot();
     // R158-4 FIX: Reserve parent child slot BEFORE allocating any resources.
@@ -8243,6 +8313,7 @@ pub fn create_process_in_namespace<N: IntoProcessNameSnapshot>(
         let mut proc = process.lock();
         proc.mount_ns = target_mnt_ns.clone();
         proc.mount_ns_for_children = target_mnt_ns;
+        proc.procfs_unpublished = procfs_unpublished;
     }
 
     // RF180-16: hold the exact root-to-leaf namespace lifecycle sources across
@@ -19197,6 +19268,16 @@ mod process_hotpath_tests {
         let mm_bytes = mm::arc_charge_bytes::<OwnerCpuMutex<MmState>>().unwrap();
         let res1 = mm::try_reserve_heap(HeapClass::CoreProcess, mm_bytes).unwrap();
         let new_mm1 = Arc::try_new(OwnerCpuMutex::new(MmState::new(DEFAULT_MMAP_BASE))).unwrap();
+        let exec_ns = crate::user_namespace::UserNamespace::new_child(
+            crate::user_namespace::root_user_namespace(),
+        )
+        .unwrap();
+        child.lock().user_ns = exec_ns.clone();
+        new_mm1.lock().apply_exec_access(true, &exec_ns);
+        assert!(
+            shared_mm.lock().dumpable,
+            "preparation preserves parent policy"
+        );
         let (old_s, old_u, owns_old, owned_mm) = commit_exec_memory_space_swap(
             child_slot,
             &child,
@@ -19208,6 +19289,20 @@ mod process_hotpath_tests {
         assert!(!owns_old, "surviving parent still owns SHARED_AS");
         assert!(owned_mm.is_none());
         assert_eq!(Arc::strong_count(&shared_mm), 2); // parent + local only
+        {
+            let c = child.lock();
+            let mm = c.mm.lock();
+            assert!(
+                !mm.dumpable,
+                "secure vfork exec must publish a nondumpable image"
+            );
+            assert!(Arc::ptr_eq(&mm.user_ns, &exec_ns));
+        }
+        assert!(shared_mm.lock().dumpable, "commit preserves parent policy");
+        assert!(Arc::ptr_eq(
+            &shared_mm.lock().user_ns,
+            &crate::user_namespace::root_user_namespace(),
+        ));
 
         // (3) If parent is already Terminated, child's exec swap takes sole final
         // ownership (`owns_old == true` and returns `owned_mm`).
@@ -19220,6 +19315,9 @@ mod process_hotpath_tests {
         }
         let res2 = mm::try_reserve_heap(HeapClass::CoreProcess, mm_bytes).unwrap();
         let new_mm2 = Arc::try_new(OwnerCpuMutex::new(MmState::new(DEFAULT_MMAP_BASE))).unwrap();
+        shared_mm.lock().dumpable = false;
+        new_mm2.lock().apply_exec_access(false, &exec_ns);
+        assert!(!shared_mm.lock().dumpable);
         let (old_s2, old_u2, owns_old2, owned_mm2) = commit_exec_memory_space_swap(
             child_slot,
             &child,
@@ -19233,6 +19331,15 @@ mod process_hotpath_tests {
             "child is sole remaining owner once parent is Terminated"
         );
         assert!(owned_mm2.is_some());
+        assert!(
+            child.lock().mm.lock().dumpable,
+            "ordinary exec resets dumpability"
+        );
+        assert!(
+            !shared_mm.lock().dumpable,
+            "old image policy remains unchanged"
+        );
+        assert!(Arc::ptr_eq(&child.lock().mm.lock().user_ns, &exec_ns));
         drop(owned_mm2);
     }
 }
