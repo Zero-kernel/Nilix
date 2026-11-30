@@ -3155,7 +3155,7 @@ fn test_fork_pids_refusal(results: &mut TestResult) {
 // ---------------------------------------------------------------------------
 
 const USER_STACK_TOP: usize = 0x0000_7FFF_FFFF_E000;
-const USER_STACK_SIZE: usize = 0x20_0000;
+const USER_STACK_SIZE: usize = 0x80_0000;
 const USER_STACK_GUARD_SIZE: usize = 0x1000;
 const STACK_BASE: usize = USER_STACK_TOP - USER_STACK_SIZE;
 const USABLE_BASE: usize = STACK_BASE + USER_STACK_GUARD_SIZE;

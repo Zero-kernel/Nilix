@@ -443,7 +443,7 @@ impl Clone for FifoEnd {
 
 impl Drop for FifoEnd {
     fn drop(&mut self) {
-        {
+        let (no_readers, no_writers) = {
             let mut g = self.channel.inner.lock();
             if self.is_reader {
                 g.readers = g.readers.saturating_sub(1);
@@ -451,8 +451,19 @@ impl Drop for FifoEnd {
             if self.is_writer {
                 g.writers = g.writers.saturating_sub(1);
             }
-        }
+            (
+                self.is_reader && g.readers == 0,
+                self.is_writer && g.writers == 0,
+            )
+        };
         self.channel.notify_wait_key();
+        let wk = kernel_core::wait_key::WaitKey::Fifo(self.channel.key_id);
+        if no_readers {
+            kernel_core::epoll::detach_watches_for_wait_key_end(wk, false);
+        }
+        if no_writers {
+            kernel_core::epoll::detach_watches_for_wait_key_end(wk, true);
+        }
     }
 }
 

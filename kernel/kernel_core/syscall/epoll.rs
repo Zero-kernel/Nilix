@@ -22,8 +22,12 @@ use mm::HeapClass;
 
 const EPOLL_EVENT_WIRE_SIZE: usize = core::mem::size_of::<EpollEvent>(); // 12
 
-/// Resolve and capability-verify an `EpollInstance` from `epfd`.
-fn resolve_epoll_fd(epfd: i32) -> Result<Arc<EpollInstance>, SyscallError> {
+/// Resolve and capability-verify an `EpollInstance` from `epfd`, enforcing
+/// `required_rights` (`WRITE` for `epoll_ctl`, `READ` for `epoll_wait`/`epoll_pwait`).
+fn resolve_epoll_fd(
+    epfd: i32,
+    required_rights: cap::CapRights,
+) -> Result<Arc<EpollInstance>, SyscallError> {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let epoll_id = {
@@ -36,6 +40,9 @@ fn resolve_epoll_fd(epfd: i32) -> Result<Arc<EpollInstance>, SyscallError> {
         let entry = proc
             .capability_lookup(cap_id)
             .map_err(cap_error_to_syscall)?;
+        if !entry.rights.contains(required_rights) {
+            return Err(SyscallError::EACCES);
+        }
         match entry.object {
             cap::CapObject::Epoll(id) if id == ep_file.epoll_id => id,
             _ => return Err(SyscallError::EBADF),
@@ -243,7 +250,7 @@ pub(super) fn sys_epoll_ctl(
     target_fd: i32,
     event_ptr: *const u8,
 ) -> SyscallResult {
-    let ep = resolve_epoll_fd(epfd)?;
+    let ep = resolve_epoll_fd(epfd, cap::CapRights::WRITE)?;
     if epfd == target_fd {
         return Err(SyscallError::EINVAL);
     }
@@ -309,10 +316,9 @@ fn epoll_wait_core(
     };
 
     loop {
-        // Clear dirty hint BEFORE scanning so any concurrent notification
-        // arriving during or after collect_ready_events triggers immediate
-        // wakeup in wait_for_events (Dekker-paired with notify_epoll_instance).
-        ep.prepare_scan();
+        // Snapshot monotonic notify_seq BEFORE scanning (read-only, so sibling
+        // epoll_wait threads never clobber each other's notifications).
+        let scan_seq = ep.begin_scan();
         let count =
             ep.collect_ready_events_with_commit(cap, ready_buf.as_mut_slice(), |ready| {
                 write_epoll_events_to_user(events_ptr, ready)
@@ -341,7 +347,7 @@ fn epoll_wait_core(
         // Drain deferred work (TCP timers, deferred stdin wakes) before blocking.
         crate::reschedule_if_needed();
 
-        match ep.wait_for_events(wait_ns) {
+        match ep.wait_for_events(scan_seq, wait_ns) {
             net::WaitOutcome::Woken => continue,
             net::WaitOutcome::TimedOut => {
                 // Re-check once after timeout in case an event arrived right at expiry.
@@ -365,7 +371,7 @@ pub(super) fn sys_epoll_wait(
     maxevents: i32,
     timeout: i32,
 ) -> SyscallResult {
-    let ep = resolve_epoll_fd(epfd)?;
+    let ep = resolve_epoll_fd(epfd, cap::CapRights::READ)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     epoll_wait_core(pid, &ep, events, maxevents, timeout)
 }
@@ -379,7 +385,7 @@ pub(super) fn sys_epoll_pwait(
     sigmask_ptr: *const u64,
     sigsetsize: usize,
 ) -> SyscallResult {
-    let ep = resolve_epoll_fd(epfd)?;
+    let ep = resolve_epoll_fd(epfd, cap::CapRights::READ)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
     let new_mask = if !sigmask_ptr.is_null() {

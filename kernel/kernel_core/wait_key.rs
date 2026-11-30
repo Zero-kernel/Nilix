@@ -409,7 +409,7 @@ pub fn notify_wait_key(key: WaitKey) {
         return;
     }
 
-    const MAX_WAKE_BATCH: usize = 64;
+    const MAX_WAKE_BATCH: usize = crate::epoll::EPOLL_MAX_INSTANCES;
     let mut frontier = [key; MAX_WAKE_BATCH];
     let mut frontier_len = 1usize;
 
@@ -490,58 +490,21 @@ fn wake_poll_slots_for(key: WaitKey) {
     }
 }
 
-/// Non-blocking, IRQ-safe best-effort variant of [`notify_wait_key`] for
-/// deferred wake drains (e.g., `drain_deferred_stdin_wakes` called from
-/// `reschedule_if_needed`). Returns `false` if any hub lock was contended so
-/// the caller can re-arm its deferred flag instead of spinning in IRQ context.
-pub fn try_notify_wait_key(key: WaitKey) -> bool {
-    let _ = bump_wait_key_epoch_irq(key);
-
-    if ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0 {
-        let mut to_wake = [0usize; POLL_WAIT_POOL_SIZE];
-        let mut n = 0usize;
-        let ok = with_irq_disabled(|| {
-            let Some(meta) = POLL_SLOTS_META.try_lock() else {
-                return false;
-            };
-            for (idx, entry) in meta.iter().enumerate() {
-                if entry.matches(key) {
-                    to_wake[n] = idx;
-                    n += 1;
-                }
-            }
-            true
-        });
-        if !ok {
-            return false;
-        }
-        for &idx in &to_wake[..n] {
-            POLL_WAIT_QUEUES[idx].wake_all();
-        }
-    }
-
-    if ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) == 0 {
+#[inline]
+fn try_wake_poll_slots_for(key: WaitKey) -> bool {
+    if ACTIVE_POLL_WAITERS.load(Ordering::Acquire) == 0 {
         return true;
     }
-
-    const MAX_WAKE_BATCH: usize = 64;
-    let mut subs = [EpollSub {
-        epoll_id: 0,
-        exclusive: false,
-        ref_count: 0,
-    }; MAX_WAKE_BATCH];
-    let mut sub_len = 0usize;
-
+    let mut to_wake = [0usize; POLL_WAIT_POOL_SIZE];
+    let mut n = 0usize;
     let ok = with_irq_disabled(|| {
-        let Some(table) = EPOLL_SUBSCRIBERS.try_read() else {
+        let Some(meta) = POLL_SLOTS_META.try_lock() else {
             return false;
         };
-        if let Some(vec) = table.get(&key) {
-            for &s in vec.as_slice() {
-                if sub_len < MAX_WAKE_BATCH {
-                    subs[sub_len] = s;
-                    sub_len += 1;
-                }
+        for (idx, entry) in meta.iter().enumerate() {
+            if entry.matches(key) {
+                to_wake[n] = idx;
+                n += 1;
             }
         }
         true
@@ -549,17 +512,88 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
     if !ok {
         return false;
     }
+    for &idx in &to_wake[..n] {
+        POLL_WAIT_QUEUES[idx].wake_all();
+    }
+    true
+}
 
-    let mut exclusive_woken = false;
-    for &sub in &subs[..sub_len] {
-        if sub.exclusive && exclusive_woken {
-            continue;
+/// Non-blocking, IRQ-safe best-effort variant of [`notify_wait_key`] for
+/// deferred wake drains (e.g., `drain_deferred_stdin_wakes` called from
+/// `reschedule_if_needed`). Propagates wakes up to `EPOLL_MAX_WAKE_DEPTH`
+/// nested epoll layers and `poll(ep)` slots without spinning; returns `false`
+/// if any hub lock was contended so the caller can re-arm its deferred flag.
+pub fn try_notify_wait_key(key: WaitKey) -> bool {
+    let _ = bump_wait_key_epoch_irq(key);
+
+    if !try_wake_poll_slots_for(key) {
+        return false;
+    }
+
+    if ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+
+    const MAX_WAKE_BATCH: usize = crate::epoll::EPOLL_MAX_INSTANCES;
+    let mut frontier = [key; MAX_WAKE_BATCH];
+    let mut frontier_len = 1usize;
+
+    for _depth in 0..=EPOLL_MAX_WAKE_DEPTH {
+        if frontier_len == 0 {
+            break;
         }
-        let woke = crate::epoll::try_notify_epoll_instance(sub.epoll_id, sub.exclusive);
-        if sub.exclusive && woke {
-            exclusive_woken = true;
+        let mut next_frontier = [WaitKey::ConsoleOut; MAX_WAKE_BATCH];
+        let mut next_len = 0usize;
+
+        for &cur_key in &frontier[..frontier_len] {
+            let mut subs = [EpollSub {
+                epoll_id: 0,
+                exclusive: false,
+                ref_count: 0,
+            }; MAX_WAKE_BATCH];
+            let mut sub_len = 0usize;
+
+            let ok = with_irq_disabled(|| {
+                let Some(table) = EPOLL_SUBSCRIBERS.try_read() else {
+                    return false;
+                };
+                if let Some(vec) = table.get(&cur_key) {
+                    for &s in vec.as_slice() {
+                        if sub_len < MAX_WAKE_BATCH {
+                            subs[sub_len] = s;
+                            sub_len += 1;
+                        }
+                    }
+                }
+                true
+            });
+            if !ok {
+                return false;
+            }
+
+            let mut exclusive_woken = false;
+            for &sub in &subs[..sub_len] {
+                if sub.exclusive && exclusive_woken {
+                    continue;
+                }
+                let woke = crate::epoll::try_notify_epoll_instance(sub.epoll_id, sub.exclusive);
+                if sub.exclusive && woke {
+                    exclusive_woken = true;
+                }
+                let ep_key = WaitKey::Epoll(sub.epoll_id);
+                let _ = bump_wait_key_epoch_irq(ep_key);
+                if !try_wake_poll_slots_for(ep_key) {
+                    return false;
+                }
+                if next_len < MAX_WAKE_BATCH && !next_frontier[..next_len].contains(&ep_key) {
+                    next_frontier[next_len] = ep_key;
+                    next_len += 1;
+                }
+            }
         }
-        let _ = bump_wait_key_epoch_irq(WaitKey::Epoll(sub.epoll_id));
+
+        frontier[..next_len].copy_from_slice(&next_frontier[..next_len]);
+        frontier_len = next_len;
     }
     true
 }

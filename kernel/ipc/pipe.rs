@@ -1240,6 +1240,10 @@ impl Pipe {
         };
         if woke {
             self.notify_wait_key();
+            kernel_core::epoll::detach_watches_for_wait_key_end(
+                kernel_core::wait_key::WaitKey::Pipe(self.id),
+                false,
+            );
         }
     }
 
@@ -1268,6 +1272,10 @@ impl Pipe {
         };
         if woke {
             self.notify_wait_key();
+            kernel_core::epoll::detach_watches_for_wait_key_end(
+                kernel_core::wait_key::WaitKey::Pipe(self.id),
+                true,
+            );
         }
     }
 
