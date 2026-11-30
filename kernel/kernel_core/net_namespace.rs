@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 use cap::NamespaceId;
 use core::any::Any;
 use core::fmt;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock};
 
@@ -347,6 +347,21 @@ pub struct NetNamespace {
     /// `config_budget` interaction.
     net_config: Mutex<Option<net::NetConfigSnapshot>>,
 
+    /// N4.5: Per-namespace routing table (child namespaces only; root delegates
+    /// to `net::root_*` as single source of truth). Lazily populated on first
+    /// `set_net_config` / route mutation so `new_child` performs zero extra
+    /// infallible heap allocations (R186-3).
+    route_table: Mutex<Option<net::RouteTable>>,
+
+    /// N4.5: Per-namespace `eth0` interface flags (`IFF_*`) for child namespaces.
+    eth0_flags: AtomicU16,
+
+    /// N4.5: Per-namespace `eth0` MTU for child namespaces.
+    eth0_mtu: AtomicU32,
+
+    /// N4.5: Per-namespace `lo` MTU for child namespaces.
+    lo_mtu: AtomicU32,
+
     /// RF186-2: exact-lifetime charge for this namespace's Arc allocation.
     /// Root is constructed before runtime admission is published and stores
     /// `None`; every user-reachable child stores `Some`.
@@ -397,6 +412,12 @@ impl NetNamespace {
             // ns_net_config hook delegates ns 0 to the net crate's global
             // config (single authority, see the field doc).
             net_config: Mutex::new(None),
+            route_table: Mutex::new(None),
+            eth0_flags: AtomicU16::new(
+                net::IFF_UP | net::IFF_BROADCAST | net::IFF_RUNNING | net::IFF_MULTICAST,
+            ),
+            eth0_mtu: AtomicU32::new(net::DEFAULT_ETH_MTU),
+            lo_mtu: AtomicU32::new(net::DEFAULT_LO_MTU),
             _arc_heap_charge: None,
         }
     }
@@ -480,6 +501,12 @@ impl NetNamespace {
             // parent's IP/MAC is exactly the identity-borrowing class the
             // per-ns config exists to close.
             net_config: Mutex::new(None),
+            route_table: Mutex::new(None),
+            eth0_flags: AtomicU16::new(
+                net::IFF_UP | net::IFF_BROADCAST | net::IFF_RUNNING | net::IFF_MULTICAST,
+            ),
+            eth0_mtu: AtomicU32::new(net::DEFAULT_ETH_MTU),
+            lo_mtu: AtomicU32::new(net::DEFAULT_LO_MTU),
             _arc_heap_charge: Some(namespace_charge),
         };
 
@@ -733,6 +760,13 @@ impl NetNamespace {
         {
             *self.net_config.lock() = Some(cfg);
         }
+        {
+            let mut rt = self.route_table.lock();
+            match rt.as_mut() {
+                Some(table) => table.sync_connected_and_default(&cfg),
+                None => *rt = Some(net::RouteTable::default_for_config(&cfg)),
+            }
+        }
         // Reconfiguration flush (config mutex already released; see the
         // lock-context doc). Capacity and its budget charge are retained.
         // A bounded in-flight send from the OLD configuration generation
@@ -746,6 +780,190 @@ impl NetNamespace {
         let flushed = self.arp_cache.lock().clear_all();
         drop(flushed);
         Ok(())
+    }
+
+    /// N4.5: Read `eth0` interface flags (`IFF_*`) for this namespace.
+    pub fn eth0_flags(&self) -> u16 {
+        if self.level == 0 {
+            net::root_eth0_flags()
+        } else {
+            self.eth0_flags.load(Ordering::Acquire)
+        }
+    }
+
+    /// N4.5: Update `eth0` interface flags (`SIOCSIFFLAGS`) for this namespace.
+    pub fn set_eth0_flags(&self, requested: u16) -> u16 {
+        if self.level == 0 {
+            net::set_root_eth0_flags(requested)
+        } else {
+            let up = (requested & net::IFF_UP) != 0;
+            let mut normalized =
+                (requested & !net::IFF_RUNNING) | net::IFF_BROADCAST | net::IFF_MULTICAST;
+            if up {
+                normalized |= net::IFF_UP | net::IFF_RUNNING;
+            } else {
+                normalized &= !(net::IFF_UP | net::IFF_RUNNING);
+            }
+            self.eth0_flags.store(normalized, Ordering::Release);
+            normalized
+        }
+    }
+
+    /// N4.5: Check whether `eth0` is administratively UP in this namespace.
+    #[inline]
+    pub fn eth0_is_up(&self) -> bool {
+        (self.eth0_flags() & net::IFF_UP) != 0
+    }
+
+    /// N4.5: Get `eth0` MTU for this namespace.
+    pub fn eth0_mtu(&self) -> u32 {
+        if self.level == 0 {
+            net::root_eth0_mtu()
+        } else {
+            self.eth0_mtu.load(Ordering::Acquire)
+        }
+    }
+
+    /// N4.5: Set `eth0` MTU (`MIN_ETH_MTU..=MAX_ETH_MTU`) for this namespace.
+    pub fn set_eth0_mtu(&self, mtu: u32) -> Result<(), net::RouteError> {
+        if self.level == 0 {
+            net::set_root_eth0_mtu(mtu)
+        } else if !(net::MIN_ETH_MTU..=net::MAX_ETH_MTU).contains(&mtu) {
+            Err(net::RouteError::InvalidAddress)
+        } else {
+            self.eth0_mtu.store(mtu, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    /// N4.5: Get `lo` MTU for this namespace.
+    pub fn lo_mtu(&self) -> u32 {
+        if self.level == 0 {
+            net::root_lo_mtu()
+        } else {
+            self.lo_mtu.load(Ordering::Acquire)
+        }
+    }
+
+    /// N4.5: Set `lo` MTU (`MIN_LO_MTU..=MAX_LO_MTU`) for this namespace.
+    pub fn set_lo_mtu(&self, mtu: u32) -> Result<(), net::RouteError> {
+        if self.level == 0 {
+            net::set_root_lo_mtu(mtu)
+        } else if !(net::MIN_LO_MTU..=net::MAX_LO_MTU).contains(&mtu) {
+            Err(net::RouteError::InvalidAddress)
+        } else {
+            self.lo_mtu.store(mtu, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    /// N4.5: Update `eth0` IPv4 address (`SIOCSIFADDR`) in this namespace.
+    pub fn set_eth0_ipv4(&self, ip: net::Ipv4Addr) -> Result<(), net::RouteError> {
+        if self.level == 0 {
+            return net::set_root_ipv4(ip);
+        }
+        if !is_configurable_host_ip(ip) {
+            return Err(net::RouteError::InvalidAddress);
+        }
+        let updated = {
+            let mut cfg_guard = self.net_config.lock();
+            let Some(ref mut cfg) = *cfg_guard else {
+                return Err(net::RouteError::NotFound);
+            };
+            cfg.our_ip = ip;
+            *cfg
+        };
+        let mut rt = self.route_table.lock();
+        match rt.as_mut() {
+            Some(table) => table.sync_connected_and_default(&updated),
+            None => *rt = Some(net::RouteTable::default_for_config(&updated)),
+        }
+        Ok(())
+    }
+
+    /// N4.5: Update `eth0` IPv4 netmask prefix length (`SIOCSIFNETMASK`) in this namespace.
+    pub fn set_eth0_prefix_len(&self, prefix_len: u8) -> Result<(), net::RouteError> {
+        if self.level == 0 {
+            return net::set_root_prefix_len(prefix_len);
+        }
+        if prefix_len == 0 || prefix_len > 32 {
+            return Err(net::RouteError::InvalidPrefix);
+        }
+        let updated = {
+            let mut cfg_guard = self.net_config.lock();
+            let Some(ref mut cfg) = *cfg_guard else {
+                return Err(net::RouteError::NotFound);
+            };
+            cfg.subnet_prefix_len = prefix_len;
+            *cfg
+        };
+        let mut rt = self.route_table.lock();
+        match rt.as_mut() {
+            Some(table) => table.sync_connected_and_default(&updated),
+            None => *rt = Some(net::RouteTable::default_for_config(&updated)),
+        }
+        Ok(())
+    }
+
+    /// N4.5: Add an IPv4 route to this namespace's routing table.
+    pub fn add_v4_route(&self, entry: net::Ipv4RouteEntry) -> Result<(), net::RouteError> {
+        if self.level == 0 {
+            return net::root_add_v4_route(entry);
+        }
+        let mut rt = self.route_table.lock();
+        let table = rt.get_or_insert_with(net::RouteTable::new_loopback_only);
+        table.add_v4(entry)
+    }
+
+    /// N4.5: Delete an IPv4 route from this namespace's routing table.
+    pub fn del_v4_route(
+        &self,
+        dst: net::Ipv4Addr,
+        prefix_len: u8,
+        gateway: Option<net::Ipv4Addr>,
+    ) -> Result<(), net::RouteError> {
+        if self.level == 0 {
+            return net::root_del_v4_route(dst, prefix_len, gateway);
+        }
+        let mut rt = self.route_table.lock();
+        let Some(table) = rt.as_mut() else {
+            return Err(net::RouteError::NotFound);
+        };
+        table.del_v4(dst, prefix_len, gateway)
+    }
+
+    /// N4.5: Longest-prefix-match IPv4 route lookup in this namespace.
+    pub fn lookup_v4_route(
+        &self,
+        dst: net::Ipv4Addr,
+        our_ip: Option<net::Ipv4Addr>,
+    ) -> net::RouteLookupV4 {
+        if self.level == 0 {
+            return net::root_lookup_v4_route(dst).unwrap_or(net::RouteLookupV4::Unreachable);
+        }
+        let rt = self.route_table.lock();
+        match rt.as_ref() {
+            Some(table) => table.lookup_v4(dst, our_ip),
+            None => {
+                if dst.is_loopback() || our_ip == Some(dst) {
+                    net::RouteLookupV4::Local
+                } else {
+                    net::RouteLookupV4::Unreachable
+                }
+            }
+        }
+    }
+
+    /// N4.5: List all IPv4 routes in this namespace.
+    pub fn list_v4_routes(&self) -> Vec<net::Ipv4RouteEntry> {
+        if self.level == 0 {
+            return net::root_list_v4_routes();
+        }
+        let rt = self.route_table.lock();
+        match rt.as_ref() {
+            Some(table) => table.routes_v4().to_vec(),
+            None => net::RouteTable::new_loopback_only().routes_v4().to_vec(),
+        }
     }
 }
 

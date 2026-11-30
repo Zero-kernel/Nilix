@@ -167,6 +167,7 @@ N4.1 AF_UNIX (stream/dgram/seqpacket, pathname & abstract), socketpair, SO_PEERC
 N4.2 unified wait-key, epoll* (LT/ET/ONESHOT/RDHUP/EXCLUSIVE/nested), and event-driven poll/select
 N4.3 eventfd/eventfd2, timerfd_*, and signalfd/signalfd4 with unified WaitKey + epoll/poll
 N4.4 memfd_create+seals, membarrier, rseq, and clone3
+N4.5 interface config ioctls, route table, higher net budgets, and AF_INET6/dual-stack
 LEGS
 
 # 3. No leg reported a failure, and the suite ran to completion.

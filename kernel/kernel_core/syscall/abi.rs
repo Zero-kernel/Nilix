@@ -282,6 +282,7 @@ pub(super) const SCM_CREDENTIALS: i32 = 2;
 pub(super) const IPPROTO_IP: i32 = 0;
 pub(super) const SOL_SOCKET: i32 = 1;
 pub(super) const IPPROTO_TCP: i32 = 6;
+pub(super) const IPPROTO_IPV6: i32 = 41;
 
 /// SOL_SOCKET option names (Linux x86_64 ABI)
 pub(super) const SO_REUSEADDR: i32 = 2;
@@ -301,6 +302,31 @@ pub(super) const TCP_NODELAY: i32 = 1;
 
 /// IPPROTO_IP option names (Linux x86_64 ABI)
 pub(super) const IP_TTL: i32 = 2;
+
+/// IPPROTO_IPV6 option names (Linux x86_64 ABI, N4.5)
+pub(super) const IPV6_UNICAST_HOPS: i32 = 16;
+pub(super) const IPV6_V6ONLY: i32 = 26;
+pub(super) const IPV6_RECVPKTINFO: i32 = 49;
+pub(super) const IPV6_TCLASS: i32 = 67;
+
+/// Socket/interface/route ioctl commands (Linux x86_64 ABI, N4.5)
+pub(super) const SIOCADDRT: u64 = 0x890b;
+pub(super) const SIOCDELRT: u64 = 0x890c;
+pub(super) const SIOCGIFNAME: u64 = 0x8910;
+pub(super) const SIOCGIFCONF: u64 = 0x8912;
+pub(super) const SIOCGIFFLAGS: u64 = 0x8913;
+pub(super) const SIOCSIFFLAGS: u64 = 0x8914;
+pub(super) const SIOCGIFADDR: u64 = 0x8915;
+pub(super) const SIOCSIFADDR: u64 = 0x8916;
+pub(super) const SIOCGIFBRDADDR: u64 = 0x8919;
+pub(super) const SIOCGIFNETMASK: u64 = 0x891b;
+pub(super) const SIOCSIFNETMASK: u64 = 0x891c;
+pub(super) const SIOCGIFMTU: u64 = 0x8921;
+pub(super) const SIOCSIFMTU: u64 = 0x8922;
+pub(super) const SIOCGIFHWADDR: u64 = 0x8927;
+pub(super) const SIOCGIFINDEX: u64 = 0x8933;
+pub(super) const ARPHRD_ETHER: u16 = 1;
+pub(super) const ARPHRD_LOOPBACK: u16 = 772;
 
 /// Maximum UDP payload size
 pub(super) const UDP_MAX_PAYLOAD: usize = 65507;
@@ -398,6 +424,127 @@ pub fn run_linux_wire_abi_self_test() {
     assert_eq!(core::mem::align_of::<SockAddrIn>(), 4);
     assert_eq!(LINUX_DIRENT64_NAME_OFFSET, 19);
 }
+
+/// struct sockaddr_in6 (Linux x86_64 ABI, 28 bytes, N4.5)
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SockAddrIn6 {
+    /// Address family (`AF_INET6 = 10`)
+    pub(super) sin6_family: u16,
+    /// Port number (network byte order)
+    pub(super) sin6_port: u16,
+    /// IPv6 flow information (network byte order)
+    pub(super) sin6_flowinfo: u32,
+    /// IPv6 address (16 bytes, network byte order)
+    pub(super) sin6_addr: [u8; 16],
+    /// Scope ID (interface index for link-local)
+    pub(super) sin6_scope_id: u32,
+}
+
+const _: [(); 28] = [(); core::mem::size_of::<SockAddrIn6>()];
+const _: [(); 4] = [(); core::mem::align_of::<SockAddrIn6>()];
+const _: [(); 0] = [(); core::mem::offset_of!(SockAddrIn6, sin6_family)];
+const _: [(); 2] = [(); core::mem::offset_of!(SockAddrIn6, sin6_port)];
+const _: [(); 4] = [(); core::mem::offset_of!(SockAddrIn6, sin6_flowinfo)];
+const _: [(); 8] = [(); core::mem::offset_of!(SockAddrIn6, sin6_addr)];
+const _: [(); 24] = [(); core::mem::offset_of!(SockAddrIn6, sin6_scope_id)];
+
+impl SockAddrIn6 {
+    pub(super) fn from_addr(ip6: [u8; 16], port: u16, scope_id: u32) -> Self {
+        Self {
+            sin6_family: AF_INET6 as u16,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: ip6,
+            sin6_scope_id: scope_id,
+        }
+    }
+
+    #[inline]
+    pub(super) fn port(&self) -> u16 {
+        u16::from_be(self.sin6_port)
+    }
+}
+
+/// struct ifreq (Linux x86_64 ABI, 40 bytes, N4.5)
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct IfReq {
+    /// Null-terminated interface name (`IFNAMSIZ = 16`)
+    pub(super) ifr_name: [u8; 16],
+    /// Union payload (`ifr_addr`/`ifr_flags`/`ifr_mtu`/`ifr_ifindex`/`ifr_hwaddr`, 24 bytes)
+    pub(super) ifr_data: [u8; 24],
+}
+
+const _: [(); 40] = [(); core::mem::size_of::<IfReq>()];
+const _: [(); 8] = [(); core::mem::align_of::<IfReq>()];
+const _: [(); 0] = [(); core::mem::offset_of!(IfReq, ifr_name)];
+const _: [(); 16] = [(); core::mem::offset_of!(IfReq, ifr_data)];
+
+impl Default for IfReq {
+    fn default() -> Self {
+        Self {
+            ifr_name: [0; 16],
+            ifr_data: [0; 24],
+        }
+    }
+}
+
+/// struct ifconf (Linux x86_64 ABI, 16 bytes, N4.5)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct IfConf {
+    /// Buffer byte length (in/out)
+    pub(super) ifc_len: i32,
+    pub(super) _pad: u32,
+    /// User buffer pointer (`struct ifreq *`)
+    pub(super) ifc_buf: u64,
+}
+
+const _: [(); 16] = [(); core::mem::size_of::<IfConf>()];
+const _: [(); 8] = [(); core::mem::align_of::<IfConf>()];
+const _: [(); 0] = [(); core::mem::offset_of!(IfConf, ifc_len)];
+const _: [(); 8] = [(); core::mem::offset_of!(IfConf, ifc_buf)];
+
+/// struct rtentry (Linux x86_64 ABI, 120 bytes, N4.5 `SIOCADDRT`/`SIOCDELRT`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RtEntry {
+    pub(super) rt_pad1: u64,
+    pub(super) rt_dst: [u8; 16],
+    pub(super) rt_gateway: [u8; 16],
+    pub(super) rt_genmask: [u8; 16],
+    pub(super) rt_flags: u16,
+    pub(super) rt_pad2: i16,
+    pub(super) _pad2_align: u32,
+    pub(super) rt_pad3: u64,
+    pub(super) rt_tos: u8,
+    pub(super) rt_class: u8,
+    pub(super) rt_pad4: [u8; 6],
+    pub(super) rt_metric: i16,
+    pub(super) _pad_dev: [u8; 6],
+    pub(super) rt_dev: u64,
+    pub(super) rt_mtu: u64,
+    pub(super) rt_window: u64,
+    pub(super) rt_irtt: u16,
+    pub(super) _pad_tail: [u8; 6],
+}
+
+const _: [(); 120] = [(); core::mem::size_of::<RtEntry>()];
+const _: [(); 8] = [(); core::mem::align_of::<RtEntry>()];
+const _: [(); 0] = [(); core::mem::offset_of!(RtEntry, rt_pad1)];
+const _: [(); 8] = [(); core::mem::offset_of!(RtEntry, rt_dst)];
+const _: [(); 24] = [(); core::mem::offset_of!(RtEntry, rt_gateway)];
+const _: [(); 40] = [(); core::mem::offset_of!(RtEntry, rt_genmask)];
+const _: [(); 56] = [(); core::mem::offset_of!(RtEntry, rt_flags)];
+const _: [(); 64] = [(); core::mem::offset_of!(RtEntry, rt_pad3)];
+const _: [(); 72] = [(); core::mem::offset_of!(RtEntry, rt_tos)];
+const _: [(); 73] = [(); core::mem::offset_of!(RtEntry, rt_class)];
+const _: [(); 80] = [(); core::mem::offset_of!(RtEntry, rt_metric)];
+const _: [(); 88] = [(); core::mem::offset_of!(RtEntry, rt_dev)];
+const _: [(); 96] = [(); core::mem::offset_of!(RtEntry, rt_mtu)];
+const _: [(); 104] = [(); core::mem::offset_of!(RtEntry, rt_window)];
+const _: [(); 112] = [(); core::mem::offset_of!(RtEntry, rt_irtt)];
 
 /// struct sockaddr_un (Linux x86_64 ABI, 110 bytes, N4.1)
 #[repr(C)]
@@ -507,10 +654,11 @@ const _: [(); 44] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_int)];
 const _: [(); 48] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_ptr)];
 const _: [(); 80] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_addr_lsb)];
 
-/// AF_UNSPEC / AF_UNIX / AF_INET constants (Linux x86_64 ABI)
+/// AF_UNSPEC / AF_UNIX / AF_INET / AF_INET6 constants (Linux x86_64 ABI)
 pub(super) const AF_UNSPEC: u32 = 0;
 pub(super) const AF_UNIX: u32 = 1;
 pub(super) const AF_INET: u32 = 2;
+pub(super) const AF_INET6: u32 = 10;
 
 /// Socket file descriptor wrapper for fd_table.
 ///

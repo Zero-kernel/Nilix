@@ -1796,6 +1796,11 @@ pub(super) fn sys_close(fd: i32, entry_proc: Option<&ProcessArc>) -> SyscallResu
 /// # Returns
 /// 当前始终返回 ENOTTY（不是终端设备）
 pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
+    // N4.5: Dispatch socket interface-config and route-table SIOC* ioctls first.
+    if let Some(res) = super::net_ioctl::try_socket_ioctl(fd, cmd, arg) {
+        return res;
+    }
+
     let console = lookup_tty_ioctl_target(fd)?;
 
     // M0-6 SLICE 5+: Basic termios support for stdin/stdout/stderr

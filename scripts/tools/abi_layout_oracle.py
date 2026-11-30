@@ -574,6 +574,56 @@ STRUCT_REFS = {
                   ("st_blksize", 56), ("st_blocks", 64), ("st_atim", 72),
                   ("st_mtim", 88), ("st_ctim", 104)],
     ),
+    "SockAddrIn6": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/in6.h struct sockaddr_in6 (x86-64, 28B, align 4, N4.5)",
+        fields=[
+            ("sin6_family", 0, 2), ("sin6_port", 2, 2), ("sin6_flowinfo", 4, 4),
+            ("sin6_addr", 8, 16), ("sin6_scope_id", 24, 4),
+        ],
+        size=28,
+        c_type="struct sockaddr_in6", c_include="netinet/in.h",
+        c_fields=[
+            ("sin6_family", 0), ("sin6_port", 2), ("sin6_flowinfo", 4),
+            ("sin6_addr", 8), ("sin6_scope_id", 24),
+        ],
+    ),
+    "IfReq": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/if.h struct ifreq (x86-64, 40B, align 8, N4.5)",
+        fields=[("ifr_name", 0, 16), ("ifr_data", 16, 24)],
+        size=40,
+        c_type="struct ifreq", c_include="net/if.h",
+        c_fields=[("ifr_ifrn", 0), ("ifr_ifru", 16)],
+    ),
+    "IfConf": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/if.h struct ifconf (x86-64, 16B, align 8, N4.5)",
+        fields=[("ifc_len", 0, 4), ("_pad", 4, 4), ("ifc_buf", 8, 8)],
+        size=16,
+        c_type="struct ifconf", c_include="net/if.h",
+        c_fields=[("ifc_len", 0), ("ifc_ifcu", 8)],
+    ),
+    "RtEntry": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/route.h struct rtentry (x86-64, 120B, align 8, N4.5)",
+        fields=[
+            ("rt_pad1", 0, 8), ("rt_dst", 8, 16), ("rt_gateway", 24, 16),
+            ("rt_genmask", 40, 16), ("rt_flags", 56, 2), ("rt_pad2", 58, 2),
+            ("_pad2_align", 60, 4), ("rt_pad3", 64, 8), ("rt_tos", 72, 1),
+            ("rt_class", 73, 1), ("rt_pad4", 74, 6), ("rt_metric", 80, 2),
+            ("_pad_dev", 82, 6), ("rt_dev", 88, 8), ("rt_mtu", 96, 8),
+            ("rt_window", 104, 8), ("rt_irtt", 112, 2), ("_pad_tail", 114, 6),
+        ],
+        size=120,
+        c_type="struct rtentry", c_include="net/route.h",
+        c_fields=[
+            ("rt_pad1", 0), ("rt_dst", 8), ("rt_gateway", 24), ("rt_genmask", 40),
+            ("rt_flags", 56), ("rt_pad2", 58), ("rt_pad3", 64), ("rt_tos", 72),
+            ("rt_class", 73), ("rt_metric", 80), ("rt_dev", 88), ("rt_mtu", 96),
+            ("rt_window", 104), ("rt_irtt", 112),
+        ],
+    ),
     "UtsName": dict(
         # D2-ABI-STAT-LAYOUT LOW leg RESOLVED (2026-07-24): domainname added ->
         # full Linux new_utsname (6 x [u8;65] = 390B).
@@ -709,6 +759,8 @@ def emit_c(reference):
     lines.append("#include <sys/epoll.h>")
     lines.append("#include <sys/signalfd.h>")
     lines.append("#include <sys/un.h>")
+    lines.append("#include <net/if.h>")
+    lines.append("#include <net/route.h>")
     lines.append("#include <dirent.h>")
     lines.append("#include <sys/stat.h>")
     lines.append("#include <sys/utsname.h>")

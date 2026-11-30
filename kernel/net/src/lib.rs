@@ -92,7 +92,9 @@ pub mod firewall;
 pub mod fragment;
 pub mod icmp;
 pub mod ipv4;
+pub mod ipv6;
 mod pci;
+pub mod route;
 pub mod socket;
 pub mod stack;
 pub mod tcp;
@@ -113,7 +115,7 @@ pub use device::{
 };
 pub use ethernet::{
     build_ethernet_frame, parse_ethernet, try_build_ethernet_frame_from_parts, EthAddr, EthError,
-    EthHeader, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    EthHeader, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
 };
 pub use firewall::{
     firewall_default_rules, firewall_remove_ns, firewall_table, firewall_table_for_ns, log_match,
@@ -134,6 +136,22 @@ pub use ipv4::{
     build_ipv4_header, compute_checksum, parse_ipv4, parse_ipv4_loopback, try_build_ipv4_header,
     Ipv4Addr, Ipv4Error, Ipv4Header, Ipv4Proto,
 };
+pub use ipv6::{
+    build_icmpv6_echo_reply, build_ipv6_header, build_ndp_neighbor_advertisement,
+    build_ndp_neighbor_solicitation, compute_ipv6_upper_checksum, parse_icmpv6, parse_ipv6,
+    parse_ndp_neighbor_solicitation, Icmpv6Header, Ipv6Addr, Ipv6Error, Ipv6Header,
+    DEFAULT_IPV6_HOP_LIMIT, ICMPV6_TYPE_DEST_UNREACHABLE, ICMPV6_TYPE_ECHO_REPLY,
+    ICMPV6_TYPE_ECHO_REQUEST, ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT,
+    ICMPV6_TYPE_NEIGHBOR_SOLICITATION, IPV6_HEADER_LEN, IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP,
+    IPV6_NEXT_UDP,
+};
+pub use route::{
+    mask_v4_prefix, netmask_from_prefix_len, prefix_len_from_netmask, Ipv4RouteEntry,
+    Ipv6RouteEntry, RouteError, RouteLookupV4, RouteLookupV6, RouteTable, DEFAULT_ETH_MTU,
+    DEFAULT_LO_MTU, IFF_BROADCAST, IFF_LOOPBACK, IFF_MULTICAST, IFF_RUNNING, IFF_UP, IFINDEX_ETH0,
+    IFINDEX_LO, MAX_ETH_MTU, MAX_LO_MTU, MAX_ROUTES_V4, MAX_ROUTES_V6, MIN_ETH_MTU, MIN_LO_MTU,
+    RTF_GATEWAY, RTF_HOST, RTF_UP,
+};
 pub use socket::{
     register_cgroup_port_hooks, register_netns_device_hooks, register_socket_wait_hooks,
     socket_table, BindCharge, CgroupPortHooks, NetNsDeviceHooks, PendingDatagram,
@@ -143,14 +161,17 @@ pub use socket::{
     WaitQueueArc, DEFAULT_IP_TTL, SOCK_BUF_DEFAULT, SOCK_BUF_MAX, SOCK_BUF_MIN,
 };
 pub use stack::{
-    drain_parked_ready, handle_timer_tick, network_config, next_hop, prepare_arp_probe,
-    process_frame, quiesce_rx_ingress_background, resolve_dst_mac, rx_ingress_counters,
-    rx_ingress_net_stats, rx_ingress_poll, rx_ingress_poll_filtered, rx_ingress_poll_throttled,
-    rx_ingress_pool_stats, select_source_ip, transmit_prepared_reply, transmit_tcp_connect,
-    transmit_tcp_connect_opts, transmit_tcp_segment, transmit_tcp_segment_opts,
-    transmit_udp_datagram, transmit_udp_datagram_opts, tx_net_config, DropReason,
-    NetConfigSnapshot, NetStats, NextHop, PreparedReply, PreparedReplyTxError, ProcessResult,
-    RxIngressCounters, RxIngressQuiesceGuard, RxPoolStats, RX_BUF_POOL_SIZE,
+    deliver_loopback_v6_chain, drain_parked_ready, handle_timer_tick, network_config, next_hop,
+    prepare_arp_probe, process_frame, quiesce_rx_ingress_background, resolve_dst_mac,
+    root_add_v4_route, root_add_v6_route, root_del_v4_route, root_del_v6_route, root_eth0_flags,
+    root_eth0_mtu, root_list_v4_routes, root_list_v6_routes, root_lo_mtu, root_lookup_v4_route,
+    root_lookup_v6_route, rx_ingress_counters, rx_ingress_net_stats, rx_ingress_poll,
+    rx_ingress_poll_filtered, rx_ingress_poll_throttled, rx_ingress_pool_stats, select_source_ip,
+    set_root_eth0_flags, set_root_eth0_mtu, set_root_ipv4, set_root_lo_mtu, set_root_prefix_len,
+    transmit_prepared_reply, transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_segment,
+    transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_opts, tx_net_config,
+    DropReason, NetConfigSnapshot, NetStats, NextHop, PreparedReply, PreparedReplyTxError,
+    ProcessResult, RxIngressCounters, RxIngressQuiesceGuard, RxPoolStats, RX_BUF_POOL_SIZE,
     RX_DEVICE_OUTSTANDING_CAP, RX_INGRESS_POLL_BUDGET,
 };
 pub use tcp::{

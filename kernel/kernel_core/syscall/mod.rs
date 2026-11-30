@@ -63,6 +63,7 @@ mod futex;
 mod helpers;
 mod memory;
 mod modern;
+mod net_ioctl;
 mod ns;
 mod poll;
 mod proc;

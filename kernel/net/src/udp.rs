@@ -32,6 +32,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::admitted::WirePacket;
 use crate::ipv4::Ipv4Addr;
+use crate::ipv6::{compute_ipv6_upper_checksum, Ipv6Addr, IPV6_NEXT_UDP};
 
 // ============================================================================
 // UDP Constants
@@ -355,6 +356,50 @@ pub fn verify_udp_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp_segment: &[u8
     // The checksum algorithm: if correct, sum of all including checksum = 0xFFFF
     // After complement: !0xFFFF = 0
     result == 0
+}
+
+/// N4.5: Compute UDP checksum over an IPv6 pseudo-header (RFC 8200 §8.1).
+pub fn compute_udp_checksum_v6(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, udp_segment: &[u8]) -> u16 {
+    compute_ipv6_upper_checksum(src_ip, dst_ip, IPV6_NEXT_UDP, udp_segment)
+}
+
+/// N4.5: Verify UDP checksum over IPv6. Rejects zero checksum per RFC 8200 §8.1.
+pub fn verify_udp_checksum_v6(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, udp_segment: &[u8]) -> bool {
+    if udp_segment.len() < UDP_HEADER_LEN {
+        return false;
+    }
+    let raw_cksum = u16::from_be_bytes([udp_segment[6], udp_segment[7]]);
+    if raw_cksum == 0 {
+        return false;
+    }
+    compute_udp_checksum_v6(src_ip, dst_ip, udp_segment) == 0
+}
+
+/// N4.5: Build an IPv6 UDP datagram with mandatory RFC 8200 §8.1 checksum.
+pub fn build_udp_datagram_v6(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Result<WirePacket, UdpError> {
+    const UDP6_MAX_PAYLOAD: usize = (u16::MAX as usize) - UDP_HEADER_LEN;
+    if payload.len() > UDP6_MAX_PAYLOAD {
+        return Err(UdpError::PayloadTooLarge);
+    }
+    let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
+    let mut pkt =
+        WirePacket::try_zeroed(udp_len as usize).map_err(|_| UdpError::PayloadTooLarge)?;
+    let out = pkt.as_mut_slice();
+    out[0..2].copy_from_slice(&src_port.to_be_bytes());
+    out[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    out[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    out[6..8].copy_from_slice(&[0, 0]);
+    out[UDP_HEADER_LEN..].copy_from_slice(payload);
+    let raw = compute_udp_checksum_v6(src_ip, dst_ip, out);
+    let encoded = if raw == 0 { 0xFFFF } else { raw };
+    out[6..8].copy_from_slice(&encoded.to_be_bytes());
+    Ok(pkt)
 }
 
 // ============================================================================

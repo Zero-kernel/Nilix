@@ -240,11 +240,11 @@ pub const TCP_FIN_TIMEOUT_MS: u64 = TCP_INITIAL_RTO_MS;
 /// Maximum FIN retransmission attempts before giving up
 pub const TCP_MAX_FIN_RETRIES: u8 = 5;
 
-/// Maximum SYN backlog per listening socket
-pub const TCP_MAX_SYN_BACKLOG: usize = 128;
+/// Maximum SYN backlog per listening socket (N4.5: raised 128 -> 512 for nginx/redis)
+pub const TCP_MAX_SYN_BACKLOG: usize = 512;
 
-/// Maximum pending connections per listening socket
-pub const TCP_MAX_ACCEPT_BACKLOG: usize = 128;
+/// Maximum pending connections per listening socket (N4.5: raised 128 -> 512 for nginx/redis)
+pub const TCP_MAX_ACCEPT_BACKLOG: usize = 512;
 
 /// R50-5 FIX: Maximum active TCP connections (all states) to prevent resource exhaustion
 pub const TCP_MAX_ACTIVE_CONNECTIONS: usize = 4096;
@@ -2641,6 +2641,63 @@ pub fn try_compute_tcp_checksum(
 /// true if checksum is valid
 pub fn verify_tcp_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, tcp_data: &[u8]) -> bool {
     matches!(try_compute_tcp_checksum(src_ip, dst_ip, tcp_data), Ok(0))
+}
+
+/// N4.5: Compute TCP checksum over an IPv6 pseudo-header (RFC 8200 §8.1).
+pub fn compute_tcp_checksum_v6(
+    src_ip: crate::ipv6::Ipv6Addr,
+    dst_ip: crate::ipv6::Ipv6Addr,
+    tcp_data: &[u8],
+) -> u16 {
+    crate::ipv6::compute_ipv6_upper_checksum(src_ip, dst_ip, crate::ipv6::IPV6_NEXT_TCP, tcp_data)
+}
+
+/// N4.5: Verify TCP checksum over IPv6.
+pub fn verify_tcp_checksum_v6(
+    src_ip: crate::ipv6::Ipv6Addr,
+    dst_ip: crate::ipv6::Ipv6Addr,
+    tcp_data: &[u8],
+) -> bool {
+    tcp_data.len() >= TCP_HEADER_MIN_LEN && compute_tcp_checksum_v6(src_ip, dst_ip, tcp_data) == 0
+}
+
+/// N4.5: Build a TCP segment with RFC 8200 §8.1 IPv6 pseudo-header checksum.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tcp_segment_v6(
+    src_ip: crate::ipv6::Ipv6Addr,
+    dst_ip: crate::ipv6::Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> Result<crate::admitted::WirePacket, TcpError> {
+    let total_len = TCP_HEADER_MIN_LEN
+        .checked_add(payload.len())
+        .ok_or(TcpError::SegmentTooLong)?;
+    if total_len > u16::MAX as usize {
+        return Err(TcpError::SegmentTooLong);
+    }
+    let mut pkt =
+        crate::admitted::WirePacket::try_zeroed(total_len).map_err(|_| TcpError::SegmentTooLong)?;
+    let out = pkt.as_mut_slice();
+    out[0..2].copy_from_slice(&src_port.to_be_bytes());
+    out[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    out[4..8].copy_from_slice(&seq_num.to_be_bytes());
+    out[8..12].copy_from_slice(&ack_num.to_be_bytes());
+    out[12] = ((TCP_HEADER_MIN_LEN / 4) as u8) << 4;
+    out[13] = flags;
+    out[14..16].copy_from_slice(&window.to_be_bytes());
+    out[16..18].copy_from_slice(&[0, 0]);
+    out[18..20].copy_from_slice(&[0, 0]);
+    if !payload.is_empty() {
+        out[TCP_HEADER_MIN_LEN..].copy_from_slice(payload);
+    }
+    let cksum = compute_tcp_checksum_v6(src_ip, dst_ip, out);
+    out[16..18].copy_from_slice(&cksum.to_be_bytes());
+    Ok(pkt)
 }
 
 /// R180-20 byte-level checksum oracle used by the kernel integration suite.

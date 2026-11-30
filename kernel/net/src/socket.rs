@@ -67,15 +67,15 @@ use crate::stack::transmit_tcp_segment;
 use crate::tcp::{
     build_tcp_segment, build_tcp_segment_with_options, calc_wscale, decode_window, encode_window,
     generate_isn, generate_syn_cookie_isn, handle_ack, handle_retransmission_timeout, initial_cwnd,
-    seq_ge, seq_gt, seq_in_window, syn_cookie_select_mss, try_build_tcp_segment_admitted,
+    seq_ge, seq_gt, seq_in_window, seq_le, syn_cookie_select_mss, try_build_tcp_segment_admitted,
     try_build_tcp_segment_with_options, update_congestion_control, validate_syn_cookie,
     CongestionAction, PendingHandshakeCommit, SackBlock, TcpConnKey, TcpControlBlock, TcpHeader,
     TcpOptionKind, TcpOptions, TcpSegment, TcpState, TCP_DEFAULT_WINDOW, TCP_ETHERNET_MSS,
     TCP_FIN_TIMEOUT_MS, TCP_FIN_WAIT_2_TIMEOUT_MS, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH,
     TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MAX_ACCEPT_BACKLOG, TCP_MAX_ACTIVE_CONNECTIONS,
-    TCP_MAX_FIN_RETRIES, TCP_MAX_RETRIES, TCP_MAX_RTO_MS, TCP_MAX_SEND_BUFFER_BYTES,
-    TCP_MAX_SEND_SIZE, TCP_MAX_SYN_BACKLOG, TCP_MAX_WINDOW_SCALE, TCP_PROTO, TCP_SYN_TIMEOUT_MS,
-    TCP_TIME_WAIT_MS,
+    TCP_MAX_FIN_RETRIES, TCP_MAX_RECV_BUFFER_BYTES, TCP_MAX_RETRIES, TCP_MAX_RTO_MS,
+    TCP_MAX_SEND_BUFFER_BYTES, TCP_MAX_SEND_SIZE, TCP_MAX_SYN_BACKLOG, TCP_MAX_WINDOW_SCALE,
+    TCP_PROTO, TCP_SYN_TIMEOUT_MS, TCP_TIME_WAIT_MS,
 };
 use crate::udp::{
     build_udp_datagram, UdpError, EPHEMERAL_PORT_END, EPHEMERAL_PORT_START, UDP_PROTO,
@@ -494,6 +494,21 @@ pub trait NetNsDeviceHooks: Send + Sync {
     /// gate downstream still denies egress for a namespace that owns no
     /// device.
     fn ns_net_config(&self, ns_id: u64) -> Option<crate::stack::NetConfigSnapshot>;
+
+    /// N4.5: Look up an IPv4 route in namespace `ns_id`'s routing table.
+    fn ns_route_lookup_v4(
+        &self,
+        _ns_id: u64,
+        _dst: Ipv4Addr,
+        _our_ip: Option<Ipv4Addr>,
+    ) -> Option<crate::route::RouteLookupV4> {
+        None
+    }
+
+    /// N4.5: Return whether `eth0` in namespace `ns_id` is administratively UP (`IFF_UP`).
+    fn ns_eth0_is_up(&self, _ns_id: u64) -> bool {
+        true
+    }
 }
 
 static NETNS_DEVICE_HOOKS: spin::Once<&'static dyn NetNsDeviceHooks> = spin::Once::new();
@@ -520,6 +535,25 @@ pub fn netns_owns_device(ns_id: u64, device_index: u32) -> bool {
     match netns_device_hooks() {
         Some(hooks) => hooks.ns_owns_device(ns_id, device_index),
         None => ns_id == 0,
+    }
+}
+
+/// N4.5: Look up an IPv4 route in namespace `ns_id`'s per-namespace routing table.
+#[inline]
+pub fn netns_route_lookup_v4(
+    ns_id: u64,
+    dst: Ipv4Addr,
+    our_ip: Option<Ipv4Addr>,
+) -> Option<crate::route::RouteLookupV4> {
+    netns_device_hooks().and_then(|hooks| hooks.ns_route_lookup_v4(ns_id, dst, our_ip))
+}
+
+/// N4.5: Query whether `eth0` in namespace `ns_id` is administratively UP (`IFF_UP`).
+#[inline]
+pub fn netns_eth0_is_up(ns_id: u64) -> bool {
+    match netns_device_hooks() {
+        Some(hooks) => hooks.ns_eth0_is_up(ns_id),
+        None => (crate::stack::root_eth0_flags() & crate::route::IFF_UP) != 0,
     }
 }
 
@@ -1217,16 +1251,21 @@ pub fn syn_cookie_counters() -> SynCookieCounters {
 pub enum SocketDomain {
     /// IPv4 Internet domain (AF_INET)
     Inet4,
+    /// IPv6 Internet domain (AF_INET6, N4.5)
+    Inet6,
 }
 
 impl SocketDomain {
     /// Linux AF_INET value
     pub const AF_INET: u32 = 2;
+    /// Linux AF_INET6 value
+    pub const AF_INET6: u32 = 10;
 
     /// Parse from Linux domain constant
     pub fn from_raw(domain: u32) -> Option<Self> {
         match domain {
             Self::AF_INET => Some(SocketDomain::Inet4),
+            Self::AF_INET6 => Some(SocketDomain::Inet6),
             _ => None,
         }
     }
@@ -1324,8 +1363,10 @@ impl SocketLabel {
 /// A received UDP datagram queued for userspace delivery.
 #[derive(Debug)]
 pub struct PendingDatagram {
-    /// Source IP address
+    /// Source IPv4 address (or unspecified for pure IPv6 datagrams)
     pub src_ip: Ipv4Addr,
+    /// N4.5: Source IPv6 address for `AF_INET6` datagrams (`None` for IPv4-originated datagrams)
+    pub src_ip6: Option<[u8; 16]>,
     /// Source port
     pub src_port: u16,
     /// Datagram payload (UDP data only, no headers)
@@ -1731,6 +1772,12 @@ struct SocketMeta {
     remote_ip: Option<[u8; 4]>,
     /// Remote port (if connected)
     remote_port: Option<u16>,
+    /// N4.5: Local IPv6 address (for `SocketDomain::Inet6`)
+    local_ip6: Option<[u8; 16]>,
+    /// N4.5: Remote IPv6 address (for `SocketDomain::Inet6`)
+    remote_ip6: Option<[u8; 16]>,
+    /// N4.5: True when a dual-stack `AF_INET6` socket also registered in IPv4 binding table
+    ipv6_bound_v4: bool,
 }
 
 impl SocketMeta {
@@ -1853,6 +1900,12 @@ pub struct SocketState {
     opt_rcvtimeo_us: AtomicU64,
     /// Socket option: SO_SNDTIMEO in microseconds (0 = disabled)
     opt_sndtimeo_us: AtomicU64,
+    /// N4.5: IPPROTO_IPV6 / IPV6_V6ONLY (default false = dual-stack per Linux default)
+    opt_ipv6_v6only: AtomicBool,
+    /// N4.5: IPPROTO_IPV6 / IPV6_UNICAST_HOPS (1..=255, default 64)
+    opt_ipv6_unicast_hops: AtomicU8,
+    /// N4.5: IPPROTO_IPV6 / IPV6_TCLASS (0..=255, default 0)
+    opt_ipv6_tclass: AtomicU8,
 }
 
 impl core::fmt::Debug for SocketState {
@@ -1913,7 +1966,47 @@ impl SocketState {
             opt_pending_error: AtomicI32::new(0),
             opt_rcvtimeo_us: AtomicU64::new(0),
             opt_sndtimeo_us: AtomicU64::new(0),
+            opt_ipv6_v6only: AtomicBool::new(false),
+            opt_ipv6_unicast_hops: AtomicU8::new(crate::ipv6::DEFAULT_IPV6_HOP_LIMIT),
+            opt_ipv6_tclass: AtomicU8::new(0),
         })
+    }
+
+    /// N4.5: `IPV6_V6ONLY` option (`false` = dual-stack, `true` = IPv6-only).
+    #[inline]
+    pub fn ipv6_v6only(&self) -> bool {
+        self.opt_ipv6_v6only.load(Ordering::Relaxed)
+    }
+
+    /// N4.5: Set `IPV6_V6ONLY` (caller must reject if already bound).
+    #[inline]
+    pub fn set_ipv6_v6only(&self, enabled: bool) {
+        self.opt_ipv6_v6only.store(enabled, Ordering::Relaxed);
+    }
+
+    /// N4.5: `IPV6_UNICAST_HOPS` option (1..=255).
+    #[inline]
+    pub fn ipv6_unicast_hops(&self) -> u8 {
+        self.opt_ipv6_unicast_hops.load(Ordering::Relaxed)
+    }
+
+    /// N4.5: Set `IPV6_UNICAST_HOPS`.
+    #[inline]
+    pub fn set_ipv6_unicast_hops(&self, hops: u8) {
+        self.opt_ipv6_unicast_hops
+            .store(hops.max(1), Ordering::Relaxed);
+    }
+
+    /// N4.5: `IPV6_TCLASS` option.
+    #[inline]
+    pub fn ipv6_tclass(&self) -> u8 {
+        self.opt_ipv6_tclass.load(Ordering::Relaxed)
+    }
+
+    /// N4.5: Set `IPV6_TCLASS`.
+    #[inline]
+    pub fn set_ipv6_tclass(&self, tc: u8) {
+        self.opt_ipv6_tclass.store(tc, Ordering::Relaxed);
     }
 
     /// SO_REUSEADDR option.
@@ -2114,6 +2207,34 @@ impl SocketState {
         let mut meta = self.meta.lock();
         meta.local_ip = Some(ip.0);
         meta.local_port = Some(port);
+        if self.domain == SocketDomain::Inet6 && meta.local_ip6.is_none() {
+            meta.local_ip6 = Some(if ip.is_unspecified() {
+                crate::ipv6::Ipv6Addr::UNSPECIFIED.0
+            } else {
+                crate::ipv6::Ipv6Addr::from_ipv4_mapped(ip).0
+            });
+        }
+    }
+
+    /// N4.5: Bind an `AF_INET6` socket to a local IPv6 address and port.
+    fn bind_local_v6(&self, ip6: crate::ipv6::Ipv6Addr, port: u16, also_v4: bool) {
+        let mut meta = self.meta.lock();
+        meta.local_ip6 = Some(ip6.0);
+        meta.local_port = Some(port);
+        meta.ipv6_bound_v4 = also_v4;
+        if also_v4 {
+            meta.local_ip = Some(ip6.to_ipv4_mapped().unwrap_or(Ipv4Addr::UNSPECIFIED).0);
+        }
+    }
+
+    /// N4.5: Local IPv6 address if bound.
+    pub fn local_ip6(&self) -> Option<[u8; 16]> {
+        let meta = self.meta.lock();
+        if let Some(ip6) = meta.local_ip6 {
+            return Some(ip6);
+        }
+        meta.local_ip
+            .map(|v4| crate::ipv6::Ipv6Addr::from_ipv4_mapped(Ipv4Addr(v4)).0)
     }
 
     /// Get the local port if bound.
@@ -2133,6 +2254,39 @@ impl SocketState {
         let mut meta = self.meta.lock();
         meta.remote_ip = Some(ip.0);
         meta.remote_port = Some(port);
+        if self.domain == SocketDomain::Inet6 {
+            meta.remote_ip6 = Some(crate::ipv6::Ipv6Addr::from_ipv4_mapped(ip).0);
+        }
+    }
+
+    /// N4.5: Set a pure IPv6 remote endpoint.
+    fn set_remote_v6(&self, ip6: crate::ipv6::Ipv6Addr, port: u16) {
+        let mut meta = self.meta.lock();
+        meta.remote_ip6 = Some(ip6.0);
+        meta.remote_port = Some(port);
+        meta.remote_ip = ip6.to_ipv4_mapped().map(|v4| v4.0);
+    }
+
+    /// N4.5: Remote IPv6 address if connected.
+    pub fn remote_ip6(&self) -> Option<[u8; 16]> {
+        let meta = self.meta.lock();
+        if let Some(ip6) = meta.remote_ip6 {
+            return Some(ip6);
+        }
+        meta.remote_ip
+            .map(|v4| crate::ipv6::Ipv6Addr::from_ipv4_mapped(Ipv4Addr(v4)).0)
+    }
+
+    /// N4.5: True when this `AF_INET6` socket is connected to a native IPv6 peer
+    /// (not an IPv4-mapped `::ffff:a.b.c.d` peer).
+    pub fn is_native_ipv6_peer(&self) -> bool {
+        if self.domain != SocketDomain::Inet6 {
+            return false;
+        }
+        let meta = self.meta.lock();
+        meta.remote_ip6
+            .map(|ip6| !crate::ipv6::Ipv6Addr(ip6).is_ipv4_mapped())
+            .unwrap_or(false)
     }
 
     /// Get the remote port if connected.
@@ -2403,11 +2557,84 @@ impl SocketState {
         };
         let pkt = PendingDatagram {
             src_ip,
+            src_ip6: None,
             src_port,
             data: data_copy,
             received_at,
         };
 
+        if queue.push_reserved(pkt).is_err() {
+            GLOBAL_UDP_QUEUED_BYTES.fetch_sub(pkt_len, Ordering::Relaxed);
+            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.rx_queued_bytes.store(socket_total, Ordering::Relaxed);
+        self.rx_bytes.fetch_add(pkt_len as u64, Ordering::Relaxed);
+        self.rx_datagrams.fetch_add(1, Ordering::Relaxed);
+        drop(queue);
+
+        self.waiters.wake_one();
+        true
+    }
+
+    /// N4.5: Enqueue a received IPv6 UDP datagram under the same per-socket and
+    /// global UDP receive buffer limits as IPv4.
+    pub fn enqueue_datagram_v6(
+        &self,
+        src_ip6: crate::ipv6::Ipv6Addr,
+        src_port: u16,
+        data: &[u8],
+        received_at: u64,
+    ) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let pkt_len = data.len();
+        if pkt_len > MAX_RX_QUEUE_BYTES {
+            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
+        let mut queue = self.rx_queue.lock();
+        if queue.len() >= MAX_RX_QUEUE {
+            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let socket_total = self
+            .rx_queued_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(pkt_len);
+        if socket_total > MAX_RX_QUEUE_BYTES {
+            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if queue.ensure_capacity_for(1).is_err() {
+            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let reserved =
+            GLOBAL_UDP_QUEUED_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.checked_add(pkt_len)?;
+                (next <= MAX_GLOBAL_UDP_QUEUED_BYTES).then_some(next)
+            });
+        if reserved.is_err() {
+            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let data_copy = match AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, data) {
+            Ok(copy) => copy,
+            Err(_) => {
+                GLOBAL_UDP_QUEUED_BYTES.fetch_sub(pkt_len, Ordering::Relaxed);
+                return false;
+            }
+        };
+        let pkt = PendingDatagram {
+            src_ip: src_ip6.to_ipv4_mapped().unwrap_or(Ipv4Addr::UNSPECIFIED),
+            src_ip6: Some(src_ip6.0),
+            src_port,
+            data: data_copy,
+            received_at,
+        };
         if queue.push_reserved(pkt).is_err() {
             GLOBAL_UDP_QUEUED_BYTES.fetch_sub(pkt_len, Ordering::Relaxed);
             self.rx_dropped.fetch_add(1, Ordering::Relaxed);
@@ -3057,6 +3284,12 @@ pub struct SocketTable {
     tcp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
     /// Active TCP connections keyed by 4-tuple
     tcp_conns: Mutex<AdmittedMap<TcpLookupKey, SocketWeak>>,
+    /// N4.5: IPv6 UDP port bindings partitioned by network namespace (cgroup-charged via `PortBinding`).
+    v6_udp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
+    /// N4.5: IPv6 TCP local port bindings partitioned by network namespace (cgroup-charged via `PortBinding`).
+    v6_tcp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
+    /// N4.5: Active native IPv6 TCP connections keyed by `(ns, local_ip6, local_port, remote_ip6, remote_port)`.
+    v6_tcp_conns: Mutex<AdmittedMap<(NamespaceId, [u8; 16], u16, [u8; 16], u16), SocketWeak>>,
     /// R76-3 FIX: Per-namespace socket count for quota enforcement
     per_ns_counts: Mutex<AdmittedMap<NamespaceId, u64>>,
     /// J2-1 FIX (Phase J.2 per-tenant quotas): Per-namespace live TCP connection
@@ -3278,6 +3511,9 @@ impl SocketTable {
             udp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             tcp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             tcp_conns: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            v6_udp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            v6_tcp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            v6_tcp_conns: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             per_ns_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)), // R76-3 FIX
             per_ns_conn_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)), // J2-1 FIX
             per_ns_syn_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)), // J2-2 FIX
@@ -5533,7 +5769,18 @@ impl SocketTable {
         label: SocketLabel,
         net_ns_id: NamespaceId,
     ) -> Result<SocketArc, SocketError> {
+        self.create_udp_socket_in_domain(SocketDomain::Inet4, label, net_ns_id)
+    }
+
+    /// N4.5: Create a UDP socket in `SocketDomain::Inet4` or `SocketDomain::Inet6`.
+    pub fn create_udp_socket_in_domain(
+        &self,
+        domain: SocketDomain,
+        label: SocketLabel,
+        net_ns_id: NamespaceId,
+    ) -> Result<SocketArc, SocketError> {
         self.create_socket_prepared(
+            domain,
             label,
             net_ns_id,
             SocketType::Dgram,
@@ -5566,7 +5813,18 @@ impl SocketTable {
         label: SocketLabel,
         net_ns_id: NamespaceId,
     ) -> Result<SocketArc, SocketError> {
+        self.create_tcp_socket_in_domain(SocketDomain::Inet4, label, net_ns_id)
+    }
+
+    /// N4.5: Create a TCP socket in `SocketDomain::Inet4` or `SocketDomain::Inet6`.
+    pub fn create_tcp_socket_in_domain(
+        &self,
+        domain: SocketDomain,
+        label: SocketLabel,
+        net_ns_id: NamespaceId,
+    ) -> Result<SocketArc, SocketError> {
         self.create_socket_prepared(
+            domain,
             label,
             net_ns_id,
             SocketType::Stream,
@@ -5857,6 +6115,7 @@ impl SocketTable {
     /// succeeds, and publication itself is allocation-free.
     fn create_socket_prepared(
         &self,
+        domain: SocketDomain,
         label: SocketLabel,
         net_ns_id: NamespaceId,
         ty: SocketType,
@@ -5873,15 +6132,14 @@ impl SocketTable {
             .map_err(|_| SocketError::NoMemory)?;
         self.try_inc_ns_count(net_ns_id)?;
 
-        let mut sock =
-            match SocketState::try_new_arc(0, SocketDomain::Inet4, ty, proto, label, net_ns_id) {
-                Ok(sock) => sock,
-                Err(error) => {
-                    drop(sockets);
-                    self.dec_ns_count(net_ns_id);
-                    return Err(error);
-                }
-            };
+        let mut sock = match SocketState::try_new_arc(0, domain, ty, proto, label, net_ns_id) {
+            Ok(sock) => sock,
+            Err(error) => {
+                drop(sockets);
+                self.dec_ns_count(net_ns_id);
+                return Err(error);
+            }
+        };
 
         let id = match self.next_socket_id.fetch_update(
             Ordering::Relaxed,
@@ -8127,6 +8385,44 @@ impl SocketTable {
                     // RF180-36 FIX: a delayed close must not remove or uncharge a
                     // same-tuple replacement published after this socket detached.
                     self.remove_tcp_conn_exact_owner(key, &sock);
+                }
+            }
+            // N4.5: Clean up any IPv6 port bindings (refunding any pure-IPv6 cgroup charge)
+            // and native IPv6 TCP 4-tuple entry.
+            if sock.domain == SocketDomain::Inet6 {
+                if let Some(lport) = meta.local_port {
+                    let key = (sock.net_ns_id, lport);
+                    let mut v6_uncharge: Option<u64> = None;
+                    if sock.proto == SocketProtocol::Udp {
+                        let mut v6u = self.v6_udp_bindings.lock();
+                        v6_uncharge =
+                            Self::remove_binding_charged(&mut v6u, key, Some(Arc::as_ptr(&sock)));
+                    } else if sock.proto == SocketProtocol::Tcp {
+                        {
+                            let mut v6t = self.v6_tcp_bindings.lock();
+                            v6_uncharge = Self::remove_binding_charged(
+                                &mut v6t,
+                                key,
+                                Some(Arc::as_ptr(&sock)),
+                            );
+                        }
+                        if let (Some(lip6), Some(rip6), Some(rport)) =
+                            (meta.local_ip6, meta.remote_ip6, meta.remote_port)
+                        {
+                            let ckey = (sock.net_ns_id, lip6, lport, rip6, rport);
+                            let mut v6c = self.v6_tcp_conns.lock();
+                            if v6c
+                                .get(&ckey)
+                                .and_then(|w| w.upgrade())
+                                .is_some_and(|s| Arc::ptr_eq(&s, &sock))
+                            {
+                                v6c.remove(&ckey);
+                            }
+                        }
+                    }
+                    if let Some(cgid) = v6_uncharge {
+                        uncharge_port_cgroup(cgid, 1);
+                    }
                 }
             }
 
@@ -13334,6 +13630,45 @@ impl SocketTable {
                 m.local_ip = None;
                 m.local_port = None;
             }
+            if sock.domain == SocketDomain::Inet6 {
+                let v6_uncharge = {
+                    let mut v6t = self.v6_tcp_bindings.lock();
+                    if sock.is_closed() {
+                        Self::remove_binding_charged(&mut v6t, binding_key, Some(Arc::as_ptr(sock)))
+                    } else {
+                        match Self::resolve_while_alive_teardown(
+                            &mut v6t,
+                            binding_key,
+                            Arc::as_ptr(sock),
+                        ) {
+                            TeardownAction::Removed(c) => c,
+                            TeardownAction::SkipExplicit => None,
+                        }
+                    }
+                };
+                if let Some(cgid) = v6_uncharge {
+                    self.enqueue_port_uncharge(cgid, 1);
+                }
+            }
+        }
+
+        if sock.domain == SocketDomain::Inet6 {
+            if let (Some(lip6), Some(lport), Some(rip6), Some(rport)) = (
+                meta.local_ip6,
+                meta.local_port,
+                meta.remote_ip6,
+                meta.remote_port,
+            ) {
+                let ckey = (sock.net_ns_id, lip6, lport, rip6, rport);
+                let mut v6c = self.v6_tcp_conns.lock();
+                if v6c
+                    .get(&ckey)
+                    .and_then(|w| w.upgrade())
+                    .is_some_and(|s| Arc::ptr_eq(&s, sock))
+                {
+                    v6c.remove(&ckey);
+                }
+            }
         }
 
         // Remove namespace + 4-tuple from connection map
@@ -13626,6 +13961,1108 @@ pub fn test_dec_active_conn() {
 pub fn test_reset_counters() {
     GLOBAL_HALF_OPEN_COUNT.store(0, Ordering::Relaxed);
     GLOBAL_ACTIVE_CONN_COUNT.store(0, Ordering::Relaxed);
+}
+
+// ============================================================================
+// N4.5: IPv6 (`AF_INET6`) and Dual-Stack (`IPV6_V6ONLY`) Socket Operations
+// ============================================================================
+
+impl SocketTable {
+    /// Allocate an ephemeral port that is free in the IPv6 binding table
+    /// (and in IPv4 when `check_v4` is true for dual-stack sockets).
+    fn alloc_ephemeral_v6_port(
+        &self,
+        ns: NamespaceId,
+        is_tcp: bool,
+        check_v4: bool,
+    ) -> Result<u16, SocketError> {
+        let range = (EPHEMERAL_PORT_END - EPHEMERAL_PORT_START) as u32 + 1;
+        let start = self.next_ephemeral.fetch_add(1, Ordering::Relaxed);
+        for step in 0..range {
+            let port = EPHEMERAL_PORT_START
+                + (((start.wrapping_sub(EPHEMERAL_PORT_START) as u32 + step) % range) as u16);
+            let key = (ns, port);
+            let busy_v6 = if is_tcp {
+                self.v6_tcp_bindings
+                    .lock()
+                    .get(&key)
+                    .and_then(|b| b.sock.upgrade())
+                    .is_some_and(|s| !s.is_closed())
+            } else {
+                self.v6_udp_bindings
+                    .lock()
+                    .get(&key)
+                    .and_then(|b| b.sock.upgrade())
+                    .is_some_and(|s| !s.is_closed())
+            };
+            if busy_v6 {
+                continue;
+            }
+            if check_v4 {
+                let busy_v4 = if is_tcp {
+                    self.tcp_bindings
+                        .lock()
+                        .get(&key)
+                        .and_then(|b| b.sock.upgrade())
+                        .is_some_and(|s| !s.is_closed())
+                } else {
+                    self.udp_bindings
+                        .lock()
+                        .get(&key)
+                        .and_then(|b| b.sock.upgrade())
+                        .is_some_and(|s| !s.is_closed())
+                };
+                if busy_v4 {
+                    continue;
+                }
+            }
+            return Ok(port);
+        }
+        Err(SocketError::NoPorts)
+    }
+
+    /// Check if `ip6` is a bindable local IPv6 address in namespace `ns`.
+    fn is_bindable_ipv6(&self, ns: NamespaceId, ip6: crate::ipv6::Ipv6Addr) -> bool {
+        if ip6.is_unspecified() || ip6.is_loopback() {
+            return true;
+        }
+        if let Ok(cfg) = crate::stack::tx_net_config(ns.0) {
+            if let Some(ll) = crate::ipv6::Ipv6Addr::from_eui64(cfg.our_mac) {
+                if ip6 == ll {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// N4.5: Atomically toggle `IPV6_V6ONLY` under `sock.operation` so it cannot
+    /// race with a concurrent `bind()` on a shared socket FD.
+    pub fn set_ipv6_v6only(&self, sock: &SocketArc, enabled: bool) -> Result<(), SocketError> {
+        if sock.domain != SocketDomain::Inet6 {
+            return Err(SocketError::InvalidDomain);
+        }
+        let _operation = self.lock_socket_operation(sock);
+        if sock.local_port().is_some() {
+            return Err(SocketError::InvalidState);
+        }
+        sock.set_ipv6_v6only(enabled);
+        Ok(())
+    }
+
+    /// N4.5: Bind an `AF_INET6` UDP socket with full Linux dual-stack and `IPV6_V6ONLY` semantics.
+    pub fn bind_udp_v6(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        ip6: crate::ipv6::Ipv6Addr,
+        port: Option<u16>,
+        can_bind_privileged: bool,
+    ) -> Result<u16, SocketError> {
+        let _operation = self.lock_socket_operation(sock);
+        self.bind_udp_v6_locked(sock, current, cap_id, ip6, port, can_bind_privileged)
+    }
+
+    fn bind_udp_v6_locked(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        ip6: crate::ipv6::Ipv6Addr,
+        port: Option<u16>,
+        can_bind_privileged: bool,
+    ) -> Result<u16, SocketError> {
+        if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
+            return Err(SocketError::InvalidState);
+        }
+        if sock.is_closed() {
+            return Err(SocketError::Closed);
+        }
+        let policy = if port.is_some_and(|p| p > 0) {
+            BindCharge::Explicit
+        } else {
+            BindCharge::Ephemeral
+        };
+        let v6only = sock.ipv6_v6only();
+        if let Some(v4) = ip6.to_ipv4_mapped() {
+            if v6only {
+                return Err(SocketError::InvalidState);
+            }
+            return self.bind_udp_locked(
+                sock,
+                current,
+                cap_id,
+                v4,
+                port,
+                can_bind_privileged,
+                policy,
+            );
+        }
+        if !self.is_bindable_ipv6(sock.net_ns_id, ip6) {
+            return Err(SocketError::InvalidState);
+        }
+        if sock.local_port().is_some() {
+            return Err(SocketError::InvalidState);
+        }
+
+        let dual_stack = ip6.is_unspecified() && !v6only;
+        if dual_stack {
+            // Bind IPv4 side first (enforces LSM, privileged ports, cgroup port quota, and IPv4 collision).
+            let bound_port = self.bind_udp_locked(
+                sock,
+                current,
+                cap_id,
+                Ipv4Addr::UNSPECIFIED,
+                port,
+                can_bind_privileged,
+                policy,
+            )?;
+            let key = (sock.net_ns_id, bound_port);
+            let displaced = {
+                let mut v6u = self.v6_udp_bindings.lock();
+                if v6u
+                    .get(&key)
+                    .and_then(|b| b.sock.upgrade())
+                    .is_some_and(|s| !s.is_closed())
+                {
+                    drop(v6u);
+                    // Roll back IPv4 binding cleanly on IPv6 port conflict.
+                    let cg = {
+                        let mut v4u = self.udp_bindings.lock();
+                        Self::remove_binding_charged(&mut v4u, key, Some(Arc::as_ptr(sock)))
+                    };
+                    if let Some(c) = cg {
+                        uncharge_port_cgroup(c, 1);
+                    }
+                    *sock.meta.lock() = SocketMeta::new();
+                    return Err(SocketError::PortInUse);
+                }
+                if v6u.ensure_capacity_for(1).is_err() {
+                    drop(v6u);
+                    let cg = {
+                        let mut v4u = self.udp_bindings.lock();
+                        Self::remove_binding_charged(&mut v4u, key, Some(Arc::as_ptr(sock)))
+                    };
+                    if let Some(c) = cg {
+                        uncharge_port_cgroup(c, 1);
+                    }
+                    *sock.meta.lock() = SocketMeta::new();
+                    return Err(SocketError::NoMemory);
+                }
+                let prev = Self::remove_binding_charged(&mut v6u, key, None);
+                let _ = v6u.insert_unique_reserved(
+                    key,
+                    PortBinding {
+                        sock: Arc::downgrade(sock),
+                        charged_cgroup: 0, // already charged on the IPv4 binding
+                        kind: BindKind::Ephemeral,
+                    },
+                );
+                prev
+            };
+            if let Some(c) = displaced {
+                uncharge_port_cgroup(c, 1);
+            }
+            sock.bind_local_v6(ip6, bound_port, true);
+            return Ok(bound_port);
+        }
+
+        // Pure IPv6 binding (::1, link-local, or :: with IPV6_V6ONLY=1):
+        // lives exclusively in `v6_udp_bindings` and enforces cgroup `ports.max`.
+        let chosen_port = match port {
+            Some(p) if p > 0 => {
+                if p < 1024 && !can_bind_privileged {
+                    return Err(SocketError::PrivilegedPort);
+                }
+                p
+            }
+            _ => self.alloc_ephemeral_v6_port(sock.net_ns_id, false, false)?,
+        };
+        let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
+        ctx.local_port = chosen_port;
+        ctx.cap = Some(cap_id);
+        hook_net_bind(current, &ctx).map_err(|_| SocketError::PermissionDenied)?;
+
+        let cgid = resolve_port_cgroup();
+        try_charge_port_cgroup(cgid)?;
+        let kind = if port.is_some_and(|p| p > 0) {
+            BindKind::Explicit
+        } else {
+            BindKind::Ephemeral
+        };
+
+        let key = (sock.net_ns_id, chosen_port);
+        let displaced = {
+            let mut v6u = self.v6_udp_bindings.lock();
+            if v6u
+                .get(&key)
+                .and_then(|b| b.sock.upgrade())
+                .is_some_and(|s| !s.is_closed())
+            {
+                drop(v6u);
+                uncharge_port_cgroup(cgid, 1);
+                return Err(SocketError::PortInUse);
+            }
+            if v6u.ensure_capacity_for(1).is_err() {
+                drop(v6u);
+                uncharge_port_cgroup(cgid, 1);
+                return Err(SocketError::NoMemory);
+            }
+            let prev = Self::remove_binding_charged(&mut v6u, key, None);
+            let _ = v6u.insert_unique_reserved(
+                key,
+                PortBinding {
+                    sock: Arc::downgrade(sock),
+                    charged_cgroup: cgid,
+                    kind,
+                },
+            );
+            prev
+        };
+        if let Some(c) = displaced {
+            uncharge_port_cgroup(c, 1);
+        }
+        sock.bind_local_v6(ip6, chosen_port, false);
+        self.bind_count.fetch_add(1, Ordering::Relaxed);
+        Ok(chosen_port)
+    }
+
+    /// N4.5: Bind an `AF_INET6` TCP socket with full Linux dual-stack and `IPV6_V6ONLY` semantics.
+    pub fn bind_tcp_v6(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        ip6: crate::ipv6::Ipv6Addr,
+        port: Option<u16>,
+        can_bind_privileged: bool,
+    ) -> Result<u16, SocketError> {
+        let _operation = self.lock_socket_operation(sock);
+        self.bind_tcp_v6_locked(sock, current, cap_id, ip6, port, can_bind_privileged)
+    }
+
+    fn bind_tcp_v6_locked(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        ip6: crate::ipv6::Ipv6Addr,
+        port: Option<u16>,
+        can_bind_privileged: bool,
+    ) -> Result<u16, SocketError> {
+        if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Tcp {
+            return Err(SocketError::InvalidState);
+        }
+        if sock.is_closed() {
+            return Err(SocketError::Closed);
+        }
+        let policy = if port.is_some_and(|p| p > 0) {
+            BindCharge::Explicit
+        } else {
+            BindCharge::Ephemeral
+        };
+        let v6only = sock.ipv6_v6only();
+        if let Some(v4) = ip6.to_ipv4_mapped() {
+            if v6only {
+                return Err(SocketError::InvalidState);
+            }
+            return self.bind_tcp_locked(
+                sock,
+                current,
+                cap_id,
+                v4,
+                port,
+                can_bind_privileged,
+                policy,
+            );
+        }
+        if !self.is_bindable_ipv6(sock.net_ns_id, ip6) {
+            return Err(SocketError::InvalidState);
+        }
+        if sock.local_port().is_some() {
+            return Err(SocketError::InvalidState);
+        }
+
+        let dual_stack = ip6.is_unspecified() && !v6only;
+        if dual_stack {
+            let bound_port = self.bind_tcp_locked(
+                sock,
+                current,
+                cap_id,
+                Ipv4Addr::UNSPECIFIED,
+                port,
+                can_bind_privileged,
+                policy,
+            )?;
+            let key = (sock.net_ns_id, bound_port);
+            let displaced = {
+                let mut v6t = self.v6_tcp_bindings.lock();
+                if v6t
+                    .get(&key)
+                    .and_then(|b| b.sock.upgrade())
+                    .is_some_and(|s| !s.is_closed())
+                {
+                    drop(v6t);
+                    let cg = {
+                        let mut v4t = self.tcp_bindings.lock();
+                        Self::remove_binding_charged(&mut v4t, key, Some(Arc::as_ptr(sock)))
+                    };
+                    if let Some(c) = cg {
+                        uncharge_port_cgroup(c, 1);
+                    }
+                    *sock.meta.lock() = SocketMeta::new();
+                    return Err(SocketError::PortInUse);
+                }
+                if v6t.ensure_capacity_for(1).is_err() {
+                    drop(v6t);
+                    let cg = {
+                        let mut v4t = self.tcp_bindings.lock();
+                        Self::remove_binding_charged(&mut v4t, key, Some(Arc::as_ptr(sock)))
+                    };
+                    if let Some(c) = cg {
+                        uncharge_port_cgroup(c, 1);
+                    }
+                    *sock.meta.lock() = SocketMeta::new();
+                    return Err(SocketError::NoMemory);
+                }
+                let prev = Self::remove_binding_charged(&mut v6t, key, None);
+                let _ = v6t.insert_unique_reserved(
+                    key,
+                    PortBinding {
+                        sock: Arc::downgrade(sock),
+                        charged_cgroup: 0, // already charged on the IPv4 binding
+                        kind: BindKind::Ephemeral,
+                    },
+                );
+                prev
+            };
+            if let Some(c) = displaced {
+                uncharge_port_cgroup(c, 1);
+            }
+            sock.bind_local_v6(ip6, bound_port, true);
+            return Ok(bound_port);
+        }
+
+        let chosen_port = match port {
+            Some(p) if p > 0 => {
+                if p < 1024 && !can_bind_privileged {
+                    return Err(SocketError::PrivilegedPort);
+                }
+                p
+            }
+            _ => self.alloc_ephemeral_v6_port(sock.net_ns_id, true, false)?,
+        };
+        let mut ctx = NetCtx::new(sock.id, TCP_PROTO as u16);
+        ctx.local_port = chosen_port;
+        ctx.cap = Some(cap_id);
+        hook_net_bind(current, &ctx).map_err(|_| SocketError::PermissionDenied)?;
+
+        let cgid = resolve_port_cgroup();
+        try_charge_port_cgroup(cgid)?;
+        let kind = if port.is_some_and(|p| p > 0) {
+            BindKind::Explicit
+        } else {
+            BindKind::Ephemeral
+        };
+
+        let key = (sock.net_ns_id, chosen_port);
+        let displaced = {
+            let mut v6t = self.v6_tcp_bindings.lock();
+            if v6t
+                .get(&key)
+                .and_then(|b| b.sock.upgrade())
+                .is_some_and(|s| !s.is_closed())
+            {
+                drop(v6t);
+                uncharge_port_cgroup(cgid, 1);
+                return Err(SocketError::PortInUse);
+            }
+            if v6t.ensure_capacity_for(1).is_err() {
+                drop(v6t);
+                uncharge_port_cgroup(cgid, 1);
+                return Err(SocketError::NoMemory);
+            }
+            let prev = Self::remove_binding_charged(&mut v6t, key, None);
+            let _ = v6t.insert_unique_reserved(
+                key,
+                PortBinding {
+                    sock: Arc::downgrade(sock),
+                    charged_cgroup: cgid,
+                    kind,
+                },
+            );
+            prev
+        };
+        if let Some(c) = displaced {
+            uncharge_port_cgroup(c, 1);
+        }
+        sock.bind_local_v6(ip6, chosen_port, false);
+        self.bind_count.fetch_add(1, Ordering::Relaxed);
+        Ok(chosen_port)
+    }
+
+    /// N4.5: Deliver an incoming IPv6 UDP datagram (loopback or wire) into the
+    /// matching bound `AF_INET6` socket in namespace `net_ns_id`.
+    pub fn deliver_udp_v6(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip6: crate::ipv6::Ipv6Addr,
+        src_port: u16,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+        payload: &[u8],
+        now_ticks: u64,
+    ) -> bool {
+        let key = (net_ns_id, dst_port);
+        let target = {
+            let v6u = self.v6_udp_bindings.lock();
+            v6u.get(&key).and_then(|b| b.sock.upgrade())
+        };
+        let Some(sock) = target else {
+            return false;
+        };
+        if sock.is_closed() {
+            return false;
+        }
+        let meta = sock.meta_snapshot();
+        if let Some(bound_ip6) = meta.local_ip6 {
+            let bound = crate::ipv6::Ipv6Addr(bound_ip6);
+            if !bound.is_unspecified() && bound != dst_ip6 {
+                return false;
+            }
+        }
+        if let (Some(rem_ip6), Some(rem_port)) = (meta.remote_ip6, meta.remote_port) {
+            if rem_ip6 != src_ip6.0 || rem_port != src_port {
+                return false;
+            }
+        }
+        sock.enqueue_datagram_v6(src_ip6, src_port, payload, now_ticks)
+    }
+
+    /// N4.5: Send a UDP datagram over IPv6 loopback (`::1` / local IPv6) with
+    /// genuine RFC 8200 IPv6 + UDP checksum framing.
+    pub fn send_udp_v6_loopback(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Result<usize, SocketError> {
+        if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
+            return Err(SocketError::InvalidState);
+        }
+        if !dst_ip6.is_loopback() && !self.is_bindable_ipv6(sock.net_ns_id, dst_ip6) {
+            return Err(SocketError::InvalidState);
+        }
+        let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
+        ctx.remote_port = dst_port;
+        ctx.cap = Some(cap_id);
+        hook_net_send(current, &ctx, payload.len()).map_err(|_| SocketError::PermissionDenied)?;
+
+        let (src_ip6, src_port) = {
+            let meta = sock.meta_snapshot();
+            if let Some(port) = meta.local_port {
+                let lip = meta
+                    .local_ip6
+                    .map(crate::ipv6::Ipv6Addr)
+                    .filter(|a| !a.is_unspecified())
+                    .unwrap_or(dst_ip6);
+                (lip, port)
+            } else {
+                let port = self.bind_udp_v6(
+                    sock,
+                    current,
+                    cap_id,
+                    crate::ipv6::Ipv6Addr::LOOPBACK,
+                    None,
+                    false,
+                )?;
+                (crate::ipv6::Ipv6Addr::LOOPBACK, port)
+            }
+        };
+
+        // Construct and verify a real RFC 8200 IPv6 UDP datagram and route via IPv6 loopback.
+        let udp_pkt =
+            crate::udp::build_udp_datagram_v6(src_ip6, dst_ip6, src_port, dst_port, payload)
+                .map_err(|_| SocketError::InvalidState)?;
+        let _ = crate::stack::deliver_loopback_v6_chain(
+            sock.net_ns_id.0,
+            src_ip6,
+            dst_ip6,
+            crate::ipv6::IPV6_NEXT_UDP,
+            sock.ipv6_unicast_hops(),
+            sock.ipv6_tclass(),
+            udp_pkt.as_slice(),
+        );
+        sock.tx_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        sock.tx_datagrams.fetch_add(1, Ordering::Relaxed);
+        Ok(payload.len())
+    }
+
+    /// N4.5: Set remote IPv6 peer on a connected UDP `AF_INET6` socket.
+    pub fn connect_udp_v6(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+    ) -> Result<(), SocketError> {
+        if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
+            return Err(SocketError::InvalidState);
+        }
+        let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
+        ctx.remote_port = dst_port;
+        ctx.cap = Some(cap_id);
+        hook_net_connect(current, &ctx).map_err(|_| SocketError::PermissionDenied)?;
+        if sock.local_port().is_none() {
+            let _ = self.bind_udp_v6(
+                sock,
+                current,
+                cap_id,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                None,
+                false,
+            )?;
+        }
+        sock.set_remote_v6(dst_ip6, dst_port);
+        Ok(())
+    }
+
+    /// N4.5: Establish a native IPv6 TCP connection over IPv6 loopback (`::1`)
+    /// using a genuine 3-way handshake (`SYN -> SYN|ACK -> ACK`) with RFC 8200
+    /// 40-byte IPv6 headers and IPv6 pseudo-header TCP checksums.
+    pub fn tcp_v6_connect_loopback(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+    ) -> Result<(), SocketError> {
+        if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Tcp {
+            return Err(SocketError::InvalidState);
+        }
+        if dst_port == 0 {
+            return Err(SocketError::InvalidState);
+        }
+        if !dst_ip6.is_loopback() && !self.is_bindable_ipv6(sock.net_ns_id, dst_ip6) {
+            return Err(SocketError::InvalidState);
+        }
+
+        let _operation = self.lock_socket_operation(sock);
+        if sock.is_closed() {
+            return Err(SocketError::Closed);
+        }
+        if sock.is_listening() || sock.tcp_state().is_some() {
+            return Err(SocketError::AlreadyConnected);
+        }
+
+        let mut ctx = NetCtx::new(sock.id, TCP_PROTO as u16);
+        ctx.remote_port = dst_port;
+        ctx.cap = Some(cap_id);
+        hook_net_connect(current, &ctx).map_err(|_| SocketError::PermissionDenied)?;
+
+        let (src_ip6, src_port) = {
+            let meta = sock.meta_snapshot();
+            if let Some(p) = meta.local_port {
+                let lip = meta
+                    .local_ip6
+                    .map(crate::ipv6::Ipv6Addr)
+                    .filter(|a| !a.is_unspecified())
+                    .unwrap_or(dst_ip6);
+                (lip, p)
+            } else {
+                let p = self.bind_tcp_v6_locked(
+                    sock,
+                    current,
+                    cap_id,
+                    crate::ipv6::Ipv6Addr::LOOPBACK,
+                    None,
+                    false,
+                )?;
+                (crate::ipv6::Ipv6Addr::LOOPBACK, p)
+            }
+        };
+
+        let iss = generate_isn(Ipv4Addr::LOCALHOST, src_port, Ipv4Addr::LOCALHOST, dst_port);
+        let mut tcb = TcpControlBlock::new_client(
+            Ipv4Addr::LOCALHOST,
+            src_port,
+            Ipv4Addr::LOCALHOST,
+            dst_port,
+            iss,
+        );
+        tcb.state = TcpState::SynSent;
+        tcb.snd_nxt = iss.wrapping_add(1);
+        sock.attach_tcp(tcb)?;
+        sock.set_remote_v6(dst_ip6, dst_port);
+
+        let ckey = (sock.net_ns_id, src_ip6.0, src_port, dst_ip6.0, dst_port);
+        {
+            let mut v6c = self.v6_tcp_conns.lock();
+            v6c.ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            let _ = v6c.remove(&ckey);
+            let _ = v6c.insert_unique_reserved(ckey, Arc::downgrade(sock));
+        }
+
+        // Build real RFC 8200 IPv6 + TCP SYN packet and drive the iterative loopback chain.
+        let syn_seg = crate::tcp::build_tcp_segment_v6(
+            src_ip6,
+            dst_ip6,
+            src_port,
+            dst_port,
+            iss,
+            0,
+            TCP_FLAG_SYN,
+            TCP_DEFAULT_WINDOW,
+            &[],
+        )
+        .map_err(|_| SocketError::NoMemory)?;
+        let hops = sock.ipv6_unicast_hops();
+        let tc = sock.ipv6_tclass();
+        let _ = crate::stack::deliver_loopback_v6_chain(
+            sock.net_ns_id.0,
+            src_ip6,
+            dst_ip6,
+            crate::ipv6::IPV6_NEXT_TCP,
+            hops,
+            tc,
+            syn_seg.as_slice(),
+        );
+
+        match sock.tcp_state() {
+            Some(TcpState::Established) => Ok(()),
+            _ => {
+                self.v6_tcp_conns.lock().remove(&ckey);
+                *sock.tcp.lock() = None;
+                Err(SocketError::InvalidState)
+            }
+        }
+    }
+
+    /// N4.5: Process one incoming IPv6 TCP segment (from IPv6 loopback or wire
+    /// `ETHERTYPE_IPV6` ingress) and optionally return a reply `(src6, dst6, tcp_seg)`.
+    pub fn handle_tcp_v6_segment(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip6: crate::ipv6::Ipv6Addr,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+    ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
+        let conn_key = (
+            net_ns_id,
+            dst_ip6.0,
+            header.dst_port,
+            src_ip6.0,
+            header.src_port,
+        );
+        let existing = {
+            let v6c = self.v6_tcp_conns.lock();
+            v6c.get(&conn_key).and_then(|w| w.upgrade())
+        };
+
+        if let Some(sock) = existing {
+            if (header.flags & TCP_FLAG_RST) != 0 {
+                let was_syn_sent = sock.tcp_state() == Some(TcpState::SynSent);
+                if let Some(ref mut tcp_st) = *sock.tcp.lock() {
+                    tcp_st.control.state = TcpState::Closed;
+                }
+                sock.set_pending_error(if was_syn_sent { 111 } else { 104 }); // ECONNREFUSED / ECONNRESET
+                self.v6_tcp_conns.lock().remove(&conn_key);
+                sock.wake_tcp_waiters();
+                return None;
+            }
+
+            let mut reply_flags: Option<(u32, u32, u8, u16)> = None;
+            let mut enqueue_to_listener: Option<u16> = None;
+
+            {
+                let mut tcp_guard = sock.tcp.lock();
+                let Some(ref mut tcp_st) = *tcp_guard else {
+                    return None;
+                };
+                let tcb = &mut tcp_st.control;
+                match tcb.state {
+                    TcpState::SynSent => {
+                        if (header.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK))
+                            == (TCP_FLAG_SYN | TCP_FLAG_ACK)
+                            && header.ack_num == tcb.snd_nxt
+                        {
+                            tcb.snd_una = header.ack_num;
+                            tcb.rcv_nxt = header.seq_num.wrapping_add(1);
+                            tcb.state = TcpState::Established;
+                            reply_flags =
+                                Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, TCP_DEFAULT_WINDOW));
+                        }
+                    }
+                    TcpState::SynReceived => {
+                        if (header.flags & TCP_FLAG_ACK) != 0 && header.ack_num == tcb.snd_nxt {
+                            tcb.snd_una = header.ack_num;
+                            tcb.state = TcpState::Established;
+                            enqueue_to_listener = Some(header.dst_port);
+                        }
+                    }
+                    TcpState::Established
+                    | TcpState::FinWait1
+                    | TcpState::FinWait2
+                    | TcpState::CloseWait
+                    | TcpState::LastAck => {
+                        if (header.flags & TCP_FLAG_ACK) != 0 {
+                            if seq_gt(header.ack_num, tcb.snd_una)
+                                && seq_le(header.ack_num, tcb.snd_nxt)
+                            {
+                                tcb.snd_una = header.ack_num;
+                            }
+                            if tcb.state == TcpState::FinWait1 && tcb.snd_una == tcb.snd_nxt {
+                                tcb.state = TcpState::FinWait2;
+                            } else if tcb.state == TcpState::LastAck && tcb.snd_una == tcb.snd_nxt {
+                                tcb.state = TcpState::Closed;
+                            }
+                        }
+                        let mut need_ack = false;
+                        if !payload.is_empty() && header.seq_num == tcb.rcv_nxt {
+                            let avail =
+                                TCP_MAX_RECV_BUFFER_BYTES.saturating_sub(tcb.recv_buffer.len());
+                            let take = payload.len().min(avail);
+                            if take > 0
+                                && tcb
+                                    .recv_buffer
+                                    .try_extend_from_slice(&payload[..take])
+                                    .is_ok()
+                            {
+                                tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
+                                sock.rx_bytes.fetch_add(take as u64, Ordering::Relaxed);
+                                need_ack = true;
+                            }
+                        }
+                        if (header.flags & TCP_FLAG_FIN) != 0
+                            && header.seq_num.wrapping_add(payload.len() as u32) == tcb.rcv_nxt
+                        {
+                            tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(1);
+                            tcb.fin_received = true;
+                            tcb.state = match tcb.state {
+                                TcpState::Established => TcpState::CloseWait,
+                                TcpState::FinWait1 => TcpState::Closing,
+                                TcpState::FinWait2 => TcpState::TimeWait,
+                                other => other,
+                            };
+                            need_ack = true;
+                        }
+                        if need_ack {
+                            let wnd = TCP_MAX_RECV_BUFFER_BYTES
+                                .saturating_sub(tcb.recv_buffer.len())
+                                .min(u16::MAX as usize)
+                                as u16;
+                            reply_flags = Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, wnd));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(listen_port) = enqueue_to_listener {
+                let listener = self
+                    .v6_tcp_bindings
+                    .lock()
+                    .get(&(net_ns_id, listen_port))
+                    .and_then(|b| b.sock.upgrade());
+                let pushed = if let Some(listener) = listener {
+                    let ok = listener.push_accept_ready(sock.clone());
+                    if ok {
+                        // Also wake general socket waiters / WaitKey epoll subscribers.
+                        listener.waiters.wake_all();
+                    }
+                    ok
+                } else {
+                    false
+                };
+                if !pushed {
+                    self.v6_tcp_conns.lock().remove(&conn_key);
+                    self.close(sock.id);
+                    return None;
+                }
+            }
+
+            sock.wake_tcp_waiters();
+
+            if let Some((seq, ack, flags, wnd)) = reply_flags {
+                if let Ok(seg) = crate::tcp::build_tcp_segment_v6(
+                    dst_ip6,
+                    src_ip6,
+                    header.dst_port,
+                    header.src_port,
+                    seq,
+                    ack,
+                    flags,
+                    wnd,
+                    &[],
+                ) {
+                    return Some((dst_ip6, src_ip6, seg));
+                }
+            }
+            return None;
+        }
+
+        // No existing connection: check for SYN targeting an AF_INET6 listener.
+        if (header.flags & TCP_FLAG_SYN) != 0 && (header.flags & TCP_FLAG_ACK) == 0 {
+            let listener = self
+                .v6_tcp_bindings
+                .lock()
+                .get(&(net_ns_id, header.dst_port))
+                .and_then(|b| b.sock.upgrade());
+            if let Some(listener) = listener {
+                let has_backlog_room = !listener.is_closed()
+                    && listener.is_listening()
+                    && listener
+                        .listen
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|l| l.accept_queue.len() < l.accept_backlog);
+                if has_backlog_room {
+                    let lmeta = listener.meta_snapshot();
+                    let addr_ok = lmeta
+                        .local_ip6
+                        .map(crate::ipv6::Ipv6Addr)
+                        .map(|a| a.is_unspecified() || a == dst_ip6)
+                        .unwrap_or(true);
+                    if addr_ok {
+                        if let Ok(child) = self.create_tcp_socket_in_domain(
+                            SocketDomain::Inet6,
+                            listener.label,
+                            net_ns_id,
+                        ) {
+                            let iss = generate_isn(
+                                Ipv4Addr::LOCALHOST,
+                                header.dst_port,
+                                Ipv4Addr::LOCALHOST,
+                                header.src_port,
+                            );
+                            let mut tcb = TcpControlBlock::new_server(
+                                Ipv4Addr::LOCALHOST,
+                                header.dst_port,
+                                Ipv4Addr::LOCALHOST,
+                                header.src_port,
+                                iss,
+                                header.seq_num,
+                            );
+                            tcb.state = TcpState::SynReceived;
+                            tcb.snd_nxt = iss.wrapping_add(1);
+                            tcb.rcv_nxt = header.seq_num.wrapping_add(1);
+                            if child.attach_tcp(tcb).is_ok() {
+                                child.bind_local_v6(dst_ip6, header.dst_port, false);
+                                child.set_remote_v6(src_ip6, header.src_port);
+                                let inserted = {
+                                    let mut v6c = self.v6_tcp_conns.lock();
+                                    if v6c.ensure_capacity_for(1).is_ok() {
+                                        let _ = v6c.remove(&conn_key);
+                                        let _ = v6c.insert_unique_reserved(
+                                            conn_key,
+                                            Arc::downgrade(&child),
+                                        );
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if inserted {
+                                    if let Ok(syn_ack) = crate::tcp::build_tcp_segment_v6(
+                                        dst_ip6,
+                                        src_ip6,
+                                        header.dst_port,
+                                        header.src_port,
+                                        iss,
+                                        header.seq_num.wrapping_add(1),
+                                        TCP_FLAG_SYN | TCP_FLAG_ACK,
+                                        TCP_DEFAULT_WINDOW,
+                                        &[],
+                                    ) {
+                                        return Some((dst_ip6, src_ip6, syn_ack));
+                                    }
+                                }
+                            }
+                            self.close(child.id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Closed port (non-RST): reply with RFC 9293 RST|ACK so peer receives ECONNREFUSED.
+        if (header.flags & TCP_FLAG_RST) == 0 {
+            let (seq, ack, flags) = if (header.flags & TCP_FLAG_ACK) != 0 {
+                (header.ack_num, 0, TCP_FLAG_RST)
+            } else {
+                let seg_len = payload.len() as u32
+                    + u32::from((header.flags & TCP_FLAG_SYN) != 0)
+                    + u32::from((header.flags & TCP_FLAG_FIN) != 0);
+                (
+                    0,
+                    header.seq_num.wrapping_add(seg_len),
+                    TCP_FLAG_RST | TCP_FLAG_ACK,
+                )
+            };
+            if let Ok(rst) = crate::tcp::build_tcp_segment_v6(
+                dst_ip6,
+                src_ip6,
+                header.dst_port,
+                header.src_port,
+                seq,
+                ack,
+                flags,
+                0,
+                &[],
+            ) {
+                return Some((dst_ip6, src_ip6, rst));
+            }
+        }
+        None
+    }
+
+    /// N4.5: Send stream data over an active native IPv6 TCP loopback connection.
+    pub fn tcp_v6_send_loopback(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        data: &[u8],
+    ) -> Result<usize, SocketError> {
+        if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Tcp {
+            return Err(SocketError::InvalidState);
+        }
+        let meta = sock.meta_snapshot();
+        let (Some(lip6), Some(lport), Some(rip6), Some(rport)) = (
+            meta.local_ip6.map(crate::ipv6::Ipv6Addr),
+            meta.local_port,
+            meta.remote_ip6.map(crate::ipv6::Ipv6Addr),
+            meta.remote_port,
+        ) else {
+            return Err(SocketError::InvalidState);
+        };
+        let mut ctx = NetCtx::new(sock.id, TCP_PROTO as u16);
+        ctx.remote_port = rport;
+        ctx.cap = Some(cap_id);
+        hook_net_send(current, &ctx, data.len()).map_err(|_| SocketError::PermissionDenied)?;
+
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let send_len = data.len().min(TCP_MAX_SEND_SIZE);
+        let (seq, ack) = {
+            let mut tcp_guard = sock.tcp.lock();
+            let Some(ref mut tcp_st) = *tcp_guard else {
+                return Err(SocketError::InvalidState);
+            };
+            let tcb = &mut tcp_st.control;
+            match tcb.state {
+                TcpState::Established | TcpState::CloseWait => {}
+                TcpState::Closed | TcpState::Closing | TcpState::LastAck | TcpState::TimeWait => {
+                    return Err(SocketError::Closed);
+                }
+                _ => return Err(SocketError::InvalidState),
+            }
+            let seq = tcb.snd_nxt;
+            let ack = tcb.rcv_nxt;
+            tcb.snd_nxt = tcb.snd_nxt.wrapping_add(send_len as u32);
+            (seq, ack)
+        };
+
+        let hops = sock.ipv6_unicast_hops();
+        let tc = sock.ipv6_tclass();
+        let mut off = 0usize;
+        const CHUNK: usize = 16384;
+        while off < send_len {
+            let n = (send_len - off).min(CHUNK);
+            let seg = crate::tcp::build_tcp_segment_v6(
+                lip6,
+                rip6,
+                lport,
+                rport,
+                seq.wrapping_add(off as u32),
+                ack,
+                TCP_FLAG_PSH | TCP_FLAG_ACK,
+                TCP_DEFAULT_WINDOW,
+                &data[off..off + n],
+            )
+            .map_err(|_| SocketError::NoMemory)?;
+            let _ = crate::stack::deliver_loopback_v6_chain(
+                sock.net_ns_id.0,
+                lip6,
+                rip6,
+                crate::ipv6::IPV6_NEXT_TCP,
+                hops,
+                tc,
+                seg.as_slice(),
+            );
+            off += n;
+        }
+        sock.tx_bytes.fetch_add(send_len as u64, Ordering::Relaxed);
+        Ok(send_len)
+    }
+
+    /// N4.5: Send a TCP FIN over an active native IPv6 loopback connection (`shutdown(SHUT_WR)`).
+    pub fn tcp_v6_shutdown_wr(&self, sock: &SocketArc) -> Result<(), SocketError> {
+        let meta = sock.meta_snapshot();
+        let (Some(lip6), Some(lport), Some(rip6), Some(rport)) = (
+            meta.local_ip6.map(crate::ipv6::Ipv6Addr),
+            meta.local_port,
+            meta.remote_ip6.map(crate::ipv6::Ipv6Addr),
+            meta.remote_port,
+        ) else {
+            return Err(SocketError::InvalidState);
+        };
+        let fin_params = {
+            let mut tcp_guard = sock.tcp.lock();
+            let Some(ref mut tcp_st) = *tcp_guard else {
+                return Err(SocketError::InvalidState);
+            };
+            let tcb = &mut tcp_st.control;
+            if tcb.fin_sent {
+                None
+            } else {
+                let seq = tcb.snd_nxt;
+                let ack = tcb.rcv_nxt;
+                tcb.snd_nxt = tcb.snd_nxt.wrapping_add(1);
+                tcb.fin_sent = true;
+                tcb.state = match tcb.state {
+                    TcpState::Established => TcpState::FinWait1,
+                    TcpState::CloseWait => TcpState::LastAck,
+                    other => other,
+                };
+                Some((seq, ack))
+            }
+        };
+        if let Some((seq, ack)) = fin_params {
+            let seg = crate::tcp::build_tcp_segment_v6(
+                lip6,
+                rip6,
+                lport,
+                rport,
+                seq,
+                ack,
+                TCP_FLAG_FIN | TCP_FLAG_ACK,
+                TCP_DEFAULT_WINDOW,
+                &[],
+            )
+            .map_err(|_| SocketError::NoMemory)?;
+            let _ = crate::stack::deliver_loopback_v6_chain(
+                sock.net_ns_id.0,
+                lip6,
+                rip6,
+                crate::ipv6::IPV6_NEXT_TCP,
+                sock.ipv6_unicast_hops(),
+                sock.ipv6_tclass(),
+                seg.as_slice(),
+            );
+        }
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -16119,8 +17556,9 @@ mod tests {
     #[test]
     fn test_socket_domain_from_raw() {
         assert_eq!(SocketDomain::from_raw(2), Some(SocketDomain::Inet4));
+        assert_eq!(SocketDomain::from_raw(10), Some(SocketDomain::Inet6)); // AF_INET6
         assert_eq!(SocketDomain::from_raw(0), None);
-        assert_eq!(SocketDomain::from_raw(10), None); // AF_INET6
+        assert_eq!(SocketDomain::from_raw(99), None);
     }
 
     #[test]

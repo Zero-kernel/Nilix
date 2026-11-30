@@ -667,6 +667,27 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
         }
         crate::net_namespace::lookup_net_ns(ns_id).and_then(|ns| ns.net_config())
     }
+
+    fn ns_route_lookup_v4(
+        &self,
+        ns_id: u64,
+        dst: net::Ipv4Addr,
+        our_ip: Option<net::Ipv4Addr>,
+    ) -> Option<net::RouteLookupV4> {
+        if ns_id == 0 {
+            return net::root_lookup_v4_route(dst);
+        }
+        crate::net_namespace::lookup_net_ns(ns_id).map(|ns| ns.lookup_v4_route(dst, our_ip))
+    }
+
+    fn ns_eth0_is_up(&self, ns_id: u64) -> bool {
+        if ns_id == 0 {
+            return (net::root_eth0_flags() & net::IFF_UP) != 0;
+        }
+        crate::net_namespace::lookup_net_ns(ns_id)
+            .map(|ns| ns.eth0_is_up())
+            .unwrap_or(false)
+    }
 }
 
 /// Static instance of KernelNetNsDeviceHooks for registration.
@@ -868,6 +889,82 @@ pub(super) fn write_sockaddr_in(
     }
 
     Ok(())
+}
+
+/// N4.5: Read `struct sockaddr_in6` (28 bytes) from user space with length validation.
+pub(super) fn read_sockaddr_in6(user: *const u8, len: u32) -> Result<SockAddrIn6, SyscallError> {
+    if user.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let need = core::mem::size_of::<SockAddrIn6>() as u32;
+    if len < need {
+        return Err(SyscallError::EINVAL);
+    }
+    validate_user_ptr(user, need as usize)?;
+    let mut raw = [0u8; 28];
+    copy_from_user(&mut raw, user)?;
+    let mut sin6_addr = [0u8; 16];
+    sin6_addr.copy_from_slice(&raw[8..24]);
+    Ok(SockAddrIn6 {
+        sin6_family: u16::from_ne_bytes([raw[0], raw[1]]),
+        sin6_port: u16::from_ne_bytes([raw[2], raw[3]]),
+        sin6_flowinfo: u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        sin6_addr,
+        sin6_scope_id: u32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]),
+    })
+}
+
+#[inline]
+fn encode_sockaddr_in6_bytes(addr: &SockAddrIn6) -> [u8; 28] {
+    let mut raw = [0u8; 28];
+    raw[0..2].copy_from_slice(&addr.sin6_family.to_ne_bytes());
+    raw[2..4].copy_from_slice(&addr.sin6_port.to_ne_bytes());
+    raw[4..8].copy_from_slice(&addr.sin6_flowinfo.to_ne_bytes());
+    raw[8..24].copy_from_slice(&addr.sin6_addr);
+    raw[24..28].copy_from_slice(&addr.sin6_scope_id.to_ne_bytes());
+    raw
+}
+
+/// N4.5: Write `struct sockaddr_in6` (28 bytes) to user space with length tracking.
+pub(super) fn write_sockaddr_in6(
+    addr: &SockAddrIn6,
+    user_addr: *mut u8,
+    user_len: *mut u32,
+) -> Result<(), SyscallError> {
+    if user_addr.is_null() {
+        return Ok(());
+    }
+    if user_len.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    validate_user_ptr_mut(user_len as *mut u8, core::mem::size_of::<u32>())?;
+    let mut len_bytes = [0u8; 4];
+    copy_from_user(&mut len_bytes, user_len as *const u8)?;
+    let provided_len = u32::from_ne_bytes(len_bytes);
+    if (provided_len as i32) < 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let addr_bytes = encode_sockaddr_in6_bytes(addr);
+    let write_len = core::cmp::min(provided_len as usize, addr_bytes.len());
+    if write_len > 0 {
+        validate_user_ptr_mut(user_addr, write_len)?;
+        copy_to_user(user_addr, &addr_bytes[..write_len])?;
+    }
+    let actual = (addr_bytes.len() as u32).to_ne_bytes();
+    copy_to_user(user_len as *mut u8, &actual)?;
+    Ok(())
+}
+
+/// True when `socket` is an `AF_INET6` socket connected to a native IPv6 peer
+/// (i.e., not an IPv4-mapped `::ffff:a.b.c.d` peer).
+#[inline]
+fn is_native_v6_peer(socket: &net::SocketState) -> bool {
+    socket.domain == net::SocketDomain::Inet6
+        && socket
+            .remote_ip6()
+            .map(net::Ipv6Addr)
+            .is_some_and(|a| a.to_ipv4_mapped().is_none() && !a.is_unspecified())
 }
 
 /// Helper: Get socket handle from fd_table.
@@ -1094,8 +1191,11 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
     let proto =
         net::SocketProtocol::from_raw(protocol as u32, ty).ok_or(SyscallError::EPROTONOSUPPORT)?;
 
-    // Currently only support AF_INET
-    if domain_val != net::SocketDomain::Inet4 {
+    // Support AF_INET and AF_INET6 (N4.5)
+    if !matches!(
+        domain_val,
+        net::SocketDomain::Inet4 | net::SocketDomain::Inet6
+    ) {
         return Err(SyscallError::EAFNOSUPPORT);
     }
 
@@ -1158,10 +1258,10 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
                 };
                 match (ty, proto) {
                     (net::SocketType::Dgram, net::SocketProtocol::Udp) => net::socket_table()
-                        .create_udp_socket(label, prepared.net_ns_id())
+                        .create_udp_socket_in_domain(domain_val, label, prepared.net_ns_id())
                         .map_err(socket_error_to_syscall),
                     (net::SocketType::Stream, net::SocketProtocol::Tcp) => net::socket_table()
-                        .create_tcp_socket(label, prepared.net_ns_id())
+                        .create_tcp_socket_in_domain(domain_val, label, prepared.net_ns_id())
                         .map_err(socket_error_to_syscall),
                     _ => Err(SyscallError::EPROTONOSUPPORT),
                 }
@@ -1234,6 +1334,45 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
         return Err(SyscallError::EACCES);
     }
 
+    // Get current process context for LSM check
+    let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
+
+    // R49-3 FIX: Compute privileged port binding permission
+    // R134-3 FIX: Use host-mapped root check instead of namespace euid==0.
+    // Namespace root must NOT be able to bind privileged ports on the host network.
+    let has_net_bind_cap = current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE);
+    let can_bind_privileged = crate::current_is_host_root() || has_net_bind_cap;
+    const PRIVILEGED_PORT_LIMIT: u16 = 1024;
+
+    if socket.domain == net::SocketDomain::Inet6 {
+        let user_addr6 = read_sockaddr_in6(addr as *const u8, addrlen)?;
+        if user_addr6.sin6_family != AF_INET6 as u16 {
+            return Err(SyscallError::EAFNOSUPPORT);
+        }
+        let port = user_addr6.port();
+        if port != 0 && port < PRIVILEGED_PORT_LIMIT && !can_bind_privileged {
+            return Err(SyscallError::EACCES);
+        }
+        let ip6 = net::Ipv6Addr(user_addr6.sin6_addr);
+        let port_opt = if port == 0 { None } else { Some(port) };
+        let map_bind_v6_err = |e: net::SocketError| match e {
+            net::SocketError::InvalidState => SyscallError::EINVAL,
+            other => socket_error_to_syscall(other),
+        };
+        if socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp {
+            net::socket_table()
+                .bind_udp_v6(&socket, &ctx, cap_id, ip6, port_opt, can_bind_privileged)
+                .map_err(map_bind_v6_err)?;
+        } else if socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp {
+            net::socket_table()
+                .bind_tcp_v6(&socket, &ctx, cap_id, ip6, port_opt, can_bind_privileged)
+                .map_err(map_bind_v6_err)?;
+        } else {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        return Ok(0);
+    }
+
     // Read address from user space
     let user_addr = read_sockaddr_in(addr, addrlen)?;
     if user_addr.sin_family != AF_INET as u16 {
@@ -1243,17 +1382,7 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
     let port = user_addr.port();
     let ip = net::Ipv4Addr(user_addr.ip_bytes());
 
-    // Get current process context for LSM check
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-
-    // R49-3 FIX: Compute privileged port binding permission
-    // R134-3 FIX: Use host-mapped root check instead of namespace euid==0.
-    // Namespace root must NOT be able to bind privileged ports on the host network.
-    let has_net_bind_cap = current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE);
-    let can_bind_privileged = crate::current_is_host_root() || has_net_bind_cap;
-
     // Early check for privileged port access
-    const PRIVILEGED_PORT_LIMIT: u16 = 1024;
     if port != 0 && port < PRIVILEGED_PORT_LIMIT && !can_bind_privileged {
         return Err(SyscallError::EACCES);
     }
@@ -1358,6 +1487,19 @@ pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
     // R134-3 FIX: Use host-mapped root check instead of namespace euid==0.
     let has_net_bind_cap = current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE);
     let can_bind_privileged = crate::current_is_host_root() || has_net_bind_cap;
+
+    if socket.domain == net::SocketDomain::Inet6 && socket.local_port().is_none() {
+        net::socket_table()
+            .bind_tcp_v6(
+                &socket,
+                &ctx,
+                cap_id,
+                net::Ipv6Addr::UNSPECIFIED,
+                None,
+                can_bind_privileged,
+            )
+            .map_err(socket_error_to_syscall)?;
+    }
 
     net::socket_table()
         .listen(&socket, &ctx, cap_id, backlog as u32, can_bind_privileged)
@@ -1537,7 +1679,12 @@ pub(super) fn sys_accept_common(
     // descriptor is valid. Copy at most the caller-provided length and report
     // the actual sockaddr size; an invalid destination cannot kill the child.
     if !addr.is_null() {
-        if let (Some(rip), Some(rport)) = (child.remote_ip(), child.remote_port()) {
+        if child.domain == net::SocketDomain::Inet6 {
+            if let (Some(rip6), Some(rport)) = (child.remote_ip6(), child.remote_port()) {
+                let out = SockAddrIn6::from_addr(rip6, rport, 0);
+                let _ = write_sockaddr_in6(&out, addr as *mut u8, addrlen);
+            }
+        } else if let (Some(rip), Some(rport)) = (child.remote_ip(), child.remote_port()) {
             let out = SockAddrIn::from_addr(rip, rport);
             let _ = write_sockaddr_in(&out, addr, addrlen);
         }
@@ -1819,17 +1966,19 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
     let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
-    // Only stream sockets are supported for connect()
-    if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+    let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
+    let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
+    // Allow AF_INET6 UDP connect() in addition to TCP connect() (N4.5).
+    if !is_tcp && !(is_udp && socket.domain == net::SocketDomain::Inet6) {
         return Err(SyscallError::EOPNOTSUPP);
     }
 
-    // R152-1 FIX: CONNECT right required for connect()
-    if !entry.rights.allows(cap::CapRights::CONNECT) {
+    // R152-1 FIX: CONNECT right required for TCP connect(); UDP sockets don't mint CONNECT right.
+    if is_tcp && !entry.rights.allows(cap::CapRights::CONNECT) {
         return Err(SyscallError::EACCES);
     }
 
-    // WRITE right required to transmit SYN
+    // WRITE right required to transmit SYN or connect UDP peer
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
@@ -1839,19 +1988,65 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         return Err(SyscallError::EACCES);
     }
 
-    // Read destination address
-    let dest = read_sockaddr_in(addr, addrlen)?;
-    if dest.sin_family != AF_INET as u16 {
-        return Err(SyscallError::EAFNOSUPPORT);
-    }
-    let dst_port = dest.port();
-    if dst_port == 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    let dst_ip = net::Ipv4Addr(dest.ip_bytes());
-
     // Current process context for LSM
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
+
+    let (dst_ip, dst_port) = if socket.domain == net::SocketDomain::Inet6 {
+        let dest6 = read_sockaddr_in6(addr as *const u8, addrlen)?;
+        if dest6.sin6_family != AF_INET6 as u16 {
+            return Err(SyscallError::EAFNOSUPPORT);
+        }
+        let dst_port = dest6.port();
+        if dst_port == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let dst_ip6 = net::Ipv6Addr(dest6.sin6_addr);
+        if is_udp {
+            if let Some(_v4) = dst_ip6.to_ipv4_mapped() {
+                if socket.ipv6_v6only() {
+                    return Err(SyscallError::ENETUNREACH);
+                }
+            }
+            net::socket_table()
+                .connect_udp_v6(&socket, &ctx, cap_id, dst_ip6, dst_port)
+                .map_err(socket_error_to_syscall)?;
+            return Ok(0);
+        }
+        if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+            if socket.ipv6_v6only() {
+                return Err(SyscallError::ENETUNREACH);
+            }
+            (v4, dst_port)
+        } else {
+            // Native IPv6 TCP connect (loopback ::1 or local link-local).
+            match net::socket_table()
+                .tcp_v6_connect_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port)
+            {
+                Ok(()) => return Ok(0),
+                Err(e) => {
+                    let pe = socket.take_pending_error();
+                    if pe == 111 {
+                        return Err(SyscallError::ECONNREFUSED);
+                    }
+                    if !dst_ip6.is_loopback() {
+                        return Err(SyscallError::ENETUNREACH);
+                    }
+                    return Err(socket_error_to_syscall(e));
+                }
+            }
+        }
+    } else {
+        // Read destination address
+        let dest = read_sockaddr_in(addr, addrlen)?;
+        if dest.sin_family != AF_INET as u16 {
+            return Err(SyscallError::EAFNOSUPPORT);
+        }
+        let dst_port = dest.port();
+        if dst_port == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        (net::Ipv4Addr(dest.ip_bytes()), dst_port)
+    };
 
     // Source IP: resolve consistently with the IPv4 TX path (loopback -> 127.0.0.1,
     // external -> namespace our_ip) when unbound or bound to INADDR_ANY.
@@ -2004,8 +2199,40 @@ pub(super) fn sys_sendto(
     // Get current process context early
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
 
-    // TCP: send() semantics when dest_addr is NULL (connected socket)
+    // TCP (or connected AF_INET6 UDP): send() semantics when dest_addr is NULL
     if dest_addr.is_null() {
+        if is_udp && socket.domain == net::SocketDomain::Inet6 {
+            let (Some(rip6), Some(rport)) = (socket.remote_ip6(), socket.remote_port()) else {
+                return Err(SyscallError::EDESTADDRREQ);
+            };
+            if len > UDP_MAX_PAYLOAD {
+                return Err(SyscallError::EMSGSIZE);
+            }
+            let dst_ip6 = net::Ipv6Addr(rip6);
+            if len == 0 {
+                if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+                    if socket.ipv6_v6only() {
+                        return Err(SyscallError::ENETUNREACH);
+                    }
+                    return send_udp_payload(&socket, &ctx, cap_id, v4, rport, &[]);
+                }
+                return net::socket_table()
+                    .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, rport, &[])
+                    .map_err(socket_error_to_syscall);
+            }
+            validate_user_ptr(buf, len)?;
+            let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+            copy_from_user(&mut data, buf)?;
+            if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+                if socket.ipv6_v6only() {
+                    return Err(SyscallError::ENETUNREACH);
+                }
+                return send_udp_payload(&socket, &ctx, cap_id, v4, rport, &data);
+            }
+            return net::socket_table()
+                .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, rport, &data)
+                .map_err(socket_error_to_syscall);
+        }
         if !is_tcp {
             return Err(SyscallError::EDESTADDRREQ);
         }
@@ -2021,6 +2248,11 @@ pub(super) fn sys_sendto(
         // type, connection state, and LSM validation. The net-layer connected
         // fast path remains allocation-free and does not mutate TCP state.
         if len == 0 {
+            if is_native_v6_peer(&socket) {
+                return net::socket_table()
+                    .tcp_v6_send_loopback(&socket, &ctx, cap_id, &[])
+                    .map_err(socket_error_to_syscall);
+            }
             let (bytes_sent, segments) = net::socket_table()
                 .tcp_send(&socket, &ctx, cap_id, &[])
                 .map_err(socket_error_to_syscall)?;
@@ -2058,6 +2290,41 @@ pub(super) fn sys_sendto(
         return Err(SyscallError::EACCES);
     }
 
+    if socket.domain == net::SocketDomain::Inet6 {
+        let dest6 = read_sockaddr_in6(dest_addr as *const u8, addrlen)?;
+        if dest6.sin6_family != AF_INET6 as u16 {
+            return Err(SyscallError::EAFNOSUPPORT);
+        }
+        let dst_port = dest6.port();
+        if dst_port == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let dst_ip6 = net::Ipv6Addr(dest6.sin6_addr);
+        if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+            if socket.ipv6_v6only() {
+                return Err(SyscallError::ENETUNREACH);
+            }
+            if len == 0 {
+                return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &[]);
+            }
+            validate_user_ptr(buf, len)?;
+            let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+            copy_from_user(&mut data, buf)?;
+            return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
+        }
+        if len == 0 {
+            return net::socket_table()
+                .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port, &[])
+                .map_err(socket_error_to_syscall);
+        }
+        validate_user_ptr(buf, len)?;
+        let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+        copy_from_user(&mut data, buf)?;
+        return net::socket_table()
+            .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port, &data)
+            .map_err(socket_error_to_syscall);
+    }
+
     // Read destination address
     let dest = read_sockaddr_in(dest_addr, addrlen)?;
     if dest.sin_family != AF_INET as u16 {
@@ -2088,6 +2355,11 @@ pub(super) fn send_tcp_payload(
     cap_id: cap::CapId,
     data: &[u8],
 ) -> SyscallResult {
+    if is_native_v6_peer(socket) {
+        return net::socket_table()
+            .tcp_v6_send_loopback(socket, ctx, cap_id, data)
+            .map_err(socket_error_to_syscall);
+    }
     let remote_ip = socket
         .remote_ip()
         .map(net::Ipv4Addr)
@@ -2272,8 +2544,16 @@ pub(super) fn sys_recvfrom(
     net::socket_table()
         .recv_from_udp_with_commit(&socket, &ctx, cap_id, timeout, |pkt| {
             if !src_addr.is_null() {
-                let sockaddr = SockAddrIn::from_addr(pkt.src_ip.0, pkt.src_port);
-                write_sockaddr_in(&sockaddr, src_addr, addrlen)?;
+                if socket.domain == net::SocketDomain::Inet6 {
+                    let src6 = pkt
+                        .src_ip6
+                        .unwrap_or_else(|| net::Ipv6Addr::from_ipv4_mapped(pkt.src_ip).0);
+                    let sockaddr6 = SockAddrIn6::from_addr(src6, pkt.src_port, 0);
+                    write_sockaddr_in6(&sockaddr6, src_addr as *mut u8, addrlen)?;
+                } else {
+                    let sockaddr = SockAddrIn::from_addr(pkt.src_ip.0, pkt.src_port);
+                    write_sockaddr_in(&sockaddr, src_addr, addrlen)?;
+                }
             }
             let payload = pkt.payload();
             let copied = core::cmp::min(len, payload.len());
@@ -2362,17 +2642,31 @@ pub(super) fn recv_socket_into_iovecs(
             let mut out_namelen: Option<u32> = None;
             if let Some((name_ptr, name_cap)) = msg_name_out {
                 if !name_ptr.is_null() {
-                    let sockaddr = SockAddrIn::from_addr(pkt.src_ip.0, pkt.src_port);
-                    let mut addr_bytes = [0u8; 16];
-                    addr_bytes[0..2].copy_from_slice(&sockaddr.sin_family.to_ne_bytes());
-                    addr_bytes[2..4].copy_from_slice(&sockaddr.sin_port.to_ne_bytes());
-                    addr_bytes[4..8].copy_from_slice(&sockaddr.sin_addr);
-                    let write_len = core::cmp::min(name_cap as usize, addr_bytes.len());
-                    if write_len > 0 {
-                        validate_user_ptr_mut(name_ptr, write_len)?;
-                        copy_to_user(name_ptr, &addr_bytes[..write_len])?;
+                    if socket.domain == net::SocketDomain::Inet6 {
+                        let src6 = pkt
+                            .src_ip6
+                            .unwrap_or_else(|| net::Ipv6Addr::from_ipv4_mapped(pkt.src_ip).0);
+                        let sockaddr6 = SockAddrIn6::from_addr(src6, pkt.src_port, 0);
+                        let addr_bytes = encode_sockaddr_in6_bytes(&sockaddr6);
+                        let write_len = core::cmp::min(name_cap as usize, addr_bytes.len());
+                        if write_len > 0 {
+                            validate_user_ptr_mut(name_ptr, write_len)?;
+                            copy_to_user(name_ptr, &addr_bytes[..write_len])?;
+                        }
+                        out_namelen = Some(addr_bytes.len() as u32);
+                    } else {
+                        let sockaddr = SockAddrIn::from_addr(pkt.src_ip.0, pkt.src_port);
+                        let mut addr_bytes = [0u8; 16];
+                        addr_bytes[0..2].copy_from_slice(&sockaddr.sin_family.to_ne_bytes());
+                        addr_bytes[2..4].copy_from_slice(&sockaddr.sin_port.to_ne_bytes());
+                        addr_bytes[4..8].copy_from_slice(&sockaddr.sin_addr);
+                        let write_len = core::cmp::min(name_cap as usize, addr_bytes.len());
+                        if write_len > 0 {
+                            validate_user_ptr_mut(name_ptr, write_len)?;
+                            copy_to_user(name_ptr, &addr_bytes[..write_len])?;
+                        }
+                        out_namelen = Some(addr_bytes.len() as u32);
                     }
-                    out_namelen = Some(addr_bytes.len() as u32);
                 }
             }
             let payload = pkt.payload();
@@ -2501,6 +2795,11 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
             SyscallError::EMSGSIZE,
         )?;
         if data.is_empty() {
+            if is_native_v6_peer(&socket) {
+                return net::socket_table()
+                    .tcp_v6_send_loopback(&socket, &ctx, cap_id, &[])
+                    .map_err(socket_error_to_syscall);
+            }
             let (bytes_sent, segments) = net::socket_table()
                 .tcp_send(&socket, &ctx, cap_id, &[])
                 .map_err(socket_error_to_syscall)?;
@@ -2517,6 +2816,33 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
 
     if socket.local_port().is_none() && !entry.rights.allows(cap::CapRights::BIND) {
         return Err(SyscallError::EACCES);
+    }
+
+    if socket.domain == net::SocketDomain::Inet6 {
+        let dest6 = read_sockaddr_in6(hdr.msg_name as *const u8, hdr.msg_namelen)?;
+        if dest6.sin6_family != AF_INET6 as u16 {
+            return Err(SyscallError::EAFNOSUPPORT);
+        }
+        let dst_port = dest6.port();
+        if dst_port == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let dst_ip6 = net::Ipv6Addr(dest6.sin6_addr);
+        let data = gather_iovecs_from_user(
+            &iov_array,
+            mm::HeapClass::SocketPayload,
+            UDP_MAX_PAYLOAD,
+            SyscallError::EMSGSIZE,
+        )?;
+        if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+            if socket.ipv6_v6only() {
+                return Err(SyscallError::ENETUNREACH);
+            }
+            return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
+        }
+        return net::socket_table()
+            .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port, &data)
+            .map_err(socket_error_to_syscall);
     }
 
     let dest = read_sockaddr_in(hdr.msg_name as *const SockAddrIn, hdr.msg_namelen)?;
@@ -2620,6 +2946,14 @@ pub(super) fn sys_getsockname(fd: i32, addr: *mut SockAddrIn, addrlen: *mut u32)
         return Err(SyscallError::EFAULT);
     }
 
+    if socket.domain == net::SocketDomain::Inet6 {
+        let ip6 = socket.local_ip6().unwrap_or([0u8; 16]);
+        let port = socket.local_port().unwrap_or(0);
+        let out = SockAddrIn6::from_addr(ip6, port, 0);
+        write_sockaddr_in6(&out, addr as *mut u8, addrlen)?;
+        return Ok(0);
+    }
+
     let ip = socket.local_ip().unwrap_or([0, 0, 0, 0]);
     let port = socket.local_port().unwrap_or(0);
     let out = SockAddrIn::from_addr(ip, port);
@@ -2654,6 +2988,16 @@ pub(super) fn sys_getpeername(fd: i32, addr: *mut SockAddrIn, addrlen: *mut u32)
             ) => {}
             _ => return Err(SyscallError::ENOTCONN),
         }
+    }
+
+    if socket.domain == net::SocketDomain::Inet6 {
+        let (rip6, rport) = match (socket.remote_ip6(), socket.remote_port()) {
+            (Some(ip6), Some(port)) if port != 0 => (ip6, port),
+            _ => return Err(SyscallError::ENOTCONN),
+        };
+        let out = SockAddrIn6::from_addr(rip6, rport, 0);
+        write_sockaddr_in6(&out, addr as *mut u8, addrlen)?;
+        return Ok(0);
     }
 
     let (rip, rport) = match (socket.remote_ip(), socket.remote_port()) {
@@ -2785,6 +3129,55 @@ pub(super) fn sys_setsockopt(
             }
             Ok(0)
         }
+        (IPPROTO_IPV6, IPV6_V6ONLY) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            net::socket_table()
+                .set_ipv6_v6only(&socket, val != 0)
+                .map_err(|e| match e {
+                    net::SocketError::InvalidState => SyscallError::EINVAL,
+                    net::SocketError::InvalidDomain => SyscallError::ENOPROTOOPT,
+                    other => socket_error_to_syscall(other),
+                })?;
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val == -1 {
+                socket.set_ipv6_unicast_hops(net::DEFAULT_IPV6_HOP_LIMIT);
+            } else if (1..=255).contains(&val) {
+                socket.set_ipv6_unicast_hops(val as u8);
+            } else {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_TCLASS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if val == -1 {
+                socket.set_ipv6_tclass(0);
+            } else if (0..=255).contains(&val) {
+                socket.set_ipv6_tclass(val as u8);
+            } else {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_RECVPKTINFO) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let _val = read_i32_opt()?;
+            Ok(0)
+        }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
 }
@@ -2861,6 +3254,30 @@ pub(super) fn sys_getsockopt(
             write_i32(i32::from(socket.nodelay()))
         }
         (IPPROTO_IP, IP_TTL) => write_i32(socket.ip_ttl() as i32),
+        (IPPROTO_IPV6, IPV6_V6ONLY) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.ipv6_v6only()))
+        }
+        (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.ipv6_unicast_hops() as i32)
+        }
+        (IPPROTO_IPV6, IPV6_TCLASS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.ipv6_tclass() as i32)
+        }
+        (IPPROTO_IPV6, IPV6_RECVPKTINFO) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(0)
+        }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
 }
@@ -2908,6 +3325,18 @@ pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
 
     // Get current process context
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
+
+    if is_native_v6_peer(&socket) {
+        let mut net_ctx = net::socket_table().ctx_from_socket(&socket);
+        net_ctx.cap = Some(cap_id);
+        lsm::hook_net_shutdown(&ctx, &net_ctx, how).map_err(lsm_error_to_syscall)?;
+        if how != SHUT_RD {
+            net::socket_table()
+                .tcp_v6_shutdown_wr(&socket)
+                .map_err(socket_error_to_syscall)?;
+        }
+        return Ok(0);
+    }
 
     // Call tcp_shutdown
     match net::socket_table().tcp_shutdown(&socket, &ctx, cap_id, how) {
