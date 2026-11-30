@@ -5991,13 +5991,16 @@ impl Process {
     }
 
     /// N4.3: Re-queue a signal popped by `signalfd(2)` read if user `copyout`
-    /// faults (`EFAULT`), ensuring zero lost signals.
+    /// faults (`EFAULT`), ensuring zero lost signals without duplicating
+    /// standard (non-RT) signals in `rt_sigqueue`.
     pub(crate) fn requeue_signalfd_rollback(
         &mut self,
         signal: crate::signal::Signal,
         info: crate::signal::SigInfo,
     ) {
-        let _ = self.rt_sigqueue.push(info);
+        if signal.is_realtime() || !self.rt_sigqueue.has_signal(signal) {
+            let _ = self.rt_sigqueue.push(info);
+        }
         self.pending_signals.set(signal);
     }
 

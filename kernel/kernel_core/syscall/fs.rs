@@ -445,7 +445,14 @@ pub(super) fn sys_read(
 
     // X-2 安全修复：限制大小并提前验证
     let count = match count {
-        0 => return Ok(0),
+        0 => {
+            // Linux: read(fd, buf, 0) on eventfd/timerfd/signalfd returns EINVAL
+            // (minimum buffer size is 8B / 128B).
+            if fd_is_event_timer_signal(fd, entry_proc) {
+                return Err(SyscallError::EINVAL);
+            }
+            return Ok(0);
+        }
         c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
         c => c,
     };
@@ -604,7 +611,14 @@ pub(super) fn sys_write(
 
     // X-2 安全修复：限制大小并提前验证
     let count = match count {
-        0 => return Ok(0),
+        0 => {
+            // Linux: read(fd, buf, 0) on eventfd/timerfd/signalfd returns EINVAL
+            // (minimum buffer size is 8B / 128B).
+            if fd_is_event_timer_signal(fd, entry_proc) {
+                return Err(SyscallError::EINVAL);
+            }
+            return Ok(0);
+        }
         c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
         c => c,
     };
@@ -944,6 +958,25 @@ pub(super) fn fd_is_socket(fd: i32, entry_proc: Option<&ProcessArc>) -> bool {
     let proc = process.lock();
     proc.get_fd(fd)
         .map(|obj| obj.as_any().is::<SocketFile>() || obj.as_any().is::<UnixSocketFile>())
+        .unwrap_or(false)
+}
+
+/// N4.3: Check whether `fd` refers to an `eventfd`, `timerfd`, or `signalfd`
+/// (used on the cold `count == 0` path of `sys_read`/`sys_write`).
+fn fd_is_event_timer_signal(fd: i32, entry_proc: Option<&ProcessArc>) -> bool {
+    let process = match entry_proc {
+        Some(proc_arc) => proc_arc.clone(),
+        None => match current_pid().and_then(get_process) {
+            Some(proc_arc) => proc_arc,
+            None => return false,
+        },
+    };
+    let proc = process.lock();
+    proc.get_fd(fd)
+        .map(|obj| {
+            let a = obj.as_any();
+            a.is::<EventFdFile>() || a.is::<TimerFdFile>() || a.is::<SignalFdFile>()
+        })
         .unwrap_or(false)
 }
 

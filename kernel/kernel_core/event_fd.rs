@@ -207,21 +207,21 @@ impl EventFdInstance {
                     return Err(SyscallError::EBADF);
                 }
                 if g.count > 0 {
-                    let val = if self.semaphore {
+                    let (val, remaining) = if self.semaphore {
                         g.count -= 1;
-                        1u64
+                        (1u64, g.count)
                     } else {
                         let v = g.count;
                         g.count = 0;
-                        v
+                        (v, 0u64)
                     };
-                    Some(val)
+                    Some((val, remaining))
                 } else {
                     None
                 }
             };
 
-            if let Some(val) = claimed {
+            if let Some((val, remaining)) = claimed {
                 let bytes = val.to_ne_bytes();
                 if let Err(err) = copyout(&bytes) {
                     // Roll back claimed count so EFAULT never loses events.
@@ -235,6 +235,11 @@ impl EventFdInstance {
                     self.rx_wait.wake_all();
                     wait_key::notify_wait_key(WaitKey::EventFd(self.id));
                     return Err(err);
+                }
+                if remaining > 0 {
+                    // Semaphore relay wake so additional blocked readers never starve.
+                    self.bump_rx_seq();
+                    self.rx_wait.wake_one();
                 }
                 self.bump_tx_seq();
                 self.tx_wait.wake_all();
@@ -258,6 +263,9 @@ impl EventFdInstance {
                 continue;
             }
             crate::reschedule_if_needed();
+            if self.rx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
             match self.rx_wait.wait_with_timeout(None) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
@@ -323,6 +331,9 @@ impl EventFdInstance {
                 continue;
             }
             crate::reschedule_if_needed();
+            if self.tx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
             match self.tx_wait.wait_with_timeout(None) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
@@ -544,25 +555,34 @@ impl TimerFdInstance {
                 (old_int, old_rem, false)
             } else {
                 g.interval_ns = new_interval_ns;
-                let target_mono = if abstime {
-                    if self.clockid == CLOCK_REALTIME {
-                        if new_value_ns <= now_real {
-                            // Already in the past -> compute delta below now_mono
-                            // so periodic overruns match elapsed wall time.
-                            let past = now_real.saturating_sub(new_value_ns);
-                            now_mono.saturating_sub(past)
-                        } else {
+                if abstime && self.clockid == CLOCK_REALTIME && new_value_ns <= now_real {
+                    // Exact CLOCK_REALTIME past-deadline math (never clamps at boot-time
+                    // 0 in monotonic space, preserving exact overrun count and periodic phase).
+                    let overdue = now_real.saturating_sub(new_value_ns);
+                    if new_interval_ns == 0 {
+                        g.expirations = 1;
+                        g.expiry_mono_ns = None;
+                    } else {
+                        let ticks = (overdue / new_interval_ns).saturating_add(1);
+                        let rem_to_next = new_interval_ns - (overdue % new_interval_ns);
+                        g.expirations = ticks;
+                        g.expiry_mono_ns = Some(now_mono.saturating_add(rem_to_next));
+                    }
+                    (old_int, old_rem, true)
+                } else {
+                    let target_mono = if abstime {
+                        if self.clockid == CLOCK_REALTIME {
                             now_mono.saturating_add(new_value_ns.saturating_sub(now_real))
+                        } else {
+                            new_value_ns
                         }
                     } else {
-                        new_value_ns
-                    }
-                } else {
-                    now_mono.saturating_add(new_value_ns)
-                };
-                g.expiry_mono_ns = Some(target_mono);
-                let fired = g.advance(now_mono);
-                (old_int, old_rem, fired)
+                        now_mono.saturating_add(new_value_ns)
+                    };
+                    g.expiry_mono_ns = Some(target_mono);
+                    let fired = g.advance(now_mono);
+                    (old_int, old_rem, fired)
+                }
             }
         };
 
@@ -615,6 +635,10 @@ impl TimerFdInstance {
         };
         if fired {
             recompute_next_timerfd_expiry();
+            // Wake any thread blocked in `read(timerfd)` since we already
+            // advanced `expiry_mono_ns` ahead of `drain_deferred_timerfds()`.
+            self.bump_notify_seq();
+            self.wait_q.wake_all();
         }
         if closed {
             PollStatus {
@@ -703,6 +727,9 @@ impl TimerFdInstance {
                 continue;
             }
             crate::reschedule_if_needed();
+            if self.notify_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
             match self.wait_q.wait_with_timeout(remaining_ns) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => {
@@ -1000,7 +1027,9 @@ impl SignalFdInstance {
             let mut popped: [(Signal, SigInfo); MAX_BATCH] =
                 [(Signal::SIGUSR1, SigInfo::default_for(Signal::SIGUSR1)); MAX_BATCH];
             let mut count = 0usize;
+            let mut more_matching = false;
             let mut other_deliverable = false;
+            let nonblock = self.is_nonblock();
 
             {
                 let mut proc = proc_arc.lock();
@@ -1012,7 +1041,9 @@ impl SignalFdInstance {
                         break;
                     }
                 }
-                if count == 0 {
+                if count > 0 {
+                    more_matching = (proc.pending_bits() & mask) != 0;
+                } else if !nonblock {
                     let actions = proc.sigactions.lock();
                     other_deliverable = crate::signal::select_for_delivery(
                         proc.wait_pending_bits() & !mask & !crate::signal::uncatchable_mask(),
@@ -1049,10 +1080,14 @@ impl SignalFdInstance {
                     wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
                     return Err(err);
                 }
+                if more_matching {
+                    self.bump_notify_seq();
+                    self.wait_q.wake_one();
+                }
                 return Ok(total_bytes);
             }
 
-            if self.is_nonblock() {
+            if nonblock {
                 return Err(SyscallError::EAGAIN);
             }
             if other_deliverable || crate::process::wait_should_abort(pid) {
@@ -1063,6 +1098,9 @@ impl SignalFdInstance {
                 continue;
             }
             crate::reschedule_if_needed();
+            if self.notify_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
             match self.wait_q.wait_with_timeout(None) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
@@ -1336,5 +1374,47 @@ mod tests {
         );
 
         close_signalfd(sfd.id);
+    }
+
+    #[test]
+    fn n4_3_timerfd_realtime_past_abstime_and_lazy_poll_wake() {
+        mm::publish_heap_budgets();
+
+        // Advance monotonic clock to >= 5ms and seed a wall-clock offset of 100s
+        // so a CLOCK_REALTIME deadline 50s in the past precedes boot time (0 mono).
+        for _ in 0..5 {
+            crate::time::on_timer_tick();
+        }
+        let now_real = crate::time::realtime_ns();
+        let tfd = create_timerfd(CLOCK_REALTIME, true).expect("realtime timerfd");
+        // Set deadline 2.5ms in the past with 1ms interval -> exact overrun count = 3.
+        let past_real = now_real.saturating_sub(2_500_000).max(1);
+        let expected_min = (now_real.saturating_sub(past_real) / 1_000_000) + 1;
+        tfd.settime(TFD_TIMER_ABSTIME, 1_000_000, past_real)
+            .expect("realtime past abstime");
+
+        let mut out = [0u8; 8];
+        assert_eq!(
+            tfd.read_with_commit(8, &mut |b| {
+                out.copy_from_slice(b);
+                Ok(())
+            }),
+            Ok(8)
+        );
+        assert!(u64::from_ne_bytes(out) >= expected_min);
+
+        // Verify lazy advance in poll_readiness bumps notify_seq so a concurrent
+        // blocked read(tfd) is never stranded.
+        let tfd2 = create_timerfd(CLOCK_MONOTONIC, true).expect("mono timerfd");
+        tfd2.settime(0, 0, 1_000_000).expect("arm 1ms");
+        let seq_before = tfd2.notify_seq.load(Ordering::SeqCst);
+        for _ in 0..2 {
+            crate::time::on_timer_tick();
+        }
+        assert!(tfd2.poll_readiness().readable);
+        assert_ne!(tfd2.notify_seq.load(Ordering::SeqCst), seq_before);
+
+        close_timerfd(tfd.id);
+        close_timerfd(tfd2.id);
     }
 }
