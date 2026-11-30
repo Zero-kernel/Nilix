@@ -425,6 +425,8 @@ pub extern "C" fn _start() -> ! {
     test_n4_2_waitkey_epoll_and_event_driven_poll(&mut results);
     // N4.3: eventfd/eventfd2, timerfd_*, and signalfd/signalfd4 wired into WaitKey + epoll/poll.
     test_n4_3_eventfd_timerfd_and_signalfd(&mut results);
+    // N4.4: memfd_create+seals, membarrier, rseq (incl. rseq_cs abort on signal), and clone3.
+    test_n4_4_memfd_membarrier_rseq_and_clone3(&mut results);
 
     // Print summary
     println("");
@@ -18682,4 +18684,565 @@ fn test_n4_3_eventfd_timerfd_and_signalfd(results: &mut TestResult) {
     results.pass(
         "N4.3 eventfd/eventfd2, timerfd_*, and signalfd/signalfd4 with unified WaitKey + epoll/poll",
     );
+}
+
+// ============================================================================
+// N4.4: memfd_create + file seals, membarrier, rseq, and clone3
+// ============================================================================
+
+const N44_SYS_MEMFD_CREATE: u64 = 319;
+const N44_SYS_MEMBARRIER: u64 = 324;
+const N44_SYS_RSEQ: u64 = 334;
+const N44_SYS_CLONE3: u64 = 435;
+const N44_SYS_FTRUNCATE: u64 = 77;
+const N44_SYS_MSYNC: u64 = 26;
+const N44_SYS_PREAD64: u64 = 17;
+const N44_SYS_FCNTL: u64 = 72;
+const N44_SYS_FORK: u64 = 57;
+const N44_SYS_SCHED_YIELD: u64 = 24;
+
+const N44_MFD_CLOEXEC: u64 = 0x0001;
+const N44_MFD_ALLOW_SEALING: u64 = 0x0002;
+const N44_MFD_NOEXEC_SEAL: u64 = 0x0008;
+const N44_MFD_EXEC: u64 = 0x0010;
+
+const N44_F_GETFD: u64 = 1;
+const N44_F_ADD_SEALS: u64 = 1033;
+const N44_F_GET_SEALS: u64 = 1034;
+const N44_F_SEAL_SEAL: u64 = 0x0001;
+const N44_F_SEAL_SHRINK: u64 = 0x0002;
+const N44_F_SEAL_GROW: u64 = 0x0004;
+const N44_F_SEAL_WRITE: u64 = 0x0008;
+const N44_F_SEAL_EXEC: u64 = 0x0020;
+
+const N44_MB_QUERY: u64 = 0;
+const N44_MB_GLOBAL: u64 = 1 << 0;
+const N44_MB_GLOBAL_EXPEDITED: u64 = 1 << 1;
+const N44_MB_PRIVATE_EXPEDITED: u64 = 1 << 3;
+const N44_MB_REG_PRIVATE_EXPEDITED: u64 = 1 << 4;
+const N44_MB_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 5;
+const N44_MB_REG_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 6;
+
+const N44_RSEQ_SIG: u32 = 0x5305_3053;
+
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct N44Rseq {
+    cpu_id_start: u32,
+    cpu_id: u32,
+    rseq_cs: u64,
+    flags: u32,
+    node_id: u32,
+    mm_cid: u32,
+    _pad: u32,
+}
+
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct N44RseqCs {
+    version: u32,
+    flags: u32,
+    start_ip: u64,
+    post_commit_offset: u64,
+    abort_ip: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct N44CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
+static N44_RSEQ_SIG_HITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static N44_CLONE3_THREAD_DONE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static N44_CLONE3_CHILD_TID: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn n44_rseq_sig_handler(_sig: i32) {
+    N44_RSEQ_SIG_HITS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+}
+
+extern "C" fn n44_clone3_thread_entry() -> ! {
+    // Exercise membarrier(PRIVATE_EXPEDITED) from a sibling CLONE_VM thread
+    // sharing MmState::membarrier_state registered by the parent.
+    let mb_r = unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_PRIVATE_EXPEDITED, 0, 0) };
+    let val = if mb_r == 0 { 1 } else { 2 };
+    N44_CLONE3_THREAD_DONE.store(val, core::sync::atomic::Ordering::SeqCst);
+    let _ = unsafe { syscall1(60, 0) };
+    loop {}
+}
+
+core::arch::global_asm!(
+    ".pushsection .text",
+    ".global n44_rseq_run_cs",
+    ".global n44_rseq_cs_start",
+    ".global n44_rseq_cs_post",
+    ".global n44_rseq_cs_abort",
+    "n44_rseq_run_cs:",
+    "    mov [rdi], rsi",
+    "n44_rseq_cs_start:",
+    "    mov rdi, rdx",
+    "    mov rsi, rcx",
+    "    mov edx, 10",
+    "    mov eax, 234",
+    "    syscall",
+    "    xor eax, eax",
+    "    nop",
+    "n44_rseq_cs_post:",
+    "    ret",
+    "    .long 0x53053053",
+    "n44_rseq_cs_abort:",
+    "    mov eax, 1",
+    "    ret",
+    ".global n44_clone3_with_entry",
+    "n44_clone3_with_entry:",
+    "    mov r8, rdx",
+    "    mov eax, 435",
+    "    syscall",
+    "    test rax, rax",
+    "    jnz 1f",
+    "    and rsp, -16",
+    "    call r8",
+    "    ud2",
+    "1:",
+    "    ret",
+    ".popsection",
+);
+
+extern "C" {
+    fn n44_rseq_run_cs(rseq_cs_slot: *mut u64, cs_ptr: u64, pid: u64, tid: u64) -> u64;
+    fn n44_rseq_cs_start();
+    fn n44_rseq_cs_post();
+    fn n44_rseq_cs_abort();
+    fn n44_clone3_with_entry(uargs: *const u8, size: usize, entry: extern "C" fn() -> !) -> i64;
+}
+
+fn test_n4_4_memfd_membarrier_rseq_and_clone3(results: &mut TestResult) {
+    use core::sync::atomic::Ordering;
+
+    // ---- 1. memfd_create + F_ADD_SEALS / F_GET_SEALS + MAP_SHARED ----
+    let bad_flags = unsafe { syscall2(N44_SYS_MEMFD_CREATE, b"bad\0".as_ptr() as u64, 0x8000) };
+    let bad_combo = unsafe {
+        syscall2(
+            N44_SYS_MEMFD_CREATE,
+            b"bad\0".as_ptr() as u64,
+            N44_MFD_NOEXEC_SEAL | N44_MFD_EXEC,
+        )
+    };
+    let bad_null = unsafe { syscall2(N44_SYS_MEMFD_CREATE, 0, 0) };
+    if errno(bad_flags) != EINVAL || errno(bad_combo) != EINVAL || errno(bad_null) != EFAULT {
+        results.fail("n4_4: memfd_create negative validation mismatch");
+        return;
+    }
+
+    let mfd = unsafe {
+        syscall2(
+            N44_SYS_MEMFD_CREATE,
+            b"n44-memfd\0".as_ptr() as u64,
+            N44_MFD_CLOEXEC | N44_MFD_ALLOW_SEALING,
+        )
+    };
+    if (mfd as i64) < 0 {
+        results.fail("n4_4: memfd_create failed");
+        return;
+    }
+    let fd_flags = unsafe { syscall3(N44_SYS_FCNTL, mfd, N44_F_GETFD, 0) };
+    let init_seals = unsafe { syscall3(N44_SYS_FCNTL, mfd, N44_F_GET_SEALS, 0) };
+    if fd_flags != 1 || init_seals != 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, mfd) };
+        results.fail("n4_4: memfd CLOEXEC or initial seals mismatch");
+        return;
+    }
+
+    let msg = b"hello memfd";
+    let nw = unsafe { syscall3(SYS_WRITE, mfd, msg.as_ptr() as u64, msg.len() as u64) };
+    let r_trunc = unsafe { syscall2(N44_SYS_FTRUNCATE, mfd, 4096) };
+    if nw != msg.len() as u64 || r_trunc != 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, mfd) };
+        results.fail("n4_4: memfd write or ftruncate failed");
+        return;
+    }
+
+    // Writable MAP_SHARED mapping on memfd: write through map, msync, verify pread64,
+    // and verify F_SEAL_WRITE fails EBUSY while mapping is active.
+    let map = unsafe {
+        syscall6(
+            SYS_MMAP,
+            0,
+            4096,
+            (PROT_READ | PROT_WRITE) as u64,
+            MAP_SHARED as u64,
+            mfd,
+            0,
+        )
+    };
+    if (map as i64) < 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, mfd) };
+        results.fail("n4_4: memfd MAP_SHARED mmap failed");
+        return;
+    }
+    let first_byte = unsafe { *(map as *const u8) };
+    unsafe {
+        *(map as *mut u8) = b'H';
+    }
+    let r_msync = unsafe { syscall3(N44_SYS_MSYNC, map, 4096, 4) }; // MS_SYNC = 4
+    let mut rbuf = [0u8; 16];
+    let nr = unsafe { syscall4(N44_SYS_PREAD64, mfd, rbuf.as_mut_ptr() as u64, 11, 0) };
+    let r_busy_seal = unsafe { syscall3(N44_SYS_FCNTL, mfd, N44_F_ADD_SEALS, N44_F_SEAL_WRITE) };
+    let r_unmap = unsafe { syscall2(SYS_MUNMAP, map, 4096) };
+    if first_byte != b'h'
+        || r_msync != 0
+        || nr != 11
+        || &rbuf[..11] != b"Hello memfd"
+        || errno(r_busy_seal) != 16 // EBUSY
+        || r_unmap != 0
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, mfd) };
+        results.fail("n4_4: memfd MAP_SHARED coherence or F_SEAL_WRITE EBUSY failed");
+        return;
+    }
+
+    // After unmap, add SHRINK | GROW | WRITE seals and verify enforcement.
+    let target_seals = N44_F_SEAL_SHRINK | N44_F_SEAL_GROW | N44_F_SEAL_WRITE;
+    let r_add = unsafe { syscall3(N44_SYS_FCNTL, mfd, N44_F_ADD_SEALS, target_seals) };
+    let got_seals = unsafe { syscall3(N44_SYS_FCNTL, mfd, N44_F_GET_SEALS, 0) };
+    let r_w_sealed = unsafe { syscall3(SYS_WRITE, mfd, b"x".as_ptr() as u64, 1) };
+    let r_shrink = unsafe { syscall2(N44_SYS_FTRUNCATE, mfd, 128) };
+    let r_grow = unsafe { syscall2(N44_SYS_FTRUNCATE, mfd, 8192) };
+    let r_mmap_rw = unsafe {
+        syscall6(
+            SYS_MMAP,
+            0,
+            4096,
+            (PROT_READ | PROT_WRITE) as u64,
+            MAP_SHARED as u64,
+            mfd,
+            0,
+        )
+    };
+    let map_ro = unsafe {
+        syscall6(
+            SYS_MMAP,
+            0,
+            4096,
+            PROT_READ as u64,
+            MAP_SHARED as u64,
+            mfd,
+            0,
+        )
+    };
+    let ro_ok = (map_ro as i64) >= 0 && unsafe { *(map_ro as *const u8) } == b'H';
+    if (map_ro as i64) >= 0 {
+        let _ = unsafe { syscall2(SYS_MUNMAP, map_ro, 4096) };
+    }
+    let r_seal_lock = unsafe { syscall3(N44_SYS_FCNTL, mfd, N44_F_ADD_SEALS, N44_F_SEAL_SEAL) };
+    let r_after_lock = unsafe { syscall3(N44_SYS_FCNTL, mfd, N44_F_ADD_SEALS, N44_F_SEAL_EXEC) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, mfd) };
+
+    if r_add != 0
+        || got_seals != target_seals
+        || errno(r_w_sealed) != EPERM
+        || errno(r_shrink) != EPERM
+        || errno(r_grow) != EPERM
+        || errno(r_mmap_rw) != EPERM
+        || !ro_ok
+        || r_seal_lock != 0
+        || errno(r_after_lock) != EPERM
+    {
+        results.fail("n4_4: memfd seal enforcement mismatch");
+        return;
+    }
+
+    // Default memfd without MFD_ALLOW_SEALING starts permanently sealed (F_SEAL_SEAL).
+    let mfd_def = unsafe { syscall2(N44_SYS_MEMFD_CREATE, b"\0".as_ptr() as u64, 0) };
+    let mfd_noexec = unsafe {
+        syscall2(
+            N44_SYS_MEMFD_CREATE,
+            b"nx\0".as_ptr() as u64,
+            N44_MFD_NOEXEC_SEAL,
+        )
+    };
+    if (mfd_def as i64) < 0 || (mfd_noexec as i64) < 0 {
+        results.fail("n4_4: default/noexec memfd_create failed");
+        return;
+    }
+    let def_seals = unsafe { syscall3(N44_SYS_FCNTL, mfd_def, N44_F_GET_SEALS, 0) };
+    let nx_seals = unsafe { syscall3(N44_SYS_FCNTL, mfd_noexec, N44_F_GET_SEALS, 0) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, mfd_def) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, mfd_noexec) };
+    if def_seals != N44_F_SEAL_SEAL || nx_seals != (N44_F_SEAL_SEAL | N44_F_SEAL_EXEC) {
+        results.fail("n4_4: default/noexec memfd initial seals mismatch");
+        return;
+    }
+
+    // ---- 2. membarrier(2) ----
+    let mb_mask = unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_QUERY, 0, 0) };
+    let mb_bad_flags = unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_QUERY, 1, 0) };
+    let mb_unreg = unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_PRIVATE_EXPEDITED, 0, 0) };
+    let mb_reg_sc = unsafe {
+        syscall3(
+            N44_SYS_MEMBARRIER,
+            N44_MB_REG_PRIVATE_EXPEDITED_SYNC_CORE,
+            0,
+            0,
+        )
+    };
+    let mb_still_unreg = unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_PRIVATE_EXPEDITED, 0, 0) };
+    let mb_sc_ok =
+        unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) };
+    let mb_reg_pe = unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_REG_PRIVATE_EXPEDITED, 0, 0) };
+    let mb_pe_ok = unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_PRIVATE_EXPEDITED, 0, 0) };
+    let mb_glob = unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_GLOBAL, 0, 0) };
+    let mb_gexp = unsafe { syscall3(N44_SYS_MEMBARRIER, N44_MB_GLOBAL_EXPEDITED, 0, 0) };
+    if (mb_mask & (N44_MB_GLOBAL | N44_MB_PRIVATE_EXPEDITED | N44_MB_PRIVATE_EXPEDITED_SYNC_CORE))
+        != (N44_MB_GLOBAL | N44_MB_PRIVATE_EXPEDITED | N44_MB_PRIVATE_EXPEDITED_SYNC_CORE)
+        || errno(mb_bad_flags) != EINVAL
+        || errno(mb_unreg) != EPERM
+        || mb_reg_sc != 0
+        || errno(mb_still_unreg) != EPERM
+        || mb_sc_ok != 0
+        || mb_reg_pe != 0
+        || mb_pe_ok != 0
+        || mb_glob != 0
+        || mb_gexp != 0
+    {
+        results.fail("n4_4: membarrier query/register/execute contract mismatch");
+        return;
+    }
+
+    // ---- 3. rseq(2) + live rseq_cs abort on signal delivery ----
+    let rseq_child = unsafe { syscall0(N44_SYS_FORK) };
+    if (rseq_child as i64) < 0 {
+        results.fail("n4_4: fork for rseq child failed");
+        return;
+    }
+    if rseq_child == 0 {
+        let mut rseq = N44Rseq {
+            cpu_id_start: u32::MAX,
+            cpu_id: u32::MAX,
+            rseq_cs: 0,
+            flags: 0,
+            node_id: u32::MAX,
+            mm_cid: u32::MAX,
+            _pad: 0,
+        };
+        let rseq_ptr = &mut rseq as *mut N44Rseq as u64;
+        // Unaligned pointer -> EINVAL.
+        let r_unaligned =
+            unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr + 8, 32, 0, N44_RSEQ_SIG as u64) };
+        let r_reg = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 32, 0, N44_RSEQ_SIG as u64) };
+        let r_dup = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 32, 0, N44_RSEQ_SIG as u64) };
+        let r_mismatch = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 32, 0, 0x1234) };
+
+        let cpu0_start = rseq.cpu_id_start;
+        let cpu0 = rseq.cpu_id;
+
+        // Install SIGUSR1 handler and trigger rseq_cs abort via self-tgkill inside [start_ip, post_ip).
+        let act: [u64; 4] = [
+            n44_rseq_sig_handler as extern "C" fn(i32) as usize as u64,
+            SA_RESTORER_FLAG,
+            pi_sigreturn_trampoline as unsafe extern "C" fn() as usize as u64,
+            0,
+        ];
+        let r_sa = unsafe { syscall4(SYS_RT_SIGACTION, SIGUSR1_NR, act.as_ptr() as u64, 0, 8) };
+        N44_RSEQ_SIG_HITS.store(0, Ordering::SeqCst);
+
+        let start_ip = n44_rseq_cs_start as unsafe extern "C" fn() as usize as u64;
+        let post_ip = n44_rseq_cs_post as unsafe extern "C" fn() as usize as u64;
+        let abort_ip = n44_rseq_cs_abort as unsafe extern "C" fn() as usize as u64;
+        let cs = N44RseqCs {
+            version: 0,
+            flags: 0,
+            start_ip,
+            post_commit_offset: post_ip - start_ip,
+            abort_ip,
+        };
+        let my_pid = unsafe { sys_getpid() };
+        let my_tid = unsafe { sys_gettid() };
+        let aborted = unsafe {
+            n44_rseq_run_cs(
+                &mut rseq.rseq_cs as *mut u64,
+                &cs as *const N44RseqCs as u64,
+                my_pid,
+                my_tid,
+            )
+        };
+        let cs_after = unsafe { core::ptr::read_volatile(&rseq.rseq_cs) };
+        let sig_hits = N44_RSEQ_SIG_HITS.load(Ordering::SeqCst);
+
+        // Wrong-sig unregister -> EINVAL; matching unregister -> 0; double unregister -> EINVAL.
+        let r_unreg_bad = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 32, 1, 0x9999) };
+        let r_unreg_ok = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 32, 1, N44_RSEQ_SIG as u64) };
+        let r_unreg_again = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 32, 1, N44_RSEQ_SIG as u64) };
+
+        let ok = errno(r_unaligned) == EINVAL
+            && r_reg == 0
+            && errno(r_dup) == 16 // EBUSY
+            && errno(r_mismatch) == EINVAL
+            && cpu0_start == cpu0
+            && cpu0 < 64
+            && r_sa == 0
+            && aborted == 1
+            && cs_after == 0
+            && sig_hits == 1
+            && errno(r_unreg_bad) == EINVAL
+            && r_unreg_ok == 0
+            && errno(r_unreg_again) == EINVAL;
+        let _ = unsafe { syscall1(60, if ok { 0 } else { 7 }) };
+        loop {}
+    }
+    let mut rseq_status: i32 = -1;
+    let r_wrseq = unsafe {
+        syscall4(
+            N25_SYS_WAIT4,
+            rseq_child,
+            &mut rseq_status as *mut i32 as u64,
+            0,
+            0,
+        )
+    };
+    if r_wrseq != rseq_child || rseq_status != 0 {
+        results.fail("n4_4: rseq registration, CPU-ID update, or rseq_cs abort failed");
+        return;
+    }
+
+    // ---- 4. clone3(2): negative checks, fork-like clone3, and threaded clone3 ----
+    let bad_args = N44CloneArgs {
+        flags: 17, // CSIGNAL in flags is forbidden
+        pidfd: 0,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: 0,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: 0,
+    };
+    let r_c3_small =
+        unsafe { syscall2(N44_SYS_CLONE3, &bad_args as *const N44CloneArgs as u64, 32) };
+    let r_c3_huge = unsafe {
+        syscall2(
+            N44_SYS_CLONE3,
+            &bad_args as *const N44CloneArgs as u64,
+            8192,
+        )
+    };
+    let r_c3_csig =
+        unsafe { syscall2(N44_SYS_CLONE3, &bad_args as *const N44CloneArgs as u64, 88) };
+    let mut ext_buf = [0u8; 96];
+    ext_buf[90] = 1; // non-zero trailing byte -> E2BIG (7)
+    let r_c3_ext_nz = unsafe { syscall2(N44_SYS_CLONE3, ext_buf.as_ptr() as u64, 96) };
+    if errno(r_c3_small) != EINVAL
+        || errno(r_c3_huge) != 7 // E2BIG
+        || errno(r_c3_csig) != EINVAL
+        || errno(r_c3_ext_nz) != 7
+    // E2BIG
+    {
+        results.fail("n4_4: clone3 negative validation mismatch");
+        return;
+    }
+
+    // Fork-like clone3 with zero-extended 96-byte struct (exit_signal = SIGCHLD = 17).
+    ext_buf[90] = 0;
+    ext_buf[32..40].copy_from_slice(&17u64.to_ne_bytes());
+    let c3_fork = unsafe { syscall2(N44_SYS_CLONE3, ext_buf.as_ptr() as u64, 96) };
+    if (c3_fork as i64) < 0 {
+        results.fail("n4_4: fork-like clone3 failed");
+        return;
+    }
+    if c3_fork == 0 {
+        let _ = unsafe { syscall1(60, 42) };
+        loop {}
+    }
+    let mut c3_fstatus: i32 = -1;
+    let r_wf = unsafe {
+        syscall4(
+            N25_SYS_WAIT4,
+            c3_fork,
+            &mut c3_fstatus as *mut i32 as u64,
+            0,
+            0,
+        )
+    };
+    if r_wf != c3_fork || ((c3_fstatus >> 8) & 0xff) != 42 {
+        results.fail("n4_4: fork-like clone3 exit status mismatch");
+        return;
+    }
+
+    // Threaded clone3 sharing VM/FS/FILES/SIGHAND/THREAD with explicit stack base+size.
+    let tstack = unsafe {
+        syscall6(
+            SYS_MMAP,
+            0,
+            65536,
+            (PROT_READ | PROT_WRITE) as u64,
+            (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+            u64::MAX,
+            0,
+        )
+    };
+    if (tstack as i64) < 0 {
+        results.fail("n4_4: mmap for clone3 thread stack failed");
+        return;
+    }
+    N44_CLONE3_THREAD_DONE.store(0, Ordering::SeqCst);
+    N44_CLONE3_CHILD_TID.store(1, Ordering::SeqCst);
+    let mut parent_tid: i32 = 0;
+    let t_args = N44CloneArgs {
+        flags: 0x0000_0100 // CLONE_VM
+            | 0x0000_0200 // CLONE_FS
+            | 0x0000_0400 // CLONE_FILES
+            | 0x0000_0800 // CLONE_SIGHAND
+            | 0x0001_0000 // CLONE_THREAD
+            | 0x0010_0000 // CLONE_PARENT_SETTID
+            | 0x0020_0000, // CLONE_CHILD_CLEARTID
+        pidfd: 0,
+        child_tid: &N44_CLONE3_CHILD_TID as *const core::sync::atomic::AtomicI32 as u64,
+        parent_tid: &mut parent_tid as *mut i32 as u64,
+        exit_signal: 0,
+        stack: tstack,
+        stack_size: 65536,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: 0,
+    };
+    let c3_tid = unsafe {
+        n44_clone3_with_entry(
+            &t_args as *const N44CloneArgs as *const u8,
+            core::mem::size_of::<N44CloneArgs>(),
+            n44_clone3_thread_entry,
+        )
+    };
+    if c3_tid <= 0 {
+        let _ = unsafe { syscall2(SYS_MUNMAP, tstack, 65536) };
+        results.fail("n4_4: threaded clone3 failed");
+        return;
+    }
+    let mut spins = 0u32;
+    while N44_CLONE3_CHILD_TID.load(Ordering::Acquire) != 0 && spins < 200_000 {
+        let _ = unsafe { syscall0(N44_SYS_SCHED_YIELD) };
+        spins += 1;
+    }
+    let t_done = N44_CLONE3_THREAD_DONE.load(Ordering::Acquire);
+    let ctid_after = N44_CLONE3_CHILD_TID.load(Ordering::Acquire);
+    let _ = unsafe { syscall2(SYS_MUNMAP, tstack, 65536) };
+    if t_done != 1 || ctid_after != 0 || parent_tid != c3_tid as i32 {
+        results.fail("n4_4: threaded clone3 sibling membarrier/cleartid/parent_tid mismatch");
+        return;
+    }
+
+    results.pass("N4.4 memfd_create+seals, membarrier, rseq, and clone3");
 }

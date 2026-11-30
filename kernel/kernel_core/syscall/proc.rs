@@ -317,6 +317,227 @@ mod rf186_clone_contract_tests {
             crate::signal::SigAltStack::disabled()
         );
     }
+
+    #[test]
+    fn n4_4_clone3_args_validation_contract() {
+        // Basic fork-like clone3 with SIGCHLD.
+        let fork_args = CloneArgs {
+            flags: 0,
+            exit_signal: CLONE_EXIT_SIGCHLD,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_clone3_args(&fork_args),
+            Ok((CLONE_EXIT_SIGCHLD, 0))
+        );
+
+        // Threaded clone3 with explicit stack base + size computes stack top.
+        let thread_args = CloneArgs {
+            flags: CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SETTLS,
+            exit_signal: 0,
+            stack: 0x0000_7000_0000,
+            stack_size: 0x1_0000,
+            tls: 0x0000_7001_0000,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_clone3_args(&thread_args),
+            Ok((thread_args.flags, 0x0000_7001_0000))
+        );
+
+        // CSIGNAL in flags is forbidden in clone3.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_EXIT_SIGCHLD,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        // CLONE_DETACHED is forbidden in clone3 (unlike legacy clone).
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_VM | CLONE_DETACHED,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        // exit_signal != 0 with CLONE_THREAD is forbidden.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_VM | CLONE_SIGHAND | CLONE_THREAD,
+                exit_signal: CLONE_EXIT_SIGCHLD,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        // Mismatched stack / stack_size is forbidden.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                stack: 0x0000_7000_0000,
+                stack_size: 0,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                stack: 0,
+                stack_size: 4096,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        // Unsupported exit_signal > 64 or set_tid / pidfd / cgroup fails closed.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                exit_signal: 65,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                set_tid_size: 1,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+    }
+}
+
+/// N4.4: Validate Linux `clone3(2)` `CloneArgs` and lower into `(legacy_flags, stack_top)`.
+pub(super) fn validate_clone3_args(args: &CloneArgs) -> Result<(u64, u64), SyscallError> {
+    const CLONE_PIDFD: u64 = 0x0000_1000;
+    const CLONE_PARENT: u64 = 0x0000_8000;
+    const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+    const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
+    // clone3 forbids encoding exit_signal in the low CSIGNAL byte of `flags`.
+    if (args.flags & CLONE_CSIGNAL_MASK) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    // Linux rejects legacy CLONE_DETACHED in clone3.
+    if (args.flags & CLONE_DETACHED) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    // Unsupported clone3-only extensions fail closed.
+    if (args.flags & (CLONE_PIDFD | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if args.pidfd != 0 || args.set_tid != 0 || args.set_tid_size != 0 || args.cgroup != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if args.exit_signal > 64 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (args.flags & (CLONE_THREAD | CLONE_PARENT)) != 0 && args.exit_signal != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    // Stack validation (Linux `clone3_stack_valid`): stack and stack_size must
+    // either both be 0 or both be non-zero with a valid canonical top address.
+    let stack_top = if (args.stack == 0) != (args.stack_size == 0) {
+        return Err(SyscallError::EINVAL);
+    } else if args.stack != 0 {
+        let top = args
+            .stack
+            .checked_add(args.stack_size)
+            .ok_or(SyscallError::EINVAL)?;
+        if !crate::signal_frame::is_canonical_user_addr(args.stack)
+            || !crate::signal_frame::is_canonical_user_addr(top - 1)
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        top
+    } else {
+        0
+    };
+
+    let combined_flags = args.flags | (args.exit_signal & CLONE_CSIGNAL_MASK);
+    if !clone_flags_supported(combined_flags) {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok((combined_flags, stack_top))
+}
+
+/// N4.4: `clone3(2)` (Linux x86-64 syscall 435) — extensible process/thread creation.
+///
+/// Follows Linux `copy_clone_args_from_user`: requires `size >= CLONE_ARGS_SIZE_VER0 (64)`
+/// and `size <= PAGE_SIZE (4096)`, zero-extends shorter structs, rejects non-zero
+/// trailing bytes beyond `sizeof(CloneArgs)` (88) with `E2BIG`, validates all fields,
+/// and delegates to `sys_clone`.
+pub(super) fn sys_clone3(uargs: *const u8, size: usize) -> SyscallResult {
+    const CLONE_ARGS_SIZE_VER0: usize = 64;
+    const CLONE_ARGS_MAX_SIZE: usize = 4096;
+    const KNOWN_SIZE: usize = core::mem::size_of::<CloneArgs>();
+
+    if size < CLONE_ARGS_SIZE_VER0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if size > CLONE_ARGS_MAX_SIZE {
+        return Err(SyscallError::E2BIG);
+    }
+    if uargs.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+
+    let mut raw = [0u8; KNOWN_SIZE];
+    let copy_len = size.min(KNOWN_SIZE);
+    crate::usercopy::copy_from_user_safe(&mut raw[..copy_len], uargs)
+        .map_err(|_| SyscallError::EFAULT)?;
+
+    // Linux `copy_struct_from_user`: any trailing bytes beyond KNOWN_SIZE must be zero.
+    if size > KNOWN_SIZE {
+        let mut tail_off = KNOWN_SIZE;
+        let mut chunk = [0u8; 64];
+        while tail_off < size {
+            let n = (size - tail_off).min(chunk.len());
+            let tail_ptr = (uargs as usize)
+                .checked_add(tail_off)
+                .ok_or(SyscallError::EFAULT)? as *const u8;
+            crate::usercopy::copy_from_user_safe(&mut chunk[..n], tail_ptr)
+                .map_err(|_| SyscallError::EFAULT)?;
+            if chunk[..n].iter().any(|&b| b != 0) {
+                return Err(SyscallError::E2BIG);
+            }
+            tail_off += n;
+        }
+    }
+
+    let rd = |off: usize| -> u64 {
+        u64::from_ne_bytes([
+            raw[off],
+            raw[off + 1],
+            raw[off + 2],
+            raw[off + 3],
+            raw[off + 4],
+            raw[off + 5],
+            raw[off + 6],
+            raw[off + 7],
+        ])
+    };
+    let args = CloneArgs {
+        flags: rd(0),
+        pidfd: rd(8),
+        child_tid: rd(16),
+        parent_tid: rd(24),
+        exit_signal: rd(32),
+        stack: rd(40),
+        stack_size: rd(48),
+        tls: rd(56),
+        set_tid: rd(64),
+        set_tid_size: rd(72),
+        cgroup: rd(80),
+    };
+
+    let (combined_flags, stack_top) = validate_clone3_args(&args)?;
+    sys_clone(
+        combined_flags,
+        stack_top as *mut u8,
+        args.parent_tid as *mut i32,
+        args.child_tid as *mut i32,
+        args.tls,
+    )
 }
 
 /// sys_clone - 创建线程/轻量级进程

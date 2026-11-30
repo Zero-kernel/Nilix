@@ -908,6 +908,24 @@ fn prepare_directory_compaction(
     }
 }
 
+/// N4.4: Linux `fcntl(F_ADD_SEALS / F_GET_SEALS)` seal bits for `memfd_create(2)`.
+pub const F_SEAL_SEAL: u32 = 0x0001;
+pub const F_SEAL_SHRINK: u32 = 0x0002;
+pub const F_SEAL_GROW: u32 = 0x0004;
+pub const F_SEAL_WRITE: u32 = 0x0008;
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
+pub const F_SEAL_EXEC: u32 = 0x0020;
+const F_SEAL_ALL_KNOWN: u32 =
+    F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC;
+
+/// N4.4: Per-memfd seal and active writable `MAP_SHARED` mapping state.
+/// Serialized by a per-inode mutex so `F_ADD_SEALS(F_SEAL_WRITE)` and
+/// `mmap(MAP_SHARED, PROT_WRITE)` / `mprotect(..., PROT_WRITE)` cannot race.
+struct MemfdSealState {
+    seals: u32,
+    writable_shared_maps: usize,
+}
+
 /// RAM filesystem inode
 pub struct RamFsInode {
     fs_id: u64,
@@ -926,6 +944,8 @@ pub struct RamFsInode {
     retirement: Option<Arc<Retirement<RamFsInode>>>,
     /// Weak parent references retain this charge through the allocation's tail.
     allocation_owner: Option<Arc<spin::Mutex<HeapCharge>>>,
+    /// N4.4: Present only on `memfd_create(2)` anonymous inodes (`None` for ordinary RamFS).
+    memfd_seals: Option<spin::Mutex<MemfdSealState>>,
 }
 
 struct ParentState {
@@ -1116,6 +1136,7 @@ impl RamFsInode {
             self_weak: spin::Once::new(),
             retirement: Some(retirement.clone()),
             allocation_owner: Some(allocation_owner),
+            memfd_seals: None,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1152,6 +1173,53 @@ impl RamFsInode {
             self_weak: spin::Once::new(),
             retirement: None,
             allocation_owner: None,
+            memfd_seals: None,
+        })
+        .map_err(|_| FsError::NoSpace)?;
+        inode.self_weak.call_once(|| Arc::downgrade(&inode));
+        Ok(inode)
+    }
+
+    /// N4.4: Create an anonymous `memfd_create(2)` regular-file inode with sealing state.
+    pub fn new_memfd(
+        fs_id: u64,
+        ino: u64,
+        allow_sealing: bool,
+        noexec_seal: bool,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Arc<Self>, FsError> {
+        let perm = if noexec_seal { 0o666 } else { 0o777 };
+        let mut initial_seals = if allow_sealing { 0 } else { F_SEAL_SEAL };
+        if noexec_seal {
+            initial_seals |= F_SEAL_EXEC;
+        }
+        let mode = FileMode::regular(perm);
+        let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
+        let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, arc_bytes))?;
+        let charge = heap_no_space(reservation.commit())?;
+        let cache_id = alloc_ramfs_cache_id()?;
+        let inode = Arc::try_new(Self {
+            fs_id,
+            ino,
+            cache_id,
+            has_cached_pages: AtomicBool::new(false),
+            meta: RwLock::new(Meta::new(mode, uid, gid)),
+            kind: NodeKind::File {
+                state: RwLock::new(FileState {
+                    data: Vec::new(),
+                    heap_charge: charge,
+                }),
+            },
+            detached: AtomicBool::new(false),
+            parent: RwLock::new(None),
+            self_weak: spin::Once::new(),
+            retirement: None,
+            allocation_owner: None,
+            memfd_seals: Some(spin::Mutex::new(MemfdSealState {
+                seals: initial_seals,
+                writable_shared_maps: 0,
+            })),
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1186,6 +1254,7 @@ impl RamFsInode {
             self_weak: spin::Once::new(),
             retirement: None,
             allocation_owner: None,
+            memfd_seals: None,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1218,6 +1287,7 @@ impl RamFsInode {
             self_weak: spin::Once::new(),
             retirement: None,
             allocation_owner: None,
+            memfd_seals: None,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1271,6 +1341,7 @@ impl RamFsInode {
             self_weak: spin::Once::new(),
             retirement: None,
             allocation_owner: None,
+            memfd_seals: None,
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
@@ -1883,6 +1954,17 @@ impl Inode for RamFsInode {
                 // Expand file if needed (with checked addition)
                 let required_len = offset.checked_add(data_in.len()).ok_or(FsError::Invalid)?;
 
+                // N4.4: Enforce memfd write/grow seals atomically under FileState write lock.
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let seals = seal_lock.lock().seals;
+                    if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                    if required_len > current_len && (seals & F_SEAL_GROW) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+
                 // V-3 fix: Enforce maximum file size to prevent memory exhaustion DoS
                 if required_len > MAX_FILE_SIZE {
                     return Err(FsError::NoSpace);
@@ -1921,6 +2003,17 @@ impl Inode for RamFsInode {
                 let mut state = state.write();
                 let offset = state.data.len();
                 let required_len = offset.checked_add(data_in.len()).ok_or(FsError::Invalid)?;
+
+                // N4.4: Enforce memfd write/grow seals atomically under FileState write lock.
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let seals = seal_lock.lock().seals;
+                    if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                    if required_len > offset && (seals & F_SEAL_GROW) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
 
                 // V-3 fix: Enforce maximum file size
                 if required_len > MAX_FILE_SIZE {
@@ -1963,6 +2056,18 @@ impl Inode for RamFsInode {
 
                 let mut state = state.write();
                 let old_len = state.data.len();
+
+                // N4.4: Enforce memfd shrink/grow seals atomically under FileState write lock.
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let seals = seal_lock.lock().seals;
+                    if new_len < old_len && (seals & F_SEAL_SHRINK) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                    if new_len > old_len && (seals & F_SEAL_GROW) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+
                 state.resize_data(new_len)?;
                 if new_len < old_len {
                     self.zero_page_cache_range(new_len, old_len);
@@ -1987,6 +2092,14 @@ impl Inode for RamFsInode {
     fn setattr(&self, attr: &SetAttr, _context: &MutationContext<'_>) -> Result<(), FsError> {
         let mut meta = self.meta.write();
         if let Some(mode) = attr.mode {
+            // N4.4: F_SEAL_EXEC prevents changing execute permission bits on a memfd.
+            if let Some(ref seal_lock) = self.memfd_seals {
+                if (seal_lock.lock().seals & F_SEAL_EXEC) != 0
+                    && (mode & 0o111) != (meta.mode.perm & 0o111)
+                {
+                    return Err(FsError::NotPermitted);
+                }
+            }
             meta.mode.perm = mode & 0o7777;
         }
         if let Some(uid) = attr.uid {
@@ -2103,6 +2216,83 @@ impl Inode for RamFsInode {
         Ok(())
     }
 
+    fn get_seals(&self) -> Result<u32, FsError> {
+        let seal_lock = self.memfd_seals.as_ref().ok_or(FsError::Invalid)?;
+        Ok(seal_lock.lock().seals)
+    }
+
+    fn add_seals(&self, seals: u32) -> Result<(), FsError> {
+        let seal_lock = self.memfd_seals.as_ref().ok_or(FsError::Invalid)?;
+        if seals & !F_SEAL_ALL_KNOWN != 0 {
+            return Err(FsError::Invalid);
+        }
+        // Serialize against concurrent write_at/append_write/truncate via FileState write lock
+        // (strictly ordered FileState -> memfd_seals so no write can remain in flight once
+        // F_ADD_SEALS returns).
+        let _file_guard = match &self.kind {
+            NodeKind::File { state } => Some(state.write()),
+            _ => None,
+        };
+        let mut guard = seal_lock.lock();
+        if guard.seals & F_SEAL_SEAL != 0 {
+            return Err(FsError::NotPermitted);
+        }
+        if (seals & F_SEAL_WRITE) != 0
+            && (guard.seals & F_SEAL_WRITE) == 0
+            && guard.writable_shared_maps > 0
+        {
+            return Err(FsError::Busy);
+        }
+        guard.seals |= seals;
+        Ok(())
+    }
+
+    fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
+        if let Some(ref seal_lock) = self.memfd_seals {
+            let mut guard = seal_lock.lock();
+            if writable {
+                if guard.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(FsError::NotPermitted);
+                }
+                guard.writable_shared_maps = guard
+                    .writable_shared_maps
+                    .checked_add(1)
+                    .ok_or(FsError::NoSpace)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn try_mmap_shared_upgrade_writable(&self) -> Result<(), FsError> {
+        if let Some(ref seal_lock) = self.memfd_seals {
+            let mut guard = seal_lock.lock();
+            if guard.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                return Err(FsError::NotPermitted);
+            }
+            guard.writable_shared_maps = guard
+                .writable_shared_maps
+                .checked_add(1)
+                .ok_or(FsError::NoSpace)?;
+        }
+        Ok(())
+    }
+
+    fn mmap_shared_detach_with_mode(&self, writable: bool) {
+        if writable {
+            if let Some(ref seal_lock) = self.memfd_seals {
+                let mut guard = seal_lock.lock();
+                guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
+            }
+        }
+    }
+
+    fn mmap_shared_rollback_writable(&self) {
+        if let Some(ref seal_lock) = self.memfd_seals {
+            let mut guard = seal_lock.lock();
+            guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -2151,6 +2341,19 @@ impl RamFs {
         self.next_ino
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map_err(|_| FsError::NoSpace)
+    }
+
+    /// N4.4: Create an anonymous, unlinked `memfd_create(2)` regular-file inode
+    /// backed by this RamFs instance's `fs_id` and `ino` space.
+    pub fn create_memfd_inode(
+        &self,
+        allow_sealing: bool,
+        noexec_seal: bool,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Arc<RamFsInode>, FsError> {
+        let ino = self.alloc_ino()?;
+        RamFsInode::new_memfd(self.fs_id, ino, allow_sealing, noexec_seal, uid, gid)
     }
 
     /// Downcast an Inode to RamFsInode
@@ -3219,6 +3422,102 @@ mod tests {
 
         drop(rdesc);
         drop((fifo, root, fs));
+    }
+
+    #[test]
+    fn n4_4_memfd_seals_shrink_grow_write_exec_and_seal_seal() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let fs = RamFs::try_new().unwrap();
+
+        // Ordinary RamFs regular file is NOT a memfd -> EINVAL on get/add seals.
+        let plain = RamFsInode::new_file(fs.fs_id(), 999, 0o644, 0, 0).unwrap();
+        assert_eq!(plain.get_seals(), Err(FsError::Invalid));
+        assert_eq!(plain.add_seals(F_SEAL_WRITE), Err(FsError::Invalid));
+
+        // Memfd without MFD_ALLOW_SEALING starts permanently sealed with F_SEAL_SEAL.
+        let sealed_ro = fs.create_memfd_inode(false, false, 0, 0).unwrap();
+        assert_eq!(sealed_ro.get_seals(), Ok(F_SEAL_SEAL));
+        assert_eq!(
+            sealed_ro.add_seals(F_SEAL_WRITE),
+            Err(FsError::NotPermitted)
+        );
+
+        // Memfd with MFD_NOEXEC_SEAL starts non-executable with F_SEAL_EXEC.
+        let noexec = fs.create_memfd_inode(true, true, 0, 0).unwrap();
+        assert_eq!(noexec.get_seals(), Ok(F_SEAL_EXEC));
+        assert_eq!(noexec.stat().unwrap().mode.perm & 0o111, 0);
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let mut attr = SetAttr::default();
+            attr.mode = Some(0o755);
+            assert_eq!(noexec.setattr(&attr, &ctx), Err(FsError::NotPermitted));
+            attr.mode = Some(0o600);
+            assert_eq!(noexec.setattr(&attr, &ctx), Ok(()));
+        }
+
+        // Memfd with MFD_ALLOW_SEALING enforces shrink/grow/write/seal_seal.
+        let mfd = fs.create_memfd_inode(true, false, 0, 0).unwrap();
+        assert_eq!(mfd.get_seals(), Ok(0));
+        assert_eq!(mfd.write_at(0, b"hello world"), Ok(11));
+        assert_eq!(mfd.add_seals(0x8000_0000), Err(FsError::Invalid));
+
+        // F_SEAL_SHRINK blocks shrinking, still allows growing.
+        assert_eq!(mfd.add_seals(F_SEAL_SHRINK), Ok(()));
+        assert_eq!(mfd.truncate(5), Err(FsError::NotPermitted));
+        assert_eq!(mfd.truncate(16), Ok(()));
+
+        // F_SEAL_GROW blocks growing via truncate or write past EOF.
+        assert_eq!(mfd.add_seals(F_SEAL_GROW), Ok(()));
+        assert_eq!(mfd.truncate(32), Err(FsError::NotPermitted));
+        assert_eq!(mfd.write_at(14, b"1234"), Err(FsError::NotPermitted));
+        assert_eq!(mfd.append_write(b"!"), Err(FsError::NotPermitted));
+        // Overwriting within existing size still succeeds until F_SEAL_WRITE.
+        assert_eq!(mfd.write_at(0, b"HELLO"), Ok(5));
+
+        // F_SEAL_WRITE blocks all write/append mutations.
+        assert_eq!(mfd.add_seals(F_SEAL_WRITE), Ok(()));
+        assert_eq!(mfd.write_at(0, b"X"), Err(FsError::NotPermitted));
+        assert_eq!(mfd.append_write(b""), Err(FsError::NotPermitted));
+
+        // F_SEAL_SEAL locks the seal set permanently.
+        assert_eq!(mfd.add_seals(F_SEAL_SEAL), Ok(()));
+        assert_eq!(
+            mfd.get_seals(),
+            Ok(F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL)
+        );
+        assert_eq!(mfd.add_seals(F_SEAL_EXEC), Err(FsError::NotPermitted));
+        drop((plain, sealed_ro, noexec, mfd, fs));
+    }
+
+    #[test]
+    fn n4_4_memfd_shared_mmap_blocks_seal_write_until_detach() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let fs = RamFs::try_new().unwrap();
+        let mfd = fs.create_memfd_inode(true, false, 0, 0).unwrap();
+
+        // Active writable MAP_SHARED blocks F_SEAL_WRITE with EBUSY,
+        // but allows F_SEAL_FUTURE_WRITE.
+        assert_eq!(mfd.try_mmap_shared_attach(true), Ok(()));
+        assert_eq!(mfd.add_seals(F_SEAL_WRITE), Err(FsError::Busy));
+        assert_eq!(mfd.add_seals(F_SEAL_FUTURE_WRITE), Ok(()));
+
+        // New writable MAP_SHARED attach or upgrade is now rejected with EPERM,
+        // while read-only MAP_SHARED attach still succeeds.
+        assert_eq!(mfd.try_mmap_shared_attach(true), Err(FsError::NotPermitted));
+        assert_eq!(
+            mfd.try_mmap_shared_upgrade_writable(),
+            Err(FsError::NotPermitted)
+        );
+        assert_eq!(mfd.try_mmap_shared_attach(false), Ok(()));
+        mfd.mmap_shared_detach_with_mode(false);
+
+        // Once the existing writable MAP_SHARED detaches, F_SEAL_WRITE succeeds.
+        mfd.mmap_shared_detach_with_mode(true);
+        assert_eq!(mfd.add_seals(F_SEAL_WRITE), Ok(()));
+        drop((mfd, fs));
     }
 }
 

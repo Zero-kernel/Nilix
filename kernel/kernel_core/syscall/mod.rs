@@ -62,6 +62,7 @@ mod fs;
 mod futex;
 mod helpers;
 mod memory;
+mod modern;
 mod ns;
 mod poll;
 mod proc;
@@ -90,6 +91,8 @@ use futex::*;
 use helpers::*;
 #[allow(unused_imports)]
 use memory::*;
+#[allow(unused_imports)]
+use modern::*;
 #[allow(unused_imports)]
 use ns::*;
 #[allow(unused_imports)]
@@ -170,6 +173,7 @@ pub use memory::{
     try_demand_grow_user_stack, try_grow_user_stack, MmapEntry, MMAP_REGION_FLAG_PROT_EXEC,
     MMAP_REGION_FLAG_PROT_READ, MMAP_REGION_FLAG_PROT_WRITE,
 };
+pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
 pub(crate) use signal::reset_sigactions_for_exec;
 pub use signal::{
@@ -1147,6 +1151,11 @@ pub fn syscall_dispatcher(
             Sc::Signalfd4 => {
                 sys_signalfd4(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3 as u32)
             }
+            // N4.4: memfd_create, membarrier, rseq, clone3 (Linux x86_64 ABI)
+            Sc::MemfdCreate => sys_memfd_create(arg0 as *const u8, arg1 as u32),
+            Sc::Membarrier => sys_membarrier(arg0 as i32, arg1 as u32, arg2 as i32),
+            Sc::Rseq => sys_rseq(arg0, arg1 as u32, arg2 as i32, arg3 as u32),
+            Sc::Clone3 => sys_clone3(arg0 as *const u8, arg1 as usize),
 
             // Memory management
             Sc::Mremap => sys_mremap(
@@ -1288,12 +1297,14 @@ fn finish_syscall_tail(
     // Issue #109 §4.1: Consolidate syscall_return_safe_point + maybe_deliver_signal
     // + poll_restore_sigmask_tail into ONE PCB lock, reusing `entry_proc` from
     // syscall entry so normal syscalls never re-acquire `PROCESS_TABLE`.
+    let mut rseq_pid: Option<ProcessId> = None;
     if let Some(pid) = current_pid() {
         if let Some(proc_arc) = entry_proc.or_else(|| get_process(pid)) {
-            let phase1 = {
+            let (phase1, has_rseq) = {
                 let mut proc = proc_arc.lock();
+                let has_rseq = proc.rseq_addr != 0;
                 let frame_bound = proc.saved_frame_ptr != 0 && proc.saved_frame_owner == pid as u64;
-                match crate::process::syscall_safe_point_locked(&mut proc, frame_bound) {
+                let step = match crate::process::syscall_safe_point_locked(&mut proc, frame_bound) {
                     crate::process::SyscallSafePoint::Exit(exit_code) => {
                         SignalTailStep::Exit(exit_code)
                     }
@@ -1301,8 +1312,12 @@ fn finish_syscall_tail(
                     crate::process::SyscallSafePoint::Continue => {
                         maybe_deliver_signal_phase1(pid, &proc_arc, proc)
                     }
-                }
+                };
+                (step, has_rseq)
             };
+            if has_rseq {
+                rseq_pid = Some(pid);
+            }
             match phase1 {
                 SignalTailStep::Done => {
                     drop(proc_arc);
@@ -1314,6 +1329,7 @@ fn finish_syscall_tail(
                 }
                 SignalTailStep::ExecHandoff => {
                     drop(proc_arc);
+                    rseq_pid = None;
                     voluntary_yield = false;
                     result = run_exec_handoff();
                     ret_val = match &result {
@@ -1345,6 +1361,12 @@ fn finish_syscall_tail(
         crate::scheduler_hook::drain_and_yield_reschedule();
     } else {
         crate::reschedule_if_needed();
+    }
+
+    // N4.4: Refresh rseq CPU-ID / critical section if the thread migrated CPUs
+    // during reschedule (cold path: skipped completely when rseq is unregistered).
+    if let Some(pid) = rseq_pid {
+        rseq_on_syscall_return(pid);
     }
 
     // G.1: Count successful syscall exit (after all processing complete)

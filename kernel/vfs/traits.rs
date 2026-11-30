@@ -397,6 +397,38 @@ pub trait Inode: Send + Sync {
     fn mmap_shared_attach(&self) {}
     fn mmap_shared_detach(&self) {}
 
+    /// N4.4: Query file seals (`fcntl(F_GET_SEALS)`). Non-memfd inodes return `FsError::Invalid`.
+    fn get_seals(&self) -> Result<u32, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    /// N4.4: Add file seals (`fcntl(F_ADD_SEALS)`). Non-memfd inodes return `FsError::Invalid`.
+    fn add_seals(&self, _seals: u32) -> Result<(), FsError> {
+        Err(FsError::Invalid)
+    }
+
+    /// N4.4: Fallible `MAP_SHARED` attach enforcing memfd write seals atomically.
+    fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
+        let _ = writable;
+        self.mmap_shared_attach();
+        Ok(())
+    }
+
+    /// N4.4: Upgrade an existing read-only `MAP_SHARED` mapping to writable,
+    /// checking memfd write seals atomically against concurrent `F_ADD_SEALS`.
+    fn try_mmap_shared_upgrade_writable(&self) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// N4.4: Detach a `MAP_SHARED` mapping with its recorded writability state.
+    fn mmap_shared_detach_with_mode(&self, writable: bool) {
+        let _ = writable;
+        self.mmap_shared_detach();
+    }
+
+    /// N4.4: Roll back a writable upgrade on multi-VMA `mprotect` failure.
+    fn mmap_shared_rollback_writable(&self) {}
+
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn Any;
 
@@ -1178,6 +1210,13 @@ impl FileOps for FileHandle {
         if require_write && !flags.is_writable() {
             return Err(SyscallError::EACCES);
         }
+        if require_write {
+            if let Ok(seals) = self.inode.get_seals() {
+                if seals & (crate::ramfs::F_SEAL_WRITE | crate::ramfs::F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(SyscallError::EPERM);
+                }
+            }
+        }
         let task = lsm::ProcessCtx::current_task().map_err(|_| SyscallError::EACCES)?;
         if let Some(task) = task {
             let perm = if require_write { 0x6 } else { 0x4 };
@@ -1192,6 +1231,25 @@ impl FileOps for FileHandle {
         };
         let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
         Ok(arc)
+    }
+
+    fn fcntl_get_seals(&self) -> Result<u32, SyscallError> {
+        if self.flags.is_path() {
+            return Err(SyscallError::EBADF);
+        }
+        self.inode.get_seals().map_err(SyscallError::from)
+    }
+
+    fn fcntl_add_seals(&self, seals: u32) -> Result<(), SyscallError> {
+        if self.flags.is_path() {
+            return Err(SyscallError::EBADF);
+        }
+        // Linux memfd_fcntl order: check memfd identity (EINVAL) before FMODE_WRITE (EPERM).
+        let _ = self.inode.get_seals().map_err(SyscallError::from)?;
+        if !self.flags().is_writable() {
+            return Err(SyscallError::EPERM);
+        }
+        self.inode.add_seals(seals).map_err(SyscallError::from)
     }
 }
 
@@ -1254,6 +1312,26 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 
     fn on_shared_mmap_detach(&self) {
         self.inode.mmap_shared_detach();
+    }
+
+    fn try_on_shared_mmap_attach(&self, writable: bool) -> Result<(), SyscallError> {
+        self.inode
+            .try_mmap_shared_attach(writable)
+            .map_err(SyscallError::from)
+    }
+
+    fn try_on_shared_mmap_upgrade_writable(&self) -> Result<(), SyscallError> {
+        self.inode
+            .try_mmap_shared_upgrade_writable()
+            .map_err(SyscallError::from)
+    }
+
+    fn on_shared_mmap_detach_with_mode(&self, writable: bool) {
+        self.inode.mmap_shared_detach_with_mode(writable);
+    }
+
+    fn rollback_shared_mmap_writable(&self) {
+        self.inode.mmap_shared_rollback_writable();
     }
 }
 

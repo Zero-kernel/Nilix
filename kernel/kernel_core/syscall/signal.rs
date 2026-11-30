@@ -1629,13 +1629,34 @@ pub(super) fn finish_signal_tail_step(
     });
     // None => stale frame_ptr (this syscall blocked-and-resumed) => DEFER delivery to
     // the next non-blocking return; pending bit and blocked mask untouched.
-    let (ctx, mut fxcopy) = match snap {
+    let (mut ctx, mut fxcopy) = match snap {
         Some(s) => s,
         None => {
             restore_poll_blocked_locked(&mut proc_arc.lock());
             return;
         }
     };
+    // N4.4: Linux `rseq_signal_deliver()` — update rseq CPU-ID fields and abort any
+    // active rseq critical section BEFORE saving `ctx.rip` into the signal frame.
+    let rseq_info = {
+        let proc = proc_arc.lock();
+        (proc.rseq_addr != 0).then_some((proc.rseq_addr, proc.rseq_sig))
+    };
+    if let Some((rseq_addr, rseq_sig)) = rseq_info {
+        #[cfg(not(any(test, feature = "host_harness")))]
+        let cur_cpu = cpu_local::current_cpu_id() as u32;
+        #[cfg(any(test, feature = "host_harness"))]
+        let cur_cpu = 0u32;
+        match super::modern::rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut ctx.rip) {
+            Ok(_) => {
+                proc_arc.lock().rseq_last_cpu = cur_cpu;
+            }
+            Err(()) => {
+                drop(proc_arc);
+                terminate_self_and_halt(pid, 128 + 11);
+            }
+        }
+    }
     crate::signal_frame::sanitize_fxsave_for_export(&mut fxcopy);
 
     // N2.6a SA_ONSTACK + RF178-34 FIX: honor sigaltstack when SA_ONSTACK is set;
@@ -1872,7 +1893,7 @@ pub fn run_irq_signal_delivery_self_test() {
 /// - `None` if delivery was deferred (the caller proceeds with the original return)
 pub fn try_deliver_signal_on_irq_return(
     pid: u64,
-    interrupted_rip: u64,
+    mut interrupted_rip: u64,
     interrupted_rsp: u64,
     interrupted_rflags: u64,
     interrupted_rax: u64,
@@ -1924,7 +1945,19 @@ pub fn try_deliver_signal_on_irq_return(
     // again at commit below.  A concurrent state change therefore causes a
     // fail-closed defer; it can never redirect a stale handler or overwrite a
     // newer signal mask.
-    let (sig, siginfo, altstack, sa, old_blocked, generation, target_rsp, skip_red_zone, stack, mm) = {
+    let (
+        sig,
+        siginfo,
+        altstack,
+        sa,
+        old_blocked,
+        generation,
+        target_rsp,
+        skip_red_zone,
+        stack,
+        mm,
+        rseq_info,
+    ) = {
         // RF178-35 FIX: fatal exit dominates handler delivery. This closes the
         // race after the timer's initial pending-exit transaction.
         if proc_guard
@@ -1991,6 +2024,8 @@ pub fn try_deliver_signal_on_irq_return(
                 )
             };
         let mm = Arc::clone(&proc_guard.mm);
+        let rseq_info =
+            (proc_guard.rseq_addr != 0).then_some((proc_guard.rseq_addr, proc_guard.rseq_sig));
         (
             sig,
             siginfo,
@@ -2002,9 +2037,37 @@ pub fn try_deliver_signal_on_irq_return(
             skip_red_zone,
             stack,
             mm,
+            rseq_info,
         )
     };
     drop(proc_guard);
+    // N4.4: Linux `rseq_signal_deliver()` on IRQ-return signal delivery.
+    let mut rseq_updated_cpu: Option<u32> = None;
+    if let Some((rseq_addr, rseq_sig)) = rseq_info {
+        #[cfg(not(any(test, feature = "host_harness")))]
+        let cur_cpu = cpu_local::current_cpu_id() as u32;
+        #[cfg(any(test, feature = "host_harness"))]
+        let cur_cpu = 0u32;
+        match super::modern::rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut interrupted_rip)
+        {
+            Ok(_) => {
+                rseq_updated_cpu = Some(cur_cpu);
+            }
+            Err(()) => {
+                let _ = crate::signal::send_signal_kernel(
+                    pid as ProcessId,
+                    crate::signal::Signal::SIGSEGV,
+                );
+                crate::request_resched_from_irq();
+                return None;
+            }
+        }
+    }
+    if let Some(cur_cpu) = rseq_updated_cpu {
+        if let Some(mut g) = proc_arc.try_lock() {
+            g.rseq_last_cpu = cur_cpu;
+        }
+    }
     let handler = sa.handler;
     let sa_flags = sa.flags;
     let sa_mask = sa.mask;

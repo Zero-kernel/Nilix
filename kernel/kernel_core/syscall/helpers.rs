@@ -1571,6 +1571,12 @@ pub struct VfsExtendedCallbacks {
     pub link_at: fn(i32, &str, i32, &str, bool, bool) -> Result<(), SyscallError>,
     pub statfs: fn(&str) -> Result<VfsStatFs, SyscallError>,
     pub fstatfs: fn(i32) -> Result<VfsStatFs, SyscallError>,
+    /// N4.4: Create an anonymous `memfd_create(2)` regular file descriptor.
+    pub create_memfd: fn(
+        bool,
+        bool,
+        &crate::process::CredentialAuthorization,
+    ) -> Result<PreparedVfsOpen, SyscallError>,
 }
 
 pub(super) static VFS_EXTENDED_CALLBACKS: spin::Once<VfsExtendedCallbacks> = spin::Once::new();

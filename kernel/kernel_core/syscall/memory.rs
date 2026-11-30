@@ -5915,10 +5915,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             return Err(SyscallError::EAGAIN);
         }
 
-        // ST-K2-P2 + N3.2c: shared-anonymous permissions and PROT_NONE transitions
-        // on shared VMAs remain immutable (EOPNOTSUPP). For `MAP_SHARED` file VMAs,
-        // non-PROT_NONE permission changes are permitted provided `PROT_WRITE` is
-        // backed by a writable fd (otherwise EACCES, per POSIX mprotect(2)).
+        // ST-K2-P2 + N3.2c + N4.4: First validate every overlapping shared VMA
+        // and the MAX_MAP_COUNT ceiling BEFORE mutating any SharedFilePages
+        // writability state; then upgrade shared file VMAs with rollback if a
+        // later VMA is write-sealed (EPERM).
         for (&base, &entry) in mm.mmap_regions.iter() {
             let region_len = mmap_region_len(entry);
             let region_end = base.saturating_add(region_len);
@@ -5933,9 +5933,6 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     if !fr.backing.is_writable() {
                         return Err(SyscallError::EACCES);
                     }
-                    if let Some(ref sp) = fr.shared_pages {
-                        sp.mark_writable();
-                    }
                 }
             }
         }
@@ -5948,6 +5945,53 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         // region growth via repeated partial-range mprotect calls.
         if mm.mmap_regions.len() + 2 >= MAX_MAP_COUNT {
             return Err(SyscallError::ENOMEM);
+        }
+
+        if (prot & PROT_WRITE) != 0 {
+            let mut upgraded_bases: vec::Vec<usize> = vec::Vec::new();
+            for (&base, &entry) in mm.mmap_regions.iter() {
+                let region_len = mmap_region_len(entry);
+                let region_end = base.saturating_add(region_len);
+                if entry.is_shared() && entry.is_file() && base < end && region_end > addr {
+                    if let Some(ref sp) = mm
+                        .file_regions
+                        .get(&base)
+                        .and_then(|fr| fr.shared_pages.as_ref())
+                    {
+                        match sp.try_mark_writable() {
+                            Ok(true) => {
+                                if upgraded_bases.try_reserve(1).is_err() {
+                                    sp.rollback_writable();
+                                    for b in upgraded_bases {
+                                        if let Some(ref prev) = mm
+                                            .file_regions
+                                            .get(&b)
+                                            .and_then(|fr| fr.shared_pages.as_ref())
+                                        {
+                                            prev.rollback_writable();
+                                        }
+                                    }
+                                    return Err(SyscallError::ENOMEM);
+                                }
+                                upgraded_bases.push(base);
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                for b in upgraded_bases {
+                                    if let Some(ref prev) = mm
+                                        .file_regions
+                                        .get(&b)
+                                        .and_then(|fr| fr.shared_pages.as_ref())
+                                    {
+                                        prev.rollback_writable();
+                                    }
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // RF180-5 FIX: classification metadata is fallible, so reserve it before
