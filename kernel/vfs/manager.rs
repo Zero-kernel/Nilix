@@ -409,6 +409,50 @@ fn prepare_syscall_open(
     prepare_syscall_open_at(-100, path, flags, mode, resolve_flags, authorization)
 }
 
+/// N4.4: Dedicated internal RamFs backing anonymous `memfd_create(2)` descriptors.
+/// Lazily created on first `memfd_create` call (fallible and retryable on OOM).
+static MEMFD_RAMFS: spin::Mutex<Option<Arc<crate::ramfs::RamFs>>> = spin::Mutex::new(None);
+
+fn get_or_init_memfd_ramfs() -> Result<Arc<crate::ramfs::RamFs>, FsError> {
+    let mut guard = MEMFD_RAMFS.lock();
+    if let Some(ref fs) = *guard {
+        return Ok(Arc::clone(fs));
+    }
+    let fs = crate::ramfs::RamFs::try_new()?;
+    *guard = Some(Arc::clone(&fs));
+    Ok(fs)
+}
+
+fn finish_syscall_memfd(
+    _descriptor: &dyn kernel_core::process::FileOps,
+) -> Result<(), SyscallError> {
+    Ok(())
+}
+
+fn prepare_syscall_memfd(
+    allow_sealing: bool,
+    noexec_seal: bool,
+    authorization: &kernel_core::process::CredentialAuthorization,
+) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
+    let op_ctx = crate::context::OperationContext::current_using(Some(authorization))
+        .map_err(fs_error_to_syscall)?;
+    let (uid, gid) = (op_ctx.uid, op_ctx.gid);
+    let fs = get_or_init_memfd_ramfs().map_err(fs_error_to_syscall)?;
+    let inode = fs
+        .create_memfd_inode(allow_sealing, noexec_seal, uid, gid)
+        .map_err(fs_error_to_syscall)?;
+    let prepared_handle = PreparedFileHandle::try_new()
+        .map_err(fs_error_to_syscall)?
+        .bind_filesystem(fs as Arc<dyn FileSystem>);
+    let descriptor = inode
+        .open(OpenFlags(OpenFlags::O_RDWR), prepared_handle)
+        .map_err(fs_error_to_syscall)?;
+    Ok(kernel_core::syscall::PreparedVfsOpen::new(
+        descriptor,
+        finish_syscall_memfd,
+    ))
+}
+
 fn prepare_syscall_open_at(
     dirfd: i32,
     path: &str,
@@ -949,6 +993,7 @@ pub fn register_syscall_callbacks() {
                     f_flags: s.f_flags,
                 })
             },
+            create_memfd: prepare_syscall_memfd,
         },
     );
 

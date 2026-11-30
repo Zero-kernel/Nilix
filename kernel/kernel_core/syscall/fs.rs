@@ -140,6 +140,8 @@ pub(super) fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> SyscallResult {
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
     const F_DUPFD_CLOEXEC: i32 = 1030;
+    const F_ADD_SEALS: i32 = 1033;
+    const F_GET_SEALS: i32 = 1034;
 
     // FD_CLOEXEC flag
     const FD_CLOEXEC: i32 = 1;
@@ -253,11 +255,98 @@ pub(super) fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> SyscallResult {
             Ok(0)
         }
 
+        F_GET_SEALS => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let descriptor = {
+                let proc = process_arc.lock();
+                let d = proc
+                    .get_fd(fd)
+                    .ok_or(SyscallError::EBADF)?
+                    .try_clone_box()
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                d
+            };
+            descriptor.fcntl_get_seals().map(|seals| seals as usize)
+        }
+
+        F_ADD_SEALS => {
+            if arg > u32::MAX as u64 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let descriptor = {
+                let proc = process_arc.lock();
+                let d = proc
+                    .get_fd(fd)
+                    .ok_or(SyscallError::EBADF)?
+                    .try_clone_box()
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                d
+            };
+            descriptor.fcntl_add_seals(arg as u32)?;
+            Ok(0)
+        }
+
         _ => {
             // Unsupported fcntl command
             Err(SyscallError::EINVAL)
         }
     }
+}
+
+/// N4.4: `memfd_create(2)` (Linux x86-64 syscall 319) — create an anonymous
+/// memory-backed regular file descriptor supporting `F_ADD_SEALS`/`F_GET_SEALS`,
+/// `read`/`write`/`ftruncate`/`lseek`/`fstat`/`mmap`, `dup`/`fork`, and `SCM_RIGHTS`.
+pub(super) fn sys_memfd_create(name: *const u8, flags: u32) -> SyscallResult {
+    use crate::usercopy::copy_user_cstring;
+
+    const MFD_CLOEXEC: u32 = 0x0001;
+    const MFD_ALLOW_SEALING: u32 = 0x0002;
+    const MFD_NOEXEC_SEAL: u32 = 0x0008;
+    const MFD_EXEC: u32 = 0x0010;
+    const MFD_SUPPORTED: u32 = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC;
+    const MFD_NAME_MAX_LEN: usize = 249;
+
+    if (flags & !MFD_SUPPORTED) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & MFD_NOEXEC_SEAL) != 0 && (flags & MFD_EXEC) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if name.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+
+    let name_bytes = copy_user_cstring(name).map_err(|_| SyscallError::EFAULT)?;
+    if name_bytes.len() > MFD_NAME_MAX_LEN {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let vfs_cb = get_vfs_extended_callbacks()?;
+
+    let cloexec = (flags & MFD_CLOEXEC) != 0;
+    let allow_sealing = (flags & MFD_ALLOW_SEALING) != 0;
+    let noexec_seal = (flags & MFD_NOEXEC_SEAL) != 0;
+    let open_flags: u32 = 2 | if cloexec { 0x80000 } else { 0 };
+
+    let credentials = process.lock().shared_credentials();
+    let credential_authorization = credentials.begin_authorization();
+    let cred_gen_before = credentials.generation();
+
+    let fd_reservation = FdPublicationReservation::try_new(process.clone(), cloexec)?;
+    let prepared = (vfs_cb.create_memfd)(allow_sealing, noexec_seal, &credential_authorization)?;
+    publish_prepared_open(
+        &process,
+        open_flags,
+        prepared,
+        fd_reservation,
+        credential_authorization,
+        cred_gen_before,
+    )
 }
 
 /// sys_pread64 - 从文件描述符在指定偏移量读取数据

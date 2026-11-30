@@ -1437,3 +1437,57 @@ impl Drop for SignalFdFile {
         }
     }
 }
+
+/// N4.4: Linux `struct rseq` 32-byte fixed header prefix (`ORIG_RSEQ_SIZE = 32`,
+/// 32-byte aligned, `<linux/rseq.h>`).
+///
+/// Field offsets match Linux x86-64 ABI (`cpu_id_start@0`, `cpu_id@4`,
+/// `rseq_cs@8`, `flags@16`, `node_id@20`, `mm_cid@24`).
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RseqAbi {
+    pub cpu_id_start: u32,
+    pub cpu_id: u32,
+    pub rseq_cs: u64,
+    pub flags: u32,
+    pub node_id: u32,
+    pub mm_cid: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RseqAbi>() == 32);
+const _: () = assert!(core::mem::align_of::<RseqAbi>() == 32);
+
+/// N4.4: Linux `struct rseq_cs` (32 bytes, 32-byte aligned, `<linux/rseq.h>`).
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RseqCs {
+    pub version: u32,
+    pub flags: u32,
+    pub start_ip: u64,
+    pub post_commit_offset: u64,
+    pub abort_ip: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<RseqCs>() == 32);
+const _: () = assert!(core::mem::align_of::<RseqCs>() == 32);
+
+/// N4.4: Linux `struct clone_args` for `clone3(2)` (88 bytes, align 8, `<linux/sched.h>`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CloneArgs {
+    pub flags: u64,
+    pub pidfd: u64,
+    pub child_tid: u64,
+    pub parent_tid: u64,
+    pub exit_signal: u64,
+    pub stack: u64,
+    pub stack_size: u64,
+    pub tls: u64,
+    pub set_tid: u64,
+    pub set_tid_size: u64,
+    pub cgroup: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<CloneArgs>() == 88);
+const _: () = assert!(core::mem::align_of::<CloneArgs>() == 8);

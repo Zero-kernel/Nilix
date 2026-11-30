@@ -2536,7 +2536,12 @@ extern "C" fn timer_interrupt_body(
                         // Do NOT call request_resched_from_irq — we just redirected the return.
                         // Fall through to irq_restore_fpu and IRETQ.
                     } else {
-                        // Delivery deferred — proceed with original return + reschedule.
+                        // Delivery deferred — refresh rseq on CPU migration if active, then reschedule.
+                        if let Some(new_rip) =
+                            kernel_core::syscall::try_rseq_on_irq_return(pid, rip)
+                        {
+                            stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
+                        }
                         kernel_core::request_resched_from_irq();
                     }
                 } else {
@@ -2547,6 +2552,18 @@ extern "C" fn timer_interrupt_body(
                 kernel_core::request_resched_from_irq();
             }
         } else {
+            // N4.4: If no signal redirected the Ring-3 return, refresh rseq CPU-ID
+            // and abort any active rseq critical section on cross-CPU migration.
+            if !retry_pending_exit {
+                if let Some(pid) = kernel_core::process::current_pid() {
+                    if let Some(new_rip) = kernel_core::syscall::try_rseq_on_irq_return(
+                        pid,
+                        stack_frame.instruction_pointer.as_u64(),
+                    ) {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
+                    }
+                }
+            }
             kernel_core::request_resched_from_irq();
         }
     }

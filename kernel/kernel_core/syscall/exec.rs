@@ -1255,6 +1255,7 @@ pub(super) fn exec_from_bytes(
             mm.lazy_anon_resident_bytes = 0;
             mm.locked_vm_bytes = 0;
             mm.mlockall_flags = 0;
+            mm.membarrier_state = 0;
             mm.apply_exec_access(stack_creds.at_secure, &proc.user_ns);
             mm.brk_pending_growth = 0;
             mm.brk_in_progress = false;
@@ -1389,6 +1390,10 @@ pub(super) fn exec_from_bytes(
         // cannot dereference stale or newly-reused virtual memory.
         proc.robust_list_head = 0;
         proc.robust_list_len = 0;
+        proc.rseq_addr = 0;
+        proc.rseq_len = 0;
+        proc.rseq_sig = 0;
+        proc.rseq_last_cpu = u32::MAX;
         // The set_tid_address word is address-space-local too (Linux clears
         // it in exec_mm_release). Without this, an exit after an exec that did
         // not re-register zeroes and futex-wakes an address in the new image.

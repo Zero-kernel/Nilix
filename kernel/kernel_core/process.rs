@@ -766,6 +766,16 @@ pub trait FileOps: Send + Sync {
         let _ = require_write;
         Err(SyscallError::ENODEV)
     }
+
+    /// N4.4: Query file seals (`fcntl(F_GET_SEALS)`). Non-memfd descriptors return `EINVAL`.
+    fn fcntl_get_seals(&self) -> Result<u32, SyscallError> {
+        Err(SyscallError::EINVAL)
+    }
+
+    /// N4.4: Add file seals (`fcntl(F_ADD_SEALS)`). Non-memfd descriptors return `EINVAL`.
+    fn fcntl_add_seals(&self, _seals: u32) -> Result<(), SyscallError> {
+        Err(SyscallError::EINVAL)
+    }
 }
 
 /// N3.2b/N3.2c: Regular-file backing interface stored in `MmState::file_regions`.
@@ -820,6 +830,29 @@ pub trait MmapFileBacking: Send + Sync {
     /// N3.2c: Notify backing inode when a `MAP_SHARED` mapping attaches/detaches.
     fn on_shared_mmap_attach(&self) {}
     fn on_shared_mmap_detach(&self) {}
+
+    /// N4.4: Fallible `MAP_SHARED` attach enforcing memfd write seals atomically.
+    fn try_on_shared_mmap_attach(&self, writable: bool) -> Result<(), SyscallError> {
+        let _ = writable;
+        self.on_shared_mmap_attach();
+        Ok(())
+    }
+
+    /// N4.4: Upgrade an existing read-only `MAP_SHARED` mapping to writable,
+    /// checking memfd write seals atomically against concurrent `F_ADD_SEALS`.
+    fn try_on_shared_mmap_upgrade_writable(&self) -> Result<(), SyscallError> {
+        Ok(())
+    }
+
+    /// N4.4: Detach a `MAP_SHARED` mapping with its recorded writability state.
+    fn on_shared_mmap_detach_with_mode(&self, writable: bool) {
+        let _ = writable;
+        self.on_shared_mmap_detach();
+    }
+
+    /// N4.4: Roll back a writable upgrade performed by `try_on_shared_mmap_upgrade_writable`
+    /// if a multi-VMA `mprotect` fails on a subsequent region.
+    fn rollback_shared_mmap_writable(&self) {}
 }
 
 /// N3.2c: Pinned `PageCacheEntry` slots owned by a `MAP_SHARED` file mapping.
@@ -838,6 +871,7 @@ pub trait MmapFileBacking: Send + Sync {
 pub struct SharedFilePages {
     pub backing: Arc<dyn MmapFileBacking>,
     pub writable: AtomicBool,
+    writable_upgrade_lock: spin::Mutex<()>,
     pub base_file_page: u64,
     pub pages: Vec<Option<Arc<mm::PageCacheEntry>>>,
 }
@@ -854,23 +888,47 @@ impl SharedFilePages {
             .try_reserve_exact(page_count)
             .map_err(|_| SyscallError::ENOMEM)?;
         pages.resize(page_count, None);
-        backing.on_shared_mmap_attach();
+        backing.try_on_shared_mmap_attach(writable)?;
         Ok(Self {
             backing,
             writable: AtomicBool::new(writable),
+            writable_upgrade_lock: spin::Mutex::new(()),
             base_file_page,
             pages,
         })
     }
 
-    /// N3.2c: Upgrade a read-only `MAP_SHARED` mapping on an `O_RDWR` fd to
-    /// writable after `mprotect(..., PROT_WRITE)`, pinning pages dirty in LRU.
-    pub fn mark_writable(&self) {
-        self.writable.store(true, Ordering::Release);
+    /// N3.2c / N4.4: Upgrade a read-only `MAP_SHARED` mapping on an `O_RDWR` fd to
+    /// writable after `mprotect(..., PROT_WRITE)`, enforcing memfd write seals
+    /// atomically and pinning pages dirty in LRU.
+    ///
+    /// Returns `Ok(true)` if this call transitioned the mapping from read-only to
+    /// writable (so callers can roll back on multi-VMA failure), or `Ok(false)` if
+    /// it was already writable.
+    pub fn try_mark_writable(&self) -> Result<bool, SyscallError> {
+        let mut transitioned = false;
+        if !self.writable.load(Ordering::Acquire) {
+            let _guard = self.writable_upgrade_lock.lock();
+            if !self.writable.load(Ordering::Acquire) {
+                self.backing.try_on_shared_mmap_upgrade_writable()?;
+                self.writable.store(true, Ordering::Release);
+                transitioned = true;
+            }
+        }
         for slot in &self.pages {
             if let Some(ref page) = slot {
                 mm::PAGE_CACHE.mark_dirty(page);
             }
+        }
+        Ok(transitioned)
+    }
+
+    /// N4.4: Roll back a `RO -> RW` transition from [`Self::try_mark_writable`]
+    /// when a subsequent VMA in the same `mprotect` call fails validation.
+    pub fn rollback_writable(&self) {
+        let _guard = self.writable_upgrade_lock.lock();
+        if self.writable.swap(false, Ordering::AcqRel) {
+            self.backing.rollback_shared_mmap_writable();
         }
     }
 
@@ -900,7 +958,8 @@ impl SharedFilePages {
 
 impl Drop for SharedFilePages {
     fn drop(&mut self) {
-        if self.writable.load(Ordering::Acquire) {
+        let was_writable = self.writable.load(Ordering::Acquire);
+        if was_writable {
             for (idx, slot) in self.pages.iter().enumerate() {
                 if let Some(ref page) = slot {
                     let page_idx = self.base_file_page.saturating_add(idx as u64);
@@ -915,7 +974,7 @@ impl Drop for SharedFilePages {
                 drop(page);
             }
         }
-        self.backing.on_shared_mmap_detach();
+        self.backing.on_shared_mmap_detach_with_mode(was_writable);
     }
 }
 
@@ -1928,6 +1987,11 @@ pub struct MmState {
     /// Cleared on `munlockall()`, `fork()`, and `exec()`.
     pub mlockall_flags: u32,
 
+    /// N4.4: Per-address-space `membarrier(2)` registration bitmask
+    /// (`PRIVATE_EXPEDITED`, `PRIVATE_EXPEDITED_SYNC_CORE`, `GLOBAL_EXPEDITED`).
+    /// Shared across `CLONE_VM` threads, inherited on `fork()`, and reset to `0` on `exec()`.
+    pub membarrier_state: u32,
+
     /// N4: Linux address-space dumpability (`SUID_DUMP_USER` = `true`,
     /// `SUID_DUMP_DISABLE` = `false`). Inherited on `fork()`, reset on `exec()`
     /// to `!at_secure`, and cleared when effective/fs credentials transition so
@@ -2153,6 +2217,7 @@ impl MmState {
             lazy_anon_resident_bytes: 0,
             locked_vm_bytes: 0,
             mlockall_flags: 0,
+            membarrier_state: 0,
             dumpable: true,
             user_ns: crate::user_namespace::root_user_namespace(),
             elf_charged_bytes: 0,
@@ -4163,6 +4228,14 @@ pub struct Process {
     /// robust_list 长度
     pub robust_list_len: usize,
 
+    /// N4.4: Restartable sequences (`rseq(2)`) per-thread registration state.
+    /// `rseq_addr == 0` indicates no active registration (fast-path zero-cost check).
+    /// Cleared on `fork()`/`clone()` child creation and `execve()`.
+    pub rseq_addr: u64,
+    pub rseq_len: u32,
+    pub rseq_sig: u32,
+    pub rseq_last_cpu: u32,
+
     // ========== F.1: PID Namespace Support ==========
     /// PID namespace membership chain (root -> owning namespace)
     ///
@@ -4982,6 +5055,10 @@ impl Process {
                 set_child_tid: _,
                 robust_list_head: _,
                 robust_list_len: _,
+                rseq_addr: _,
+                rseq_len: _,
+                rseq_sig: _,
+                rseq_last_cpu: _,
                 pid_ns_chain: _,
                 exit_pid_identity: _,
                 pid_ns_for_children: _,
@@ -5117,6 +5194,10 @@ impl Process {
         addr_of_mut!((*dst).set_child_tid).write(0);
         addr_of_mut!((*dst).robust_list_head).write(0);
         addr_of_mut!((*dst).robust_list_len).write(0);
+        addr_of_mut!((*dst).rseq_addr).write(0);
+        addr_of_mut!((*dst).rseq_len).write(0);
+        addr_of_mut!((*dst).rseq_sig).write(0);
+        addr_of_mut!((*dst).rseq_last_cpu).write(u32::MAX);
         // F.1: PID namespace - default to root namespace
         addr_of_mut!((*dst).pid_ns_chain).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).exit_pid_identity)
@@ -7405,6 +7486,10 @@ fn try_pop_recycled_pcb_for_fork(
                 set_child_tid: _,
                 robust_list_head: _,
                 robust_list_len: _,
+                rseq_addr: _,
+                rseq_len: _,
+                rseq_sig: _,
+                rseq_last_cpu: _,
                 pid_ns_chain: _,
                 exit_pid_identity: _,
                 pid_ns_for_children: _,
@@ -7512,6 +7597,10 @@ fn try_pop_recycled_pcb_for_fork(
         proc.set_child_tid = 0;
         proc.robust_list_head = 0;
         proc.robust_list_len = 0;
+        proc.rseq_addr = 0;
+        proc.rseq_len = 0;
+        proc.rseq_sig = 0;
+        proc.rseq_last_cpu = u32::MAX;
         // pid_ns_chain, exit_pid_identity, namespaces already reset on park
         proc.cgroup_id = 0;
         proc.exec_in_progress = false;
@@ -17403,6 +17492,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         mm.lazy_anon_resident_bytes = 0;
         mm.locked_vm_bytes = 0;
         mm.mlockall_flags = 0;
+        mm.membarrier_state = 0;
         mm.pt_inherited_bytes = 0;
         mm.pt_ledger_authoritative = true;
     } else if (keep_address_space || mm_shared) && proc.memory_space != 0 {

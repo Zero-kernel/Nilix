@@ -441,6 +441,50 @@ STRUCT_REFS = {
             ("ssi_addr", 72), ("ssi_addr_lsb", 80),
         ],
     ),
+    "RseqAbi": dict(
+        src="syscall_abi", layer=LINUX_UAPI_TABLE_ONLY,
+        cite="uapi/linux/rseq.h struct rseq 32-byte prefix (ORIG_RSEQ_SIZE=32, N4.4 rseq)",
+        fields=[
+            ("cpu_id_start", 0, 4), ("cpu_id", 4, 4), ("rseq_cs", 8, 8),
+            ("flags", 16, 4), ("node_id", 20, 4), ("mm_cid", 24, 4), ("_pad", 28, 4),
+        ],
+        size=32,
+        c_type="struct rseq", c_include="linux/rseq.h", c_optional="HAVE_LINUX_RSEQ", c_skip_size=True,
+        c_fields=[
+            ("cpu_id_start", 0), ("cpu_id", 4), ("rseq_cs", 8), ("flags", 16),
+        ],
+    ),
+    "RseqCs": dict(
+        src="syscall_abi", layer=LINUX_UAPI_TABLE_ONLY,
+        cite="uapi/linux/rseq.h struct rseq_cs (32B, align 32, N4.4 rseq)",
+        fields=[
+            ("version", 0, 4), ("flags", 4, 4), ("start_ip", 8, 8),
+            ("post_commit_offset", 16, 8), ("abort_ip", 24, 8),
+        ],
+        size=32,
+        c_type="struct rseq_cs", c_include="linux/rseq.h", c_optional="HAVE_LINUX_RSEQ",
+        c_fields=[
+            ("version", 0), ("flags", 4), ("start_ip", 8),
+            ("post_commit_offset", 16), ("abort_ip", 24),
+        ],
+    ),
+    "CloneArgs": dict(
+        src="syscall_abi", layer=LINUX_UAPI_TABLE_ONLY,
+        cite="uapi/linux/sched.h struct clone_args (88B, align 8, N4.4 clone3)",
+        fields=[
+            ("flags", 0, 8), ("pidfd", 8, 8), ("child_tid", 16, 8),
+            ("parent_tid", 24, 8), ("exit_signal", 32, 8), ("stack", 40, 8),
+            ("stack_size", 48, 8), ("tls", 56, 8), ("set_tid", 64, 8),
+            ("set_tid_size", 72, 8), ("cgroup", 80, 8),
+        ],
+        size=88,
+        c_type="struct clone_args", c_include="linux/sched.h", c_optional="HAVE_LINUX_SCHED",
+        c_fields=[
+            ("flags", 0), ("pidfd", 8), ("child_tid", 16), ("parent_tid", 24),
+            ("exit_signal", 32), ("stack", 40), ("stack_size", 48), ("tls", 56),
+            ("set_tid", 64), ("set_tid_size", 72), ("cgroup", 80),
+        ],
+    ),
     "OpenHow": dict(
         # Linux 5.6+ openat2(2). All-u64 fields defeat the in-tree size assert, so
         # a field REORDER is silent without an offset check -- exactly the drift
@@ -674,6 +718,14 @@ def emit_c(reference):
     lines.append("#    include <linux/openat2.h>")
     lines.append("#    define HAVE_OPENAT2 1")
     lines.append("#  endif")
+    lines.append("#  if __has_include(<linux/rseq.h>)")
+    lines.append("#    include <linux/rseq.h>")
+    lines.append("#    define HAVE_LINUX_RSEQ 1")
+    lines.append("#  endif")
+    lines.append("#  if __has_include(<linux/sched.h>)")
+    lines.append("#    include <linux/sched.h>")
+    lines.append("#    define HAVE_LINUX_SCHED 1")
+    lines.append("#  endif")
     lines.append("#endif")
     lines.append('_Static_assert(sizeof(void *) == 8, "LP64 x86-64 required");')
     lines.append("")
@@ -694,8 +746,9 @@ def emit_c(reference):
                 lines.append(f"    /* {name}: {layer}, no C mirror -- table only */")
                 continue
             guard = ref.get("c_optional")
-            if guard:
-                lines.append("#ifdef HAVE_OPENAT2")
+            guard_macro = guard if isinstance(guard, str) else ("HAVE_OPENAT2" if guard else None)
+            if guard_macro:
+                lines.append(f"#ifdef {guard_macro}")
             cty = ref["c_type"]
             for fname, off in ref.get("c_fields", []):
                 lines.append(f"    CK_OFF({cty}, {fname}, {off});")
@@ -704,9 +757,9 @@ def emit_c(reference):
             else:
                 lines.append(f"    /* {name}: sizeof skipped in C leg -- glibc embeds "
                              f"the name buffer inline; wire header size checked in Leg A/B */")
-            if guard:
+            if guard_macro:
                 lines.append("#else")
-                lines.append(f'    /* {name}: <linux/openat2.h> absent -- TABLE_ONLY this build */')
+                lines.append(f'    /* {name}: optional header absent -- TABLE_ONLY this build */')
                 lines.append("#endif")
         else:
             lines.append(f"    /* {name}: {layer} -- {ref['cite']} (table only, no C check) */")

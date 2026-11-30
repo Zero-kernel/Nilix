@@ -1096,6 +1096,7 @@ fn fork_prepare_child_state(
             // POSIX mlock(2): memory locks are not inherited across fork().
             locked_vm_bytes: 0,
             mlockall_flags: 0,
+            membarrier_state: parent_mm.membarrier_state,
             dumpable: parent_mm.dumpable,
             user_ns: Arc::clone(&parent_mm.user_ns),
             elf_charged_bytes: parent_mm.elf_charged_bytes,
@@ -1201,6 +1202,10 @@ fn fork_prepare_child_state(
     child.set_child_tid = 0;
     child.robust_list_head = 0;
     child.robust_list_len = 0;
+    child.rseq_addr = 0;
+    child.rseq_len = 0;
+    child.rseq_sig = 0;
+    child.rseq_last_cpu = u32::MAX;
     child.socket_timeout_marker.store(0, Ordering::Relaxed);
     child.wq_timeout_marker.store(0, Ordering::Relaxed);
     child.active_wait_seq.store(0, Ordering::Relaxed);
