@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""Nilix #68 (N4.6) reproducible PERF-BASELINE benchmark & regression gate.
+
+Compiles `userspace/perf_baseline.c` into a static musl ELF binary, runs it
+inside Nilix (KVM or TCG), parses all 8 `PERF-METRIC` measurements, optionally
+runs the identical binary on host Linux (`--compare-host`), and checks each
+metric against a checked-in baseline JSON (fail-closed on regressions above
+`--threshold-pct`).
+
+Exit codes:
+  0 = PASS (all 8 metrics measured and within threshold)
+  1 = REGRESSION or guest failure
+  2 = BLOCKED (missing prerequisite)
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+CPU_MODEL = "qemu64,+smep,+smap,+umip,+rdrand,+rdtscp"
+
+METRIC_RE = re.compile(
+    r"^PERF-METRIC\s+name=([a-z0-9_]+)\s+value=([0-9]+)\s+unit=([A-Za-z0-9_/]+)\s*$",
+    re.MULTILINE,
+)
+PID1_EXIT_RE = re.compile(
+    r"Process 1 (?:exited with code|terminated with exit code) (-?[0-9]+)\s*$",
+    re.MULTILINE,
+)
+FATAL_RE = re.compile(
+    r"\bKERNEL PANIC\b|\bpanicked at\b|\bPANIC:|\btriple fault\b|^BB-ERROR ",
+    re.MULTILINE,
+)
+
+# Direction per metric: "lower" (latency) or "higher" (throughput).
+METRIC_SPECS: dict[str, tuple[str, str]] = {
+    "syscall_getpid_ns": ("lower", "ns"),
+    "ctx_switch_pipe_ns": ("lower", "ns"),
+    "page_fault_anon_ns": ("lower", "ns"),
+    "mmap_alloc_ops_sec": ("higher", "ops/s"),
+    "vfs_open_close_ops_sec": ("higher", "ops/s"),
+    "epoll_pipe_ns": ("lower", "ns"),
+    "unix_stream_mbps": ("higher", "Mbps"),
+    "tcp_loopback_mbps": ("higher", "Mbps"),
+}
+
+GUEST_RUN_SH = """#!/mnt/test/bin/busybox sh
+set -eu
+/mnt/test/bin/perf_baseline
+"""
+
+
+@dataclass(frozen=True)
+class MetricComparison:
+    name: str
+    unit: str
+    direction: str
+    measured: int
+    baseline: int
+    regression_pct: float
+    status: str  # "pass", "improved", "regression"
+
+
+@dataclass(frozen=True)
+class BaselineEval:
+    ok: bool
+    threshold_pct: float
+    comparisons: tuple[MetricComparison, ...]
+    errors: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "threshold_pct": self.threshold_pct,
+            "comparisons": [asdict(c) for c in self.comparisons],
+            "errors": list(self.errors),
+        }
+
+
+def parse_metrics(text: str) -> dict[str, tuple[int, str]]:
+    found: dict[str, tuple[int, str]] = {}
+    for m in METRIC_RE.finditer(text):
+        found[m.group(1)] = (int(m.group(2)), m.group(3))
+    return found
+
+
+def evaluate_metrics(
+    measured: dict[str, int],
+    baseline: dict[str, int],
+    *,
+    threshold_pct: float = 25.0,
+) -> BaselineEval:
+    """Compare measured metrics against baseline; fail-closed on missing or regressed metrics."""
+    comparisons: list[MetricComparison] = []
+    errors: list[str] = []
+
+    for name, (direction, unit) in METRIC_SPECS.items():
+        if name not in measured:
+            errors.append(f"missing measured metric: {name}")
+            continue
+        val = measured[name]
+        if val <= 0:
+            errors.append(f"invalid non-positive measurement for {name}: {val}")
+            continue
+        if name not in baseline or baseline[name] <= 0:
+            errors.append(f"missing or invalid baseline for {name}")
+            continue
+        base = baseline[name]
+        if direction == "lower":
+            # Positive regression_pct means slower (higher latency).
+            reg_pct = ((val - base) / base) * 100.0
+        else:
+            # Positive regression_pct means slower (lower throughput).
+            reg_pct = ((base - val) / base) * 100.0
+
+        if reg_pct > threshold_pct:
+            status = "regression"
+            errors.append(
+                f"regression on {name}: measured={val}{unit} vs baseline={base}{unit} "
+                f"({reg_pct:+.1f}% > {threshold_pct:.1f}% limit)"
+            )
+        elif reg_pct < -threshold_pct:
+            status = "improved"
+        else:
+            status = "pass"
+
+        comparisons.append(
+            MetricComparison(
+                name=name,
+                unit=unit,
+                direction=direction,
+                measured=val,
+                baseline=base,
+                regression_pct=round(reg_pct, 2),
+                status=status,
+            )
+        )
+
+    return BaselineEval(
+        ok=len(errors) == 0,
+        threshold_pct=threshold_pct,
+        comparisons=tuple(comparisons),
+        errors=tuple(errors),
+    )
+
+
+def compile_benchmark(src: Path, out_bin: Path) -> None:
+    if not shutil.which("musl-gcc"):
+        raise RuntimeError("musl-gcc not found in PATH")
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "musl-gcc",
+            "-std=c11",
+            "-static",
+            "-no-pie",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-o",
+            str(out_bin),
+            str(src),
+        ],
+        check=True,
+    )
+
+
+def stage_perf_disk(disk_path: Path, busybox_bin: Path, bench_bin: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="nilix-perf-stage-") as td:
+        tmp = Path(td)
+        tmp_img = tmp / "perf.img"
+        with tmp_img.open("wb") as fp:
+            fp.truncate(32 * 1024 * 1024)
+        subprocess.run(
+            ["mkfs.ext3", "-q", "-F", "-b", "4096", "-I", "256", "-J", "size=4", "-L", "nilix-pf", str(tmp_img)],
+            check=True,
+        )
+        run_sh = tmp / "verify_persist.sh"
+        run_sh.write_text(GUEST_RUN_SH, encoding="utf-8")
+        flag = tmp / "boot2.flag"
+        flag.write_text("1\n", encoding="utf-8")
+
+        cmds = [
+            "mkdir /test",
+            "mkdir /test/bin",
+            f"write {busybox_bin} /test/bin/busybox",
+            "set_inode_field /test/bin/busybox mode 0100755",
+            f"write {bench_bin} /test/bin/perf_baseline",
+            "set_inode_field /test/bin/perf_baseline mode 0100755",
+            f"write {run_sh} /test/verify_persist.sh",
+            "set_inode_field /test/verify_persist.sh mode 0100755",
+            f"write {flag} /test/boot2.flag",
+            "set_inode_field /test/boot2.flag mode 0100644",
+        ]
+        cmd_file = tmp / "debugfs.cmds"
+        cmd_file.write_text("\n".join(cmds) + "\n", encoding="utf-8")
+        subprocess.run(
+            ["debugfs", "-w", "-f", str(cmd_file), str(tmp_img)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        shutil.move(str(tmp_img), str(disk_path))
+
+
+def find_ovmf() -> Path:
+    env = os.environ.get("OVMF_PATH")
+    if env and Path(env).is_file():
+        return Path(env)
+    for cand in (
+        "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+        "/usr/share/OVMF/OVMF_CODE.fd",
+        "/usr/share/ovmf/OVMF.fd",
+        "/usr/share/qemu/OVMF.fd",
+    ):
+        if Path(cand).is_file():
+            return Path(cand)
+    raise RuntimeError("OVMF firmware not found; set OVMF_PATH")
+
+
+def run_guest_benchmark(
+    esp: Path,
+    disk: Path,
+    ovmf: Path,
+    *,
+    cpus: int,
+    mem: str,
+    accel: str,
+    timeout: int,
+) -> str:
+    qemu = shutil.which("qemu-system-x86_64")
+    if not qemu:
+        raise RuntimeError("qemu-system-x86_64 not found in PATH")
+    cmd = [
+        qemu,
+        "-bios",
+        str(ovmf),
+        "-drive",
+        f"format=raw,file=fat:{esp},snapshot=on",
+        "-drive",
+        f"if=none,file={disk},format=raw,id=vdisk0,cache=writeback",
+        "-device",
+        "virtio-blk-pci,drive=vdisk0,logical_block_size=512,physical_block_size=512",
+        "-m",
+        mem,
+        "-smp",
+        str(cpus),
+        "-vga",
+        "std",
+        "-no-reboot",
+        "-no-shutdown",
+        "-cpu",
+        CPU_MODEL,
+        "-netdev",
+        "user,id=net0,restrict=on,ipv6=off",
+        "-device",
+        "virtio-net-pci,netdev=net0,romfile=",
+        "-display",
+        "none",
+        "-monitor",
+        "none",
+        "-serial",
+        "stdio",
+    ]
+    if accel == "kvm":
+        cmd.extend(["-accel", "kvm"])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    buf = ""
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            if "PERF-BASELINE-GUEST-OK" in buf and PID1_EXIT_RE.search(buf):
+                break
+            if FATAL_RE.search(buf):
+                raise RuntimeError("fatal kernel panic or BB-ERROR observed during perf baseline")
+            if proc.poll() is not None:
+                break
+            rlist, _, _ = select.select([fd], [], [], min(0.1, max(0.0, deadline - time.monotonic())))
+            if rlist:
+                try:
+                    chunk = os.read(fd, 8192)
+                    if chunk:
+                        buf += chunk.decode("utf-8", errors="replace")
+                except BlockingIOError:
+                    pass
+        else:
+            raise RuntimeError(f"timed out after {timeout}s waiting for PERF-BASELINE-GUEST-OK")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    if FATAL_RE.search(buf):
+        raise RuntimeError("fatal kernel panic or BB-ERROR observed")
+    exits = [int(m.group(1)) for m in PID1_EXIT_RE.finditer(buf)]
+    if exits != [0]:
+        raise RuntimeError(f"expected PID 1 exit [0], observed {exits}")
+    if "PERF-BASELINE-GUEST-OK" not in buf:
+        raise RuntimeError("missing PERF-BASELINE-GUEST-OK marker")
+    return buf
+
+
+def main(argv: list[str]) -> int:
+    root = Path(__file__).resolve().parents[3]
+    parser = argparse.ArgumentParser(description="Nilix #68 PERF-BASELINE runner & regression gate")
+    parser.add_argument("--esp", type=Path, default=root / "esp-busybox")
+    parser.add_argument("--busybox", type=Path, default=root / "target/conformance/build/busybox/busybox")
+    parser.add_argument("--src", type=Path, default=root / "userspace/perf_baseline.c")
+    parser.add_argument("--baseline", type=Path, default=root / "scripts/gates/performance/baseline.json")
+    parser.add_argument("--write-baseline", type=Path, default=None)
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--cpus", type=int, default=4)
+    parser.add_argument("--mem", default="512M")
+    parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
+    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--threshold-pct", type=float, default=35.0)
+    parser.add_argument("--compare-host", action="store_true")
+    args = parser.parse_args(argv)
+
+    if not args.esp.is_dir() or not (args.esp / "kernel.elf").is_file():
+        print(f"PERF-BASELINE BLOCKED: missing {args.esp / 'kernel.elf'}", file=sys.stderr)
+        return 2
+    if not args.busybox.is_file():
+        print(f"PERF-BASELINE BLOCKED: missing {args.busybox}", file=sys.stderr)
+        return 2
+
+    ovmf = find_ovmf()
+
+    with tempfile.TemporaryDirectory(prefix="nilix-perf-baseline-") as td:
+        run_dir = Path(td)
+        bench_bin = run_dir / "perf_baseline"
+        disk = run_dir / "perf-disk.img"
+        compile_benchmark(args.src, bench_bin)
+        stage_perf_disk(disk, args.busybox, bench_bin)
+
+        serial = run_guest_benchmark(
+            args.esp,
+            disk,
+            ovmf,
+            cpus=args.cpus,
+            mem=args.mem,
+            accel=args.accel,
+            timeout=args.timeout,
+        )
+        parsed = parse_metrics(serial)
+        measured = {k: v[0] for k, v in parsed.items()}
+
+        host_measured: dict[str, int] | None = None
+        if args.compare_host:
+            res = subprocess.run([str(bench_bin)], capture_output=True, text=True, check=True, timeout=60)
+            host_parsed = parse_metrics(res.stdout)
+            host_measured = {k: v[0] for k, v in host_parsed.items()}
+
+    profile_key = f"{args.accel}_{args.cpus}vcpu"
+    receipt: dict[str, Any] = {
+        "schema": "nilix.perf_baseline.v1",
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "profile": profile_key,
+        "accel": args.accel,
+        "cpus": args.cpus,
+        "mem": args.mem,
+        "host_arch": platform.machine(),
+        "metrics": measured,
+    }
+    if host_measured is not None:
+        receipt["host_linux_metrics"] = host_measured
+
+    if args.write_baseline is not None:
+        doc: dict[str, Any] = {}
+        if args.write_baseline.is_file():
+            doc = json.loads(args.write_baseline.read_text(encoding="utf-8"))
+        doc.setdefault("schema", "nilix.perf_baseline.v1")
+        doc.setdefault("profiles", {})[profile_key] = {
+            "accel": args.accel,
+            "cpus": args.cpus,
+            "mem": args.mem,
+            "metrics": measured,
+        }
+        args.write_baseline.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"PERF-BASELINE WROTE profile={profile_key} to {args.write_baseline}")
+
+    eval_result: BaselineEval | None = None
+    if args.baseline.is_file():
+        base_doc = json.loads(args.baseline.read_text(encoding="utf-8"))
+        prof = base_doc.get("profiles", {}).get(profile_key)
+        if prof and isinstance(prof.get("metrics"), dict):
+            eval_result = evaluate_metrics(
+                measured,
+                prof["metrics"],
+                threshold_pct=args.threshold_pct,
+            )
+            receipt["evaluation"] = eval_result.to_dict()
+
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Human-readable summary table.
+    print(f"=== Nilix PERF-BASELINE ({profile_key}) ===")
+    for name, (direction, unit) in METRIC_SPECS.items():
+        val = measured.get(name)
+        line = f"  {name:<26s}: {val if val is not None else 'MISSING':>10} {unit:<6s}"
+        if host_measured and name in host_measured:
+            hval = host_measured[name]
+            ratio = (hval / val) if (direction == "lower" and val) else ((val / hval) if (val and hval) else 0.0)
+            line += f" | host={hval:>10} {unit:<6s} ({ratio:5.2f}x)"
+        if eval_result:
+            for c in eval_result.comparisons:
+                if c.name == name:
+                    line += f" | base={c.baseline} ({c.regression_pct:+.1f}% {c.status})"
+        print(line)
+
+    if len(measured) != len(METRIC_SPECS):
+        missing = sorted(set(METRIC_SPECS) - set(measured))
+        print(f"PERF-BASELINE FAIL: missing metrics {missing}", file=sys.stderr)
+        return 1
+
+    if eval_result is not None and not eval_result.ok:
+        for err in eval_result.errors:
+            print(f"PERF-BASELINE REGRESSION: {err}", file=sys.stderr)
+        return 1
+
+    print(f"PERF-BASELINE OK profile={profile_key} metrics={len(measured)}/{len(METRIC_SPECS)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

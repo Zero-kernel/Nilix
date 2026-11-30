@@ -215,8 +215,8 @@ run_suite cap-cloexec 1 12 \
     --features mm/host_harness \
     --lib --locked -- ksa005_
 
-# Includes the C3 port-uncharge drain's sequence gate, N2.8 loopback/firewall, and N4.5 route/IPv6 tests.
-run_suite net 152 0 \
+# Includes the C3 port-uncharge drain's sequence gate, N2.8 loopback/firewall, N4.5 route/IPv6, and N4.6 firewall/TCP tests.
+run_suite net 154 0 \
     --manifest-path kernel/net/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -231,7 +231,7 @@ run_suite ipc-robust-futex 31 17 \
     --features mm/host_harness \
     --lib --locked -- robust_ futex_parity_ futex_pi_ pipe_close_
 
-run_suite vfs 114 0 \
+run_suite vfs 115 0 \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \

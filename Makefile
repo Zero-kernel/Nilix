@@ -1,4 +1,4 @@
-.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate test-perf test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
+.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate nginx-gate perf-baseline test-perf test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
 
 OVMF_PATH = $(shell \
 	if [ -f /usr/share/qemu/OVMF.fd ]; then \
@@ -424,6 +424,40 @@ gcc-gate: build-busybox build-dynamic-busybox
 		--cpus "$(GCC_GATE_CPUS)" \
 		--mem "$(GCC_GATE_MEM)" \
 		--accel "$(GCC_GATE_ACCEL)"
+
+# N4.6 (#68): Unmodified nginx + host curl + independent PCAP wire oracle (NET-QUAL).
+NGINX_GATE_ACCEL ?= $(DYNAMIC_GATE_ACCEL)
+NGINX_GATE_CPUS ?= $(DYNAMIC_GATE_CPUS)
+NGINX_GATE_MEM ?= 512M
+nginx-gate: build-busybox
+	@echo "=== Building pinned static musl BusyBox & unmodified nginx 1.26.3 ==="
+	bash scripts/conformance/build_busybox.sh target/conformance
+	bash scripts/conformance/build_nginx.sh target/conformance
+	@echo "=== Running N4.6 unmodified nginx + curl + independent PCAP wire oracle gate ==="
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/nginx_gate.py \
+		--esp "$(BUSYBOX_ESP)" \
+		--busybox target/conformance/build/busybox/busybox \
+		--nginx target/conformance/build/nginx/nginx \
+		--cpus "$(NGINX_GATE_CPUS)" \
+		--mem "$(NGINX_GATE_MEM)" \
+		--accel "$(NGINX_GATE_ACCEL)"
+
+# N4.6 (#68): Reproducible PERF-BASELINE microbenchmark suite & regression gate.
+PERF_BASELINE_ACCEL ?= kvm
+PERF_BASELINE_CPUS ?= 4
+PERF_BASELINE_MEM ?= 512M
+PERF_BASELINE_THRESHOLD ?= 35
+perf-baseline: build-busybox
+	@echo "=== Running N4.6 PERF-BASELINE microbenchmark gate ==="
+	bash scripts/conformance/build_busybox.sh target/conformance
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/performance/perf_baseline.py \
+		--esp "$(BUSYBOX_ESP)" \
+		--busybox target/conformance/build/busybox/busybox \
+		--cpus "$(PERF_BASELINE_CPUS)" \
+		--mem "$(PERF_BASELINE_MEM)" \
+		--accel "$(PERF_BASELINE_ACCEL)" \
+		--threshold-pct "$(PERF_BASELINE_THRESHOLD)" \
+		--compare-host
 
 # Compatibility alias for the deterministic KCOV guest executor build.
 build-fuzz-runner: build-kcov

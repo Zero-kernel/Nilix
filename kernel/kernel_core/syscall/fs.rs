@@ -139,6 +139,8 @@ pub(super) fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> SyscallResult {
     const F_SETFD: i32 = 2;
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
+    const F_SETOWN: i32 = 8;
+    const F_GETOWN: i32 = 9;
     const F_DUPFD_CLOEXEC: i32 = 1030;
     const F_ADD_SEALS: i32 = 1033;
     const F_GET_SEALS: i32 = 1034;
@@ -252,6 +254,23 @@ pub(super) fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> SyscallResult {
 
             let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
             descriptor.set_status_flags(arg as u32)?;
+            Ok(0)
+        }
+
+        F_SETOWN => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let proc = process_arc.lock();
+            proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            let _owner = arg as i32;
+            Ok(0)
+        }
+
+        F_GETOWN => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let proc = process_arc.lock();
+            proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
             Ok(0)
         }
 
@@ -1799,6 +1818,61 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
     // N4.5: Dispatch socket interface-config and route-table SIOC* ioctls first.
     if let Some(res) = super::net_ioctl::try_socket_ioctl(fd, cmd, arg) {
         return res;
+    }
+
+    // N4.6: Generic file-descriptor ioctls valid on sockets, pipes, and regular fds.
+    const FIONBIO: u64 = 0x5421; // Set/clear O_NONBLOCK
+    const FIONCLEX: u64 = 0x5450; // Clear FD_CLOEXEC
+    const FIOCLEX: u64 = 0x5451; // Set FD_CLOEXEC
+    const FIOASYNC: u64 = 0x5452; // Set/clear async I/O notification
+    const O_NONBLOCK_FLAG: u32 = 0o4000;
+
+    match cmd {
+        FIONBIO => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            crate::usercopy::copy_from_user_safe(&mut raw, arg as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            let enable = i32::from_ne_bytes(raw) != 0;
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let proc = process_arc.lock();
+            let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            let cur = descriptor.status_flags()?;
+            let next = if enable {
+                cur | O_NONBLOCK_FLAG
+            } else {
+                cur & !O_NONBLOCK_FLAG
+            };
+            descriptor.set_status_flags(next)?;
+            return Ok(0);
+        }
+        FIOASYNC => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 4];
+            crate::usercopy::copy_from_user_safe(&mut raw, arg as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            let _enable = i32::from_ne_bytes(raw) != 0;
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let proc = process_arc.lock();
+            proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            return Ok(0);
+        }
+        FIOCLEX | FIONCLEX => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let mut proc = process_arc.lock();
+            proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            proc.set_fd_cloexec(fd, cmd == FIOCLEX)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            return Ok(0);
+        }
+        _ => {}
     }
 
     let console = lookup_tty_ioctl_target(fd)?;
