@@ -41,9 +41,10 @@ pub(super) enum FdKind {
         socket_id: u64,
         caller_ns_id: cap::NamespaceId,
     },
-    /// N4.1: A live AF_UNIX socket fd (cap validated under the Process lock).
+    /// N4.1: A live AF_UNIX socket fd (cap validated, ns snapshotted under the Process lock).
     UnixSocket {
         unix_id: u64,
+        caller_ns_id: cap::NamespaceId,
     },
     /// A socket fd whose capability no longer validates → report IN|ERR|HUP.
     SocketStale,
@@ -108,7 +109,10 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
                 match p.capability_lookup(cap_id) {
                     Ok(entry) => match &entry.object {
                         cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {
-                            FdKind::UnixSocket { unix_id }
+                            FdKind::UnixSocket {
+                                unix_id,
+                                caller_ns_id: p.net_ns.id(),
+                            }
                         }
                         _ => FdKind::SocketStale,
                     },
@@ -202,9 +206,18 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
                 }
             }
         },
-        FdKind::UnixSocket { unix_id } => match crate::unix_socket::get_unix_socket(*unix_id) {
+        FdKind::UnixSocket {
+            unix_id,
+            caller_ns_id,
+        } => match crate::unix_socket::get_unix_socket(*unix_id) {
             None => POLLIN | POLLERR | POLLHUP,
-            Some(s) => status_to_bits(&s.poll_readiness()),
+            Some(s) => {
+                if s.net_ns_id != *caller_ns_id {
+                    POLLIN | POLLERR | POLLHUP
+                } else {
+                    status_to_bits(&s.poll_readiness())
+                }
+            }
         },
         FdKind::SocketStale => POLLIN | POLLERR | POLLHUP,
         FdKind::AlwaysReady => POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM,

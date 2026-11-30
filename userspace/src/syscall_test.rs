@@ -16795,10 +16795,13 @@ const N41_SYS_LISTEN: u64 = 50;
 const N41_SYS_GETSOCKNAME: u64 = 51;
 const N41_SYS_GETPEERNAME: u64 = 52;
 const N41_SYS_SOCKETPAIR: u64 = 53;
+const N41_SYS_SETSOCKOPT: u64 = 54;
 const N41_SYS_GETSOCKOPT: u64 = 55;
 const N41_SYS_ACCEPT4: u64 = 288;
 const N41_SYS_POLL: u64 = 7;
 const N41_SYS_LSEEK: u64 = 8;
+const N41_SYS_WRITEV: u64 = 20;
+const N41_SYS_DUP: u64 = 32;
 const N41_SYS_FCNTL: u64 = 72;
 const N41_SYS_UNLINK: u64 = 87;
 
@@ -16811,9 +16814,11 @@ const N41_SOCK_CLOEXEC: u64 = 0o2000000;
 
 const N41_SOL_SOCKET: u64 = 1;
 const N41_SO_TYPE: u64 = 3;
+const N41_SO_PASSCRED: u64 = 16;
 const N41_SO_PEERCRED: u64 = 17;
 const N41_SO_ACCEPTCONN: u64 = 30;
 const N41_SCM_RIGHTS: i32 = 1;
+const N41_SCM_CREDENTIALS: i32 = 2;
 
 const N41_MSG_PEEK: u64 = 0x02;
 const N41_MSG_CTRUNC: i32 = 0x08;
@@ -16829,6 +16834,7 @@ const N41_FD_CLOEXEC: u64 = 1;
 
 const N41_ENXIO: i32 = 6;
 const N41_EAGAIN: i32 = 11;
+const N41_EFAULT: i32 = 14;
 const N41_EPIPE: i32 = 32;
 const N41_ELOOP: i32 = 40;
 const N41_EADDRINUSE: i32 = 98;
@@ -17016,9 +17022,12 @@ fn test_n4_1_af_unix_socketpair_and_scm_rights(results: &mut TestResult) {
         return;
     }
 
-    // shutdown(SHUT_WR) -> peer EOF + EPIPE on write.
+    // shutdown(SHUT_WR) -> peer EOF + EPIPE on write, while reverse reply (s1 -> s0) stays open.
     let r_shut = unsafe { syscall2(N41_SYS_SHUTDOWN, s0, 1) };
     let r_eof = unsafe { syscall3(N27_SYS_READ, s1, tmp.as_mut_ptr() as u64, 16) };
+    let r_reply_w = unsafe { syscall3(N27_SYS_WRITE, s1, b"half-ok".as_ptr() as u64, 7) };
+    let mut rbuf = [0u8; 16];
+    let r_reply_r = unsafe { syscall3(N27_SYS_READ, s0, rbuf.as_mut_ptr() as u64, 16) };
     let r_epipe = unsafe {
         syscall6(
             N41_SYS_SENDTO,
@@ -17032,8 +17041,15 @@ fn test_n4_1_af_unix_socketpair_and_scm_rights(results: &mut TestResult) {
     };
     let _ = unsafe { syscall1(N27_SYS_CLOSE, s0) };
     let _ = unsafe { syscall1(N27_SYS_CLOSE, s1) };
-    if is_error(r_shut) || r_eof != 0 || !is_error(r_epipe) || errno(r_epipe) != N41_EPIPE {
-        results.fail("n4_1: shutdown(SHUT_WR) EOF/EPIPE semantics failed");
+    if is_error(r_shut)
+        || r_eof != 0
+        || r_reply_w != 7
+        || r_reply_r != 7
+        || &rbuf[..7] != b"half-ok"
+        || !is_error(r_epipe)
+        || errno(r_epipe) != N41_EPIPE
+    {
+        results.fail("n4_1: shutdown(SHUT_WR) half-close / EOF / EPIPE semantics failed");
         return;
     }
 
@@ -17589,6 +17605,168 @@ fn test_n4_1_af_unix_socketpair_and_scm_rights(results: &mut TestResult) {
 
     if !scm_ok {
         results.fail("n4_1: cross-process SCM_RIGHTS FD passing / CLOEXEC / CTRUNC failed");
+        return;
+    }
+
+    // 6. writev packet-boundary preservation (SOCK_SEQPACKET) + SO_PASSCRED
+    //    (SCM_CREDENTIALS) + dup-aliased SCM_RIGHTS + EFAULT rollback atomicity.
+    let mut seq_sp = [-1i32; 2];
+    if is_error(unsafe {
+        syscall4(
+            N41_SYS_SOCKETPAIR,
+            N41_AF_UNIX,
+            N41_SOCK_SEQPACKET | N41_SOCK_NONBLOCK,
+            0,
+            seq_sp.as_mut_ptr() as u64,
+        )
+    }) {
+        results.fail("n4_1: SOCK_SEQPACKET socketpair for writev/passcred failed");
+        return;
+    }
+    let wv_iovs = [
+        N41Iovec {
+            iov_base: b"part1-".as_ptr() as *mut u8,
+            iov_len: 6,
+        },
+        N41Iovec {
+            iov_base: b"part2".as_ptr() as *mut u8,
+            iov_len: 5,
+        },
+    ];
+    let r_wv = unsafe { syscall3(N41_SYS_WRITEV, seq_sp[0] as u64, wv_iovs.as_ptr() as u64, 2) };
+    let mut wv_buf = [0u8; 32];
+    let r_wv_rd = unsafe {
+        syscall3(
+            N27_SYS_READ,
+            seq_sp[1] as u64,
+            wv_buf.as_mut_ptr() as u64,
+            32,
+        )
+    };
+    if r_wv != 11 || r_wv_rd != 11 || &wv_buf[..11] != b"part1-part2" {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, seq_sp[0] as u64) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, seq_sp[1] as u64) };
+        results.fail("n4_1: writev on SOCK_SEQPACKET did not preserve single packet boundary");
+        return;
+    }
+
+    // Enable SO_PASSCRED on seq_sp[1], send a dup-aliased pipe read FD via SCM_RIGHTS.
+    let one: i32 = 1;
+    let r_pc = unsafe {
+        syscall5(
+            N41_SYS_SETSOCKOPT,
+            seq_sp[1] as u64,
+            N41_SOL_SOCKET,
+            N41_SO_PASSCRED,
+            &one as *const i32 as u64,
+            4,
+        )
+    };
+    let mut p_fds = [-1i32; 2];
+    let r_pipe = unsafe { syscall1(N25_SYS_PIPE, p_fds.as_mut_ptr() as u64) };
+    let dup_rd = if !is_error(r_pipe) {
+        let _ = unsafe { syscall3(N27_SYS_WRITE, p_fds[1] as u64, b"dup-ok".as_ptr() as u64, 6) };
+        unsafe { syscall1(N41_SYS_DUP, p_fds[0] as u64) }
+    } else {
+        u64::MAX
+    };
+    let r_send_dup = if !is_error(r_pc) && !is_error(dup_rd) {
+        n41_send_fds(seq_sp[0] as u64, b"cred", &[dup_rd as i32])
+    } else {
+        u64::MAX
+    };
+
+    // First attempt recvmsg with an invalid msg_control pointer -> MUST fail with
+    // EFAULT without consuming the message or leaking any FD!
+    let mut c_data = [0u8; 16];
+    let c_iov = N41Iovec {
+        iov_base: c_data.as_mut_ptr(),
+        iov_len: 16,
+    };
+    let mut bad_hdr = N41MsgHdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &c_iov as *const N41Iovec,
+        msg_iovlen: 1,
+        msg_control: 0x1000 as *mut u8,
+        msg_controllen: 64,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let r_fault = unsafe {
+        syscall3(
+            N41_SYS_RECVMSG,
+            seq_sp[1] as u64,
+            &mut bad_hdr as *mut N41MsgHdr as u64,
+            0,
+        )
+    };
+
+    // Second recvmsg with a valid buffer must deliver BOTH SCM_CREDENTIALS and SCM_RIGHTS.
+    let mut good_ctrl = [0u8; 96];
+    let mut good_hdr = N41MsgHdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &c_iov as *const N41Iovec,
+        msg_iovlen: 1,
+        msg_control: good_ctrl.as_mut_ptr(),
+        msg_controllen: 96,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let r_good = unsafe {
+        syscall3(
+            N41_SYS_RECVMSG,
+            seq_sp[1] as u64,
+            &mut good_hdr as *mut N41MsgHdr as u64,
+            N41_MSG_CMSG_CLOEXEC,
+        )
+    };
+
+    let mut passcred_ok = !is_error(r_pc)
+        && !is_error(dup_rd)
+        && r_send_dup == 4
+        && is_error(r_fault)
+        && errno(r_fault) == N41_EFAULT
+        && r_good == 4
+        && &c_data[..4] == b"cred"
+        && good_hdr.msg_controllen >= 56;
+    if passcred_ok {
+        let cred_len = usize::from_ne_bytes(good_ctrl[0..8].try_into().unwrap());
+        let cred_lvl = i32::from_ne_bytes(good_ctrl[8..12].try_into().unwrap());
+        let cred_ty = i32::from_ne_bytes(good_ctrl[12..16].try_into().unwrap());
+        let rx_pid = i32::from_ne_bytes(good_ctrl[16..20].try_into().unwrap());
+        let rts_len = usize::from_ne_bytes(good_ctrl[32..40].try_into().unwrap());
+        let rts_lvl = i32::from_ne_bytes(good_ctrl[40..44].try_into().unwrap());
+        let rts_ty = i32::from_ne_bytes(good_ctrl[44..48].try_into().unwrap());
+        let rx_dup_fd = i32::from_ne_bytes(good_ctrl[48..52].try_into().unwrap()) as u64;
+        let mut pdata = [0u8; 16];
+        let npd = unsafe { syscall3(N27_SYS_READ, rx_dup_fd, pdata.as_mut_ptr() as u64, 16) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, rx_dup_fd) };
+        passcred_ok = cred_len == 28
+            && cred_lvl == N41_SOL_SOCKET as i32
+            && cred_ty == N41_SCM_CREDENTIALS
+            && rx_pid == my_pid
+            && rts_len == 20
+            && rts_lvl == N41_SOL_SOCKET as i32
+            && rts_ty == N41_SCM_RIGHTS
+            && npd == 6
+            && &pdata[..6] == b"dup-ok";
+    }
+    if !is_error(dup_rd) {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, dup_rd) };
+    }
+    if !is_error(r_pipe) {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, p_fds[0] as u64) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, p_fds[1] as u64) };
+    }
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, seq_sp[0] as u64) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, seq_sp[1] as u64) };
+
+    if !passcred_ok {
+        results.fail("n4_1: SO_PASSCRED / dup SCM_RIGHTS / EFAULT rollback failed");
         return;
     }
 

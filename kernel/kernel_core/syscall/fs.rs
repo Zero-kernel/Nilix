@@ -799,6 +799,13 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
         }
     }
 
+    // N4.1: Preserve packet boundaries on AF_UNIX SOCK_DGRAM / SOCK_SEQPACKET
+    // (and coalesce cleanly on SOCK_STREAM) by gathering all iovecs into one
+    // AF_UNIX send instead of splitting per iovec segment.
+    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_writev(cap_id, unix_id, nonblock, &iov_array);
+    }
+
     // 逐个写入每个缓冲区
     let mut total_written: usize = 0;
     for entry in iov_array.iter() {
@@ -1181,6 +1188,11 @@ pub(super) struct FdPublicationReservation {
 }
 
 impl FdPublicationReservation {
+    #[inline]
+    pub(super) fn fd(&self) -> i32 {
+        self.fd
+    }
+
     pub(super) fn commit_with_guard(
         mut self,
         process: &mut crate::process::Process,

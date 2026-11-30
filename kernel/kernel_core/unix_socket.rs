@@ -111,12 +111,17 @@ impl UnixSockType {
     }
 }
 
-/// Peer credentials captured at `connect()` / `socketpair()` (`SO_PEERCRED`).
+/// Canonical host peer credentials captured at `connect()` / `socketpair()` /
+/// `sendmsg()` (`SO_PEERCRED` / `SCM_CREDENTIALS`).
+///
+/// Always stored in canonical host coordinates (`host_tgid`, host-mapped
+/// `euid`/`egid`) and translated into the observer's owning PID and user
+/// namespaces when surfaced to userspace.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UnixPeerCred {
-    pub pid: i32,
-    pub uid: u32,
-    pub gid: u32,
+    pub host_tgid: crate::process::ProcessId,
+    pub host_uid: Option<u32>,
+    pub host_gid: Option<u32>,
 }
 
 /// Filesystem socket anchor key: `(dev, ino)` from `VfsStat`.
@@ -421,7 +426,14 @@ struct UnixInner {
     peer_id: Option<u64>,
     peer_addr: UnixBoundAddr,
     peer_cred: Option<UnixPeerCred>,
+    /// True once the connected peer has been closed.
     peer_closed: bool,
+    /// True once the connected peer shut down its write half (`SHUT_WR`),
+    /// producing EOF / `POLLRDHUP` on local reads while preserving the reverse
+    /// write direction back to the peer.
+    peer_shut_wr: bool,
+    /// True once the connected peer shut down its read half (`SHUT_RD`),
+    /// causing local writes to fail with `EPIPE`.
     peer_shut_rd: bool,
     shut_flags: u8,
     backlog: usize,
@@ -431,6 +443,16 @@ struct UnixInner {
     /// Serializes multi-threaded staged receives without holding the spinlock
     /// across usercopy / FD installation.
     rx_in_progress: bool,
+    /// Number of popped `rx_queue` message slots currently held by an active
+    /// non-peek staged receive. `send_unix_message` counts these against
+    /// `UNIX_MAX_QUEUE_MSGS` and reserves `staged_slots + 1` deque capacity so
+    /// commit/rollback push-front is always allocation-free and infallible.
+    staged_slots: usize,
+    /// `AF_UNIX` socket IDs currently held in an active staged receive's
+    /// `SCM_RIGHTS` array (visible to `check_rights_acyclic` until commit or
+    /// rollback releases ownership).
+    staged_unix_ids: [u64; SCM_MAX_FD],
+    staged_unix_len: u8,
 }
 
 impl UnixInner {
@@ -442,6 +464,7 @@ impl UnixInner {
             peer_addr: UnixBoundAddr::Unbound,
             peer_cred: None,
             peer_closed: false,
+            peer_shut_wr: false,
             peer_shut_rd: false,
             shut_flags: 0,
             backlog: 0,
@@ -449,6 +472,9 @@ impl UnixInner {
             rx_queue: AdmittedDeque::new(HeapClass::SocketObject),
             queued_bytes: 0,
             rx_in_progress: false,
+            staged_slots: 0,
+            staged_unix_ids: [0u64; SCM_MAX_FD],
+            staged_unix_len: 0,
         }
     }
 }
@@ -459,6 +485,7 @@ pub struct UnixSocketState {
     pub ty: UnixSockType,
     pub net_ns_id: cap::NamespaceId,
     pub creator: lsm::ProcessCtx,
+    pub creator_cred: UnixPeerCred,
     refcount: AtomicUsize,
     file_status_flags: AtomicU32,
     rcvbuf: AtomicU32,
@@ -481,6 +508,7 @@ impl UnixSocketState {
         ty: UnixSockType,
         net_ns_id: cap::NamespaceId,
         creator: lsm::ProcessCtx,
+        creator_cred: UnixPeerCred,
     ) -> Result<Arc<Self>, SyscallError> {
         let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
         let reservation =
@@ -491,6 +519,7 @@ impl UnixSocketState {
             ty,
             net_ns_id,
             creator,
+            creator_cred,
             refcount: AtomicUsize::new(1),
             file_status_flags: AtomicU32::new(0),
             rcvbuf: AtomicU32::new(UNIX_DEFAULT_BUF_BYTES as u32),
@@ -643,7 +672,16 @@ impl UnixSocketState {
 
     /// Non-consuming readiness snapshot for `poll`/`select`.
     pub fn poll_readiness(&self) -> PollStatus {
-        let (state, has_rx, has_accept, peer_id, peer_closed, peer_shut_rd, shut_flags) = {
+        let (
+            state,
+            has_rx,
+            has_accept,
+            peer_id,
+            peer_closed,
+            peer_shut_wr,
+            peer_shut_rd,
+            shut_flags,
+        ) = {
             let inner = self.inner.lock();
             (
                 inner.state,
@@ -651,6 +689,7 @@ impl UnixSocketState {
                 !inner.accept_queue.is_empty(),
                 inner.peer_id,
                 inner.peer_closed,
+                inner.peer_shut_wr,
                 inner.peer_shut_rd,
                 inner.shut_flags,
             )
@@ -701,7 +740,7 @@ impl UnixSocketState {
                     if let Some(peer) = get_unix_socket(pid) {
                         let p = peer.inner.lock();
                         p.state != UnixConnState::Closed
-                            && p.rx_queue.len() < UNIX_MAX_QUEUE_MSGS
+                            && p.rx_queue.len().saturating_add(p.staged_slots) < UNIX_MAX_QUEUE_MSGS
                             && p.queued_bytes < peer.rcvbuf() as usize
                     } else {
                         true
@@ -710,9 +749,9 @@ impl UnixSocketState {
                     true
                 };
 
-                let rdhup = peer_closed || shut_rd;
-                let hup = peer_closed && (shut_wr || self.ty.is_connection_oriented());
-                let readable = has_rx || peer_closed || shut_rd;
+                let rdhup = peer_closed || peer_shut_wr || shut_rd;
+                let hup = peer_closed || (peer_shut_wr && shut_wr) || (peer_shut_rd && shut_rd);
+                let readable = has_rx || peer_closed || peer_shut_wr || shut_rd;
                 let writable = peer_space;
 
                 PollStatus {
@@ -790,6 +829,10 @@ impl UnixSocketTable {
 }
 
 static UNIX_TABLE: RwLock<UnixSocketTable> = RwLock::new(UnixSocketTable::new());
+/// Serializes `check_rights_acyclic` + `rx_queue` enqueue for sends carrying
+/// `SCM_RIGHTS` so concurrent sends cannot race to form a mutual FD cycle.
+/// Lock order: `SCM_RIGHTS_GRAPH_LOCK` -> `UNIX_TABLE` -> single `UnixSocketState::inner`.
+static SCM_RIGHTS_GRAPH_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_UNIX_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_unix_id() -> Result<u64, SyscallError> {
@@ -810,9 +853,10 @@ pub fn create_unix_socket(
     ty: UnixSockType,
     net_ns_id: cap::NamespaceId,
     creator: lsm::ProcessCtx,
+    creator_cred: UnixPeerCred,
 ) -> Result<Arc<UnixSocketState>, SyscallError> {
     let id = alloc_unix_id()?;
-    let sock = UnixSocketState::try_new_arc(id, ty, net_ns_id, creator)?;
+    let sock = UnixSocketState::try_new_arc(id, ty, net_ns_id, creator, creator_cred)?;
 
     let mut table = UNIX_TABLE.write();
     if table.sockets.len() >= UNIX_MAX_SOCKETS {
@@ -837,8 +881,8 @@ pub fn create_unix_socketpair(
 ) -> Result<(Arc<UnixSocketState>, Arc<UnixSocketState>), SyscallError> {
     let id0 = alloc_unix_id()?;
     let id1 = alloc_unix_id()?;
-    let sock0 = UnixSocketState::try_new_arc(id0, ty, net_ns_id, creator)?;
-    let sock1 = UnixSocketState::try_new_arc(id1, ty, net_ns_id, creator)?;
+    let sock0 = UnixSocketState::try_new_arc(id0, ty, net_ns_id, creator, cred)?;
+    let sock1 = UnixSocketState::try_new_arc(id1, ty, net_ns_id, creator, cred)?;
 
     {
         let mut inner0 = sock0.inner.lock();
@@ -995,6 +1039,7 @@ pub fn disconnect_unix_dgram(sock: &Arc<UnixSocketState>) -> Result<(), SyscallE
     inner.peer_addr = UnixBoundAddr::Unbound;
     inner.peer_cred = None;
     inner.peer_closed = false;
+    inner.peer_shut_wr = false;
     inner.peer_shut_rd = false;
     Ok(())
 }
@@ -1004,7 +1049,9 @@ pub fn disconnect_unix_dgram(sock: &Arc<UnixSocketState>) -> Result<(), SyscallE
 /// - For `SOCK_DGRAM`: sets default destination peer (re-connecting replaces peer).
 /// - For `SOCK_STREAM` / `SOCK_SEQPACKET`: validates `target` is listening with
 ///   matching type and backlog space, allocates the server-side child socket,
-///   links both ends, and enqueues `child.id` on `target.accept_queue`.
+///   links `client -> child` BEFORE publishing `child.id` on `target.accept_queue`
+///   (so an acceptor can never dequeue and close `child` before `client` is linked),
+///   and rolls back `client` + `child` cleanly on queue failure.
 pub fn connect_unix(
     client: &Arc<UnixSocketState>,
     target: &Arc<UnixSocketState>,
@@ -1016,20 +1063,14 @@ pub fn connect_unix(
     }
 
     if client.ty == UnixSockType::Dgram {
-        let (target_bound, target_cred) = {
+        let target_bound = {
             let t = target.inner.lock();
             if t.state == UnixConnState::Closed {
                 return Err(SyscallError::ECONNREFUSED);
             }
-            (
-                t.bound,
-                UnixPeerCred {
-                    pid: target.creator.pid as i32,
-                    uid: target.creator.uid,
-                    gid: target.creator.gid,
-                },
-            )
+            t.bound
         };
+        let target_cred = target.creator_cred;
         let mut c = client.inner.lock();
         if c.state == UnixConnState::Closed {
             return Err(SyscallError::EBADF);
@@ -1039,6 +1080,7 @@ pub fn connect_unix(
         c.peer_addr = target_bound;
         c.peer_cred = Some(target_cred);
         c.peer_closed = false;
+        c.peer_shut_wr = false;
         c.peer_shut_rd = false;
         return Ok(());
     }
@@ -1055,7 +1097,7 @@ pub fn connect_unix(
     };
 
     // Snapshot target listening state + address.
-    let (target_bound, target_cred) = {
+    let target_bound = {
         let t = target.inner.lock();
         if t.state != UnixConnState::Listening {
             return Err(SyscallError::ECONNREFUSED);
@@ -1063,20 +1105,19 @@ pub fn connect_unix(
         if t.accept_queue.len() >= t.backlog {
             return Err(SyscallError::EAGAIN);
         }
-        (
-            t.bound,
-            UnixPeerCred {
-                pid: target.creator.pid as i32,
-                uid: target.creator.uid,
-                gid: target.creator.gid,
-            },
-        )
+        t.bound
     };
+    let target_cred = target.creator_cred;
 
     // Allocate server-side child socket (refcount=1, owned by listener's accept_queue).
     let child_id = alloc_unix_id()?;
-    let child =
-        UnixSocketState::try_new_arc(child_id, target.ty, target.net_ns_id, server_creator)?;
+    let child = UnixSocketState::try_new_arc(
+        child_id,
+        target.ty,
+        target.net_ns_id,
+        server_creator,
+        target_cred,
+    )?;
     {
         let mut ch = child.inner.lock();
         ch.state = UnixConnState::Connected;
@@ -1101,27 +1142,9 @@ pub fn connect_unix(
         }
     }
 
-    // Enqueue child on listener (re-verify Listening + backlog under target.inner).
-    let enqueue_res = {
-        let mut t = target.inner.lock();
-        if t.state != UnixConnState::Listening {
-            Err(SyscallError::ECONNREFUSED)
-        } else if t.accept_queue.len() >= t.backlog {
-            Err(SyscallError::EAGAIN)
-        } else {
-            t.accept_queue
-                .try_push_back(child_id)
-                .map_err(|_| SyscallError::ENOMEM)
-        }
-    };
-    if let Err(err) = enqueue_res {
-        let removed = UNIX_TABLE.write().sockets.remove(&child_id);
-        drop(removed);
-        drop(child);
-        return Err(err);
-    }
-
-    // Link client -> child (re-verify client wasn't raced by a sibling thread).
+    // Link client -> child BEFORE publishing child into target.accept_queue, so
+    // an acceptor can never dequeue and close `child` while `client` is still
+    // Unconnected (which would later overwrite `peer_closed` to false).
     let link_res = {
         let mut c = client.inner.lock();
         if c.state != UnixConnState::Unconnected {
@@ -1136,19 +1159,57 @@ pub fn connect_unix(
             c.peer_addr = target_bound;
             c.peer_cred = Some(target_cred);
             c.peer_closed = false;
+            c.peer_shut_wr = false;
             c.peer_shut_rd = false;
             Ok(())
         }
     };
     if let Err(err) = link_res {
-        // Remove child from listener queue if still pending, then close it.
+        let removed = UNIX_TABLE.write().sockets.remove(&child_id);
+        drop(removed);
+        drop(child);
+        return Err(err);
+    }
+
+    // Publish child on listener (re-verify Listening + backlog under target.inner).
+    let enqueue_res = {
+        let mut t = target.inner.lock();
+        if t.state != UnixConnState::Listening {
+            Err(SyscallError::ECONNREFUSED)
+        } else if t.accept_queue.len() >= t.backlog {
+            Err(SyscallError::EAGAIN)
+        } else {
+            t.accept_queue
+                .try_push_back(child_id)
+                .map_err(|_| SyscallError::ENOMEM)
+        }
+    };
+    if let Err(err) = enqueue_res {
+        // Roll back client state first (unless client was concurrently closed),
+        // then unregister child and drop any concurrently queued messages outside locks.
         {
-            let mut t = target.inner.lock();
-            if let Some(pos) = t.accept_queue.iter().position(|&id| id == child_id) {
-                let _ = t.accept_queue.remove_retaining_capacity(pos);
+            let mut c = client.inner.lock();
+            if c.state == UnixConnState::Connected && c.peer_id == Some(child_id) {
+                c.state = UnixConnState::Unconnected;
+                c.peer_id = None;
+                c.peer_addr = UnixBoundAddr::Unbound;
+                c.peer_cred = None;
+                c.peer_closed = false;
+                c.peer_shut_wr = false;
+                c.peer_shut_rd = false;
             }
         }
         let removed = UNIX_TABLE.write().sockets.remove(&child_id);
+        let drained = {
+            let mut ch = child.inner.lock();
+            ch.state = UnixConnState::Closed;
+            ch.peer_id = None;
+            core::mem::replace(
+                &mut ch.rx_queue,
+                AdmittedDeque::new(HeapClass::SocketObject),
+            )
+        };
+        drop(drained);
         drop(removed);
         drop(child);
         return Err(err);
@@ -1189,7 +1250,9 @@ pub fn shutdown_unix(sock: &Arc<UnixSocketState>, how: i32) -> Result<(), Syscal
             {
                 let mut p = peer.inner.lock();
                 if (bits & SHUT_WR_BIT) != 0 && sock.ty.is_connection_oriented() {
-                    p.peer_closed = true;
+                    // Half-close only: peer sees EOF/POLLRDHUP on reads, while
+                    // its reverse write direction back to us remains open!
+                    p.peer_shut_wr = true;
                 }
                 if (bits & SHUT_RD_BIT) != 0 && sock.ty.is_connection_oriented() {
                     p.peer_shut_rd = true;
@@ -1242,6 +1305,8 @@ pub fn close_unix_socket(id: u64) {
             AdmittedDeque::new(HeapClass::SocketObject),
         );
         inner.queued_bytes = 0;
+        inner.staged_slots = 0;
+        inner.staged_unix_len = 0;
         let drained_children = core::mem::replace(
             &mut inner.accept_queue,
             AdmittedDeque::new(HeapClass::SocketObject),
@@ -1264,6 +1329,7 @@ pub fn close_unix_socket(id: u64) {
                 let mut p = peer.inner.lock();
                 if sock.ty.is_connection_oriented() {
                     p.peer_closed = true;
+                    p.peer_shut_wr = true;
                     p.peer_shut_rd = true;
                 }
             }
@@ -1291,10 +1357,21 @@ pub fn close_unix_socket(id: u64) {
 /// Verify that enqueuing `rights` into `target_unix_id` cannot introduce a
 /// reference cycle among `AF_UNIX` sockets (zero heap allocation, single-lock
 /// per step).
+///
+/// Traverses:
+/// 1. Queued `SCM_RIGHTS` descriptors in `rx_queue`
+/// 2. Pending unaccepted children in `accept_queue` (owned by the listener)
+/// 3. In-flight `SCM_RIGHTS` descriptors currently held by an active staged
+///    receive (`staged_unix_ids`) until commit/rollback finishes.
+///
+/// Callers MUST hold `SCM_RIGHTS_GRAPH_LOCK` across this check and the
+/// subsequent `target.rx_queue` enqueue so concurrent sends cannot race into a
+/// mutual cycle.
 fn check_rights_acyclic(target_unix_id: u64, rights: &[InFlightFd]) -> Result<(), SyscallError> {
-    let mut stack = [0u64; UNIX_MAX_INFLIGHT_FDS];
+    const GRAPH_CAP: usize = UNIX_MAX_SOCKETS;
+    let mut stack = [0u64; GRAPH_CAP];
     let mut sp = 0usize;
-    let mut visited = [0u64; UNIX_MAX_INFLIGHT_FDS];
+    let mut visited = [0u64; GRAPH_CAP];
     let mut vlen = 0usize;
 
     for fd in rights {
@@ -1305,7 +1382,7 @@ fn check_rights_acyclic(target_unix_id: u64, rights: &[InFlightFd]) -> Result<()
             return Err(SyscallError::ELOOP);
         }
         if !visited[..vlen].contains(&uid) {
-            if vlen >= UNIX_MAX_INFLIGHT_FDS || sp >= UNIX_MAX_INFLIGHT_FDS {
+            if vlen >= GRAPH_CAP || sp >= GRAPH_CAP {
                 return Err(SyscallError::ELOOP);
             }
             visited[vlen] = uid;
@@ -1321,30 +1398,42 @@ fn check_rights_acyclic(target_unix_id: u64, rights: &[InFlightFd]) -> Result<()
         let Some(cur_sock) = get_unix_socket(cur_id) else {
             continue;
         };
-        // Snapshot nested unix_ids under ONE lock, then unlock before continuing.
-        let mut children = [0u64; UNIX_MAX_INFLIGHT_FDS];
+        // Snapshot all owned outgoing unix_ids under ONE lock, then unlock
+        // before descending into children.
+        let mut children = [0u64; GRAPH_CAP];
         let mut clen = 0usize;
         {
             let inner = cur_sock.inner.lock();
+            let mut push_edge = |child_uid: u64| -> Result<(), SyscallError> {
+                if child_uid == target_unix_id {
+                    return Err(SyscallError::ELOOP);
+                }
+                if !children[..clen].contains(&child_uid) {
+                    if clen >= GRAPH_CAP {
+                        return Err(SyscallError::ELOOP);
+                    }
+                    children[clen] = child_uid;
+                    clen += 1;
+                }
+                Ok(())
+            };
             for msg in inner.rx_queue.iter() {
                 for r in msg.rights.iter() {
                     if let Some(child_uid) = r.unix_id {
-                        if child_uid == target_unix_id {
-                            return Err(SyscallError::ELOOP);
-                        }
-                        if clen < children.len() {
-                            children[clen] = child_uid;
-                            clen += 1;
-                        } else {
-                            return Err(SyscallError::ELOOP);
-                        }
+                        push_edge(child_uid)?;
                     }
                 }
+            }
+            for &child_uid in inner.accept_queue.iter() {
+                push_edge(child_uid)?;
+            }
+            for &child_uid in &inner.staged_unix_ids[..inner.staged_unix_len as usize] {
+                push_edge(child_uid)?;
             }
         }
         for &child_uid in &children[..clen] {
             if !visited[..vlen].contains(&child_uid) {
-                if vlen >= UNIX_MAX_INFLIGHT_FDS || sp >= UNIX_MAX_INFLIGHT_FDS {
+                if vlen >= GRAPH_CAP || sp >= GRAPH_CAP {
                     return Err(SyscallError::ELOOP);
                 }
                 visited[vlen] = child_uid;
@@ -1364,9 +1453,6 @@ fn check_rights_acyclic(target_unix_id: u64, rights: &[InFlightFd]) -> Result<()
 
 /// Send a message on `sender` to either its connected peer or an explicit
 /// `SOCK_DGRAM` `explicit_target`.
-///
-/// Returns `(bytes_sent, broken_pipe)` where `broken_pipe` is only true when
-/// returning `Err(SyscallError::EPIPE)`.
 pub fn send_unix_message(
     sender: &Arc<UnixSocketState>,
     explicit_target: Option<Arc<UnixSocketState>>,
@@ -1380,7 +1466,9 @@ pub fn send_unix_message(
     }
 
     // Resolve destination socket + verify sender write state.
-    let (target, sender_bound) = {
+    // Release `sender.inner` BEFORE calling `get_unix_socket` (which takes
+    // `UNIX_TABLE.read()`), strictly preserving `UNIX_TABLE -> sock.inner`.
+    let (resolved_target, peer_id_opt, sender_bound) = {
         let s = sender.inner.lock();
         if s.state == UnixConnState::Closed {
             return Err(SyscallError::EBADF);
@@ -1401,7 +1489,7 @@ pub fn send_unix_message(
                 if t.ty != UnixSockType::Dgram {
                     return Err(SyscallError::EPROTOTYPE);
                 }
-                (t, sender_bound)
+                (Some(t), None, sender_bound)
             }
             None => {
                 if s.state != UnixConnState::Connected {
@@ -1415,20 +1503,21 @@ pub fn send_unix_message(
                     return Err(SyscallError::EPIPE);
                 }
                 let peer_id = s.peer_id.ok_or(SyscallError::ENOTCONN)?;
-                let peer = get_unix_socket(peer_id).ok_or(SyscallError::EPIPE)?;
-                (peer, sender_bound)
+                (None, Some(peer_id), sender_bound)
             }
         }
     };
+    let target = match resolved_target {
+        Some(t) => t,
+        None => {
+            get_unix_socket(peer_id_opt.expect("peer_id present")).ok_or(SyscallError::EPIPE)?
+        }
+    };
 
-    // Prevent SCM_RIGHTS reference cycles before enqueuing.
-    if !rights.is_empty() {
-        check_rights_acyclic(target.id, rights.as_slice())?;
-    }
-
+    let has_rights = !rights.is_empty();
     let payload_len = data.len();
     // Zero-length stream write with no rights is a POSIX no-op (after state check).
-    if sender.ty == UnixSockType::Stream && payload_len == 0 && rights.is_empty() {
+    if sender.ty == UnixSockType::Stream && payload_len == 0 && !has_rights {
         return Ok(0);
     }
 
@@ -1441,27 +1530,61 @@ pub fn send_unix_message(
     });
 
     loop {
+        // For sends carrying SCM_RIGHTS, serialize the acyclicity check and
+        // rx_queue publication under SCM_RIGHTS_GRAPH_LOCK so concurrent sends
+        // cannot race to create a mutual reference cycle.
         let try_push = {
-            let mut t = target.inner.lock();
-            if t.state == UnixConnState::Closed || (t.shut_flags & SHUT_RD_BIT) != 0 {
-                Err(SyscallError::EPIPE)
+            let _graph_guard = if has_rights {
+                Some(SCM_RIGHTS_GRAPH_LOCK.lock())
             } else {
-                let rcvbuf = target.rcvbuf() as usize;
-                let has_room = t.rx_queue.len() < UNIX_MAX_QUEUE_MSGS
-                    && (t.queued_bytes == 0
-                        || t.queued_bytes.saturating_add(payload_len) <= rcvbuf);
-                if !has_room {
-                    Err(SyscallError::EAGAIN)
-                } else {
-                    let msg = pending_msg.take().expect("pending_msg moved once");
-                    match t.rx_queue.try_push_back(msg) {
-                        Ok(()) => {
-                            t.queued_bytes = t.queued_bytes.saturating_add(payload_len);
-                            Ok(())
-                        }
-                        Err((_err, returned)) => {
-                            pending_msg = Some(returned);
+                None
+            };
+
+            let acyclic_res = if has_rights {
+                let msg_ref = pending_msg.as_ref().expect("pending_msg present");
+                check_rights_acyclic(target.id, msg_ref.rights.as_slice())
+            } else {
+                Ok(())
+            };
+
+            match acyclic_res {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    let mut t = target.inner.lock();
+                    if t.state == UnixConnState::Closed || (t.shut_flags & SHUT_RD_BIT) != 0 {
+                        Err(SyscallError::EPIPE)
+                    } else if target.ty == UnixSockType::Dgram
+                        && t.state == UnixConnState::Connected
+                        && t.peer_id != Some(sender.id)
+                    {
+                        // Linux AF_UNIX SOCK_DGRAM: a connected datagram receiver
+                        // only accepts messages from its connected peer.
+                        Err(SyscallError::EPERM)
+                    } else {
+                        let rcvbuf = target.rcvbuf() as usize;
+                        let effective_msgs = t.rx_queue.len().saturating_add(t.staged_slots);
+                        let has_room = effective_msgs < UNIX_MAX_QUEUE_MSGS
+                            && (t.queued_bytes == 0
+                                || t.queued_bytes.saturating_add(payload_len) <= rcvbuf);
+                        let reserve_need = t.staged_slots.saturating_add(1);
+                        if !has_room {
+                            Err(SyscallError::EAGAIN)
+                        } else if t.rx_queue.try_reserve(reserve_need).is_err() {
+                            // Preserve exact rollback/remainder capacity for any
+                            // concurrent staged receive before pushing.
                             Err(SyscallError::ENOMEM)
+                        } else {
+                            let msg = pending_msg.take().expect("pending_msg moved once");
+                            match t.rx_queue.try_push_back(msg) {
+                                Ok(()) => {
+                                    t.queued_bytes = t.queued_bytes.saturating_add(payload_len);
+                                    Ok(())
+                                }
+                                Err((_err, returned)) => {
+                                    pending_msg = Some(returned);
+                                    Err(SyscallError::ENOMEM)
+                                }
+                            }
                         }
                     }
                 }
@@ -1551,7 +1674,10 @@ pub fn begin_unix_recv(
     impl Drop for RxProgressGuard<'_> {
         fn drop(&mut self) {
             if self.armed {
-                self.sock.inner.lock().rx_in_progress = false;
+                let mut inner = self.sock.inner.lock();
+                inner.rx_in_progress = false;
+                inner.staged_slots = 0;
+                inner.staged_unix_len = 0;
             }
         }
     }
@@ -1572,7 +1698,10 @@ pub fn begin_unix_recv(
             let shut_rd = (inner.shut_flags & SHUT_RD_BIT) != 0;
 
             if inner.rx_queue.is_empty() {
-                if shut_rd || (sock.ty.is_connection_oriented() && inner.peer_closed) {
+                if shut_rd
+                    || (sock.ty.is_connection_oriented()
+                        && (inner.peer_closed || inner.peer_shut_wr))
+                {
                     // EOF on stream/seqpacket or local SHUT_RD.
                     Step::Ready(StagedUnixRecv {
                         chunk: UnixRecvChunk {
@@ -1652,6 +1781,19 @@ pub fn begin_unix_recv(
                         let _ = inner.rx_queue.try_push_front(restored);
                         return Err(SyscallError::ENOMEM);
                     }
+                    // Record staged slot + in-flight AF_UNIX rights before unlock
+                    // so concurrent sends preserve deque capacity and see cycle edges.
+                    inner.staged_slots = 1;
+                    let mut slen = 0usize;
+                    for r in rights.as_slice() {
+                        if let Some(uid) = r.unix_id {
+                            if slen < SCM_MAX_FD {
+                                inner.staged_unix_ids[slen] = uid;
+                                slen += 1;
+                            }
+                        }
+                    }
+                    inner.staged_unix_len = slen as u8;
                     Step::Ready(StagedUnixRecv {
                         chunk: UnixRecvChunk {
                             data: out,
@@ -1843,6 +1985,19 @@ pub fn begin_unix_recv(
                         return Err(SyscallError::ENOMEM);
                     }
 
+                    // Record staged slots + in-flight AF_UNIX rights before unlock.
+                    inner.staged_slots = rollback_msgs.len();
+                    let mut slen = 0usize;
+                    for r in rights.as_slice() {
+                        if let Some(uid) = r.unix_id {
+                            if slen < SCM_MAX_FD {
+                                inner.staged_unix_ids[slen] = uid;
+                                slen += 1;
+                            }
+                        }
+                    }
+                    inner.staged_unix_len = slen as u8;
+
                     Step::Ready(StagedUnixRecv {
                         chunk: UnixRecvChunk {
                             data: out,
@@ -1885,25 +2040,33 @@ pub fn begin_unix_recv(
     }
 }
 
-/// Commit a staged receive: push any stream remainder back, decrement
-/// `queued_bytes`, release `rx_in_progress`, wake blocked writers, and drop
-/// consumed/discarded buffers & unconsumed rights outside locks.
+/// Commit a staged receive: push any stream remainder back (infallible because
+/// capacity for `staged_slots` was preserved), decrement `queued_bytes`,
+/// release `rx_in_progress`, wake blocked writers, and drop consumed/discarded
+/// buffers & unconsumed rights outside locks.
 pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv) {
+    let freed_slot = !staged.is_peek && !staged.rollback_msgs.is_empty();
     let peer_id = {
         let mut inner = sock.inner.lock();
         if !staged.is_peek {
             if let Some(rem) = staged.commit_remainder.take() {
-                let _ = inner.rx_queue.try_push_front(rem);
+                let res = inner.rx_queue.try_push_front(rem);
+                debug_assert!(
+                    res.is_ok(),
+                    "commit_unix_recv: pre-reserved staged_slots capacity violated"
+                );
             }
             inner.queued_bytes = inner.queued_bytes.saturating_sub(staged.committed_bytes);
+            inner.staged_slots = 0;
+            inner.staged_unix_len = 0;
         }
         inner.rx_in_progress = false;
         inner.peer_id
     };
 
-    // Wake writers blocked on queue space (both on this socket for DGRAM and on
-    // connected peer's tx_wait for STREAM/SEQPACKET).
-    if !staged.is_peek && staged.committed_bytes > 0 {
+    // Wake writers blocked on queue space or slot count (both on this socket
+    // for DGRAM and on connected peer's tx_wait for STREAM/SEQPACKET).
+    if freed_slot || (!staged.is_peek && staged.committed_bytes > 0) {
         sock.tx_wait.wake_all();
         if let Some(pid) = peer_id {
             if let Some(peer) = get_unix_socket(pid) {
@@ -1918,7 +2081,9 @@ pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv)
 }
 
 /// Roll back a staged receive on usercopy / `EMFILE` / `ENOMEM` error: restores
-/// all popped messages and `SCM_RIGHTS` FDs verbatim at the front of `rx_queue`.
+/// all popped messages and `SCM_RIGHTS` FDs verbatim at the front of `rx_queue`
+/// (infallible because `staged_slots` capacity was preserved across concurrent
+/// sends).
 pub fn rollback_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv) {
     {
         let mut inner = sock.inner.lock();
@@ -1932,8 +2097,14 @@ pub fn rollback_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRec
                     msg.rights =
                         core::mem::replace(&mut rights, AdmittedVec::new(HeapClass::SocketPayload));
                 }
-                let _ = inner.rx_queue.try_push_front(msg);
+                let res = inner.rx_queue.try_push_front(msg);
+                debug_assert!(
+                    res.is_ok(),
+                    "rollback_unix_recv: pre-reserved staged_slots capacity violated"
+                );
             }
+            inner.staged_slots = 0;
+            inner.staged_unix_len = 0;
         }
         inner.rx_in_progress = false;
     }
@@ -1967,14 +2138,18 @@ mod tests {
         AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, bytes).expect("admitted payload")
     }
 
+    fn test_cred(pid: usize, uid: u32, gid: u32) -> UnixPeerCred {
+        UnixPeerCred {
+            host_tgid: pid,
+            host_uid: Some(uid),
+            host_gid: Some(gid),
+        }
+    }
+
     #[test]
     fn n4_1_socketpair_stream_and_shutdown_epipe() {
         mm::publish_heap_budgets();
-        let cred = UnixPeerCred {
-            pid: 42,
-            uid: 1000,
-            gid: 1000,
-        };
+        let cred = test_cred(42, 1000, 1000);
         let (a, b) = create_unix_socketpair(
             UnixSockType::Stream,
             cap::NamespaceId(0),
@@ -2013,12 +2188,30 @@ mod tests {
         assert!(!staged.chunk().eof);
         commit_unix_recv(&b, staged);
 
-        // Shutdown write on A -> EOF on B, EPIPE on A write.
+        // Shutdown write on A -> EOF + POLLRDHUP on B, EPIPE on A write, while
+        // reverse reply direction (B -> A) MUST remain open!
         shutdown_unix(&a, 1).expect("shutdown SHUT_WR");
         let eof = begin_unix_recv(&b, 16, false, Some(0)).expect("eof");
         assert!(eof.chunk().eof);
         assert!(eof.chunk().data.is_empty());
         commit_unix_recv(&b, eof);
+
+        let b_poll = b.poll_readiness();
+        assert!(b_poll.readable && b_poll.rdhup && !b_poll.hup && b_poll.writable);
+
+        let reply_sent = send_unix_message(
+            &b,
+            None,
+            payload(b"reply-ok"),
+            AdmittedVec::new(HeapClass::SocketPayload),
+            cred,
+            Some(0),
+        )
+        .expect("reverse reply after peer SHUT_WR");
+        assert_eq!(reply_sent, 8);
+        let reply = begin_unix_recv(&a, 16, false, Some(0)).expect("a recv reply");
+        assert_eq!(reply.chunk().data.as_slice(), b"reply-ok");
+        commit_unix_recv(&a, reply);
 
         let err = send_unix_message(
             &a,
@@ -2037,11 +2230,7 @@ mod tests {
     #[test]
     fn n4_1_seqpacket_and_dgram_boundaries_and_truncation() {
         mm::publish_heap_budgets();
-        let cred = UnixPeerCred {
-            pid: 77,
-            uid: 0,
-            gid: 0,
-        };
+        let cred = test_cred(77, 0, 0);
         let (a, b) = create_unix_socketpair(
             UnixSockType::SeqPacket,
             cap::NamespaceId(0),
@@ -2091,17 +2280,32 @@ mod tests {
     fn n4_1_abstract_namespace_isolation_and_listen_accept() {
         mm::publish_heap_budgets();
         let name = UnixAbstractName::from_slice(b"nilix-n4-1-abs").expect("abstract name");
-        let s0 = create_unix_socket(UnixSockType::Stream, cap::NamespaceId(100), test_ctx(10))
-            .expect("s0");
-        let s1 = create_unix_socket(UnixSockType::Stream, cap::NamespaceId(101), test_ctx(11))
-            .expect("s1");
+        let s0 = create_unix_socket(
+            UnixSockType::Stream,
+            cap::NamespaceId(100),
+            test_ctx(10),
+            test_cred(10, 1000, 1000),
+        )
+        .expect("s0");
+        let s1 = create_unix_socket(
+            UnixSockType::Stream,
+            cap::NamespaceId(101),
+            test_ctx(11),
+            test_cred(11, 1000, 1000),
+        )
+        .expect("s1");
 
         // Same abstract name in distinct network namespaces must coexist.
         bind_unix_abstract(&s0, name).expect("bind ns 100");
         bind_unix_abstract(&s1, name).expect("bind ns 101");
         // Duplicate bind in same namespace -> EADDRINUSE.
-        let dup = create_unix_socket(UnixSockType::Stream, cap::NamespaceId(100), test_ctx(12))
-            .expect("dup");
+        let dup = create_unix_socket(
+            UnixSockType::Stream,
+            cap::NamespaceId(100),
+            test_ctx(12),
+            test_cred(12, 1000, 1000),
+        )
+        .expect("dup");
         assert_eq!(
             bind_unix_abstract(&dup, name),
             Err(SyscallError::EADDRINUSE)
@@ -2109,16 +2313,17 @@ mod tests {
         close_unix_socket(dup.id);
 
         listen_unix(&s0, 4).expect("listen");
-        let client = create_unix_socket(UnixSockType::Stream, cap::NamespaceId(100), test_ctx(13))
-            .expect("client");
+        let client = create_unix_socket(
+            UnixSockType::Stream,
+            cap::NamespaceId(100),
+            test_ctx(13),
+            test_cred(13, 1000, 1000),
+        )
+        .expect("client");
         let target = lookup_unix_by_abstract(cap::NamespaceId(100), name).expect("lookup");
         assert_eq!(target.id, s0.id);
 
-        let c_cred = UnixPeerCred {
-            pid: 13,
-            uid: 1000,
-            gid: 1000,
-        };
+        let c_cred = test_cred(13, 1000, 1000);
         connect_unix(&client, &target, c_cred, test_ctx(10)).expect("connect");
         assert!(s0.has_pending_accept());
         let accepted = s0.pop_pending_accept().expect("pop").expect("child");
@@ -2144,11 +2349,7 @@ mod tests {
     fn n4_1_scm_rights_cycle_rejection_rollback_and_close_cleanup() {
         mm::publish_heap_budgets();
         let before = global_inflight_fd_count();
-        let cred = UnixPeerCred {
-            pid: 99,
-            uid: 0,
-            gid: 0,
-        };
+        let cred = test_cred(99, 0, 0);
         let (a, b) = create_unix_socketpair(
             UnixSockType::Stream,
             cap::NamespaceId(0),
@@ -2170,25 +2371,135 @@ mod tests {
         );
         assert_eq!(global_inflight_fd_count(), before);
 
-        // Normal SCM_RIGHTS send + rollback preserves rights, then close drops cleanly.
-        let desc =
+        // Normal SCM_RIGHTS send + staged-receive cycle check + rollback capacity
+        // preservation + close cleanup.
+        let (c, d) = create_unix_socketpair(
+            UnixSockType::Stream,
+            cap::NamespaceId(0),
+            test_ctx(99),
+            cred,
+        )
+        .expect("pair2");
+
+        // Send C into B's rx_queue, then stage a receive of it on B: while staged,
+        // sending B into C must STILL be rejected with ELOOP!
+        let c_desc =
             FileDescriptor::try_new(ConsoleFile { readable: false }, HeapClass::SocketObject)
                 .expect("desc");
-        let inflight = InFlightFd::try_new(desc, None, None).expect("inflight");
+        let c_inflight = InFlightFd::try_new(c_desc, None, Some(c.id)).expect("inflight");
         let mut rights = AdmittedVec::new(HeapClass::SocketPayload);
-        assert!(rights.try_push(inflight).is_ok());
+        assert!(rights.try_push(c_inflight).is_ok());
         send_unix_message(&a, None, payload(b"fd"), rights, cred, Some(0)).expect("send rights");
         assert_eq!(global_inflight_fd_count(), before + 1);
 
-        // Rollback must restore message + rights intact.
         let staged = begin_unix_recv(&b, 16, false, Some(0)).expect("stage");
         assert_eq!(staged.chunk().rights.len(), 1);
+
+        let b_desc =
+            FileDescriptor::try_new(ConsoleFile { readable: false }, HeapClass::SocketObject)
+                .expect("desc");
+        let b_inflight = InFlightFd::try_new(b_desc, None, Some(b.id)).expect("inflight");
+        let mut rev_rights = AdmittedVec::new(HeapClass::SocketPayload);
+        assert!(rev_rights.try_push(b_inflight).is_ok());
+        assert_eq!(
+            send_unix_message(&d, None, payload(b"cyc"), rev_rights, cred, Some(0)),
+            Err(SyscallError::ELOOP)
+        );
+
+        // Concurrent sends while staged MUST reserve capacity so rollback never drops.
+        send_unix_message(
+            &a,
+            None,
+            payload(b"second"),
+            AdmittedVec::new(HeapClass::SocketPayload),
+            cred,
+            Some(0),
+        )
+        .expect("concurrent send during staged recv");
+
         rollback_unix_recv(&b, staged);
         assert_eq!(global_inflight_fd_count(), before + 1);
+
+        // Verify rolled-back message is still at the front intact.
+        let again = begin_unix_recv(&b, 16, false, Some(0)).expect("re-recv");
+        assert_eq!(again.chunk().data.as_slice(), b"fd");
+        assert_eq!(again.chunk().rights.len(), 1);
+        rollback_unix_recv(&b, again);
 
         // Closing B without draining must release all in-flight FDs with zero leak.
         close_unix_socket(a.id);
         close_unix_socket(b.id);
+        close_unix_socket(c.id);
+        close_unix_socket(d.id);
         assert_eq!(global_inflight_fd_count(), before);
+    }
+
+    #[test]
+    fn n4_1_connected_dgram_rejects_third_party_and_accept_queue_cycle() {
+        mm::publish_heap_budgets();
+        let cred = test_cred(101, 1000, 1000);
+        let ns = cap::NamespaceId(200);
+
+        // Connected SOCK_DGRAM receiver must reject third-party sender with EPERM.
+        let receiver =
+            create_unix_socket(UnixSockType::Dgram, ns, test_ctx(101), cred).expect("recv");
+        let allowed =
+            create_unix_socket(UnixSockType::Dgram, ns, test_ctx(102), cred).expect("allowed");
+        let intruder =
+            create_unix_socket(UnixSockType::Dgram, ns, test_ctx(103), cred).expect("intruder");
+
+        connect_unix(&receiver, &allowed, cred, test_ctx(102)).expect("connect recv->allowed");
+        assert_eq!(
+            send_unix_message(
+                &intruder,
+                Some(receiver.clone()),
+                payload(b"no"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            send_unix_message(
+                &allowed,
+                Some(receiver.clone()),
+                payload(b"ok"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(2)
+        );
+        close_unix_socket(receiver.id);
+        close_unix_socket(allowed.id);
+        close_unix_socket(intruder.id);
+
+        // Listener accept_queue edge must be visible to check_rights_acyclic:
+        // listener -> pending child -> (sending listener into child must ELOOP).
+        let name = UnixAbstractName::from_slice(b"nilix-n4-1-acc-cyc").expect("name");
+        let listener =
+            create_unix_socket(UnixSockType::Stream, ns, test_ctx(104), cred).expect("listener");
+        bind_unix_abstract(&listener, name).expect("bind");
+        listen_unix(&listener, 4).expect("listen");
+        let client =
+            create_unix_socket(UnixSockType::Stream, ns, test_ctx(105), cred).expect("client");
+        connect_unix(&client, &listener, cred, test_ctx(104)).expect("connect");
+
+        // Sending listener's unix_id over client -> pending server child creates
+        // cycle: child.rx_queue -> listener -> listener.accept_queue -> child.
+        let l_desc =
+            FileDescriptor::try_new(ConsoleFile { readable: false }, HeapClass::SocketObject)
+                .expect("desc");
+        let l_inflight = InFlightFd::try_new(l_desc, None, Some(listener.id)).expect("inflight");
+        let mut l_rights = AdmittedVec::new(HeapClass::SocketPayload);
+        assert!(l_rights.try_push(l_inflight).is_ok());
+        assert_eq!(
+            send_unix_message(&client, None, payload(b"loop"), l_rights, cred, Some(0)),
+            Err(SyscallError::ELOOP)
+        );
+
+        close_unix_socket(client.id);
+        close_unix_socket(listener.id);
     }
 }

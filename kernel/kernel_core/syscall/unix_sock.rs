@@ -109,14 +109,92 @@ const fn cmsg_align(len: usize) -> usize {
 }
 
 const CMSG_HDR_LEN: usize = core::mem::size_of::<CMsgHdr>(); // 16
+const CRED_CMSG_LEN: usize = CMSG_HDR_LEN + core::mem::size_of::<UCred>(); // 28
+const CRED_CMSG_SPACE: usize = cmsg_align(CRED_CMSG_LEN); // 32
 
-#[inline]
-fn current_peer_cred() -> Result<UnixPeerCred, SyscallError> {
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
+/// Snapshot the calling process's canonical host credentials (`host_tgid`,
+/// host-mapped `euid`/`egid`). Drops the Process lock before taking
+/// `user_ns` map read locks.
+fn current_host_peer_cred() -> Result<UnixPeerCred, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let (host_tgid, ns_euid, ns_egid, user_ns) = {
+        let proc = process.lock();
+        let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+        (proc.tgid, creds.euid, creds.egid, proc.user_ns.clone())
+    };
     Ok(UnixPeerCred {
-        pid: ctx.tgid as i32,
-        uid: ctx.euid,
-        gid: ctx.egid,
+        host_tgid,
+        host_uid: user_ns.map_uid_from_ns(ns_euid),
+        host_gid: user_ns.map_gid_from_ns(ns_egid),
+    })
+}
+
+/// Translate canonical host `UnixPeerCred` into the calling process's owning
+/// PID namespace (`0` if not visible) and user namespace (`65534` if unmapped).
+fn translate_peer_cred_for_caller(cred: UnixPeerCred) -> Result<UCred, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let (owning_pid_ns, user_ns) = {
+        let proc = process.lock();
+        let pid_ns = proc.pid_ns_chain.last().map(|m| m.ns.clone());
+        (pid_ns, proc.user_ns.clone())
+    };
+    let ns_pid = if cred.host_tgid == 0 {
+        0i32
+    } else if let Some(pid_ns) = owning_pid_ns {
+        if pid_ns.is_root() {
+            cred.host_tgid as i32
+        } else {
+            pid_ns.lookup_ns_pid(cred.host_tgid).unwrap_or(0) as i32
+        }
+    } else {
+        cred.host_tgid as i32
+    };
+    let ns_uid = cred
+        .host_uid
+        .and_then(|u| user_ns.map_uid_to_ns(u))
+        .unwrap_or(65534);
+    let ns_gid = cred
+        .host_gid
+        .and_then(|g| user_ns.map_gid_to_ns(g))
+        .unwrap_or(65534);
+    Ok(UCred {
+        pid: ns_pid,
+        uid: ns_uid,
+        gid: ns_gid,
+    })
+}
+
+/// Translate an explicit `(pid, uid, gid)` passed via `SCM_CREDENTIALS` from
+/// the sender's namespaces into canonical host `UnixPeerCred`.
+fn host_peer_cred_from_caller_ucred(
+    pid_ns_val: i32,
+    uid_ns_val: u32,
+    gid_ns_val: u32,
+) -> Result<UnixPeerCred, SyscallError> {
+    let cur = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(cur).ok_or(SyscallError::ESRCH)?;
+    let (owning_pid_ns, user_ns) = {
+        let proc = process.lock();
+        let pid_ns = proc.pid_ns_chain.last().map(|m| m.ns.clone());
+        (pid_ns, proc.user_ns.clone())
+    };
+    let host_tgid = if pid_ns_val <= 0 {
+        0usize
+    } else if let Some(pid_ns) = owning_pid_ns {
+        if pid_ns.is_root() {
+            pid_ns_val as usize
+        } else {
+            pid_ns.lookup_global(pid_ns_val as usize).unwrap_or(0)
+        }
+    } else {
+        pid_ns_val as usize
+    };
+    Ok(UnixPeerCred {
+        host_tgid,
+        host_uid: user_ns.map_uid_from_ns(uid_ns_val),
+        host_gid: user_ns.map_gid_from_ns(gid_ns_val),
     })
 }
 
@@ -174,14 +252,15 @@ pub(super) fn try_unix_handle_from_fd(
     Ok(Some((cap_id, unix_id, nonblock)))
 }
 
-/// Resolve and capability-verify a `UnixSocketState`.
+/// Resolve and capability-verify a `UnixSocketState`, enforcing network
+/// namespace isolation (`sock.net_ns_id == caller_ns_id`, matching `resolve_socket`).
 pub(super) fn resolve_unix_socket(
     cap_id: cap::CapId,
     unix_id: u64,
 ) -> Result<(cap::CapEntry, Arc<UnixSocketState>), SyscallError> {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let entry = {
+    let (entry, caller_ns_id) = {
         let proc = process.lock();
         let entry = proc
             .capability_lookup(cap_id)
@@ -190,9 +269,12 @@ pub(super) fn resolve_unix_socket(
             cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
             _ => return Err(SyscallError::ENOTSOCK),
         }
-        entry
+        (entry, proc.net_ns.id())
     };
     let sock = unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?;
+    if sock.net_ns_id != caller_ns_id {
+        return Err(SyscallError::EACCES);
+    }
     Ok((entry, sock))
 }
 
@@ -204,6 +286,11 @@ struct PreparedUnixPublication<'a> {
 }
 
 impl PreparedUnixPublication<'_> {
+    #[inline]
+    fn fd(&self) -> i32 {
+        self.fd_reservation.fd()
+    }
+
     #[inline]
     fn process_context(&self) -> &lsm::ProcessCtx {
         self.capability.process_context()
@@ -244,22 +331,20 @@ impl PreparedUnixPublication<'_> {
     }
 }
 
-fn prepare_unix_publication<'a>(
+fn prepare_unix_publication_with_auth<'a>(
     process: ProcessArc,
     cap_authority: &'a crate::process::CapabilityTableAuthority,
+    authorization: crate::process::CredentialAuthorization,
     cloexec: bool,
 ) -> Result<PreparedUnixPublication<'a>, SyscallError> {
     let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
         .map_err(|_| SyscallError::ENOMEM)?;
     let fd_reservation = FdPublicationReservation::try_new(process.clone(), cloexec)?;
-    let (credentials, net_ns_id) = {
+    let (net_ns_id, capability) = {
         let proc = process.lock();
-        (proc.shared_credentials(), proc.net_ns.id())
-    };
-    let authorization = credentials.begin_authorization();
-    let capability = {
-        let proc = process.lock();
-        prepare_cap_allocation_authorized(&proc, cap_authority, authorization)?
+        let ns_id = proc.net_ns.id();
+        let cap_res = prepare_cap_allocation_authorized(&proc, cap_authority, authorization)?;
+        (ns_id, cap_res)
     };
     Ok(PreparedUnixPublication {
         descriptor,
@@ -267,6 +352,16 @@ fn prepare_unix_publication<'a>(
         capability,
         net_ns_id,
     })
+}
+
+fn prepare_unix_publication<'a>(
+    process: ProcessArc,
+    cap_authority: &'a crate::process::CapabilityTableAuthority,
+    cloexec: bool,
+) -> Result<PreparedUnixPublication<'a>, SyscallError> {
+    let credentials = { process.lock().shared_credentials() };
+    let authorization = credentials.begin_authorization();
+    prepare_unix_publication_with_auth(process, cap_authority, authorization, cloexec)
 }
 
 fn unix_default_rights(ty: UnixSockType) -> cap::CapRights {
@@ -294,26 +389,10 @@ fn resolve_unix_target(
             let path_str =
                 core::str::from_utf8(path_buf.as_bytes()).map_err(|_| SyscallError::EINVAL)?;
             let ext = get_vfs_extended_callbacks()?;
-            let (stat, _mnt_id) = (ext.stat_at)(AT_FDCWD, path_str, true, false)?;
-            if (stat.mode & 0o170000) != S_IFSOCK {
-                return Err(SyscallError::ECONNREFUSED);
-            }
-            // Linux DAC: connecting/sending to a pathname AF_UNIX socket
-            // requires write permission on the socket inode.
-            if !crate::current_is_host_root() {
-                let cred = current_peer_cred()?;
-                let mode = stat.mode & 0o777;
-                let allowed = if cred.uid == stat.uid {
-                    (mode & 0o200) != 0
-                } else if cred.gid == stat.gid {
-                    (mode & 0o020) != 0
-                } else {
-                    (mode & 0o002) != 0
-                };
-                if !allowed {
-                    return Err(SyscallError::EACCES);
-                }
-            }
+            // VFS.resolve_socket_at atomically resolves the inode, verifies
+            // S_IFSOCK, checks full Linux DAC write permission (host-mapped
+            // creds + supplementary groups), and runs LSM file permission.
+            let stat = (ext.resolve_socket_at)(AT_FDCWD, path_str)?;
             let key = FsSocketKey {
                 dev: stat.dev,
                 ino: stat.ino,
@@ -358,16 +437,19 @@ fn resolve_unix_timeout(
 // SCM_RIGHTS Control Message Codec & Transactional FD Install
 // ============================================================================
 
-/// Parse `msg_control` from userspace and extract detached `InFlightFd`s for
-/// `SCM_RIGHTS`. Drops any staged FDs outside locks on error.
+/// Parse `msg_control` from userspace, extract detached `InFlightFd`s for
+/// `SCM_RIGHTS` (enforcing `CapFlags::NOXFER` and LSM `DELEGATE` mediation),
+/// and return any validated explicit `SCM_CREDENTIALS` in canonical host form.
+/// Drops any staged FDs outside locks on error.
 fn parse_sendmsg_control(
     process: &ProcessArc,
+    proc_ctx: &lsm::ProcessCtx,
     msg_control: *const u8,
     msg_controllen: usize,
-) -> Result<AdmittedVec<InFlightFd>, SyscallError> {
+) -> Result<(AdmittedVec<InFlightFd>, Option<UnixPeerCred>), SyscallError> {
     let mut rights = AdmittedVec::new(HeapClass::SocketPayload);
     if msg_controllen == 0 {
-        return Ok(rights);
+        return Ok((rights, None));
     }
     if msg_control.is_null() {
         return Err(SyscallError::EFAULT);
@@ -385,6 +467,7 @@ fn parse_sendmsg_control(
     // Process lock.
     let mut raw_fds = [0i32; SCM_MAX_FD];
     let mut fd_count = 0usize;
+    let mut explicit_cred: Option<UnixPeerCred> = None;
     let mut offset = 0usize;
 
     while offset < buf.len() {
@@ -445,11 +528,15 @@ fn parse_sendmsg_control(
                 let pid = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
                 let uid = u32::from_ne_bytes([data[4], data[5], data[6], data[7]]);
                 let gid = u32::from_ne_bytes([data[8], data[9], data[10], data[11]]);
-                let me = current_peer_cred()?;
-                if !crate::current_is_host_root()
-                    && (pid != me.pid || uid != me.uid || gid != me.gid)
-                {
-                    return Err(SyscallError::EPERM);
+                let me_host = current_host_peer_cred()?;
+                let me_ns = translate_peer_cred_for_caller(me_host)?;
+                if !crate::current_is_host_root() {
+                    if pid != me_ns.pid || uid != me_ns.uid || gid != me_ns.gid {
+                        return Err(SyscallError::EPERM);
+                    }
+                    explicit_cred = Some(me_host);
+                } else {
+                    explicit_cred = Some(host_peer_cred_from_caller_ucred(pid, uid, gid)?);
                 }
             }
             _ => return Err(SyscallError::EINVAL),
@@ -463,16 +550,18 @@ fn parse_sendmsg_control(
     }
 
     if fd_count == 0 {
-        return Ok(rights);
+        return Ok((rights, explicit_cred));
     }
 
     rights
         .try_reserve_exact(fd_count)
         .map_err(|_| SyscallError::ENOMEM)?;
 
-    // Second pass: under ONE Process lock, validate every FD + capability and
-    // create detached clones. On error, release `proc` lock BEFORE dropping
-    // `rights` (avoids lock inversion if a FileDescriptor::drop runs).
+    // Second pass: under ONE Process lock, validate every FD + capability
+    // (rejecting CapFlags::NOXFER), create fresh CapEntry snapshots (refcount=1),
+    // and collect source CapIds for LSM DELEGATE mediation outside Process lock.
+    let mut delegate_caps = [cap::CapId::INVALID; SCM_MAX_FD];
+    let mut delegate_count = 0usize;
     let mut leftover_fd: Option<InFlightFd> = None;
     let collect_err = {
         let proc = process.lock();
@@ -484,7 +573,22 @@ fn parse_sendmsg_control(
             };
             let cap_entry = match fd_obj.cap_id() {
                 Some(cid) => match proc.capability_lookup(cid) {
-                    Ok(entry) => Some(entry),
+                    Ok(entry) => {
+                        if entry.flags.contains(cap::CapFlags::NOXFER) {
+                            err = Some(SyscallError::EPERM);
+                            break;
+                        }
+                        delegate_caps[delegate_count] = cid;
+                        delegate_count += 1;
+                        // Fresh CapEntry starts with refcount = 1 (never inherit
+                        // the sender's dup refcount, which would leak the receiver's
+                        // capability slot on close).
+                        Some(cap::CapEntry::with_flags(
+                            entry.object.clone(),
+                            entry.rights,
+                            entry.flags,
+                        ))
+                    }
                     Err(e) => {
                         err = Some(cap_error_to_syscall(e));
                         break;
@@ -526,7 +630,15 @@ fn parse_sendmsg_control(
         return Err(e);
     }
 
-    Ok(rights)
+    // Mandatory LSM mediation for every delegated capability (outside Process lock).
+    for &cid in &delegate_caps[..delegate_count] {
+        if let Err(e) = lsm::hook_task_cap_modify(proc_ctx, cid, lsm::cap_op::DELEGATE) {
+            drop(rights);
+            return Err(lsm_error_to_syscall(e));
+        }
+    }
+
+    Ok((rights, explicit_cred))
 }
 
 // ============================================================================
@@ -547,6 +659,7 @@ pub(super) fn sys_unix_socket(type_: i32, protocol: i32) -> SyscallResult {
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let creator_cred = current_host_peer_cred()?;
     let cap_authority = { process.lock().capability_table_authority() };
 
     let (prepared, socket) = socket_publish_after_preflight(
@@ -563,7 +676,12 @@ pub(super) fn sys_unix_socket(type_: i32, protocol: i32) -> SyscallResult {
             };
             lsm::hook_net_socket(prepared.process_context(), &lsm_ctx)
                 .map_err(lsm_error_to_syscall)?;
-            unix_socket::create_unix_socket(ty, prepared.net_ns_id(), *prepared.process_context())
+            unix_socket::create_unix_socket(
+                ty,
+                prepared.net_ns_id(),
+                *prepared.process_context(),
+                creator_cred,
+            )
         },
     )?;
 
@@ -604,12 +722,21 @@ pub(super) fn sys_socketpair(
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let cred = current_peer_cred()?;
-    let cap_authority = { process.lock().capability_table_authority() };
+    let cred = current_host_peer_cred()?;
+    let (cap_authority, credentials) = {
+        let proc = process.lock();
+        (proc.capability_table_authority(), proc.shared_credentials())
+    };
 
-    // RF180-37: preflight BOTH descriptors + caps before creating the pair.
-    let prepared0 = prepare_unix_publication(process.clone(), &cap_authority, cloexec)?;
-    let prepared1 = prepare_unix_publication(process.clone(), &cap_authority, cloexec)?;
+    // RF180-37: acquire ONE CredentialAuthorization and derive the second so
+    // a concurrent setuid/credentials writer can never deadlock against two
+    // independent begin_authorization() calls on the same thread.
+    let auth0 = credentials.begin_authorization();
+    let auth1 = auth0.derive();
+    let prepared0 =
+        prepare_unix_publication_with_auth(process.clone(), &cap_authority, auth0, cloexec)?;
+    let prepared1 =
+        prepare_unix_publication_with_auth(process.clone(), &cap_authority, auth1, cloexec)?;
 
     // Mandatory LSM mediation for socket creation.
     let lsm_ctx = lsm::NetCtx {
@@ -630,6 +757,21 @@ pub(super) fn sys_socketpair(
         cred,
     )?;
 
+    // Copy reserved FD numbers to user `sv` BEFORE publishing either descriptor
+    // into `fd_table`. If copyout faults (e.g., concurrent munmap), we simply
+    // close the unpublished sockets and drop the reservations cleanly — never
+    // racing against a sibling thread that could close/replace a published FD!
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&prepared0.fd().to_ne_bytes());
+    out[4..8].copy_from_slice(&prepared1.fd().to_ne_bytes());
+    if let Err(e) = copy_to_user(sv as *mut u8, &out) {
+        unix_socket::close_unix_socket(sock0.id);
+        unix_socket::close_unix_socket(sock1.id);
+        drop(prepared1);
+        drop(prepared0);
+        return Err(e);
+    }
+
     let rights = unix_default_rights(ty);
     let entry0 = cap::CapEntry::with_flags(
         cap::CapObject::UnixSocket(cap::Socket::new(sock0.id, sock0.net_ns_id.raw())),
@@ -642,20 +784,8 @@ pub(super) fn sys_socketpair(
         cap::CapFlags::empty(),
     );
 
-    let (fd0, _cap0) = prepared0.commit(entry0, &sock0, nonblock);
-    let (fd1, _cap1) = prepared1.commit(entry1, &sock1, nonblock);
-
-    let mut out = [0u8; 8];
-    out[0..4].copy_from_slice(&fd0.to_ne_bytes());
-    out[4..8].copy_from_slice(&fd1.to_ne_bytes());
-    if let Err(e) = copy_to_user(sv as *mut u8, &out) {
-        // Clean up both published FDs if concurrent unmap caused a copyout fault.
-        let removed0 = { process.lock().remove_fd(fd0) };
-        let removed1 = { process.lock().remove_fd(fd1) };
-        drop(removed0);
-        drop(removed1);
-        return Err(e);
-    }
+    let (_fd0, _cap0) = prepared0.commit(entry0, &sock0, nonblock);
+    let (_fd1, _cap1) = prepared1.commit(entry1, &sock1, nonblock);
 
     Ok(0)
 }
@@ -689,26 +819,22 @@ pub(super) fn sys_unix_bind(
             let path_str =
                 core::str::from_utf8(path_buf.as_bytes()).map_err(|_| SyscallError::EINVAL)?;
             let ext = get_vfs_extended_callbacks()?;
-            // VFS.create_at applies the current process umask to permission bits.
+            // VFS.create_socket_at atomically creates the S_IFSOCK inode
+            // (applying umask) and returns that exact inode's VfsStat — zero
+            // TOCTOU window between create and stat.
             let mode = S_IFSOCK | 0o777;
-            match (ext.create_at)(AT_FDCWD, path_str, mode) {
-                Ok(()) => {}
+            let stat = match (ext.create_socket_at)(AT_FDCWD, path_str, mode) {
+                Ok(s) => s,
                 Err(SyscallError::EEXIST) => return Err(SyscallError::EADDRINUSE),
                 Err(e) => return Err(e),
-            }
-            let (stat, _mnt_id) = match (ext.stat_at)(AT_FDCWD, path_str, false, false) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = (ext.unlink_at)(AT_FDCWD, path_str, Some(false));
-                    return Err(e);
-                }
             };
             let key = FsSocketKey {
                 dev: stat.dev,
                 ino: stat.ino,
             };
             if let Err(e) = unix_socket::bind_unix_pathname(&sock, key, path_buf) {
-                let _ = (ext.unlink_at)(AT_FDCWD, path_str, Some(false));
+                // Only unlink if the path still points to the exact inode we created.
+                let _ = (ext.unlink_if_ino_at)(AT_FDCWD, path_str, stat.ino);
                 return Err(e);
             }
             Ok(0)
@@ -844,9 +970,53 @@ pub(super) fn sys_unix_connect(
     lsm_ctx.remote = target.bound_addr().lsm_hash();
     lsm::hook_net_connect(&proc_ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
 
-    let cred = current_peer_cred()?;
+    let cred = current_host_peer_cred()?;
     unix_socket::connect_unix(&sock, &target, cred, target.creator)?;
     Ok(0)
+}
+
+/// Vectored `writev(2)` on an `AF_UNIX` socket: gathers all iovecs into a
+/// single message so `SOCK_DGRAM` / `SOCK_SEQPACKET` packet boundaries are
+/// preserved across multi-segment writes.
+pub(super) fn sys_unix_writev(
+    cap_id: cap::CapId,
+    unix_id: u64,
+    nonblock: bool,
+    iovs: &[Iovec],
+) -> SyscallResult {
+    let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
+    if !entry.rights.allows(cap::CapRights::WRITE) {
+        return Err(SyscallError::EACCES);
+    }
+
+    let staging = gather_iovecs_from_user(
+        iovs,
+        HeapClass::SocketPayload,
+        UNIX_MAX_MSG_BYTES,
+        SyscallError::EMSGSIZE,
+    )?;
+    let data = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, staging.as_slice())
+        .map_err(|_| SyscallError::ENOMEM)?;
+    drop(staging);
+
+    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
+    let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+    lsm::hook_net_send(&proc_ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+
+    let cred = current_host_peer_cred()?;
+    let timeout = resolve_unix_timeout(&sock, nonblock, 0, true);
+    let res = unix_socket::send_unix_message(
+        &sock,
+        None,
+        data,
+        AdmittedVec::new(HeapClass::SocketPayload),
+        cred,
+        timeout,
+    );
+    if matches!(res, Err(SyscallError::EPIPE)) {
+        maybe_deliver_sigpipe(0);
+    }
+    res
 }
 
 pub(super) fn sys_unix_sendto(
@@ -893,7 +1063,7 @@ pub(super) fn sys_unix_sendto(
             .map_err(|_| SyscallError::ENOMEM)?;
     }
 
-    let cred = current_peer_cred()?;
+    let cred = current_host_peer_cred()?;
     let timeout = resolve_unix_timeout(&sock, nonblock, flags, true);
     let res = unix_socket::send_unix_message(
         &sock,
@@ -953,9 +1123,17 @@ pub(super) fn sys_unix_sendmsg(
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let rights = parse_sendmsg_control(&process, hdr.msg_control as *const u8, hdr.msg_controllen)?;
+    let (rights, explicit_cred) = parse_sendmsg_control(
+        &process,
+        &proc_ctx,
+        hdr.msg_control as *const u8,
+        hdr.msg_controllen,
+    )?;
 
-    let cred = current_peer_cred()?;
+    let cred = match explicit_cred {
+        Some(c) => c,
+        None => current_host_peer_cred()?,
+    };
     let timeout = resolve_unix_timeout(&sock, nonblock, flags, true);
     let res = unix_socket::send_unix_message(&sock, explicit_target, data, rights, cred, timeout);
     if matches!(res, Err(SyscallError::EPIPE)) {
@@ -1072,32 +1250,59 @@ pub(super) fn recv_unix_into_iovecs(
         }
     };
 
-    // Determine how many SCM_RIGHTS FDs fit in caller's msg_control buffer.
-    let total_rights = staged.chunk().rights.len();
+    // Determine ancillary cmsg layout (optional SCM_CREDENTIALS followed by
+    // SCM_RIGHTS) and MSG_CTRUNC status.
     let (ctrl_ptr, ctrl_cap) = msg_control_out.unwrap_or((core::ptr::null_mut(), 0));
-    let max_fds = if !ctrl_ptr.is_null() && ctrl_cap >= CMSG_HDR_LEN + 4 {
-        (ctrl_cap - CMSG_HDR_LEN) / 4
+    let want_cred = sock.passcred() && !staged.chunk().eof && msg_control_out.is_some();
+    let (emit_cred, cred_ctrunc, rights_offset, rem_ctrl) = if want_cred {
+        if !ctrl_ptr.is_null() && ctrl_cap >= CRED_CMSG_LEN {
+            (
+                true,
+                false,
+                CRED_CMSG_SPACE,
+                ctrl_cap.saturating_sub(CRED_CMSG_SPACE),
+            )
+        } else {
+            (false, true, 0usize, ctrl_cap)
+        }
+    } else {
+        (false, false, 0usize, ctrl_cap)
+    };
+
+    let total_rights = staged.chunk().rights.len();
+    let max_fds = if !ctrl_ptr.is_null() && rem_ctrl >= CMSG_HDR_LEN + 4 {
+        (rem_ctrl - CMSG_HDR_LEN) / 4
     } else {
         0
     };
     let deliver_count = total_rights.min(max_fds);
-    let ctrunc = deliver_count < total_rights;
+    let ctrunc = cred_ctrunc || (deliver_count < total_rights);
+
+    let out_controllen = if emit_cred && deliver_count > 0 {
+        let rights_len = cmsg_align(CMSG_HDR_LEN + deliver_count * 4).min(rem_ctrl);
+        CRED_CMSG_SPACE + rights_len
+    } else if emit_cred {
+        CRED_CMSG_SPACE.min(ctrl_cap)
+    } else if deliver_count > 0 {
+        cmsg_align(CMSG_HDR_LEN + deliver_count * 4).min(ctrl_cap)
+    } else {
+        0
+    };
 
     // Preflight FD + capability reservations BEFORE any usercopy or commit so
-    // EMFILE / ENOMEM / EACCES leaves the message & rights intact in rx_queue!
+    // EMFILE / ENOMEM / EACCES / EFAULT leaves the message & rights intact in rx_queue!
     let cap_authority = { process.lock().capability_table_authority() };
     let mut fd_reservations = AdmittedVec::<FdPublicationReservation>::new(HeapClass::BlockingIo);
     let mut cap_reservations =
         AdmittedVec::<Option<AuthorizedCapReservation<'_>>>::new(HeapClass::BlockingIo);
 
     let preflight_res: Result<usize, SyscallError> = (|| {
-        if deliver_count > 0 {
-            let payload_bytes = deliver_count * 4;
-            let raw_cmsg_len = CMSG_HDR_LEN + payload_bytes;
-            let write_bytes = cmsg_align(raw_cmsg_len).min(ctrl_cap);
-            validate_user_ptr_mut(ctrl_ptr, write_bytes)?;
-            verify_user_memory(ctrl_ptr as *const u8, write_bytes, true)?;
+        if out_controllen > 0 {
+            validate_user_ptr_mut(ctrl_ptr, out_controllen)?;
+            verify_user_memory(ctrl_ptr as *const u8, out_controllen, true)?;
+        }
 
+        if deliver_count > 0 {
             fd_reservations
                 .try_reserve_exact(deliver_count)
                 .map_err(|_| SyscallError::ENOMEM)?;
@@ -1105,11 +1310,23 @@ pub(super) fn recv_unix_into_iovecs(
                 .try_reserve_exact(deliver_count)
                 .map_err(|_| SyscallError::ENOMEM)?;
 
-            let credentials = { process.lock().shared_credentials() };
+            // Acquire ONE CredentialAuthorization and derive per-cap tokens so
+            // a concurrent credentials writer can never deadlock against a
+            // second begin_authorization() call on the same thread.
+            let has_any_cap = staged.chunk().rights.as_slice()[..deliver_count]
+                .iter()
+                .any(|r| r.cap_entry.is_some());
+            let base_auth = if has_any_cap {
+                let credentials = { process.lock().shared_credentials() };
+                Some(credentials.begin_authorization())
+            } else {
+                None
+            };
+
             for i in 0..deliver_count {
                 let fd_res = FdPublicationReservation::try_new(process.clone(), cmsg_cloexec)?;
                 let cap_res = if staged.chunk().rights.as_slice()[i].cap_entry.is_some() {
-                    let auth = credentials.begin_authorization();
+                    let auth = base_auth.as_ref().expect("base_auth present").derive();
                     let proc = process.lock();
                     Some(prepare_cap_allocation_authorized(
                         &proc,
@@ -1128,7 +1345,8 @@ pub(super) fn recv_unix_into_iovecs(
             }
         }
 
-        // Copy payload into user iovecs before committing FD reservations.
+        // Complete ALL fallible usercopy operations BEFORE taking staged rights
+        // or committing any FD / capability reservations!
         let data = staged.chunk().data.as_slice();
         if !data.is_empty() {
             copy_slice_to_iovecs(iovs, data)?;
@@ -1149,58 +1367,34 @@ pub(super) fn recv_unix_into_iovecs(
             }
         }
 
-        // Validate msg_hdr output fields writable before committing FDs.
-        if let Some(user_msg) = msg_hdr_user {
-            validate_user_ptr_mut(user_msg as *mut u8, core::mem::size_of::<MsgHdr>())?;
-            verify_user_memory(user_msg as *const u8, core::mem::size_of::<MsgHdr>(), true)?;
-        }
-
-        // Infallible commit phase: install transferred FDs + capabilities and
-        // serialize the SOL_SOCKET / SCM_RIGHTS cmsghdr.
-        let mut out_controllen = 0usize;
-        if deliver_count > 0 {
-            let mut rights = staged.take_rights();
-            let mut installed_fds = [0i32; SCM_MAX_FD];
-            let mut idx = 0usize;
-
-            // Pop reservations from the front in order by reversing into a stack
-            // or consuming rights via remove(0) (deliver_count <= 16).
-            while idx < deliver_count {
-                let inflight = rights.remove(0).expect("deliver_count <= rights.len()");
-                let fd_res = fd_reservations.remove(0).expect("fd_res present");
-                let cap_res = cap_reservations.remove(0).expect("cap_res present");
-
-                if let (Some(cap_entry), Some(cap_res)) = (inflight.cap_entry, cap_res) {
-                    let new_cap_id = cap_res.cap_id();
-                    let grant = cap_res.install(cap_entry);
-                    inflight.descriptor.set_cap_id(new_cap_id);
-                    let _ = grant.audit();
+        // Serialize ancillary control messages (using the pre-reserved FD
+        // numbers) and copy to user msg_control BEFORE committing reservations.
+        if out_controllen > 0 {
+            let mut cmsg_buf = [0u8; CRED_CMSG_SPACE + CMSG_HDR_LEN + SCM_MAX_FD * 4 + 8];
+            if emit_cred {
+                let ucred = translate_peer_cred_for_caller(staged.chunk().sender_cred)?;
+                cmsg_buf[0..8].copy_from_slice(&CRED_CMSG_LEN.to_ne_bytes());
+                cmsg_buf[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
+                cmsg_buf[12..16].copy_from_slice(&SCM_CREDENTIALS.to_ne_bytes());
+                cmsg_buf[16..20].copy_from_slice(&ucred.pid.to_ne_bytes());
+                cmsg_buf[20..24].copy_from_slice(&ucred.uid.to_ne_bytes());
+                cmsg_buf[24..28].copy_from_slice(&ucred.gid.to_ne_bytes());
+            }
+            if deliver_count > 0 {
+                let rights_cmsg_len = CMSG_HDR_LEN + deliver_count * 4;
+                cmsg_buf[rights_offset..rights_offset + 8]
+                    .copy_from_slice(&rights_cmsg_len.to_ne_bytes());
+                cmsg_buf[rights_offset + 8..rights_offset + 12]
+                    .copy_from_slice(&SOL_SOCKET.to_ne_bytes());
+                cmsg_buf[rights_offset + 12..rights_offset + 16]
+                    .copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
+                for i in 0..deliver_count {
+                    let off = rights_offset + CMSG_HDR_LEN + i * 4;
+                    cmsg_buf[off..off + 4]
+                        .copy_from_slice(&fd_reservations.as_slice()[i].fd().to_ne_bytes());
                 }
-
-                let new_fd = match fd_res.install(inflight.descriptor) {
-                    Ok(fd) => fd,
-                    Err(_) => {
-                        panic!("RF180-37: prepared SCM_RIGHTS FD publication invariant failed")
-                    }
-                };
-                installed_fds[idx] = new_fd;
-                idx += 1;
             }
-            // Drop any remaining truncated FDs outside locks.
-            drop(rights);
-
-            let cmsg_len = CMSG_HDR_LEN + deliver_count * 4;
-            let write_len = cmsg_align(cmsg_len).min(ctrl_cap);
-            let mut cmsg_buf = [0u8; CMSG_HDR_LEN + SCM_MAX_FD * 4 + 8];
-            cmsg_buf[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
-            cmsg_buf[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
-            cmsg_buf[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
-            for i in 0..deliver_count {
-                let off = CMSG_HDR_LEN + i * 4;
-                cmsg_buf[off..off + 4].copy_from_slice(&installed_fds[i].to_ne_bytes());
-            }
-            copy_to_user(ctrl_ptr, &cmsg_buf[..write_len])?;
-            out_controllen = write_len;
+            copy_to_user(ctrl_ptr, &cmsg_buf[..out_controllen])?;
         }
 
         let mut out_flags: i32 = 0;
@@ -1217,7 +1411,40 @@ pub(super) fn recv_unix_into_iovecs(
             write_msghdr_out_fields_full(user_msg, out_namelen, out_controllen, out_flags)?;
         }
 
-        Ok(staged.chunk().data.len())
+        // === INFALLIBLE COMMIT POINT ===
+        // Every usercopy has succeeded; no error return is possible below.
+        let copied_bytes = staged.chunk().data.len();
+        if deliver_count > 0 {
+            let mut rights = staged.take_rights();
+            for _ in 0..deliver_count {
+                let inflight = rights.remove(0).expect("deliver_count <= rights.len()");
+                let fd_res = fd_reservations.remove(0).expect("fd_res present");
+                let cap_res = cap_reservations.remove(0).expect("cap_res present");
+
+                if let (Some(cap_entry), Some(cap_res)) = (inflight.cap_entry, cap_res) {
+                    let new_cap_id = cap_res.cap_id();
+                    let fresh_entry = cap::CapEntry::with_flags(
+                        cap_entry.object.clone(),
+                        cap_entry.rights,
+                        cap_entry.flags,
+                    );
+                    let grant = cap_res.install(fresh_entry);
+                    inflight.descriptor.set_cap_id(new_cap_id);
+                    let _ = grant.audit();
+                }
+
+                let _new_fd = match fd_res.install(inflight.descriptor) {
+                    Ok(fd) => fd,
+                    Err(_) => {
+                        panic!("RF180-37: prepared SCM_RIGHTS FD publication invariant failed")
+                    }
+                };
+            }
+            // Drop any remaining truncated FDs outside locks.
+            drop(rights);
+        }
+
+        Ok(copied_bytes)
     })();
 
     drop(cap_reservations);
@@ -1390,15 +1617,18 @@ pub(super) fn sys_unix_getsockopt(
         (SOL_SOCKET, SO_PASSCRED) => write_i32(i32::from(sock.passcred())),
         (SOL_SOCKET, SO_ACCEPTCONN) => write_i32(i32::from(sock.is_listening())),
         (SOL_SOCKET, SO_PEERCRED) => {
-            let cred = sock.peer_cred().unwrap_or(UnixPeerCred {
-                pid: 0,
-                uid: u32::MAX,
-                gid: u32::MAX,
-            });
+            let ucred = match sock.peer_cred() {
+                Some(host_cred) => translate_peer_cred_for_caller(host_cred)?,
+                None => UCred {
+                    pid: 0,
+                    uid: u32::MAX,
+                    gid: u32::MAX,
+                },
+            };
             let mut buf = [0u8; 12];
-            buf[0..4].copy_from_slice(&cred.pid.to_ne_bytes());
-            buf[4..8].copy_from_slice(&cred.uid.to_ne_bytes());
-            buf[8..12].copy_from_slice(&cred.gid.to_ne_bytes());
+            buf[0..4].copy_from_slice(&ucred.pid.to_ne_bytes());
+            buf[4..8].copy_from_slice(&ucred.uid.to_ne_bytes());
+            buf[8..12].copy_from_slice(&ucred.gid.to_ne_bytes());
             write_bytes(&buf)
         }
         (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
