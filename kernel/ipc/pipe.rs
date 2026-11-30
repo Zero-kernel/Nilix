@@ -765,6 +765,7 @@ impl Pipe {
                     let count = inner.read(dst);
                     drop(inner);
                     self.write_wait.wake_all();
+                    self.notify_wait_key();
                     if waited {
                         self.pass_on_read_wake();
                     }
@@ -797,6 +798,7 @@ impl Pipe {
                     let count = inner.read(dst);
                     drop(inner);
                     self.write_wait.wake_all();
+                    self.notify_wait_key();
                     if waited {
                         self.pass_on_read_wake();
                     }
@@ -896,6 +898,7 @@ impl Pipe {
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             drop(inner);
                             self.write_wait.wake_all();
+                            self.notify_wait_key();
                             // Another reader may have slept on the reservation.
                             if data_left {
                                 self.read_wait.wake_one();
@@ -941,6 +944,7 @@ impl Pipe {
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             drop(inner);
                             self.write_wait.wake_all();
+                            self.notify_wait_key();
                             // Another reader may have slept on the reservation.
                             if data_left {
                                 self.read_wait.wake_one();
@@ -1041,6 +1045,7 @@ impl Pipe {
                     total_written += inner.write(&src[total_written..]);
                     drop(inner);
                     self.read_wait.wake_one();
+                    self.notify_wait_key();
                     if total_written == src.len() {
                         return Ok(total_written);
                     }
@@ -1074,19 +1079,31 @@ impl Pipe {
                     total_written += inner.write(&src[total_written..]);
                     self.read_wait.wake_one();
                     if total_written == src.len() {
+                        drop(inner);
+                        self.notify_wait_key();
                         return Ok(total_written);
                     }
                     debug_assert_eq!(inner.space(), 0);
                 }
                 if flags.nonblock {
+                    drop(inner);
+                    if total_written > 0 {
+                        self.notify_wait_key();
+                    }
                     return if total_written > 0 {
                         Ok(total_written)
                     } else {
                         Err(PipeError::WouldBlock)
                     };
                 }
-                self.write_wait
-                    .try_prepare_to_wait_with_capacity(&mut capacity)
+                let res = self
+                    .write_wait
+                    .try_prepare_to_wait_with_capacity(&mut capacity);
+                drop(inner);
+                if total_written > 0 {
+                    self.notify_wait_key();
+                }
+                res
             };
             drop(capacity);
 
@@ -1141,6 +1158,7 @@ impl Pipe {
                     debug_assert_eq!(count, src.len());
                     drop(inner);
                     self.read_wait.wake_one();
+                    self.notify_wait_key();
                     return Ok(count);
                 }
                 if flags.nonblock {
@@ -1162,6 +1180,7 @@ impl Pipe {
                     debug_assert_eq!(count, src.len());
                     drop(inner);
                     self.read_wait.wake_one();
+                    self.notify_wait_key();
                     return Ok(count);
                 }
                 if flags.nonblock {
@@ -1209,10 +1228,22 @@ impl Pipe {
             return;
         }
         // Final-end transition (`1 -> 0`) serializes under `inner` against blocked writers.
-        let _inner = self.inner.lock();
-        if should_wake_on_end_close(saturating_step(&self.readers, false)) {
-            // 唤醒所有写者，让它们检测到EPIPE（仅在最后一个读端关闭时唤醒，避免虚假惊群）
-            self.write_wait.wake_all();
+        let woke = {
+            let _inner = self.inner.lock();
+            if should_wake_on_end_close(saturating_step(&self.readers, false)) {
+                // 唤醒所有写者，让它们检测到EPIPE（仅在最后一个读端关闭时唤醒，避免虚假惊群）
+                self.write_wait.wake_all();
+                true
+            } else {
+                false
+            }
+        };
+        if woke {
+            self.notify_wait_key();
+            kernel_core::epoll::detach_watches_for_wait_key_end(
+                kernel_core::wait_key::WaitKey::Pipe(self.id),
+                false,
+            );
         }
     }
 
@@ -1229,11 +1260,32 @@ impl Pipe {
             return;
         }
         // Final-end transition (`1 -> 0`) serializes under `inner` against blocked readers.
-        let _inner = self.inner.lock();
-        if should_wake_on_end_close(saturating_step(&self.writers, false)) {
-            // 唤醒所有读者，让它们检测到EOF（仅在最后一个写端关闭时唤醒，避免 fork 子进程关闭写端时触发惊群）
-            self.read_wait.wake_all();
+        let woke = {
+            let _inner = self.inner.lock();
+            if should_wake_on_end_close(saturating_step(&self.writers, false)) {
+                // 唤醒所有读者，让它们检测到EOF（仅在最后一个写端关闭时唤醒，避免 fork 子进程关闭写端时触发惊群）
+                self.read_wait.wake_all();
+                true
+            } else {
+                false
+            }
+        };
+        if woke {
+            self.notify_wait_key();
+            kernel_core::epoll::detach_watches_for_wait_key_end(
+                kernel_core::wait_key::WaitKey::Pipe(self.id),
+                true,
+            );
         }
+    }
+
+    /// N4.2: Notify event-driven `poll`/`select` and `epoll` subscribers
+    /// watching this pipe (MUST be called with `self.inner` unlocked).
+    #[inline]
+    fn notify_wait_key(&self) {
+        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::Pipe(
+            self.id as u64,
+        ));
     }
 
     /// 增加读端引用
@@ -1321,6 +1373,16 @@ unsafe fn pipe_poll_status_read(raw: *const ()) -> kernel_core::poll::PollStatus
 unsafe fn pipe_poll_status_write(raw: *const ()) -> kernel_core::poll::PollStatus {
     let pipe = unsafe { &*raw.cast::<Pipe>() };
     <Pipe as kernel_core::poll::PollProbeOps>::poll_status_write(pipe)
+}
+
+unsafe fn clone_pipe_poll_owner(raw: *const ()) -> *const () {
+    let pipe = unsafe { &*raw.cast::<Pipe>() };
+    let allocator = pipe.arc_allocator;
+    let borrowed =
+        core::mem::ManuallyDrop::new(unsafe { Arc::from_raw_in(raw.cast::<Pipe>(), allocator) });
+    let cloned = Arc::clone(&borrowed);
+    let (new_raw, _) = Arc::into_raw_with_allocator(cloned);
+    new_raw.cast::<()>()
 }
 
 unsafe fn drop_pipe_poll_owner(raw: *const ()) {
@@ -1656,10 +1718,12 @@ impl FileOps for PipeHandle {
                     raw,
                     pipe_poll_status_read,
                     pipe_poll_status_write,
+                    clone_pipe_poll_owner,
                     drop_pipe_poll_owner,
                 )
             },
             write_end: self.end_type == PipeEndType::Write,
+            wait_key: Some(kernel_core::wait_key::WaitKey::Pipe(self.pipe_id() as u64)),
         }
     }
 

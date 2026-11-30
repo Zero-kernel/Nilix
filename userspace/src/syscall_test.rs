@@ -421,6 +421,8 @@ pub extern "C" fn _start() -> ! {
     test_n3_6_kernel_preempt_and_chunked_mm(&mut results);
     // N4.1: AF_UNIX (stream/dgram/seqpacket, pathname & abstract), socketpair(2), SO_PEERCRED, and SCM_RIGHTS.
     test_n4_1_af_unix_socketpair_and_scm_rights(&mut results);
+    // N4.2: Unified wait-key, epoll* (LT/ET/ONESHOT/RDHUP/EXCLUSIVE/nested), and event-driven poll/select.
+    test_n4_2_waitkey_epoll_and_event_driven_poll(&mut results);
 
     // Print summary
     println("");
@@ -3153,7 +3155,7 @@ fn test_fork_pids_refusal(results: &mut TestResult) {
 // ---------------------------------------------------------------------------
 
 const USER_STACK_TOP: usize = 0x0000_7FFF_FFFF_E000;
-const USER_STACK_SIZE: usize = 0x20_0000;
+const USER_STACK_SIZE: usize = 0x80_0000;
 const USER_STACK_GUARD_SIZE: usize = 0x1000;
 const STACK_BASE: usize = USER_STACK_TOP - USER_STACK_SIZE;
 const USABLE_BASE: usize = STACK_BASE + USER_STACK_GUARD_SIZE;
@@ -17772,5 +17774,477 @@ fn test_n4_1_af_unix_socketpair_and_scm_rights(results: &mut TestResult) {
 
     results.pass(
         "N4.1 AF_UNIX (stream/dgram/seqpacket, pathname & abstract), socketpair, SO_PEERCRED, and SCM_RIGHTS",
+    );
+}
+
+// ============================================================================
+// N4.2: Unified wait-key + epoll* + event-driven poll/select
+// ============================================================================
+
+const N42_SYS_EPOLL_CREATE: u64 = 213;
+const N42_SYS_EPOLL_WAIT: u64 = 232;
+const N42_SYS_EPOLL_CTL: u64 = 233;
+const N42_SYS_EPOLL_PWAIT: u64 = 281;
+const N42_SYS_EPOLL_CREATE1: u64 = 291;
+
+const N42_EPOLL_CLOEXEC: u64 = 0o2000000;
+const N42_EPOLL_CTL_ADD: u64 = 1;
+const N42_EPOLL_CTL_DEL: u64 = 2;
+const N42_EPOLL_CTL_MOD: u64 = 3;
+
+const N42_EPOLLIN: u32 = 0x001;
+const N42_EPOLLRDHUP: u32 = 0x2000;
+const N42_EPOLLEXCLUSIVE: u32 = 1u32 << 28;
+const N42_EPOLLONESHOT: u32 = 1u32 << 30;
+const N42_EPOLLET: u32 = 1u32 << 31;
+
+const N42_EPERM: i32 = 1;
+const N42_ENOENT: i32 = 2;
+const N42_EEXIST: i32 = 17;
+const N42_EINVAL: i32 = 22;
+const N42_ELOOP: i32 = 40;
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct N42EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+fn test_n4_2_waitkey_epoll_and_event_driven_poll(results: &mut TestResult) {
+    // Verify 12-byte packed x86-64 epoll_event ABI size at compile/run time.
+    if core::mem::size_of::<N42EpollEvent>() != 12 {
+        results.fail("n4_2: N42EpollEvent size != 12");
+        return;
+    }
+
+    // 1. epoll_create / epoll_create1 argument validation & EPOLL_CLOEXEC.
+    let bad_sz = unsafe { syscall1(N42_SYS_EPOLL_CREATE, 0) };
+    let bad_fl = unsafe { syscall1(N42_SYS_EPOLL_CREATE1, 0x1234) };
+    let ep = unsafe { syscall1(N42_SYS_EPOLL_CREATE1, N42_EPOLL_CLOEXEC) };
+    if !is_error(bad_sz)
+        || errno(bad_sz) != N42_EINVAL
+        || !is_error(bad_fl)
+        || errno(bad_fl) != N42_EINVAL
+        || is_error(ep)
+    {
+        if !is_error(ep) {
+            let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        }
+        results.fail("n4_2: epoll_create/epoll_create1 validation failed");
+        return;
+    }
+    let ep_fd_flags = unsafe { syscall3(N41_SYS_FCNTL, ep, N41_F_GETFD, 0) };
+    if is_error(ep_fd_flags) || (ep_fd_flags & N41_FD_CLOEXEC) == 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_2: EPOLL_CLOEXEC was not set");
+        return;
+    }
+
+    // Regular file epoll_ctl(ADD) -> EPERM; self-add -> EINVAL.
+    let reg_path = b"/n4_2_reg.txt\0";
+    let reg_fd = unsafe { syscall3(N27_SYS_OPEN, reg_path.as_ptr() as u64, 0o102, 0o644) };
+    let mut ev_in = N42EpollEvent {
+        events: N42_EPOLLIN,
+        data: 0x1001,
+    };
+    let r_reg = if !is_error(reg_fd) {
+        let r = unsafe {
+            syscall4(
+                N42_SYS_EPOLL_CTL,
+                ep,
+                N42_EPOLL_CTL_ADD,
+                reg_fd,
+                &ev_in as *const N42EpollEvent as u64,
+            )
+        };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, reg_fd) };
+        let _ = unsafe { syscall1(N41_SYS_UNLINK, reg_path.as_ptr() as u64) };
+        r
+    } else {
+        u64::MAX
+    };
+    let r_self = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep,
+            N42_EPOLL_CTL_ADD,
+            ep,
+            &ev_in as *const N42EpollEvent as u64,
+        )
+    };
+    if !is_error(r_reg)
+        || errno(r_reg) != N42_EPERM
+        || !is_error(r_self)
+        || errno(r_self) != N42_EINVAL
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_2: epoll_ctl EPERM on regular file or EINVAL on self-add failed");
+        return;
+    }
+
+    // 2. LT, EPOLLET, EPOLLONESHOT, EPOLLRDHUP, EEXIST, ENOENT on AF_UNIX socketpair.
+    let mut sp = [-1i32; 2];
+    if is_error(unsafe {
+        syscall4(
+            N41_SYS_SOCKETPAIR,
+            N41_AF_UNIX,
+            N41_SOCK_STREAM | N41_SOCK_NONBLOCK,
+            0,
+            sp.as_mut_ptr() as u64,
+        )
+    }) {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_2: AF_UNIX socketpair failed");
+        return;
+    }
+    let (s0, s1) = (sp[0] as u64, sp[1] as u64);
+
+    ev_in = N42EpollEvent {
+        events: N42_EPOLLIN | N42_EPOLLRDHUP,
+        data: 0xAA01,
+    };
+    let r_add = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep,
+            N42_EPOLL_CTL_ADD,
+            s1,
+            &ev_in as *const N42EpollEvent as u64,
+        )
+    };
+    let r_dup = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep,
+            N42_EPOLL_CTL_ADD,
+            s1,
+            &ev_in as *const N42EpollEvent as u64,
+        )
+    };
+    let mut out = [N42EpollEvent::default(); 4];
+    let w0 = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 0) };
+    let _ = unsafe { syscall3(N27_SYS_WRITE, s0, b"abc".as_ptr() as u64, 3) };
+    let w1 = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 0) };
+    let w1_ev = out[0].events;
+    let w1_data = out[0].data;
+    // LT fires again without draining.
+    let w2 = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 0) };
+
+    // Switch to EPOLLET -> fires once, then 0, then fires again on new write.
+    let ev_et = N42EpollEvent {
+        events: N42_EPOLLIN | N42_EPOLLET,
+        data: 0xAA02,
+    };
+    let r_mod_et = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep,
+            N42_EPOLL_CTL_MOD,
+            s1,
+            &ev_et as *const N42EpollEvent as u64,
+        )
+    };
+    let wet1 = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 0) };
+    let wet2 = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 0) };
+    let _ = unsafe { syscall3(N27_SYS_WRITE, s0, b"d".as_ptr() as u64, 1) };
+    let wet3 = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 0) };
+    let mut drain = [0u8; 8];
+    let nd = unsafe { syscall3(N27_SYS_READ, s1, drain.as_mut_ptr() as u64, 8) };
+
+    // EPOLLONESHOT + EPOLLRDHUP on SHUT_WR.
+    let ev_os = N42EpollEvent {
+        events: N42_EPOLLIN | N42_EPOLLRDHUP | N42_EPOLLONESHOT,
+        data: 0xAA03,
+    };
+    let r_mod_os = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep,
+            N42_EPOLL_CTL_MOD,
+            s1,
+            &ev_os as *const N42EpollEvent as u64,
+        )
+    };
+    let _ = unsafe { syscall2(N41_SYS_SHUTDOWN, s0, 1) };
+    let wos1 = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 0) };
+    let wos1_ev = out[0].events;
+    let wos1_data = out[0].data;
+    let wos2 = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 0) };
+    let r_del = unsafe { syscall4(N42_SYS_EPOLL_CTL, ep, N42_EPOLL_CTL_DEL, s1, 0) };
+    let r_del2 = unsafe { syscall4(N42_SYS_EPOLL_CTL, ep, N42_EPOLL_CTL_DEL, s1, 0) };
+
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, s0) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, s1) };
+
+    if is_error(r_add)
+        || !is_error(r_dup)
+        || errno(r_dup) != N42_EEXIST
+        || w0 != 0
+        || w1 != 1
+        || (w1_ev & N42_EPOLLIN) == 0
+        || w1_data != 0xAA01
+        || w2 != 1
+        || is_error(r_mod_et)
+        || wet1 != 1
+        || wet2 != 0
+        || wet3 != 1
+        || nd != 4
+        || &drain[..4] != b"abcd"
+        || is_error(r_mod_os)
+        || wos1 != 1
+        || (wos1_ev & N42_EPOLLRDHUP) == 0
+        || wos1_data != 0xAA03
+        || wos2 != 0
+        || is_error(r_del)
+        || !is_error(r_del2)
+        || errno(r_del2) != N42_ENOENT
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_2: epoll LT/ET/ONESHOT/RDHUP/EEXIST/ENOENT failed");
+        return;
+    }
+
+    // 3. Nested epoll + ELOOP cycle rejection + poll(ep_outer) + EPOLLEXCLUSIVE validation.
+    let ep_inner = unsafe { syscall1(N42_SYS_EPOLL_CREATE, 8) };
+    let mut pfd = [-1i32; 2];
+    if is_error(ep_inner) || is_error(unsafe { syscall1(N25_SYS_PIPE, pfd.as_mut_ptr() as u64) }) {
+        if !is_error(ep_inner) {
+            let _ = unsafe { syscall1(N27_SYS_CLOSE, ep_inner) };
+        }
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_2: epoll_create(8) or pipe failed");
+        return;
+    }
+    let (pr, pw) = (pfd[0] as u64, pfd[1] as u64);
+
+    let ev_nest = N42EpollEvent {
+        events: N42_EPOLLIN,
+        data: 0xBB01,
+    };
+    let ev_excl_bad = N42EpollEvent {
+        events: N42_EPOLLIN | N42_EPOLLEXCLUSIVE | N42_EPOLLONESHOT,
+        data: 0xBB02,
+    };
+    let ev_excl_ok = N42EpollEvent {
+        events: N42_EPOLLIN | N42_EPOLLEXCLUSIVE,
+        data: 0xBB03,
+    };
+    let r_n1 = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep,
+            N42_EPOLL_CTL_ADD,
+            ep_inner,
+            &ev_nest as *const N42EpollEvent as u64,
+        )
+    };
+    let r_cyc = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep_inner,
+            N42_EPOLL_CTL_ADD,
+            ep,
+            &ev_nest as *const N42EpollEvent as u64,
+        )
+    };
+    let r_ex_bad = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep_inner,
+            N42_EPOLL_CTL_ADD,
+            pr,
+            &ev_excl_bad as *const N42EpollEvent as u64,
+        )
+    };
+    let r_ex_add = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep_inner,
+            N42_EPOLL_CTL_ADD,
+            pr,
+            &ev_excl_ok as *const N42EpollEvent as u64,
+        )
+    };
+    let r_ex_mod = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep_inner,
+            N42_EPOLL_CTL_MOD,
+            pr,
+            &ev_nest as *const N42EpollEvent as u64,
+        )
+    };
+
+    let _ = unsafe { syscall3(N27_SYS_WRITE, pw, b"Z".as_ptr() as u64, 1) };
+    let wn = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 0) };
+    let wn_data = out[0].data;
+    let mut p_ep = N41PollFd {
+        fd: ep as i32,
+        events: 0x0001, // POLLIN
+        revents: 0,
+    };
+    let r_poll_ep = unsafe { syscall3(N41_SYS_POLL, &mut p_ep as *mut N41PollFd as u64, 1, 0) };
+
+    // Close pr (auto-detaches from ep_inner), then create a fresh pipe reusing the fd slot.
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, pr) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, pw) };
+    let mut pfd2 = [-1i32; 2];
+    let r_pipe2 = unsafe { syscall1(N25_SYS_PIPE, pfd2.as_mut_ptr() as u64) };
+    let r_readd = if !is_error(r_pipe2) {
+        unsafe {
+            syscall4(
+                N42_SYS_EPOLL_CTL,
+                ep_inner,
+                N42_EPOLL_CTL_ADD,
+                pfd2[0] as u64,
+                &ev_nest as *const N42EpollEvent as u64,
+            )
+        }
+    } else {
+        u64::MAX
+    };
+    if !is_error(r_pipe2) {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, pfd2[0] as u64) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, pfd2[1] as u64) };
+    }
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, ep_inner) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+
+    if is_error(r_n1)
+        || !is_error(r_cyc)
+        || errno(r_cyc) != N42_ELOOP
+        || !is_error(r_ex_bad)
+        || errno(r_ex_bad) != N42_EINVAL
+        || is_error(r_ex_add)
+        || !is_error(r_ex_mod)
+        || errno(r_ex_mod) != N42_EINVAL
+        || wn != 1
+        || wn_data != 0xBB01
+        || r_poll_ep != 1
+        || (p_ep.revents & 0x0001) == 0
+        || is_error(r_readd)
+    {
+        results.fail("n4_2: nested epoll / ELOOP / EPOLLEXCLUSIVE / close auto-detach failed");
+        return;
+    }
+
+    // 4. Cross-process event-driven blocking wakeup via epoll_pwait AND event-driven poll().
+    let ep_blk = unsafe { syscall1(N42_SYS_EPOLL_CREATE1, N42_EPOLL_CLOEXEC) };
+    let mut bpipe = [-1i32; 2];
+    let mut bsock = [-1i32; 2];
+    if is_error(ep_blk)
+        || is_error(unsafe { syscall1(N25_SYS_PIPE, bpipe.as_mut_ptr() as u64) })
+        || is_error(unsafe {
+            syscall4(
+                N41_SYS_SOCKETPAIR,
+                N41_AF_UNIX,
+                N41_SOCK_STREAM,
+                0,
+                bsock.as_mut_ptr() as u64,
+            )
+        })
+    {
+        results.fail("n4_2: setup for blocking event-driven wakeup failed");
+        return;
+    }
+    let ev_blk = N42EpollEvent {
+        events: N42_EPOLLIN,
+        data: 0xCC01,
+    };
+    let _ = unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep_blk,
+            N42_EPOLL_CTL_ADD,
+            bpipe[0] as u64,
+            &ev_blk as *const N42EpollEvent as u64,
+        )
+    };
+
+    let child = unsafe { syscall0(N27_SYS_FORK) };
+    if child == 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep_blk) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, bpipe[0] as u64) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, bsock[0] as u64) };
+        // Yield briefly so parent enters blocking epoll_pwait, then write pipe.
+        let _ = unsafe { syscall0(24) }; // sched_yield
+        let _ = unsafe {
+            syscall3(
+                N27_SYS_WRITE,
+                bpipe[1] as u64,
+                b"wake-ep".as_ptr() as u64,
+                7,
+            )
+        };
+        // Yield briefly so parent enters blocking poll, then write AF_UNIX socketpair.
+        let _ = unsafe { syscall0(24) };
+        let _ = unsafe {
+            syscall3(
+                N27_SYS_WRITE,
+                bsock[1] as u64,
+                b"wake-pl".as_ptr() as u64,
+                7,
+            )
+        };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, bpipe[1] as u64) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, bsock[1] as u64) };
+        unsafe { syscall1(60, 0) };
+        loop {}
+    }
+
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, bpipe[1] as u64) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, bsock[1] as u64) };
+
+    let mask: u64 = 0;
+    let w_pwait = unsafe {
+        syscall6(
+            N42_SYS_EPOLL_PWAIT,
+            ep_blk,
+            out.as_mut_ptr() as u64,
+            4,
+            5000,
+            &mask as *const u64 as u64,
+            8,
+        )
+    };
+    let pwait_data = out[0].data;
+    let mut b1 = [0u8; 16];
+    let nb1 = unsafe { syscall3(N27_SYS_READ, bpipe[0] as u64, b1.as_mut_ptr() as u64, 16) };
+
+    let mut p_sock = N41PollFd {
+        fd: bsock[0],
+        events: 0x0001,
+        revents: 0,
+    };
+    let r_poll_blk =
+        unsafe { syscall3(N41_SYS_POLL, &mut p_sock as *mut N41PollFd as u64, 1, 5000) };
+    let mut b2 = [0u8; 16];
+    let nb2 = unsafe { syscall3(N27_SYS_READ, bsock[0] as u64, b2.as_mut_ptr() as u64, 16) };
+
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, ep_blk) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, bpipe[0] as u64) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, bsock[0] as u64) };
+
+    let mut cstatus: i32 = -1;
+    let r_wait = unsafe { syscall4(N25_SYS_WAIT4, child, &mut cstatus as *mut i32 as u64, 0, 0) };
+
+    if w_pwait != 1
+        || pwait_data != 0xCC01
+        || nb1 != 7
+        || &b1[..7] != b"wake-ep"
+        || r_poll_blk != 1
+        || (p_sock.revents & 0x0001) == 0
+        || nb2 != 7
+        || &b2[..7] != b"wake-pl"
+        || r_wait != child
+        || cstatus != 0
+    {
+        results.fail("n4_2: blocking epoll_pwait or event-driven poll wakeup failed");
+        return;
+    }
+
+    results.pass(
+        "N4.2 unified wait-key, epoll* (LT/ET/ONESHOT/RDHUP/EXCLUSIVE/nested), and event-driven poll/select",
     );
 }

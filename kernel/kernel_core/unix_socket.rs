@@ -1215,8 +1215,9 @@ pub fn connect_unix(
         return Err(err);
     }
 
-    // Wake one waiting acceptor.
+    // Wake one waiting acceptor and notify N4.2 wait-key subscribers.
     target.accept_wait.wake_one();
+    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(target.id));
     Ok(())
 }
 
@@ -1244,6 +1245,7 @@ pub fn shutdown_unix(sock: &Arc<UnixSocketState>, how: i32) -> Result<(), Syscal
     if (bits & SHUT_WR_BIT) != 0 {
         sock.tx_wait.wake_all();
     }
+    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(sock.id));
 
     if let Some(pid) = peer_id {
         if let Some(peer) = get_unix_socket(pid) {
@@ -1260,6 +1262,7 @@ pub fn shutdown_unix(sock: &Arc<UnixSocketState>, how: i32) -> Result<(), Syscal
             }
             peer.rx_wait.wake_all();
             peer.tx_wait.wake_all();
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
         }
     }
 
@@ -1321,6 +1324,7 @@ pub fn close_unix_socket(id: u64) {
     sock.tx_wait.wake_all();
     sock.accept_wait.close();
     sock.accept_wait.wake_all();
+    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(sock.id));
 
     // Notify connected peer before dropping drained_msgs.
     if let Some(pid) = peer_id {
@@ -1335,6 +1339,7 @@ pub fn close_unix_socket(id: u64) {
             }
             peer.rx_wait.wake_all();
             peer.tx_wait.wake_all();
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
         }
     }
 
@@ -1346,6 +1351,9 @@ pub fn close_unix_socket(id: u64) {
     while let Some(child_id) = children.pop_front_retaining_capacity() {
         close_unix_socket(child_id);
     }
+
+    // Detach any remaining epoll watches globally when the socket is destroyed.
+    crate::epoll::detach_watches_for_wait_key(crate::wait_key::WaitKey::UnixSocket(id));
 
     drop(sock);
 }
@@ -1594,6 +1602,7 @@ pub fn send_unix_message(
         match try_push {
             Ok(()) => {
                 target.rx_wait.wake_one();
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(target.id));
                 return Ok(payload_len);
             }
             Err(SyscallError::EAGAIN) => {
@@ -2068,9 +2077,11 @@ pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv)
     // for DGRAM and on connected peer's tx_wait for STREAM/SEQPACKET).
     if freed_slot || (!staged.is_peek && staged.committed_bytes > 0) {
         sock.tx_wait.wake_all();
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(sock.id));
         if let Some(pid) = peer_id {
             if let Some(peer) = get_unix_socket(pid) {
                 peer.tx_wait.wake_all();
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
             }
         }
     }

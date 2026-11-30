@@ -72,6 +72,7 @@ pub mod exception_table;
 // `crate::fallible_map::…` and `kernel_core::fallible_map::…` references keep
 // resolving unchanged.
 pub use mm::fallible_map;
+pub mod epoll;
 pub mod fork;
 pub mod fpu;
 pub mod fs_context;
@@ -103,6 +104,7 @@ pub mod user_namespace;
 pub mod user_stack;
 pub mod usercopy;
 pub mod vdso;
+pub mod wait_key;
 pub mod wait_kick;
 
 pub use elf_loader::{

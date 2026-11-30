@@ -1452,6 +1452,23 @@ pub(super) fn exec_from_bytes(
     if cloexec_closed > 0 {
         crate::cgroup::uncharge_fds(cloexec_cgroup_id, cloexec_closed);
     }
+    // N4.2: Detach any epoll watches whose last local FD in this process was
+    // closed by O_CLOEXEC during execve (strictly outside Process lock).
+    if !cloexec_removed.is_empty() && crate::epoll::has_active_instances() {
+        for desc in &cloexec_removed {
+            let arm = desc.poll_arm();
+            if let Some(wk) = arm.wait_key() {
+                let write_end = arm.is_write_end();
+                let still_open = {
+                    let proc = process.lock();
+                    proc.has_fd_with_wait_key(wk, write_end)
+                };
+                if !still_open {
+                    crate::epoll::detach_watches_for_closed_fd(exec_tgid, wk, write_end);
+                }
+            }
+        }
+    }
     drop(cloexec_removed);
 
     // S-7 fix: Commit the exec - prevent guard from rolling back

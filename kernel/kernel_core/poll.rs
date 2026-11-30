@@ -95,8 +95,14 @@ pub struct OwnedPollProbe {
     ptr: *const (),
     read: unsafe fn(*const ()) -> PollStatus,
     write: unsafe fn(*const ()) -> PollStatus,
+    clone_owner: unsafe fn(*const ()) -> *const (),
     drop_owner: unsafe fn(*const ()),
 }
+
+// Safety: `ptr` points to a thread-safe (`Send + Sync`) kernel object (`Pipe`)
+// with atomic refcounting cloned/dropped by `clone_owner`/`drop_owner`.
+unsafe impl Send for OwnedPollProbe {}
+unsafe impl Sync for OwnedPollProbe {}
 
 impl OwnedPollProbe {
     /// Build a type-erased owner from exactly one raw strong reference.
@@ -104,12 +110,14 @@ impl OwnedPollProbe {
     /// # Safety
     ///
     /// `ptr` must remain valid until `drop_owner(ptr)` consumes that one strong
-    /// reference. `read` and `write` must only read through the same live
-    /// allocation, and `drop_owner` must be callable exactly once.
+    /// reference. `read`, `write`, and `clone_owner` must only operate on the
+    /// same live allocation, and `drop_owner` must be callable once per owned
+    /// reference.
     pub unsafe fn from_raw_owned(
         ptr: *const (),
         read: unsafe fn(*const ()) -> PollStatus,
         write: unsafe fn(*const ()) -> PollStatus,
+        clone_owner: unsafe fn(*const ()) -> *const (),
         drop_owner: unsafe fn(*const ()),
     ) -> Self {
         debug_assert!(!ptr.is_null());
@@ -117,6 +125,7 @@ impl OwnedPollProbe {
             ptr,
             read,
             write,
+            clone_owner,
             drop_owner,
         }
     }
@@ -129,6 +138,20 @@ impl OwnedPollProbe {
     #[inline]
     pub fn poll_status_write(&self) -> PollStatus {
         unsafe { (self.write)(self.ptr) }
+    }
+}
+
+impl Clone for OwnedPollProbe {
+    #[inline]
+    fn clone(&self) -> Self {
+        let cloned = unsafe { (self.clone_owner)(self.ptr) };
+        Self {
+            ptr: cloned,
+            read: self.read,
+            write: self.write,
+            clone_owner: self.clone_owner,
+            drop_owner: self.drop_owner,
+        }
     }
 }
 
@@ -153,12 +176,50 @@ pub enum PollArm {
     Dyn {
         probe: OwnedPollProbe,
         write_end: bool,
+        wait_key: Option<crate::wait_key::WaitKey>,
     },
     /// A socket fd; resolved to `Arc<SocketState>` fresh in the probe pass.
     Socket { cap_id: cap::CapId, socket_id: u64 },
     /// N4.1: An AF_UNIX socket fd; resolved to `Arc<UnixSocketState>` fresh in
     /// the probe pass (Copy-only, never holds Drop-bearing state under Process lock).
     UnixSocket { cap_id: cap::CapId, unix_id: u64 },
+    /// N4.2: An epoll fd; resolved to `Arc<EpollInstance>` fresh in the probe pass.
+    Epoll { cap_id: cap::CapId, epoll_id: u64 },
+}
+
+impl PollArm {
+    /// Return the unified N4.2 `WaitKey` corresponding to this `PollArm`, if
+    /// it represents a waitable event source.
+    #[inline]
+    pub fn wait_key(&self) -> Option<crate::wait_key::WaitKey> {
+        use crate::wait_key::WaitKey;
+        match self {
+            Self::Console { readable, .. } => Some(if *readable {
+                WaitKey::ConsoleStdin
+            } else {
+                WaitKey::ConsoleOut
+            }),
+            Self::AlwaysReady => None,
+            Self::Dyn { wait_key, .. } => *wait_key,
+            Self::Socket { socket_id, .. } => Some(WaitKey::InetSocket(*socket_id)),
+            Self::UnixSocket { unix_id, .. } => Some(WaitKey::UnixSocket(*unix_id)),
+            Self::Epoll { epoll_id, .. } => Some(WaitKey::Epoll(*epoll_id)),
+        }
+    }
+
+    /// True if this `PollArm` represents the write-end of a split-end pipe/FIFO
+    /// (`PollArm::Dyn { write_end: true, .. }`), distinguishing read-end vs
+    /// write-end open file descriptions that share one `WaitKey`.
+    #[inline]
+    pub const fn is_write_end(&self) -> bool {
+        matches!(
+            self,
+            Self::Dyn {
+                write_end: true,
+                ..
+            }
+        )
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────

@@ -366,7 +366,9 @@ fn run_poll_pipe_probe_self_test() {
     // Compute pre-mask readiness bits for a pipe end via its poll_arm probe.
     let probe_bits = |h: &PipeHandle| -> i16 {
         match h.poll_arm() {
-            PollArm::Dyn { probe, write_end } => {
+            PollArm::Dyn {
+                probe, write_end, ..
+            } => {
                 let st = if write_end {
                     probe.poll_status_write()
                 } else {

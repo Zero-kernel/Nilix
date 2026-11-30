@@ -5310,6 +5310,24 @@ impl Process {
         self.files.lock().remove_fd(fd, &self.cap_table)
     }
 
+    /// N4.2: True if any currently open FD in this process references the same
+    /// `(wait_key, write_end)` open file description.
+    pub fn has_fd_with_wait_key(
+        &self,
+        wait_key: crate::wait_key::WaitKey,
+        write_end: bool,
+    ) -> bool {
+        let files = self.files.lock();
+        let found = files.fd_table.iter().any(|(&fd, desc)| {
+            if files.fd_is_reserved(fd) {
+                return false;
+            }
+            let arm = desc.poll_arm();
+            arm.wait_key() == Some(wait_key) && arm.is_write_end() == write_end
+        });
+        found
+    }
+
     /// U.S3-B: decrement the CapEntry refcount carried by `desc` (if any) and
     /// revoke the capability at refcount→0 (last fd reference gone).
     ///
@@ -17200,6 +17218,7 @@ fn release_files_owner_locked(
 /// heavy teardown (page-table walk, region pin release, and FileOps drop)
 /// runs strictly AFTER `proc.lock()` and `proc.mm.lock()` are released.
 struct DeferredProcessTeardown {
+    owner_tgid: ProcessId,
     fds: AdmittedMap<i32, FileDescriptor>,
     memory_space: usize,
     user_memory_space: usize,
@@ -17229,6 +17248,20 @@ impl DeferredProcessTeardown {
         drop(self.shared_regions);
         drop(self.file_regions);
         drop(self.exe_path);
+        // N4.2: Detach any epoll watches owned by this exiting thread group
+        // before dropping its final FD table (strictly outside Process lock).
+        if !self.fds.is_empty() && crate::epoll::has_active_instances() {
+            for desc in self.fds.values() {
+                let arm = desc.poll_arm();
+                if let Some(wk) = arm.wait_key() {
+                    crate::epoll::detach_watches_for_closed_fd(
+                        self.owner_tgid,
+                        wk,
+                        arm.is_write_end(),
+                    );
+                }
+            }
+        }
         // R154-3: run FileOps destructors outside the Process lock, returning
         // the now-empty `AdmittedMap` shell for optional PCB recycle reuse.
         self.fds.clear_retaining_capacity();
@@ -17442,6 +17475,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
     // R154-3 / N3.6 FIX: Return detached page tables, region pins, and fd_table
     // so caller runs teardown strictly OUTSIDE the Process lock.
     DeferredProcessTeardown {
+        owner_tgid: proc.tgid,
         fds: extracted_fds,
         memory_space: deferred_memory_space,
         user_memory_space: deferred_user_memory_space,

@@ -1,0 +1,643 @@
+//! N4.2: Unified readiness wait-key contract and event-notification hub.
+//!
+//! Connects every waitable kernel readiness source (`Pipe`, `AF_INET` socket,
+//! `AF_UNIX` socket, nested `Epoll`, `ConsoleStdin`, and future N4.3
+//! `eventfd`/`timerfd`/`signalfd`) to both event-driven `poll`/`select` and
+//! `epoll_wait` without 1ms tick polling.
+//!
+//! # Architecture & Safety Invariants
+//!
+//! - **Zero boot-time heap**:
+//!   - `WAIT_KEY_EPOCHS` is a fixed `.bss` array of 256 `AtomicU64` slots.
+//!   - `POLL_WAIT_SLOTS` is a fixed `.bss` pool of 64 `PollWaitSlot`s, each
+//!     owning its own `const`-initialized `net::WaitQueue` (reusing Nilix's
+//!     proven `KernelSocketWaitHooks` blocking, timeout, `EINTR`, and SMP wake
+//!     kick machinery with zero dangling stack pointers).
+//!   - `EPOLL_SUBSCRIBERS` is a `const`-initialized `AdmittedMap` (zero heap
+//!     until the first `epoll_ctl(ADD)`).
+//! - **Zero hot-path overhead when unused**: `notify_wait_key` performs one
+//!   lock-free `fetch_add` on the hashed epoch slot plus two `Acquire` loads
+//!   (`ACTIVE_POLL_WAITERS`, `ACTIVE_EPOLL_SUBS`). When no task is currently
+//!   blocked in `poll`/`select` or watching via `epoll`, no spinlock is taken.
+//! - **Strict lock discipline**:
+//!   - `POLL_SLOTS_META` and `EPOLL_SUBSCRIBERS` are NEVER held while invoking
+//!     `net::WaitQueue::wake_*` or locking any `EpollInstance` / `Process`.
+//!   - All wake targets are collected into bounded stack arrays under the hub
+//!     lock, the hub lock is dropped, and wakes execute strictly outside locks.
+//! - **IRQ safety**: interrupt handlers (e.g., keyboard/serial `wake_stdin_waiters`)
+//!   call [`bump_wait_key_epoch_irq`] (100% lock-free) and defer subscriber
+//!   wakes to process context (`drain_deferred_stdin_wakes`).
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use mm::{AdmittedMap, AdmittedVec, HeapClass};
+use spin::{Mutex, RwLock};
+
+use crate::syscall::SyscallError;
+
+// ============================================================================
+// WaitKey Identity & Lock-Free Epoch Table
+// ============================================================================
+
+/// Unified readiness source identifier shared by `poll`/`select`, `epoll`,
+/// pipes, `AF_INET` sockets, `AF_UNIX` sockets, console stdin, and N4.3
+/// event/timer/signal FDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WaitKey {
+    /// Anonymous pipe (keyed by `PipeId`).
+    Pipe(u64),
+    /// Named FIFO in VFS/RamFs (keyed by monotonic FIFO channel ID).
+    Fifo(u64),
+    /// `AF_INET` TCP/UDP socket (keyed by `SocketState::id`).
+    InetSocket(u64),
+    /// `AF_UNIX` local socket (keyed by `UnixSocketState::id`).
+    UnixSocket(u64),
+    /// Nested `epoll` instance (keyed by `EpollInstance::id`).
+    Epoll(u64),
+    /// Physical console / stdin input readiness.
+    ConsoleStdin,
+    /// Physical console / stdout-stderr output identity (always writable).
+    ConsoleOut,
+}
+
+impl WaitKey {
+    /// Fast deterministic hash into the 256-slot epoch table.
+    #[inline]
+    fn epoch_slot(self) -> usize {
+        let (tag, id): (u64, u64) = match self {
+            Self::Pipe(id) => (1, id),
+            Self::Fifo(id) => (7, id),
+            Self::InetSocket(id) => (2, id),
+            Self::UnixSocket(id) => (3, id),
+            Self::Epoll(id) => (4, id),
+            Self::ConsoleStdin => (5, 0),
+            Self::ConsoleOut => (6, 0),
+        };
+        let mixed = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ (tag.wrapping_mul(0x517c_c1b7));
+        ((mixed ^ (mixed >> 32)) as usize) & (EPOCH_SLOTS - 1)
+    }
+}
+
+const EPOCH_SLOTS: usize = 256;
+
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn with_irq_disabled<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
+/// Global monotonic readiness-transition epoch table (fixed `.bss`, lock-free).
+///
+/// Every readiness transition on a `WaitKey` increments its hashed slot with
+/// `Release` ordering. Edge-triggered `epoll` (`EPOLLET`) compares the current
+/// epoch against its last-delivered epoch to detect new events reliably.
+static WAIT_KEY_EPOCHS: [AtomicU64; EPOCH_SLOTS] = [ZERO_EPOCH; EPOCH_SLOTS];
+
+/// Read the current monotonic transition epoch for `key` (lock-free `Acquire`).
+#[inline]
+pub fn current_epoch(key: WaitKey) -> u64 {
+    WAIT_KEY_EPOCHS[key.epoch_slot()].load(Ordering::Acquire)
+}
+
+/// IRQ-safe epoch bump (100% lock-free, safe from keyboard/serial/timer ISRs).
+#[inline]
+pub fn bump_wait_key_epoch_irq(key: WaitKey) -> u64 {
+    WAIT_KEY_EPOCHS[key.epoch_slot()]
+        .fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
+            Some(v.wrapping_add(1))
+        })
+        .unwrap_or(0)
+        .wrapping_add(1)
+}
+
+// ============================================================================
+// Fixed .bss Poll/Select Waiter Pool (Event-Driven poll/select)
+// ============================================================================
+
+/// Maximum concurrent event-driven `poll`/`select` tasks registered in the
+/// `.bss` pool. Beyond this bound, `poll_wait_loop` safely degrades to bounded
+/// 1ms tick polling without losing wakeups or allocating unbounded memory.
+pub const POLL_WAIT_POOL_SIZE: usize = 64;
+/// Inline `WaitKey` watch capacity per `poll`/`select` waiter slot.
+/// Callers watching more than `POLL_SLOT_MAX_KEYS` distinct wait-keys set
+/// `watch_all = true` so any wait-key event wakes them immediately without
+/// heap allocation.
+pub const POLL_SLOT_MAX_KEYS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct PollSlotMeta {
+    occupied: bool,
+    watch_all: bool,
+    key_count: u8,
+    keys: [WaitKey; POLL_SLOT_MAX_KEYS],
+}
+
+impl PollSlotMeta {
+    const fn empty() -> Self {
+        Self {
+            occupied: false,
+            watch_all: false,
+            key_count: 0,
+            keys: [WaitKey::ConsoleOut; POLL_SLOT_MAX_KEYS],
+        }
+    }
+
+    #[inline]
+    fn matches(&self, key: WaitKey) -> bool {
+        if !self.occupied {
+            return false;
+        }
+        if self.watch_all {
+            return true;
+        }
+        let n = self.key_count as usize;
+        for &k in &self.keys[..n] {
+            if k == key {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const EMPTY_WAIT_QUEUE: net::WaitQueue = net::WaitQueue::new_const();
+
+/// Static `'static` pool of `net::WaitQueue`s — one per `PollWaitSlot`.
+/// Because these queues live in `.bss`, waking slot `idx` outside
+/// `POLL_SLOTS_META` lock can never dangle.
+static POLL_WAIT_QUEUES: [net::WaitQueue; POLL_WAIT_POOL_SIZE] =
+    [EMPTY_WAIT_QUEUE; POLL_WAIT_POOL_SIZE];
+
+static POLL_SLOTS_META: Mutex<[PollSlotMeta; POLL_WAIT_POOL_SIZE]> =
+    Mutex::new([PollSlotMeta::empty(); POLL_WAIT_POOL_SIZE]);
+
+static ACTIVE_POLL_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII registration of one event-driven `poll`/`select` waiter.
+///
+/// Acquires a fixed `.bss` slot (zero heap) and releases it on `Drop`.
+pub struct PollWaitGuard {
+    slot: usize,
+}
+
+impl PollWaitGuard {
+    /// Try to acquire a `PollWaitSlot` watching `keys`. Returns `None` only if
+    /// all 64 slots are simultaneously occupied (caller falls back to tick wait).
+    pub fn try_acquire(keys: &[WaitKey]) -> Option<Self> {
+        let mut dedup = [WaitKey::ConsoleOut; POLL_SLOT_MAX_KEYS];
+        let mut count = 0usize;
+        let mut watch_all = false;
+
+        for &k in keys {
+            if dedup[..count].contains(&k) {
+                continue;
+            }
+            if count >= POLL_SLOT_MAX_KEYS {
+                watch_all = true;
+                break;
+            }
+            dedup[count] = k;
+            count += 1;
+        }
+
+        let slot = with_irq_disabled(|| {
+            let mut meta = POLL_SLOTS_META.lock();
+            for (idx, entry) in meta.iter_mut().enumerate() {
+                if !entry.occupied {
+                    entry.occupied = true;
+                    entry.watch_all = watch_all;
+                    entry.key_count = count as u8;
+                    entry.keys[..count].copy_from_slice(&dedup[..count]);
+                    let _ = ACTIVE_POLL_WAITERS.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |c| c.checked_add(1),
+                    );
+                    return Some(idx);
+                }
+            }
+            None
+        })?;
+
+        Some(Self { slot })
+    }
+
+    /// Update the set of watched `WaitKey`s in-place (for re-scans when a
+    /// sibling thread replaces an FD during a long `poll`/`select`).
+    pub fn update_keys(&self, keys: &[WaitKey]) {
+        let mut dedup = [WaitKey::ConsoleOut; POLL_SLOT_MAX_KEYS];
+        let mut count = 0usize;
+        let mut watch_all = false;
+        for &k in keys {
+            if dedup[..count].contains(&k) {
+                continue;
+            }
+            if count >= POLL_SLOT_MAX_KEYS {
+                watch_all = true;
+                break;
+            }
+            dedup[count] = k;
+            count += 1;
+        }
+        with_irq_disabled(|| {
+            let mut meta = POLL_SLOTS_META.lock();
+            let entry = &mut meta[self.slot];
+            if entry.occupied {
+                entry.watch_all = watch_all;
+                entry.key_count = count as u8;
+                entry.keys[..count].copy_from_slice(&dedup[..count]);
+            }
+        });
+    }
+
+    /// Clear any stale wakeup tokens BEFORE starting a fresh `poll_scan`.
+    /// Any `notify_wait_key` that fires during or after `poll_scan` increments
+    /// `wakeup_count` and causes the subsequent [`wait_with_timeout`] to return
+    /// immediately (lost-wakeup-free).
+    #[inline]
+    pub fn prepare_scan(&self) {
+        POLL_WAIT_QUEUES[self.slot].drain_wakeups();
+    }
+
+    /// Block until a watched `WaitKey` notifies, `timeout_ns` expires, or a
+    /// deliverable signal / kill interrupts the task.
+    #[inline]
+    pub fn wait_with_timeout(&self, timeout_ns: Option<u64>) -> net::WaitOutcome {
+        POLL_WAIT_QUEUES[self.slot].wait_with_timeout(timeout_ns)
+    }
+}
+
+impl Drop for PollWaitGuard {
+    fn drop(&mut self) {
+        with_irq_disabled(|| {
+            let mut meta = POLL_SLOTS_META.lock();
+            if meta[self.slot].occupied {
+                meta[self.slot] = PollSlotMeta::empty();
+                let prev = ACTIVE_POLL_WAITERS.fetch_sub(1, Ordering::AcqRel);
+                debug_assert!(prev > 0, "ACTIVE_POLL_WAITERS underflow");
+            }
+        });
+        POLL_WAIT_QUEUES[self.slot].drain_wakeups();
+    }
+}
+
+// ============================================================================
+// Epoll Subscriber Registry (WaitKey -> EpollInstance)
+// ============================================================================
+
+/// One epoll subscription attached to a `WaitKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpollSub {
+    pub epoll_id: u64,
+    /// True if registered with `EPOLLEXCLUSIVE`.
+    pub exclusive: bool,
+    /// Number of watched FDs in `epoll_id` that map to this same `WaitKey`
+    /// (e.g., both read and write ends of the same pipe, or dup'd FDs).
+    pub ref_count: u32,
+}
+
+static EPOLL_SUBSCRIBERS: RwLock<AdmittedMap<WaitKey, AdmittedVec<EpollSub>>> =
+    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+
+static ACTIVE_EPOLL_SUBS: AtomicUsize = AtomicUsize::new(0);
+
+/// Maximum nested epoll wake propagation depth (matches Linux `EP_MAX_NESTS`).
+pub const EPOLL_MAX_WAKE_DEPTH: usize = 5;
+
+/// Subscribe `epoll_id` to notifications on `key`.
+pub fn subscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) -> Result<(), SyscallError> {
+    with_irq_disabled(|| {
+        let mut table = EPOLL_SUBSCRIBERS.write();
+        if let Some(vec) = table.get_mut(&key) {
+            for sub in vec.as_mut_slice() {
+                if sub.epoll_id == epoll_id && sub.exclusive == exclusive {
+                    sub.ref_count = sub.ref_count.checked_add(1).ok_or(SyscallError::ENOMEM)?;
+                    return Ok(());
+                }
+            }
+            vec.try_push(EpollSub {
+                epoll_id,
+                exclusive,
+                ref_count: 1,
+            })
+            .map_err(|_| SyscallError::ENOMEM)?;
+        } else {
+            let mut vec = AdmittedVec::new(HeapClass::SocketObject);
+            vec.try_push(EpollSub {
+                epoll_id,
+                exclusive,
+                ref_count: 1,
+            })
+            .map_err(|_| SyscallError::ENOMEM)?;
+            table
+                .try_insert(key, vec)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        let _ = ACTIVE_EPOLL_SUBS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+        Ok(())
+    })
+}
+
+/// Unsubscribe one watch reference of `(epoll_id, exclusive)` from `key`.
+pub fn unsubscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) {
+    let removed_vec = with_irq_disabled(|| {
+        let mut table = EPOLL_SUBSCRIBERS.write();
+        let mut remove_key = false;
+        let mut decremented = false;
+        if let Some(vec) = table.get_mut(&key) {
+            if let Some(pos) = vec
+                .as_slice()
+                .iter()
+                .position(|s| s.epoll_id == epoll_id && s.exclusive == exclusive)
+            {
+                let sub = &mut vec.as_mut_slice()[pos];
+                if sub.ref_count > 1 {
+                    sub.ref_count -= 1;
+                } else {
+                    let _ = vec.remove(pos);
+                    decremented = true;
+                }
+            }
+            if vec.is_empty() {
+                remove_key = true;
+            }
+        }
+        if decremented {
+            let prev = ACTIVE_EPOLL_SUBS.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "ACTIVE_EPOLL_SUBS underflow");
+        }
+        if remove_key {
+            table.remove(&key)
+        } else {
+            None
+        }
+    });
+    drop(removed_vec);
+}
+
+// ============================================================================
+// Unified Event Notification Entry Point
+// ============================================================================
+
+/// Notify all event-driven `poll`/`select` waiters and `epoll` instances
+/// watching `key` that a readiness state transition occurred.
+///
+/// MUST be called in process/softirq context (NOT from hard IRQ handlers;
+/// hard ISRs use [`bump_wait_key_epoch_irq`] + deferred drain).
+///
+/// Acquires zero locks when no `poll`/`select` or `epoll` waiters are active.
+pub fn notify_wait_key(key: WaitKey) {
+    // Always advance the lock-free epoch first so EPOLLET / poll scan sees the
+    // transition even if subscribers race concurrently.
+    let _ = bump_wait_key_epoch_irq(key);
+
+    // 1. Wake any matching event-driven poll/select slots (outside lock!).
+    wake_poll_slots_for(key);
+
+    // 2. Wake matching epoll instances (plus nested parent epolls up to depth 5).
+    if ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+
+    const MAX_WAKE_BATCH: usize = crate::epoll::EPOLL_MAX_INSTANCES;
+    let mut frontier = [key; MAX_WAKE_BATCH];
+    let mut frontier_len = 1usize;
+
+    for _depth in 0..=EPOLL_MAX_WAKE_DEPTH {
+        if frontier_len == 0 {
+            break;
+        }
+        let mut next_frontier = [WaitKey::ConsoleOut; MAX_WAKE_BATCH];
+        let mut next_len = 0usize;
+
+        for &cur_key in &frontier[..frontier_len] {
+            let mut subs = [EpollSub {
+                epoll_id: 0,
+                exclusive: false,
+                ref_count: 0,
+            }; MAX_WAKE_BATCH];
+            let mut sub_len = 0usize;
+
+            with_irq_disabled(|| {
+                let table = EPOLL_SUBSCRIBERS.read();
+                if let Some(vec) = table.get(&cur_key) {
+                    for &s in vec.as_slice() {
+                        if sub_len < MAX_WAKE_BATCH {
+                            subs[sub_len] = s;
+                            sub_len += 1;
+                        }
+                    }
+                }
+            });
+
+            let mut exclusive_woken = false;
+            for &sub in &subs[..sub_len] {
+                if sub.exclusive && exclusive_woken {
+                    // EPOLLEXCLUSIVE: once one exclusive epoll with a blocked
+                    // waiter has been woken, do not wake additional exclusive
+                    // epolls for the same event (still mark non-exclusive ones).
+                    continue;
+                }
+                let woke_waiter = crate::epoll::notify_epoll_instance(sub.epoll_id, sub.exclusive);
+                if sub.exclusive && woke_waiter {
+                    exclusive_woken = true;
+                }
+                // Propagate readiness up to poll/select or outer epoll watching
+                // this inner epoll fd!
+                let ep_key = WaitKey::Epoll(sub.epoll_id);
+                let _ = bump_wait_key_epoch_irq(ep_key);
+                wake_poll_slots_for(ep_key);
+                if next_len < MAX_WAKE_BATCH && !next_frontier[..next_len].contains(&ep_key) {
+                    next_frontier[next_len] = ep_key;
+                    next_len += 1;
+                }
+            }
+        }
+
+        frontier[..next_len].copy_from_slice(&next_frontier[..next_len]);
+        frontier_len = next_len;
+    }
+}
+
+#[inline]
+fn wake_poll_slots_for(key: WaitKey) {
+    if ACTIVE_POLL_WAITERS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut to_wake = [0usize; POLL_WAIT_POOL_SIZE];
+    let mut n = 0usize;
+    with_irq_disabled(|| {
+        let meta = POLL_SLOTS_META.lock();
+        for (idx, entry) in meta.iter().enumerate() {
+            if entry.matches(key) {
+                to_wake[n] = idx;
+                n += 1;
+            }
+        }
+    });
+    for &idx in &to_wake[..n] {
+        POLL_WAIT_QUEUES[idx].wake_all();
+    }
+}
+
+#[inline]
+fn try_wake_poll_slots_for(key: WaitKey) -> bool {
+    if ACTIVE_POLL_WAITERS.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let mut to_wake = [0usize; POLL_WAIT_POOL_SIZE];
+    let mut n = 0usize;
+    let ok = with_irq_disabled(|| {
+        let Some(meta) = POLL_SLOTS_META.try_lock() else {
+            return false;
+        };
+        for (idx, entry) in meta.iter().enumerate() {
+            if entry.matches(key) {
+                to_wake[n] = idx;
+                n += 1;
+            }
+        }
+        true
+    });
+    if !ok {
+        return false;
+    }
+    for &idx in &to_wake[..n] {
+        POLL_WAIT_QUEUES[idx].wake_all();
+    }
+    true
+}
+
+/// Non-blocking, IRQ-safe best-effort variant of [`notify_wait_key`] for
+/// deferred wake drains (e.g., `drain_deferred_stdin_wakes` called from
+/// `reschedule_if_needed`). Propagates wakes up to `EPOLL_MAX_WAKE_DEPTH`
+/// nested epoll layers and `poll(ep)` slots without spinning; returns `false`
+/// if any hub lock was contended so the caller can re-arm its deferred flag.
+pub fn try_notify_wait_key(key: WaitKey) -> bool {
+    let _ = bump_wait_key_epoch_irq(key);
+
+    if !try_wake_poll_slots_for(key) {
+        return false;
+    }
+
+    if ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+
+    const MAX_WAKE_BATCH: usize = crate::epoll::EPOLL_MAX_INSTANCES;
+    let mut frontier = [key; MAX_WAKE_BATCH];
+    let mut frontier_len = 1usize;
+
+    for _depth in 0..=EPOLL_MAX_WAKE_DEPTH {
+        if frontier_len == 0 {
+            break;
+        }
+        let mut next_frontier = [WaitKey::ConsoleOut; MAX_WAKE_BATCH];
+        let mut next_len = 0usize;
+
+        for &cur_key in &frontier[..frontier_len] {
+            let mut subs = [EpollSub {
+                epoll_id: 0,
+                exclusive: false,
+                ref_count: 0,
+            }; MAX_WAKE_BATCH];
+            let mut sub_len = 0usize;
+
+            let ok = with_irq_disabled(|| {
+                let Some(table) = EPOLL_SUBSCRIBERS.try_read() else {
+                    return false;
+                };
+                if let Some(vec) = table.get(&cur_key) {
+                    for &s in vec.as_slice() {
+                        if sub_len < MAX_WAKE_BATCH {
+                            subs[sub_len] = s;
+                            sub_len += 1;
+                        }
+                    }
+                }
+                true
+            });
+            if !ok {
+                return false;
+            }
+
+            let mut exclusive_woken = false;
+            for &sub in &subs[..sub_len] {
+                if sub.exclusive && exclusive_woken {
+                    continue;
+                }
+                let woke = crate::epoll::try_notify_epoll_instance(sub.epoll_id, sub.exclusive);
+                if sub.exclusive && woke {
+                    exclusive_woken = true;
+                }
+                let ep_key = WaitKey::Epoll(sub.epoll_id);
+                let _ = bump_wait_key_epoch_irq(ep_key);
+                if !try_wake_poll_slots_for(ep_key) {
+                    return false;
+                }
+                if next_len < MAX_WAKE_BATCH && !next_frontier[..next_len].contains(&ep_key) {
+                    next_frontier[next_len] = ep_key;
+                    next_len += 1;
+                }
+            }
+        }
+
+        frontier[..next_len].copy_from_slice(&next_frontier[..next_len]);
+        frontier_len = next_len;
+    }
+    true
+}
+
+// ============================================================================
+// Hosted Unit Tests (N4.2)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn n4_2_wait_key_epoch_and_poll_slot_wake_lifecycle() {
+        mm::publish_heap_budgets();
+        let key = WaitKey::Pipe(0x4242_0001);
+        let e0 = current_epoch(key);
+
+        let guard = PollWaitGuard::try_acquire(&[key]).expect("acquire poll slot");
+        guard.prepare_scan();
+
+        // Notify fires -> bumps epoch and increments slot wakeup_count.
+        notify_wait_key(key);
+        assert!(current_epoch(key) > e0);
+        // Without scheduler hooks in hosted tests, wait_with_timeout(Some(1))
+        // immediately consumes the pending wakeup token and returns Woken!
+        assert_eq!(
+            guard.wait_with_timeout(Some(1_000_000)),
+            net::WaitOutcome::Woken
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn n4_2_wait_key_epoll_subscribe_unsubscribe_refcount() {
+        mm::publish_heap_budgets();
+        let key = WaitKey::UnixSocket(0x4242_0002);
+        subscribe_epoll(key, 777, false).expect("sub 1");
+        subscribe_epoll(key, 777, false).expect("sub 2 (refcount=2)");
+        unsubscribe_epoll(key, 777, false);
+        // Still subscribed (refcount=1)
+        assert!(EPOLL_SUBSCRIBERS.read().contains_key(&key));
+        unsubscribe_epoll(key, 777, false);
+        // Fully cleaned up
+        assert!(!EPOLL_SUBSCRIBERS.read().contains_key(&key));
+    }
+}

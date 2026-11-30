@@ -636,15 +636,54 @@ pub struct WaitQueue {
     /// `Woken` (not a spin loop). If this becomes a performance concern under
     /// heavy load, consider a generation counter or 0/1 pending-wake flag.
     wakeup_count: AtomicU64,
+    /// N4.2: Optional AF_INET `SocketState::id` bound to this wait queue (`0`
+    /// for standalone/AF_UNIX/epoll queues). When non-zero, `KernelSocketWaitHooks`
+    /// forwards wakes to `wait_key::notify_wait_key(WaitKey::InetSocket(id))`.
+    socket_id: AtomicU64,
 }
 
 impl WaitQueue {
-    /// Create a new wait queue.
-    pub fn new(_class: HeapClass) -> Self {
+    /// Const constructor for zero-boot-heap `.bss` wait queues (N4.2).
+    pub const fn new_const() -> Self {
         WaitQueue {
             closed: AtomicBool::new(false),
             wakeup_count: AtomicU64::new(0),
+            socket_id: AtomicU64::new(0),
         }
+    }
+
+    /// Create a new wait queue.
+    pub fn new(_class: HeapClass) -> Self {
+        Self::new_const()
+    }
+
+    /// Create a new wait queue pre-bound to an AF_INET `socket_id` (N4.2).
+    pub const fn new_for_socket(socket_id: u64) -> Self {
+        WaitQueue {
+            closed: AtomicBool::new(false),
+            wakeup_count: AtomicU64::new(0),
+            socket_id: AtomicU64::new(socket_id),
+        }
+    }
+
+    /// Associate this wait queue with an AF_INET `socket_id` for unified
+    /// wait-key wakeup forwarding (N4.2).
+    #[inline]
+    pub fn bind_socket_id(&self, socket_id: u64) {
+        self.socket_id.store(socket_id, Ordering::Release);
+    }
+
+    /// Return the bound AF_INET `socket_id`, or `0` if unbound (N4.2).
+    #[inline]
+    pub fn socket_id(&self) -> u64 {
+        self.socket_id.load(Ordering::Acquire)
+    }
+
+    /// Drain stale wakeup tokens on a privately-owned wait queue before
+    /// starting a fresh readiness scan (N4.2 `PollWaitSlot`).
+    #[inline]
+    pub fn drain_wakeups(&self) {
+        self.wakeup_count.store(0, Ordering::Release);
     }
 
     /// Allocate a standalone wait queue under the global socket-object gate.
@@ -1855,7 +1894,7 @@ impl SocketState {
             meta: Mutex::new(SocketMeta::new()),
             rx_queue: Mutex::new(AdmittedVec::new(HeapClass::SocketPayload)),
             rx_queued_bytes: AtomicUsize::new(0),
-            waiters: WaitQueue::new(HeapClass::SocketObject),
+            waiters: WaitQueue::new_for_socket(id),
             closed: AtomicBool::new(false),
             counted_in_active: AtomicBool::new(false),
             rx_bytes: AtomicU64::new(0),
@@ -2109,6 +2148,8 @@ impl SocketState {
     /// Install a TCP control block for this socket.
     fn attach_tcp(&self, control: TcpControlBlock) -> Result<(), SocketError> {
         let state = TcpSocketState::try_new(control)?;
+        state.state_waiters.bind_socket_id(self.id);
+        state.data_waiters.bind_socket_id(self.id);
         *self.tcp.lock() = Some(state);
         Ok(())
     }
@@ -6424,6 +6465,9 @@ impl SocketTable {
         #[cfg(test)]
         self.pause_operation_commit_for_test(TEST_PAUSE_LISTEN_COMMIT);
 
+        tcp_waiters.state_waiters.bind_socket_id(sock.id);
+        tcp_waiters.data_waiters.bind_socket_id(sock.id);
+        listen_state.accept_waiters.bind_socket_id(sock.id);
         *sock.tcp.lock() = Some(TcpSocketState::from_prepared(
             TcpControlBlock::new_listen(lip, lport),
             tcp_waiters,
@@ -6905,6 +6949,8 @@ impl SocketTable {
         sock.bind_local(local_ip, local_port);
         sock.set_remote(dst_ip, dst_port);
 
+        prepared_waiters.state_waiters.bind_socket_id(sock.id);
+        prepared_waiters.data_waiters.bind_socket_id(sock.id);
         *sock.tcp.lock() = Some(TcpSocketState::from_prepared(
             prepared_tcb,
             prepared_waiters,

@@ -1,0 +1,1696 @@
+//! N4.2: Linux-compatible `epoll(7)` core engine backed by unified `WaitKey`.
+//!
+//! # Architecture & Safety Invariants
+//!
+//! - **Zero boot-time heap**: `EPOLL_TABLE` is `const`-initialized with
+//!   `mm::AdmittedMap::new(HeapClass::SocketObject)`.
+//! - **Zero `Arc` cycles**: nested epoll instances reference each other solely
+//!   by plain `u64` IDs (`EpollTarget::Epoll { epoll_id }`), and `EPOLL_CTL_ADD`
+//!   serializes cycle + max-depth (`EPOLL_MAX_DEPTH = 5`) verification with
+//!   watch insertion under `EPOLL_GRAPH_LOCK` (returning `ELOOP` on cycle or
+//!   excessive nesting).
+//! - **Strict lock hierarchy**:
+//!   `EPOLL_GRAPH_LOCK` -> `EPOLL_TABLE` -> single `EpollInstance::inner` ->
+//!   `WAIT_KEY_HUB`.
+//!   NEVER hold `EpollInstance::inner` while probing a watched target (`Pipe`,
+//!   `SocketState`, `UnixSocketState`, or nested `EpollInstance`) or while
+//!   dropping any `EpollTarget` (`OwnedPollProbe`).
+//! - **Lost-wakeup-free `EPOLLET`**: each probe samples
+//!   `wait_key::current_epoch(watch.wait_key)` strictly *before* probing the
+//!   target; delivery records that pre-probe epoch. Any concurrent event that
+//!   lands during or after the probe advances the epoch above the recorded
+//!   value, guaranteeing the next `epoll_wait` observes it.
+//! - **Zero overhead when unused**: `ACTIVE_EPOLL_INSTANCES` allows `close(fd)`
+//!   to skip epoll watch detachment with a single `Acquire` load when no epoll
+//!   instances exist.
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedVec, HeapCharge, HeapClass};
+use spin::{Mutex, RwLock};
+
+use crate::poll::{
+    status_to_bits, OwnedPollProbe, PollStatus, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI,
+    POLLRDHUP, POLLRDNORM, POLLWRNORM,
+};
+use crate::process::ProcessId;
+use crate::syscall::SyscallError;
+use crate::wait_key::{self, WaitKey};
+
+// ============================================================================
+// Constants & Linux x86_64 ABI Flags
+// ============================================================================
+
+/// Maximum simultaneously live `epoll` instances globally.
+pub const EPOLL_MAX_INSTANCES: usize = 128;
+/// Maximum watched FDs per `epoll` instance.
+pub const EPOLL_MAX_WATCHES: usize = 256;
+/// Maximum nested `epoll` depth (matches Linux `EP_MAX_NESTS`).
+pub const EPOLL_MAX_DEPTH: usize = 5;
+/// Maximum events returned by a single `epoll_wait` / `epoll_pwait` call.
+pub const EPOLL_MAX_RETURN_EVENTS: usize = 256;
+
+/// `epoll_create1(2)` flag.
+pub const EPOLL_CLOEXEC: u32 = 0o200_0000;
+
+/// `epoll_ctl(2)` opcodes.
+pub const EPOLL_CTL_ADD: i32 = 1;
+pub const EPOLL_CTL_DEL: i32 = 2;
+pub const EPOLL_CTL_MOD: i32 = 3;
+
+/// `epoll_event.events` bitmasks (Linux x86_64 ABI).
+pub const EPOLLIN: u32 = 0x0000_0001;
+pub const EPOLLPRI: u32 = 0x0000_0002;
+pub const EPOLLOUT: u32 = 0x0000_0004;
+pub const EPOLLERR: u32 = 0x0000_0008;
+pub const EPOLLHUP: u32 = 0x0000_0010;
+pub const EPOLLRDNORM: u32 = 0x0000_0040;
+pub const EPOLLRDBAND: u32 = 0x0000_0080;
+pub const EPOLLWRNORM: u32 = 0x0000_0100;
+pub const EPOLLWRBAND: u32 = 0x0000_0200;
+pub const EPOLLMSG: u32 = 0x0000_0400;
+pub const EPOLLRDHUP: u32 = 0x0000_2000;
+pub const EPOLLEXCLUSIVE: u32 = 1u32 << 28;
+pub const EPOLLWAKEUP: u32 = 1u32 << 29;
+pub const EPOLLONESHOT: u32 = 1u32 << 30;
+pub const EPOLLET: u32 = 1u32 << 31;
+
+/// Output event bits that are ALWAYS reported regardless of interest mask.
+pub const EPOLL_ALWAYS_BITS: u32 = EPOLLERR | EPOLLHUP;
+
+/// Mask of reportable event bits (excludes input-only modifier flags).
+pub const EPOLL_REPORTABLE_MASK: u32 = EPOLLIN
+    | EPOLLPRI
+    | EPOLLOUT
+    | EPOLLERR
+    | EPOLLHUP
+    | EPOLLRDNORM
+    | EPOLLRDBAND
+    | EPOLLWRNORM
+    | EPOLLWRBAND
+    | EPOLLMSG
+    | EPOLLRDHUP;
+
+/// Allowed event mask bits when `EPOLLEXCLUSIVE` is specified (matches Linux).
+const EPOLLEXCLUSIVE_ALLOWED_BITS: u32 = EPOLLIN
+    | EPOLLOUT
+    | EPOLLRDHUP
+    | EPOLLPRI
+    | EPOLLERR
+    | EPOLLHUP
+    | EPOLLET
+    | EPOLLWAKEUP
+    | EPOLLEXCLUSIVE;
+
+// ============================================================================
+// Target Classification & Readiness Probing
+// ============================================================================
+
+/// Watchable target stored inside an [`EpollWatch`].
+#[derive(Clone)]
+pub enum EpollTarget {
+    Console {
+        readable: bool,
+        writable: bool,
+    },
+    Dyn {
+        probe: OwnedPollProbe,
+        write_end: bool,
+    },
+    InetSocket {
+        socket_id: u64,
+        caller_ns_id: cap::NamespaceId,
+    },
+    UnixSocket {
+        unix_id: u64,
+        caller_ns_id: cap::NamespaceId,
+    },
+    Epoll {
+        epoll_id: u64,
+    },
+}
+
+impl EpollTarget {
+    /// True iff this target is the write-end of a split-end pipe/FIFO.
+    #[inline]
+    pub const fn is_write_end(&self) -> bool {
+        matches!(
+            self,
+            Self::Dyn {
+                write_end: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Convert `PollStatus` into Linux `EPOLL*` event bits.
+#[inline]
+pub fn poll_status_to_epoll_bits(st: &PollStatus) -> u32 {
+    let raw = status_to_bits(st);
+    let mut out = 0u32;
+    if (raw & POLLIN) != 0 {
+        out |= EPOLLIN;
+    }
+    if (raw & POLLPRI) != 0 {
+        out |= EPOLLPRI;
+    }
+    if (raw & POLLOUT) != 0 {
+        out |= EPOLLOUT;
+    }
+    if (raw & POLLERR) != 0 {
+        out |= EPOLLERR;
+    }
+    if (raw & POLLHUP) != 0 {
+        out |= EPOLLHUP;
+    }
+    if (raw & POLLRDNORM) != 0 {
+        out |= EPOLLRDNORM;
+    }
+    if (raw & POLLWRNORM) != 0 {
+        out |= EPOLLWRNORM;
+    }
+    if (raw & POLLRDHUP) != 0 {
+        out |= EPOLLRDHUP;
+    }
+    out
+}
+
+/// Probe a single [`EpollTarget`] with NO `EpollInstance` or `Process` lock held.
+pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
+    match target {
+        EpollTarget::Console { readable, writable } => {
+            let mut bits = 0u32;
+            if *writable {
+                bits |= EPOLLOUT | EPOLLWRNORM;
+            }
+            if *readable {
+                if !crate::process::console_input_allowed() {
+                    bits |= EPOLLERR;
+                } else if drivers::keyboard_available() > 0 {
+                    bits |= EPOLLIN | EPOLLRDNORM;
+                }
+            }
+            bits
+        }
+        EpollTarget::Dyn { probe, write_end } => {
+            let st = if *write_end {
+                probe.poll_status_write()
+            } else {
+                probe.poll_status_read()
+            };
+            poll_status_to_epoll_bits(&st)
+        }
+        EpollTarget::InetSocket {
+            socket_id,
+            caller_ns_id,
+        } => match net::socket_table().get(*socket_id) {
+            None => EPOLLIN | EPOLLERR | EPOLLHUP,
+            Some(s) => {
+                if s.net_ns_id != *caller_ns_id {
+                    EPOLLIN | EPOLLERR | EPOLLHUP
+                } else {
+                    let r = s.poll_readiness();
+                    poll_status_to_epoll_bits(&PollStatus {
+                        readable: r.readable,
+                        writable: r.writable,
+                        hup: r.hup,
+                        err: r.err,
+                        rdhup: r.rdhup,
+                    })
+                }
+            }
+        },
+        EpollTarget::UnixSocket {
+            unix_id,
+            caller_ns_id,
+        } => match crate::unix_socket::get_unix_socket(*unix_id) {
+            None => EPOLLIN | EPOLLERR | EPOLLHUP,
+            Some(s) => {
+                if s.net_ns_id != *caller_ns_id {
+                    EPOLLIN | EPOLLERR | EPOLLHUP
+                } else {
+                    poll_status_to_epoll_bits(&s.poll_readiness())
+                }
+            }
+        },
+        EpollTarget::Epoll { epoll_id } => {
+            if depth_remaining == 0 {
+                return 0;
+            }
+            match get_epoll_instance(*epoll_id) {
+                None => EPOLLERR | EPOLLHUP,
+                Some(child) => {
+                    if child.has_ready_events(depth_remaining - 1) {
+                        EPOLLIN | EPOLLRDNORM
+                    } else {
+                        0
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Mask computed event bits against a watch's requested interest mask
+/// (preserving always-reported `EPOLLERR | EPOLLHUP`).
+#[inline]
+pub const fn mask_epoll_events(interest: u32, computed: u32) -> u32 {
+    computed & ((interest & EPOLL_REPORTABLE_MASK) | EPOLL_ALWAYS_BITS)
+}
+
+// ============================================================================
+// Watch Entry & EpollInstance
+// ============================================================================
+
+/// Delivered `(events, data)` pair returned to `epoll_wait` / `epoll_pwait`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadyEpollEvent {
+    pub events: u32,
+    pub data: u64,
+}
+
+struct EpollWatch {
+    /// Monotonic watch ID unique within this `EpollInstance` (prevents stale
+    /// update confusion if a sibling thread removes and re-adds the same key
+    /// while a lock-free probe pass is in flight).
+    watch_id: u64,
+    /// Monotonic generation bumped on every `EPOLL_CTL_MOD` so an `EFAULT`
+    /// rollback never overwrites a concurrent re-arm by a sibling thread.
+    mod_gen: u64,
+    fd: i32,
+    wait_key: WaitKey,
+    owner_tgid: ProcessId,
+    target: EpollTarget,
+    /// Full events field including modifier flags (`EPOLLET`, `EPOLLONESHOT`,
+    /// `EPOLLEXCLUSIVE`) and always-set `EPOLLERR | EPOLLHUP`.
+    events: u32,
+    data: u64,
+    oneshot_disabled: bool,
+    et_armed: bool,
+    et_delivered_epoch: u64,
+    last_ready_bits: u32,
+}
+
+struct EpollInner {
+    closed: bool,
+    next_watch_id: u64,
+    rr_cursor: usize,
+    watches: AdmittedVec<EpollWatch>,
+}
+
+impl EpollInner {
+    fn new() -> Self {
+        Self {
+            closed: false,
+            next_watch_id: 1,
+            rr_cursor: 0,
+            watches: AdmittedVec::new(HeapClass::SocketObject),
+        }
+    }
+}
+
+/// Core kernel object for one `epoll(7)` instance.
+pub struct EpollInstance {
+    pub id: u64,
+    refcount: AtomicUsize,
+    /// Number of threads currently blocked inside `epoll_wait` on this instance
+    /// (used by `EPOLLEXCLUSIVE` wake arbitration).
+    waiters_count: AtomicUsize,
+    /// Monotonic notification sequence bumped by every readiness notification,
+    /// `epoll_ctl(ADD/MOD)`, rollback, or close. Waiters snapshot `notify_seq`
+    /// strictly before scanning (`begin_scan`) without mutating shared state,
+    /// eliminating lost-wakeup races between sibling `epoll_wait` threads.
+    notify_seq: AtomicU64,
+    wait_q: net::WaitQueue,
+    inner: Mutex<EpollInner>,
+    _arc_charge: HeapCharge,
+}
+
+impl EpollInstance {
+    fn try_new_arc(id: u64) -> Result<Arc<Self>, SyscallError> {
+        let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let reservation =
+            try_reserve_heap(HeapClass::SocketObject, bytes).map_err(|_| SyscallError::ENOMEM)?;
+        let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+        Arc::try_new(Self {
+            id,
+            refcount: AtomicUsize::new(1),
+            waiters_count: AtomicUsize::new(0),
+            notify_seq: AtomicU64::new(0),
+            wait_q: net::WaitQueue::new(HeapClass::SocketObject),
+            inner: Mutex::new(EpollInner::new()),
+            _arc_charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    #[inline]
+    fn bump_notify_seq(&self) {
+        let _ = self
+            .notify_seq
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.wrapping_add(1))
+            });
+    }
+
+    #[inline]
+    pub fn increment_refcount(&self) {
+        let _ = self
+            .refcount
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+    }
+
+    #[inline]
+    pub fn decrement_refcount(&self) -> usize {
+        let prev = self.refcount.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "EpollInstance refcount underflow");
+        prev.saturating_sub(1)
+    }
+
+    /// Snapshot all watches under ONE `self.inner` lock, drop the lock, probe
+    /// each watch without holding any epoll lock, and return true iff at least
+    /// one active watch is currently ready (non-consuming, used by `poll`/`select`
+    /// and outer nested `epoll`).
+    pub fn has_ready_events(&self, depth_remaining: usize) -> bool {
+        struct ProbeItem {
+            wait_key: WaitKey,
+            target: EpollTarget,
+            events: u32,
+            oneshot_disabled: bool,
+            et_armed: bool,
+            et_delivered_epoch: u64,
+            last_ready_bits: u32,
+        }
+
+        let mut items = AdmittedVec::<ProbeItem>::new(HeapClass::BlockingIo);
+        {
+            let inner = self.inner.lock();
+            if inner.closed || inner.watches.is_empty() {
+                return false;
+            }
+            if items.try_reserve_exact(inner.watches.len()).is_err() {
+                return false;
+            }
+            for w in inner.watches.as_slice() {
+                let _ = items.try_push(ProbeItem {
+                    wait_key: w.wait_key,
+                    target: w.target.clone(),
+                    events: w.events,
+                    oneshot_disabled: w.oneshot_disabled,
+                    et_armed: w.et_armed,
+                    et_delivered_epoch: w.et_delivered_epoch,
+                    last_ready_bits: w.last_ready_bits,
+                });
+            }
+        }
+
+        for item in items.as_slice() {
+            if item.oneshot_disabled {
+                continue;
+            }
+            let cur_epoch = wait_key::current_epoch(item.wait_key);
+            let computed = probe_epoll_target(&item.target, depth_remaining);
+            let masked = mask_epoll_events(item.events, computed);
+            if masked == 0 {
+                continue;
+            }
+            if (item.events & EPOLLET) != 0 {
+                let edge_triggered = item.et_armed
+                    || cur_epoch != item.et_delivered_epoch
+                    || (masked & !item.last_ready_bits) != 0;
+                if !edge_triggered {
+                    continue;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Poll status for `poll(2)` / `select(2)` when called directly on an epoll fd.
+    pub fn poll_readiness(&self) -> PollStatus {
+        let closed = self.inner.lock().closed;
+        if closed {
+            return PollStatus {
+                readable: true,
+                writable: false,
+                hup: true,
+                err: false,
+                rdhup: false,
+            };
+        }
+        PollStatus {
+            readable: self.has_ready_events(EPOLL_MAX_DEPTH),
+            writable: false,
+            hup: false,
+            err: false,
+            rdhup: false,
+        }
+    }
+
+    /// Collect up to `max_events` ready events, atomically claiming `EPOLLONESHOT`
+    /// and `EPOLLET` edges under `self.inner` BEFORE invoking `commit_fn`
+    /// strictly OUTSIDE all locks.
+    ///
+    /// - Prevents duplicate `EPOLLONESHOT` / `EPOLLET` delivery across concurrent
+    ///   `epoll_wait` threads sharing the same `EpollInstance`.
+    /// - Holds zero locks during target probes AND during `commit_fn` (`copy_to_user`).
+    /// - If `commit_fn` returns `Err(e)` (e.g., `EFAULT`), rolls back every claimed
+    ///   watch whose `(watch_id, mod_gen)` was not concurrently re-armed by
+    ///   `EPOLL_CTL_MOD`, ensuring zero lost events.
+    pub fn collect_ready_events_with_commit<F>(
+        &self,
+        max_events: usize,
+        out: &mut [ReadyEpollEvent],
+        commit_fn: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnOnce(&[ReadyEpollEvent]) -> Result<(), SyscallError>,
+    {
+        let cap = max_events.min(out.len());
+        if cap == 0 {
+            return Ok(0);
+        }
+
+        struct SnapItem {
+            watch_id: u64,
+            wait_key: WaitKey,
+            target: EpollTarget,
+            events: u32,
+            oneshot_disabled: bool,
+            et_armed: bool,
+            et_delivered_epoch: u64,
+            last_ready_bits: u32,
+        }
+
+        let (snaps, start_cursor) = {
+            let inner = self.inner.lock();
+            if inner.closed {
+                return Err(SyscallError::EBADF);
+            }
+            let n = inner.watches.len();
+            if n == 0 {
+                return Ok(0);
+            }
+            let mut snaps = AdmittedVec::<SnapItem>::new(HeapClass::BlockingIo);
+            snaps
+                .try_reserve_exact(n)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for w in inner.watches.as_slice() {
+                snaps
+                    .try_push(SnapItem {
+                        watch_id: w.watch_id,
+                        wait_key: w.wait_key,
+                        target: w.target.clone(),
+                        events: w.events,
+                        oneshot_disabled: w.oneshot_disabled,
+                        et_armed: w.et_armed,
+                        et_delivered_epoch: w.et_delivered_epoch,
+                        last_ready_bits: w.last_ready_bits,
+                    })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            let cursor = inner.rr_cursor % n;
+            (snaps, cursor)
+        };
+
+        // Lock-free probe pass starting at round-robin cursor.
+        struct ProbeResult {
+            idx: usize,
+            watch_id: u64,
+            pre_epoch: u64,
+            masked: u32,
+        }
+
+        let total = snaps.len();
+        let mut probed = AdmittedVec::<ProbeResult>::new(HeapClass::BlockingIo);
+        probed
+            .try_reserve_exact(total)
+            .map_err(|_| SyscallError::ENOMEM)?;
+
+        for step in 0..total {
+            let idx = (start_cursor + step) % total;
+            let s = &snaps.as_slice()[idx];
+            if s.oneshot_disabled {
+                continue;
+            }
+
+            // Sample epoch STRICTLY BEFORE probing target (Dekker-ordered
+            // against notify_wait_key's epoch bump so concurrent events are
+            // never masked as stale).
+            let pre_epoch = wait_key::current_epoch(s.wait_key);
+            let computed = probe_epoll_target(&s.target, EPOLL_MAX_DEPTH);
+            let masked = mask_epoll_events(s.events, computed);
+
+            if masked == 0 {
+                if s.last_ready_bits != 0 {
+                    let _ = probed.try_push(ProbeResult {
+                        idx,
+                        watch_id: s.watch_id,
+                        pre_epoch,
+                        masked: 0,
+                    });
+                }
+                continue;
+            }
+
+            let is_et = (s.events & EPOLLET) != 0;
+            if is_et {
+                let edge_ready = s.et_armed
+                    || pre_epoch != s.et_delivered_epoch
+                    || (masked & !s.last_ready_bits) != 0;
+                if !edge_ready {
+                    continue;
+                }
+            }
+
+            let _ = probed.try_push(ProbeResult {
+                idx,
+                watch_id: s.watch_id,
+                pre_epoch,
+                masked,
+            });
+        }
+
+        // Drop cloned probe handles BEFORE acquiring inner lock or running usercopy.
+        drop(snaps);
+
+        if probed.is_empty() {
+            return Ok(0);
+        }
+
+        // Phase 2: Atomically claim ready events under ONE short inner lock so
+        // concurrent `epoll_wait` threads can never double-deliver `EPOLLONESHOT`
+        // or the same `EPOLLET` edge. Save prior state for rollback on `EFAULT`.
+        struct RollbackEntry {
+            watch_id: u64,
+            mod_gen: u64,
+            prev_oneshot_disabled: bool,
+            prev_et_armed: bool,
+            prev_et_epoch: u64,
+            prev_last_ready: u32,
+        }
+
+        let mut rollbacks = AdmittedVec::<RollbackEntry>::new(HeapClass::BlockingIo);
+        rollbacks
+            .try_reserve_exact(cap)
+            .map_err(|_| SyscallError::ENOMEM)?;
+
+        let mut delivered_count = 0usize;
+        let mut next_cursor = start_cursor;
+
+        {
+            let mut inner = self.inner.lock();
+            if inner.closed {
+                return Err(SyscallError::EBADF);
+            }
+            for p in probed.as_slice() {
+                let Some(w) = inner
+                    .watches
+                    .as_mut_slice()
+                    .iter_mut()
+                    .find(|w| w.watch_id == p.watch_id)
+                else {
+                    continue;
+                };
+
+                if p.masked == 0 {
+                    if w.last_ready_bits != 0 {
+                        w.last_ready_bits = 0;
+                    }
+                    continue;
+                }
+
+                if delivered_count >= cap {
+                    continue;
+                }
+
+                // Re-validate against live state (a sibling thread may have
+                // already claimed ONESHOT or this ET edge, or changed events).
+                if w.oneshot_disabled {
+                    continue;
+                }
+                let live_masked = mask_epoll_events(w.events, p.masked);
+                if live_masked == 0 {
+                    continue;
+                }
+                let is_et = (w.events & EPOLLET) != 0;
+                if is_et {
+                    let edge_ready = w.et_armed
+                        || p.pre_epoch != w.et_delivered_epoch
+                        || (live_masked & !w.last_ready_bits) != 0;
+                    if !edge_ready {
+                        continue;
+                    }
+                }
+
+                let _ = rollbacks.try_push(RollbackEntry {
+                    watch_id: w.watch_id,
+                    mod_gen: w.mod_gen,
+                    prev_oneshot_disabled: w.oneshot_disabled,
+                    prev_et_armed: w.et_armed,
+                    prev_et_epoch: w.et_delivered_epoch,
+                    prev_last_ready: w.last_ready_bits,
+                });
+
+                if (w.events & EPOLLONESHOT) != 0 {
+                    w.oneshot_disabled = true;
+                }
+                if is_et {
+                    w.et_armed = false;
+                    w.et_delivered_epoch = p.pre_epoch;
+                }
+                w.last_ready_bits = live_masked;
+
+                out[delivered_count] = ReadyEpollEvent {
+                    events: live_masked,
+                    data: w.data,
+                };
+                delivered_count += 1;
+                next_cursor = (p.idx + 1) % total;
+            }
+
+            if delivered_count > 0 && !inner.watches.is_empty() {
+                inner.rr_cursor = next_cursor % inner.watches.len();
+            }
+        }
+
+        if delivered_count == 0 {
+            return Ok(0);
+        }
+
+        // Phase 3: Run usercopy / commit callback strictly OUTSIDE all locks.
+        // On error (e.g., EFAULT), roll back claimed ET/ONESHOT state unless
+        // a concurrent `EPOLL_CTL_MOD` already re-armed the watch.
+        if let Err(err) = commit_fn(&out[..delivered_count]) {
+            let mut restored_any = false;
+            {
+                let mut inner = self.inner.lock();
+                if !inner.closed {
+                    for rb in rollbacks.as_slice() {
+                        if let Some(w) = inner
+                            .watches
+                            .as_mut_slice()
+                            .iter_mut()
+                            .find(|w| w.watch_id == rb.watch_id && w.mod_gen == rb.mod_gen)
+                        {
+                            w.oneshot_disabled = rb.prev_oneshot_disabled;
+                            w.et_armed = rb.prev_et_armed;
+                            w.et_delivered_epoch = rb.prev_et_epoch;
+                            w.last_ready_bits = rb.prev_last_ready;
+                            restored_any = true;
+                        }
+                    }
+                }
+            }
+            if restored_any {
+                self.bump_notify_seq();
+                self.wait_q.wake_all();
+            }
+            return Err(err);
+        }
+
+        Ok(delivered_count)
+    }
+
+    /// Convenience non-usercopy wrapper used by hosted unit tests.
+    pub fn collect_ready_events(
+        &self,
+        max_events: usize,
+        out: &mut [ReadyEpollEvent],
+    ) -> Result<usize, SyscallError> {
+        self.collect_ready_events_with_commit(max_events, out, |_| Ok(()))
+    }
+
+    /// Snapshot the monotonic notification sequence strictly BEFORE scanning
+    /// readiness (read-only, never clobbers sibling `epoll_wait` threads).
+    #[inline]
+    pub fn begin_scan(&self) -> u64 {
+        self.notify_seq.load(Ordering::SeqCst)
+    }
+
+    /// Block waiting for any watched FD to become ready, up to `timeout_ns`.
+    /// Pairs with [`begin_scan`] and [`notify_epoll_instance`] via SeqCst
+    /// Dekker ordering so neither normal nor `EPOLLEXCLUSIVE` wakes can be lost
+    /// even with multiple concurrent `epoll_wait` threads.
+    pub fn wait_for_events(&self, scan_seq: u64, timeout_ns: Option<u64>) -> net::WaitOutcome {
+        struct WaiterCountGuard<'a>(&'a EpollInstance);
+        impl Drop for WaiterCountGuard<'_> {
+            fn drop(&mut self) {
+                let prev = self.0.waiters_count.fetch_sub(1, Ordering::SeqCst);
+                debug_assert!(prev > 0, "EpollInstance waiters_count underflow");
+            }
+        }
+
+        let _ = self
+            .waiters_count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
+        let _guard = WaiterCountGuard(self);
+        // Dekker pair with notify_epoll_instance: if any notification arrived
+        // between begin_scan() and waiters_count += 1, return Woken at once.
+        if self.notify_seq.load(Ordering::SeqCst) != scan_seq {
+            return net::WaitOutcome::Woken;
+        }
+        self.wait_q.wait_with_timeout(timeout_ns)
+    }
+}
+
+// ============================================================================
+// Global Epoll Registry & Graph Validation
+// ============================================================================
+
+static EPOLL_TABLE: RwLock<AdmittedMap<u64, Arc<EpollInstance>>> =
+    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+
+/// Serializes nested-epoll `EPOLL_CTL_ADD` acyclicity + depth checks with
+/// watch insertion so concurrent adds cannot race into a cycle or depth > 5.
+/// Lock order: `EPOLL_GRAPH_LOCK` -> `EPOLL_TABLE` -> single `EpollInstance::inner`.
+static EPOLL_GRAPH_LOCK: Mutex<()> = Mutex::new(());
+
+static NEXT_EPOLL_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_EPOLL_INSTANCES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub fn has_active_instances() -> bool {
+    ACTIVE_EPOLL_INSTANCES.load(Ordering::Acquire) != 0
+}
+
+fn alloc_epoll_id() -> Result<u64, SyscallError> {
+    NEXT_EPOLL_ID
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            cur.checked_add(1)
+        })
+        .map_err(|_| SyscallError::EMFILE)
+}
+
+/// Look up a live `EpollInstance` by ID.
+pub fn get_epoll_instance(id: u64) -> Option<Arc<EpollInstance>> {
+    EPOLL_TABLE.read().get(&id).cloned()
+}
+
+/// Create and register a new `EpollInstance`.
+pub fn create_epoll_instance() -> Result<Arc<EpollInstance>, SyscallError> {
+    let id = alloc_epoll_id()?;
+    let ep = EpollInstance::try_new_arc(id)?;
+
+    let mut table = EPOLL_TABLE.write();
+    if table.len() >= EPOLL_MAX_INSTANCES {
+        drop(table);
+        drop(ep);
+        return Err(SyscallError::EMFILE);
+    }
+    if table.try_insert(id, ep.clone()).is_err() {
+        drop(table);
+        drop(ep);
+        return Err(SyscallError::ENOMEM);
+    }
+    let _ = ACTIVE_EPOLL_INSTANCES
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+    Ok(ep)
+}
+
+/// Close and unregister an `EpollInstance` once its FD refcount reaches 0.
+pub fn close_epoll_instance(id: u64) {
+    let Some(ep) = ({
+        let mut table = EPOLL_TABLE.write();
+        let removed = table.remove(&id);
+        if removed.is_some() {
+            let prev = ACTIVE_EPOLL_INSTANCES.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "ACTIVE_EPOLL_INSTANCES underflow");
+        }
+        removed
+    }) else {
+        return;
+    };
+
+    let drained_watches = {
+        let mut inner = ep.inner.lock();
+        inner.closed = true;
+        core::mem::replace(
+            &mut inner.watches,
+            AdmittedVec::new(HeapClass::SocketObject),
+        )
+    };
+
+    // Unsubscribe all wait-key entries strictly outside ep.inner lock.
+    for w in drained_watches.as_slice() {
+        let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
+        wait_key::unsubscribe_epoll(w.wait_key, id, exclusive);
+    }
+    drop(drained_watches);
+
+    ep.bump_notify_seq();
+    ep.wait_q.close();
+    ep.wait_q.wake_all();
+    wait_key::notify_wait_key(WaitKey::Epoll(id));
+    detach_watches_for_wait_key(WaitKey::Epoll(id));
+    drop(ep);
+}
+
+/// Called by `wait_key::notify_wait_key` to advance `epoll_id`'s monotonic
+/// notification sequence and wake its waiters. Returns `true` iff at least one
+/// thread was actively waiting on this instance (used by `EPOLLEXCLUSIVE`
+/// single-wake arbitration).
+pub fn notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
+    let Some(ep) = get_epoll_instance(epoll_id) else {
+        return false;
+    };
+    ep.bump_notify_seq();
+    let had_waiter = ep.waiters_count.load(Ordering::SeqCst) > 0;
+    if exclusive {
+        if had_waiter {
+            ep.wait_q.wake_one();
+            true
+        } else {
+            false
+        }
+    } else {
+        ep.wait_q.wake_all();
+        had_waiter
+    }
+}
+
+/// Non-blocking IRQ-safe variant of [`notify_epoll_instance`] used by
+/// `wait_key::try_notify_wait_key`.
+pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
+    let Some(table) = EPOLL_TABLE.try_read() else {
+        return false;
+    };
+    let Some(ep) = table.get(&epoll_id).cloned() else {
+        return false;
+    };
+    drop(table);
+    ep.bump_notify_seq();
+    let had_waiter = ep.waiters_count.load(Ordering::SeqCst) > 0;
+    if exclusive {
+        if had_waiter {
+            ep.wait_q.wake_one();
+            true
+        } else {
+            false
+        }
+    } else {
+        ep.wait_q.wake_all();
+        had_waiter
+    }
+}
+
+/// Verify that adding `parent_id -> child_id` creates neither a cycle nor a
+/// chain deeper than [`EPOLL_MAX_DEPTH`] (caller holds `EPOLL_GRAPH_LOCK`).
+fn check_nested_epoll_acyclic_and_depth(parent_id: u64, child_id: u64) -> Result<(), SyscallError> {
+    if parent_id == child_id {
+        return Err(SyscallError::EINVAL);
+    }
+
+    // 1. Compute maximum downward depth from `child_id` and reject any path
+    //    that reaches `parent_id` (cycle -> ELOOP).
+    let mut stack = [(0u64, 0usize); EPOLL_MAX_INSTANCES];
+    let mut sp = 0usize;
+    let mut max_down = 0usize;
+    stack[sp] = (child_id, 1);
+    sp += 1;
+
+    while sp > 0 {
+        sp -= 1;
+        let (cur_id, depth) = stack[sp];
+        if cur_id == parent_id {
+            return Err(SyscallError::ELOOP);
+        }
+        if depth > max_down {
+            max_down = depth;
+        }
+        if depth > EPOLL_MAX_DEPTH {
+            return Err(SyscallError::ELOOP);
+        }
+        let Some(cur_ep) = get_epoll_instance(cur_id) else {
+            continue;
+        };
+        let mut nested = [0u64; EPOLL_MAX_INSTANCES];
+        let mut nlen = 0usize;
+        {
+            let inner = cur_ep.inner.lock();
+            for w in inner.watches.as_slice() {
+                if let EpollTarget::Epoll { epoll_id: sub_id } = w.target {
+                    if sub_id == parent_id {
+                        return Err(SyscallError::ELOOP);
+                    }
+                    if !nested[..nlen].contains(&sub_id) && nlen < nested.len() {
+                        nested[nlen] = sub_id;
+                        nlen += 1;
+                    }
+                }
+            }
+        }
+        for &sub_id in &nested[..nlen] {
+            if sp >= stack.len() {
+                return Err(SyscallError::ELOOP);
+            }
+            stack[sp] = (sub_id, depth + 1);
+            sp += 1;
+        }
+    }
+
+    // 2. Compute maximum upward ancestor depth of `parent_id` across all live
+    //    epoll instances so `up_depth + max_down <= EPOLL_MAX_DEPTH`.
+    let mut all_ids = [0u64; EPOLL_MAX_INSTANCES];
+    let mut all_len = 0usize;
+    {
+        let table = EPOLL_TABLE.read();
+        for &id in table.keys() {
+            if all_len < all_ids.len() {
+                all_ids[all_len] = id;
+                all_len += 1;
+            }
+        }
+    }
+
+    let mut up_stack = [(0u64, 0usize); EPOLL_MAX_INSTANCES];
+    let mut usp = 0usize;
+    up_stack[usp] = (parent_id, 0);
+    usp += 1;
+    let mut max_up = 0usize;
+
+    while usp > 0 {
+        usp -= 1;
+        let (target_id, up_depth) = up_stack[usp];
+        if up_depth > max_up {
+            max_up = up_depth;
+        }
+        if up_depth + max_down > EPOLL_MAX_DEPTH {
+            return Err(SyscallError::ELOOP);
+        }
+        for &cand_id in &all_ids[..all_len] {
+            if cand_id == target_id {
+                continue;
+            }
+            let Some(cand_ep) = get_epoll_instance(cand_id) else {
+                continue;
+            };
+            let watches_target = {
+                let inner = cand_ep.inner.lock();
+                inner
+                    .watches
+                    .as_slice()
+                    .iter()
+                    .any(|w| matches!(w.target, EpollTarget::Epoll { epoll_id } if epoll_id == target_id))
+            };
+            if watches_target {
+                if cand_id == child_id {
+                    return Err(SyscallError::ELOOP);
+                }
+                if up_depth + 1 + max_down > EPOLL_MAX_DEPTH {
+                    return Err(SyscallError::ELOOP);
+                }
+                if usp < up_stack.len() {
+                    up_stack[usp] = (cand_id, up_depth + 1);
+                    usp += 1;
+                } else {
+                    return Err(SyscallError::ELOOP);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Add a new watch `(fd, wait_key)` to `ep` (`EPOLL_CTL_ADD`).
+pub fn epoll_ctl_add(
+    ep: &Arc<EpollInstance>,
+    fd: i32,
+    wait_key: WaitKey,
+    owner_tgid: ProcessId,
+    target: EpollTarget,
+    raw_events: u32,
+    data: u64,
+) -> Result<(), SyscallError> {
+    let exclusive = (raw_events & EPOLLEXCLUSIVE) != 0;
+    let is_nested_epoll = matches!(target, EpollTarget::Epoll { .. });
+
+    if exclusive {
+        if is_nested_epoll
+            || (raw_events & EPOLLONESHOT) != 0
+            || (raw_events & !EPOLLEXCLUSIVE_ALLOWED_BITS) != 0
+        {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+
+    let _graph_guard = if is_nested_epoll {
+        Some(EPOLL_GRAPH_LOCK.lock())
+    } else {
+        None
+    };
+
+    if let EpollTarget::Epoll { epoll_id: child_id } = target {
+        check_nested_epoll_acyclic_and_depth(ep.id, child_id)?;
+    }
+
+    // Subscribe in WAIT_KEY_HUB before pushing into ep.watches so no event can
+    // slip between add and wait. Roll back subscription if insertion fails.
+    wait_key::subscribe_epoll(wait_key, ep.id, exclusive)?;
+
+    let mut dropped_watch: Option<EpollWatch> = None;
+    let insert_res = {
+        let mut inner = ep.inner.lock();
+        if inner.closed {
+            Err(SyscallError::EBADF)
+        } else if inner.watches.as_slice().iter().any(|w| {
+            w.fd == fd && w.wait_key == wait_key && w.target.is_write_end() == target.is_write_end()
+        }) {
+            Err(SyscallError::EEXIST)
+        } else if inner.watches.len() >= EPOLL_MAX_WATCHES {
+            Err(SyscallError::ENOSPC)
+        } else {
+            let watch_id = inner.next_watch_id;
+            inner.next_watch_id = inner.next_watch_id.wrapping_add(1).max(1);
+            let watch = EpollWatch {
+                watch_id,
+                mod_gen: 0,
+                fd,
+                wait_key,
+                owner_tgid,
+                target,
+                events: raw_events | EPOLL_ALWAYS_BITS,
+                data,
+                oneshot_disabled: false,
+                et_armed: true,
+                et_delivered_epoch: 0,
+                last_ready_bits: 0,
+            };
+            match inner.watches.try_push(watch) {
+                Ok(()) => Ok(()),
+                Err((_, returned)) => {
+                    dropped_watch = Some(returned);
+                    Err(SyscallError::ENOMEM)
+                }
+            }
+        }
+    };
+    drop(dropped_watch);
+
+    if let Err(e) = insert_res {
+        wait_key::unsubscribe_epoll(wait_key, ep.id, exclusive);
+        return Err(e);
+    }
+
+    // Wake any blocked epoll_wait in case the newly added FD is already ready.
+    ep.bump_notify_seq();
+    ep.wait_q.wake_all();
+    wait_key::notify_wait_key(WaitKey::Epoll(ep.id));
+    Ok(())
+}
+
+/// Modify an existing watch `(fd, wait_key)` in `ep` (`EPOLL_CTL_MOD`).
+pub fn epoll_ctl_mod(
+    ep: &Arc<EpollInstance>,
+    fd: i32,
+    wait_key: WaitKey,
+    write_end: bool,
+    raw_events: u32,
+    data: u64,
+) -> Result<(), SyscallError> {
+    if (raw_events & EPOLLEXCLUSIVE) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    {
+        let mut inner = ep.inner.lock();
+        if inner.closed {
+            return Err(SyscallError::EBADF);
+        }
+        let Some(watch) =
+            inner.watches.as_mut_slice().iter_mut().find(|w| {
+                w.fd == fd && w.wait_key == wait_key && w.target.is_write_end() == write_end
+            })
+        else {
+            return Err(SyscallError::ENOENT);
+        };
+        if (watch.events & EPOLLEXCLUSIVE) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        watch.mod_gen = watch.mod_gen.wrapping_add(1);
+        watch.events = raw_events | EPOLL_ALWAYS_BITS;
+        watch.data = data;
+        // Re-arm EPOLLONESHOT and EPOLLET per Linux epoll_ctl(MOD) semantics.
+        watch.oneshot_disabled = false;
+        watch.et_armed = true;
+        watch.last_ready_bits = 0;
+    }
+
+    ep.bump_notify_seq();
+    ep.wait_q.wake_all();
+    wait_key::notify_wait_key(WaitKey::Epoll(ep.id));
+    Ok(())
+}
+
+/// Delete a watch `(fd, wait_key)` from `ep` (`EPOLL_CTL_DEL`).
+pub fn epoll_ctl_del(
+    ep: &Arc<EpollInstance>,
+    fd: i32,
+    wait_key: WaitKey,
+    write_end: bool,
+) -> Result<(), SyscallError> {
+    let removed = {
+        let mut inner = ep.inner.lock();
+        if inner.closed {
+            return Err(SyscallError::EBADF);
+        }
+        let Some(pos) = inner.watches.as_slice().iter().position(|w| {
+            w.fd == fd && w.wait_key == wait_key && w.target.is_write_end() == write_end
+        }) else {
+            return Err(SyscallError::ENOENT);
+        };
+        inner.watches.remove(pos).expect("valid pos")
+    };
+    let exclusive = (removed.events & EPOLLEXCLUSIVE) != 0;
+    wait_key::unsubscribe_epoll(wait_key, ep.id, exclusive);
+    drop(removed);
+    Ok(())
+}
+
+/// Detach all epoll watches registered by `owner_tgid` for `(wait_key, write_end)`
+/// once that process closes its last FD referencing that open file description
+/// (handles `dup` -> close original -> close dup, and isolates pipe read vs
+/// write ends).
+///
+/// MUST be called strictly outside `Process` lock.
+pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
+    if !has_active_instances() {
+        return;
+    }
+
+    let mut ids = [0u64; EPOLL_MAX_INSTANCES];
+    let mut n = 0usize;
+    {
+        let table = EPOLL_TABLE.read();
+        for &id in table.keys() {
+            if n < ids.len() {
+                ids[n] = id;
+                n += 1;
+            }
+        }
+    }
+
+    for &ep_id in &ids[..n] {
+        let Some(ep) = get_epoll_instance(ep_id) else {
+            continue;
+        };
+        loop {
+            let removed = {
+                let mut inner = ep.inner.lock();
+                if let Some(pos) = inner.watches.as_slice().iter().position(|w| {
+                    w.owner_tgid == owner_tgid
+                        && w.wait_key == wait_key
+                        && w.target.is_write_end() == write_end
+                }) {
+                    inner.watches.remove(pos)
+                } else {
+                    None
+                }
+            };
+            let Some(w) = removed else {
+                break;
+            };
+            let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
+            wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
+            drop(w);
+        }
+    }
+}
+
+/// Detach all epoll watches referencing `(wait_key, write_end)` globally when
+/// the last open handle to that pipe/FIFO end closes (Linux
+/// `eventpoll_release_file()` semantics across `fork`, `execve`, and
+/// `SCM_RIGHTS`).
+///
+/// MUST be called strictly outside `Process` and object locks.
+pub fn detach_watches_for_wait_key_end(wait_key: WaitKey, write_end: bool) {
+    if !has_active_instances() {
+        return;
+    }
+
+    let mut ids = [0u64; EPOLL_MAX_INSTANCES];
+    let mut n = 0usize;
+    {
+        let table = EPOLL_TABLE.read();
+        for &id in table.keys() {
+            if n < ids.len() {
+                ids[n] = id;
+                n += 1;
+            }
+        }
+    }
+
+    for &ep_id in &ids[..n] {
+        let Some(ep) = get_epoll_instance(ep_id) else {
+            continue;
+        };
+        loop {
+            let removed =
+                {
+                    let mut inner = ep.inner.lock();
+                    if let Some(pos) = inner.watches.as_slice().iter().position(|w| {
+                        w.wait_key == wait_key && w.target.is_write_end() == write_end
+                    }) {
+                        inner.watches.remove(pos)
+                    } else {
+                        None
+                    }
+                };
+            let Some(w) = removed else {
+                break;
+            };
+            let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
+            wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
+            drop(w);
+        }
+    }
+}
+
+/// Detach all epoll watches referencing `wait_key` globally when the underlying
+/// kernel object is permanently destroyed (Linux `eventpoll_release_file()`
+/// semantics across `fork` and `SCM_RIGHTS`).
+///
+/// MUST be called strictly outside `Process` and object locks.
+pub fn detach_watches_for_wait_key(wait_key: WaitKey) {
+    if !has_active_instances() {
+        return;
+    }
+
+    let mut ids = [0u64; EPOLL_MAX_INSTANCES];
+    let mut n = 0usize;
+    {
+        let table = EPOLL_TABLE.read();
+        for &id in table.keys() {
+            if n < ids.len() {
+                ids[n] = id;
+                n += 1;
+            }
+        }
+    }
+
+    for &ep_id in &ids[..n] {
+        let Some(ep) = get_epoll_instance(ep_id) else {
+            continue;
+        };
+        loop {
+            let removed = {
+                let mut inner = ep.inner.lock();
+                if let Some(pos) = inner
+                    .watches
+                    .as_slice()
+                    .iter()
+                    .position(|w| w.wait_key == wait_key)
+                {
+                    inner.watches.remove(pos)
+                } else {
+                    None
+                }
+            };
+            let Some(w) = removed else {
+                break;
+            };
+            let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
+            wait_key::unsubscribe_epoll(w.wait_key, ep_id, exclusive);
+            drop(w);
+        }
+    }
+}
+
+// ============================================================================
+// Hosted Unit Tests (N4.2)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unix_socket::{
+        begin_unix_recv, close_unix_socket, commit_unix_recv, create_unix_socketpair,
+        send_unix_message, shutdown_unix, UnixPeerCred, UnixSockType,
+    };
+
+    fn test_ctx(pid: usize) -> lsm::ProcessCtx {
+        lsm::ProcessCtx {
+            pid,
+            tgid: pid,
+            uid: 1000,
+            gid: 1000,
+            euid: 1000,
+            egid: 1000,
+            cap: None,
+        }
+    }
+
+    fn test_cred(pid: usize) -> UnixPeerCred {
+        UnixPeerCred {
+            host_tgid: pid,
+            host_uid: Some(1000),
+            host_gid: Some(1000),
+        }
+    }
+
+    #[test]
+    fn n4_2_epoll_lt_et_oneshot_rdhup_on_unix_socketpair() {
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId(0);
+        let (a, b) = create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(50), test_cred(50))
+            .expect("pair");
+        let ep = create_epoll_instance().expect("epoll");
+        let key_b = WaitKey::UnixSocket(b.id);
+
+        // 1. Level-triggered watch for EPOLLIN | EPOLLRDHUP.
+        epoll_ctl_add(
+            &ep,
+            10,
+            key_b,
+            50,
+            EpollTarget::UnixSocket {
+                unix_id: b.id,
+                caller_ns_id: ns,
+            },
+            EPOLLIN | EPOLLRDHUP,
+            0x1111,
+        )
+        .expect("add LT");
+
+        // Duplicate ADD -> EEXIST.
+        assert_eq!(
+            epoll_ctl_add(
+                &ep,
+                10,
+                key_b,
+                50,
+                EpollTarget::UnixSocket {
+                    unix_id: b.id,
+                    caller_ns_id: ns,
+                },
+                EPOLLIN,
+                0x2222,
+            ),
+            Err(SyscallError::EEXIST)
+        );
+
+        let mut ev = [ReadyEpollEvent::default(); 4];
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+
+        // Send data on A -> B becomes readable (LT fires repeatedly until drained).
+        let msg = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, b"hello").unwrap();
+        send_unix_message(
+            &a,
+            None,
+            msg,
+            AdmittedVec::new(HeapClass::SocketPayload),
+            test_cred(50),
+            Some(0),
+        )
+        .expect("send");
+
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 1);
+        assert_eq!(ev[0].data, 0x1111);
+        assert_ne!(ev[0].events & EPOLLIN, 0);
+        // LT: fires again without draining.
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 1);
+
+        // 2. Switch to EPOLLET: fires ONCE for existing data, then stays quiet
+        //    until a new write arrives!
+        epoll_ctl_mod(&ep, 10, key_b, false, EPOLLIN | EPOLLET, 0x2222).expect("mod ET");
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 1);
+        assert_eq!(ev[0].data, 0x2222);
+        // Quiet on second poll while no new edge arrived.
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+
+        // New write arrives -> epoch advances -> ET fires again!
+        let msg2 = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, b"!").unwrap();
+        send_unix_message(
+            &a,
+            None,
+            msg2,
+            AdmittedVec::new(HeapClass::SocketPayload),
+            test_cred(50),
+            Some(0),
+        )
+        .expect("send2");
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 1);
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+
+        // Drain all data from B.
+        let staged = begin_unix_recv(&b, 64, false, Some(0)).expect("recv");
+        assert_eq!(staged.chunk().data.as_slice(), b"hello!");
+        commit_unix_recv(&b, staged);
+
+        // 3. EPOLLONESHOT + EPOLLRDHUP: shutdown_unix(a, SHUT_WR) -> fires once,
+        //    then disabled until EPOLL_CTL_MOD re-arms it.
+        epoll_ctl_mod(
+            &ep,
+            10,
+            key_b,
+            false,
+            EPOLLIN | EPOLLRDHUP | EPOLLONESHOT,
+            0x3333,
+        )
+        .expect("mod oneshot");
+        shutdown_unix(&a, 1).expect("shut_wr");
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 1);
+        assert_eq!(ev[0].data, 0x3333);
+        assert_ne!(ev[0].events & EPOLLRDHUP, 0);
+        // Disabled by ONESHOT:
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+        // Re-arm via MOD -> fires again:
+        epoll_ctl_mod(
+            &ep,
+            10,
+            key_b,
+            false,
+            EPOLLIN | EPOLLRDHUP | EPOLLONESHOT,
+            0x4444,
+        )
+        .expect("re-arm");
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 1);
+        assert_eq!(ev[0].data, 0x4444);
+
+        // DEL + duplicate DEL -> ENOENT.
+        epoll_ctl_del(&ep, 10, key_b, false).expect("del");
+        assert_eq!(
+            epoll_ctl_del(&ep, 10, key_b, false),
+            Err(SyscallError::ENOENT)
+        );
+
+        close_epoll_instance(ep.id);
+        close_unix_socket(a.id);
+        close_unix_socket(b.id);
+    }
+
+    #[test]
+    fn n4_2_epoll_nested_cycle_depth_and_exclusive_validation() {
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId(0);
+        let (a, b) = create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(60), test_cred(60))
+            .expect("pair");
+        let ep1 = create_epoll_instance().expect("ep1");
+        let ep2 = create_epoll_instance().expect("ep2");
+
+        // Self-add -> EINVAL.
+        assert_eq!(
+            epoll_ctl_add(
+                &ep1,
+                1,
+                WaitKey::Epoll(ep1.id),
+                60,
+                EpollTarget::Epoll { epoll_id: ep1.id },
+                EPOLLIN,
+                1,
+            ),
+            Err(SyscallError::EINVAL)
+        );
+
+        // EPOLLEXCLUSIVE on nested epoll -> EINVAL.
+        assert_eq!(
+            epoll_ctl_add(
+                &ep1,
+                2,
+                WaitKey::Epoll(ep2.id),
+                60,
+                EpollTarget::Epoll { epoll_id: ep2.id },
+                EPOLLIN | EPOLLEXCLUSIVE,
+                2,
+            ),
+            Err(SyscallError::EINVAL)
+        );
+
+        // ep1 watches ep2, ep2 watches B -> cycle ep2 -> ep1 must return ELOOP!
+        epoll_ctl_add(
+            &ep1,
+            2,
+            WaitKey::Epoll(ep2.id),
+            60,
+            EpollTarget::Epoll { epoll_id: ep2.id },
+            EPOLLIN,
+            0xAA,
+        )
+        .expect("ep1->ep2");
+        assert_eq!(
+            epoll_ctl_add(
+                &ep2,
+                1,
+                WaitKey::Epoll(ep1.id),
+                60,
+                EpollTarget::Epoll { epoll_id: ep1.id },
+                EPOLLIN,
+                0xBB,
+            ),
+            Err(SyscallError::ELOOP)
+        );
+
+        epoll_ctl_add(
+            &ep2,
+            3,
+            WaitKey::UnixSocket(b.id),
+            60,
+            EpollTarget::UnixSocket {
+                unix_id: b.id,
+                caller_ns_id: ns,
+            },
+            EPOLLIN,
+            0xCC,
+        )
+        .expect("ep2->b");
+
+        let mut ev = [ReadyEpollEvent::default(); 2];
+        assert_eq!(ep1.collect_ready_events(2, &mut ev).unwrap(), 0);
+
+        let msg = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, b"nest").unwrap();
+        send_unix_message(
+            &a,
+            None,
+            msg,
+            AdmittedVec::new(HeapClass::SocketPayload),
+            test_cred(60),
+            Some(0),
+        )
+        .expect("send");
+
+        // Outer ep1 sees ep2 become readable!
+        assert_eq!(ep1.collect_ready_events(2, &mut ev).unwrap(), 1);
+        assert_eq!(ev[0].data, 0xAA);
+        assert_ne!(ev[0].events & EPOLLIN, 0);
+
+        // Depth > EPOLL_MAX_DEPTH (5) rejected with ELOOP.
+        let mut chain = [0u64; 7];
+        for slot in &mut chain {
+            *slot = create_epoll_instance().expect("chain ep").id;
+        }
+        // Build chain[0] -> chain[1] -> ... -> chain[5] (5 edges = depth 5 OK)
+        for i in 0..EPOLL_MAX_DEPTH {
+            let parent = get_epoll_instance(chain[i]).unwrap();
+            let child_id = chain[i + 1];
+            epoll_ctl_add(
+                &parent,
+                20 + i as i32,
+                WaitKey::Epoll(child_id),
+                60,
+                EpollTarget::Epoll { epoll_id: child_id },
+                EPOLLIN,
+                i as u64,
+            )
+            .expect("depth within 5");
+        }
+        // 6th edge (chain[5] -> chain[6]) exceeds EPOLL_MAX_DEPTH -> ELOOP!
+        let last_parent = get_epoll_instance(chain[EPOLL_MAX_DEPTH]).unwrap();
+        let extra_child = chain[EPOLL_MAX_DEPTH + 1];
+        assert_eq!(
+            epoll_ctl_add(
+                &last_parent,
+                99,
+                WaitKey::Epoll(extra_child),
+                60,
+                EpollTarget::Epoll {
+                    epoll_id: extra_child
+                },
+                EPOLLIN,
+                99,
+            ),
+            Err(SyscallError::ELOOP)
+        );
+
+        for id in chain {
+            close_epoll_instance(id);
+        }
+        close_epoll_instance(ep1.id);
+        close_epoll_instance(ep2.id);
+        close_unix_socket(a.id);
+        close_unix_socket(b.id);
+    }
+
+    #[test]
+    fn n4_2_epoll_atomic_oneshot_claim_efault_rollback_and_notify_seq() {
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId(0);
+        let (a, b) = create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(70), test_cred(70))
+            .expect("pair");
+        let ep = create_epoll_instance().expect("ep");
+        let key_b = WaitKey::UnixSocket(b.id);
+
+        epoll_ctl_add(
+            &ep,
+            11,
+            key_b,
+            70,
+            EpollTarget::UnixSocket {
+                unix_id: b.id,
+                caller_ns_id: ns,
+            },
+            EPOLLIN | EPOLLET | EPOLLONESHOT,
+            0xBEEF,
+        )
+        .expect("add");
+
+        // Monotonic notify_seq: two sibling waiters snapshot seq independently
+        // without clobbering each other's wakeups.
+        let seq1 = ep.begin_scan();
+        let seq2 = ep.begin_scan();
+        assert_eq!(seq1, seq2);
+
+        let msg = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, b"x").unwrap();
+        send_unix_message(
+            &a,
+            None,
+            msg,
+            AdmittedVec::new(HeapClass::SocketPayload),
+            test_cred(70),
+            Some(0),
+        )
+        .expect("send");
+
+        // Both waiters observe Woken even if a third waiter calls begin_scan()!
+        let _seq3 = ep.begin_scan();
+        assert_eq!(ep.wait_for_events(seq1, Some(1)), net::WaitOutcome::Woken);
+        assert_eq!(ep.wait_for_events(seq2, Some(1)), net::WaitOutcome::Woken);
+
+        // Simulated EFAULT inside commit_fn: claimed ONESHOT+ET must roll back
+        // completely so the very next valid caller still receives the event,
+        // and during commit_fn a racing caller must NOT see a duplicate event!
+        let mut ev = [ReadyEpollEvent::default(); 2];
+        let ep_clone = ep.clone();
+        let res = ep.collect_ready_events_with_commit(2, &mut ev, |ready| {
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].data, 0xBEEF);
+            // Concurrent caller while first caller is inside usercopy sees 0
+            // (atomic claim prevents duplicate ONESHOT delivery!).
+            let mut ev_race = [ReadyEpollEvent::default(); 2];
+            assert_eq!(ep_clone.collect_ready_events(2, &mut ev_race).unwrap(), 0);
+            Err(SyscallError::EFAULT)
+        });
+        assert_eq!(res, Err(SyscallError::EFAULT));
+
+        // After EFAULT rollback, next caller receives the preserved ONESHOT event once.
+        assert_eq!(ep.collect_ready_events(2, &mut ev).unwrap(), 1);
+        assert_eq!(ev[0].data, 0xBEEF);
+        // Now genuinely disabled by ONESHOT:
+        assert_eq!(ep.collect_ready_events(2, &mut ev).unwrap(), 0);
+
+        close_epoll_instance(ep.id);
+        close_unix_socket(a.id);
+        close_unix_socket(b.id);
+    }
+}

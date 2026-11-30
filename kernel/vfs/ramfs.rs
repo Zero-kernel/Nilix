@@ -332,13 +332,19 @@ struct FifoBuffer {
 /// N2.3: Shared FIFO channel owned by a `NodeKind::Fifo` inode and all open
 /// `FifoEnd` handles referencing it.
 pub(crate) struct FifoChannel {
+    key_id: u64,
     inner: spin::Mutex<FifoBuffer>,
     /// Lifetime charge for the ring buffer + `FifoChannel` Arc.
     _heap_charge: HeapCharge,
 }
 
+static NEXT_FIFO_WAIT_KEY_ID: AtomicU64 = AtomicU64::new(1);
+
 impl FifoChannel {
     fn try_new() -> Result<Arc<Self>, FsError> {
+        let key_id = NEXT_FIFO_WAIT_KEY_ID
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
+            .map_err(|_| FsError::NoSpace)?;
         let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let est_buf = string_buffer_charge(FIFO_CAPACITY)?;
         let mut reservation = heap_no_space(try_reserve_heap(
@@ -353,6 +359,7 @@ impl FifoChannel {
         heap_no_space(reservation.resize(checked_charge_add(arc_bytes, actual_buf)?))?;
         let charge = heap_no_space(reservation.commit())?;
         Arc::try_new(Self {
+            key_id,
             inner: spin::Mutex::new(FifoBuffer {
                 buf,
                 read_pos: 0,
@@ -364,6 +371,11 @@ impl FifoChannel {
             _heap_charge: charge,
         })
         .map_err(|_| FsError::NoSpace)
+    }
+
+    #[inline]
+    fn notify_wait_key(&self) {
+        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::Fifo(self.key_id));
     }
 
     fn poll_status_read_inner(&self) -> kernel_core::poll::PollStatus {
@@ -431,12 +443,26 @@ impl Clone for FifoEnd {
 
 impl Drop for FifoEnd {
     fn drop(&mut self) {
-        let mut g = self.channel.inner.lock();
-        if self.is_reader {
-            g.readers = g.readers.saturating_sub(1);
+        let (no_readers, no_writers) = {
+            let mut g = self.channel.inner.lock();
+            if self.is_reader {
+                g.readers = g.readers.saturating_sub(1);
+            }
+            if self.is_writer {
+                g.writers = g.writers.saturating_sub(1);
+            }
+            (
+                self.is_reader && g.readers == 0,
+                self.is_writer && g.writers == 0,
+            )
+        };
+        self.channel.notify_wait_key();
+        let wk = kernel_core::wait_key::WaitKey::Fifo(self.channel.key_id);
+        if no_readers {
+            kernel_core::epoll::detach_watches_for_wait_key_end(wk, false);
         }
-        if self.is_writer {
-            g.writers = g.writers.saturating_sub(1);
+        if no_writers {
+            kernel_core::epoll::detach_watches_for_wait_key_end(wk, true);
         }
     }
 }
@@ -533,6 +559,8 @@ impl FifoEnd {
                 let cap2 = g2.buf.len();
                 g2.read_pos = (g2.read_pos + consumed) % cap2;
                 g2.len -= consumed;
+                drop(g2);
+                self.channel.notify_wait_key();
                 return Ok(n);
             }
             if g.writers == 0 {
@@ -580,6 +608,8 @@ impl FifoEnd {
                 }
                 g.write_pos = (write_pos + n) % cap;
                 g.len += n;
+                drop(g);
+                self.channel.notify_wait_key();
                 return Ok(n);
             }
             drop(g);
@@ -606,6 +636,11 @@ impl FifoEnd {
             let ch = unsafe { &*(ptr as *const FifoChannel) };
             ch.poll_status_rdwr_inner()
         }
+        unsafe fn clone_ch(ptr: *const ()) -> *const () {
+            let borrowed =
+                core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(ptr as *const FifoChannel) });
+            Arc::into_raw(Arc::clone(&borrowed)) as *const ()
+        }
         unsafe fn drop_ch(ptr: *const ()) {
             unsafe {
                 drop(Arc::from_raw(ptr as *const FifoChannel));
@@ -621,9 +656,19 @@ impl FifoEnd {
                 (probe_read, false)
             };
         let probe = unsafe {
-            kernel_core::poll::OwnedPollProbe::from_raw_owned(raw, read_fn, probe_write, drop_ch)
+            kernel_core::poll::OwnedPollProbe::from_raw_owned(
+                raw,
+                read_fn,
+                probe_write,
+                clone_ch,
+                drop_ch,
+            )
         };
-        kernel_core::poll::PollArm::Dyn { probe, write_end }
+        kernel_core::poll::PollArm::Dyn {
+            probe,
+            write_end,
+            wait_key: Some(kernel_core::wait_key::WaitKey::Fifo(self.channel.key_id)),
+        }
     }
 }
 

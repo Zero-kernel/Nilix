@@ -136,9 +136,11 @@ class StructLayout:
         raise SourceDriftError(f"struct {self.name}: no field {field!r}")
 
 
-# `#[repr(C)]` or `#[repr(C, align(N))]` (align optional). Other repr forms are
-# rejected by absence (the struct won't be found with the required repr).
-_REPR_RE = re.compile(r"#\[repr\(C(?:\s*,\s*align\((\d+)\))?\)\]")
+# `#[repr(C)]`, `#[repr(C, align(N))]`, or `#[repr(C, packed)]` / `#[repr(C, packed(N))]`.
+# Other repr forms are rejected by absence.
+_REPR_RE = re.compile(
+    r"#\[repr\(C(?:\s*,\s*(?:align\((\d+)\)|(packed)(?:\((\d+)\))?))?\)\]"
+)
 _FIELD_RE = re.compile(r"^(?:pub(?:\((?:crate|super)\))?\s+)?(\w+)\s*:\s*(.+?)\s*,?$")
 
 
@@ -164,6 +166,7 @@ def parse_repr_c_struct(text, name):
     head = text[:sm.start()]
     preceding = head.splitlines()[-12:]
     explicit_align = None
+    pack_align = None
     saw_repr_c = False
     for line in reversed(preceding):
         s = line.strip()
@@ -172,6 +175,8 @@ def parse_repr_c_struct(text, name):
             saw_repr_c = True
             if rm.group(1):
                 explicit_align = int(rm.group(1))
+            if rm.group(2):
+                pack_align = int(rm.group(3)) if rm.group(3) else 1
             break
         # Stop scanning back once we leave the attribute/doc block.
         if s and not (s.startswith("#[") or s.startswith("///") or
@@ -216,6 +221,8 @@ def parse_repr_c_struct(text, name):
             )
         fname, fty = fm.group(1), fm.group(2)
         fsize, falign = _field_type_layout(fty)
+        if pack_align is not None:
+            falign = min(falign, pack_align)
         off = _align_up(off, falign)
         fields.append((fname, off, fsize))
         off += fsize
@@ -393,6 +400,13 @@ STRUCT_REFS = {
         fields=[("pid", 0, 4), ("uid", 4, 4), ("gid", 8, 4)], size=12,
         c_type="struct ucred", c_include="sys/socket.h",
         c_fields=[("pid", 0), ("uid", 4), ("gid", 8)],
+    ),
+    "EpollEvent": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/eventpoll.h struct epoll_event (x86-64 packed, 12B, N4.2 epoll*)",
+        fields=[("events", 0, 4), ("data", 4, 8)], size=12,
+        c_type="struct epoll_event", c_include="sys/epoll.h",
+        c_fields=[("events", 0), ("data", 4)],
     ),
     "OpenHow": dict(
         # Linux 5.6+ openat2(2). All-u64 fields defeat the in-tree size assert, so
@@ -615,6 +629,7 @@ def emit_c(reference):
     lines.append("#include <poll.h>")
     lines.append("#include <netinet/in.h>")
     lines.append("#include <sys/socket.h>")
+    lines.append("#include <sys/epoll.h>")
     lines.append("#include <sys/un.h>")
     lines.append("#include <dirent.h>")
     lines.append("#include <sys/stat.h>")
