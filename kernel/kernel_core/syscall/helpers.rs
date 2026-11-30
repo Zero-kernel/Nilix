@@ -306,6 +306,20 @@ pub fn run_fileops_cap_id_self_test() {
     let cloned = desc
         .try_clone_box()
         .expect("self-test descriptor clone allocation");
+    assert_eq!(cloned.cap_id(), Some(cid));
+
+    // (3) N4.1: UnixSocketFile MUST override cap_id() and clear it on
+    // try_clone_detached_for_transfer() for SCM_RIGHTS re-binding.
+    let ucid = cap::CapId::from_parts(8, 43);
+    let usock = UnixSocketFile::new(ucid, u64::MAX);
+    let udesc: &dyn FileOps = &usock;
+    assert_eq!(udesc.cap_id(), Some(ucid));
+    let udetached = udesc
+        .try_clone_detached_for_transfer()
+        .expect("self-test unix detached clone");
+    assert_eq!(udetached.cap_id(), None);
+    udetached.set_cap_id(ucid);
+    assert_eq!(udetached.cap_id(), Some(ucid));
     assert!(
         cloned.cap_id() == Some(cid),
         "U.S3-A2/A3: a dup/fork copy must reference the SAME CapId; the \
@@ -1476,6 +1490,9 @@ pub struct VfsExtendedCallbacks {
     ) -> Result<PreparedVfsOpen, SyscallError>,
     pub stat_at: fn(i32, &str, bool, bool) -> Result<(VfsStat, u64), SyscallError>,
     pub create_at: fn(i32, &str, u32) -> Result<(), SyscallError>,
+    pub create_socket_at: fn(i32, &str, u32) -> Result<VfsStat, SyscallError>,
+    pub unlink_if_ino_at: fn(i32, &str, u64) -> Result<(), SyscallError>,
+    pub resolve_socket_at: fn(i32, &str) -> Result<VfsStat, SyscallError>,
     pub unlink_at: fn(i32, &str, Option<bool>) -> Result<(), SyscallError>,
     pub rename_at: fn(i32, &str, i32, &str, bool) -> Result<(), SyscallError>,
     pub symlink_at: fn(&str, i32, &str) -> Result<(), SyscallError>,

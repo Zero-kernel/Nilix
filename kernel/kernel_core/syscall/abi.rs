@@ -266,9 +266,17 @@ pub(super) const SOCK_NONBLOCK: u32 = 0o4000; // O_NONBLOCK
 pub(super) const SOCK_CLOEXEC: u32 = 0o2000000; // O_CLOEXEC
 
 /// sendto/recvfrom/sendmsg/recvmsg flags we support
+pub(super) const MSG_PEEK: u32 = 0x02;
+pub(super) const MSG_CTRUNC: u32 = 0x08;
 pub(super) const MSG_TRUNC: u32 = 0x20;
 pub(super) const MSG_DONTWAIT: u32 = 0x40;
+pub(super) const MSG_EOR: u32 = 0x80;
 pub(super) const MSG_NOSIGNAL: u32 = 0x4000;
+pub(super) const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
+
+/// Control message types (`SOL_SOCKET` ancillary data, Linux x86_64 ABI)
+pub(super) const SCM_RIGHTS: i32 = 1;
+pub(super) const SCM_CREDENTIALS: i32 = 2;
 
 /// Socket option levels (Linux x86_64 ABI)
 pub(super) const IPPROTO_IP: i32 = 0;
@@ -282,8 +290,11 @@ pub(super) const SO_ERROR: i32 = 4;
 pub(super) const SO_SNDBUF: i32 = 7;
 pub(super) const SO_RCVBUF: i32 = 8;
 pub(super) const SO_KEEPALIVE: i32 = 9;
+pub(super) const SO_PASSCRED: i32 = 16;
+pub(super) const SO_PEERCRED: i32 = 17;
 pub(super) const SO_RCVTIMEO: i32 = 20;
 pub(super) const SO_SNDTIMEO: i32 = 21;
+pub(super) const SO_ACCEPTCONN: i32 = 30;
 
 /// IPPROTO_TCP option names (Linux x86_64 ABI)
 pub(super) const TCP_NODELAY: i32 = 1;
@@ -388,23 +399,96 @@ pub fn run_linux_wire_abi_self_test() {
     assert_eq!(LINUX_DIRENT64_NAME_OFFSET, 19);
 }
 
-/// AF_INET constant (IPv4)
+/// struct sockaddr_un (Linux x86_64 ABI, 110 bytes, N4.1)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SockAddrUn {
+    pub(super) sun_family: u16,
+    pub(super) sun_path: [u8; 108],
+}
+
+const _: [(); 110] = [(); core::mem::size_of::<SockAddrUn>()];
+const _: [(); 2] = [(); core::mem::align_of::<SockAddrUn>()];
+const _: [(); 0] = [(); core::mem::offset_of!(SockAddrUn, sun_family)];
+const _: [(); 2] = [(); core::mem::offset_of!(SockAddrUn, sun_path)];
+
+/// struct cmsghdr (Linux x86_64 ABI, 16 bytes, N4.1)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CMsgHdr {
+    pub(super) cmsg_len: usize,
+    pub(super) cmsg_level: i32,
+    pub(super) cmsg_type: i32,
+}
+
+const _: [(); 16] = [(); core::mem::size_of::<CMsgHdr>()];
+const _: [(); 8] = [(); core::mem::align_of::<CMsgHdr>()];
+const _: [(); 0] = [(); core::mem::offset_of!(CMsgHdr, cmsg_len)];
+const _: [(); 8] = [(); core::mem::offset_of!(CMsgHdr, cmsg_level)];
+const _: [(); 12] = [(); core::mem::offset_of!(CMsgHdr, cmsg_type)];
+
+/// struct ucred (Linux x86_64 ABI, 12 bytes, N4.1 `SO_PEERCRED`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct UCred {
+    pub(super) pid: i32,
+    pub(super) uid: u32,
+    pub(super) gid: u32,
+}
+
+const _: [(); 12] = [(); core::mem::size_of::<UCred>()];
+const _: [(); 4] = [(); core::mem::align_of::<UCred>()];
+const _: [(); 0] = [(); core::mem::offset_of!(UCred, pid)];
+const _: [(); 4] = [(); core::mem::offset_of!(UCred, uid)];
+const _: [(); 8] = [(); core::mem::offset_of!(UCred, gid)];
+
+/// AF_UNSPEC / AF_UNIX / AF_INET constants (Linux x86_64 ABI)
+pub(super) const AF_UNSPEC: u32 = 0;
+pub(super) const AF_UNIX: u32 = 1;
 pub(super) const AF_INET: u32 = 2;
 
 /// Socket file descriptor wrapper for fd_table.
 ///
-/// Stores the CapId and socket_id together for efficient lookup.
-#[derive(Clone)]
+/// Stores the CapId (interior-mutable for detached `SCM_RIGHTS` re-binding)
+/// and socket_id together in 16 bytes (inline inside `FileDescriptor` SBO).
 pub(crate) struct SocketFile {
-    /// Capability ID referencing this socket in cap_table
-    pub(super) cap_id: cap::CapId,
+    /// Capability ID referencing this socket in cap_table (0 = detached in-flight)
+    cap_id: core::sync::atomic::AtomicU64,
     /// Socket ID in socket_table()
     pub(super) socket_id: u64,
 }
 
+const _: () = assert!(core::mem::size_of::<SocketFile>() == 16);
+
+impl Clone for SocketFile {
+    fn clone(&self) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(
+                self.cap_id.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            socket_id: self.socket_id,
+        }
+    }
+}
+
 impl SocketFile {
     pub(super) fn new(cap_id: cap::CapId, socket_id: u64) -> Self {
-        Self { cap_id, socket_id }
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            socket_id,
+        }
+    }
+
+    pub(super) fn new_detached(socket_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
+            socket_id,
+        }
+    }
+
+    #[inline]
+    pub(super) fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(core::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -469,12 +553,31 @@ impl crate::process::FileOps for SocketFile {
         Ok(prepared.finalize(self.clone()))
     }
 
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        let socket = net::socket_table().get(self.socket_id);
+        if let Some(socket) = socket.as_ref() {
+            socket.increment_refcount();
+        }
+        Ok(prepared.finalize(SocketFile::new_detached(self.socket_id)))
+    }
+
     /// U.S3-B FIX: expose this fd's CapId so the generic `remove_fd` /
     /// dup / exec-cloexec / exit paths can decrement its refcount without
-    /// downcasting to the concrete `SocketFile` type. `Some` because a socket fd
-    /// always carries a live cap allocated at `sys_socket` / `sys_accept`.
+    /// downcasting to the concrete `SocketFile` type. Returns `None` only when
+    /// detached in-flight before `set_cap_id` binds the receiver's capability.
     fn cap_id(&self) -> Option<cap::CapId> {
-        Some(self.cap_id)
+        let raw = self.cap_id.load(core::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        let _ = self.cap_id.compare_exchange(
+            0,
+            id.raw(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        );
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -497,7 +600,7 @@ impl crate::process::FileOps for SocketFile {
     // tick, and SocketState::poll_readiness would be dead code.
     fn poll_arm(&self) -> crate::poll::PollArm {
         crate::poll::PollArm::Socket {
-            cap_id: self.cap_id,
+            cap_id: self.cap_id_val(),
             socket_id: self.socket_id,
         }
     }
@@ -548,6 +651,150 @@ impl Drop for SocketFile {
         if let Some(sock) = net::socket_table().get(self.socket_id) {
             if sock.decrement_refcount() == 0 {
                 net::socket_table().close(self.socket_id);
+            }
+        }
+    }
+}
+
+/// N4.1: `AF_UNIX` socket file descriptor wrapper for `fd_table`.
+///
+/// 16 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
+pub(crate) struct UnixSocketFile {
+    cap_id: core::sync::atomic::AtomicU64,
+    pub(super) unix_id: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<UnixSocketFile>() == 16);
+
+impl Clone for UnixSocketFile {
+    fn clone(&self) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(
+                self.cap_id.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            unix_id: self.unix_id,
+        }
+    }
+}
+
+impl UnixSocketFile {
+    pub(super) fn new(cap_id: cap::CapId, unix_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            unix_id,
+        }
+    }
+
+    pub(super) fn new_detached(unix_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
+            unix_id,
+        }
+    }
+
+    #[inline]
+    pub(super) fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl crate::process::FileOps for UnixSocketFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let sock = crate::unix_socket::get_unix_socket(self.unix_id).ok_or(SyscallError::EBADF)?;
+        Ok(2 | sock.file_status_flags()) // O_RDWR | mutable flags
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let flags = crate::process::mutable_file_status_bits(flags)?;
+        let sock = crate::unix_socket::get_unix_socket(self.unix_id).ok_or(SyscallError::EBADF)?;
+        sock.set_file_status_flags(flags);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(sock) = crate::unix_socket::get_unix_socket(self.unix_id) {
+            sock.increment_refcount();
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(sock) = crate::unix_socket::get_unix_socket(self.unix_id) {
+            sock.increment_refcount();
+        }
+        Ok(prepared.finalize(UnixSocketFile::new_detached(self.unix_id)))
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        let raw = self.cap_id.load(core::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        let _ = self.cap_id.compare_exchange(
+            0,
+            id.raw(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "UnixSocketFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        crate::poll::PollArm::UnixSocket {
+            cap_id: self.cap_id_val(),
+            unix_id: self.unix_id,
+        }
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.unix_id,
+            nlink: 1,
+            mode: S_IFSOCK | 0o666,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+}
+
+impl Drop for UnixSocketFile {
+    fn drop(&mut self) {
+        if let Some(sock) = crate::unix_socket::get_unix_socket(self.unix_id) {
+            if sock.decrement_refcount() == 0 {
+                crate::unix_socket::close_unix_socket(self.unix_id);
             }
         }
     }

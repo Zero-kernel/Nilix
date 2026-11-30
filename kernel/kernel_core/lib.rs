@@ -98,6 +98,7 @@ pub mod steal_hint;
 pub mod syscall;
 pub mod time;
 pub mod tty;
+pub mod unix_socket;
 pub mod user_namespace;
 pub mod user_stack;
 pub mod usercopy;
