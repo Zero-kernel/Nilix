@@ -1979,6 +1979,12 @@ fn send_signal_inner(
         }
     } // Release process lock before calling scheduler functions
 
+    // N4.3: Wake any signalfd watching `signal` strictly outside Process lock
+    // (single Acquire load fast-path when no signalfd exists).
+    if crate::event_fd::has_active_signalfds() {
+        crate::event_fd::notify_signalfds_for_signal(signal);
+    }
+
     if let Some(group) = retarget_group {
         if process::retarget_shared_signals(pid, &group) {
             // C3 repair 3 audit fix (F3): retarget_shared_signals already

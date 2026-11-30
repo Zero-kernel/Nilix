@@ -95,6 +95,8 @@ TYPE_TABLE = {
     "i32": (4, 4), "u32": (4, 4),
     "i64": (8, 8), "u64": (8, 8),
     "isize": (8, 8), "usize": (8, 8),
+    # Verified nested UAPI struct (kernel/kernel_core/syscall/abi.rs TimeSpec, 16B align 8).
+    "TimeSpec": (16, 8),
 }
 
 _PTR_RE = re.compile(r"^\*\s*(?:const|mut)\s+\w+$")
@@ -408,6 +410,37 @@ STRUCT_REFS = {
         c_type="struct epoll_event", c_include="sys/epoll.h",
         c_fields=[("events", 0), ("data", 4)],
     ),
+    "ItimerSpec": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/time.h struct itimerspec (x86-64, 32B, N4.3 timerfd_*)",
+        fields=[("it_interval", 0, 16), ("it_value", 16, 16)], size=32,
+        c_type="struct itimerspec", c_include="time.h",
+        c_fields=[("it_interval", 0), ("it_value", 16)],
+    ),
+    "SignalfdSiginfo": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/signalfd.h struct signalfd_siginfo (x86-64, 128B, N4.3 signalfd*)",
+        fields=[
+            ("ssi_signo", 0, 4), ("ssi_errno", 4, 4), ("ssi_code", 8, 4),
+            ("ssi_pid", 12, 4), ("ssi_uid", 16, 4), ("ssi_fd", 20, 4),
+            ("ssi_tid", 24, 4), ("ssi_band", 28, 4), ("ssi_overrun", 32, 4),
+            ("ssi_trapno", 36, 4), ("ssi_status", 40, 4), ("ssi_int", 44, 4),
+            ("ssi_ptr", 48, 8), ("ssi_utime", 56, 8), ("ssi_stime", 64, 8),
+            ("ssi_addr", 72, 8), ("ssi_addr_lsb", 80, 2), ("__pad2", 82, 2),
+            ("ssi_syscall", 84, 4), ("ssi_call_addr", 88, 8), ("ssi_arch", 96, 4),
+            ("__pad", 100, 28),
+        ],
+        size=128,
+        c_type="struct signalfd_siginfo", c_include="sys/signalfd.h",
+        c_fields=[
+            ("ssi_signo", 0), ("ssi_errno", 4), ("ssi_code", 8),
+            ("ssi_pid", 12), ("ssi_uid", 16), ("ssi_fd", 20),
+            ("ssi_tid", 24), ("ssi_band", 28), ("ssi_overrun", 32),
+            ("ssi_trapno", 36), ("ssi_status", 40), ("ssi_int", 44),
+            ("ssi_ptr", 48), ("ssi_utime", 56), ("ssi_stime", 64),
+            ("ssi_addr", 72), ("ssi_addr_lsb", 80),
+        ],
+    ),
     "OpenHow": dict(
         # Linux 5.6+ openat2(2). All-u64 fields defeat the in-tree size assert, so
         # a field REORDER is silent without an offset check -- exactly the drift
@@ -630,6 +663,7 @@ def emit_c(reference):
     lines.append("#include <netinet/in.h>")
     lines.append("#include <sys/socket.h>")
     lines.append("#include <sys/epoll.h>")
+    lines.append("#include <sys/signalfd.h>")
     lines.append("#include <sys/un.h>")
     lines.append("#include <dirent.h>")
     lines.append("#include <sys/stat.h>")

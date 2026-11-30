@@ -427,6 +427,15 @@ pub enum CapObject {
     /// N4.2: epoll instance identity (plain data, NO Arc).
     Epoll(u64),
 
+    /// N4.3: eventfd instance identity (plain data, NO Arc).
+    EventFd(u64),
+
+    /// N4.3: timerfd instance identity (plain data, NO Arc).
+    TimerFd(u64),
+
+    /// N4.3: signalfd instance identity (plain data, NO Arc).
+    SignalFd(u64),
+
     /// Anonymous pipe end (U.S2-SLICE-3: plain data, NO Arc — see [`Pipe`]).
     Pipe(Pipe),
 
@@ -469,6 +478,9 @@ impl CapObject {
             CapObject::Socket(_)
                 | CapObject::UnixSocket(_)
                 | CapObject::Epoll(_)
+                | CapObject::EventFd(_)
+                | CapObject::TimerFd(_)
+                | CapObject::SignalFd(_)
                 | CapObject::Pipe(_)
                 | CapObject::RegularFile(_)
         )
@@ -485,6 +497,9 @@ impl fmt::Debug for CapObject {
                 write!(f, "UnixSocket(id={}, ns={})", s.socket_id, s.net_ns_id)
             }
             CapObject::Epoll(id) => write!(f, "Epoll(id={})", id),
+            CapObject::EventFd(id) => write!(f, "EventFd(id={})", id),
+            CapObject::TimerFd(id) => write!(f, "TimerFd(id={})", id),
+            CapObject::SignalFd(id) => write!(f, "SignalFd(id={})", id),
             CapObject::Pipe(p) => write!(f, "Pipe(id={}, {:?})", p.pipe_id, p.end_type),
             CapObject::RegularFile(rf) => {
                 write!(f, "RegularFile(ino={}, fs={})", rf.inode_id, rf.fs_id)

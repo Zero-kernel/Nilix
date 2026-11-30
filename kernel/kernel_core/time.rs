@@ -166,11 +166,15 @@ pub fn on_timer_tick() {
     let next_exp = NEXT_TIMER_EXPIRY_NS.load(Ordering::Acquire);
     if next_exp != u64::MAX {
         let now_mono = cached_mono.unwrap_or_else(monotonic_ns);
+        cached_mono = Some(now_mono);
         if now_mono >= next_exp {
             PROCESS_TIMER_DEFERRED.store(true, Ordering::Release);
             crate::request_resched_from_irq();
         }
     }
+
+    // N4.3: Lock-free single-load check for armed `timerfd` deadlines.
+    crate::event_fd::check_timerfd_tick_irq(cached_mono);
 
     // R53-3 FIX: Drive TCP timers at two frequencies:
     // - Fast timer (200ms): Data/FIN retransmission checks

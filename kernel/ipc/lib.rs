@@ -552,6 +552,68 @@ fn fd_read_callback(
         return Ok(count);
     }
 
+    // N4.3: eventfd / timerfd / signalfd read paths (cap-verified under Process
+    // lock, then dropped before blocking I/O and transactional copyout).
+    if let Some(efd_file) = fd_obj
+        .as_any()
+        .downcast_ref::<kernel_core::syscall::EventFdFile>()
+    {
+        let efd_id = efd_file.eventfd_id;
+        let entry = proc
+            .capability_lookup(efd_file.cap_id_val())
+            .map_err(|_| SyscallError::EBADF)?;
+        if !entry.rights.contains(cap::CapRights::READ) {
+            return Err(SyscallError::EACCES);
+        }
+        if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_id) {
+            return Err(SyscallError::EBADF);
+        }
+        drop(fd_obj);
+        drop(proc);
+        let efd = kernel_core::event_fd::get_eventfd(efd_id).ok_or(SyscallError::EBADF)?;
+        return efd.read_with_commit(buf.len(), copyout);
+    }
+
+    if let Some(tfd_file) = fd_obj
+        .as_any()
+        .downcast_ref::<kernel_core::syscall::TimerFdFile>()
+    {
+        let tfd_id = tfd_file.timerfd_id;
+        let entry = proc
+            .capability_lookup(tfd_file.cap_id_val())
+            .map_err(|_| SyscallError::EBADF)?;
+        if !entry.rights.contains(cap::CapRights::READ) {
+            return Err(SyscallError::EACCES);
+        }
+        if !matches!(entry.object, cap::CapObject::TimerFd(id) if id == tfd_id) {
+            return Err(SyscallError::EBADF);
+        }
+        drop(fd_obj);
+        drop(proc);
+        let tfd = kernel_core::event_fd::get_timerfd(tfd_id).ok_or(SyscallError::EBADF)?;
+        return tfd.read_with_commit(buf.len(), copyout);
+    }
+
+    if let Some(sfd_file) = fd_obj
+        .as_any()
+        .downcast_ref::<kernel_core::syscall::SignalFdFile>()
+    {
+        let sfd_id = sfd_file.signalfd_id;
+        let entry = proc
+            .capability_lookup(sfd_file.cap_id_val())
+            .map_err(|_| SyscallError::EBADF)?;
+        if !entry.rights.contains(cap::CapRights::READ) {
+            return Err(SyscallError::EACCES);
+        }
+        if !matches!(entry.object, cap::CapObject::SignalFd(id) if id == sfd_id) {
+            return Err(SyscallError::EBADF);
+        }
+        drop(fd_obj);
+        drop(proc);
+        let sfd = kernel_core::event_fd::get_signalfd(sfd_id).ok_or(SyscallError::EBADF)?;
+        return sfd.read_with_commit(buf.len(), copyout);
+    }
+
     Err(SyscallError::EBADF)
 }
 
@@ -596,6 +658,34 @@ fn fd_write_callback(
             return Err(SyscallError::EISDIR);
         }
         return file_clone.write(buf).map_err(fs_error_to_syscall);
+    }
+
+    // N4.3: eventfd write (cap-verified under Process lock, then unlocked).
+    if let Some(efd_file) = fd_obj
+        .as_any()
+        .downcast_ref::<kernel_core::syscall::EventFdFile>()
+    {
+        let efd_id = efd_file.eventfd_id;
+        let entry = proc
+            .capability_lookup(efd_file.cap_id_val())
+            .map_err(|_| SyscallError::EBADF)?;
+        if !entry.rights.contains(cap::CapRights::WRITE) {
+            return Err(SyscallError::EACCES);
+        }
+        if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_id) {
+            return Err(SyscallError::EBADF);
+        }
+        drop(fd_obj);
+        drop(proc);
+        let efd = kernel_core::event_fd::get_eventfd(efd_id).ok_or(SyscallError::EBADF)?;
+        return efd.write(buf);
+    }
+
+    // Linux: write(2) on timerfd or signalfd returns EINVAL.
+    if fd_obj.as_any().is::<kernel_core::syscall::TimerFdFile>()
+        || fd_obj.as_any().is::<kernel_core::syscall::SignalFdFile>()
+    {
+        return Err(SyscallError::EINVAL);
     }
 
     Err(SyscallError::EBADF)

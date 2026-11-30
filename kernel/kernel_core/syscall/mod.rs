@@ -56,6 +56,7 @@ const MAX_ARG_COUNT: usize = 1024;
 mod abi;
 mod cgroups;
 mod epoll;
+mod event_fd;
 mod exec;
 mod fs;
 mod futex;
@@ -77,6 +78,8 @@ use abi::*;
 use cgroups::*;
 #[allow(unused_imports)]
 use epoll::*;
+#[allow(unused_imports)]
+use event_fd::*;
 #[allow(unused_imports)]
 use exec::*;
 #[allow(unused_imports)]
@@ -106,7 +109,10 @@ use time::*;
 #[allow(unused_imports)]
 use unix_sock::*;
 
-pub use abi::{run_linux_wire_abi_self_test, LINUX_DIRENT64_NAME_OFFSET};
+pub use abi::{
+    run_linux_wire_abi_self_test, EventFdFile, SignalFdFile, TimerFdFile,
+    LINUX_DIRENT64_NAME_OFFSET,
+};
 pub(crate) use abi::{SocketFile, UnixSocketFile};
 pub use cgroups::CgroupStatsBuf;
 pub use exec::run_exec_disambiguation_self_test;
@@ -1129,6 +1135,18 @@ pub fn syscall_dispatcher(
                 arg4 as *const u64,
                 arg5 as usize,
             ),
+            // N4.3: eventfd*, timerfd_*, signalfd* (Linux x86_64 ABI)
+            Sc::Eventfd => sys_eventfd(arg0 as u32),
+            Sc::Eventfd2 => sys_eventfd2(arg0 as u32, arg1 as u32),
+            Sc::TimerfdCreate => sys_timerfd_create(arg0 as i32, arg1 as u32),
+            Sc::TimerfdSettime => {
+                sys_timerfd_settime(arg0 as i32, arg1 as u32, arg2 as *const u8, arg3 as *mut u8)
+            }
+            Sc::TimerfdGettime => sys_timerfd_gettime(arg0 as i32, arg1 as *mut u8),
+            Sc::Signalfd => sys_signalfd(arg0 as i32, arg1 as *const u8, arg2 as usize),
+            Sc::Signalfd4 => {
+                sys_signalfd4(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3 as u32)
+            }
 
             // Memory management
             Sc::Mremap => sys_mremap(

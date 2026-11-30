@@ -73,6 +73,7 @@ pub mod exception_table;
 // resolving unchanged.
 pub use mm::fallible_map;
 pub mod epoll;
+pub mod event_fd;
 pub mod fork;
 pub mod fpu;
 pub mod fs_context;

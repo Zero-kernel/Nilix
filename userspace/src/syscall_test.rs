@@ -423,6 +423,8 @@ pub extern "C" fn _start() -> ! {
     test_n4_1_af_unix_socketpair_and_scm_rights(&mut results);
     // N4.2: Unified wait-key, epoll* (LT/ET/ONESHOT/RDHUP/EXCLUSIVE/nested), and event-driven poll/select.
     test_n4_2_waitkey_epoll_and_event_driven_poll(&mut results);
+    // N4.3: eventfd/eventfd2, timerfd_*, and signalfd/signalfd4 wired into WaitKey + epoll/poll.
+    test_n4_3_eventfd_timerfd_and_signalfd(&mut results);
 
     // Print summary
     println("");
@@ -18246,5 +18248,438 @@ fn test_n4_2_waitkey_epoll_and_event_driven_poll(results: &mut TestResult) {
 
     results.pass(
         "N4.2 unified wait-key, epoll* (LT/ET/ONESHOT/RDHUP/EXCLUSIVE/nested), and event-driven poll/select",
+    );
+}
+
+// ============================================================================
+// N4.3: eventfd / timerfd / signalfd + WaitKey + epoll/poll
+// ============================================================================
+
+const N43_SYS_SIGNALFD: u64 = 282;
+const N43_SYS_TIMERFD_CREATE: u64 = 283;
+const N43_SYS_EVENTFD: u64 = 284;
+const N43_SYS_TIMERFD_SETTIME: u64 = 286;
+const N43_SYS_TIMERFD_GETTIME: u64 = 287;
+const N43_SYS_SIGNALFD4: u64 = 289;
+const N43_SYS_EVENTFD2: u64 = 290;
+const N43_SYS_RT_SIGPROCMASK: u64 = 14;
+const N43_SYS_GETPID: u64 = 39;
+const N43_SYS_KILL: u64 = 62;
+
+const N43_EFD_SEMAPHORE: u64 = 1;
+const N43_NONBLOCK: u64 = 0o4000;
+const N43_CLOEXEC: u64 = 0o200_0000;
+const N43_CLOCK_MONOTONIC: u64 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct N43Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct N43Itimerspec {
+    it_interval: N43Timespec,
+    it_value: N43Timespec,
+}
+
+fn test_n4_3_eventfd_timerfd_and_signalfd(results: &mut TestResult) {
+    // 1. eventfd & eventfd2 (normal, semaphore, flags, fcntl O_NONBLOCK, epoll wakeup).
+    let r_bad_efd = unsafe { syscall2(N43_SYS_EVENTFD2, 0, 0x10) };
+    if r_bad_efd != (-22i64) as u64 {
+        results.fail("n4_3: eventfd2 invalid flags did not return EINVAL");
+        return;
+    }
+
+    let efd_sem = unsafe {
+        syscall2(
+            N43_SYS_EVENTFD2,
+            2,
+            N43_EFD_SEMAPHORE | N43_NONBLOCK | N43_CLOEXEC,
+        )
+    };
+    if (efd_sem as i64) < 0 {
+        results.fail("n4_3: eventfd2(SEMAPHORE|NONBLOCK|CLOEXEC) failed");
+        return;
+    }
+    let clo = unsafe { syscall3(N41_SYS_FCNTL, efd_sem, 1, 0) }; // F_GETFD
+    let fl = unsafe { syscall3(N41_SYS_FCNTL, efd_sem, 3, 0) }; // F_GETFL
+    if (clo & 1) == 0 || (fl & N43_NONBLOCK) == 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, efd_sem) };
+        results.fail("n4_3: eventfd2 CLOEXEC/NONBLOCK flags not reflected by fcntl");
+        return;
+    }
+
+    let mut val_bytes = [0u8; 8];
+    let r_short = unsafe { syscall3(N27_SYS_READ, efd_sem, val_bytes.as_mut_ptr() as u64, 4) };
+    let max_u64 = u64::MAX.to_ne_bytes();
+    let w_max = unsafe { syscall3(N27_SYS_WRITE, efd_sem, max_u64.as_ptr() as u64, 8) };
+    if r_short != (-22i64) as u64 || w_max != (-22i64) as u64 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, efd_sem) };
+        results.fail("n4_3: eventfd short read or u64::MAX write did not return EINVAL");
+        return;
+    }
+
+    // Semaphore reads: 2 -> 1 -> 0 -> EAGAIN
+    for _ in 0..2 {
+        let nr = unsafe { syscall3(N27_SYS_READ, efd_sem, val_bytes.as_mut_ptr() as u64, 8) };
+        if nr != 8 || u64::from_ne_bytes(val_bytes) != 1 {
+            let _ = unsafe { syscall1(N27_SYS_CLOSE, efd_sem) };
+            results.fail("n4_3: eventfd semaphore read did not return 1");
+            return;
+        }
+    }
+    let r_again = unsafe { syscall3(N27_SYS_READ, efd_sem, val_bytes.as_mut_ptr() as u64, 8) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, efd_sem) };
+    if r_again != (-11i64) as u64 {
+        results.fail("n4_3: empty nonblock eventfd did not return EAGAIN");
+        return;
+    }
+
+    // Normal eventfd + epoll_wait wakeup from child process.
+    let efd = unsafe { syscall1(N43_SYS_EVENTFD, 0) };
+    let ep = unsafe { syscall1(N42_SYS_EPOLL_CREATE1, N43_CLOEXEC) };
+    if (efd as i64) < 0 || (ep as i64) < 0 {
+        results.fail("n4_3: eventfd or epoll_create1 failed");
+        return;
+    }
+    let ev_efd = N42EpollEvent {
+        events: N42_EPOLLIN,
+        data: 0xE431,
+    };
+    if unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep,
+            N42_EPOLL_CTL_ADD,
+            efd,
+            &ev_efd as *const N42EpollEvent as u64,
+        )
+    } != 0
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, efd) };
+        results.fail("n4_3: epoll_ctl(ADD, eventfd) failed");
+        return;
+    }
+
+    let child_efd = unsafe { syscall0(N27_SYS_FORK) };
+    if (child_efd as i64) < 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, efd) };
+        results.fail("n4_3: fork for eventfd failed");
+        return;
+    }
+    if child_efd == 0 {
+        let mut t = 0u32;
+        while t < 3 {
+            let _ = unsafe { syscall0(24) };
+            t += 1;
+        }
+        let add3 = 3u64.to_ne_bytes();
+        let add5 = 5u64.to_ne_bytes();
+        let _ = unsafe { syscall3(N27_SYS_WRITE, efd, add3.as_ptr() as u64, 8) };
+        let _ = unsafe { syscall3(N27_SYS_WRITE, efd, add5.as_ptr() as u64, 8) };
+        let _ = unsafe { syscall1(60, 0) };
+        loop {}
+    }
+    let mut out = [N42EpollEvent::default(); 4];
+    let n_ep_efd = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 5000) };
+    let mut cstatus: i32 = -1;
+    let _ = unsafe {
+        syscall4(
+            N25_SYS_WAIT4,
+            child_efd,
+            &mut cstatus as *mut i32 as u64,
+            0,
+            0,
+        )
+    };
+    let nr_efd = unsafe { syscall3(N27_SYS_READ, efd, val_bytes.as_mut_ptr() as u64, 8) };
+    let total_efd = u64::from_ne_bytes(val_bytes);
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, efd) };
+    if n_ep_efd != 1 || out[0].data != 0xE431 || nr_efd != 8 || total_efd != 8 || cstatus != 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_3: eventfd epoll wakeup or counter sum != 8");
+        return;
+    }
+
+    // 2. timerfd_create / timerfd_settime / timerfd_gettime + epoll_wait wakeup.
+    let bad_tfd = unsafe { syscall2(N43_SYS_TIMERFD_CREATE, 99, 0) };
+    if bad_tfd != (-22i64) as u64 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_3: timerfd_create invalid clock did not return EINVAL");
+        return;
+    }
+    let tfd = unsafe {
+        syscall2(
+            N43_SYS_TIMERFD_CREATE,
+            N43_CLOCK_MONOTONIC,
+            N43_NONBLOCK | N43_CLOEXEC,
+        )
+    };
+    if (tfd as i64) < 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_3: timerfd_create failed");
+        return;
+    }
+    // write() on timerfd must return EINVAL.
+    let w_tfd = unsafe { syscall3(N27_SYS_WRITE, tfd, val_bytes.as_ptr() as u64, 8) };
+    if w_tfd != (-22i64) as u64 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, tfd) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_3: write(timerfd) did not return EINVAL");
+        return;
+    }
+    let ev_tfd = N42EpollEvent {
+        events: N42_EPOLLIN,
+        data: 0xE432,
+    };
+    if unsafe {
+        syscall4(
+            N42_SYS_EPOLL_CTL,
+            ep,
+            N42_EPOLL_CTL_ADD,
+            tfd,
+            &ev_tfd as *const N42EpollEvent as u64,
+        )
+    } != 0
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, tfd) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_3: epoll_ctl(ADD, timerfd) failed");
+        return;
+    }
+    // Arm 15ms periodic timer.
+    let arm = N43Itimerspec {
+        it_interval: N43Timespec {
+            tv_sec: 0,
+            tv_nsec: 15_000_000,
+        },
+        it_value: N43Timespec {
+            tv_sec: 0,
+            tv_nsec: 15_000_000,
+        },
+    };
+    let mut old_its = N43Itimerspec::default();
+    if unsafe {
+        syscall4(
+            N43_SYS_TIMERFD_SETTIME,
+            tfd,
+            0,
+            &arm as *const N43Itimerspec as u64,
+            &mut old_its as *mut N43Itimerspec as u64,
+        )
+    } != 0
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, tfd) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_3: timerfd_settime arm failed");
+        return;
+    }
+    let mut cur_its = N43Itimerspec::default();
+    if unsafe {
+        syscall2(
+            N43_SYS_TIMERFD_GETTIME,
+            tfd,
+            &mut cur_its as *mut N43Itimerspec as u64,
+        )
+    } != 0
+        || cur_its.it_interval.tv_nsec != 15_000_000
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, tfd) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_3: timerfd_gettime interval mismatch");
+        return;
+    }
+    let n_ep_tfd = unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep, out.as_mut_ptr() as u64, 4, 5000) };
+    let nr_tfd = unsafe { syscall3(N27_SYS_READ, tfd, val_bytes.as_mut_ptr() as u64, 8) };
+    let exp_cnt = u64::from_ne_bytes(val_bytes);
+    // Disarm timer and verify old_value carries previous 15ms interval.
+    let disarm = N43Itimerspec::default();
+    let r_disarm = unsafe {
+        syscall4(
+            N43_SYS_TIMERFD_SETTIME,
+            tfd,
+            0,
+            &disarm as *const N43Itimerspec as u64,
+            &mut old_its as *mut N43Itimerspec as u64,
+        )
+    };
+    let r_tfd_again = unsafe { syscall3(N27_SYS_READ, tfd, val_bytes.as_mut_ptr() as u64, 8) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, tfd) };
+    if n_ep_tfd != 1
+        || out[0].data != 0xE432
+        || nr_tfd != 8
+        || exp_cnt < 1
+        || r_disarm != 0
+        || old_its.it_interval.tv_nsec != 15_000_000
+        || r_tfd_again != (-11i64) as u64
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_3: timerfd epoll wakeup, expiry count, or disarm failed");
+        return;
+    }
+
+    // 3. signalfd / signalfd4 + epoll_wait + poll + mask update + 128B siginfo.
+    // Run inside a non-PID-1 child because R188-U02-2 forbids same-namespace
+    // children from sending signals to PID 1 (init).
+    let sig_worker = unsafe { syscall0(N27_SYS_FORK) };
+    if (sig_worker as i64) < 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        results.fail("n4_3: fork for signalfd worker failed");
+        return;
+    }
+    if sig_worker == 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+        const SIGUSR1_BIT: u64 = 1u64 << (10 - 1);
+        const SIGUSR2_BIT: u64 = 1u64 << (12 - 1);
+        let block_both = SIGUSR1_BIT | SIGUSR2_BIT;
+        let mut saved_mask: u64 = 0;
+        if unsafe {
+            syscall4(
+                N43_SYS_RT_SIGPROCMASK,
+                0, // SIG_BLOCK
+                &block_both as *const u64 as u64,
+                &mut saved_mask as *mut u64 as u64,
+                8,
+            )
+        } != 0
+        {
+            let _ = unsafe { syscall1(60, 1) };
+            loop {}
+        }
+
+        let mask1 = SIGUSR1_BIT;
+        let sfd = unsafe {
+            syscall4(
+                N43_SYS_SIGNALFD4,
+                (-1i64) as u64,
+                &mask1 as *const u64 as u64,
+                8,
+                N43_NONBLOCK | N43_CLOEXEC,
+            )
+        };
+        let ep_s = unsafe { syscall1(N42_SYS_EPOLL_CREATE1, N43_CLOEXEC) };
+        if (sfd as i64) < 0 || (ep_s as i64) < 0 {
+            let _ = unsafe { syscall1(60, 2) };
+            loop {}
+        }
+        let mut sinfo = [0u8; 128];
+        let w_sfd = unsafe { syscall3(N27_SYS_WRITE, sfd, sinfo.as_ptr() as u64, 128) };
+        let r_sfd_short = unsafe { syscall3(N27_SYS_READ, sfd, sinfo.as_mut_ptr() as u64, 64) };
+        let r_sfd_empty = unsafe { syscall3(N27_SYS_READ, sfd, sinfo.as_mut_ptr() as u64, 128) };
+        if w_sfd != (-22i64) as u64
+            || r_sfd_short != (-22i64) as u64
+            || r_sfd_empty != (-11i64) as u64
+        {
+            let _ = unsafe { syscall1(60, 3) };
+            loop {}
+        }
+
+        let ev_sfd = N42EpollEvent {
+            events: N42_EPOLLIN,
+            data: 0xE433,
+        };
+        if unsafe {
+            syscall4(
+                N42_SYS_EPOLL_CTL,
+                ep_s,
+                N42_EPOLL_CTL_ADD,
+                sfd,
+                &ev_sfd as *const N42EpollEvent as u64,
+            )
+        } != 0
+        {
+            let _ = unsafe { syscall1(60, 4) };
+            loop {}
+        }
+
+        let rx_pid = unsafe { syscall0(N43_SYS_GETPID) };
+        let sender_pid = unsafe { syscall0(N27_SYS_FORK) };
+        if (sender_pid as i64) < 0 {
+            let _ = unsafe { syscall1(60, 5) };
+            loop {}
+        }
+        if sender_pid == 0 {
+            let mut t = 0u32;
+            while t < 3 {
+                let _ = unsafe { syscall0(24) };
+                t += 1;
+            }
+            let _ = unsafe { syscall2(N43_SYS_KILL, rx_pid, 10) }; // SIGUSR1
+            let _ = unsafe { syscall1(60, 0) };
+            loop {}
+        }
+
+        let mut sout = [N42EpollEvent::default(); 4];
+        let n_ep_sfd =
+            unsafe { syscall4(N42_SYS_EPOLL_WAIT, ep_s, sout.as_mut_ptr() as u64, 4, 5000) };
+        let mut sstatus: i32 = -1;
+        let _ = unsafe {
+            syscall4(
+                N25_SYS_WAIT4,
+                sender_pid,
+                &mut sstatus as *mut i32 as u64,
+                0,
+                0,
+            )
+        };
+        let nr_sfd1 = unsafe { syscall3(N27_SYS_READ, sfd, sinfo.as_mut_ptr() as u64, 128) };
+        let signo1 = u32::from_ne_bytes([sinfo[0], sinfo[1], sinfo[2], sinfo[3]]);
+        let from1 = u32::from_ne_bytes([sinfo[12], sinfo[13], sinfo[14], sinfo[15]]);
+
+        // Update mask of existing signalfd via signalfd(sfd, &SIGUSR2, 8) + poll().
+        let mask2 = SIGUSR2_BIT;
+        let r_upd = unsafe { syscall3(N43_SYS_SIGNALFD, sfd, &mask2 as *const u64 as u64, 8) };
+        let _ = unsafe { syscall2(N43_SYS_KILL, rx_pid, 12) }; // SIGUSR2
+        let mut p_sfd = N41PollFd {
+            fd: sfd as i32,
+            events: 0x0001,
+            revents: 0,
+        };
+        let r_poll_sfd =
+            unsafe { syscall3(N41_SYS_POLL, &mut p_sfd as *mut N41PollFd as u64, 1, 1000) };
+        let nr_sfd2 = unsafe { syscall3(N27_SYS_READ, sfd, sinfo.as_mut_ptr() as u64, 128) };
+        let signo2 = u32::from_ne_bytes([sinfo[0], sinfo[1], sinfo[2], sinfo[3]]);
+
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, sfd) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ep_s) };
+
+        let ok = n_ep_sfd == 1
+            && sout[0].data == 0xE433
+            && nr_sfd1 == 128
+            && signo1 == 10
+            && from1 == sender_pid as u32
+            && r_upd == sfd
+            && r_poll_sfd == 1
+            && (p_sfd.revents & 0x0001) != 0
+            && nr_sfd2 == 128
+            && signo2 == 12
+            && sstatus == 0;
+        let _ = unsafe { syscall1(60, if ok { 0 } else { 9 }) };
+        loop {}
+    }
+
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, ep) };
+    let mut wstatus: i32 = -1;
+    let r_w = unsafe {
+        syscall4(
+            N25_SYS_WAIT4,
+            sig_worker,
+            &mut wstatus as *mut i32 as u64,
+            0,
+            0,
+        )
+    };
+    if r_w != sig_worker || wstatus != 0 {
+        results.fail("n4_3: signalfd epoll/poll wakeup, mask update, or siginfo mismatch");
+        return;
+    }
+
+    results.pass(
+        "N4.3 eventfd/eventfd2, timerfd_*, and signalfd/signalfd4 with unified WaitKey + epoll/poll",
     );
 }

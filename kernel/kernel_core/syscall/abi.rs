@@ -455,6 +455,58 @@ const _: [(); 1] = [(); core::mem::align_of::<EpollEvent>()];
 const _: [(); 0] = [(); core::mem::offset_of!(EpollEvent, events)];
 const _: [(); 4] = [(); core::mem::offset_of!(EpollEvent, data)];
 
+/// struct itimerspec (Linux x86_64 ABI, 32 bytes, N4.3 `timerfd_*`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ItimerSpec {
+    pub(super) it_interval: TimeSpec,
+    pub(super) it_value: TimeSpec,
+}
+
+const _: [(); 32] = [(); core::mem::size_of::<ItimerSpec>()];
+const _: [(); 8] = [(); core::mem::align_of::<ItimerSpec>()];
+const _: [(); 0] = [(); core::mem::offset_of!(ItimerSpec, it_interval)];
+const _: [(); 16] = [(); core::mem::offset_of!(ItimerSpec, it_value)];
+
+/// struct signalfd_siginfo (Linux x86_64 ABI, 128 bytes, N4.3 `signalfd*`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SignalfdSiginfo {
+    pub(super) ssi_signo: u32,
+    pub(super) ssi_errno: i32,
+    pub(super) ssi_code: i32,
+    pub(super) ssi_pid: u32,
+    pub(super) ssi_uid: u32,
+    pub(super) ssi_fd: i32,
+    pub(super) ssi_tid: u32,
+    pub(super) ssi_band: u32,
+    pub(super) ssi_overrun: u32,
+    pub(super) ssi_trapno: u32,
+    pub(super) ssi_status: i32,
+    pub(super) ssi_int: i32,
+    pub(super) ssi_ptr: u64,
+    pub(super) ssi_utime: u64,
+    pub(super) ssi_stime: u64,
+    pub(super) ssi_addr: u64,
+    pub(super) ssi_addr_lsb: u16,
+    pub(super) __pad2: u16,
+    pub(super) ssi_syscall: i32,
+    pub(super) ssi_call_addr: u64,
+    pub(super) ssi_arch: u32,
+    pub(super) __pad: [u8; 28],
+}
+
+const _: [(); 128] = [(); core::mem::size_of::<SignalfdSiginfo>()];
+const _: [(); 8] = [(); core::mem::align_of::<SignalfdSiginfo>()];
+const _: [(); 0] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_signo)];
+const _: [(); 4] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_errno)];
+const _: [(); 8] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_code)];
+const _: [(); 12] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_pid)];
+const _: [(); 16] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_uid)];
+const _: [(); 44] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_int)];
+const _: [(); 48] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_ptr)];
+const _: [(); 80] = [(); core::mem::offset_of!(SignalfdSiginfo, ssi_addr_lsb)];
+
 /// AF_UNSPEC / AF_UNIX / AF_INET constants (Linux x86_64 ABI)
 pub(super) const AF_UNSPEC: u32 = 0;
 pub(super) const AF_UNIX: u32 = 1;
@@ -952,6 +1004,435 @@ impl Drop for EpollFile {
         if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
             if ep.decrement_refcount() == 0 {
                 crate::epoll::close_epoll_instance(self.epoll_id);
+            }
+        }
+    }
+}
+
+/// N4.3: `eventfd(2)` file descriptor wrapper for `fd_table` (16B inline SBO).
+pub struct EventFdFile {
+    cap_id: core::sync::atomic::AtomicU64,
+    pub eventfd_id: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<EventFdFile>() == 16);
+
+impl Clone for EventFdFile {
+    fn clone(&self) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(
+                self.cap_id.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            eventfd_id: self.eventfd_id,
+        }
+    }
+}
+
+impl EventFdFile {
+    pub fn new(cap_id: cap::CapId, eventfd_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            eventfd_id,
+        }
+    }
+
+    pub fn new_detached(eventfd_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
+            eventfd_id,
+        }
+    }
+
+    #[inline]
+    pub fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl crate::process::FileOps for EventFdFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let nb = crate::event_fd::get_eventfd(self.eventfd_id)
+            .map(|e| e.is_nonblock())
+            .unwrap_or(false);
+        Ok(crate::event_fd::nonblock_to_o_flags(nb))
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let efd = crate::event_fd::get_eventfd(self.eventfd_id).ok_or(SyscallError::EBADF)?;
+        efd.set_nonblock((flags & 0o4000) != 0);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
+            efd.increment_refcount();
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
+            efd.increment_refcount();
+        }
+        Ok(prepared.finalize(EventFdFile::new_detached(self.eventfd_id)))
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        let raw = self.cap_id.load(core::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        let _ = self.cap_id.compare_exchange(
+            0,
+            id.raw(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "EventFdFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        crate::poll::PollArm::EventFd {
+            cap_id: self.cap_id_val(),
+            eventfd_id: self.eventfd_id,
+        }
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.eventfd_id,
+            nlink: 1,
+            mode: 0o0600,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+}
+
+impl Drop for EventFdFile {
+    fn drop(&mut self) {
+        if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
+            if efd.decrement_refcount() == 0 {
+                crate::event_fd::close_eventfd(self.eventfd_id);
+            }
+        }
+    }
+}
+
+/// N4.3: `timerfd(2)` file descriptor wrapper for `fd_table` (16B inline SBO).
+pub struct TimerFdFile {
+    cap_id: core::sync::atomic::AtomicU64,
+    pub timerfd_id: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<TimerFdFile>() == 16);
+
+impl Clone for TimerFdFile {
+    fn clone(&self) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(
+                self.cap_id.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            timerfd_id: self.timerfd_id,
+        }
+    }
+}
+
+impl TimerFdFile {
+    pub fn new(cap_id: cap::CapId, timerfd_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            timerfd_id,
+        }
+    }
+
+    pub fn new_detached(timerfd_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
+            timerfd_id,
+        }
+    }
+
+    #[inline]
+    pub fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl crate::process::FileOps for TimerFdFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let nb = crate::event_fd::get_timerfd(self.timerfd_id)
+            .map(|t| t.is_nonblock())
+            .unwrap_or(false);
+        Ok(crate::event_fd::nonblock_to_o_flags(nb))
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let tfd = crate::event_fd::get_timerfd(self.timerfd_id).ok_or(SyscallError::EBADF)?;
+        tfd.set_nonblock((flags & 0o4000) != 0);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(tfd) = crate::event_fd::get_timerfd(self.timerfd_id) {
+            tfd.increment_refcount();
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(tfd) = crate::event_fd::get_timerfd(self.timerfd_id) {
+            tfd.increment_refcount();
+        }
+        Ok(prepared.finalize(TimerFdFile::new_detached(self.timerfd_id)))
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        let raw = self.cap_id.load(core::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        let _ = self.cap_id.compare_exchange(
+            0,
+            id.raw(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "TimerFdFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        crate::poll::PollArm::TimerFd {
+            cap_id: self.cap_id_val(),
+            timerfd_id: self.timerfd_id,
+        }
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.timerfd_id,
+            nlink: 1,
+            mode: 0o0600,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+}
+
+impl Drop for TimerFdFile {
+    fn drop(&mut self) {
+        if let Some(tfd) = crate::event_fd::get_timerfd(self.timerfd_id) {
+            if tfd.decrement_refcount() == 0 {
+                crate::event_fd::close_timerfd(self.timerfd_id);
+            }
+        }
+    }
+}
+
+/// N4.3: `signalfd(2)` file descriptor wrapper for `fd_table` (16B inline SBO).
+pub struct SignalFdFile {
+    cap_id: core::sync::atomic::AtomicU64,
+    pub signalfd_id: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<SignalFdFile>() == 16);
+
+impl Clone for SignalFdFile {
+    fn clone(&self) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(
+                self.cap_id.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            signalfd_id: self.signalfd_id,
+        }
+    }
+}
+
+impl SignalFdFile {
+    pub fn new(cap_id: cap::CapId, signalfd_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            signalfd_id,
+        }
+    }
+
+    pub fn new_detached(signalfd_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
+            signalfd_id,
+        }
+    }
+
+    #[inline]
+    pub fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl crate::process::FileOps for SignalFdFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let nb = crate::event_fd::get_signalfd(self.signalfd_id)
+            .map(|s| s.is_nonblock())
+            .unwrap_or(false);
+        Ok(crate::event_fd::nonblock_to_o_flags(nb))
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let sfd = crate::event_fd::get_signalfd(self.signalfd_id).ok_or(SyscallError::EBADF)?;
+        sfd.set_nonblock((flags & 0o4000) != 0);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
+            sfd.increment_refcount();
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
+            sfd.increment_refcount();
+        }
+        Ok(prepared.finalize(SignalFdFile::new_detached(self.signalfd_id)))
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        let raw = self.cap_id.load(core::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        let _ = self.cap_id.compare_exchange(
+            0,
+            id.raw(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "SignalFdFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        crate::poll::PollArm::SignalFd {
+            cap_id: self.cap_id_val(),
+            signalfd_id: self.signalfd_id,
+        }
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.signalfd_id,
+            nlink: 1,
+            mode: 0o0600,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+}
+
+impl Drop for SignalFdFile {
+    fn drop(&mut self) {
+        if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
+            if sfd.decrement_refcount() == 0 {
+                crate::event_fd::close_signalfd(self.signalfd_id);
             }
         }
     }

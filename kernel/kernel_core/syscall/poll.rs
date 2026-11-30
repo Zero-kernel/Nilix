@@ -51,6 +51,18 @@ pub(super) enum FdKind {
     Epoll {
         epoll_id: u64,
     },
+    /// N4.3: A live eventfd (cap validated under the Process lock).
+    EventFd {
+        eventfd_id: u64,
+    },
+    /// N4.3: A live timerfd (cap validated under the Process lock).
+    TimerFd {
+        timerfd_id: u64,
+    },
+    /// N4.3: A live signalfd (cap validated under the Process lock).
+    SignalFd {
+        signalfd_id: u64,
+    },
     /// A socket fd whose capability no longer validates → report IN|ERR|HUP.
     SocketStale,
     /// Linux DEFAULT_POLLMASK (regular files, ns fds, unknown): always ready.
@@ -72,6 +84,9 @@ impl FdKind {
             Self::Socket { socket_id, .. } => Some(WaitKey::InetSocket(*socket_id)),
             Self::UnixSocket { unix_id, .. } => Some(WaitKey::UnixSocket(*unix_id)),
             Self::Epoll { epoll_id } => Some(WaitKey::Epoll(*epoll_id)),
+            Self::EventFd { eventfd_id } => Some(WaitKey::EventFd(*eventfd_id)),
+            Self::TimerFd { timerfd_id } => Some(WaitKey::TimerFd(*timerfd_id)),
+            Self::SignalFd { signalfd_id } => Some(WaitKey::SignalFd(*signalfd_id)),
             Self::SocketStale | Self::AlwaysReady | Self::Nval | Self::Skip => None,
         }
     }
@@ -151,6 +166,40 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
             crate::poll::PollArm::Epoll { cap_id, epoll_id } => match p.capability_lookup(cap_id) {
                 Ok(entry) => match entry.object {
                     cap::CapObject::Epoll(id) if id == epoll_id => FdKind::Epoll { epoll_id },
+                    _ => FdKind::SocketStale,
+                },
+                Err(_) => FdKind::SocketStale,
+            },
+            crate::poll::PollArm::EventFd { cap_id, eventfd_id } => {
+                match p.capability_lookup(cap_id) {
+                    Ok(entry) => match entry.object {
+                        cap::CapObject::EventFd(id) if id == eventfd_id => {
+                            FdKind::EventFd { eventfd_id }
+                        }
+                        _ => FdKind::SocketStale,
+                    },
+                    Err(_) => FdKind::SocketStale,
+                }
+            }
+            crate::poll::PollArm::TimerFd { cap_id, timerfd_id } => {
+                match p.capability_lookup(cap_id) {
+                    Ok(entry) => match entry.object {
+                        cap::CapObject::TimerFd(id) if id == timerfd_id => {
+                            FdKind::TimerFd { timerfd_id }
+                        }
+                        _ => FdKind::SocketStale,
+                    },
+                    Err(_) => FdKind::SocketStale,
+                }
+            }
+            crate::poll::PollArm::SignalFd {
+                cap_id,
+                signalfd_id,
+            } => match p.capability_lookup(cap_id) {
+                Ok(entry) => match entry.object {
+                    cap::CapObject::SignalFd(id) if id == signalfd_id => {
+                        FdKind::SignalFd { signalfd_id }
+                    }
                     _ => FdKind::SocketStale,
                 },
                 Err(_) => FdKind::SocketStale,
@@ -260,6 +309,18 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
         FdKind::Epoll { epoll_id } => match crate::epoll::get_epoll_instance(*epoll_id) {
             None => POLLIN | POLLERR | POLLHUP,
             Some(ep) => status_to_bits(&ep.poll_readiness()),
+        },
+        FdKind::EventFd { eventfd_id } => match crate::event_fd::get_eventfd(*eventfd_id) {
+            None => POLLIN | POLLERR | POLLHUP,
+            Some(efd) => status_to_bits(&efd.poll_readiness()),
+        },
+        FdKind::TimerFd { timerfd_id } => match crate::event_fd::get_timerfd(*timerfd_id) {
+            None => POLLIN | POLLERR | POLLHUP,
+            Some(tfd) => status_to_bits(&tfd.poll_readiness()),
+        },
+        FdKind::SignalFd { signalfd_id } => match crate::event_fd::get_signalfd(*signalfd_id) {
+            None => POLLIN | POLLERR | POLLHUP,
+            Some(sfd) => status_to_bits(&sfd.poll_readiness()),
         },
         FdKind::SocketStale => POLLIN | POLLERR | POLLHUP,
         FdKind::AlwaysReady => POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM,

@@ -145,6 +145,48 @@ fn classify_epoll_target(
                 _ => Err(SyscallError::EBADF),
             }
         }
+        crate::poll::PollArm::EventFd { cap_id, eventfd_id } => {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match entry.object {
+                cap::CapObject::EventFd(id) if id == eventfd_id => Ok((
+                    owner_tgid,
+                    WaitKey::EventFd(eventfd_id),
+                    EpollTarget::EventFd { eventfd_id },
+                )),
+                _ => Err(SyscallError::EBADF),
+            }
+        }
+        crate::poll::PollArm::TimerFd { cap_id, timerfd_id } => {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match entry.object {
+                cap::CapObject::TimerFd(id) if id == timerfd_id => Ok((
+                    owner_tgid,
+                    WaitKey::TimerFd(timerfd_id),
+                    EpollTarget::TimerFd { timerfd_id },
+                )),
+                _ => Err(SyscallError::EBADF),
+            }
+        }
+        crate::poll::PollArm::SignalFd {
+            cap_id,
+            signalfd_id,
+        } => {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match entry.object {
+                cap::CapObject::SignalFd(id) if id == signalfd_id => Ok((
+                    owner_tgid,
+                    WaitKey::SignalFd(signalfd_id),
+                    EpollTarget::SignalFd { signalfd_id },
+                )),
+                _ => Err(SyscallError::EBADF),
+            }
+        }
     }
 }
 
