@@ -427,6 +427,8 @@ pub extern "C" fn _start() -> ! {
     test_n4_3_eventfd_timerfd_and_signalfd(&mut results);
     // N4.4: memfd_create+seals, membarrier, rseq (incl. rseq_cs abort on signal), and clone3.
     test_n4_4_memfd_membarrier_rseq_and_clone3(&mut results);
+    // N4.5: interface config ioctls (SIOC*), route table, higher net budgets, and AF_INET6/dual-stack.
+    test_n4_5_net_config_route_and_ipv6(&mut results);
 
     // Print summary
     println("");
@@ -19245,4 +19247,973 @@ fn test_n4_4_memfd_membarrier_rseq_and_clone3(results: &mut TestResult) {
     }
 
     results.pass("N4.4 memfd_create+seals, membarrier, rseq, and clone3");
+}
+
+// ============================================================================
+// N4.5: Interface config ioctls (SIOC*), route table, higher budgets, AF_INET6
+// ============================================================================
+
+#[repr(C, align(4))]
+#[derive(Clone, Copy)]
+struct N45SockAddrIn6 {
+    sin6_family: u16,
+    sin6_port: u16,
+    sin6_flowinfo: u32,
+    sin6_addr: [u8; 16],
+    sin6_scope_id: u32,
+}
+
+impl N45SockAddrIn6 {
+    const fn zeroed() -> Self {
+        Self {
+            sin6_family: 0,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: [0; 16],
+            sin6_scope_id: 0,
+        }
+    }
+
+    const fn new(addr: [u8; 16], port: u16) -> Self {
+        Self {
+            sin6_family: 10, // AF_INET6
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: addr,
+            sin6_scope_id: 0,
+        }
+    }
+}
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct N45IfReq {
+    ifr_name: [u8; 16],
+    ifr_data: [u8; 24],
+}
+
+impl N45IfReq {
+    fn with_name(name: &[u8]) -> Self {
+        let mut s = Self {
+            ifr_name: [0; 16],
+            ifr_data: [0; 24],
+        };
+        let n = name.len().min(15);
+        s.ifr_name[..n].copy_from_slice(&name[..n]);
+        s
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct N45IfConf {
+    ifc_len: i32,
+    _pad: u32,
+    ifc_buf: u64,
+}
+
+fn n45_make_sockaddr_in(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..2].copy_from_slice(&2u16.to_ne_bytes()); // AF_INET
+    b[2..4].copy_from_slice(&port.to_be_bytes());
+    b[4..8].copy_from_slice(&ip);
+    b
+}
+
+fn test_n4_5_net_config_route_and_ipv6(results: &mut TestResult) {
+    unsafe { test_n4_5_net_config_route_and_ipv6_inner(results) }
+}
+
+unsafe fn test_n4_5_net_config_route_and_ipv6_inner(results: &mut TestResult) {
+    const N45_LEG: &str =
+        "N4.5 interface config ioctls, route table, higher net budgets, and AF_INET6/dual-stack";
+    const SYS_IOCTL: u64 = 16;
+    const SYS_SOCKET: u64 = 41;
+    const SYS_CONNECT: u64 = 42;
+    const SYS_SENDTO: u64 = 44;
+    const SYS_RECVFROM: u64 = 45;
+    const SYS_SHUTDOWN: u64 = 48;
+    const SYS_BIND: u64 = 49;
+    const SYS_LISTEN: u64 = 50;
+    const SYS_GETSOCKNAME: u64 = 51;
+    const SYS_SETSOCKOPT: u64 = 54;
+    const SYS_GETSOCKOPT: u64 = 55;
+    const SYS_WAIT4: u64 = 61;
+    const SYS_SETUID: u64 = 105;
+    const SYS_ACCEPT4: u64 = 288;
+    const AF_INET: u64 = 2;
+    const AF_INET6: u64 = 10;
+    const SOCK_STREAM: u64 = 1;
+    const SOCK_DGRAM: u64 = 2;
+    const SOCK_CLOEXEC: u64 = 0x80000;
+    const IPPROTO_IPV6: u64 = 41;
+    const IPV6_UNICAST_HOPS: u64 = 16;
+    const IPV6_V6ONLY: u64 = 26;
+    const IPV6_TCLASS: u64 = 67;
+    const SHUT_WR: u64 = 1;
+
+    const SIOCADDRT: u64 = 0x890b;
+    const SIOCDELRT: u64 = 0x890c;
+    const SIOCGIFNAME: u64 = 0x8910;
+    const SIOCGIFCONF: u64 = 0x8912;
+    const SIOCGIFFLAGS: u64 = 0x8913;
+    const SIOCGIFADDR: u64 = 0x8915;
+    const SIOCGIFBRDADDR: u64 = 0x8919;
+    const SIOCGIFNETMASK: u64 = 0x891b;
+    const SIOCGIFMTU: u64 = 0x8921;
+    const SIOCSIFMTU: u64 = 0x8922;
+    const SIOCGIFHWADDR: u64 = 0x8927;
+    const SIOCGIFINDEX: u64 = 0x8933;
+
+    const IFF_UP: u16 = 0x0001;
+    const IFF_LOOPBACK: u16 = 0x0008;
+    const IFF_RUNNING: u16 = 0x0040;
+    const RTF_UP: u16 = 0x0001;
+    const RTF_GATEWAY: u16 = 0x0002;
+
+    const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const UNSPEC6: [u8; 16] = [0; 16];
+    const V4_MAPPED_LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+
+    // ------------------------------------------------------------------------
+    // 1. Socket SIOC* interface configuration and routing table ioctls
+    // ------------------------------------------------------------------------
+    let ctl_fd = unsafe { syscall3(SYS_SOCKET, AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    if is_error(ctl_fd) {
+        results.fail("n4_5: socket(AF_INET, SOCK_DGRAM) for ioctl failed");
+        return;
+    }
+
+    // SIOCGIFCONF size query (ifc_buf == 0) + buffer fetch
+    let mut ifc = N45IfConf {
+        ifc_len: 0,
+        _pad: 0,
+        ifc_buf: 0,
+    };
+    if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCGIFCONF, &mut ifc as *mut _ as u64) } != 0
+        || ifc.ifc_len < 80
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCGIFCONF size query failed");
+        return;
+    }
+    let mut ifreqs = [N45IfReq::with_name(b""), N45IfReq::with_name(b"")];
+    ifc.ifc_len = core::mem::size_of_val(&ifreqs) as i32;
+    ifc.ifc_buf = ifreqs.as_mut_ptr() as u64;
+    if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCGIFCONF, &mut ifc as *mut _ as u64) } != 0
+        || ifc.ifc_len != 80
+        || &ifreqs[0].ifr_name[..3] != b"lo\0"
+        || &ifreqs[0].ifr_data[4..8] != &[127, 0, 0, 1]
+        || &ifreqs[1].ifr_name[..5] != b"eth0\0"
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCGIFCONF returned unexpected interface list");
+        return;
+    }
+
+    // SIOCGIFINDEX & SIOCGIFNAME
+    let mut ifr = N45IfReq::with_name(b"lo");
+    if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCGIFINDEX, &mut ifr as *mut _ as u64) } != 0
+        || i32::from_ne_bytes(ifr.ifr_data[0..4].try_into().unwrap()) != 1
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCGIFINDEX(lo) != 1");
+        return;
+    }
+    let mut ifr_name = N45IfReq::with_name(b"");
+    ifr_name.ifr_data[0..4].copy_from_slice(&2i32.to_ne_bytes());
+    if unsafe {
+        syscall3(
+            SYS_IOCTL,
+            ctl_fd,
+            SIOCGIFNAME,
+            &mut ifr_name as *mut _ as u64,
+        )
+    } != 0
+        || &ifr_name.ifr_name[..5] != b"eth0\0"
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCGIFNAME(2) != eth0");
+        return;
+    }
+    let mut ifr_bad = N45IfReq::with_name(b"nope0");
+    if err_of(unsafe {
+        syscall3(
+            SYS_IOCTL,
+            ctl_fd,
+            SIOCGIFINDEX,
+            &mut ifr_bad as *mut _ as u64,
+        )
+    } as i64)
+        != 19
+    // ENODEV
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCGIFINDEX(nope0) did not return ENODEV");
+        return;
+    }
+
+    // SIOCGIFFLAGS / SIOCGIFADDR / SIOCGIFNETMASK / SIOCGIFBRDADDR / SIOCGIFHWADDR
+    let mut ifr_lo = N45IfReq::with_name(b"lo");
+    if unsafe {
+        syscall3(
+            SYS_IOCTL,
+            ctl_fd,
+            SIOCGIFFLAGS,
+            &mut ifr_lo as *mut _ as u64,
+        )
+    } != 0
+        || (u16::from_ne_bytes([ifr_lo.ifr_data[0], ifr_lo.ifr_data[1]])
+            & (IFF_UP | IFF_LOOPBACK | IFF_RUNNING))
+            != (IFF_UP | IFF_LOOPBACK | IFF_RUNNING)
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCGIFFLAGS(lo) invalid");
+        return;
+    }
+    let mut ifr_eth = N45IfReq::with_name(b"eth0");
+    if unsafe {
+        syscall3(
+            SYS_IOCTL,
+            ctl_fd,
+            SIOCGIFADDR,
+            &mut ifr_eth as *mut _ as u64,
+        )
+    } != 0
+        || unsafe {
+            syscall3(
+                SYS_IOCTL,
+                ctl_fd,
+                SIOCGIFNETMASK,
+                &mut ifr_eth as *mut _ as u64,
+            )
+        } != 0
+        || unsafe {
+            syscall3(
+                SYS_IOCTL,
+                ctl_fd,
+                SIOCGIFBRDADDR,
+                &mut ifr_eth as *mut _ as u64,
+            )
+        } != 0
+        || unsafe {
+            syscall3(
+                SYS_IOCTL,
+                ctl_fd,
+                SIOCGIFHWADDR,
+                &mut ifr_eth as *mut _ as u64,
+            )
+        } != 0
+        || u16::from_ne_bytes([ifr_eth.ifr_data[0], ifr_eth.ifr_data[1]]) != 1
+    // ARPHRD_ETHER
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCGIFADDR/NETMASK/BRDADDR/HWADDR(eth0) failed");
+        return;
+    }
+
+    // SIOCGIFMTU + SIOCSIFMTU round-trip + invalid MTU rejection + restore
+    let mut ifr_mtu = N45IfReq::with_name(b"eth0");
+    if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCGIFMTU, &mut ifr_mtu as *mut _ as u64) } != 0 {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCGIFMTU(eth0) failed");
+        return;
+    }
+    let orig_mtu = i32::from_ne_bytes(ifr_mtu.ifr_data[0..4].try_into().unwrap());
+    ifr_mtu.ifr_data[0..4].copy_from_slice(&1400i32.to_ne_bytes());
+    if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCSIFMTU, &mut ifr_mtu as *mut _ as u64) } != 0 {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCSIFMTU(1400) failed");
+        return;
+    }
+    ifr_mtu.ifr_data[0..4].fill(0);
+    if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCGIFMTU, &mut ifr_mtu as *mut _ as u64) } != 0
+        || i32::from_ne_bytes(ifr_mtu.ifr_data[0..4].try_into().unwrap()) != 1400
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCGIFMTU did not reflect updated MTU 1400");
+        return;
+    }
+    ifr_mtu.ifr_data[0..4].copy_from_slice(&100i32.to_ne_bytes());
+    if err_of(
+        unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCSIFMTU, &mut ifr_mtu as *mut _ as u64) } as i64,
+    ) != EINVAL
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCSIFMTU(100) did not return EINVAL");
+        return;
+    }
+    ifr_mtu.ifr_data[0..4].copy_from_slice(&orig_mtu.to_ne_bytes());
+    let _ = unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCSIFMTU, &mut ifr_mtu as *mut _ as u64) };
+
+    // SIOCADDRT / duplicate EEXIST / SIOCDELRT / missing ESRCH
+    let mut rt = [0u8; 120];
+    rt[8..24].copy_from_slice(&n45_make_sockaddr_in([198, 51, 100, 0], 0));
+    rt[24..40].copy_from_slice(&n45_make_sockaddr_in([10, 0, 2, 2], 0));
+    rt[40..56].copy_from_slice(&n45_make_sockaddr_in([255, 255, 255, 0], 0));
+    rt[56..58].copy_from_slice(&(RTF_UP | RTF_GATEWAY).to_ne_bytes());
+    rt[80..82].copy_from_slice(&21i16.to_ne_bytes());
+    if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCADDRT, rt.as_ptr() as u64) } != 0 {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCADDRT failed");
+        return;
+    }
+    if err_of(unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCADDRT, rt.as_ptr() as u64) } as i64) != 17
+    // EEXIST
+    {
+        let _ = unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCDELRT, rt.as_ptr() as u64) };
+        sys_close(ctl_fd);
+        results.fail("n4_5: duplicate SIOCADDRT did not return EEXIST");
+        return;
+    }
+    if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCDELRT, rt.as_ptr() as u64) } != 0 {
+        sys_close(ctl_fd);
+        results.fail("n4_5: SIOCDELRT failed");
+        return;
+    }
+    if err_of(unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCDELRT, rt.as_ptr() as u64) } as i64) != 3
+    // ESRCH
+    {
+        sys_close(ctl_fd);
+        results.fail("n4_5: second SIOCDELRT did not return ESRCH");
+        return;
+    }
+
+    // Privilege gate: unprivileged child cannot SIOCSIFMTU or SIOCADDRT (EPERM),
+    // while read-only SIOCGIFADDR still succeeds.
+    let priv_child = sys_fork();
+    if is_error(priv_child) {
+        sys_close(ctl_fd);
+        results.fail("n4_5: fork for privilege gate failed");
+        return;
+    }
+    if priv_child == 0 {
+        if unsafe { syscall1(SYS_SETUID, 1000) } != 0 {
+            let _ = unsafe { syscall1(SYS_EXIT, 11) };
+        }
+        let mut r = N45IfReq::with_name(b"eth0");
+        if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCGIFADDR, &mut r as *mut _ as u64) } != 0 {
+            let _ = unsafe { syscall1(SYS_EXIT, 12) };
+        }
+        r.ifr_data[0..4].copy_from_slice(&1400i32.to_ne_bytes());
+        if err_of(
+            unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCSIFMTU, &mut r as *mut _ as u64) } as i64,
+        ) != EPERM
+        {
+            let _ = unsafe { syscall1(SYS_EXIT, 13) };
+        }
+        if err_of(unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCADDRT, rt.as_ptr() as u64) } as i64)
+            != EPERM
+        {
+            let _ = unsafe { syscall1(SYS_EXIT, 14) };
+        }
+        let _ = unsafe { syscall1(SYS_EXIT, 0) };
+        loop {}
+    }
+    let mut priv_status: i32 = -1;
+    let _ = unsafe {
+        syscall4(
+            SYS_WAIT4,
+            priv_child,
+            &mut priv_status as *mut i32 as u64,
+            0,
+            0,
+        )
+    };
+    sys_close(ctl_fd);
+    if priv_status != 0 {
+        results.fail("n4_5: unprivileged SIOC* privilege check failed");
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. AF_INET6 UDP on ::1 (bind, getsockname, sendto, recvfrom, connect)
+    // ------------------------------------------------------------------------
+    let u6_srv = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    let u6_cli = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    if is_error(u6_srv) || is_error(u6_cli) {
+        results.fail("n4_5: socket(AF_INET6, SOCK_DGRAM) failed");
+        return;
+    }
+    let bind_u6 = N45SockAddrIn6::new(LOOPBACK6, 0);
+    if unsafe { syscall3(SYS_BIND, u6_srv, &bind_u6 as *const _ as u64, 28) } != 0 {
+        sys_close(u6_cli);
+        sys_close(u6_srv);
+        results.fail("n4_5: bind(AF_INET6 UDP ::1) failed");
+        return;
+    }
+    let mut u6_local = N45SockAddrIn6::zeroed();
+    let mut u6_len: u32 = 28;
+    if unsafe {
+        syscall3(
+            SYS_GETSOCKNAME,
+            u6_srv,
+            &mut u6_local as *mut _ as u64,
+            &mut u6_len as *mut u32 as u64,
+        )
+    } != 0
+        || u6_len != 28
+        || u6_local.sin6_family != AF_INET6 as u16
+        || u6_local.sin6_addr != LOOPBACK6
+        || u6_local.sin6_port == 0
+    {
+        sys_close(u6_cli);
+        sys_close(u6_srv);
+        results.fail("n4_5: getsockname(AF_INET6 UDP) mismatch");
+        return;
+    }
+    let u6_port = u16::from_be(u6_local.sin6_port);
+    let dst_u6 = N45SockAddrIn6::new(LOOPBACK6, u6_port);
+    let msg1 = b"v6-dgram";
+    if unsafe {
+        syscall6(
+            SYS_SENDTO,
+            u6_cli,
+            msg1.as_ptr() as u64,
+            msg1.len() as u64,
+            0,
+            &dst_u6 as *const _ as u64,
+            28,
+        )
+    } != msg1.len() as u64
+    {
+        sys_close(u6_cli);
+        sys_close(u6_srv);
+        results.fail("n4_5: sendto(AF_INET6 UDP) failed");
+        return;
+    }
+    let mut rbuf = [0u8; 32];
+    let mut rsrc = N45SockAddrIn6::zeroed();
+    let mut rlen: u32 = 28;
+    let rn = unsafe {
+        syscall6(
+            SYS_RECVFROM,
+            u6_srv,
+            rbuf.as_mut_ptr() as u64,
+            rbuf.len() as u64,
+            0,
+            &mut rsrc as *mut _ as u64,
+            &mut rlen as *mut u32 as u64,
+        )
+    };
+    if rn != msg1.len() as u64
+        || &rbuf[..msg1.len()] != msg1
+        || rlen != 28
+        || rsrc.sin6_family != AF_INET6 as u16
+        || rsrc.sin6_addr != LOOPBACK6
+    {
+        sys_close(u6_cli);
+        sys_close(u6_srv);
+        results.fail("n4_5: recvfrom(AF_INET6 UDP) mismatch");
+        return;
+    }
+    // Connected AF_INET6 UDP send()
+    if unsafe { syscall3(SYS_CONNECT, u6_cli, &dst_u6 as *const _ as u64, 28) } != 0 {
+        sys_close(u6_cli);
+        sys_close(u6_srv);
+        results.fail("n4_5: connect(AF_INET6 UDP) failed");
+        return;
+    }
+    let msg2 = b"v6-conn";
+    if unsafe {
+        syscall6(
+            SYS_SENDTO,
+            u6_cli,
+            msg2.as_ptr() as u64,
+            msg2.len() as u64,
+            0,
+            0,
+            0,
+        )
+    } != msg2.len() as u64
+    {
+        sys_close(u6_cli);
+        sys_close(u6_srv);
+        results.fail("n4_5: send(connected AF_INET6 UDP) failed");
+        return;
+    }
+    let rn2 = unsafe {
+        syscall6(
+            SYS_RECVFROM,
+            u6_srv,
+            rbuf.as_mut_ptr() as u64,
+            rbuf.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    sys_close(u6_cli);
+    sys_close(u6_srv);
+    if rn2 != msg2.len() as u64 || &rbuf[..msg2.len()] != msg2 {
+        results.fail("n4_5: recv(connected AF_INET6 UDP) mismatch");
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. AF_INET6 TCP on ::1 + listen(511) + ECONNREFUSED + stream + SHUT_WR
+    // ------------------------------------------------------------------------
+    let t6_srv = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    let t6_cli = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    let t6_ref = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    if is_error(t6_srv) || is_error(t6_cli) || is_error(t6_ref) {
+        results.fail("n4_5: socket(AF_INET6, SOCK_STREAM) failed");
+        return;
+    }
+    // Verify IPPROTO_IPV6 sockopts round-trip
+    let mut opt_v: i32 = -1;
+    let mut opt_l: u32 = 4;
+    if unsafe {
+        syscall5(
+            SYS_GETSOCKOPT,
+            t6_srv,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            &mut opt_v as *mut i32 as u64,
+            &mut opt_l as *mut u32 as u64,
+        )
+    } != 0
+        || opt_v != 0
+    {
+        sys_close(t6_ref);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: default IPV6_V6ONLY != 0");
+        return;
+    }
+    let hops: i32 = 32;
+    let tclass: i32 = 0x28;
+    if unsafe {
+        syscall5(
+            SYS_SETSOCKOPT,
+            t6_cli,
+            IPPROTO_IPV6,
+            IPV6_UNICAST_HOPS,
+            &hops as *const i32 as u64,
+            4,
+        )
+    } != 0
+        || unsafe {
+            syscall5(
+                SYS_SETSOCKOPT,
+                t6_cli,
+                IPPROTO_IPV6,
+                IPV6_TCLASS,
+                &tclass as *const i32 as u64,
+                4,
+            )
+        } != 0
+    {
+        sys_close(t6_ref);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: setsockopt(IPV6_UNICAST_HOPS/TCLASS) failed");
+        return;
+    }
+    if unsafe {
+        syscall5(
+            SYS_GETSOCKOPT,
+            t6_cli,
+            IPPROTO_IPV6,
+            IPV6_UNICAST_HOPS,
+            &mut opt_v as *mut i32 as u64,
+            &mut opt_l as *mut u32 as u64,
+        )
+    } != 0
+        || opt_v != 32
+    {
+        sys_close(t6_ref);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: getsockopt(IPV6_UNICAST_HOPS) != 32");
+        return;
+    }
+
+    let bind_t6 = N45SockAddrIn6::new(LOOPBACK6, 0);
+    if unsafe { syscall3(SYS_BIND, t6_srv, &bind_t6 as *const _ as u64, 28) } != 0
+        || unsafe { syscall2(SYS_LISTEN, t6_srv, 511) } != 0
+    {
+        sys_close(t6_ref);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: bind/listen(511) on AF_INET6 TCP failed");
+        return;
+    }
+    let mut t6_local = N45SockAddrIn6::zeroed();
+    let mut t6_len: u32 = 28;
+    if unsafe {
+        syscall3(
+            SYS_GETSOCKNAME,
+            t6_srv,
+            &mut t6_local as *mut _ as u64,
+            &mut t6_len as *mut u32 as u64,
+        )
+    } != 0
+    {
+        sys_close(t6_ref);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: getsockname(AF_INET6 TCP) failed");
+        return;
+    }
+    let t6_port = u16::from_be(t6_local.sin6_port);
+
+    // Connect to closed port -> ECONNREFUSED (111)
+    let closed_dst = N45SockAddrIn6::new(LOOPBACK6, 19997);
+    if err_of(unsafe { syscall3(SYS_CONNECT, t6_ref, &closed_dst as *const _ as u64, 28) } as i64)
+        != 111
+    {
+        sys_close(t6_ref);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: connect(AF_INET6 closed port) did not return ECONNREFUSED");
+        return;
+    }
+    sys_close(t6_ref);
+
+    let dst_t6 = N45SockAddrIn6::new(LOOPBACK6, t6_port);
+    if unsafe { syscall3(SYS_CONNECT, t6_cli, &dst_t6 as *const _ as u64, 28) } != 0 {
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: connect(AF_INET6 TCP ::1) failed");
+        return;
+    }
+    let mut peer6 = N45SockAddrIn6::zeroed();
+    let mut peer6_len: u32 = 28;
+    let t6_acc = unsafe {
+        syscall4(
+            SYS_ACCEPT4,
+            t6_srv,
+            &mut peer6 as *mut _ as u64,
+            &mut peer6_len as *mut u32 as u64,
+            SOCK_CLOEXEC,
+        )
+    };
+    if is_error(t6_acc)
+        || peer6_len != 28
+        || peer6.sin6_family != AF_INET6 as u16
+        || peer6.sin6_addr != LOOPBACK6
+    {
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: accept4(AF_INET6 TCP) mismatch");
+        return;
+    }
+    // Bidirectional data + SHUT_WR EOF
+    let ping6 = b"ipv6-ping";
+    let pong6 = b"ipv6-pong";
+    if unsafe {
+        syscall6(
+            SYS_SENDTO,
+            t6_cli,
+            ping6.as_ptr() as u64,
+            ping6.len() as u64,
+            0,
+            0,
+            0,
+        )
+    } != ping6.len() as u64
+    {
+        sys_close(t6_acc);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: send(AF_INET6 TCP client->server) failed");
+        return;
+    }
+    let rn_p = unsafe {
+        syscall6(
+            SYS_RECVFROM,
+            t6_acc,
+            rbuf.as_mut_ptr() as u64,
+            rbuf.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    if rn_p != ping6.len() as u64 || &rbuf[..ping6.len()] != ping6 {
+        sys_close(t6_acc);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: recv(AF_INET6 TCP server) mismatch");
+        return;
+    }
+    if unsafe {
+        syscall6(
+            SYS_SENDTO,
+            t6_acc,
+            pong6.as_ptr() as u64,
+            pong6.len() as u64,
+            0,
+            0,
+            0,
+        )
+    } != pong6.len() as u64
+    {
+        sys_close(t6_acc);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: send(AF_INET6 TCP server->client) failed");
+        return;
+    }
+    let rn_q = unsafe {
+        syscall6(
+            SYS_RECVFROM,
+            t6_cli,
+            rbuf.as_mut_ptr() as u64,
+            rbuf.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    if rn_q != pong6.len() as u64 || &rbuf[..pong6.len()] != pong6 {
+        sys_close(t6_acc);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: recv(AF_INET6 TCP client) mismatch");
+        return;
+    }
+    if unsafe { syscall2(SYS_SHUTDOWN, t6_cli, SHUT_WR) } != 0 {
+        sys_close(t6_acc);
+        sys_close(t6_cli);
+        sys_close(t6_srv);
+        results.fail("n4_5: shutdown(SHUT_WR) on AF_INET6 TCP failed");
+        return;
+    }
+    let eof_n = unsafe {
+        syscall6(
+            SYS_RECVFROM,
+            t6_acc,
+            rbuf.as_mut_ptr() as u64,
+            rbuf.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    sys_close(t6_acc);
+    sys_close(t6_cli);
+    sys_close(t6_srv);
+    if eof_n != 0 {
+        results.fail("n4_5: server did not observe EOF after AF_INET6 SHUT_WR");
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Dual-stack AF_INET6 (:: with IPV6_V6ONLY=0) & strict IPV6_V6ONLY=1
+    // ------------------------------------------------------------------------
+    let ds_srv = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    let v4_cli = unsafe { syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    let mapped_cli = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    if is_error(ds_srv) || is_error(v4_cli) || is_error(mapped_cli) {
+        results.fail("n4_5: dual-stack socket creation failed");
+        return;
+    }
+    let bind_any6 = N45SockAddrIn6::new(UNSPEC6, 0);
+    if unsafe { syscall3(SYS_BIND, ds_srv, &bind_any6 as *const _ as u64, 28) } != 0
+        || unsafe { syscall2(SYS_LISTEN, ds_srv, 16) } != 0
+    {
+        sys_close(mapped_cli);
+        sys_close(v4_cli);
+        sys_close(ds_srv);
+        results.fail("n4_5: dual-stack bind(::)/listen failed");
+        return;
+    }
+    let mut ds_local = N45SockAddrIn6::zeroed();
+    let mut ds_len: u32 = 28;
+    if unsafe {
+        syscall3(
+            SYS_GETSOCKNAME,
+            ds_srv,
+            &mut ds_local as *mut _ as u64,
+            &mut ds_len as *mut u32 as u64,
+        )
+    } != 0
+    {
+        sys_close(mapped_cli);
+        sys_close(v4_cli);
+        sys_close(ds_srv);
+        results.fail("n4_5: getsockname(dual-stack) failed");
+        return;
+    }
+    let ds_port = u16::from_be(ds_local.sin6_port);
+
+    // 4a. AF_INET client -> AF_INET6 dual-stack listener -> peer is ::ffff:127.0.0.1
+    let dst_v4 = n45_make_sockaddr_in([127, 0, 0, 1], ds_port);
+    if unsafe { syscall3(SYS_CONNECT, v4_cli, dst_v4.as_ptr() as u64, 16) } != 0 {
+        sys_close(mapped_cli);
+        sys_close(v4_cli);
+        sys_close(ds_srv);
+        results.fail("n4_5: AF_INET connect to dual-stack AF_INET6 listener failed");
+        return;
+    }
+    let mut ds_peer = N45SockAddrIn6::zeroed();
+    let mut ds_peer_len: u32 = 28;
+    let ds_acc1 = unsafe {
+        syscall4(
+            SYS_ACCEPT4,
+            ds_srv,
+            &mut ds_peer as *mut _ as u64,
+            &mut ds_peer_len as *mut u32 as u64,
+            SOCK_CLOEXEC,
+        )
+    };
+    if is_error(ds_acc1)
+        || ds_peer_len != 28
+        || ds_peer.sin6_family != AF_INET6 as u16
+        || ds_peer.sin6_addr != V4_MAPPED_LO
+    {
+        sys_close(mapped_cli);
+        sys_close(v4_cli);
+        sys_close(ds_srv);
+        results.fail("n4_5: dual-stack accept did not report ::ffff:127.0.0.1");
+        return;
+    }
+    let ds_msg = b"v4-to-v6";
+    let _ = unsafe {
+        syscall6(
+            SYS_SENDTO,
+            v4_cli,
+            ds_msg.as_ptr() as u64,
+            ds_msg.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    let rn_ds = unsafe {
+        syscall6(
+            SYS_RECVFROM,
+            ds_acc1,
+            rbuf.as_mut_ptr() as u64,
+            rbuf.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    sys_close(ds_acc1);
+    sys_close(v4_cli);
+    if rn_ds != ds_msg.len() as u64 || &rbuf[..ds_msg.len()] != ds_msg {
+        sys_close(mapped_cli);
+        sys_close(ds_srv);
+        results.fail("n4_5: dual-stack data exchange failed");
+        return;
+    }
+
+    // 4b. AF_INET6 client -> ::ffff:127.0.0.1:ds_port
+    let dst_mapped = N45SockAddrIn6::new(V4_MAPPED_LO, ds_port);
+    if unsafe { syscall3(SYS_CONNECT, mapped_cli, &dst_mapped as *const _ as u64, 28) } != 0 {
+        sys_close(mapped_cli);
+        sys_close(ds_srv);
+        results.fail("n4_5: AF_INET6 connect to ::ffff:127.0.0.1 failed");
+        return;
+    }
+    let ds_acc2 = unsafe { syscall4(SYS_ACCEPT4, ds_srv, 0, 0, SOCK_CLOEXEC) };
+    if is_error(ds_acc2) {
+        sys_close(mapped_cli);
+        sys_close(ds_srv);
+        results.fail("n4_5: accept for ::ffff:127.0.0.1 client failed");
+        return;
+    }
+    sys_close(ds_acc2);
+    sys_close(mapped_cli);
+    sys_close(ds_srv);
+
+    // 4c. IPV6_V6ONLY=1: reject post-bind toggle (EINVAL), allow AF_INET co-bind,
+    // and reject connect(::ffff:127.0.0.1) with ENETUNREACH (101).
+    let v6o_srv = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    let v4_co = unsafe { syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    let v6o_cli = unsafe { syscall3(SYS_SOCKET, AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    if is_error(v6o_srv) || is_error(v4_co) || is_error(v6o_cli) {
+        results.fail("n4_5: IPV6_V6ONLY socket creation failed");
+        return;
+    }
+    let one: i32 = 1;
+    let zero: i32 = 0;
+    if unsafe {
+        syscall5(
+            SYS_SETSOCKOPT,
+            v6o_srv,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            &one as *const i32 as u64,
+            4,
+        )
+    } != 0
+        || unsafe {
+            syscall5(
+                SYS_SETSOCKOPT,
+                v6o_cli,
+                IPPROTO_IPV6,
+                IPV6_V6ONLY,
+                &one as *const i32 as u64,
+                4,
+            )
+        } != 0
+        || unsafe { syscall3(SYS_BIND, v6o_srv, &bind_any6 as *const _ as u64, 28) } != 0
+    {
+        sys_close(v6o_cli);
+        sys_close(v4_co);
+        sys_close(v6o_srv);
+        results.fail("n4_5: IPV6_V6ONLY=1 bind(::) failed");
+        return;
+    }
+    // Post-bind IPV6_V6ONLY mutation must fail with EINVAL.
+    if err_of(unsafe {
+        syscall5(
+            SYS_SETSOCKOPT,
+            v6o_srv,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            &zero as *const i32 as u64,
+            4,
+        )
+    } as i64)
+        != EINVAL
+    {
+        sys_close(v6o_cli);
+        sys_close(v4_co);
+        sys_close(v6o_srv);
+        results.fail("n4_5: post-bind IPV6_V6ONLY mutation did not return EINVAL");
+        return;
+    }
+    let mut v6o_local = N45SockAddrIn6::zeroed();
+    let mut v6o_len: u32 = 28;
+    let _ = unsafe {
+        syscall3(
+            SYS_GETSOCKNAME,
+            v6o_srv,
+            &mut v6o_local as *mut _ as u64,
+            &mut v6o_len as *mut u32 as u64,
+        )
+    };
+    let v6o_port = u16::from_be(v6o_local.sin6_port);
+    // AF_INET co-bind on same port must succeed when IPv6 socket is V6ONLY.
+    let v4_co_addr = n45_make_sockaddr_in([0, 0, 0, 0], v6o_port);
+    if unsafe { syscall3(SYS_BIND, v4_co, v4_co_addr.as_ptr() as u64, 16) } != 0 {
+        sys_close(v6o_cli);
+        sys_close(v4_co);
+        sys_close(v6o_srv);
+        results.fail("n4_5: AF_INET co-bind alongside IPV6_V6ONLY=1 failed");
+        return;
+    }
+    // IPV6_V6ONLY=1 client connecting to ::ffff:127.0.0.1 must fail with ENETUNREACH (101).
+    let blocked_mapped = N45SockAddrIn6::new(V4_MAPPED_LO, v6o_port);
+    if err_of(
+        unsafe { syscall3(SYS_CONNECT, v6o_cli, &blocked_mapped as *const _ as u64, 28) } as i64,
+    ) != 101
+    {
+        sys_close(v6o_cli);
+        sys_close(v4_co);
+        sys_close(v6o_srv);
+        results.fail("n4_5: IPV6_V6ONLY=1 connect(::ffff:127.0.0.1) did not return ENETUNREACH");
+        return;
+    }
+    sys_close(v6o_cli);
+    sys_close(v4_co);
+    sys_close(v6o_srv);
+
+    results.pass(N45_LEG);
 }

@@ -36,8 +36,9 @@
 //! - Source routing is rejected
 //! - Broadcast/multicast sources are rejected
 
+use alloc::vec::Vec;
 use core::cmp;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, Once};
 
 use crate::arp::{process_arp, ArpCache, ArpError, ArpResult, ArpStats};
@@ -45,7 +46,7 @@ use crate::buffer::{BufPool, NetBuf};
 use crate::device::{RxError, TxError};
 use crate::ethernet::{
     build_ethernet_frame_from_parts, parse_ethernet, try_build_ethernet_frame_from_parts, EthAddr,
-    EthHeader, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    EthHeader, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
 };
 use crate::firewall::{try_firewall_table_for_ns, FirewallAction, FirewallPacket, FirewallVerdict};
 use crate::fragment::{
@@ -59,12 +60,26 @@ use crate::ipv4::{
     build_ipv4_header, compute_checksum, parse_ipv4, parse_ipv4_loopback, Ipv4Addr, Ipv4Error,
     Ipv4Header, Ipv4Proto, IPV4_HEADER_MIN_LEN,
 };
+use crate::ipv6::{
+    build_icmpv6_echo_reply, build_ipv6_header, build_ndp_neighbor_advertisement, parse_icmpv6,
+    parse_ipv6, parse_ndp_neighbor_solicitation, Ipv6Addr, Ipv6Error, ICMPV6_TYPE_ECHO_REQUEST,
+    ICMPV6_TYPE_NEIGHBOR_SOLICITATION, IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP, IPV6_NEXT_UDP,
+};
+use crate::route::{
+    Ipv4RouteEntry, Ipv6RouteEntry, RouteError, RouteLookupV4, RouteLookupV6, RouteTable,
+    DEFAULT_ETH_MTU, DEFAULT_LO_MTU, IFF_BROADCAST, IFF_MULTICAST, IFF_RUNNING, IFF_UP,
+    IFINDEX_ETH0, MAX_ETH_MTU, MAX_LO_MTU, MIN_ETH_MTU, MIN_LO_MTU,
+};
 use crate::socket::{socket_table, TcpConnectResult, TcpReplyBinding};
 use crate::tcp::{
-    build_tcp_segment, parse_tcp_header, parse_tcp_options, verify_tcp_checksum, TcpError,
-    TcpHeader, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_HEADER_MIN_LEN,
+    build_tcp_segment, parse_tcp_header, parse_tcp_options, verify_tcp_checksum,
+    verify_tcp_checksum_v6, TcpError, TcpHeader, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST,
+    TCP_FLAG_SYN, TCP_HEADER_MIN_LEN,
 };
-use crate::udp::{parse_udp, parse_udp_header, UdpError, UdpHeader, UdpStats, UDP_HEADER_LEN};
+use crate::udp::{
+    parse_udp, parse_udp_header, verify_udp_checksum_v6, UdpError, UdpHeader, UdpStats,
+    UDP_HEADER_LEN,
+};
 use crate::WirePacket;
 use crate::{DEFAULT_MTU, ETH_HEADER_SIZE};
 use cap::NamespaceId;
@@ -83,8 +98,14 @@ pub struct NetStats {
     pub rx_errors: AtomicU64,
     /// IPv4 packets received
     pub ipv4_rx: AtomicU64,
+    /// IPv6 packets received
+    pub ipv6_rx: AtomicU64,
     /// ICMP packets received
     pub icmp_rx: AtomicU64,
+    /// ICMPv6 packets received
+    pub icmpv6_rx: AtomicU64,
+    /// ICMPv6 replies transmitted
+    pub icmpv6_tx: AtomicU64,
     /// ICMP echo requests received
     pub icmp_echo_rx: AtomicU64,
     /// ICMP echo replies sent
@@ -112,7 +133,10 @@ impl NetStats {
             rx_packets: AtomicU64::new(0),
             rx_errors: AtomicU64::new(0),
             ipv4_rx: AtomicU64::new(0),
+            ipv6_rx: AtomicU64::new(0),
             icmp_rx: AtomicU64::new(0),
+            icmpv6_rx: AtomicU64::new(0),
+            icmpv6_tx: AtomicU64::new(0),
             icmp_echo_rx: AtomicU64::new(0),
             icmp_echo_tx: AtomicU64::new(0),
             rate_limited: AtomicU64::new(0),
@@ -141,8 +165,23 @@ impl NetStats {
     }
 
     #[inline]
+    fn inc_ipv6_rx(&self) {
+        self.ipv6_rx.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
     fn inc_icmp_rx(&self) {
         self.icmp_rx.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn inc_icmpv6_rx(&self) {
+        self.icmpv6_rx.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn inc_icmpv6_tx(&self) {
+        self.icmpv6_tx.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -388,6 +427,8 @@ pub enum DropReason {
     EthParseError,
     /// IPv4 parsing/validation failed
     Ipv4Error(Ipv4Error),
+    /// IPv6 parsing/validation failed
+    Ipv6Error(Ipv6Error),
     /// ICMP parsing failed
     IcmpError(IcmpError),
     /// ARP processing error
@@ -493,9 +534,11 @@ pub fn process_frame(
         }
     };
 
-    // MAC filtering: only accept frames addressed to us or broadcast
-    // This prevents processing stray traffic and reflection attacks
-    if eth_hdr.dst != our_mac && !eth_hdr.dst.is_broadcast() {
+    // MAC filtering: accept frames addressed to us, broadcast, or IPv6 Ethernet
+    // multicast (33:33:xx:xx:xx:xx, RFC 2464 §7) for NDP / solicited-node traffic.
+    let is_ipv6_mcast_mac =
+        eth_hdr.ethertype == ETHERTYPE_IPV6 && eth_hdr.dst.0[0] == 0x33 && eth_hdr.dst.0[1] == 0x33;
+    if eth_hdr.dst != our_mac && !eth_hdr.dst.is_broadcast() && !is_ipv6_mcast_mac {
         // Not for us - silently drop without incrementing error counter
         return ProcessResult::Handled;
     }
@@ -514,6 +557,7 @@ pub fn process_frame(
                 now_ms,
             )
         }
+        ETHERTYPE_IPV6 => process_ipv6(eth_payload, &eth_hdr, our_mac, stats, net_ns_id, now_ms),
         ETHERTYPE_ARP => {
             // D3-NETNS-DATAPLANE: resolve the RECEIVING namespace's ARP cache
             // through the kernel_core hook. Fail-closed: an ARP frame may only
@@ -706,6 +750,13 @@ fn egress_firewall_allows_prepared(
         Err(_) => return EgressFirewallDecision::Malformed,
     };
     if eth_hdr.ethertype != ETHERTYPE_IPV4 {
+        if eth_hdr.ethertype == ETHERTYPE_IPV6 {
+            // Fail closed on malformed kernel-generated IPv6 replies.
+            return match parse_ipv6(ip_payload) {
+                Ok(_) => EgressFirewallDecision::Allow,
+                Err(_) => EgressFirewallDecision::Malformed,
+            };
+        }
         return EgressFirewallDecision::Allow;
     }
 
@@ -799,6 +850,13 @@ fn egress_firewall_allows_prepared(
         Err(_) => return EgressFirewallDecision::Malformed,
     };
     if eth_hdr.ethertype != ETHERTYPE_IPV4 {
+        if eth_hdr.ethertype == ETHERTYPE_IPV6 {
+            // Fail closed on malformed kernel-generated IPv6 replies.
+            return match parse_ipv6(ip_payload) {
+                Ok(_) => EgressFirewallDecision::Allow,
+                Err(_) => EgressFirewallDecision::Malformed,
+            };
+        }
         return EgressFirewallDecision::Allow;
     }
 
@@ -847,6 +905,253 @@ fn egress_firewall_allows_prepared(
         EgressFirewallDecision::Allow
     } else {
         EgressFirewallDecision::Deny
+    }
+}
+
+/// Process an incoming wire IPv6 packet (RFC 8200 / ICMPv6 / NDP / UDP / TCP).
+fn process_ipv6(
+    packet: &[u8],
+    eth_hdr: &EthHeader,
+    our_mac: EthAddr,
+    stats: &NetStats,
+    net_ns_id: NamespaceId,
+    now_ms: u64,
+) -> ProcessResult {
+    stats.inc_ipv6_rx();
+
+    let (ip6_hdr, payload) = match parse_ipv6(packet) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            stats.inc_rx_errors();
+            return ProcessResult::Dropped(DropReason::Ipv6Error(e));
+        }
+    };
+
+    // RFC 8200 / anti-spoofing: never accept multicast source addresses.
+    // Unspecified (::) source is only valid for DAD Neighbor Solicitation.
+    if ip6_hdr.src.is_multicast() {
+        stats.inc_rx_errors();
+        return ProcessResult::Dropped(DropReason::Ipv6Error(Ipv6Error::MulticastSource));
+    }
+
+    let our_ll6 = Ipv6Addr::from_eui64(our_mac);
+    let our_sn_mcast = our_ll6.map(|a| a.solicited_node_multicast());
+    let dst_for_us = our_ll6 == Some(ip6_hdr.dst)
+        || ip6_hdr.dst == Ipv6Addr::LOOPBACK
+        || ip6_hdr.dst == Ipv6Addr::ALL_NODES_LINK_LOCAL
+        || our_sn_mcast == Some(ip6_hdr.dst);
+    if !dst_for_us {
+        return ProcessResult::Handled;
+    }
+
+    match ip6_hdr.next_header {
+        IPV6_NEXT_ICMPV6 => {
+            stats.inc_icmpv6_rx();
+            let (icmp6, icmp6_body) = match parse_icmpv6(ip6_hdr.src, ip6_hdr.dst, payload) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    stats.inc_rx_errors();
+                    return ProcessResult::Dropped(DropReason::Ipv6Error(e));
+                }
+            };
+
+            match icmp6.msg_type {
+                ICMPV6_TYPE_ECHO_REQUEST => {
+                    if ip6_hdr.src.is_unspecified() {
+                        return ProcessResult::Handled;
+                    }
+                    if !ICMP_RATE_LIMITER.allow(now_ms) {
+                        stats.inc_rate_limited();
+                        return ProcessResult::Dropped(DropReason::RateLimited);
+                    }
+                    let reply_src = if ip6_hdr.dst.is_multicast() {
+                        match our_ll6 {
+                            Some(ll) => ll,
+                            None => return ProcessResult::Handled,
+                        }
+                    } else {
+                        ip6_hdr.dst
+                    };
+                    let Ok(icmp_reply) =
+                        build_icmpv6_echo_reply(reply_src, ip6_hdr.src, icmp6_body)
+                    else {
+                        return ProcessResult::Handled;
+                    };
+                    if icmp_reply.len() > u16::MAX as usize {
+                        return ProcessResult::Handled;
+                    }
+                    let reply_ip6 = build_ipv6_header(
+                        reply_src,
+                        ip6_hdr.src,
+                        IPV6_NEXT_ICMPV6,
+                        icmp_reply.len() as u16,
+                        64,
+                        0,
+                        0,
+                    );
+                    let Ok(frame) = try_build_ethernet_frame_from_parts(
+                        eth_hdr.src,
+                        our_mac,
+                        ETHERTYPE_IPV6,
+                        &[&reply_ip6, &icmp_reply],
+                    ) else {
+                        return ProcessResult::Handled;
+                    };
+                    stats.inc_icmpv6_tx();
+                    ProcessResult::Reply(PreparedReply::new(frame))
+                }
+                ICMPV6_TYPE_NEIGHBOR_SOLICITATION => {
+                    // RFC 4861 §7.1.1: Neighbor Solicitation MUST have Hop Limit == 255.
+                    if ip6_hdr.hop_limit != 255 {
+                        stats.inc_rx_errors();
+                        return ProcessResult::Dropped(DropReason::Ipv6Error(
+                            Ipv6Error::UnsupportedMessage,
+                        ));
+                    }
+                    let (target, _src_ll_mac) = match parse_ndp_neighbor_solicitation(icmp6_body) {
+                        Ok(ns) => ns,
+                        Err(e) => {
+                            stats.inc_rx_errors();
+                            return ProcessResult::Dropped(DropReason::Ipv6Error(e));
+                        }
+                    };
+                    let Some(ll6) = our_ll6 else {
+                        return ProcessResult::Handled;
+                    };
+                    if target != ll6 {
+                        return ProcessResult::Handled;
+                    }
+                    if !ICMP_RATE_LIMITER.allow(now_ms) {
+                        stats.inc_rate_limited();
+                        return ProcessResult::Dropped(DropReason::RateLimited);
+                    }
+                    let solicited = !ip6_hdr.src.is_unspecified();
+                    let reply_dst = if solicited {
+                        ip6_hdr.src
+                    } else {
+                        Ipv6Addr::ALL_NODES_LINK_LOCAL
+                    };
+                    let reply_eth_dst = if solicited {
+                        eth_hdr.src
+                    } else {
+                        // All-nodes multicast Ethernet MAC: 33:33:00:00:00:01
+                        EthAddr([0x33, 0x33, 0x00, 0x00, 0x00, 0x01])
+                    };
+                    let na =
+                        build_ndp_neighbor_advertisement(ll6, reply_dst, ll6, our_mac, solicited);
+                    let reply_ip6 = build_ipv6_header(
+                        ll6,
+                        reply_dst,
+                        IPV6_NEXT_ICMPV6,
+                        na.len() as u16,
+                        255,
+                        0,
+                        0,
+                    );
+                    let Ok(frame) = try_build_ethernet_frame_from_parts(
+                        reply_eth_dst,
+                        our_mac,
+                        ETHERTYPE_IPV6,
+                        &[&reply_ip6, &na],
+                    ) else {
+                        return ProcessResult::Handled;
+                    };
+                    stats.inc_icmpv6_tx();
+                    ProcessResult::Reply(PreparedReply::new(frame))
+                }
+                _ => ProcessResult::Handled,
+            }
+        }
+        IPV6_NEXT_UDP => {
+            if ip6_hdr.src.is_unspecified() {
+                stats.inc_rx_errors();
+                return ProcessResult::Dropped(DropReason::Ipv6Error(
+                    Ipv6Error::UnsupportedMessage,
+                ));
+            }
+            let udp_hdr = match parse_udp_header(payload) {
+                Ok(h) => h,
+                Err(e) => {
+                    stats.inc_rx_errors();
+                    return ProcessResult::Dropped(DropReason::UdpError(e));
+                }
+            };
+            if udp_hdr.length as usize != payload.len() || payload.len() < UDP_HEADER_LEN {
+                stats.inc_rx_errors();
+                return ProcessResult::Dropped(DropReason::UdpError(UdpError::LengthMismatch));
+            }
+            if !verify_udp_checksum_v6(ip6_hdr.src, ip6_hdr.dst, payload) {
+                stats.inc_rx_errors();
+                return ProcessResult::Dropped(DropReason::UdpError(UdpError::ChecksumInvalid));
+            }
+            let udp_data = &payload[UDP_HEADER_LEN..];
+            let _ = socket_table().deliver_udp_v6(
+                net_ns_id,
+                ip6_hdr.src,
+                udp_hdr.src_port,
+                ip6_hdr.dst,
+                udp_hdr.dst_port,
+                udp_data,
+                now_ms,
+            );
+            ProcessResult::Handled
+        }
+        IPV6_NEXT_TCP => {
+            if ip6_hdr.src.is_unspecified() || ip6_hdr.dst.is_multicast() {
+                stats.inc_rx_errors();
+                return ProcessResult::Dropped(DropReason::Ipv6Error(
+                    Ipv6Error::UnsupportedMessage,
+                ));
+            }
+            let tcp_hdr = match parse_tcp_header(payload) {
+                Ok(h) => h,
+                Err(e) => {
+                    stats.inc_rx_errors();
+                    return ProcessResult::Dropped(DropReason::TcpError(e));
+                }
+            };
+            if tcp_hdr.header_len() > payload.len() {
+                stats.inc_rx_errors();
+                return ProcessResult::Dropped(DropReason::TcpError(TcpError::Truncated));
+            }
+            if !verify_tcp_checksum_v6(ip6_hdr.src, ip6_hdr.dst, payload) {
+                stats.inc_rx_errors();
+                return ProcessResult::Dropped(DropReason::TcpError(TcpError::BadChecksum));
+            }
+            let tcp_data = &payload[tcp_hdr.header_len()..];
+            if let Some((r_src, r_dst, r_tcp)) = socket_table().handle_tcp_v6_segment(
+                net_ns_id,
+                ip6_hdr.src,
+                ip6_hdr.dst,
+                &tcp_hdr,
+                tcp_data,
+            ) {
+                if r_tcp.len() <= u16::MAX as usize {
+                    let reply_ip6 = build_ipv6_header(
+                        r_src,
+                        r_dst,
+                        IPV6_NEXT_TCP,
+                        r_tcp.len() as u16,
+                        64,
+                        0,
+                        0,
+                    );
+                    if let Ok(frame) = try_build_ethernet_frame_from_parts(
+                        eth_hdr.src,
+                        our_mac,
+                        ETHERTYPE_IPV6,
+                        &[&reply_ip6, &r_tcp],
+                    ) {
+                        return ProcessResult::Reply(PreparedReply::new(frame));
+                    }
+                }
+            }
+            ProcessResult::Handled
+        }
+        _ => {
+            stats.inc_unsupported_proto();
+            ProcessResult::Dropped(DropReason::UnsupportedProtocol)
+        }
     }
 }
 
@@ -1636,16 +1941,192 @@ pub struct NetConfigSnapshot {
 struct NetState {
     config: Mutex<NetConfig>,
     arp: Mutex<ArpCache>,
+    routes: Mutex<RouteTable>,
+    eth0_flags: AtomicU16,
+    eth0_mtu: AtomicU32,
+    lo_mtu: AtomicU32,
 }
 
 static NET_STATE: Once<NetState> = Once::new();
 
 #[inline]
 fn net_state() -> &'static NetState {
-    NET_STATE.call_once(|| NetState {
-        config: Mutex::new(NetConfig::default()),
-        arp: Mutex::new(ArpCache::with_defaults()),
+    NET_STATE.call_once(|| {
+        let cfg = NetConfig::default();
+        let snap = NetConfigSnapshot {
+            our_ip: cfg.our_ip,
+            our_mac: cfg.our_mac,
+            gateway_ip: cfg.gateway_ip,
+            gateway_mac: cfg.gateway_mac,
+            subnet_prefix_len: cfg.subnet_prefix_len,
+        };
+        let routes = RouteTable::default_for_config(&snap);
+        NetState {
+            config: Mutex::new(cfg),
+            arp: Mutex::new(ArpCache::with_defaults()),
+            routes: Mutex::new(routes),
+            eth0_flags: AtomicU16::new(IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST),
+            eth0_mtu: AtomicU32::new(DEFAULT_ETH_MTU),
+            lo_mtu: AtomicU32::new(DEFAULT_LO_MTU),
+        }
     })
+}
+
+/// Get root namespace `eth0` interface flags (`IFF_*`).
+pub fn root_eth0_flags() -> u16 {
+    net_state().eth0_flags.load(Ordering::Acquire)
+}
+
+/// Update root namespace `eth0` interface flags (`SIOCSIFFLAGS`).
+///
+/// Preserves hardware capability bits (`IFF_BROADCAST | IFF_MULTICAST`) and keeps
+/// `IFF_RUNNING` coherent with `IFF_UP`.
+pub fn set_root_eth0_flags(requested: u16) -> u16 {
+    let up = (requested & IFF_UP) != 0;
+    let mut normalized = (requested & !(IFF_RUNNING)) | IFF_BROADCAST | IFF_MULTICAST;
+    if up {
+        normalized |= IFF_UP | IFF_RUNNING;
+    } else {
+        normalized &= !(IFF_UP | IFF_RUNNING);
+    }
+    net_state().eth0_flags.store(normalized, Ordering::Release);
+    normalized
+}
+
+/// Get root namespace `eth0` MTU.
+pub fn root_eth0_mtu() -> u32 {
+    net_state().eth0_mtu.load(Ordering::Acquire)
+}
+
+/// Set root namespace `eth0` MTU (`MIN_ETH_MTU..=MAX_ETH_MTU`).
+pub fn set_root_eth0_mtu(mtu: u32) -> Result<(), RouteError> {
+    if !(MIN_ETH_MTU..=MAX_ETH_MTU).contains(&mtu) {
+        return Err(RouteError::InvalidAddress);
+    }
+    net_state().eth0_mtu.store(mtu, Ordering::Release);
+    Ok(())
+}
+
+/// Get root namespace `lo` MTU.
+pub fn root_lo_mtu() -> u32 {
+    net_state().lo_mtu.load(Ordering::Acquire)
+}
+
+/// Set root namespace `lo` MTU (`MIN_LO_MTU..=MAX_LO_MTU`).
+pub fn set_root_lo_mtu(mtu: u32) -> Result<(), RouteError> {
+    if !(MIN_LO_MTU..=MAX_LO_MTU).contains(&mtu) {
+        return Err(RouteError::InvalidAddress);
+    }
+    net_state().lo_mtu.store(mtu, Ordering::Release);
+    Ok(())
+}
+
+/// Update root namespace `eth0` IPv4 address (`SIOCSIFADDR`) and sync connected route.
+pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
+    if ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_loopback()
+        || ip.octets()[0] == 0
+    {
+        return Err(RouteError::InvalidAddress);
+    }
+    let state = net_state();
+    let snap = {
+        let mut cfg = state.config.lock();
+        if cfg.subnet_prefix_len <= 30 {
+            let mask: u32 = u32::MAX << (32 - u32::from(cfg.subnet_prefix_len));
+            let host = u32::from_be_bytes(ip.octets()) & !mask;
+            if host == 0 || host == !mask {
+                return Err(RouteError::InvalidAddress);
+            }
+        }
+        cfg.our_ip = ip;
+        NetConfigSnapshot {
+            our_ip: cfg.our_ip,
+            our_mac: cfg.our_mac,
+            gateway_ip: cfg.gateway_ip,
+            gateway_mac: cfg.gateway_mac,
+            subnet_prefix_len: cfg.subnet_prefix_len,
+        }
+    };
+    state.routes.lock().sync_connected_and_default(&snap);
+    Ok(())
+}
+
+/// Update root namespace `eth0` subnet prefix length (`SIOCSIFNETMASK`) and sync connected route.
+pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
+    if prefix_len == 0 || prefix_len > 32 {
+        return Err(RouteError::InvalidPrefix);
+    }
+    let state = net_state();
+    let snap = {
+        let mut cfg = state.config.lock();
+        cfg.subnet_prefix_len = prefix_len;
+        NetConfigSnapshot {
+            our_ip: cfg.our_ip,
+            our_mac: cfg.our_mac,
+            gateway_ip: cfg.gateway_ip,
+            gateway_mac: cfg.gateway_mac,
+            subnet_prefix_len: cfg.subnet_prefix_len,
+        }
+    };
+    state.routes.lock().sync_connected_and_default(&snap);
+    Ok(())
+}
+
+/// Add an IPv4 route to the root namespace routing table.
+pub fn root_add_v4_route(entry: Ipv4RouteEntry) -> Result<(), RouteError> {
+    net_state().routes.lock().add_v4(entry)
+}
+
+/// Delete an IPv4 route from the root namespace routing table.
+pub fn root_del_v4_route(
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+) -> Result<(), RouteError> {
+    net_state().routes.lock().del_v4(dst, prefix_len, gateway)
+}
+
+/// Look up an IPv4 destination in the root namespace routing table.
+pub fn root_lookup_v4_route(dst: Ipv4Addr) -> Option<RouteLookupV4> {
+    let state = net_state();
+    let our_ip = state.config.lock().our_ip;
+    Some(state.routes.lock().lookup_v4(dst, Some(our_ip)))
+}
+
+/// Snapshot all IPv4 routes in the root namespace routing table.
+pub fn root_list_v4_routes() -> Vec<Ipv4RouteEntry> {
+    net_state().routes.lock().routes_v4().to_vec()
+}
+
+/// Add an IPv6 route to the root namespace routing table.
+pub fn root_add_v6_route(entry: Ipv6RouteEntry) -> Result<(), RouteError> {
+    net_state().routes.lock().add_v6(entry)
+}
+
+/// Delete an IPv6 route from the root namespace routing table.
+pub fn root_del_v6_route(
+    dst: Ipv6Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv6Addr>,
+) -> Result<(), RouteError> {
+    net_state().routes.lock().del_v6(dst, prefix_len, gateway)
+}
+
+/// Look up an IPv6 destination in the root namespace routing table.
+pub fn root_lookup_v6_route(dst: Ipv6Addr) -> Option<RouteLookupV6> {
+    let ll = {
+        let cfg = network_config();
+        Ipv6Addr::from_eui64(cfg.our_mac)
+    };
+    Some(net_state().routes.lock().lookup_v6(dst, None, ll))
+}
+
+/// Snapshot all IPv6 routes in the root namespace routing table.
+pub fn root_list_v6_routes() -> Vec<Ipv6RouteEntry> {
+    net_state().routes.lock().routes_v6().to_vec()
 }
 
 /// Resolve MAC address from network device if not yet set.
@@ -1900,14 +2381,42 @@ fn resolve_dst_mac_inner(
     cfg: &NetConfigSnapshot,
     net_ns_id: u64,
 ) -> Result<ResolvedDst, TxError> {
-    let hop = match next_hop(dst_ip, cfg) {
+    let mut hop = match next_hop(dst_ip, cfg) {
         NextHop::Local | NextHop::Unroutable => return Err(TxError::Unreachable),
         routable => routable,
     };
 
+    // N4.5: Consult the per-namespace routing table when a custom route overrides
+    // the default snapshot next-hop (e.g., an added via-gateway or on-link route).
+    let mut custom_gw: Option<Ipv4Addr> = None;
+    let route_lookup = if crate::socket::netns_device_hooks_registered() {
+        crate::socket::netns_route_lookup_v4(net_ns_id, dst_ip, Some(cfg.our_ip))
+    } else if net_ns_id == 0 {
+        root_lookup_v4_route(dst_ip)
+    } else {
+        None
+    };
+    if let Some(lookup) = route_lookup {
+        match lookup {
+            RouteLookupV4::Local => return Err(TxError::Unreachable),
+            RouteLookupV4::OnLink { ifindex } if ifindex == IFINDEX_ETH0 => {
+                hop = NextHop::OnLink;
+            }
+            RouteLookupV4::Gateway { gw, .. } => {
+                hop = NextHop::Gateway;
+                if gw != cfg.gateway_ip {
+                    custom_gw = Some(gw);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // R162-20 FIX: Use actual kernel time for ARP cache TTL checks.
     // Previously hardcoded to 0, causing dynamic entries to never expire.
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+    let arp_target = custom_gw.unwrap_or(dst_ip);
+    let needs_arp = hop == NextHop::OnLink || custom_gw.is_some();
 
     match crate::socket::netns_arp_cache(net_ns_id) {
         Some(cache) => {
@@ -1919,8 +2428,8 @@ fn resolve_dst_mac_inner(
             // entry (see ArpCache::seed_static_gateway).
             let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
 
-            if hop == NextHop::OnLink {
-                if let Some(mac) = cache.lookup(dst_ip, now_ms) {
+            if needs_arp {
+                if let Some(mac) = cache.lookup(arp_target, now_ms) {
                     return Ok(ResolvedDst::Mac(mac));
                 }
                 // v2: no fallback, no metering, no probe claims — the TX
@@ -1946,8 +2455,8 @@ fn resolve_dst_mac_inner(
             // entry (see ArpCache::seed_static_gateway).
             let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
 
-            if hop == NextHop::OnLink {
-                if let Some(mac) = cache.lookup(dst_ip, now_ms) {
+            if needs_arp {
+                if let Some(mac) = cache.lookup(arp_target, now_ms) {
                     return Ok(ResolvedDst::Mac(mac));
                 }
                 // Pre-registration parking would STRAND frames (the drain
@@ -1962,7 +2471,7 @@ fn resolve_dst_mac_inner(
             // (the TX ownership gate downstream denies the transmit); an
             // on-link miss fails HERE — v2 retired the sliver where a
             // dead-namespace frame could leave carrying the gateway MAC.
-            if hop == NextHop::OnLink {
+            if needs_arp {
                 return Err(TxError::LinkDown);
             }
         }
@@ -2096,6 +2605,128 @@ fn netns_has_live_loopback(net_ns_id: u64) -> bool {
     } else {
         net_ns_id == 0
     }
+}
+
+/// Deliver a loopback IPv6 packet (UDP or TCP) and any resulting TCP reply chain
+/// iteratively in process context with genuine 40-byte IPv6 headers and RFC 8200
+/// pseudo-header checksum verification.
+pub fn deliver_loopback_v6_chain(
+    net_ns_id: u64,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    next_header: u8,
+    hop_limit: u8,
+    traffic_class: u8,
+    l4_payload: &[u8],
+) -> Result<(), TxError> {
+    if !netns_has_live_loopback(net_ns_id) {
+        return Err(TxError::LinkDown);
+    }
+    if l4_payload.is_empty() || l4_payload.len() > u16::MAX as usize {
+        return Err(TxError::InvalidBuffer);
+    }
+    let ip6_hdr = build_ipv6_header(
+        src,
+        dst,
+        next_header,
+        l4_payload.len() as u16,
+        hop_limit.max(1),
+        traffic_class,
+        0,
+    );
+    let initial_pkt =
+        WirePacket::try_from_slices(&[&ip6_hdr, l4_payload]).map_err(|_| TxError::NoMemory)?;
+
+    let stats = rx_ingress_net_stats();
+    let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+
+    let mut ring: [Option<WirePacket>; MAX_LOOPBACK_CHAIN] = [const { None }; MAX_LOOPBACK_CHAIN];
+    ring[0] = Some(initial_pkt);
+    let mut head = 0usize;
+    let mut tail = 1usize;
+    let mut steps = 0usize;
+
+    while head != tail && steps < MAX_LOOPBACK_CHAIN {
+        let Some(pkt) = ring[head].take() else {
+            break;
+        };
+        head = (head + 1) % MAX_LOOPBACK_CHAIN;
+        steps += 1;
+
+        stats.inc_rx_packets();
+        stats.inc_ipv6_rx();
+        let Ok((hdr, payload)) = parse_ipv6(&pkt) else {
+            stats.inc_rx_errors();
+            continue;
+        };
+
+        match hdr.next_header {
+            IPV6_NEXT_UDP => {
+                let Ok(udp_hdr) = parse_udp_header(payload) else {
+                    stats.inc_rx_errors();
+                    continue;
+                };
+                if udp_hdr.length as usize != payload.len()
+                    || payload.len() < UDP_HEADER_LEN
+                    || !verify_udp_checksum_v6(hdr.src, hdr.dst, payload)
+                {
+                    stats.inc_rx_errors();
+                    continue;
+                }
+                let _ = socket_table().deliver_udp_v6(
+                    NamespaceId::new(net_ns_id),
+                    hdr.src,
+                    udp_hdr.src_port,
+                    hdr.dst,
+                    udp_hdr.dst_port,
+                    &payload[UDP_HEADER_LEN..],
+                    now_ms,
+                );
+            }
+            IPV6_NEXT_TCP => {
+                let Ok(tcp_hdr) = parse_tcp_header(payload) else {
+                    stats.inc_rx_errors();
+                    continue;
+                };
+                if tcp_hdr.header_len() > payload.len()
+                    || !verify_tcp_checksum_v6(hdr.src, hdr.dst, payload)
+                {
+                    stats.inc_rx_errors();
+                    continue;
+                }
+                let tcp_data = &payload[tcp_hdr.header_len()..];
+                if let Some((r_src, r_dst, r_tcp)) = socket_table().handle_tcp_v6_segment(
+                    NamespaceId::new(net_ns_id),
+                    hdr.src,
+                    hdr.dst,
+                    &tcp_hdr,
+                    tcp_data,
+                ) {
+                    if r_tcp.len() <= u16::MAX as usize {
+                        let reply_hdr = build_ipv6_header(
+                            r_src,
+                            r_dst,
+                            IPV6_NEXT_TCP,
+                            r_tcp.len() as u16,
+                            64,
+                            0,
+                            0,
+                        );
+                        if let Ok(next_pkt) = WirePacket::try_from_slices(&[&reply_hdr, &r_tcp]) {
+                            let next_tail = (tail + 1) % MAX_LOOPBACK_CHAIN;
+                            if next_tail != head {
+                                ring[tail] = Some(next_pkt);
+                                tail = next_tail;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
 }
 
 /// Deliver a committed loopback IPv4 packet and any resulting reply chain
@@ -2421,6 +3052,9 @@ fn build_frame_and_transmit_opts(
     // the complete send and is the same device object used by the final
     // transmit closure, eliminating a check/use gap.
     let dev = resolve_authorized_tx_device(net_ns_id)?;
+    if !crate::socket::netns_eth0_is_up(net_ns_id) {
+        return Err(TxError::LinkDown);
+    }
 
     // Conntrack-aware ct_state lookup (only with conntrack feature). Keep this
     // coupled to prepared-frame rechecks through one classifier.
@@ -5206,5 +5840,214 @@ mod tests {
         assert_eq!(tcp_refused.take_pending_error(), 111);
         assert_eq!(tcp_refused.take_pending_error(), 0);
         table.close(tcp_refused.id);
+    }
+
+    #[test]
+    fn n4_5_wire_ipv6_icmpv6_ndp_and_loopback_v6_sockets() {
+        use crate::ipv6::{
+            build_ndp_neighbor_solicitation, compute_ipv6_upper_checksum, ICMPV6_TYPE_ECHO_REPLY,
+            ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT,
+        };
+        use crate::socket::{SocketDomain, SocketLabel};
+        use cap::CapId;
+        use lsm::ProcessCtx;
+
+        let our_mac = EthAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let peer_mac = EthAddr([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+        let our_ll6 = Ipv6Addr::from_eui64(our_mac).expect("eui64");
+        let peer_ll6 = Ipv6Addr::from_eui64(peer_mac).expect("peer eui64");
+        let stats = NetStats::new();
+        let ns = NamespaceId::new(0);
+
+        // 1. Wire ICMPv6 Echo Request -> Echo Reply
+        let mut echo_req = alloc::vec![ICMPV6_TYPE_ECHO_REQUEST, 0, 0, 0, 0x12, 0x34, 0x00, 0x01];
+        echo_req.extend_from_slice(b"nilix-v6");
+        let cksum = compute_ipv6_upper_checksum(peer_ll6, our_ll6, IPV6_NEXT_ICMPV6, &echo_req);
+        echo_req[2..4].copy_from_slice(&cksum.to_be_bytes());
+        let ip6 = build_ipv6_header(
+            peer_ll6,
+            our_ll6,
+            IPV6_NEXT_ICMPV6,
+            echo_req.len() as u16,
+            64,
+            0,
+            0,
+        );
+        let frame = try_build_ethernet_frame_from_parts(
+            our_mac,
+            peer_mac,
+            ETHERTYPE_IPV6,
+            &[&ip6, &echo_req],
+        )
+        .expect("echo frame");
+        let res = process_frame(
+            frame.as_slice(),
+            our_mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &stats,
+            ns,
+            10_000,
+        );
+        let ProcessResult::Reply(reply) = res else {
+            panic!("expected ICMPv6 echo reply");
+        };
+        let (r_eth, r_ip6_bytes) = parse_ethernet(reply.as_slice()).expect("parse reply eth");
+        assert_eq!(r_eth.ethertype, ETHERTYPE_IPV6);
+        assert_eq!(r_eth.dst, peer_mac);
+        let (r_ip6, r_icmp) = parse_ipv6(r_ip6_bytes).expect("parse reply ipv6");
+        assert_eq!(r_ip6.src, our_ll6);
+        assert_eq!(r_ip6.dst, peer_ll6);
+        let (r_hdr, r_body) = parse_icmpv6(r_ip6.src, r_ip6.dst, r_icmp).expect("valid icmpv6");
+        assert_eq!(r_hdr.msg_type, ICMPV6_TYPE_ECHO_REPLY);
+        assert_eq!(&r_body[4..], b"nilix-v6");
+
+        // 2. Wire NDP Neighbor Solicitation on solicited-node multicast MAC 33:33:... -> NA
+        let sn_dst = our_ll6.solicited_node_multicast();
+        let sn_mac = EthAddr([
+            0x33,
+            0x33,
+            0xff,
+            our_ll6.0[13],
+            our_ll6.0[14],
+            our_ll6.0[15],
+        ]);
+        let ns_msg = build_ndp_neighbor_solicitation(peer_ll6, sn_dst, our_ll6, peer_mac);
+        let ns_ip6 = build_ipv6_header(
+            peer_ll6,
+            sn_dst,
+            IPV6_NEXT_ICMPV6,
+            ns_msg.len() as u16,
+            255,
+            0,
+            0,
+        );
+        let ns_frame = try_build_ethernet_frame_from_parts(
+            sn_mac,
+            peer_mac,
+            ETHERTYPE_IPV6,
+            &[&ns_ip6, &ns_msg],
+        )
+        .expect("ns frame");
+        let res = process_frame(
+            ns_frame.as_slice(),
+            our_mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &stats,
+            ns,
+            20_000,
+        );
+        let ProcessResult::Reply(na_reply) = res else {
+            panic!("expected NDP NA reply");
+        };
+        let (_na_eth, na_ip6_bytes) = parse_ethernet(na_reply.as_slice()).expect("parse na eth");
+        let (na_ip6, na_icmp) = parse_ipv6(na_ip6_bytes).expect("parse na ipv6");
+        assert_eq!(na_ip6.hop_limit, 255);
+        let (na_hdr, _na_body) = parse_icmpv6(na_ip6.src, na_ip6.dst, na_icmp).expect("valid na");
+        assert_eq!(na_hdr.msg_type, ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT);
+
+        // 3. IPv6 loopback UDP + TCP 3-way handshake + data + FIN
+        let table = socket_table();
+        let proc_ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: proc_ctx,
+            secmark: 0,
+        };
+        let u_srv = table
+            .create_udp_socket_in_domain(SocketDomain::Inet6, label, ns)
+            .expect("udp6 srv");
+        let u_cli = table
+            .create_udp_socket_in_domain(SocketDomain::Inet6, label, ns)
+            .expect("udp6 cli");
+        let u_port = table
+            .bind_udp_v6(
+                &u_srv,
+                &proc_ctx,
+                CapId::INVALID,
+                Ipv6Addr::LOOPBACK,
+                None,
+                true,
+            )
+            .expect("bind udp6");
+        table
+            .send_udp_v6_loopback(
+                &u_cli,
+                &proc_ctx,
+                CapId::INVALID,
+                Ipv6Addr::LOOPBACK,
+                u_port,
+                b"v6-udp",
+            )
+            .expect("send udp6");
+        let mut got = alloc::vec::Vec::new();
+        table
+            .recv_from_udp_with_commit(&u_srv, &proc_ctx, CapId::INVALID, Some(0), |pkt| {
+                assert_eq!(pkt.src_ip6, Some(Ipv6Addr::LOOPBACK.0));
+                got.extend_from_slice(pkt.payload());
+                Ok::<usize, ()>(pkt.payload().len())
+            })
+            .expect("recv udp6");
+        assert_eq!(got.as_slice(), b"v6-udp");
+        table.close(u_cli.id);
+        table.close(u_srv.id);
+
+        let t_srv = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, label, ns)
+            .expect("tcp6 srv");
+        let t_cli = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, label, ns)
+            .expect("tcp6 cli");
+        let t_port = table
+            .bind_tcp_v6(
+                &t_srv,
+                &proc_ctx,
+                CapId::INVALID,
+                Ipv6Addr::LOOPBACK,
+                None,
+                true,
+            )
+            .expect("bind tcp6");
+        table
+            .listen(&t_srv, &proc_ctx, CapId::INVALID, 511, true)
+            .expect("listen 511");
+        table
+            .tcp_v6_connect_loopback(
+                &t_cli,
+                &proc_ctx,
+                CapId::INVALID,
+                Ipv6Addr::LOOPBACK,
+                t_port,
+            )
+            .expect("connect tcp6");
+        assert_eq!(t_cli.tcp_state(), Some(crate::TcpState::Established));
+        let child = table
+            .poll_accept_ready(&t_srv)
+            .expect("poll accept6")
+            .expect("accepted6");
+        assert_eq!(child.remote_ip6(), Some(Ipv6Addr::LOOPBACK.0));
+        assert_eq!(
+            table
+                .tcp_v6_send_loopback(&t_cli, &proc_ctx, CapId::INVALID, b"hello-ipv6")
+                .expect("send tcp6"),
+            10
+        );
+        let mut rx = alloc::vec::Vec::new();
+        let n = table
+            .tcp_recv_with_commit(&child, &proc_ctx, CapId::INVALID, 32, Some(0), |b| {
+                rx.extend_from_slice(b);
+                Ok::<(), ()>(())
+            })
+            .expect("recv tcp6");
+        assert_eq!(n, 10);
+        assert_eq!(rx.as_slice(), b"hello-ipv6");
+        table.tcp_v6_shutdown_wr(&t_cli).expect("shutdown tcp6");
+        let eof = table
+            .tcp_recv_with_commit(&child, &proc_ctx, CapId::INVALID, 32, Some(0), |_b| {
+                Ok::<(), ()>(())
+            })
+            .expect("eof tcp6");
+        assert_eq!(eof, 0);
+        table.close(child.id);
+        table.close(t_cli.id);
+        table.close(t_srv.id);
     }
 }

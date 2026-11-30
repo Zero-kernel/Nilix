@@ -103,8 +103,34 @@ const CT_CAPACITY_PREPARE_RETRIES: usize = 16;
 const CT_FLOW_CHARGE_BYTES: usize = 1024;
 const CT_HEAP_BUDGET_BYTES: usize = mm::hard_floor_bytes(mm::HeapBudgetId::Conntrack);
 
-/// Maximum entries in the conntrack table, derived from the heap-budget arbiter.
+/// Maximum entries in the conntrack table at the 1 MiB compile-time boot floor,
+/// derived from the heap-budget arbiter.
 pub const CT_MAX_ENTRIES: usize = CT_HEAP_BUDGET_BYTES / CT_FLOW_CHARGE_BYTES;
+
+/// N4.5: Upper cap on runtime-scaled conntrack capacity for larger VMs (512M+ RAM).
+///
+/// Kept within `CONNTRACK_HARD_BYTES` (256 KiB): 1024 entries (~160 B/entry incl.
+/// BTreeMap node overhead) remain safely inside the audited 256 KiB hard ceiling
+/// while quadrupling the 1 MiB boot-floor 256-entry cap on larger VMs.
+pub const CT_MAX_SCALED_ENTRIES: usize = 1024;
+
+/// N4.5: Effective runtime conntrack table capacity.
+///
+/// Scales `CT_MAX_ENTRIES` (256) by `mm::heap_admission::admission_scale()` up to
+/// `CT_MAX_SCALED_ENTRIES` (1024) on larger VMs, while staying strictly at `256`
+/// when `admission_scale() == 1` (1 MiB boot floor and hosted unit tests).
+#[inline]
+pub fn ct_effective_max_entries() -> usize {
+    CT_MAX_ENTRIES
+        .saturating_mul(mm::heap_admission::admission_scale())
+        .min(CT_MAX_SCALED_ENTRIES)
+}
+
+/// N4.5: Effective per-tenant-namespace conntrack fair share (1/4 of global cap).
+#[inline]
+pub fn ct_effective_max_entries_per_ns() -> usize {
+    ct_effective_max_entries() / 4
+}
 
 /// R140-9 FIX: Maximum entries per network namespace.
 /// Prevents a single namespace from monopolizing the global conntrack table.
@@ -953,7 +979,7 @@ impl ConntrackTable {
                                 victim_plan.is_some_and(|victim| victim.net_ns_id == key.net_ns_id);
                             if key.net_ns_id != CT_ROOT_NS
                                 && ns_count.saturating_sub(usize::from(victim_in_requester_ns))
-                                    >= CT_MAX_ENTRIES_PER_NS
+                                    >= ct_effective_max_entries_per_ns()
                             {
                                 Ok((None, None))
                             } else {
@@ -1165,7 +1191,9 @@ impl ConntrackTable {
                     .unwrap_or(false);
                 let effective_ns_count =
                     ns_count.saturating_sub(usize::from(victim_in_requester_ns));
-                if key.net_ns_id != CT_ROOT_NS && effective_ns_count >= CT_MAX_ENTRIES_PER_NS {
+                if key.net_ns_id != CT_ROOT_NS
+                    && effective_ns_count >= ct_effective_max_entries_per_ns()
+                {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                     return CtEgressResult::Rejected(CtUpdateResult {
                         decision: CtDecision::Invalid,
@@ -1621,7 +1649,7 @@ impl ConntrackTable {
                     return Ok((None, None));
                 }
                 let replacing_expired = entries.get(&key).is_some();
-                let table_full = entries.len() >= CT_MAX_ENTRIES;
+                let table_full = entries.len() >= ct_effective_max_entries();
                 let entry_plan = if replacing_expired || table_full {
                     None
                 } else {
@@ -1791,7 +1819,7 @@ impl ConntrackTable {
             return Self::resource_rejection(dir);
         }
 
-        let table_full = entries.len() >= CT_MAX_ENTRIES;
+        let table_full = entries.len() >= ct_effective_max_entries();
         if !table_full {
             let plan = match entries.capacity_plan_for(1) {
                 Ok(plan) => plan,
@@ -2286,12 +2314,14 @@ impl ConntrackTable {
         let ns_count = ns_counts.get(&ns).copied().unwrap_or(0);
         let root_count = ns_counts.get(&CT_ROOT_NS).copied().unwrap_or(0);
         let tenant_total = table_len.saturating_sub(root_count);
+        let max_entries = ct_effective_max_entries();
+        let max_per_ns = ct_effective_max_entries_per_ns();
+        let root_reserve = max_per_ns;
         let scope = if ns != CT_ROOT_NS
-            && (ns_count >= CT_MAX_ENTRIES_PER_NS
-                || tenant_total >= CT_MAX_ENTRIES - CT_ROOT_RESERVE)
+            && (ns_count >= max_per_ns || tenant_total >= max_entries - root_reserve)
         {
             ns
-        } else if table_len >= CT_MAX_ENTRIES {
+        } else if table_len >= max_entries {
             CT_ROOT_NS
         } else {
             return Admission::Free;
@@ -2795,7 +2825,8 @@ pub fn run_conntrack_reclaim_self_test() {
     // replaceable flow (here SYN-only TCP) instead of hard-dropping every new
     // one while the table has room.
     let ns_quota: u64 = 0x7E57_0003;
-    for p in 0..CT_MAX_ENTRIES_PER_NS as u16 {
+    let per_ns_quota = ct_effective_max_entries_per_ns();
+    for p in 0..per_ns_quota as u16 {
         // The first flow is the oldest, so it is the deterministic victim.
         let seen = if p == 0 { far_future - 1 } else { far_future };
         let result = ct_process_tcp(ns_quota, ip_a, ip_b, 30000 + p, 443, SYN, 0, seen);
@@ -2809,7 +2840,7 @@ pub fn run_conntrack_reclaim_self_test() {
         ns_quota,
         ip_a,
         ip_b,
-        30000 + CT_MAX_ENTRIES_PER_NS as u16,
+        30000 + per_ns_quota as u16,
         443,
         SYN,
         0,
@@ -2831,7 +2862,7 @@ pub fn run_conntrack_reclaim_self_test() {
     );
     assert_eq!(
         ct_drain_ns(ns_quota),
-        CT_MAX_ENTRIES_PER_NS,
+        per_ns_quota,
         "conntrack: quota self-test cleanup must reclaim every flow"
     );
 }
