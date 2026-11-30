@@ -1526,6 +1526,15 @@ impl PipeHandle {
         let prepared = Self::try_prepare_descriptor()?;
         Ok(prepared.finalize(self.duplicate()))
     }
+
+    /// N4.1 (`SCM_RIGHTS`): duplicate this pipe handle with an unbound `cap_id`
+    /// while preserving underlying reader/writer refcounting.
+    fn try_duplicate_detached_descriptor(&self) -> Result<FileDescriptor, ()> {
+        let prepared = Self::try_prepare_descriptor()?;
+        let mut dup = self.duplicate();
+        dup.cap_id = spin::once::Once::new();
+        Ok(prepared.finalize(dup))
+    }
 }
 
 impl Clone for PipeHandle {
@@ -1588,6 +1597,10 @@ impl FileOps for PipeHandle {
 
     fn try_clone_box(&self) -> Result<FileDescriptor, ()> {
         self.try_duplicate_descriptor()
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<FileDescriptor, ()> {
+        self.try_duplicate_detached_descriptor()
     }
 
     fn as_any(&self) -> &dyn Any {

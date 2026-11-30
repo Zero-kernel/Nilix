@@ -373,6 +373,27 @@ STRUCT_REFS = {
                   ("msg_control", 32), ("msg_controllen", 40),
                   ("msg_flags", 48)],
     ),
+    "SockAddrUn": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/un.h struct sockaddr_un (x86-64, 110B, N4.1)",
+        fields=[("sun_family", 0, 2), ("sun_path", 2, 108)], size=110,
+        c_type="struct sockaddr_un", c_include="sys/un.h",
+        c_fields=[("sun_family", 0), ("sun_path", 2)],
+    ),
+    "CMsgHdr": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/socket.h struct cmsghdr (x86-64, 16B, N4.1)",
+        fields=[("cmsg_len", 0, 8), ("cmsg_level", 8, 4), ("cmsg_type", 12, 4)], size=16,
+        c_type="struct cmsghdr", c_include="sys/socket.h",
+        c_fields=[("cmsg_len", 0), ("cmsg_level", 8), ("cmsg_type", 12)],
+    ),
+    "UCred": dict(
+        src="syscall_abi", layer=LINUX_UAPI,
+        cite="uapi/linux/socket.h struct ucred (x86-64, 12B, N4.1 SO_PEERCRED)",
+        fields=[("pid", 0, 4), ("uid", 4, 4), ("gid", 8, 4)], size=12,
+        c_type="struct ucred", c_include="sys/socket.h",
+        c_fields=[("pid", 0), ("uid", 4), ("gid", 8)],
+    ),
     "OpenHow": dict(
         # Linux 5.6+ openat2(2). All-u64 fields defeat the in-tree size assert, so
         # a field REORDER is silent without an offset check -- exactly the drift
@@ -593,6 +614,8 @@ def emit_c(reference):
     lines.append("#include <sys/uio.h>")
     lines.append("#include <poll.h>")
     lines.append("#include <netinet/in.h>")
+    lines.append("#include <sys/socket.h>")
+    lines.append("#include <sys/un.h>")
     lines.append("#include <dirent.h>")
     lines.append("#include <sys/stat.h>")
     lines.append("#include <sys/utsname.h>")

@@ -419,6 +419,8 @@ pub extern "C" fn _start() -> ! {
     test_n3_5_xsave_avx_and_hwcap(&mut results);
     // N3.6: Voluntary kernel preemption (cond_resched) and bounded-chunk MM/teardown/writev loops.
     test_n3_6_kernel_preempt_and_chunked_mm(&mut results);
+    // N4.1: AF_UNIX (stream/dgram/seqpacket, pathname & abstract), socketpair(2), SO_PEERCRED, and SCM_RIGHTS.
+    test_n4_1_af_unix_socketpair_and_scm_rights(&mut results);
 
     // Print summary
     println("");
@@ -16773,5 +16775,824 @@ fn test_n2_3_vfs_at_setattr_statfs_and_fifo(results: &mut TestResult) {
 
     results.pass(
         "N2.3 dirfd/*at family, fchdir, truncate, setattr/chmod/chown/utimensat, hard links, statx, statfs, and FIFOs",
+    );
+}
+
+// ============================================================================
+// N4.1: AF_UNIX, socketpair(2), SO_PEERCRED, and SCM_RIGHTS
+// ============================================================================
+
+const N41_SYS_SOCKET: u64 = 41;
+const N41_SYS_CONNECT: u64 = 42;
+const N41_SYS_ACCEPT: u64 = 43;
+const N41_SYS_SENDTO: u64 = 44;
+const N41_SYS_RECVFROM: u64 = 45;
+const N41_SYS_SENDMSG: u64 = 46;
+const N41_SYS_RECVMSG: u64 = 47;
+const N41_SYS_SHUTDOWN: u64 = 48;
+const N41_SYS_BIND: u64 = 49;
+const N41_SYS_LISTEN: u64 = 50;
+const N41_SYS_GETSOCKNAME: u64 = 51;
+const N41_SYS_GETPEERNAME: u64 = 52;
+const N41_SYS_SOCKETPAIR: u64 = 53;
+const N41_SYS_GETSOCKOPT: u64 = 55;
+const N41_SYS_ACCEPT4: u64 = 288;
+const N41_SYS_POLL: u64 = 7;
+const N41_SYS_LSEEK: u64 = 8;
+const N41_SYS_FCNTL: u64 = 72;
+const N41_SYS_UNLINK: u64 = 87;
+
+const N41_AF_UNIX: u64 = 1;
+const N41_SOCK_STREAM: u64 = 1;
+const N41_SOCK_DGRAM: u64 = 2;
+const N41_SOCK_SEQPACKET: u64 = 5;
+const N41_SOCK_NONBLOCK: u64 = 0o4000;
+const N41_SOCK_CLOEXEC: u64 = 0o2000000;
+
+const N41_SOL_SOCKET: u64 = 1;
+const N41_SO_TYPE: u64 = 3;
+const N41_SO_PEERCRED: u64 = 17;
+const N41_SO_ACCEPTCONN: u64 = 30;
+const N41_SCM_RIGHTS: i32 = 1;
+
+const N41_MSG_PEEK: u64 = 0x02;
+const N41_MSG_CTRUNC: i32 = 0x08;
+const N41_MSG_TRUNC: i32 = 0x20;
+const N41_MSG_DONTWAIT: u64 = 0x40;
+const N41_MSG_EOR: i32 = 0x80;
+const N41_MSG_NOSIGNAL: u64 = 0x4000;
+const N41_MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+
+const N41_F_GETFD: u64 = 1;
+const N41_F_GETFL: u64 = 3;
+const N41_FD_CLOEXEC: u64 = 1;
+
+const N41_ENXIO: i32 = 6;
+const N41_EAGAIN: i32 = 11;
+const N41_EPIPE: i32 = 32;
+const N41_ELOOP: i32 = 40;
+const N41_EADDRINUSE: i32 = 98;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct N41SockAddrUn {
+    sun_family: u16,
+    sun_path: [u8; 108],
+}
+
+impl N41SockAddrUn {
+    fn from_path(path: &[u8]) -> (Self, u32) {
+        let mut s = Self {
+            sun_family: 1,
+            sun_path: [0; 108],
+        };
+        let n = path.len().min(107);
+        s.sun_path[..n].copy_from_slice(&path[..n]);
+        (s, (2 + n + 1) as u32)
+    }
+
+    fn from_abstract(name: &[u8]) -> (Self, u32) {
+        let mut s = Self {
+            sun_family: 1,
+            sun_path: [0; 108],
+        };
+        let n = name.len().min(107);
+        s.sun_path[0] = 0;
+        s.sun_path[1..1 + n].copy_from_slice(&name[..n]);
+        (s, (2 + 1 + n) as u32)
+    }
+}
+
+#[repr(C)]
+struct N41Iovec {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+#[repr(C)]
+struct N41MsgHdr {
+    msg_name: *mut u8,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: *const N41Iovec,
+    msg_iovlen: usize,
+    msg_control: *mut u8,
+    msg_controllen: usize,
+    msg_flags: i32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct N41PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+fn n41_send_fds(sock: u64, payload: &[u8], fds: &[i32]) -> u64 {
+    let mut ctrl = [0u8; 128];
+    let cmsg_len: usize = 16 + fds.len() * 4;
+    let cmsg_space: usize = (cmsg_len + 7) & !7;
+    ctrl[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
+    ctrl[8..12].copy_from_slice(&(N41_SOL_SOCKET as i32).to_ne_bytes());
+    ctrl[12..16].copy_from_slice(&N41_SCM_RIGHTS.to_ne_bytes());
+    for (i, &fd) in fds.iter().enumerate() {
+        let off = 16 + i * 4;
+        ctrl[off..off + 4].copy_from_slice(&fd.to_ne_bytes());
+    }
+    let iov = N41Iovec {
+        iov_base: payload.as_ptr() as *mut u8,
+        iov_len: payload.len(),
+    };
+    let hdr = N41MsgHdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &iov as *const N41Iovec,
+        msg_iovlen: 1,
+        msg_control: ctrl.as_mut_ptr(),
+        msg_controllen: cmsg_space,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    unsafe {
+        syscall3(
+            N41_SYS_SENDMSG,
+            sock,
+            &hdr as *const N41MsgHdr as u64,
+            N41_MSG_NOSIGNAL,
+        )
+    }
+}
+
+fn test_n4_1_af_unix_socketpair_and_scm_rights(results: &mut TestResult) {
+    // 1. socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK) + poll + SO_PEERCRED + shutdown/EPIPE.
+    let mut sv = [-1i32; 2];
+    if is_error(unsafe {
+        syscall4(
+            N41_SYS_SOCKETPAIR,
+            N41_AF_UNIX,
+            N41_SOCK_STREAM | N41_SOCK_CLOEXEC | N41_SOCK_NONBLOCK,
+            0,
+            sv.as_mut_ptr() as u64,
+        )
+    }) {
+        results.fail("n4_1: socketpair(AF_UNIX, SOCK_STREAM) failed");
+        return;
+    }
+    let (s0, s1) = (sv[0] as u64, sv[1] as u64);
+
+    let fd0_flags = unsafe { syscall3(N41_SYS_FCNTL, s0, N41_F_GETFD, 0) };
+    let fl0_flags = unsafe { syscall3(N41_SYS_FCNTL, s0, N41_F_GETFL, 0) };
+    if is_error(fd0_flags)
+        || (fd0_flags & N41_FD_CLOEXEC) == 0
+        || is_error(fl0_flags)
+        || (fl0_flags & N41_SOCK_NONBLOCK) == 0
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, s0) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, s1) };
+        results.fail("n4_1: socketpair CLOEXEC/NONBLOCK flags mismatch");
+        return;
+    }
+
+    let mut tmp = [0u8; 16];
+    let r_empty = unsafe { syscall3(N27_SYS_READ, s1, tmp.as_mut_ptr() as u64, 16) };
+    if !is_error(r_empty) || errno(r_empty) != N41_EAGAIN {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, s0) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, s1) };
+        results.fail("n4_1: nonblocking read on empty socketpair did not return EAGAIN");
+        return;
+    }
+
+    // SO_PEERCRED + SO_TYPE check.
+    let mut cred_buf = [0u8; 12];
+    let mut cred_len: u32 = 12;
+    let r_cred = unsafe {
+        syscall5(
+            N41_SYS_GETSOCKOPT,
+            s0,
+            N41_SOL_SOCKET,
+            N41_SO_PEERCRED,
+            cred_buf.as_mut_ptr() as u64,
+            &mut cred_len as *mut u32 as u64,
+        )
+    };
+    let peer_pid = i32::from_ne_bytes(cred_buf[0..4].try_into().unwrap());
+    let my_pid = unsafe { userspace::syscall::sys_getpid() } as i32;
+    let mut stype: i32 = 0;
+    let mut stype_len: u32 = 4;
+    let r_stype = unsafe {
+        syscall5(
+            N41_SYS_GETSOCKOPT,
+            s0,
+            N41_SOL_SOCKET,
+            N41_SO_TYPE,
+            &mut stype as *mut i32 as u64,
+            &mut stype_len as *mut u32 as u64,
+        )
+    };
+    if is_error(r_cred) || cred_len != 12 || peer_pid != my_pid || is_error(r_stype) || stype != 1 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, s0) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, s1) };
+        results.fail("n4_1: SO_PEERCRED or SO_TYPE verification failed");
+        return;
+    }
+
+    // Bidirectional write/read + poll readiness.
+    let nw = unsafe { syscall3(N27_SYS_WRITE, s0, b"ping-unix".as_ptr() as u64, 9) };
+    let mut pfd = N41PollFd {
+        fd: sv[1],
+        events: 0x0001 | 0x0004, // POLLIN | POLLOUT
+        revents: 0,
+    };
+    let r_poll = unsafe { syscall3(N41_SYS_POLL, &mut pfd as *mut N41PollFd as u64, 1, 0) };
+    let nr = unsafe { syscall3(N27_SYS_READ, s1, tmp.as_mut_ptr() as u64, 16) };
+    if nw != 9 || r_poll != 1 || (pfd.revents & 0x0001) == 0 || nr != 9 || &tmp[..9] != b"ping-unix"
+    {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, s0) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, s1) };
+        results.fail("n4_1: socketpair write/poll/read failed");
+        return;
+    }
+
+    // shutdown(SHUT_WR) -> peer EOF + EPIPE on write.
+    let r_shut = unsafe { syscall2(N41_SYS_SHUTDOWN, s0, 1) };
+    let r_eof = unsafe { syscall3(N27_SYS_READ, s1, tmp.as_mut_ptr() as u64, 16) };
+    let r_epipe = unsafe {
+        syscall6(
+            N41_SYS_SENDTO,
+            s0,
+            b"x".as_ptr() as u64,
+            1,
+            N41_MSG_NOSIGNAL,
+            0,
+            0,
+        )
+    };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, s0) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, s1) };
+    if is_error(r_shut) || r_eof != 0 || !is_error(r_epipe) || errno(r_epipe) != N41_EPIPE {
+        results.fail("n4_1: shutdown(SHUT_WR) EOF/EPIPE semantics failed");
+        return;
+    }
+
+    // 2. Filesystem-bound AF_UNIX SOCK_STREAM (/n4_1_stream.sock).
+    let sock_path = b"/n4_1_stream.sock\0";
+    let _ = unsafe { syscall1(N41_SYS_UNLINK, sock_path.as_ptr() as u64) };
+    let (bind_addr, bind_len) = N41SockAddrUn::from_path(b"/n4_1_stream.sock");
+
+    let srv = unsafe { syscall3(N41_SYS_SOCKET, N41_AF_UNIX, N41_SOCK_STREAM, 0) };
+    let cli = unsafe { syscall3(N41_SYS_SOCKET, N41_AF_UNIX, N41_SOCK_STREAM, 0) };
+    let dup_srv = unsafe { syscall3(N41_SYS_SOCKET, N41_AF_UNIX, N41_SOCK_STREAM, 0) };
+    if is_error(srv) || is_error(cli) || is_error(dup_srv) {
+        results.fail("n4_1: socket(AF_UNIX, SOCK_STREAM) failed");
+        return;
+    }
+    let r_bind = unsafe {
+        syscall3(
+            N41_SYS_BIND,
+            srv,
+            &bind_addr as *const N41SockAddrUn as u64,
+            bind_len as u64,
+        )
+    };
+    let r_bind_dup = unsafe {
+        syscall3(
+            N41_SYS_BIND,
+            dup_srv,
+            &bind_addr as *const N41SockAddrUn as u64,
+            bind_len as u64,
+        )
+    };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, dup_srv) };
+
+    // stat confirms S_IFSOCK (0o140000); open(O_RDONLY) fails ENXIO.
+    let mut st_sock = [0u8; 144];
+    let r_stat = unsafe {
+        syscall4(
+            N23_SYS_FSTATAT,
+            N23_AT_FDCWD,
+            sock_path.as_ptr() as u64,
+            st_sock.as_mut_ptr() as u64,
+            0,
+        )
+    };
+    let st_mode = u32::from_le_bytes(st_sock[24..28].try_into().unwrap());
+    let r_open_sock = unsafe {
+        syscall4(
+            N23_SYS_OPENAT,
+            N23_AT_FDCWD,
+            sock_path.as_ptr() as u64,
+            N27_O_RDONLY,
+            0,
+        )
+    };
+
+    let r_listen = unsafe { syscall2(N41_SYS_LISTEN, srv, 8) };
+    let mut acceptconn: i32 = 0;
+    let mut ac_len: u32 = 4;
+    let r_ac = unsafe {
+        syscall5(
+            N41_SYS_GETSOCKOPT,
+            srv,
+            N41_SOL_SOCKET,
+            N41_SO_ACCEPTCONN,
+            &mut acceptconn as *mut i32 as u64,
+            &mut ac_len as *mut u32 as u64,
+        )
+    };
+    let r_conn = unsafe {
+        syscall3(
+            N41_SYS_CONNECT,
+            cli,
+            &bind_addr as *const N41SockAddrUn as u64,
+            bind_len as u64,
+        )
+    };
+    let acc = unsafe {
+        syscall4(
+            N41_SYS_ACCEPT4,
+            srv,
+            0,
+            0,
+            N41_SOCK_CLOEXEC | N41_SOCK_NONBLOCK,
+        )
+    };
+
+    let mut peer_out = N41SockAddrUn {
+        sun_family: 0,
+        sun_path: [0; 108],
+    };
+    let mut peer_out_len: u32 = 110;
+    let r_peer = unsafe {
+        syscall3(
+            N41_SYS_GETPEERNAME,
+            cli,
+            &mut peer_out as *mut N41SockAddrUn as u64,
+            &mut peer_out_len as *mut u32 as u64,
+        )
+    };
+    let mut local_out = N41SockAddrUn {
+        sun_family: 0,
+        sun_path: [0; 108],
+    };
+    let mut local_out_len: u32 = 110;
+    let r_local = unsafe {
+        syscall3(
+            N41_SYS_GETSOCKNAME,
+            srv,
+            &mut local_out as *mut N41SockAddrUn as u64,
+            &mut local_out_len as *mut u32 as u64,
+        )
+    };
+
+    let nw_fs = unsafe { syscall3(N27_SYS_WRITE, cli, b"fs-stream".as_ptr() as u64, 9) };
+    let mut peek_buf = [0u8; 16];
+    let n_peek = unsafe {
+        syscall6(
+            N41_SYS_RECVFROM,
+            acc,
+            peek_buf.as_mut_ptr() as u64,
+            16,
+            N41_MSG_PEEK | N41_MSG_DONTWAIT,
+            0,
+            0,
+        )
+    };
+    let mut read_buf = [0u8; 16];
+    let n_read = unsafe { syscall3(N27_SYS_READ, acc, read_buf.as_mut_ptr() as u64, 16) };
+
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, acc) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, cli) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, srv) };
+    let _ = unsafe { syscall1(N41_SYS_UNLINK, sock_path.as_ptr() as u64) };
+
+    if is_error(r_bind)
+        || !is_error(r_bind_dup)
+        || errno(r_bind_dup) != N41_EADDRINUSE
+        || is_error(r_stat)
+        || (st_mode & 0o170000) != 0o140000
+        || !is_error(r_open_sock)
+        || errno(r_open_sock) != N41_ENXIO
+        || is_error(r_listen)
+        || is_error(r_ac)
+        || acceptconn != 1
+        || is_error(r_conn)
+        || is_error(acc)
+        || is_error(r_peer)
+        || peer_out.sun_family != 1
+        || &peer_out.sun_path[..17] != b"/n4_1_stream.sock"
+        || is_error(r_local)
+        || local_out.sun_family != 1
+        || &local_out.sun_path[..17] != b"/n4_1_stream.sock"
+        || nw_fs != 9
+        || n_peek != 9
+        || &peek_buf[..9] != b"fs-stream"
+        || n_read != 9
+        || &read_buf[..9] != b"fs-stream"
+    {
+        results.fail("n4_1: filesystem AF_UNIX stream bind/listen/connect/accept/peek failed");
+        return;
+    }
+
+    // 3. Abstract namespace SOCK_DGRAM + SOCK_SEQPACKET (boundaries + MSG_TRUNC + MSG_EOR + auto-reclaim).
+    let (dgram_srv_addr, dgram_srv_len) = N41SockAddrUn::from_abstract(b"n4_1_abs_dg_srv");
+    let (dgram_cli_addr, dgram_cli_len) = N41SockAddrUn::from_abstract(b"n4_1_abs_dg_cli");
+    let dg_srv = unsafe { syscall3(N41_SYS_SOCKET, N41_AF_UNIX, N41_SOCK_DGRAM, 0) };
+    let dg_cli = unsafe { syscall3(N41_SYS_SOCKET, N41_AF_UNIX, N41_SOCK_DGRAM, 0) };
+    let r_dg_b1 = unsafe {
+        syscall3(
+            N41_SYS_BIND,
+            dg_srv,
+            &dgram_srv_addr as *const N41SockAddrUn as u64,
+            dgram_srv_len as u64,
+        )
+    };
+    let r_dg_b2 = unsafe {
+        syscall3(
+            N41_SYS_BIND,
+            dg_cli,
+            &dgram_cli_addr as *const N41SockAddrUn as u64,
+            dgram_cli_len as u64,
+        )
+    };
+    let r_dg_send = unsafe {
+        syscall6(
+            N41_SYS_SENDTO,
+            dg_cli,
+            b"dgram-hello".as_ptr() as u64,
+            11,
+            0,
+            &dgram_srv_addr as *const N41SockAddrUn as u64,
+            dgram_srv_len as u64,
+        )
+    };
+    let mut dg_buf = [0u8; 32];
+    let mut dg_src = N41SockAddrUn {
+        sun_family: 0,
+        sun_path: [0; 108],
+    };
+    let mut dg_src_len: u32 = 110;
+    let r_dg_recv = unsafe {
+        syscall6(
+            N41_SYS_RECVFROM,
+            dg_srv,
+            dg_buf.as_mut_ptr() as u64,
+            32,
+            N41_MSG_DONTWAIT,
+            &mut dg_src as *mut N41SockAddrUn as u64,
+            &mut dg_src_len as *mut u32 as u64,
+        )
+    };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, dg_cli) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, dg_srv) };
+
+    if is_error(dg_srv)
+        || is_error(dg_cli)
+        || is_error(r_dg_b1)
+        || is_error(r_dg_b2)
+        || r_dg_send != 11
+        || r_dg_recv != 11
+        || &dg_buf[..11] != b"dgram-hello"
+        || dg_src.sun_family != 1
+        || dg_src.sun_path[0] != 0
+        || dg_src_len != dgram_cli_len
+        || &dg_src.sun_path[1..16] != b"n4_1_abs_dg_cli"
+    {
+        results.fail("n4_1: abstract AF_UNIX SOCK_DGRAM sendto/recvfrom failed");
+        return;
+    }
+
+    // Abstract SOCK_SEQPACKET: boundaries + MSG_TRUNC + MSG_EOR + auto-reclaim.
+    let (seq_addr, seq_len) = N41SockAddrUn::from_abstract(b"n4_1_abs_seq");
+    let sq_srv = unsafe { syscall3(N41_SYS_SOCKET, N41_AF_UNIX, N41_SOCK_SEQPACKET, 0) };
+    let sq_cli = unsafe { syscall3(N41_SYS_SOCKET, N41_AF_UNIX, N41_SOCK_SEQPACKET, 0) };
+    let r_sq_b = unsafe {
+        syscall3(
+            N41_SYS_BIND,
+            sq_srv,
+            &seq_addr as *const N41SockAddrUn as u64,
+            seq_len as u64,
+        )
+    };
+    let r_sq_l = unsafe { syscall2(N41_SYS_LISTEN, sq_srv, 4) };
+    let r_sq_c = unsafe {
+        syscall3(
+            N41_SYS_CONNECT,
+            sq_cli,
+            &seq_addr as *const N41SockAddrUn as u64,
+            seq_len as u64,
+        )
+    };
+    let sq_acc = unsafe { syscall3(N41_SYS_ACCEPT, sq_srv, 0, 0) };
+    let nw_sq1 = unsafe { syscall3(N27_SYS_WRITE, sq_cli, b"seq-first!".as_ptr() as u64, 10) };
+    let nw_sq2 = unsafe { syscall3(N27_SYS_WRITE, sq_cli, b"seq-second".as_ptr() as u64, 10) };
+
+    let mut sq_short = [0u8; 4];
+    let iov1 = N41Iovec {
+        iov_base: sq_short.as_mut_ptr(),
+        iov_len: 4,
+    };
+    let mut hdr1 = N41MsgHdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &iov1 as *const N41Iovec,
+        msg_iovlen: 1,
+        msg_control: core::ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let nr_sq1 = unsafe {
+        syscall3(
+            N41_SYS_RECVMSG,
+            sq_acc,
+            &mut hdr1 as *mut N41MsgHdr as u64,
+            N41_MSG_DONTWAIT,
+        )
+    };
+
+    let mut sq_full = [0u8; 16];
+    let iov2 = N41Iovec {
+        iov_base: sq_full.as_mut_ptr(),
+        iov_len: 16,
+    };
+    let mut hdr2 = N41MsgHdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &iov2 as *const N41Iovec,
+        msg_iovlen: 1,
+        msg_control: core::ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let nr_sq2 = unsafe {
+        syscall3(
+            N41_SYS_RECVMSG,
+            sq_acc,
+            &mut hdr2 as *mut N41MsgHdr as u64,
+            N41_MSG_DONTWAIT,
+        )
+    };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, sq_acc) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, sq_cli) };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, sq_srv) };
+
+    // Verify abstract binding auto-reclaimed on close by re-binding immediately.
+    let sq_rebind = unsafe { syscall3(N41_SYS_SOCKET, N41_AF_UNIX, N41_SOCK_SEQPACKET, 0) };
+    let r_rebind = unsafe {
+        syscall3(
+            N41_SYS_BIND,
+            sq_rebind,
+            &seq_addr as *const N41SockAddrUn as u64,
+            seq_len as u64,
+        )
+    };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, sq_rebind) };
+
+    if is_error(r_sq_b)
+        || is_error(r_sq_l)
+        || is_error(r_sq_c)
+        || is_error(sq_acc)
+        || nw_sq1 != 10
+        || nw_sq2 != 10
+        || nr_sq1 != 4
+        || &sq_short != b"seq-"
+        || (hdr1.msg_flags & N41_MSG_TRUNC) == 0
+        || nr_sq2 != 10
+        || &sq_full[..10] != b"seq-second"
+        || (hdr2.msg_flags & N41_MSG_EOR) == 0
+        || is_error(r_rebind)
+    {
+        results.fail("n4_1: abstract AF_UNIX SOCK_SEQPACKET boundaries/flags/reclaim failed");
+        return;
+    }
+
+    // 4. Cross-process fork() + SCM_RIGHTS (regular file + pipe + socketpair FDs),
+    //    MSG_CMSG_CLOEXEC, MSG_CTRUNC, and ELOOP self-cycle rejection.
+    let mut sp = [-1i32; 2];
+    if is_error(unsafe {
+        syscall4(
+            N41_SYS_SOCKETPAIR,
+            N41_AF_UNIX,
+            N41_SOCK_STREAM,
+            0,
+            sp.as_mut_ptr() as u64,
+        )
+    }) {
+        results.fail("n4_1: SCM_RIGHTS socketpair failed");
+        return;
+    }
+
+    // Self-send cycle rejection: sending sp[1] over sp[0] (into sp[1]'s rx queue) must fail ELOOP.
+    let r_cycle = n41_send_fds(sp[0] as u64, b"c", &[sp[1]]);
+    if !is_error(r_cycle) || errno(r_cycle) != N41_ELOOP {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, sp[0] as u64) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, sp[1] as u64) };
+        results.fail("n4_1: SCM_RIGHTS self-cycle was not rejected with ELOOP");
+        return;
+    }
+
+    let scm_file_path = b"/n4_1_scm_file.txt\0";
+    let _ = unsafe { syscall1(N41_SYS_UNLINK, scm_file_path.as_ptr() as u64) };
+
+    let child = unsafe { syscall0(N27_SYS_FORK) };
+    if is_error(child) {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, sp[0] as u64) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, sp[1] as u64) };
+        results.fail("n4_1: fork for SCM_RIGHTS failed");
+        return;
+    }
+    if child == 0 {
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, sp[0] as u64) };
+        // Regular file FD.
+        let ffd = unsafe {
+            syscall4(
+                N23_SYS_OPENAT,
+                N23_AT_FDCWD,
+                scm_file_path.as_ptr() as u64,
+                2 | 0o100 | 0o1000, // O_RDWR | O_CREAT | O_TRUNC
+                0o644,
+            )
+        };
+        if is_error(ffd) {
+            unsafe { userspace::syscall::sys_exit(21) };
+        }
+        if unsafe { syscall3(N27_SYS_WRITE, ffd, b"scm-file-ok!".as_ptr() as u64, 12) } != 12 {
+            unsafe { userspace::syscall::sys_exit(22) };
+        }
+        // Pipe FD.
+        let mut p = [-1i32; 2];
+        if is_error(unsafe { syscall2(SYS_PIPE2, p.as_mut_ptr() as u64, 0) }) {
+            unsafe { userspace::syscall::sys_exit(23) };
+        }
+        if unsafe { syscall3(N27_SYS_WRITE, p[1] as u64, b"scm-pipe".as_ptr() as u64, 8) } != 8 {
+            unsafe { userspace::syscall::sys_exit(24) };
+        }
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, p[1] as u64) };
+        // Nested socketpair FD.
+        let mut inner_sp = [-1i32; 2];
+        if is_error(unsafe {
+            syscall4(
+                N41_SYS_SOCKETPAIR,
+                N41_AF_UNIX,
+                N41_SOCK_STREAM,
+                0,
+                inner_sp.as_mut_ptr() as u64,
+            )
+        }) {
+            unsafe { userspace::syscall::sys_exit(25) };
+        }
+        if unsafe {
+            syscall3(
+                N27_SYS_WRITE,
+                inner_sp[1] as u64,
+                b"scm-sock".as_ptr() as u64,
+                8,
+            )
+        } != 8
+        {
+            unsafe { userspace::syscall::sys_exit(26) };
+        }
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, inner_sp[1] as u64) };
+
+        // Message 1: send all 3 FDs, then immediately close local copies!
+        let s1 = n41_send_fds(sp[1] as u64, b"3fds", &[ffd as i32, p[0], inner_sp[0]]);
+        // Message 2: send 2 FDs for parent MSG_CTRUNC truncation test.
+        let s2 = n41_send_fds(sp[1] as u64, b"2fds", &[ffd as i32, p[0]]);
+
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, ffd) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, p[0] as u64) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, inner_sp[0] as u64) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, sp[1] as u64) };
+        if s1 != 4 || s2 != 4 {
+            unsafe { userspace::syscall::sys_exit(27) };
+        }
+        unsafe { userspace::syscall::sys_exit(0) };
+    }
+
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, sp[1] as u64) };
+    // Receive Message 1 (3 FDs with MSG_CMSG_CLOEXEC).
+    let mut m1_data = [0u8; 8];
+    let mut m1_ctrl = [0u8; 64];
+    let m1_iov = N41Iovec {
+        iov_base: m1_data.as_mut_ptr(),
+        iov_len: 8,
+    };
+    let mut m1_hdr = N41MsgHdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &m1_iov as *const N41Iovec,
+        msg_iovlen: 1,
+        msg_control: m1_ctrl.as_mut_ptr(),
+        msg_controllen: 64,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let r_m1 = unsafe {
+        syscall3(
+            N41_SYS_RECVMSG,
+            sp[0] as u64,
+            &mut m1_hdr as *mut N41MsgHdr as u64,
+            N41_MSG_CMSG_CLOEXEC,
+        )
+    };
+
+    // Receive Message 2 with a 20-byte control buffer (fits only 1 of 2 FDs -> MSG_CTRUNC).
+    let mut m2_data = [0u8; 8];
+    let mut m2_ctrl = [0u8; 20];
+    let m2_iov = N41Iovec {
+        iov_base: m2_data.as_mut_ptr(),
+        iov_len: 8,
+    };
+    let mut m2_hdr = N41MsgHdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &m2_iov as *const N41Iovec,
+        msg_iovlen: 1,
+        msg_control: m2_ctrl.as_mut_ptr(),
+        msg_controllen: 20,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let r_m2 = unsafe {
+        syscall3(
+            N41_SYS_RECVMSG,
+            sp[0] as u64,
+            &mut m2_hdr as *mut N41MsgHdr as u64,
+            N41_MSG_CMSG_CLOEXEC,
+        )
+    };
+    let _ = unsafe { syscall1(N27_SYS_CLOSE, sp[0] as u64) };
+
+    let mut cstatus: i32 = -1;
+    let r_wait = unsafe { syscall4(N25_SYS_WAIT4, child, &mut cstatus as *mut i32 as u64, 0, 0) };
+
+    let mut scm_ok = !is_error(r_m1)
+        && r_m1 == 4
+        && &m1_data[..4] == b"3fds"
+        && (m1_hdr.msg_flags & N41_MSG_CTRUNC) == 0
+        && m1_hdr.msg_controllen >= 28
+        && !is_error(r_m2)
+        && r_m2 == 4
+        && &m2_data[..4] == b"2fds"
+        && (m2_hdr.msg_flags & N41_MSG_CTRUNC) != 0
+        && r_wait == child
+        && cstatus == 0;
+
+    if scm_ok {
+        let cmsg_len = usize::from_ne_bytes(m1_ctrl[0..8].try_into().unwrap());
+        let cmsg_lvl = i32::from_ne_bytes(m1_ctrl[8..12].try_into().unwrap());
+        let cmsg_ty = i32::from_ne_bytes(m1_ctrl[12..16].try_into().unwrap());
+        let rx_file = i32::from_ne_bytes(m1_ctrl[16..20].try_into().unwrap()) as u64;
+        let rx_pipe = i32::from_ne_bytes(m1_ctrl[20..24].try_into().unwrap()) as u64;
+        let rx_sock = i32::from_ne_bytes(m1_ctrl[24..28].try_into().unwrap()) as u64;
+        let rx_trunc = i32::from_ne_bytes(m2_ctrl[16..20].try_into().unwrap()) as u64;
+
+        let fl_f = unsafe { syscall3(N41_SYS_FCNTL, rx_file, N41_F_GETFD, 0) };
+        let fl_p = unsafe { syscall3(N41_SYS_FCNTL, rx_pipe, N41_F_GETFD, 0) };
+        let fl_s = unsafe { syscall3(N41_SYS_FCNTL, rx_sock, N41_F_GETFD, 0) };
+
+        let _ = unsafe { syscall3(N41_SYS_LSEEK, rx_file, 0, 0) };
+        let mut fbuf = [0u8; 16];
+        let mut pbuf = [0u8; 16];
+        let mut sbuf = [0u8; 16];
+        let nf = unsafe { syscall3(N27_SYS_READ, rx_file, fbuf.as_mut_ptr() as u64, 16) };
+        let np = unsafe { syscall3(N27_SYS_READ, rx_pipe, pbuf.as_mut_ptr() as u64, 16) };
+        let ns = unsafe { syscall3(N27_SYS_READ, rx_sock, sbuf.as_mut_ptr() as u64, 16) };
+
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, rx_file) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, rx_pipe) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, rx_sock) };
+        let _ = unsafe { syscall1(N27_SYS_CLOSE, rx_trunc) };
+
+        scm_ok = cmsg_len == 28
+            && cmsg_lvl == N41_SOL_SOCKET as i32
+            && cmsg_ty == N41_SCM_RIGHTS
+            && (fl_f & N41_FD_CLOEXEC) != 0
+            && (fl_p & N41_FD_CLOEXEC) != 0
+            && (fl_s & N41_FD_CLOEXEC) != 0
+            && nf == 12
+            && &fbuf[..12] == b"scm-file-ok!"
+            && np == 8
+            && &pbuf[..8] == b"scm-pipe"
+            && ns == 8
+            && &sbuf[..8] == b"scm-sock";
+    }
+    let _ = unsafe { syscall1(N41_SYS_UNLINK, scm_file_path.as_ptr() as u64) };
+
+    if !scm_ok {
+        results.fail("n4_1: cross-process SCM_RIGHTS FD passing / CLOEXEC / CTRUNC failed");
+        return;
+    }
+
+    results.pass(
+        "N4.1 AF_UNIX (stream/dgram/seqpacket, pathname & abstract), socketpair, SO_PEERCRED, and SCM_RIGHTS",
     );
 }

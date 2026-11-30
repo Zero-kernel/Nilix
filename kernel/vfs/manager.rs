@@ -849,6 +849,7 @@ pub fn register_syscall_callbacks() {
                 let file_mode = match ftype {
                     0o040000 => FileMode::directory(perm),
                     0o010000 => FileMode::fifo(perm),
+                    0o140000 => FileMode::socket(perm),
                     0 | 0o100000 => FileMode::regular(perm),
                     _ => return Err(SyscallError::EINVAL),
                 };

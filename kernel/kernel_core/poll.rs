@@ -156,6 +156,9 @@ pub enum PollArm {
     },
     /// A socket fd; resolved to `Arc<SocketState>` fresh in the probe pass.
     Socket { cap_id: cap::CapId, socket_id: u64 },
+    /// N4.1: An AF_UNIX socket fd; resolved to `Arc<UnixSocketState>` fresh in
+    /// the probe pass (Copy-only, never holds Drop-bearing state under Process lock).
+    UnixSocket { cap_id: cap::CapId, unix_id: u64 },
 }
 
 // ────────────────────────────────────────────────────────────────────────────

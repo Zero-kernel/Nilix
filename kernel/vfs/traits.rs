@@ -902,6 +902,27 @@ impl FileHandle {
         Ok(prepared.finalize(self.clone()))
     }
 
+    /// N4.1 (`SCM_RIGHTS`): clone this handle with a fresh unbound `cap_id`
+    /// so the receiving process can install its own capability entry.
+    fn try_clone_detached_descriptor(&self) -> Result<FileDescriptor, ()> {
+        assert!(
+            self.pending_context.lock().is_none(),
+            "unfinalized file handle cloned for transfer"
+        );
+        let prepared = FileDescriptor::try_prepare(HeapClass::Vfs)?;
+        let detached = Self {
+            inode: Arc::clone(&self.inode),
+            owner: self.owner.clone(),
+            pending_context: spin::Mutex::new(None),
+            offset: self.offset.clone(),
+            flags: self.flags,
+            seekable: self.seekable,
+            cap_id: spin::once::Once::new(),
+            fifo_end: self.fifo_end.clone(),
+        };
+        Ok(prepared.finalize(detached))
+    }
+
     /// U.S2 SLICE-3B: Set the capability ID for this handle.
     ///
     /// Called by the syscall layer after LSM authorization and before fd install.
@@ -1085,6 +1106,10 @@ impl FileOps for FileHandle {
 
     fn try_clone_box(&self) -> Result<FileDescriptor, ()> {
         self.try_clone_descriptor()
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<FileDescriptor, ()> {
+        self.try_clone_detached_descriptor()
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -420,6 +420,10 @@ pub enum CapObject {
     /// teardown free of a second uncharged Arc allocation.
     Socket(Socket),
 
+    /// N4.1: AF_UNIX local domain socket identity (plain data, disjoint from
+    /// IPv4/IPv6 `CapObject::Socket` so IDs can never alias across domains).
+    UnixSocket(Socket),
+
     /// Anonymous pipe end (U.S2-SLICE-3: plain data, NO Arc — see [`Pipe`]).
     Pipe(Pipe),
 
@@ -459,7 +463,10 @@ impl CapObject {
     pub fn is_fd_backed(&self) -> bool {
         matches!(
             self,
-            CapObject::Socket(_) | CapObject::Pipe(_) | CapObject::RegularFile(_)
+            CapObject::Socket(_)
+                | CapObject::UnixSocket(_)
+                | CapObject::Pipe(_)
+                | CapObject::RegularFile(_)
         )
     }
 }
@@ -470,6 +477,9 @@ impl fmt::Debug for CapObject {
             CapObject::File(fo) => write!(f, "File({})", fo.type_name()),
             CapObject::Endpoint(id) => write!(f, "Endpoint({})", id),
             CapObject::Socket(_) => write!(f, "Socket"),
+            CapObject::UnixSocket(s) => {
+                write!(f, "UnixSocket(id={}, ns={})", s.socket_id, s.net_ns_id)
+            }
             CapObject::Pipe(p) => write!(f, "Pipe(id={}, {:?})", p.pipe_id, p.end_type),
             CapObject::RegularFile(rf) => {
                 write!(f, "RegularFile(ino={}, fs={})", rf.inode_id, rf.fs_id)

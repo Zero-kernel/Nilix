@@ -925,7 +925,7 @@ pub(super) fn sys_writev_console(
     Ok(total_written)
 }
 
-/// Check whether `fd` currently refers to a `SocketFile`.
+/// Check whether `fd` currently refers to a `SocketFile` or `UnixSocketFile`.
 pub(super) fn fd_is_socket(fd: i32, entry_proc: Option<&ProcessArc>) -> bool {
     let process = match entry_proc {
         Some(proc_arc) => proc_arc.clone(),
@@ -936,8 +936,8 @@ pub(super) fn fd_is_socket(fd: i32, entry_proc: Option<&ProcessArc>) -> bool {
     };
     let proc = process.lock();
     proc.get_fd(fd)
-        .and_then(|obj| obj.as_any().downcast_ref::<SocketFile>().map(|_| ()))
-        .is_some()
+        .map(|obj| obj.as_any().is::<SocketFile>() || obj.as_any().is::<UnixSocketFile>())
+        .unwrap_or(false)
 }
 
 /// Index of the first non-empty iovec — kept for M0 #2 self-test coverage.
@@ -3022,7 +3022,7 @@ pub(super) fn sys_mknodat(dirfd: i32, path: *const u8, mode: u32, _dev: u64) -> 
     }
     let ftype = mode & 0o170000;
     match ftype {
-        0 | 0o100000 | 0o010000 => {} // S_IFREG (or 0 => S_IFREG) or S_IFIFO
+        0 | 0o100000 | 0o010000 | 0o140000 => {} // S_IFREG (or 0 => S_IFREG), S_IFIFO, or S_IFSOCK
         0o020000 | 0o060000 => {
             // S_IFCHR / S_IFBLK require CAP_MKNOD (root) and custom device nodes are unsupported.
             if !crate::current_is_host_root() {
