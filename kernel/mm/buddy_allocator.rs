@@ -2298,6 +2298,196 @@ impl PcpBuddyPool {
         Ok(batch[0])
     }
 
+    /// Non-blocking pre-zeroed order-0 allocation for `#PF` / exception context.
+    ///
+    /// Pops a pre-zeroed frame from this CPU's PCP magazine via `try_lock` (zero
+    /// buddy lock, zero memset). When the magazine is empty, refills up to
+    /// `PCP_REFILL_BATCH` frames under a single `buddy.try_lock()`, scrubs any
+    /// unzeroed frames strictly outside the buddy lock, caches the extras in
+    /// PCP, and returns `batch[0]`. Never blocks and never runs OOM reclaim.
+    fn try_alloc_zeroed_order0_nonblocking_with<FScrub>(
+        &self,
+        cpu_id: usize,
+        scrub: FScrub,
+    ) -> Result<PhysFrame, AllocError>
+    where
+        FScrub: Fn(PhysFrame),
+    {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(AllocError::AllocatorPoisoned);
+        }
+        if self.zone_count.load(Ordering::Acquire) == 0 {
+            return Err(AllocError::AllocatorUnavailable);
+        }
+
+        let cpu = cpu_id % self.pcp.len();
+
+        // Fast path: pop one pre-zeroed frame from this CPU's PCP magazine.
+        // Return `Busy` immediately if this CPU's magazine lock is already held
+        // by an interrupted outer context on the same CPU.
+        let fast_pop = with_irqs_disabled(|| {
+            let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
+                return Err(AllocError::Busy);
+            };
+            if mag.len == 0 {
+                return Ok(None);
+            }
+            mag.len -= 1;
+            let idx = mag.len;
+            let phys = mag.frames[idx];
+            self.pcp[cpu].cached_count.fetch_sub(1, Ordering::AcqRel);
+            let prev_hits = self.pcp[cpu].hits.load(Ordering::Relaxed);
+            self.pcp[cpu]
+                .hits
+                .store(prev_hits.wrapping_add(1), Ordering::Relaxed);
+            Ok(Some(phys))
+        })?;
+
+        if let Some(phys) = fast_pop {
+            let Ok((slot, _)) = self.state_slot_for_phys(phys) else {
+                self.mark_poisoned();
+                return Err(AllocError::MetadataCorrupt);
+            };
+            match slot.compare_exchange(
+                PAGE_PCP_CACHED,
+                PAGE_ALLOC_ORDER0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(PhysFrame::containing_address(PhysAddr::new(phys))),
+                Err(_) => {
+                    self.mark_poisoned();
+                    return Err(AllocError::MetadataCorrupt);
+                }
+            }
+        }
+
+        // Cold path: refill a batch under a single non-blocking `buddy.try_lock()`.
+        let mut batch = [PhysFrame::containing_address(PhysAddr::new(0)); PCP_REFILL_BATCH];
+        let (count, zeroed_mask) = {
+            let Some(mut guard) = self.buddy.try_lock() else {
+                return Err(AllocError::Busy);
+            };
+            let res = guard.try_alloc_pcp_batch(&mut batch);
+            self.sync_buddy_free_pages(&guard);
+            match res {
+                Ok((count, zeroed_mask)) => {
+                    if count > 1 {
+                        self.pcp[cpu]
+                            .cached_count
+                            .fetch_add(count - 1, Ordering::AcqRel);
+                    }
+                    (count, zeroed_mask)
+                }
+                Err(err) => {
+                    if matches!(
+                        err,
+                        AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned
+                    ) {
+                        self.poisoned.store(true, Ordering::Release);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+        self.stat_misses.fetch_add(1, Ordering::Relaxed);
+        self.stat_refills.fetch_add(1, Ordering::Relaxed);
+
+        // Invariant S2: scrub every unzeroed frame strictly outside buddy/PT locks.
+        for (i, &frame) in batch[..count].iter().enumerate() {
+            if (zeroed_mask & (1u32 << i)) == 0 {
+                scrub(frame);
+            }
+        }
+
+        if count > 1 {
+            let extra = count - 1;
+            let mut extra_phys = [0u64; PCP_REFILL_BATCH];
+            for (i, frame) in batch[1..count].iter().enumerate() {
+                extra_phys[i] = frame.start_address().as_u64();
+            }
+
+            let pushed = with_irqs_disabled(|| {
+                let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
+                    return 0;
+                };
+                let space = PCP_HIGH_WATERMARK.saturating_sub(mag.len);
+                let to_push = core::cmp::min(extra, space);
+                let mut idx = mag.len;
+                for &phys in &extra_phys[..to_push] {
+                    mag.frames[idx] = phys;
+                    idx += 1;
+                }
+                mag.len = idx;
+                to_push
+            });
+
+            if pushed < extra {
+                self.return_pcp_frames_to_buddy(cpu, &extra_phys[pushed..extra], true);
+            }
+        }
+
+        Ok(batch[0])
+    }
+
+    /// Return a freshly allocated, untouched, still-zeroed order-0 frame to this
+    /// CPU's PCP magazine without blocking or re-scrubbing. Falls back to a
+    /// non-blocking buddy return if the magazine is full.
+    fn try_return_unused_zeroed_pcp_frame_with(&self, frame: PhysFrame, cpu_id: usize) -> bool {
+        if self.poisoned.load(Ordering::Acquire) {
+            return false;
+        }
+        let addr = frame.start_address().as_u64();
+        let Ok((slot, _)) = self.state_slot_for_phys(addr) else {
+            return false;
+        };
+        if slot
+            .compare_exchange(
+                PAGE_ALLOC_ORDER0,
+                PAGE_PCP_CACHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+
+        let cpu = cpu_id % self.pcp.len();
+        let pushed = with_irqs_disabled(|| {
+            let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
+                return false;
+            };
+            if mag.len >= PCP_HIGH_WATERMARK {
+                return false;
+            }
+            let idx = mag.len;
+            mag.frames[idx] = addr;
+            mag.len = idx + 1;
+            self.pcp[cpu].cached_count.fetch_add(1, Ordering::AcqRel);
+            true
+        });
+        if pushed {
+            return true;
+        }
+
+        if let Some(mut guard) = self.buddy.try_lock() {
+            let ok = guard.try_free_pcp_page(frame).is_ok();
+            self.sync_buddy_free_pages(&guard);
+            return ok;
+        }
+
+        // Revert state so caller can retry or drop via blocking path outside IRQ.
+        let _ = slot.compare_exchange(
+            PAGE_PCP_CACHED,
+            PAGE_ALLOC_ORDER0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        false
+    }
+
     /// Allocate up to `out.len()` pre-zeroed order-0 frames in batched PCP and
     /// buddy holds, returning the number of frames filled (`0..=out.len()`).
     ///
@@ -3470,6 +3660,21 @@ pub fn alloc_physical_pages_batch_best_effort(out: &mut [PhysFrame]) -> usize {
         }
         Err(_) => 0,
     }
+}
+
+/// Allocate one pre-zeroed order-0 frame without blocking (safe in `#PF` context).
+///
+/// Hits this CPU's pre-zeroed PCP magazine with zero buddy-lock contention and
+/// zero memset; refills a batch via `buddy.try_lock()` on miss.
+pub fn try_alloc_zeroed_order0_nonblocking() -> Result<PhysFrame, AllocError> {
+    GLOBAL_BUDDY.try_alloc_zeroed_order0_nonblocking_with(current_pcp_cpu_id(), scrub_frame_phys)
+}
+
+/// Return an untouched, still-zeroed order-0 frame obtained from
+/// [`try_alloc_zeroed_order0_nonblocking`] back to this CPU's PCP magazine
+/// without blocking or re-zeroing.
+pub fn try_return_unused_zeroed_pcp_frame(frame: PhysFrame) -> bool {
+    GLOBAL_BUDDY.try_return_unused_zeroed_pcp_frame_with(frame, current_pcp_cpu_id())
 }
 
 /// Free a batch of order-0 physical frames, scrubbing each frame (Invariant S2)

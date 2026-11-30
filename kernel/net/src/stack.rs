@@ -1249,15 +1249,18 @@ fn process_ipv4_inner(
     };
 
     // Fragment handling with secure reassembly
-    // R48-6 + R60: Process fragments through reassembly cache with anti-DoS limits
-    let final_payload = if ip_hdr.is_fragment() {
+    // R48-6 + R60: Process fragments through reassembly cache with anti-DoS limits.
+    // Non-fragmented packets borrow `payload` directly without an extra heap copy.
+    let reassembled_payload: Option<WirePacket>;
+    let final_payload: &[u8] = if ip_hdr.is_fragment() {
         stats.inc_fragments_rx();
         // R140-4 FIX: Pass net_ns_id to isolate fragment reassembly per namespace.
         match reassemble_fragment(net_ns_id.raw(), &ip_hdr, payload, now_ms) {
             Ok(Some(reassembled)) => {
                 // Reassembly complete - use the reassembled payload
                 stats.inc_fragments_reassembled();
-                reassembled
+                reassembled_payload = Some(reassembled);
+                reassembled_payload.as_deref().unwrap_or(&[])
             }
             Ok(None) => {
                 // More fragments needed - handled, no response
@@ -1270,15 +1273,7 @@ fn process_ipv4_inner(
             }
         }
     } else {
-        // RF180-41 FIX: any owned RX payload participates in the aggregate
-        // socket-payload ledger for its complete lifetime.
-        match WirePacket::try_copy_from_slice(payload) {
-            Ok(packet) => packet,
-            Err(_) => {
-                stats.inc_rx_errors();
-                return ProcessResult::Dropped(DropReason::EthParseError);
-            }
-        }
+        payload
     };
 
     // Route to protocol handler
@@ -1286,7 +1281,7 @@ fn process_ipv4_inner(
         Some(Ipv4Proto::Icmp) => {
             // Pass broadcast flag to ICMP handler for response suppression
             process_icmp(
-                &final_payload,
+                final_payload,
                 &ip_hdr,
                 eth_hdr,
                 our_mac,
@@ -1301,7 +1296,7 @@ fn process_ipv4_inner(
         Some(Ipv4Proto::Udp) => {
             // Process UDP packet
             process_udp(
-                &final_payload,
+                final_payload,
                 &ip_hdr,
                 eth_hdr,
                 stats,
@@ -1314,7 +1309,7 @@ fn process_ipv4_inner(
         Some(Ipv4Proto::Tcp) => {
             // Process TCP packet
             process_tcp(
-                &final_payload,
+                final_payload,
                 &ip_hdr,
                 eth_hdr,
                 stats,
@@ -1718,8 +1713,11 @@ fn process_tcp(
         return ProcessResult::Dropped(DropReason::TcpError(TcpError::Truncated));
     }
 
-    // Verify checksum
-    if !verify_tcp_checksum(ip_hdr.src, ip_hdr.dst, payload) {
+    // Verify checksum on all external wire frames. Kernel-generated loopback
+    // frames (`is_loopback == true`) are constructed and delivered synchronously
+    // in kernel memory without wire transit (matching Linux `lo`
+    // `CHECKSUM_UNNECESSARY`), avoiding a redundant full-payload checksum pass.
+    if !is_loopback && !verify_tcp_checksum(ip_hdr.src, ip_hdr.dst, payload) {
         stats.inc_rx_errors();
         return ProcessResult::Dropped(DropReason::TcpError(TcpError::BadChecksum));
     }
@@ -2732,25 +2730,118 @@ pub fn deliver_loopback_v6_chain(
 
 /// Deliver a committed loopback IPv4 packet and any resulting reply chain
 /// iteratively in process context with zero socket/conntrack locks held across hops.
-fn deliver_loopback_chain(initial_ip_packet: WirePacket, net_ns_id: u64, now_ms: u64) {
+fn process_ipv4_loopback_direct(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: Ipv4Proto,
+    ttl: u8,
+    payload: &[u8],
+    stats: &NetStats,
+    net_ns_id: NamespaceId,
+    now_ms: u64,
+) -> ProcessResult {
+    stats.inc_ipv4_rx();
+    let local_match =
+        dst_ip.is_loopback() || tx_net_config(net_ns_id.0).is_ok_and(|cfg| cfg.our_ip == dst_ip);
+    if !local_match {
+        return ProcessResult::Handled;
+    }
+    let total_len = (IPV4_HEADER_MIN_LEN + payload.len()) as u16;
+    let ip_hdr = Ipv4Header {
+        version: 4,
+        ihl: 5,
+        dscp_ecn: 0,
+        total_len,
+        identification: 0,
+        flags_fragment: 0x4000, // DF
+        ttl,
+        protocol: proto as u8,
+        checksum: 0,
+        src: src_ip,
+        dst: dst_ip,
+        options_len: 0,
+    };
+    let synth_eth = EthHeader {
+        dst: EthAddr::ZERO,
+        src: EthAddr::ZERO,
+        ethertype: ETHERTYPE_IPV4,
+    };
+    match proto {
+        Ipv4Proto::Icmp => process_icmp(
+            payload,
+            &ip_hdr,
+            &synth_eth,
+            EthAddr::ZERO,
+            dst_ip,
+            stats,
+            net_ns_id,
+            now_ms,
+            dst_ip.is_broadcast(),
+            true,
+        ),
+        Ipv4Proto::Udp => process_udp(
+            payload,
+            &ip_hdr,
+            &synth_eth,
+            stats,
+            dst_ip.is_broadcast(),
+            net_ns_id,
+            now_ms,
+            true,
+        ),
+        Ipv4Proto::Tcp => process_tcp(
+            payload,
+            &ip_hdr,
+            &synth_eth,
+            stats,
+            dst_ip.is_broadcast(),
+            net_ns_id,
+            now_ms,
+            true,
+        ),
+    }
+}
+
+fn deliver_loopback_chain_direct(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: Ipv4Proto,
+    ttl: u8,
+    payload: &[u8],
+    net_ns_id: u64,
+    now_ms: u64,
+) {
     let stats = rx_ingress_net_stats();
     let ns = NamespaceId::new(net_ns_id);
 
     let mut ring: [Option<WirePacket>; MAX_LOOPBACK_CHAIN] = [const { None }; MAX_LOOPBACK_CHAIN];
-    ring[0] = Some(initial_ip_packet);
     let mut head = 0usize;
-    let mut tail = 1usize;
+    let mut tail = 0usize;
     let mut steps = 0usize;
 
-    while head != tail && steps < MAX_LOOPBACK_CHAIN {
-        let Some(pkt) = ring[head].take() else {
-            break;
-        };
-        head = (head + 1) % MAX_LOOPBACK_CHAIN;
-        steps += 1;
+    // Hop 0: deliver directly from caller's `payload` slice (zero heap alloc / zero copy).
+    stats.inc_rx_packets();
+    let mut first_result = Some(process_ipv4_loopback_direct(
+        src_ip, dst_ip, proto, ttl, payload, stats, ns, now_ms,
+    ));
 
-        stats.inc_rx_packets();
-        let result = process_ipv4_loopback(&pkt, stats, ns, now_ms);
+    loop {
+        let result = if let Some(res) = first_result.take() {
+            steps += 1;
+            res
+        } else {
+            if head == tail || steps >= MAX_LOOPBACK_CHAIN {
+                break;
+            }
+            let Some(pkt) = ring[head].take() else {
+                break;
+            };
+            head = (head + 1) % MAX_LOOPBACK_CHAIN;
+            steps += 1;
+            stats.inc_rx_packets();
+            process_ipv4_loopback(&pkt, stats, ns, now_ms)
+        };
+
         if let ProcessResult::Reply(mut reply) = result {
             let egress_class = reply.egress_class;
             if !matches!(
@@ -2836,9 +2927,7 @@ fn transmit_loopback(
         return Err(TxError::FirewallDenied);
     }
 
-    let ip_hdr = build_ipv4_header(src_ip, dst_ip, proto, payload.len() as u16, ttl.max(1));
-    let ip_packet =
-        WirePacket::try_from_slices(&[&ip_hdr, payload]).map_err(|_| TxError::NoMemory)?;
+    let eff_ttl = ttl.max(1);
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
 
     #[cfg(feature = "conntrack")]
@@ -2907,14 +2996,18 @@ fn transmit_loopback(
                 )
             }
             _ => {
-                deliver_loopback_chain(ip_packet, net_ns_id, now_ms);
+                deliver_loopback_chain_direct(
+                    src_ip, dst_ip, proto, eff_ttl, payload, net_ns_id, now_ms,
+                );
                 return Ok(());
             }
         };
 
         match outcome {
             CtEgressResult::Committed(_) => {
-                deliver_loopback_chain(ip_packet, net_ns_id, now_ms);
+                deliver_loopback_chain_direct(
+                    src_ip, dst_ip, proto, eff_ttl, payload, net_ns_id, now_ms,
+                );
                 return Ok(());
             }
             CtEgressResult::Rejected(_) => return Err(TxError::InvalidBuffer),
@@ -2942,7 +3035,7 @@ fn transmit_loopback(
                 return Err(TxError::InvalidBuffer);
             }
         }
-        deliver_loopback_chain(ip_packet, net_ns_id, now_ms);
+        deliver_loopback_chain_direct(src_ip, dst_ip, proto, eff_ttl, payload, net_ns_id, now_ms);
         Ok(())
     }
 }

@@ -311,6 +311,12 @@ pub struct SyscallPerCpu {
     /// zero without triggering KVM `EXIT_REASON_DR_ACCESS` VM-exits on every
     /// syscall and context switch.
     pub dr_dirty: u64,
+    /// Cached TSS RSP0 (kernel stack top) for the currently running task on
+    /// this CPU. Updated by `gdt::set_kernel_stack()` alongside `PER_CPU_TSS`
+    /// so `syscall_get_kernel_rsp0` reads `gs:[104]` in one instruction without
+    /// querying `current_cpu_id()` or indexing `PER_CPU_TSS`. Stored within the
+    /// existing 128-byte aligned struct padding.
+    pub kernel_rsp0: u64,
 }
 
 impl SyscallPerCpu {
@@ -329,7 +335,19 @@ impl SyscallPerCpu {
             encoded_cpu_id: 0,
             per_cpu_data_ptr: 0,
             dr_dirty: 1,
+            kernel_rsp0: 0,
         }
+    }
+}
+
+/// Update this CPU's cached `kernel_rsp0` mirror alongside `PER_CPU_TSS`.
+///
+/// # Safety
+/// Must be called on CPU `cpu_id` with `cpu_id < SYSCALL_MAX_CPUS`.
+#[inline]
+pub(crate) unsafe fn set_percpu_kernel_rsp0(cpu_id: usize, stack_top: u64) {
+    if cpu_id < SYSCALL_MAX_CPUS {
+        SYSCALL_PERCPU[cpu_id].kernel_rsp0 = stack_top;
     }
 }
 
@@ -398,6 +416,8 @@ pub const PERCPU_ENCODED_CPU_ID_OFFSET: usize = 80;
 pub const PERCPU_PER_CPU_DATA_PTR_OFFSET: usize = 88;
 /// Offset of `dr_dirty` in SyscallPerCpu (1 = scrub DR0..DR3/DR6/DR7 on next entry/switch).
 pub const PERCPU_DR_DIRTY_OFFSET: usize = 96;
+/// Offset of cached `kernel_rsp0` in SyscallPerCpu (mirror of `PER_CPU_TSS[cpu].rsp0`).
+pub const PERCPU_KERNEL_RSP0_OFFSET: usize = 104;
 
 // R103-3 FIX: Compile-time assertions that the offsets match the struct layout.
 // If SyscallPerCpu is reordered, these will produce a build error.
@@ -453,6 +473,10 @@ const _: () = {
     assert!(
         core::mem::offset_of!(SyscallPerCpu, per_cpu_data_ptr) == PERCPU_PER_CPU_DATA_PTR_OFFSET,
         "PERCPU_PER_CPU_DATA_PTR_OFFSET does not match struct layout"
+    );
+    assert!(
+        core::mem::offset_of!(SyscallPerCpu, kernel_rsp0) == PERCPU_KERNEL_RSP0_OFFSET,
+        "PERCPU_KERNEL_RSP0_OFFSET does not match struct layout"
     );
     assert!(
         core::mem::offset_of!(SyscallPerCpu, dr_dirty) == PERCPU_DR_DIRTY_OFFSET,
@@ -1044,6 +1068,7 @@ pub unsafe fn init_syscall_percpu(cpu_id: usize) {
         options(nostack, nomem),
     );
     SYSCALL_PERCPU[cpu_id].dr_dirty = 0;
+    SYSCALL_PERCPU[cpu_id].kernel_rsp0 = gdt::get_kernel_stack().as_u64();
 
     // Program kernel GS base to point to this CPU's SyscallPerCpu
     // After SWAPGS, GS:0 will point to SYSCALL_PERCPU[cpu_id]
@@ -1103,31 +1128,6 @@ pub fn publish_gs_percpu_identity(cpu_id: usize) {
 // C ABI 辅助函数
 // ============================================================================
 
-/// N3.5: Save user FPU/SIMD/AVX state into the 64B-aligned syscall stack area.
-///
-/// Kept as an out-of-line `extern "C"` helper invoked via `call` from
-/// `syscall_entry_stub` so the naked syscall stub introduces zero additional
-/// control-flow branches (preserving `mitigation_check.py`'s formal
-/// branch-exhaustiveness proof over KPTI CR3/SYSRET ownership).
-#[inline(never)]
-extern "C" fn syscall_save_fpu_state(ptr: *mut u8) {
-    // SAFETY: `syscall_entry_stub` aligns `r13` to 64 bytes with 832 bytes of
-    // writable kernel stack storage and executes with interrupts disabled.
-    unsafe {
-        kernel_core::fpu::save_fpu_state_syscall(ptr);
-    }
-}
-
-/// N3.5: Restore user FPU/SIMD/AVX state from the 64B-aligned syscall stack area.
-#[inline(never)]
-extern "C" fn syscall_restore_fpu_state(ptr: *const u8) {
-    // SAFETY: `r13` points to the 64B-aligned 832-byte FPU/XSAVE image saved on
-    // entry (or sanitized by `sys_rt_sigreturn` / `execve`), interrupts disabled.
-    unsafe {
-        kernel_core::fpu::restore_fpu_state(ptr);
-    }
-}
-
 /// Scrub hardware debug registers (`DR0..DR3`, `DR6`, `DR7`) when `dr_dirty` is
 /// set on this CPU. Runs from `syscall_get_kernel_rsp0` while interrupts remain
 /// disabled (`IF=0`), keeping `syscall_entry_stub`'s static branch set exact
@@ -1169,6 +1169,16 @@ extern "C" fn syscall_get_kernel_rsp0() -> u64 {
     // SAFETY: called from `syscall_entry_stub` with kernel GS active and IF=0.
     unsafe {
         scrub_debug_regs_if_dirty();
+        let cached: u64;
+        asm!(
+            "mov {rsp0}, qword ptr gs:[{off}]",
+            rsp0 = out(reg) cached,
+            off = const PERCPU_KERNEL_RSP0_OFFSET,
+            options(nostack, readonly, preserves_flags),
+        );
+        if cached != 0 {
+            return cached;
+        }
     }
     gdt::get_kernel_stack().as_u64()
 }
@@ -1359,11 +1369,13 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "rep movsq",                                // 复制帧
 
         "mov r12, rsp",                             // r12 = 内核栈帧指针（保留用于恢复）
-        "lea r13, [rsp + {frame_size}]",            // r13 = FPU 保存区指针（64B 对齐，位于帧上方）
 
-        // Z-1 fix + N3.5: 保存用户 FPU/SIMD/AVX 状态（无内联分支，保持 KPTI 静态分支完备证明）
-        "mov rdi, r13",
-        "call {save_fpu}",
+        // On-demand syscall FPU materialization: the kernel is built soft-float
+        // (`-mmx,-sse,+soft-float`), `switch_context`/`irq` preserve live FPU across
+        // preemption, and `sha_ni` preserves XMM verbatim. The 64B-aligned 832B slot
+        // at `[r12 + SYSCALL_FRAME_SIZE]` remains reserved for `fork`/`clone`/`exec`/
+        // `rt_sigreturn`/`setup_rt_sigframe`, which materialize/commit hardware FPU
+        // on demand under `without_interrupts`.
 
         // R67-8 FIX: 保存 syscall 帧指针供 clone/fork 使用 (via GS)
         "mov qword ptr gs:[{percpu_frame_ptr}], r12",
@@ -1410,40 +1422,18 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // ========================================
         "cli",                                      // 禁用中断
 
-        // Z-1 fix + N3.5: 恢复用户 FPU/SIMD/AVX 状态（暂存 syscall 返回值 RAX 到 kpti_tmp，无内联分支）
-        "mov qword ptr gs:[{percpu_kpti_tmp}], rax",
-        "mov rdi, r13",
-        "call {restore_fpu}",
-
         // ========================================
         // R67-11 FIX: release the active bit.  Nested entries never reach
         // this epilogue: they use the register-only paths at labels 7/8.
         "mov qword ptr gs:[{percpu_syscall_active}], 0",  // 释放标志
 
-        // R172-04 FIX: commit the staged per-task FS/GS bases to the MSRs HERE.
-        // KSA SMP TLS: the scheduler now restores live TLS before every incoming
-        // context, covering timer IRET and reblock before this SYSRET path. Keep
-        // this idempotent user-boundary commit. Placed AT label 5: because here:
-        //   * kernel GS is still active (SWAPGS is far below), so gs:[pending_*] resolves
-        //     to this CPU's SyscallPerCpu (the correct staged pair);
-        //   * RCX/RDX are dead (both reloaded from the frame r12 below), so wrmsr may
-        //     freely clobber them;
-        //   * only RAX (the syscall return value, NOT reloaded) must survive, and it is
-        //     already parked in kpti_tmp above (kpti_tmp is reused by the CR3 switch
-        //     strictly later — no overlap).
-        // R172-04: unconditionally commit staged FS/GS bases before returning
-        // to Ring-3 (cannot cache MSR state across Ring-3 `mov fs/gs, sel`).
-        "mov rax, qword ptr gs:[{percpu_pending_fs_base}]",
-        "mov rdx, rax",
-        "shr rdx, 32",
-        "mov ecx, {msr_fs_base}",
-        "wrmsr",
-        "mov rax, qword ptr gs:[{percpu_pending_gs_base}]",
-        "mov rdx, rax",
-        "shr rdx, 32",
-        "mov ecx, {msr_kernel_gs_base}",
-        "wrmsr",
-        "mov rax, qword ptr gs:[{percpu_kpti_tmp}]",
+        // R172-04 / KSA SMP TLS: every writer in the closed set (scheduler
+        // switch-in W1, arch_prctl W3, execve W4, and init_syscall_percpu)
+        // unconditionally commits both `IA32_FS_BASE` and `IA32_KERNEL_GS_BASE`
+        // via `stage_pending_tls_bases()` before returning or switching in.
+        // Live hardware FPU already holds the task's state (or the new state
+        // committed by `with_current_syscall_frame_mut` for `execve`/`rt_sigreturn`).
+        // Syscall return value is already in `RAX`.
 
         // SYSRET 安全检查：用户 RIP/RSP 必须是规范地址且在低半区
         // 这是防御 CVE-2014-4699/CVE-2014-9322 类漏洞的关键
@@ -1575,11 +1565,6 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         percpu_kpti_kernel_cr3 = const PERCPU_KPTI_KERNEL_CR3_OFFSET,
         percpu_kpti_user_cr3 = const PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_kpti_tmp = const PERCPU_KPTI_TMP_OFFSET,
-        // R172-04: staged FS/GS commit in the SYSRET epilogue
-        percpu_pending_fs_base = const PERCPU_PENDING_FS_BASE_OFFSET,
-        percpu_pending_gs_base = const PERCPU_PENDING_GS_BASE_OFFSET,
-        msr_fs_base = const 0xC000_0100u32,
-        msr_kernel_gs_base = const 0xC000_0102u32,
         // R67-11 FIX: Error code for nested syscall rejection (-EBUSY = -16)
         nested_err = const SYSCALL_NESTED_ERROR,
         frame_size = const SYSCALL_FRAME_SIZE,
@@ -1607,8 +1592,6 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         off_r14 = const OFF_R14,
         off_r15 = const OFF_R15,
         get_rsp0 = sym syscall_get_kernel_rsp0,
-        save_fpu = sym syscall_save_fpu_state,
-        restore_fpu = sym syscall_restore_fpu_state,
         dispatcher = sym syscall_dispatcher_bridge,
         bad_return = sym syscall_bad_return,
     );

@@ -1019,6 +1019,7 @@ pub(super) fn sys_unix_writev(
     res
 }
 
+#[inline(never)]
 pub(super) fn sys_unix_sendto(
     cap_id: cap::CapId,
     unix_id: u64,
@@ -1033,6 +1034,31 @@ pub(super) fn sys_unix_sendto(
         return Err(SyscallError::EINVAL);
     }
     let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
+    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
+    let cred = current_host_peer_cred()?;
+    sys_unix_sendto_resolved(
+        cap_id, entry, sock, nonblock, proc_ctx, cred, buf, len, flags, dest_addr, addrlen,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn sys_unix_sendto_resolved(
+    cap_id: cap::CapId,
+    entry: cap::CapEntry,
+    sock: Arc<UnixSocketState>,
+    nonblock: bool,
+    proc_ctx: lsm::ProcessCtx,
+    cred: UnixPeerCred,
+    buf: *const u8,
+    len: usize,
+    flags: u32,
+    dest_addr: *const u8,
+    addrlen: u32,
+) -> SyscallResult {
+    if (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
@@ -1047,24 +1073,70 @@ pub(super) fn sys_unix_sendto(
         None
     };
 
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
     let mut lsm_ctx = sock.lsm_ctx(Some(cap_id));
     if let Some(ref t) = explicit_target {
         lsm_ctx.remote = t.bound_addr().lsm_hash();
     }
     lsm::hook_net_send(&proc_ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
 
-    let mut data = AdmittedVec::new(HeapClass::SocketPayload);
-    if len > 0 {
-        validate_user_ptr(buf, len)?;
-        let mut staging = try_admitted_zeroed_buffer(HeapClass::SocketPayload, len)?;
-        copy_from_user(&mut staging, buf)?;
-        data = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, staging.as_slice())
-            .map_err(|_| SyscallError::ENOMEM)?;
+    let timeout = resolve_unix_timeout(&sock, nonblock, flags, true);
+
+    // Fast path for plain `SOCK_STREAM` sends (no explicit target, <= 4 KiB):
+    // copy from user into a stack buffer and write directly into the peer's
+    // circular byte ring buffer with zero heap allocations.
+    const UNIX_STREAM_STACK_BUF: usize = 4096;
+    if sock.ty == UnixSockType::Stream && explicit_target.is_none() && len <= UNIX_STREAM_STACK_BUF
+    {
+        let mut stack_buf = [0u8; UNIX_STREAM_STACK_BUF];
+        if len > 0 {
+            validate_user_ptr(buf, len)?;
+            copy_from_user(&mut stack_buf[..len], buf)?;
+        }
+        match unix_socket::send_unix_stream_fast(&sock, &stack_buf[..len], cred, timeout) {
+            Ok(Some(n)) => return Ok(n),
+            Ok(None) => {
+                // Fallback (e.g., peer has SO_PASSCRED or pending rx_queue msgs):
+                // reuse stack_buf directly without copying from user a second time.
+                let data = if len > 0 {
+                    AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &stack_buf[..len])
+                        .map_err(|_| SyscallError::ENOMEM)?
+                } else {
+                    AdmittedVec::new(HeapClass::SocketPayload)
+                };
+                let res = unix_socket::send_unix_message(
+                    &sock,
+                    None,
+                    data,
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    cred,
+                    timeout,
+                );
+                if matches!(res, Err(SyscallError::EPIPE)) {
+                    maybe_deliver_sigpipe(flags);
+                }
+                return res;
+            }
+            Err(e) => {
+                if matches!(e, SyscallError::EPIPE) {
+                    maybe_deliver_sigpipe(flags);
+                }
+                return Err(e);
+            }
+        }
     }
 
-    let cred = current_host_peer_cred()?;
-    let timeout = resolve_unix_timeout(&sock, nonblock, flags, true);
+    // Single-allocation path for DGRAM/SEQPACKET and >4 KiB stream sends.
+    let data = if len > 0 {
+        validate_user_ptr(buf, len)?;
+        // RF180/R186: pre-admit exact payload storage BEFORE allocating.
+        let mut admitted = AdmittedVec::try_zeroed(HeapClass::SocketPayload, len)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        copy_from_user(admitted.as_mut_slice(), buf)?;
+        admitted
+    } else {
+        AdmittedVec::new(HeapClass::SocketPayload)
+    };
+
     let res = unix_socket::send_unix_message(
         &sock,
         explicit_target,
@@ -1156,6 +1228,29 @@ pub(super) fn sys_unix_recvfrom(
         return Err(SyscallError::EINVAL);
     }
     let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
+    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
+    sys_unix_recvfrom_resolved(
+        cap_id, entry, sock, nonblock, proc_ctx, buf, len, flags, src_addr, addrlen,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn sys_unix_recvfrom_resolved(
+    cap_id: cap::CapId,
+    entry: cap::CapEntry,
+    sock: Arc<UnixSocketState>,
+    nonblock: bool,
+    proc_ctx: lsm::ProcessCtx,
+    buf: *mut u8,
+    len: usize,
+    flags: u32,
+    src_addr: *mut u8,
+    addrlen: *mut u32,
+) -> SyscallResult {
+    if (flags & !(MSG_DONTWAIT | MSG_PEEK)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
     if !entry.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
     }
@@ -1169,12 +1264,21 @@ pub(super) fn sys_unix_recvfrom(
         validate_user_ptr_mut(buf, len)?;
     }
 
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
     lsm::hook_net_recv(&proc_ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
 
     let is_peek = (flags & MSG_PEEK) != 0;
     let timeout = resolve_unix_timeout(&sock, nonblock, flags, false);
+
+    // Fast zero-alloc path for plain `SOCK_STREAM` receives (no MSG_PEEK, no src_addr).
+    if sock.ty == UnixSockType::Stream && !is_peek && src_addr.is_null() && len > 0 {
+        if let Some(n) = unix_socket::recv_unix_stream_fast(&sock, len, timeout, |slice| {
+            copy_to_user(buf, slice)
+        })? {
+            return Ok(n);
+        }
+    }
+
     let staged = unix_socket::begin_unix_recv(&sock, len, is_peek, timeout)?;
 
     let copy_res: Result<usize, SyscallError> = (|| {

@@ -630,6 +630,21 @@ impl<T> AdmittedVec<T> {
         self.remove(0)
     }
 
+    /// Remove the first `count` elements in a single O(N) memmove (or O(1)
+    /// when `count >= len`), avoiding O(N^2) byte-by-byte `pop_front()` loops.
+    #[inline]
+    pub(crate) fn drain_prefix(&mut self, count: usize) {
+        let n = count.min(self.values.len());
+        if n == 0 {
+            return;
+        }
+        if n == self.values.len() {
+            self.values.clear();
+        } else {
+            self.values.drain(..n);
+        }
+    }
+
     #[inline]
     pub(crate) fn pop(&mut self) -> Option<T> {
         self.values.pop()
@@ -944,6 +959,104 @@ impl<K: Ord + core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Admitt
             .field("capacity", &self.map.capacity())
             .field("class", &self.class)
             .finish()
+    }
+}
+
+/// Aggregate-admitted FIFO byte queue with an O(1) read cursor (`head`) to
+/// avoid O(N) `memmove` shifts on every stream read (e.g. 4 KiB TCP loopback
+/// reads draining a 64 KiB receive buffer).
+///
+/// The underlying `AdmittedVec<u8>` retains its exact pre-admitted heap charge
+/// and compacts lazily only when `head` reaches `>= 32 KiB` (and half of the
+/// buffered tail) or before growing capacity, keeping `len()` exact for window
+/// and per-namespace receive-footprint accounting.
+pub(crate) struct AdmittedByteQueue {
+    buf: AdmittedVec<u8>,
+    head: usize,
+}
+
+impl AdmittedByteQueue {
+    pub(crate) const fn new(class: HeapClass) -> Self {
+        Self {
+            buf: AdmittedVec::new(class),
+            head: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.head)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf.as_slice()[self.head..]
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+        self.head = 0;
+    }
+
+    #[inline]
+    pub(crate) fn drain_prefix(&mut self, count: usize) {
+        let take = count.min(self.len());
+        if take == 0 {
+            return;
+        }
+        self.head += take;
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= 32_768 && self.head.saturating_mul(2) >= self.buf.len() {
+            self.buf.drain_prefix(self.head);
+            self.head = 0;
+        }
+    }
+
+    pub(crate) fn ensure_capacity_for(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), AdmittedAllocError> {
+        if self.head > 0 && self.buf.len().saturating_add(additional) > self.buf.values.capacity() {
+            self.buf.drain_prefix(self.head);
+            self.head = 0;
+        }
+        self.buf.ensure_capacity_for(additional)
+    }
+
+    pub(crate) fn try_push(&mut self, value: u8) -> Result<(), (AdmittedAllocError, u8)> {
+        if self.head > 0 && self.buf.len() >= self.buf.values.capacity() {
+            self.buf.drain_prefix(self.head);
+            self.head = 0;
+        }
+        self.buf.try_push(value)
+    }
+
+    pub(crate) fn try_extend_from_slice(
+        &mut self,
+        source: &[u8],
+    ) -> Result<(), AdmittedAllocError> {
+        if source.is_empty() {
+            return Ok(());
+        }
+        if self.head > 0 && self.buf.len().saturating_add(source.len()) > self.buf.values.capacity()
+        {
+            self.buf.drain_prefix(self.head);
+            self.head = 0;
+        }
+        self.buf.try_extend_from_slice(source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_growth_for_test(&mut self) {
+        self.buf.fail_next_growth_for_test();
     }
 }
 

@@ -78,7 +78,7 @@ use alloc::vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
-use crate::admitted::{AdmittedVec, WirePacket};
+use crate::admitted::{AdmittedByteQueue, AdmittedVec, WirePacket};
 use crate::ipv4::{calculate_checksum_with_pseudo, Ipv4Addr};
 use mm::HeapClass;
 
@@ -100,6 +100,11 @@ pub const TCP_DEFAULT_MSS: u16 = 536;
 
 /// Maximum Segment Size for Ethernet (1500 - 20 IP - 20 TCP)
 pub const TCP_ETHERNET_MSS: u16 = 1460;
+
+/// Maximum segment size for local loopback (`127.0.0.0/8`) TCP connections.
+/// Matches large loopback MTU semantics (well below IPv4 65515 B L4 max) so
+/// 4-16 KiB writes transmit in a single segment instead of fragmenting into 1460 B.
+pub const TCP_LOOPBACK_MSS: u16 = 16_384;
 
 /// Default receive window size (unscaled, for compatibility)
 pub const TCP_DEFAULT_WINDOW: u16 = 65535;
@@ -1012,8 +1017,8 @@ pub struct TcpControlBlock {
     /// reconcile_ns_recv after every F-mutation, so teardown uncharges exactly this
     /// amount. Init 0; never mutated by tcp.rs (only the socket layer).
     pub ns_charged_recv_bytes: usize,
-    /// Receive buffer (in-order data)
-    pub(crate) recv_buffer: AdmittedVec<u8>,
+    /// Receive buffer (in-order data, O(1) read cursor)
+    pub(crate) recv_buffer: AdmittedByteQueue,
     /// Out-of-order receive queue (sorted by sequence number)
     pub(crate) ooo_queue: AdmittedVec<OooSegment>,
 
@@ -1191,7 +1196,7 @@ impl TcpControlBlock {
             send_buffer_bytes: 0,
             ns_charged_send_bytes: 0,
             ns_charged_recv_bytes: 0,
-            recv_buffer: AdmittedVec::new(HeapClass::SocketPayload),
+            recv_buffer: AdmittedByteQueue::new(HeapClass::SocketPayload),
             ooo_queue: AdmittedVec::new(HeapClass::SocketPayload),
             fin_sent: false,
             fin_sent_time: 0,

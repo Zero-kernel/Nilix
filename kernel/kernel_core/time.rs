@@ -753,7 +753,10 @@ pub(crate) fn advance_expired_timer(
 /// `drain_deferred_tcp_timers()`. Never allocates on the heap and always drops
 /// `TIMER_REGISTRY` before delivering signals.
 pub fn drain_deferred_process_timers() {
-    if !PROCESS_TIMER_DEFERRED.swap(false, Ordering::AcqRel) {
+    // Read-before-swap avoids an unconditional global `lock xchg` on every syscall return.
+    if !PROCESS_TIMER_DEFERRED.load(Ordering::Acquire)
+        || !PROCESS_TIMER_DEFERRED.swap(false, Ordering::AcqRel)
+    {
         return;
     }
     let now = monotonic_ns();

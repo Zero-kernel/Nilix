@@ -24,12 +24,20 @@ const EPOLL_EVENT_WIRE_SIZE: usize = core::mem::size_of::<EpollEvent>(); // 12
 
 /// Resolve and capability-verify an `EpollInstance` from `epfd`, enforcing
 /// `required_rights` (`WRITE` for `epoll_ctl`, `READ` for `epoll_wait`/`epoll_pwait`).
-fn resolve_epoll_fd(
+fn resolve_epoll_fd_with_proc(
     epfd: i32,
     required_rights: cap::CapRights,
+    entry_proc: Option<&ProcessArc>,
 ) -> Result<Arc<EpollInstance>, SyscallError> {
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let owned_proc;
+    let process = match entry_proc {
+        Some(p) => p,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            owned_proc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &owned_proc
+        }
+    };
     let epoll_id = {
         let proc = process.lock();
         let fd_obj = proc.get_fd(epfd).ok_or(SyscallError::EBADF)?;
@@ -49,6 +57,13 @@ fn resolve_epoll_fd(
         }
     };
     epoll::get_epoll_instance(epoll_id).ok_or(SyscallError::EBADF)
+}
+
+fn resolve_epoll_fd(
+    epfd: i32,
+    required_rights: cap::CapRights,
+) -> Result<Arc<EpollInstance>, SyscallError> {
+    resolve_epoll_fd_with_proc(epfd, required_rights, None)
 }
 
 /// Classify a watched target `fd` under ONE `Process` lock, returning
@@ -346,8 +361,19 @@ fn epoll_wait_core(
         .ok_or(SyscallError::EINVAL)?;
     validate_user_ptr_mut(events_ptr, total_bytes)?;
 
-    let mut ready_buf = try_admitted_vec::<ReadyEpollEvent>(HeapClass::BlockingIo, cap)?;
-    ready_buf.resize(cap, ReadyEpollEvent::default());
+    const EPOLL_STACK_READY_CAP: usize = 32;
+    let mut stack_ready = [ReadyEpollEvent::default(); EPOLL_STACK_READY_CAP];
+    let mut heap_ready = if cap > EPOLL_STACK_READY_CAP {
+        let mut v = try_admitted_vec::<ReadyEpollEvent>(HeapClass::BlockingIo, cap)?;
+        v.resize(cap, ReadyEpollEvent::default());
+        Some(v)
+    } else {
+        None
+    };
+    let ready_slice: &mut [ReadyEpollEvent] = match heap_ready.as_mut() {
+        Some(v) => v.as_mut_slice(),
+        None => &mut stack_ready[..cap],
+    };
 
     let deadline_ticks: Option<u64> = if timeout_ms < 0 {
         None
@@ -361,10 +387,9 @@ fn epoll_wait_core(
         // Snapshot monotonic notify_seq BEFORE scanning (read-only, so sibling
         // epoll_wait threads never clobber each other's notifications).
         let scan_seq = ep.begin_scan();
-        let count =
-            ep.collect_ready_events_with_commit(cap, ready_buf.as_mut_slice(), |ready| {
-                write_epoll_events_to_user(events_ptr, ready)
-            })?;
+        let count = ep.collect_ready_events_with_commit(cap, ready_slice, |ready| {
+            write_epoll_events_to_user(events_ptr, ready)
+        })?;
         if count > 0 {
             return Ok(count);
         }
@@ -394,7 +419,7 @@ fn epoll_wait_core(
             net::WaitOutcome::TimedOut => {
                 // Re-check once after timeout in case an event arrived right at expiry.
                 let final_count =
-                    ep.collect_ready_events_with_commit(cap, ready_buf.as_mut_slice(), |ready| {
+                    ep.collect_ready_events_with_commit(cap, ready_slice, |ready| {
                         write_epoll_events_to_user(events_ptr, ready)
                     })?;
                 return Ok(final_count);
@@ -412,8 +437,9 @@ pub(super) fn sys_epoll_wait(
     events: *mut u8,
     maxevents: i32,
     timeout: i32,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    let ep = resolve_epoll_fd(epfd, cap::CapRights::READ)?;
+    let ep = resolve_epoll_fd_with_proc(epfd, cap::CapRights::READ, entry_proc)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     epoll_wait_core(pid, &ep, events, maxevents, timeout)
 }
@@ -426,8 +452,9 @@ pub(super) fn sys_epoll_pwait(
     timeout: i32,
     sigmask_ptr: *const u64,
     sigsetsize: usize,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    let ep = resolve_epoll_fd(epfd, cap::CapRights::READ)?;
+    let ep = resolve_epoll_fd_with_proc(epfd, cap::CapRights::READ, entry_proc)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
     let new_mask = if !sigmask_ptr.is_null() {

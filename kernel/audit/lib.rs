@@ -1278,7 +1278,7 @@ impl AuditRing {
     }
 
     /// Push a staged per-CPU event inside an active [`ShaNiBatchToken`], reusing
-    /// the caller's `preser` scratch buffer across the entire drain batch.
+    /// the caller's `preser` and `sw_scratch` buffers across the entire drain batch.
     #[inline]
     fn push_staged_in_session(
         &mut self,
@@ -1286,6 +1286,7 @@ impl AuditRing {
         preser: &mut PreSerializedKeyedEvent,
         token: Option<&kernel_crypto::sha256::ShaNiBatchToken<'_>>,
         sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
+        sw_scratch: &mut kernel_crypto::sha256::SwHmacBatchScratch,
     ) -> bool {
         if self.buf.is_empty() {
             return false;
@@ -1325,12 +1326,13 @@ impl AuditRing {
 
         preser.fill_from_event(slot);
         preser.patch_chain_fields(prev_hash, id, dropped);
-        let (hash, used_sha_ni) = Sha256::hmac_from_midstates_padded_with_session(
+        let (hash, used_sha_ni) = Sha256::hmac_from_midstates_padded_with_session_sw_batch(
             &self.hmac_key.ipad_state,
             &self.hmac_key.opad_state,
             preser.padded_bytes(),
             token,
             sha_scratch,
+            sw_scratch,
         );
         slot.hash = hash;
         self.prev_hash = hash;
@@ -2602,9 +2604,12 @@ fn drain_all_per_cpu_with_token(
 
     // Phase 2: With ZERO `PER_CPU_AUDIT` locks held, k-way merge all drained
     // `< cutoff_seq` events in strict ascending `accept_seq` order inside the
-    // active scoped SHA-NI batch, reusing one serialization buffer across the batch.
+    // active scoped SHA-NI/software batch, reusing one serialization buffer and
+    // one software HMAC scratch across the batch (`SwHmacBatchScratch::drop`
+    // scrubs all intermediates + calls `scrub_crypto_stack` once before exit).
     let mut used_sha_ni = false;
     let mut preser = PreSerializedKeyedEvent::new_reusable();
+    let mut sw_scratch = kernel_crypto::sha256::SwHmacBatchScratch::new();
     while remaining_mask != 0 {
         let mut scan = remaining_mask;
         let mut best_cpu = 0usize;
@@ -2634,7 +2639,13 @@ fn drain_all_per_cpu_with_token(
                 break;
             }
             idx += 1;
-            if ring.push_staged_in_session(pending, &mut preser, token, sha_scratch) {
+            if ring.push_staged_in_session(
+                pending,
+                &mut preser,
+                token,
+                sha_scratch,
+                &mut sw_scratch,
+            ) {
                 used_sha_ni = true;
             }
         }
@@ -2900,13 +2911,14 @@ pub fn emit(
     };
 
     // Fast path: stage routine syscall audit events and routine successful
-    // capability allocations (e.g. pipe/open/socket FD grants) into the current
-    // CPU's cache-line-isolated circular buffer (zero global AUDIT_RING lock
-    // contention, zero CR0.TS/XMM churn on 31/32 events) while stamping a
-    // global `SeqCst` acceptance sequence so cross-CPU drains preserve exact
-    // happens-before ordering in the HMAC chain.
-    // All denied/error security events, revocations, delegations, LSM/seccomp/
-    // cgroup/control events bypass staging and flush immediately.
+    // capability allocations/revocations (e.g. open/close FD lifecycle) into
+    // the current CPU's cache-line-isolated circular buffer (zero global
+    // AUDIT_RING lock contention, zero CR0.TS/XMM churn on 63/64 events) while
+    // stamping a global `SeqCst` acceptance sequence so cross-CPU drains
+    // preserve exact happens-before ordering in the HMAC chain.
+    // All denied/error security events, delegations, LSM/seccomp/cgroup/control
+    // events bypass staging and flush immediately, and every ring reader
+    // (`snapshot`/`export`/`verify`/`stats`/`tail_hash`) drains first.
     let cpu = current_audit_cpu();
     let stageable = (kind == AuditKind::Syscall
         && matches!(outcome, AuditOutcome::Success | AuditOutcome::Error))
@@ -2914,7 +2926,12 @@ pub fn emit(
             && outcome == AuditOutcome::Success
             && matches!(object, AuditObject::Capability { .. })
             && args.first().copied() == Some(AuditSecurityClass::Capability as u64)
-            && args.get(1).copied() == Some(AuditCapOperation::Allocate as u64));
+            && matches!(
+                args.get(1).copied(),
+                Some(op)
+                    if op == AuditCapOperation::Allocate as u64
+                        || op == AuditCapOperation::Revoke as u64
+            ));
     if stageable && cpu < MAX_AUDIT_CPUS {
         let mut pending =
             PendingAuditEvent::from_parts(resolved_ts, kind, outcome, subject, object, args, errno);

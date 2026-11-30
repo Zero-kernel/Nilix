@@ -164,7 +164,7 @@ static PROCESS_DEFERRED_WORK_READY: AtomicBool = AtomicBool::new(false);
 /// drives it. The sweep is enqueue-only and the correctness backstop for dead-
 /// `Weak` port-charge reclamation, so the interval only affects RECLAIM LATENCY,
 /// never correctness (`delete_cgroup` sweeps synchronously before its gate).
-const PORT_CHARGE_SWEEP_INTERVAL: u32 = 256;
+const PORT_CHARGE_SWEEP_INTERVAL: u32 = 2048;
 static PORT_CHARGE_SWEEP_TICK: CpuLocal<AtomicU32> = CpuLocal::new(|| AtomicU32::new(0));
 
 /// R151-5 FIX: Force-initialize the per-CPU resched flag before IRQs are enabled.

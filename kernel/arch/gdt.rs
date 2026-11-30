@@ -270,6 +270,7 @@ pub unsafe fn set_kernel_stack(stack_top: u64) {
     if cpu_id < MAX_CPUS {
         PER_CPU_TSS[cpu_id].privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] =
             VirtAddr::new(stack_top);
+        crate::syscall::set_percpu_kernel_rsp0(cpu_id, stack_top);
     }
 }
 

@@ -5559,10 +5559,18 @@ pub(super) fn sys_munmap(
                         if chunk_off == 0 {
                             crate::fork::shared_fault_test::before_unmap_flush(pid, addr);
                         }
-                        if pruned_any {
-                            mm::flush_current_as_all();
-                        } else {
+                        // Per Intel SDM Vol. 3A §4.10.4.2 and AMD APM Vol. 2 §7.3.3,
+                        // `INVLPG` invalidates both the target leaf TLB entry AND all
+                        // paging-structure cache entries (PML4E/PDPTE/PDE caches) for
+                        // the active address space. When `chunk_len > 0`, `flush_current_as_range`
+                        // executes at least one `invlpg` (or escalates to a full flush
+                        // above the page-count threshold) on every participating CPU,
+                        // avoiding a full CR3 TLB flush on single-page `munmap` even
+                        // when an empty PT was pruned.
+                        if chunk_len > 0 {
                             mm::flush_current_as_range(VirtAddr::new(chunk_addr as u64), chunk_len);
+                        } else if pruned_any {
+                            mm::flush_current_as_all();
                         }
                         #[cfg(feature = "syscall_test")]
                         if chunk_off == 0 {

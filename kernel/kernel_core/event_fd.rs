@@ -830,7 +830,9 @@ pub fn check_timerfd_tick_irq(now_mono: Option<u64>) {
 /// Advances all expired timerfds, recomputes `NEXT_TIMERFD_EXPIRY_NS`, and wakes
 /// all blocked `read`/`poll`/`select`/`epoll` waiters strictly outside locks.
 pub fn drain_deferred_timerfds() {
-    if !TIMERFD_DEFERRED.swap(false, Ordering::AcqRel) {
+    // Read-before-swap avoids an unconditional global `lock xchg` on every syscall return.
+    if !TIMERFD_DEFERRED.load(Ordering::Acquire) || !TIMERFD_DEFERRED.swap(false, Ordering::AcqRel)
+    {
         return;
     }
     let now_mono = crate::time::monotonic_ns();

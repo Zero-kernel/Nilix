@@ -419,6 +419,7 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         // ended the wait, so we can report Interrupted (EINTR) below.
         let mut aborted = false;
         loop {
+            let snapshot = crate::wait_kick::snapshot();
             let should_continue = x86_64::instructions::interrupts::without_interrupts(|| {
                 // R171-F3 FIX: a pending kill must interrupt the blocking
                 // accept/recv FIRST. A kill flips Blocked->Ready, so the
@@ -510,8 +511,9 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
                 break;
             }
 
-            // Wait for interrupt (timer or network)
-            x86_64::instructions::interrupts::enable_and_hlt();
+            // Adaptive pre-halt poll + Dekker-ordered halt with cross-CPU IPI
+            // wakeup (avoids 1 ms timer-tick stalls on cross-CPU socket wakes).
+            crate::wait_kick::halt_blocked_wait(snapshot);
         }
 
         // R171-F3 FIX: a pending-kill abort takes precedence over a coincident
@@ -546,6 +548,9 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         if sid != 0 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid));
         }
+        if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq() {
+            crate::wait_kick::flush_wake_kicks();
+        }
     }
 
     fn wake_all(&self, queue: &net::WaitQueue) {
@@ -556,6 +561,9 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         let sid = queue.socket_id();
         if sid != 0 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid));
+        }
+        if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq() {
+            crate::wait_kick::flush_wake_kicks();
         }
     }
 
@@ -2155,6 +2163,184 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
 /// - Verifies CapRights::WRITE
 /// - Invokes LSM hook_net_send for policy check
 /// - Auto-binds to ephemeral port if not bound
+/// Single-lock unified socket FD resolution for `read`/`write`/`sendto`/`recvfrom`.
+///
+/// Extracts the socket handle, verifies its capability entry, reads the caller's
+/// network namespace ID, and snapshots the LSM `ProcessCtx` (plus `UnixPeerCred`
+/// for `AF_UNIX`) under ONE `Process` lock reusing `entry_proc` — eliminating
+/// 4 redundant `PROCESS_TABLE.read()` + `Process::lock()` cycles per socket I/O.
+pub(super) enum ResolvedSocketFd {
+    Inet {
+        cap_id: cap::CapId,
+        entry: cap::CapEntry,
+        socket: net::SocketArc,
+        nonblock: bool,
+        ctx: lsm::ProcessCtx,
+    },
+    Unix {
+        cap_id: cap::CapId,
+        entry: cap::CapEntry,
+        sock: Arc<crate::unix_socket::UnixSocketState>,
+        nonblock: bool,
+        ctx: lsm::ProcessCtx,
+        cred: crate::unix_socket::UnixPeerCred,
+    },
+}
+
+pub(super) enum SocketFdLookup {
+    NotFound,
+    NotSocket,
+    Resolved(ResolvedSocketFd),
+}
+
+pub(super) fn resolve_socket_fd_unified(
+    fd: i32,
+    entry_proc: Option<&ProcessArc>,
+) -> Result<SocketFdLookup, SyscallError> {
+    let owned_proc;
+    let process = match entry_proc {
+        Some(p) => p,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            owned_proc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &owned_proc
+        }
+    };
+
+    enum RawFdKind {
+        Inet {
+            cap_id: cap::CapId,
+            socket_id: u64,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+        },
+        Unix {
+            cap_id: cap::CapId,
+            unix_id: u64,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+            host_tgid: crate::process::ProcessId,
+            ns_euid: u32,
+            ns_egid: u32,
+            user_ns: Arc<crate::user_namespace::UserNamespace>,
+        },
+    }
+
+    let raw = {
+        let proc = process.lock();
+        let Some(fd_obj) = proc.get_fd(fd) else {
+            return Ok(SocketFdLookup::NotFound);
+        };
+        if let Some(sock_file) = fd_obj.as_any().downcast_ref::<SocketFile>() {
+            let cap_id = sock_file.cap_id_val();
+            let socket_id = sock_file.socket_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let caller_ns_id = proc.net_ns.id();
+            let ctx = lsm_process_ctx_from(&proc)?;
+            RawFdKind::Inet {
+                cap_id,
+                socket_id,
+                entry,
+                caller_ns_id,
+                ctx,
+            }
+        } else if let Some(unix_file) = fd_obj.as_any().downcast_ref::<UnixSocketFile>() {
+            let cap_id = unix_file.cap_id_val();
+            let unix_id = unix_file.unix_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let caller_ns_id = proc.net_ns.id();
+            let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+            let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
+            let ns_euid = creds.euid;
+            let ns_egid = creds.egid;
+            drop(creds);
+            RawFdKind::Unix {
+                cap_id,
+                unix_id,
+                entry,
+                caller_ns_id,
+                ctx,
+                host_tgid: proc.tgid,
+                ns_euid,
+                ns_egid,
+                user_ns: proc.user_ns.clone(),
+            }
+        } else {
+            return Ok(SocketFdLookup::NotSocket);
+        }
+    };
+
+    match raw {
+        RawFdKind::Inet {
+            cap_id,
+            socket_id,
+            entry,
+            caller_ns_id,
+            ctx,
+        } => {
+            let socket = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            let nonblock = (socket.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            Ok(SocketFdLookup::Resolved(ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            }))
+        }
+        RawFdKind::Unix {
+            cap_id,
+            unix_id,
+            entry,
+            caller_ns_id,
+            ctx,
+            host_tgid,
+            ns_euid,
+            ns_egid,
+            user_ns,
+        } => {
+            let sock = crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?;
+            if sock.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            let cred = crate::unix_socket::UnixPeerCred {
+                host_tgid,
+                host_uid: user_ns.map_uid_from_ns(ns_euid),
+                host_gid: user_ns.map_gid_from_ns(ns_egid),
+            };
+            Ok(SocketFdLookup::Resolved(ResolvedSocketFd::Unix {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred,
+            }))
+        }
+    }
+}
+
+#[inline(never)]
 pub(super) fn sys_sendto(
     fd: i32,
     buf: *const u8,
@@ -2162,27 +2348,60 @@ pub(super) fn sys_sendto(
     flags: i32,
     dest_addr: *const SockAddrIn,
     addrlen: u32,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    // Check flags
+    let resolved = match resolve_socket_fd_unified(fd, entry_proc)? {
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(r) => r,
+    };
+    sys_sendto_resolved(resolved, buf, len, flags, dest_addr, addrlen)
+}
+
+#[inline(never)]
+pub(super) fn sys_sendto_resolved(
+    resolved: ResolvedSocketFd,
+    buf: *const u8,
+    len: usize,
+    flags: i32,
+    dest_addr: *const SockAddrIn,
+    addrlen: u32,
+) -> SyscallResult {
     let flag_bits = flags as u32;
-    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_sendto(
+    let (cap_id, entry, socket, nonblock, ctx) = match resolved {
+        ResolvedSocketFd::Unix {
             cap_id,
-            unix_id,
+            entry,
+            sock,
             nonblock,
-            buf,
-            len,
-            flag_bits,
-            dest_addr as *const u8,
-            addrlen,
-        );
-    }
+            ctx,
+            cred,
+        } => {
+            return sys_unix_sendto_resolved(
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred,
+                buf,
+                len,
+                flag_bits,
+                dest_addr as *const u8,
+                addrlen,
+            );
+        }
+        ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            nonblock,
+            ctx,
+        } => (cap_id, entry, socket, nonblock, ctx),
+    };
     if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
         return Err(SyscallError::EINVAL);
     }
-
-    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
-    let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
     // Check WRITE right
     if !entry.rights.allows(cap::CapRights::WRITE) {
@@ -2195,9 +2414,6 @@ pub(super) fn sys_sendto(
     if !is_tcp && !is_udp {
         return Err(SyscallError::EOPNOTSUPP);
     }
-
-    // Get current process context early
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
 
     // TCP (or connected AF_INET6 UDP): send() semantics when dest_addr is NULL
     if dest_addr.is_null() {
@@ -2261,15 +2477,30 @@ pub(super) fn sys_sendto(
             return Ok(0);
         }
 
-        // Copy payload from user space
+        // Copy payload from user space.
+        // Use a stack buffer for <= 4 KiB payloads to avoid per-write heap
+        // allocation and global admission-ledger contention on hot stream paths.
         validate_user_ptr(buf, len)?;
+        const TCP_SEND_STACK_BUF: usize = 4096;
+        if len <= TCP_SEND_STACK_BUF {
+            let mut stack_buf = [0u8; TCP_SEND_STACK_BUF];
+            copy_from_user(&mut stack_buf[..len], buf)?;
+            return send_tcp_payload(
+                &socket,
+                &ctx,
+                cap_id,
+                &stack_buf[..len],
+                nonblock,
+                flag_bits,
+            );
+        }
         // R180-11: syscall copy staging competes with retained socket payloads
         // in the same aggregate class. Its owner releases only after the net
         // send path returns and the Vec backing has been deallocated.
         let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
         copy_from_user(&mut data, buf)?;
 
-        return send_tcp_payload(&socket, &ctx, cap_id, &data);
+        return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, flag_bits);
     }
 
     // Non-TCP with dest_addr: must be UDP
@@ -2348,12 +2579,32 @@ pub(super) fn sys_sendto(
     send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &data)
 }
 
+/// Resolve the send timeout from nonblock/MSG_DONTWAIT and `SO_SNDTIMEO`.
+#[inline]
+pub(super) fn resolve_send_timeout(
+    socket: &net::SocketState,
+    nonblock: bool,
+    flags: u32,
+) -> (Option<u64>, bool) {
+    if nonblock || (flags & MSG_DONTWAIT != 0) {
+        return (Some(0), false);
+    }
+    let us = socket.sndtimeo_us();
+    if us > 0 {
+        (Some(us.saturating_mul(1000)), true)
+    } else {
+        (None, false)
+    }
+}
+
 /// Shared TCP payload transmit core for `sys_sendto` and `sys_sendmsg`.
 pub(super) fn send_tcp_payload(
     socket: &net::SocketArc,
     ctx: &lsm::ProcessCtx,
     cap_id: cap::CapId,
     data: &[u8],
+    nonblock: bool,
+    flags: u32,
 ) -> SyscallResult {
     if is_native_v6_peer(socket) {
         return net::socket_table()
@@ -2370,19 +2621,57 @@ pub(super) fn send_tcp_payload(
         .filter(|ip| !ip.is_unspecified());
     let ttl = socket.ip_ttl();
 
-    let (bytes_sent, segments) = net::socket_table()
-        .tcp_send(socket, ctx, cap_id, data)
-        .map_err(socket_error_to_syscall)?;
+    let (send_timeout, has_sndtimeo) = resolve_send_timeout(socket, nonblock, flags);
+    let deadline_ns = send_timeout
+        .filter(|&ns| ns > 0)
+        .map(|ns| crate::time::monotonic_ns().saturating_add(ns));
 
-    // R162-10 FIX: Ignore transmit failures — data is already committed
-    // to the TCP send buffer with snd_nxt advanced. The retransmission
-    // timer will re-send on failure.
-    for segment in segments {
-        let _ =
-            net::transmit_tcp_segment_opts(local_ip, remote_ip, &segment, socket.net_ns_id.0, ttl);
+    loop {
+        match net::socket_table().tcp_send(socket, ctx, cap_id, data) {
+            Ok((bytes_sent, segments)) => {
+                // R162-10 FIX: Ignore transmit failures — data is already committed
+                // to the TCP send buffer with snd_nxt advanced. The retransmission
+                // timer will re-send on failure.
+                for segment in segments {
+                    let _ = net::transmit_tcp_segment_opts(
+                        local_ip,
+                        remote_ip,
+                        &segment,
+                        socket.net_ns_id.0,
+                        ttl,
+                    );
+                }
+                return Ok(bytes_sent);
+            }
+            Err(net::SocketError::WouldBlock) => {
+                if send_timeout == Some(0) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                let remaining = match deadline_ns {
+                    Some(dl) => {
+                        let now = crate::time::monotonic_ns();
+                        if now >= dl {
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        Some(dl - now)
+                    }
+                    None => None,
+                };
+                match socket.wait_tcp_writable(remaining) {
+                    Ok(()) => continue,
+                    Err(net::SocketError::WouldBlock) => {
+                        return Err(if has_sndtimeo {
+                            SyscallError::EAGAIN
+                        } else {
+                            SyscallError::EAGAIN
+                        });
+                    }
+                    Err(e) => return Err(socket_error_to_syscall(e)),
+                }
+            }
+            Err(e) => return Err(socket_error_to_syscall(e)),
+        }
     }
-
-    Ok(bytes_sent)
 }
 
 /// Shared UDP payload transmit core for `sys_sendto` and `sys_sendmsg`.
@@ -2454,27 +2743,59 @@ pub(super) fn sys_recvfrom(
     flags: i32,
     src_addr: *mut SockAddrIn,
     addrlen: *mut u32,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    // Check flags
+    let resolved = match resolve_socket_fd_unified(fd, entry_proc)? {
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(r) => r,
+    };
+    sys_recvfrom_resolved(resolved, buf, len, flags, src_addr, addrlen)
+}
+
+#[inline(never)]
+pub(super) fn sys_recvfrom_resolved(
+    resolved: ResolvedSocketFd,
+    buf: *mut u8,
+    len: usize,
+    flags: i32,
+    src_addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+) -> SyscallResult {
     let flag_bits = flags as u32;
-    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_recvfrom(
+    let (cap_id, entry, socket, nonblock, ctx) = match resolved {
+        ResolvedSocketFd::Unix {
             cap_id,
-            unix_id,
+            entry,
+            sock,
             nonblock,
-            buf,
-            len,
-            flag_bits,
-            src_addr as *mut u8,
-            addrlen,
-        );
-    }
+            ctx,
+            cred: _,
+        } => {
+            return sys_unix_recvfrom_resolved(
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                buf,
+                len,
+                flag_bits,
+                src_addr as *mut u8,
+                addrlen,
+            );
+        }
+        ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            nonblock,
+            ctx,
+        } => (cap_id, entry, socket, nonblock, ctx),
+    };
     if flag_bits & !MSG_DONTWAIT != 0 {
         return Err(SyscallError::EINVAL);
     }
-
-    let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
-    let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
     // Check READ right
     if !entry.rights.allows(cap::CapRights::READ) {
@@ -2511,9 +2832,6 @@ pub(super) fn sys_recvfrom(
     if len != 0 {
         validate_user_ptr_mut(buf, len)?;
     }
-
-    // Get current process context
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
 
     // Determine timeout (0 for non-blocking, SO_RCVTIMEO if set, else blocking)
     let (timeout, has_rcvtimeo) = resolve_recv_timeout(&socket, nonblock, flag_bits);
@@ -2760,7 +3078,7 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
         return Err(SyscallError::EINVAL);
     }
 
-    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
+    let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
     if !entry.rights.allows(cap::CapRights::WRITE) {
@@ -2807,7 +3125,7 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
             debug_assert!(segments.is_empty());
             return Ok(0);
         }
-        return send_tcp_payload(&socket, &ctx, cap_id, &data);
+        return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, flag_bits);
     }
 
     if !is_udp {

@@ -1250,6 +1250,69 @@ pub mod sha256 {
         }
     }
 
+    /// Caller-owned reusable scratch for batched software HMAC-SHA256
+    /// execution (e.g. per-CPU audit ring drains on CPUs without SHA-NI).
+    ///
+    /// Reuses aligned chaining states and the 64-word message schedule
+    /// across every event in a single IRQ-disabled batch, then performs one
+    /// volatile zeroization of all key-derived intermediates plus one
+    /// [`scrub_crypto_stack`] on [`Drop`] (R94-10).
+    #[repr(align(8))]
+    pub struct SwHmacBatchScratch {
+        inner_state: [u32; 8],
+        outer_state: [u32; 8],
+        w: [u32; 64],
+        dirty: bool,
+    }
+
+    impl SwHmacBatchScratch {
+        #[inline]
+        pub const fn new() -> Self {
+            Self {
+                inner_state: [0u32; 8],
+                outer_state: [0u32; 8],
+                w: [0u32; 64],
+                dirty: false,
+            }
+        }
+
+        #[inline]
+        fn scrub_now(&mut self) {
+            if !self.dirty {
+                return;
+            }
+            let inner_p = self.inner_state.as_mut_ptr().cast::<u64>();
+            for i in 0..4 {
+                unsafe { core::ptr::write_volatile(inner_p.add(i), 0) };
+            }
+            let outer_p = self.outer_state.as_mut_ptr().cast::<u64>();
+            for i in 0..4 {
+                unsafe { core::ptr::write_volatile(outer_p.add(i), 0) };
+            }
+            let w_p = self.w.as_mut_ptr().cast::<u64>();
+            for i in 0..32 {
+                unsafe { core::ptr::write_volatile(w_p.add(i), 0) };
+            }
+            self.dirty = false;
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            scrub_crypto_stack();
+        }
+    }
+
+    impl Default for SwHmacBatchScratch {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for SwHmacBatchScratch {
+        #[inline]
+        fn drop(&mut self) {
+            self.scrub_now();
+        }
+    }
+
     impl Sha256 {
         /// Create a new SHA-256 hasher.
         pub const fn new() -> Self {
@@ -1574,6 +1637,66 @@ pub mod sha256 {
             Self::hmac_from_midstates_padded_sw(ipad_state, opad_state, padded_blocks)
         }
 
+        /// Batched variant of [`Self::hmac_from_midstates_padded_with_session`]
+        /// that also amortizes software HMAC working-buffer zeroization and
+        /// [`scrub_crypto_stack`] across an entire IRQ-disabled drain batch via
+        /// [`SwHmacBatchScratch`] (R94-10: `SwHmacBatchScratch::drop` scrubs
+        /// all intermediates and the compressor spill region before the batch
+        /// returns).
+        #[inline]
+        pub fn hmac_from_midstates_padded_with_session_sw_batch(
+            ipad_state: &[u32; 8],
+            opad_state: &[u32; 8],
+            padded_blocks: &[u8],
+            token: Option<&ShaNiBatchToken<'_>>,
+            scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
+            sw_scratch: &mut SwHmacBatchScratch,
+        ) -> ([u8; 32], bool) {
+            assert!(
+                !padded_blocks.is_empty() && padded_blocks.len() % 64 == 0,
+                "padded_blocks must be non-empty and a multiple of 64 bytes"
+            );
+            if let Some(t) = token {
+                if let Some(out) =
+                    t.try_hmac_from_midstates_padded(ipad_state, opad_state, padded_blocks, scratch)
+                {
+                    return (out, true);
+                }
+            }
+            sw_scratch.dirty = true;
+            sw_scratch.inner_state.copy_from_slice(ipad_state);
+            for chunk in padded_blocks.chunks_exact(64) {
+                let blk: &[u8; 64] = chunk.try_into().expect("64-byte SHA-256 block");
+                Self::load_block_words(blk, &mut sw_scratch.w);
+                Self::compress_words(&mut sw_scratch.inner_state, &mut sw_scratch.w);
+            }
+            sw_scratch.w[0] = sw_scratch.inner_state[0];
+            sw_scratch.w[1] = sw_scratch.inner_state[1];
+            sw_scratch.w[2] = sw_scratch.inner_state[2];
+            sw_scratch.w[3] = sw_scratch.inner_state[3];
+            sw_scratch.w[4] = sw_scratch.inner_state[4];
+            sw_scratch.w[5] = sw_scratch.inner_state[5];
+            sw_scratch.w[6] = sw_scratch.inner_state[6];
+            sw_scratch.w[7] = sw_scratch.inner_state[7];
+            sw_scratch.w[8] = 0x8000_0000;
+            sw_scratch.w[9] = 0;
+            sw_scratch.w[10] = 0;
+            sw_scratch.w[11] = 0;
+            sw_scratch.w[12] = 0;
+            sw_scratch.w[13] = 0;
+            sw_scratch.w[14] = 0;
+            sw_scratch.w[15] = (64 + 32) * 8;
+
+            sw_scratch.outer_state.copy_from_slice(opad_state);
+            Self::compress_words(&mut sw_scratch.outer_state, &mut sw_scratch.w);
+
+            let mut out = [0u8; 32];
+            for (i, chunk) in out.chunks_exact_mut(4).enumerate() {
+                chunk.copy_from_slice(&sw_scratch.outer_state[i].to_be_bytes());
+            }
+            (out, false)
+        }
+
         #[inline]
         fn hmac_from_midstates_padded_sw(
             ipad_state: &[u32; 8],
@@ -1722,16 +1845,27 @@ pub mod sha256 {
         #[inline(never)]
         fn compress_words(state: &mut [u32; 8], w: &mut [u32; 64]) {
             // Phase 1: expand W[16..64] and fold K[0..64] into W[0..64] in place
-            // before loading the 8 working state variables into registers. Keeping
-            // schedule expansion separate from the round loop eliminates all GPR
-            // spilling and dynamic `& 15` index computation in the hot round loop.
-            for i in 16..64 {
-                let w16 = w[i - 16];
-                w[i] = w16
-                    .wrapping_add(small_sigma0(w[i - 15]))
-                    .wrapping_add(w[i - 7])
-                    .wrapping_add(small_sigma1(w[i - 2]));
-                w[i - 16] = w16.wrapping_add(K[i - 16]);
+            // before loading the 8 working state variables into registers.
+            // Unrolling by 4 exposes ILP between independent W[i] and W[i+1]
+            // (since W[i] depends on W[i-2]).
+            macro_rules! expand_word {
+                ($idx:expr) => {{
+                    let idx = $idx;
+                    let w16 = w[idx - 16];
+                    w[idx] = w16
+                        .wrapping_add(small_sigma0(w[idx - 15]))
+                        .wrapping_add(w[idx - 7])
+                        .wrapping_add(small_sigma1(w[idx - 2]));
+                    w[idx - 16] = w16.wrapping_add(K[idx - 16]);
+                }};
+            }
+            let mut i = 16usize;
+            while i < 64 {
+                expand_word!(i);
+                expand_word!(i + 1);
+                expand_word!(i + 2);
+                expand_word!(i + 3);
+                i += 4;
             }
             for i in 48..64 {
                 w[i] = w[i].wrapping_add(K[i]);

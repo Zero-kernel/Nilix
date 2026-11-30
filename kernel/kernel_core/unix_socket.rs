@@ -420,10 +420,115 @@ impl StagedUnixRecv {
 // Socket Inner & State
 // ============================================================================
 
+/// Default capacity of the per-socket `SOCK_STREAM` byte ring buffer (64 KiB,
+/// matching `UNIX_DEFAULT_RCVBUF`). Allocated lazily on first plain stream write
+/// and admitted once under `HeapClass::SocketPayload` so subsequent 4 KiB writes
+/// and reads perform zero heap allocations.
+const UNIX_STREAM_RING_CAP: usize = 64 * 1024;
+
+/// Fixed-capacity circular byte buffer for plain `AF_UNIX` `SOCK_STREAM` I/O
+/// (no `SCM_RIGHTS` and no `SO_PASSCRED`). Strictly precedes `rx_queue` in FIFO
+/// order: whenever a control-bearing or message-queued write arrives, any
+/// buffered ring bytes are flushed into `rx_queue` first.
+struct UnixStreamRing {
+    buf: AdmittedVec<u8>,
+    head: usize,
+    len: usize,
+    /// Metadata captured on the most recent plain write for fallback flush.
+    last_sender_addr: UnixBoundAddr,
+    last_sender_cred: UnixPeerCred,
+}
+
+impl UnixStreamRing {
+    fn try_new(cap: usize) -> Result<Self, SyscallError> {
+        // RF180/R186: pre-admit the full ring backing BEFORE allocating.
+        let buf = AdmittedVec::try_zeroed(HeapClass::SocketPayload, cap)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(Self {
+            buf,
+            head: 0,
+            len: 0,
+            last_sender_addr: UnixBoundAddr::Unbound,
+            last_sender_cred: UnixPeerCred::default(),
+        })
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    fn free_space(&self) -> usize {
+        self.cap().saturating_sub(self.len)
+    }
+
+    fn write(&mut self, src: &[u8]) -> usize {
+        let cap = self.cap();
+        let avail = cap.saturating_sub(self.len);
+        let n = src.len().min(avail);
+        if n == 0 {
+            return 0;
+        }
+        let tail = (self.head + self.len) % cap;
+        let first = n.min(cap - tail);
+        let slice = self.buf.as_mut_slice();
+        slice[tail..tail + first].copy_from_slice(&src[..first]);
+        let second = n - first;
+        if second > 0 {
+            slice[..second].copy_from_slice(&src[first..n]);
+        }
+        self.len += n;
+        n
+    }
+
+    fn peek_into(&self, dst: &mut [u8]) -> usize {
+        let cap = self.cap();
+        let n = dst.len().min(self.len);
+        if n == 0 {
+            return 0;
+        }
+        let first = n.min(cap - self.head);
+        let slice = self.buf.as_slice();
+        dst[..first].copy_from_slice(&slice[self.head..self.head + first]);
+        let second = n - first;
+        if second > 0 {
+            dst[first..n].copy_from_slice(&slice[..second]);
+        }
+        n
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        let cap = self.cap();
+        let take = n.min(self.len);
+        self.head = (self.head + take) % cap;
+        self.len -= take;
+        if self.len == 0 {
+            self.head = 0;
+        }
+    }
+
+    fn drain_to_admitted_vec(&mut self) -> Result<AdmittedVec<u8>, SyscallError> {
+        let n = self.len;
+        // RF180/R186: pre-admit exact payload storage BEFORE allocating.
+        let mut out = AdmittedVec::try_zeroed(HeapClass::SocketPayload, n)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let copied = self.peek_into(out.as_mut_slice());
+        debug_assert_eq!(copied, n);
+        self.consume(n);
+        Ok(out)
+    }
+}
+
 struct UnixInner {
     state: UnixConnState,
     bound: UnixBoundAddr,
     peer_id: Option<u64>,
+    /// Lazily populated weak handle to the connected peer (`peer_id`) so hot
+    /// `SOCK_STREAM` sends/receives avoid `UNIX_TABLE.read()` BTreeMap lookups.
+    /// Always validated against `peer_id` after `upgrade()` and cannot form cycles.
+    peer_weak: Option<alloc::sync::Weak<UnixSocketState>>,
     peer_addr: UnixBoundAddr,
     peer_cred: Option<UnixPeerCred>,
     /// True once the connected peer has been closed.
@@ -439,6 +544,8 @@ struct UnixInner {
     backlog: usize,
     accept_queue: AdmittedDeque<u64>,
     rx_queue: AdmittedDeque<UnixMessage>,
+    /// Fast circular byte buffer for plain `SOCK_STREAM` data (no rights/passcred).
+    stream_ring: Option<UnixStreamRing>,
     queued_bytes: usize,
     /// Serializes multi-threaded staged receives without holding the spinlock
     /// across usercopy / FD installation.
@@ -461,6 +568,7 @@ impl UnixInner {
             state: UnixConnState::Unconnected,
             bound: UnixBoundAddr::Unbound,
             peer_id: None,
+            peer_weak: None,
             peer_addr: UnixBoundAddr::Unbound,
             peer_cred: None,
             peer_closed: false,
@@ -470,12 +578,51 @@ impl UnixInner {
             backlog: 0,
             accept_queue: AdmittedDeque::new(HeapClass::SocketObject),
             rx_queue: AdmittedDeque::new(HeapClass::SocketObject),
+            stream_ring: None,
             queued_bytes: 0,
             rx_in_progress: false,
             staged_slots: 0,
             staged_unix_ids: [0u64; SCM_MAX_FD],
             staged_unix_len: 0,
         }
+    }
+
+    #[inline]
+    fn stream_ring_len(&self) -> usize {
+        self.stream_ring.as_ref().map_or(0, |r| r.len)
+    }
+
+    /// Flush any buffered bytes in `stream_ring` into `rx_queue` while
+    /// preserving FIFO ordering (`push_front = true` when called from
+    /// `begin_unix_recv`, `push_front = false` when called from `send_unix_message`
+    /// while `rx_queue` is empty). `queued_bytes` is unchanged because the same
+    /// bytes simply move from `stream_ring` into `rx_queue`.
+    fn flush_stream_ring_to_rx_queue(&mut self, push_front: bool) -> Result<(), SyscallError> {
+        let has_data = self.stream_ring.as_ref().is_some_and(|r| r.len > 0);
+        if !has_data {
+            return Ok(());
+        }
+        let reserve_need = self.staged_slots.saturating_add(1);
+        self.rx_queue
+            .try_reserve(reserve_need)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let ring = self.stream_ring.as_mut().expect("checked non-empty");
+        let sender_addr = ring.last_sender_addr;
+        let sender_cred = ring.last_sender_cred;
+        let data = ring.drain_to_admitted_vec()?;
+        let msg = UnixMessage {
+            data,
+            offset: 0,
+            sender_addr,
+            sender_cred,
+            rights: AdmittedVec::new(HeapClass::SocketPayload),
+        };
+        let pushed = if push_front {
+            self.rx_queue.try_push_front(msg)
+        } else {
+            self.rx_queue.try_push_back(msg)
+        };
+        pushed.map_err(|_| SyscallError::ENOMEM)
     }
 }
 
@@ -685,7 +832,7 @@ impl UnixSocketState {
             let inner = self.inner.lock();
             (
                 inner.state,
-                !inner.rx_queue.is_empty(),
+                !inner.rx_queue.is_empty() || inner.stream_ring_len() > 0,
                 !inner.accept_queue.is_empty(),
                 inner.peer_id,
                 inner.peer_closed,
@@ -1298,7 +1445,7 @@ pub fn close_unix_socket(id: u64) {
         return;
     };
 
-    let (peer_id, drained_msgs, drained_children) = {
+    let (peer_id, drained_msgs, drained_ring, drained_children) = {
         let mut inner = sock.inner.lock();
         inner.state = UnixConnState::Closed;
         inner.shut_flags = SHUT_RD_BIT | SHUT_WR_BIT;
@@ -1307,6 +1454,7 @@ pub fn close_unix_socket(id: u64) {
             &mut inner.rx_queue,
             AdmittedDeque::new(HeapClass::SocketObject),
         );
+        let drained_ring = inner.stream_ring.take();
         inner.queued_bytes = 0;
         inner.staged_slots = 0;
         inner.staged_unix_len = 0;
@@ -1314,8 +1462,9 @@ pub fn close_unix_socket(id: u64) {
             &mut inner.accept_queue,
             AdmittedDeque::new(HeapClass::SocketObject),
         );
-        (peer_id, drained_msgs, drained_children)
+        (peer_id, drained_msgs, drained_ring, drained_children)
     };
+    drop(drained_ring);
 
     // Close and wake all local wait queues.
     sock.rx_wait.close();
@@ -1577,6 +1726,8 @@ pub fn send_unix_message(
                         let reserve_need = t.staged_slots.saturating_add(1);
                         if !has_room {
                             Err(SyscallError::EAGAIN)
+                        } else if t.flush_stream_ring_to_rx_queue(false).is_err() {
+                            Err(SyscallError::ENOMEM)
                         } else if t.rx_queue.try_reserve(reserve_need).is_err() {
                             // Preserve exact rollback/remainder capacity for any
                             // concurrent staged receive before pushing.
@@ -1627,6 +1778,310 @@ pub fn send_unix_message(
                 }
             }
             Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Fast zero-alloc plain `SOCK_STREAM` write directly into the peer's circular
+/// byte ring buffer (no `SCM_RIGHTS`, no `SO_PASSCRED`, empty `rx_queue`).
+///
+/// Returns `Ok(Some(bytes_written))` when handled by the ring buffer, or
+/// `Ok(None)` when the caller must fall back to [`send_unix_message`] (e.g.,
+/// `SO_PASSCRED` is enabled on the peer or `rx_queue` already holds messages).
+pub fn send_unix_stream_fast(
+    sender: &Arc<UnixSocketState>,
+    data: &[u8],
+    sender_cred: UnixPeerCred,
+    timeout_ns: Option<u64>,
+) -> Result<Option<usize>, SyscallError> {
+    if sender.ty != UnixSockType::Stream {
+        return Ok(None);
+    }
+    if data.len() > UNIX_MAX_MSG_BYTES {
+        return Err(SyscallError::EMSGSIZE);
+    }
+
+    let (peer_id, cached_peer, sender_bound) = {
+        let s = sender.inner.lock();
+        if s.state == UnixConnState::Closed {
+            return Err(SyscallError::EBADF);
+        }
+        if (s.shut_flags & SHUT_WR_BIT) != 0 {
+            return Err(SyscallError::EPIPE);
+        }
+        if s.state != UnixConnState::Connected {
+            return Err(SyscallError::ENOTCONN);
+        }
+        if s.peer_closed || s.peer_shut_rd {
+            return Err(SyscallError::EPIPE);
+        }
+        let pid = s.peer_id.ok_or(SyscallError::ENOTCONN)?;
+        let cached = s
+            .peer_weak
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .filter(|a| a.id == pid);
+        (pid, cached, s.bound)
+    };
+
+    if data.is_empty() {
+        return Ok(Some(0));
+    }
+
+    let target = match cached_peer {
+        Some(arc) => arc,
+        None => {
+            let arc = get_unix_socket(peer_id).ok_or(SyscallError::EPIPE)?;
+            let mut s = sender.inner.lock();
+            if s.peer_id == Some(peer_id) {
+                s.peer_weak = Some(Arc::downgrade(&arc));
+            }
+            arc
+        }
+    };
+    if target.passcred() {
+        return Ok(None);
+    }
+
+    // Allocate stream ring strictly OUTSIDE `target.inner.lock()` if not yet initialized.
+    let mut pending_ring: Option<UnixStreamRing> = None;
+
+    loop {
+        enum WriteStep {
+            Written(usize),
+            NeedRing,
+            Fallback,
+            Full,
+        }
+
+        let step = {
+            let mut t = target.inner.lock();
+            if t.state == UnixConnState::Closed || (t.shut_flags & SHUT_RD_BIT) != 0 {
+                return Err(SyscallError::EPIPE);
+            }
+            if !t.rx_queue.is_empty() || t.staged_slots > 0 {
+                WriteStep::Fallback
+            } else {
+                let rcvbuf = target.rcvbuf() as usize;
+                let cap_avail = rcvbuf.saturating_sub(t.queued_bytes);
+                if cap_avail == 0 {
+                    WriteStep::Full
+                } else {
+                    if t.stream_ring.is_none() {
+                        if let Some(ring) = pending_ring.take() {
+                            t.stream_ring = Some(ring);
+                        }
+                    }
+                    if let Some(ring) = t.stream_ring.as_mut() {
+                        let avail = ring.free_space().min(cap_avail);
+                        if avail == 0 {
+                            WriteStep::Full
+                        } else {
+                            let to_write = data.len().min(avail);
+                            let n = ring.write(&data[..to_write]);
+                            ring.last_sender_addr = sender_bound;
+                            ring.last_sender_cred = sender_cred;
+                            t.queued_bytes = t.queued_bytes.saturating_add(n);
+                            WriteStep::Written(n)
+                        }
+                    } else {
+                        WriteStep::NeedRing
+                    }
+                }
+            }
+        };
+
+        match step {
+            WriteStep::NeedRing => {
+                pending_ring = Some(UnixStreamRing::try_new(UNIX_STREAM_RING_CAP)?);
+                continue;
+            }
+            WriteStep::Written(n) => {
+                target.rx_wait.wake_one();
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(target.id));
+                return Ok(Some(n));
+            }
+            WriteStep::Fallback => return Ok(None),
+            WriteStep::Full => {
+                if timeout_ns == Some(0) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                match sender.tx_wait.wait_with_timeout(timeout_ns) {
+                    net::WaitOutcome::Woken => continue,
+                    net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                    net::WaitOutcome::Closed => return Err(SyscallError::EPIPE),
+                    net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                    net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+                }
+            }
+        }
+    }
+}
+
+/// Fast zero-alloc plain `SOCK_STREAM` receive directly from the circular byte
+/// ring buffer using a stack scratch buffer and transactional `commit_fn`.
+///
+/// Returns `Ok(Some(bytes_read))` (`0` on EOF) when handled by the ring buffer,
+/// or `Ok(None)` when the caller must fall back to [`begin_unix_recv`] (e.g.,
+/// `rx_queue` holds control/datagram messages or `SO_PASSCRED` is enabled).
+#[inline(never)]
+pub fn recv_unix_stream_fast<F>(
+    sock: &Arc<UnixSocketState>,
+    max_len: usize,
+    timeout_ns: Option<u64>,
+    mut commit_fn: F,
+) -> Result<Option<usize>, SyscallError>
+where
+    F: FnMut(&[u8]) -> Result<(), SyscallError>,
+{
+    if sock.ty != UnixSockType::Stream || sock.passcred() || max_len == 0 {
+        return Ok(None);
+    }
+
+    struct FastRxGuard<'a> {
+        sock: &'a UnixSocketState,
+        armed: bool,
+    }
+    impl Drop for FastRxGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut inner = self.sock.inner.lock();
+                inner.rx_in_progress = false;
+            }
+        }
+    }
+
+    const STACK_RECV_CHUNK: usize = 4096;
+    let mut stack_buf = [0u8; STACK_RECV_CHUNK];
+    let mut guard = FastRxGuard { sock, armed: false };
+
+    // Fast combined acquire + first peek under ONE `sock.inner.lock()`.
+    loop {
+        enum ReadStep {
+            Copied(usize),
+            Eof,
+            Fallback,
+            Wait,
+            Busy,
+        }
+
+        let step = {
+            let mut inner = sock.inner.lock();
+            if inner.state == UnixConnState::Closed {
+                return Err(SyscallError::EBADF);
+            }
+            if inner.state != UnixConnState::Connected {
+                return Err(SyscallError::ENOTCONN);
+            }
+            if !inner.rx_queue.is_empty() {
+                ReadStep::Fallback
+            } else if !guard.armed && inner.rx_in_progress {
+                ReadStep::Busy
+            } else {
+                if !guard.armed {
+                    inner.rx_in_progress = true;
+                    guard.armed = true;
+                }
+                if let Some(ref ring) = inner.stream_ring {
+                    if ring.len > 0 {
+                        let take = max_len.min(ring.len).min(STACK_RECV_CHUNK);
+                        let copied = ring.peek_into(&mut stack_buf[..take]);
+                        ReadStep::Copied(copied)
+                    } else {
+                        let shut_rd = (inner.shut_flags & SHUT_RD_BIT) != 0;
+                        if shut_rd || inner.peer_closed || inner.peer_shut_wr {
+                            ReadStep::Eof
+                        } else {
+                            ReadStep::Wait
+                        }
+                    }
+                } else {
+                    let shut_rd = (inner.shut_flags & SHUT_RD_BIT) != 0;
+                    if shut_rd || inner.peer_closed || inner.peer_shut_wr {
+                        ReadStep::Eof
+                    } else {
+                        ReadStep::Wait
+                    }
+                }
+            }
+        };
+
+        match step {
+            ReadStep::Busy => {
+                if timeout_ns == Some(0) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                if let Some(pid) = crate::process::current_pid() {
+                    if crate::process::wait_should_abort(pid)
+                        || crate::signal::has_deliverable_signal(pid)
+                    {
+                        return Err(SyscallError::EINTR);
+                    }
+                }
+                crate::cond_resched();
+            }
+            ReadStep::Copied(n) => {
+                if let Err(err) = commit_fn(&stack_buf[..n]) {
+                    drop(guard);
+                    sock.rx_wait.wake_one();
+                    return Err(err);
+                }
+                let (peer_id, cached_peer) = {
+                    let mut inner = sock.inner.lock();
+                    if let Some(ref mut ring) = inner.stream_ring {
+                        ring.consume(n);
+                    }
+                    inner.queued_bytes = inner.queued_bytes.saturating_sub(n);
+                    inner.rx_in_progress = false;
+                    let pid = inner.peer_id;
+                    let cached = pid.and_then(|id| {
+                        inner
+                            .peer_weak
+                            .as_ref()
+                            .and_then(|w| w.upgrade())
+                            .filter(|a| a.id == id)
+                    });
+                    (pid, cached)
+                };
+                guard.armed = false;
+                sock.tx_wait.wake_all();
+                if let Some(pid) = peer_id {
+                    let peer = match cached_peer {
+                        Some(arc) => Some(arc),
+                        None => {
+                            let found = get_unix_socket(pid);
+                            if let Some(ref arc) = found {
+                                let mut inner = sock.inner.lock();
+                                if inner.peer_id == Some(pid) {
+                                    inner.peer_weak = Some(Arc::downgrade(arc));
+                                }
+                            }
+                            found
+                        }
+                    };
+                    if let Some(peer) = peer {
+                        peer.tx_wait.wake_all();
+                        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(
+                            peer.id,
+                        ));
+                    }
+                }
+                return Ok(Some(n));
+            }
+            ReadStep::Eof => return Ok(Some(0)),
+            ReadStep::Fallback => return Ok(None),
+            ReadStep::Wait => {
+                if timeout_ns == Some(0) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                match sock.rx_wait.wait_with_timeout(timeout_ns) {
+                    net::WaitOutcome::Woken => continue,
+                    net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                    net::WaitOutcome::Closed => return Ok(Some(0)),
+                    net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                    net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+                }
+            }
         }
     }
 }
@@ -1705,6 +2160,12 @@ pub fn begin_unix_recv(
                 return Err(SyscallError::EBADF);
             }
             let shut_rd = (inner.shut_flags & SHUT_RD_BIT) != 0;
+
+            if inner.stream_ring_len() > 0 {
+                if let Err(e) = inner.flush_stream_ring_to_rx_queue(true) {
+                    return Err(e);
+                }
+            }
 
             if inner.rx_queue.is_empty() {
                 if shut_rd

@@ -175,6 +175,11 @@ pub fn sys_fork() -> Result<(ProcessId, ProcessId), ForkError> {
 pub(crate) fn sys_fork_with_parent(
     parent_process: ProcessArc,
 ) -> Result<(ProcessId, ProcessId), ForkError> {
+    // On-demand syscall FPU materialization: snapshot live hardware FPU into
+    // this task's syscall stack slot BEFORE acquiring any PCB lock so `#NM`
+    // (R69-2 lazy FPU) can settle ownership cleanly without lock contention.
+    crate::syscall::materialize_current_syscall_fpu();
+
     // F.2: Check cgroup pids.max limit and capture parent metadata + namespaces in ONE lock
     // acquisition before creating any resources, then release before create_process_arc_for_fork.
     let (parent_root, parent_pid, parent_prio, child_name, parent_ns) = {
@@ -2150,11 +2155,17 @@ unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for SharedFault
 /// faulting instruction is retried by the exception path. A failed try-lock of
 /// `PROCESS_TABLE`, the PCB or `MmState` that this CPU itself holds returns
 /// `Reentry` instead (ST-K2-P2(a)).
-pub unsafe fn handle_shared_page_fault(pid: ProcessId, fault_addr: usize) -> SharedFaultResult {
-    use crate::cgroup::{FaultChargeError, FaultMemoryCharge};
-    use mm::page_table::try_with_current_manager;
-    use x86_64::structures::paging::{Page, PageTableFlags};
-
+/// Unified non-present demand page-fault resolver for Ring-3 and guarded
+/// usercopy faults: acquires `PROCESS_TABLE`, PCB, `Cr3`, and `MmState` ONCE,
+/// checking shared-anonymous regions first (O(1) skip when empty) and then
+/// lazy private-anonymous regions if `allow_private_demand` is true.
+pub unsafe fn handle_demand_page_fault(
+    pid: ProcessId,
+    fault_addr: usize,
+    is_write: bool,
+    is_exec: bool,
+    allow_private_demand: bool,
+) -> SharedFaultResult {
     let Some(process_arc) = crate::process::try_get_process(pid) else {
         return shared_fault_contended(
             &*crate::process::PROCESS_TABLE,
@@ -2170,14 +2181,6 @@ pub unsafe fn handle_shared_page_fault(pid: ProcessId, fault_addr: usize) -> Sha
     if proc.pid != pid {
         return SharedFaultResult::NotShared;
     }
-    // GAP-5 slice 4 review (D1): resolve only inside `pid`'s own address space.
-    // Exit-time writes for another task (`terminate_process` clear_child_tid,
-    // the robust-list walk) run under that task's CR3 while `pid` is whoever
-    // is current. Installing `pid`'s shared frame there would map one
-    // process's memory into another and charge the wrong cgroup. Declining
-    // lets the usercopy fixup fail the copy. A Ring-3 fault may still run on
-    // the KPTI user root, which shares the user-half tables, so either root of
-    // this task qualifies.
     let active_root = x86_64::registers::control::Cr3::read()
         .0
         .start_address()
@@ -2191,6 +2194,33 @@ pub unsafe fn handle_shared_page_fault(pid: ProcessId, fault_addr: usize) -> Sha
     let Some(mut mm_state) = proc.mm.try_lock() else {
         return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
     };
+
+    if !mm_state.shared_regions.is_empty() {
+        let shared_res = handle_shared_page_fault_locked(&proc, &mut mm_state, fault_addr);
+        if !matches!(shared_res, SharedFaultResult::NotShared) {
+            return shared_res;
+        }
+    }
+
+    if allow_private_demand {
+        handle_private_anon_page_fault_locked(&proc, &mut mm_state, fault_addr, is_write, is_exec)
+    } else {
+        SharedFaultResult::NotShared
+    }
+}
+
+pub unsafe fn handle_shared_page_fault(pid: ProcessId, fault_addr: usize) -> SharedFaultResult {
+    handle_demand_page_fault(pid, fault_addr, false, false, false)
+}
+
+unsafe fn handle_shared_page_fault_locked(
+    proc: &crate::process::Process,
+    mm_state: &mut crate::process::MmState,
+    fault_addr: usize,
+) -> SharedFaultResult {
+    use crate::cgroup::{FaultChargeError, FaultMemoryCharge};
+    use mm::page_table::try_with_current_manager;
+    use x86_64::structures::paging::{Page, PageTableFlags};
 
     let page_base = fault_addr & !0xfff;
     let (region_base, region) = match mm_state
@@ -2472,10 +2502,6 @@ pub unsafe fn handle_private_anon_page_fault(
     is_write: bool,
     is_exec: bool,
 ) -> SharedFaultResult {
-    use crate::cgroup::{FaultChargeError, FaultMemoryCharge};
-    use mm::page_table::try_with_current_manager;
-    use x86_64::structures::paging::{Page, PageTableFlags};
-
     let Some(process_arc) = crate::process::try_get_process(pid) else {
         return shared_fault_contended(
             &*crate::process::PROCESS_TABLE,
@@ -2504,6 +2530,23 @@ pub unsafe fn handle_private_anon_page_fault(
     let Some(mut mm_state) = proc.mm.try_lock() else {
         return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
     };
+
+    handle_private_anon_page_fault_locked(&proc, &mut mm_state, fault_addr, is_write, is_exec)
+}
+
+unsafe fn handle_private_anon_page_fault_locked(
+    proc: &crate::process::Process,
+    mm_state: &mut crate::process::MmState,
+    fault_addr: usize,
+    is_write: bool,
+    is_exec: bool,
+) -> SharedFaultResult {
+    use crate::cgroup::{FaultChargeError, FaultMemoryCharge};
+    use mm::buddy_allocator::{
+        try_alloc_zeroed_order0_nonblocking, try_return_unused_zeroed_pcp_frame, AllocError,
+    };
+    use mm::page_table::{try_with_current_manager, BatchMapUserError, MapError};
+    use x86_64::structures::paging::{Page, PageTableFlags};
 
     let page_base = fault_addr & !0xfff;
     let Some((region_base, entry)) = mm_state
@@ -2534,6 +2577,7 @@ pub unsafe fn handle_private_anon_page_fault(
     }
 
     let virt = VirtAddr::new(page_base as u64);
+    let page = Page::containing_address(virt);
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
     if entry.prot_write() {
         flags.insert(PageTableFlags::WRITABLE);
@@ -2542,25 +2586,99 @@ pub unsafe fn handle_private_anon_page_fault(
         flags.insert(PageTableFlags::NO_EXECUTE);
     }
 
-    // A CLONE_VM sibling may have resolved this page while we waited.
-    match try_with_current_manager(VirtAddr::new(0), |manager| {
-        manager.translate_with_flags(virt)
-    }) {
-        None => return SharedFaultResult::Busy,
-        Some(Some((_phys, existing_flags))) => {
-            let present_user =
-                existing_flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE);
-            let write_ok = !is_write
-                || existing_flags.contains(PageTableFlags::WRITABLE)
-                || existing_flags.contains(cow_flag());
-            let exec_ok = !is_exec || !existing_flags.contains(PageTableFlags::NO_EXECUTE);
-            if present_user && write_ok && exec_ok {
-                mm::tlb_shootdown::flush_page_local(virt);
-                return SharedFaultResult::Handled;
+    // Allocate one pre-zeroed order-0 data frame from this CPU's PCP magazine
+    // strictly OUTSIDE `PT_LOCK` (zero buddy lock and zero 4 KiB memset on PCP hits).
+    let data_frame = match try_alloc_zeroed_order0_nonblocking() {
+        Ok(frame) => frame,
+        Err(AllocError::Busy) => return SharedFaultResult::Busy,
+        Err(AllocError::Exhausted) => {
+            return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory)
+        }
+        Err(_) => return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt),
+    };
+
+    // Clear UNFAULTED BEFORE installing any PTE while `mm_state` is held,
+    // so any subsequent `sys_munmap` is guaranteed to run the full PT-unmap path.
+    if entry.is_unfaulted() {
+        if let Some(slot) = mm_state.mmap_regions.get_mut(&region_base) {
+            slot.clear_unfaulted();
+        }
+    }
+
+    // Fast path (511/512 faults): map directly into an existing leaf PT in ONE
+    // 4-level walk without allocating intermediate tables, without `invlpg`
+    // (non-present PTEs are never cached in TLB), and without touching
+    // `CGROUP_REGISTRY` or `BUDDY_ALLOCATOR`.
+    struct NoTableAlloc;
+    unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for NoTableAlloc {
+        fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+            None
+        }
+    }
+
+    enum FastMapOutcome {
+        Mapped,
+        NeedTables,
+        AlreadyMappedHandled,
+        AlreadyMappedNotShared,
+        MappingFailed,
+    }
+
+    let fast = try_with_current_manager(VirtAddr::new(0), |manager| {
+        let mut no_alloc = NoTableAlloc;
+        match manager.map_user_pages_no_flush(page, &[data_frame], flags, 0, &mut no_alloc) {
+            Ok(()) => FastMapOutcome::Mapped,
+            Err(BatchMapUserError::Starved { .. }) => FastMapOutcome::NeedTables,
+            Err(BatchMapUserError::Failed {
+                error: MapError::PageAlreadyMapped,
+                ..
+            }) => {
+                if let Some((_phys, existing_flags)) = manager.translate_with_flags(virt) {
+                    let present_user = existing_flags
+                        .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE);
+                    let write_ok = !is_write
+                        || existing_flags.contains(PageTableFlags::WRITABLE)
+                        || existing_flags.contains(cow_flag());
+                    let exec_ok = !is_exec || !existing_flags.contains(PageTableFlags::NO_EXECUTE);
+                    if present_user && write_ok && exec_ok {
+                        mm::tlb_shootdown::flush_page_local(virt);
+                        return FastMapOutcome::AlreadyMappedHandled;
+                    }
+                }
+                FastMapOutcome::AlreadyMappedNotShared
             }
+            Err(_) => FastMapOutcome::MappingFailed,
+        }
+    });
+
+    match fast {
+        Some(FastMapOutcome::Mapped) => {
+            mm_state.lazy_anon_resident_bytes = mm_state
+                .lazy_anon_resident_bytes
+                .saturating_add(SHARED_FAULT_PAGE_SIZE);
+            return SharedFaultResult::Handled;
+        }
+        Some(FastMapOutcome::AlreadyMappedHandled) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            return SharedFaultResult::Handled;
+        }
+        Some(FastMapOutcome::AlreadyMappedNotShared) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
             return SharedFaultResult::NotShared;
         }
-        Some(None) => {}
+        Some(FastMapOutcome::MappingFailed) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
+        }
+        None => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            return SharedFaultResult::Busy;
+        }
+        Some(FastMapOutcome::NeedTables) => {
+            // Cold path (1/512 faults): intermediate PT/PD/PDPT table frames
+            // must be allocated and soft-charged to the cgroup. Keep our
+            // already-zeroed `data_frame` so we don't allocate or zero twice.
+        }
     }
 
     // If a CLONE_VM sibling has an in-flight munmap/mprotect/mremap that has
@@ -2576,6 +2694,7 @@ pub unsafe fn handle_private_anon_page_fault(
             .values()
             .any(|other| other.has_transient())
     {
+        let _ = try_return_unused_zeroed_pcp_frame(data_frame);
         return SharedFaultResult::Busy;
     }
 
@@ -2583,24 +2702,21 @@ pub unsafe fn handle_private_anon_page_fault(
     // PT frames allocated by `map_page` can be soft-charged without blocking.
     let mut charge = match FaultMemoryCharge::try_new_soft_deferred(proc.cgroup_id) {
         Ok(receipt) => receipt,
-        Err(FaultChargeError::Contended) => return SharedFaultResult::Busy,
+        Err(FaultChargeError::Contended) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            return SharedFaultResult::Busy;
+        }
         Err(
             FaultChargeError::NotFound | FaultChargeError::Invalid | FaultChargeError::Invariant,
         ) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
             return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
         }
         Err(FaultChargeError::LimitExceeded | FaultChargeError::Overflow) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
             return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory);
         }
     };
-
-    // Clear UNFAULTED BEFORE installing the first PTE while `mm_state` is held,
-    // so any subsequent `sys_munmap` is guaranteed to run the full PT-unmap path.
-    if entry.is_unfaulted() {
-        if let Some(slot) = mm_state.mmap_regions.get_mut(&region_base) {
-            slot.clear_unfaulted();
-        }
-    }
 
     enum PrivateMapOutcome {
         Mapped {
@@ -2621,19 +2737,8 @@ pub unsafe fn handle_private_anon_page_fault(
                 .capacity()
                 .saturating_sub(mm_state.shared_fault_pt_frames.len());
             let mut allocator = SharedFaultFrameAllocator::new(buddy, spare);
-            let Some(frame) = allocator.allocate_data_frame() else {
-                return PrivateMapOutcome::Failed {
-                    reason: CowFaultFailure::OutOfMemory,
-                    retained_pt_frames: [None; 3],
-                    retained_pt_bytes: 0,
-                };
-            };
-            // Always zero the freshly allocated frame before publishing to userspace.
-            let direct = mm::phys_to_virt(frame.start_address());
-            core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, 0x1000);
 
             if manager.translate_addr(virt).is_some() {
-                allocator.deallocate_frame(frame);
                 return PrivateMapOutcome::Failed {
                     reason: CowFaultFailure::MappingFailed,
                     retained_pt_frames: [None; 3],
@@ -2641,11 +2746,10 @@ pub unsafe fn handle_private_anon_page_fault(
                 };
             }
             if manager
-                .map_page(Page::containing_address(virt), frame, flags, &mut allocator)
+                .map_page(page, data_frame, flags, &mut allocator)
                 .is_err()
             {
                 let retained_pt_pages = allocator.rollback_pt_tables(manager, virt);
-                allocator.deallocate_frame(frame);
                 return PrivateMapOutcome::Failed {
                     reason: CowFaultFailure::MappingFailed,
                     retained_pt_frames: *allocator.tracked_pt_frames(),
@@ -2681,6 +2785,7 @@ pub unsafe fn handle_private_anon_page_fault(
             retained_pt_frames,
             retained_pt_bytes,
         })) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
             if retained_pt_bytes > 0 {
                 let _ = charge.try_add_soft(retained_pt_bytes);
                 let committed_pt_bytes = charge.charged_bytes();
@@ -2689,7 +2794,10 @@ pub unsafe fn handle_private_anon_page_fault(
             charge.commit();
             SharedFaultResult::Fatal(reason)
         }
-        Some(None) | None => SharedFaultResult::Busy,
+        Some(None) | None => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            SharedFaultResult::Busy
+        }
     }
 }
 

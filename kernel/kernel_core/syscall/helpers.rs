@@ -980,10 +980,33 @@ where
     get_current_syscall_frame().map(f)
 }
 
+/// Materialize live hardware FPU/SIMD/XSAVE state into the current task's
+/// 64B-aligned syscall-stack FPU slot BEFORE acquiring any PCB lock.
+///
+/// Must be called with ZERO PCB locks held and interrupts enabled so that if
+/// R69-2 lazy FPU switching has `CR0.TS == 1`, `#NM` (`device_not_available`)
+/// can cleanly transfer FPU ownership via `try_lock` without self-contending
+/// on the caller's own PCB lock.
+#[inline]
+pub fn materialize_current_syscall_fpu() {
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    if let Some(frame) = get_current_syscall_frame() {
+        let fx_ptr = (frame as *const SyscallFrame as usize + SYSCALL_FRAME_BYTES) as *mut u8;
+        // SAFETY: `syscall_entry_stub` reserves 832B (64B-aligned) immediately
+        // above `SyscallFrame` on this task's kernel stack; interrupts are
+        // enabled and no PCB lock is held so `#NM` can settle `CR0.TS` cleanly.
+        unsafe {
+            crate::fpu::save_fpu_state_syscall(fx_ptr);
+        }
+    }
+}
+
 /// N3.5: Lock-free read-only access to both the active `SyscallFrame` and its
 /// adjacent 64B-aligned 832-byte FPU/XSAVE area on the kernel stack.
 ///
-/// Safe to call while holding PCB locks (e.g. `fork_inner` and `sys_clone`).
+/// Callers (`fork`, `clone`) MUST invoke [`materialize_current_syscall_fpu`]
+/// before acquiring any PCB lock so `fx` already holds the live user FPU state
+/// without executing FPU instructions (which could raise `#NM`) under a lock.
 pub fn with_current_syscall_frame_and_fpu<F, R>(f: F) -> Option<R>
 where
     F: FnOnce(&SyscallFrame, &[u8; crate::fpu::FPU_STATE_SIZE]) -> R,
@@ -991,7 +1014,8 @@ where
     let frame = get_current_syscall_frame()?;
     // SAFETY: `arch::syscall::syscall_entry_stub` places the 64B-aligned
     // `FPU_STATE_SIZE`-byte save area immediately above the 128-byte
-    // `SyscallFrame` on the current task's kernel stack for the full syscall duration.
+    // `SyscallFrame` on the current task's kernel stack for the full syscall duration,
+    // and the caller already materialized live FPU via `materialize_current_syscall_fpu`.
     let fx = unsafe {
         &*((frame as *const SyscallFrame as usize + SYSCALL_FRAME_BYTES)
             as *const [u8; crate::fpu::FPU_STATE_SIZE])
@@ -1190,6 +1214,21 @@ where
     // SAFETY: We validated `frame_ptr` is non-zero and owned by `expected_pid`.
     // The frame is on the task's kernel stack and remains valid during syscall execution.
     // The 64B-aligned FPU/XSAVE area (832 bytes) sits immediately above the 128-byte frame.
+    // Materialize live hardware FPU into the slot before calling `f`, then immediately
+    // commit any mutations (e.g. `rt_sigreturn`, `execve`) back to live hardware FPU.
+    // Runs with NO PCB lock held and interrupts enabled so R69-2 lazy FPU (`CR0.TS=1`)
+    // can settle ownership via `#NM` without blocking or deadlocking.
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    unsafe {
+        let frame = &mut *(frame_ptr as *mut SyscallFrame);
+        let fx_ptr = (frame_ptr as usize + SYSCALL_FRAME_BYTES) as *mut u8;
+        crate::fpu::save_fpu_state_syscall(fx_ptr);
+        let fx = &mut *(fx_ptr as *mut [u8; crate::fpu::FPU_STATE_SIZE]);
+        let out = f(frame, fx);
+        crate::fpu::restore_fpu_state(fx_ptr);
+        Some(out)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
     unsafe {
         let frame = &mut *(frame_ptr as *mut SyscallFrame);
         let fx = &mut *((frame_ptr as usize + SYSCALL_FRAME_BYTES)
@@ -1597,6 +1636,12 @@ pub(super) static PIPE_CREATE_CALLBACK: spin::Once<PipeCreateCallback> = spin::O
 pub(super) static FD_READ_CALLBACK: spin::Once<FdReadCallback> = spin::Once::new();
 pub(super) static FD_WRITE_CALLBACK: spin::Once<FdWriteCallback> = spin::Once::new();
 pub(super) static FD_CLOSE_CALLBACK: spin::Once<FdCloseCallback> = spin::Once::new();
+pub(super) static VFS_OPEN_CALLBACK: spin::Once<VfsOpenCallback> = spin::Once::new();
+
+#[inline]
+pub(super) fn get_vfs_open_callback() -> Option<VfsOpenCallback> {
+    VFS_OPEN_CALLBACK.get().copied()
+}
 
 #[inline]
 pub(super) fn get_pipe_create_callback() -> Option<PipeCreateCallback> {
@@ -1621,8 +1666,6 @@ pub(super) fn get_fd_close_callback() -> Option<FdCloseCallback> {
 lazy_static::lazy_static! {
     /// Futex 操作回调
     pub(super) static ref FUTEX_CALLBACK: spin::Mutex<Option<FutexCallback>> = spin::Mutex::new(None);
-    /// VFS 打开文件回调
-    pub(super) static ref VFS_OPEN_CALLBACK: spin::Mutex<Option<VfsOpenCallback>> = spin::Mutex::new(None);
     /// VFS 带 resolve 标志的打开文件回调 (openat2)
     pub(super) static ref VFS_OPEN_WITH_RESOLVE_CALLBACK: spin::Mutex<Option<VfsOpenWithResolveCallback>> = spin::Mutex::new(None);
     /// VFS stat 回调
@@ -1687,7 +1730,7 @@ pub fn register_futex_callback(cb: FutexCallback) {
 
 /// 注册 VFS 打开文件回调
 pub fn register_vfs_open_callback(cb: VfsOpenCallback) {
-    *VFS_OPEN_CALLBACK.lock() = Some(cb);
+    VFS_OPEN_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS 带 resolve 标志的打开文件回调 (openat2)

@@ -409,6 +409,19 @@ impl<T> AdmittedVec<T> {
     }
 }
 
+impl AdmittedVec<u8> {
+    /// Allocate an exact-length zero-initialized byte buffer whose whole-heap
+    /// admission charge is reserved BEFORE the allocator request (RF180/R186).
+    pub fn try_zeroed(class: HeapClass, len: usize) -> Result<Self, AdmittedAllocError> {
+        let mut out = Self::new(class);
+        if let Some(prepared) = out.prepare_exact_capacity(len)? {
+            out.install_prepared(prepared)?;
+        }
+        out.values.resize(len, 0);
+        Ok(out)
+    }
+}
+
 impl<T: Clone> AdmittedVec<T> {
     pub fn try_copy_from_slice(class: HeapClass, source: &[T]) -> Result<Self, AdmittedAllocError> {
         let mut out = Self::new(class);

@@ -126,11 +126,12 @@ pub use helpers::OpenFaultProbe;
 pub use helpers::{
     cap_error_to_syscall, drain_deferred_stdin_wakes, init_blocking_waiter_registries,
     invoke_vfs_shutdown_sync, lsm_error_to_syscall, lsm_process_ctx_from,
-    lsm_process_ctx_from_credentials, prepare_process_cap_allocation_authorized,
-    register_fd_close_callback, register_fd_read_callback, register_fd_write_callback,
-    register_futex_callback, register_get_frame_binding_callback,
-    register_mount_ns_materialize_callback, register_mount_ns_materialize_rollback_callback,
-    register_pipe_callback, register_set_frame_binding_callback, register_set_frame_owner_callback,
+    lsm_process_ctx_from_credentials, materialize_current_syscall_fpu,
+    prepare_process_cap_allocation_authorized, register_fd_close_callback,
+    register_fd_read_callback, register_fd_write_callback, register_futex_callback,
+    register_get_frame_binding_callback, register_mount_ns_materialize_callback,
+    register_mount_ns_materialize_rollback_callback, register_pipe_callback,
+    register_set_frame_binding_callback, register_set_frame_owner_callback,
     register_stage_pending_tls_bases_callback, register_syscall_frame_callback,
     register_syscall_frame_mut_callback, register_vfs_create_callback,
     register_vfs_durability_callbacks, register_vfs_extended_callbacks,
@@ -385,6 +386,7 @@ pub fn syscall_dispatcher(
     let mut entry_tgid: ProcessId = 0;
     let mut entry_creds: Option<crate::process::CredentialIds> = None;
     let mut fast_ns_id: Option<Result<usize, ()>> = None;
+    let mut fast_clean_tail = false;
     let mut entry_proc: Option<ProcessArc> = None;
 
     // Issue #109 §4.1: Consolidate syscall_entry_safe_point + atomic-gated
@@ -437,12 +439,14 @@ pub fn syscall_dispatcher(
                 tgid,
                 creds,
                 fast_ns_id: ns_id,
+                fast_clean_tail: clean_tail,
             } => {
-                entry_proc = Some(proc_arc);
+                entry_proc = proc_arc;
                 exec_handoff = handoff;
                 entry_tgid = tgid;
                 entry_creds = creds;
                 fast_ns_id = ns_id;
+                fast_clean_tail = clean_tail;
                 verdict
             }
         }
@@ -619,7 +623,16 @@ pub fn syscall_dispatcher(
     if exec_handoff {
         drop(entry_proc);
         let result = run_exec_handoff();
-        return finish_syscall(syscall_num, &args, timestamp, &lsm_ctx, result, false, None);
+        return finish_syscall(
+            syscall_num,
+            &args,
+            timestamp,
+            &lsm_ctx,
+            result,
+            false,
+            None,
+            false,
+        );
     }
 
     // Release cached ProcessArc before any syscall whose handler may terminate
@@ -777,8 +790,19 @@ pub fn syscall_dispatcher(
             Sc::Pwrite64 => {
                 sys_pwrite64(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3 as i64)
             }
-            Sc::Open => sys_open(arg0 as *const u8, arg1 as i32, arg2 as u32),
-            Sc::Openat => sys_openat(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as u32),
+            Sc::Open => sys_open(
+                arg0 as *const u8,
+                arg1 as i32,
+                arg2 as u32,
+                entry_proc.as_ref(),
+            ),
+            Sc::Openat => sys_openat(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as i32,
+                arg3 as u32,
+                entry_proc.as_ref(),
+            ),
             Sc::Openat2 => sys_openat2(
                 arg0 as i32,
                 arg1 as *const u8,
@@ -1008,6 +1032,7 @@ pub fn syscall_dispatcher(
                 arg3 as i32,
                 arg4 as *const SockAddrIn,
                 arg5 as u32,
+                entry_proc.as_ref(),
             ),
             Sc::Recvfrom => sys_recvfrom(
                 arg0 as i32,
@@ -1016,6 +1041,7 @@ pub fn syscall_dispatcher(
                 arg3 as i32,
                 arg4 as *mut SockAddrIn,
                 arg5 as *mut u32,
+                entry_proc.as_ref(),
             ),
             Sc::Sendmsg => sys_sendmsg(arg0 as i32, arg1 as *const MsgHdr, arg2 as i32),
             Sc::Recvmsg => sys_recvmsg(arg0 as i32, arg1 as *mut MsgHdr, arg2 as i32),
@@ -1131,7 +1157,13 @@ pub fn syscall_dispatcher(
             Sc::EpollCreate => sys_epoll_create(arg0 as i32),
             Sc::EpollCreate1 => sys_epoll_create1(arg0 as u32),
             Sc::EpollCtl => sys_epoll_ctl(arg0 as i32, arg1 as i32, arg2 as i32, arg3 as *const u8),
-            Sc::EpollWait => sys_epoll_wait(arg0 as i32, arg1 as *mut u8, arg2 as i32, arg3 as i32),
+            Sc::EpollWait => sys_epoll_wait(
+                arg0 as i32,
+                arg1 as *mut u8,
+                arg2 as i32,
+                arg3 as i32,
+                entry_proc.as_ref(),
+            ),
             Sc::EpollPwait => sys_epoll_pwait(
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -1139,6 +1171,7 @@ pub fn syscall_dispatcher(
                 arg3 as i32,
                 arg4 as *const u64,
                 arg5 as usize,
+                entry_proc.as_ref(),
             ),
             // N4.3: eventfd*, timerfd_*, signalfd* (Linux x86_64 ABI)
             Sc::Eventfd => sys_eventfd(arg0 as u32),
@@ -1192,6 +1225,7 @@ pub fn syscall_dispatcher(
         result,
         true,
         entry_proc,
+        fast_clean_tail,
     )
 }
 
@@ -1199,6 +1233,7 @@ pub fn syscall_dispatcher(
 /// exit hook, the return safe point, signal delivery and rescheduling.
 /// `dispatched` is false for a call skipped for a handed-over exec: its enter
 /// hook did not run, and the exec audits itself (as `execve`).
+#[allow(clippy::too_many_arguments)]
 fn finish_syscall(
     syscall_num: u64,
     args: &[u64; 6],
@@ -1207,6 +1242,7 @@ fn finish_syscall(
     result: SyscallResult,
     dispatched: bool,
     entry_proc: Option<ProcessArc>,
+    fast_clean_tail: bool,
 ) -> i64 {
     if dispatched {
         audit_syscall_exit(syscall_num, args, timestamp, lsm_ctx, &result);
@@ -1216,7 +1252,13 @@ fn finish_syscall(
         && matches!(result, Err(SyscallError::EINTR))
         && is_restartable_syscall(syscall_num, args))
     .then_some(syscall_num);
-    finish_syscall_tail(result, voluntary_yield, restart_nr, entry_proc)
+    finish_syscall_tail(
+        result,
+        voluntary_yield,
+        restart_nr,
+        entry_proc,
+        fast_clean_tail && dispatched && !voluntary_yield,
+    )
 }
 
 /// Audit record and LSM exit hook for a dispatched call.
@@ -1239,22 +1281,30 @@ fn audit_syscall_exit(
         };
         let subject = AuditSubject::new(lsm_ctx.pid as u32, lsm_ctx.euid, lsm_ctx.egid, None);
 
-        // Emit audit event (ignore errors - audit should never block syscalls)
-        // Include all 6 arguments for syscalls like mmap that use all of them
+        // Emit audit event (ignore errors - audit should never block syscalls).
+        // For zero-argument syscalls, record only `&[syscall_num]` (avoiding
+        // logging uninitialized caller argument registers and keeping the
+        // serialized HMAC-SHA256 payload within 2 inner compression blocks).
+        let zero_arg_buf = [syscall_num];
+        let full_arg_buf = [
+            syscall_num,
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            args[4],
+            args[5],
+        ];
+        let audit_args: &[u64] = match syscall_num {
+            24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186 => &zero_arg_buf,
+            _ => &full_arg_buf,
+        };
         let _ = audit::emit(
             AuditKind::Syscall,
             outcome,
             subject,
             AuditObject::None,
-            &[
-                syscall_num,
-                args[0],
-                args[1],
-                args[2],
-                args[3],
-                args[4],
-                args[5],
-            ],
+            audit_args,
             errno,
             timestamp,
         );
@@ -1274,6 +1324,7 @@ fn finish_syscall_tail(
     mut voluntary_yield: bool,
     restart_nr: Option<u64>,
     entry_proc: Option<ProcessArc>,
+    fast_clean_tail: bool,
 ) -> i64 {
     // Compute the syscall's return value (→ RAX). Captured here because signal
     // delivery saves it into the sigframe (so `rt_sigreturn` restores the
@@ -1283,6 +1334,13 @@ fn finish_syscall_tail(
         Ok(val) => *val as i64,
         Err(err) => err.as_i64(),
     };
+
+    if fast_clean_tail {
+        drop(entry_proc);
+        crate::reschedule_if_needed();
+        increment_counter(TraceCounter::SyscallExit, 1);
+        return ret_val;
+    }
 
     // R115-1 FIX: Honor cross-CPU exit requests at syscall return.
     //
