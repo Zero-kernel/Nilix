@@ -2122,6 +2122,9 @@ mod tests {
     use super::*;
     use crate::process::ConsoleFile;
 
+    // SCM_RIGHTS fixtures must not perturb each other's exact global quota checks.
+    static RIGHTS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn test_ctx(pid: usize) -> lsm::ProcessCtx {
         lsm::ProcessCtx {
             pid,
@@ -2347,6 +2350,7 @@ mod tests {
 
     #[test]
     fn n4_1_scm_rights_cycle_rejection_rollback_and_close_cleanup() {
+        let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = global_inflight_fd_count();
         let cred = test_cred(99, 0, 0);
@@ -2436,6 +2440,7 @@ mod tests {
 
     #[test]
     fn n4_1_connected_dgram_rejects_third_party_and_accept_queue_cycle() {
+        let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let cred = test_cred(101, 1000, 1000);
         let ns = cap::NamespaceId(200);

@@ -1928,6 +1928,19 @@ pub struct MmState {
     /// Cleared on `munlockall()`, `fork()`, and `exec()`.
     pub mlockall_flags: u32,
 
+    /// N4: Linux address-space dumpability (`SUID_DUMP_USER` = `true`,
+    /// `SUID_DUMP_DISABLE` = `false`). Inherited on `fork()`, reset on `exec()`
+    /// to `!at_secure`, and cleared when effective/fs credentials transition so
+    /// a set-ID process that drops privileges remains nondumpable to unprivileged
+    /// same-UID foreign `/proc/[pid]/exe` readers.
+    pub dumpable: bool,
+
+    /// N4: Owning user namespace of this address space (`mm->user_ns` in Linux).
+    /// Checked independently of `target.user_ns` when authorizing foreign access
+    /// to a nondumpable image (e.g. a `CLONE_VM | CLONE_NEWUSER` task whose
+    /// image still belongs to an ancestor user namespace).
+    pub user_ns: Arc<crate::user_namespace::UserNamespace>,
+
     /// Cgroup memory bytes charged by the ELF loader for PT_LOAD segments
     /// and the initial user stack. Uncharged on last-exit or subsequent exec.
     pub elf_charged_bytes: u64,
@@ -2140,6 +2153,8 @@ impl MmState {
             lazy_anon_resident_bytes: 0,
             locked_vm_bytes: 0,
             mlockall_flags: 0,
+            dumpable: true,
+            user_ns: crate::user_namespace::root_user_namespace(),
             elf_charged_bytes: 0,
             pt_charged_bytes: 0,
             // R171-CG1x0 FIX (M2-1 SLICE-0): fresh AS — empty ledger, no inherited
@@ -2170,6 +2185,17 @@ impl MmState {
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
         }
+    }
+
+    /// Install exec's access policy on the address space receiving the image.
+    /// For vfork this must run on the detached private mm before publication.
+    pub(crate) fn apply_exec_access(
+        &mut self,
+        at_secure: bool,
+        user_ns: &Arc<crate::user_namespace::UserNamespace>,
+    ) {
+        self.dumpable = !at_secure;
+        self.user_ns = Arc::clone(user_ns);
     }
 
     /// M2-1 SLICE-4a: record `pt_frames` (the intermediate PT/PD frames a
@@ -3786,6 +3812,11 @@ pub struct Process {
     /// 进程名称
     pub name: String,
 
+    /// N4: Canonical/resolved executable path exposed via `/proc/[pid]/exe`.
+    /// Allocated once on `execve` and shared via `Arc::clone` across `fork`/`clone`
+    /// with zero per-fork heap allocation; cleared in `free_process_resources`.
+    pub exe_path: Option<Arc<ExePathEntry>>,
+
     /// 进程状态
     pub state: ProcessState,
 
@@ -4032,6 +4063,14 @@ pub struct Process {
     /// 等待的子进程（Some(0) 表示等待任意子进程，Some(pid) 表示等待特定子进程）
     pub waiting_child: Option<ProcessId>,
 
+    /// N4: For a `CLONE_VFORK` child, the blocked parent PID to wake when this
+    /// child either replaces its address space via `execve` or terminates.
+    pub vfork_parent: Option<ProcessId>,
+
+    /// N4: For a parent blocked inside `sys_clone(CLONE_VFORK)`, the child PID
+    /// whose `execve` or exit will release this parent.
+    pub vfork_waiting_child: Option<ProcessId>,
+
     /// 子进程列表
     pub children: AdmittedVec<ProcessId>,
 
@@ -4206,6 +4245,11 @@ pub struct Process {
     /// the Process lock; a RAII guard clears it on every `sys_exec` exit.
     pub exec_in_progress: bool,
 
+    /// N4: Set on `clone`/`fork` children before `PROCESS_TABLE` insertion so
+    /// `procfs` keeps the PID hidden until inherited credentials, namespaces,
+    /// and `exe_path` are all installed and `publish_ready_at()` commits it.
+    pub procfs_unpublished: bool,
+
     /// R170-3 FIX: contention-deferred CPU-quota debt (ns) not yet landed on
     /// `cpu_quota_debt_cgid`'s quota windows. `on_clock_tick` folds TICK_NS in
     /// here when `charge_cpu_quota` returns `ContentionDeferred` (which
@@ -4349,6 +4393,7 @@ pub struct Process {
     /// Declared last so all payload-owned allocations are destroyed before this
     /// payload charge is released.
     _name_heap_charge: Option<HeapCharge>,
+    _vfork_mm_heap_charge: Option<HeapCharge>,
     _heap_charge: Option<HeapCharge>,
 }
 
@@ -4396,6 +4441,21 @@ impl Process {
         self.enter_ready_at(now_tick);
         self.waiting_child = None;
         true
+    }
+
+    /// N4: Wake a parent blocked inside `sys_clone(CLONE_VFORK)` once `child_pid`
+    /// has detached via `execve` or terminated.
+    pub fn wake_for_vfork_done(&mut self, child_pid: ProcessId, now_tick: u64) -> bool {
+        if self.vfork_waiting_child != Some(child_pid) {
+            return false;
+        }
+        self.vfork_waiting_child = None;
+        if self.state == ProcessState::Blocked {
+            self.enter_ready_at(now_tick);
+            true
+        } else {
+            false
+        }
     }
 
     /// Wait identity is independent of mutable namespace maps and survives exit.
@@ -4750,6 +4810,39 @@ impl Process {
         }
     }
 
+    /// N4: Return the current `/proc/[pid]/exe` path (or `""` before first path execve).
+    #[inline]
+    pub fn exe_path_str(&self) -> &str {
+        self.exe_path.as_ref().map(|e| e.as_str()).unwrap_or("")
+    }
+
+    /// N4: Publish an already-admitted `/proc/[pid]/exe` path with no allocation
+    /// or recoverable failure inside exec's post-PONR commit window. Returns any
+    /// displaced `Arc<ExePathEntry>` so the caller drops it outside the PCB lock.
+    pub fn commit_prepared_exe_path(
+        &mut self,
+        prepared: Option<PreparedExePath>,
+    ) -> Option<Arc<ExePathEntry>> {
+        let next = prepared.map(|PreparedExePath { entry }| entry);
+        core::mem::replace(&mut self.exe_path, next)
+    }
+
+    /// N4: Replace a shared `CLONE_VM` `MmState` with a newly admitted private
+    /// `MmState` when a `CLONE_VFORK` child executes `execve`. Returns the
+    /// displaced shared `Arc` so the caller can drop it outside the PCB lock.
+    pub fn commit_detached_mm(
+        &mut self,
+        new_mm: Arc<OwnerCpuMutex<MmState>>,
+        reservation: HeapReservation,
+    ) -> Arc<OwnerCpuMutex<MmState>> {
+        let new_charge = reservation.commit().expect("prepared detached mm charge");
+        let displaced = core::mem::replace(&mut self.mm, new_mm);
+        if let Some(old_charge) = self._vfork_mm_heap_charge.replace(new_charge) {
+            drop(old_charge);
+        }
+        displaced
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_with_allocations(
         pid: ProcessId,
@@ -4823,6 +4916,7 @@ impl Process {
                 ppid: _,
                 is_thread: _,
                 name: _,
+                exe_path: _,
                 state: _,
                 stopped: _,
                 pending_signals: _,
@@ -4867,6 +4961,8 @@ impl Process {
                 pending_kill: _,
                 pending_exit_code: _,
                 waiting_child: _,
+                vfork_parent: _,
+                vfork_waiting_child: _,
                 children: _,
                 children_reserved: _,
                 children_incomplete: _,
@@ -4899,6 +4995,7 @@ impl Process {
                 user_ns_for_children: _,
                 cgroup_id: _,
                 exec_in_progress: _,
+                procfs_unpublished: _,
                 cpu_quota_debt_ns: _,
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
@@ -4917,6 +5014,7 @@ impl Process {
                 #[cfg(feature = "kcov")]
                     kcov: _,
                 _name_heap_charge: _,
+                _vfork_mm_heap_charge: _,
                 _heap_charge: _,
             } = p;
         };
@@ -4929,6 +5027,7 @@ impl Process {
         addr_of_mut!((*dst).ppid).write(ppid);
         addr_of_mut!((*dst).is_thread).write(false);
         addr_of_mut!((*dst).name).write(name);
+        addr_of_mut!((*dst).exe_path).write(None);
         addr_of_mut!((*dst).state).write(ProcessState::Ready);
         addr_of_mut!((*dst).stopped).write(false); // R98-1 FIX: Job-control stop flag starts cleared
         addr_of_mut!((*dst).pending_signals).write(PendingSignals::new());
@@ -4990,6 +5089,8 @@ impl Process {
         addr_of_mut!((*dst).pending_kill).write(AtomicBool::new(false));
         addr_of_mut!((*dst).pending_exit_code).write(AtomicI32::new(0));
         addr_of_mut!((*dst).waiting_child).write(None);
+        addr_of_mut!((*dst).vfork_parent).write(None);
+        addr_of_mut!((*dst).vfork_waiting_child).write(None);
         addr_of_mut!((*dst).children).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).children_reserved).write(0);
         addr_of_mut!((*dst).children_incomplete).write(false);
@@ -5042,6 +5143,7 @@ impl Process {
         addr_of_mut!((*dst).cgroup_id).write(0);
         // R171 M2-1 SLICE-1: not mid-exec at construction.
         addr_of_mut!((*dst).exec_in_progress).write(false);
+        addr_of_mut!((*dst).procfs_unpublished).write(false);
         // Seccomp/Pledge 沙箱 (默认无限制)
         addr_of_mut!((*dst).seccomp_state).write(SeccompState::new());
         addr_of_mut!((*dst).pledge_state).write(None);
@@ -5060,6 +5162,7 @@ impl Process {
         #[cfg(feature = "kcov")]
         addr_of_mut!((*dst).kcov).write(None);
         addr_of_mut!((*dst)._name_heap_charge).write(None);
+        addr_of_mut!((*dst)._vfork_mm_heap_charge).write(None);
         addr_of_mut!((*dst)._heap_charge).write(heap_charge);
     }
 
@@ -5524,6 +5627,7 @@ impl Process {
     #[inline]
     pub fn publish_ready_at(&mut self, now_tick: u64) {
         self.state = ProcessState::Ready;
+        self.procfs_unpublished = false;
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
         note_publication(self.pid);
@@ -6182,6 +6286,80 @@ impl PreparedProcessName {
     }
 }
 
+/// N4: Immutable heap-admitted `/proc/[pid]/exe` payload shared via `Arc` across
+/// `fork`/`clone` so process creation incurs zero heap allocation for `exe_path`.
+/// Field order: `path` drops before `_charge` so heap release precedes uncharge.
+pub struct ExePathEntry {
+    path: String,
+    file: Option<Arc<dyn crate::fs_context::FsExecFileHandle>>,
+    _charge: HeapCharge,
+}
+
+impl core::fmt::Debug for ExePathEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExePathEntry")
+            .field("path", &self.path)
+            .field("has_file", &self.file.is_some())
+            .finish()
+    }
+}
+
+impl ExePathEntry {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.path.as_str()
+    }
+
+    #[inline]
+    pub fn file_handle(&self) -> Option<&Arc<dyn crate::fs_context::FsExecFileHandle>> {
+        self.file.as_ref()
+    }
+}
+
+/// N4: Fallibly heap-admitted `/proc/[pid]/exe` identity staged before exec PONR.
+pub struct PreparedExePath {
+    entry: Arc<ExePathEntry>,
+}
+
+impl PreparedExePath {
+    pub fn try_new(
+        raw: &str,
+        file: Option<Arc<dyn crate::fs_context::FsExecFileHandle>>,
+    ) -> Result<Self, ProcessCreateError> {
+        let arc_bytes =
+            mm::arc_charge_bytes::<ExePathEntry>().map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let str_est =
+            vec_charge_bytes::<u8>(raw.len()).map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let total_est = arc_bytes
+            .checked_add(str_est)
+            .ok_or(ProcessCreateError::OutOfMemory)?;
+        let mut reservation = try_reserve_heap(HeapClass::CoreProcess, total_est)
+            .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let mut path = String::new();
+        path.try_reserve_exact(raw.len())
+            .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let str_actual =
+            vec_charge_bytes::<u8>(path.capacity()).map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let total_actual = arc_bytes
+            .checked_add(str_actual)
+            .ok_or(ProcessCreateError::OutOfMemory)?;
+        reservation
+            .resize(total_actual)
+            .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        path.push_str(raw);
+        let charge = reservation
+            .commit()
+            .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let entry = Arc::try_new(ExePathEntry {
+            path,
+            file,
+            _charge: charge,
+        })
+        .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        Ok(Self { entry })
+    }
+}
+
 pub trait IntoProcessNameSnapshot {
     fn into_process_name_snapshot(self) -> ProcessNameSnapshot;
 }
@@ -6720,6 +6898,9 @@ pub fn init() {
     mm::register_boot_root(boot_phys);
     mm::heap_admission::register_cache_reclaim_callback(drain_all_recycled_pcbs);
     prepare_kernel_stack_region();
+    // N4: Pre-allocate the sentinel MmState once at boot so exiting vfork
+    // children detach their shared VM allocation-free at runtime.
+    let _ = detached_zombie_mm();
     klog_always!("  Process subsystem initialized (boot CR3 cached)");
 }
 
@@ -6908,6 +7089,10 @@ fn try_recycle_reaped_pcb(
             && proc.kernel_stack_rcu.is_none()
             && proc.watchdog_handle.is_none()
             && proc._name_heap_charge.is_none()
+            && proc._vfork_mm_heap_charge.is_none()
+            && proc.exe_path.is_none()
+            && proc.vfork_parent.is_none()
+            && proc.vfork_waiting_child.is_none()
             && proc.name.capacity() <= PCB_RECYCLE_MAX_NAME_CAP;
 
         // Atomically prove exclusive ownership (`strong == 1 && weak == 0`) of
@@ -7125,6 +7310,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ppid: _,
                 is_thread: _,
                 name: _,
+                exe_path: _,
                 state: _,
                 stopped: _,
                 pending_signals: _,
@@ -7169,6 +7355,8 @@ fn try_pop_recycled_pcb_for_fork(
                 pending_kill: _,
                 pending_exit_code: _,
                 waiting_child: _,
+                vfork_parent: _,
+                vfork_waiting_child: _,
                 children: _,
                 children_reserved: _,
                 children_incomplete: _,
@@ -7201,6 +7389,7 @@ fn try_pop_recycled_pcb_for_fork(
                 user_ns_for_children: _,
                 cgroup_id: _,
                 exec_in_progress: _,
+                procfs_unpublished: _,
                 cpu_quota_debt_ns: _,
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
@@ -7219,6 +7408,7 @@ fn try_pop_recycled_pcb_for_fork(
                 #[cfg(feature = "kcov")]
                     kcov: _,
                 _name_heap_charge: _,
+                _vfork_mm_heap_charge: _,
                 _heap_charge: _,
             } = p;
         };
@@ -7232,6 +7422,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.is_thread = false;
         proc.name.clear();
         proc.name.push_str(name.as_str());
+        proc.exe_path = None;
         proc.state = ProcessState::Ready;
         proc.stopped = false;
         proc.pending_signals = PendingSignals::new();
@@ -7271,6 +7462,8 @@ fn try_pop_recycled_pcb_for_fork(
         proc.pending_kill.store(false, Ordering::Release);
         proc.pending_exit_code.store(0, Ordering::Release);
         proc.waiting_child = None;
+        proc.vfork_parent = None;
+        proc.vfork_waiting_child = None;
         // children already cleared on park
         proc.children_reserved = 0;
         proc.children_incomplete = false;
@@ -7293,6 +7486,7 @@ fn try_pop_recycled_pcb_for_fork(
         // pid_ns_chain, exit_pid_identity, namespaces already reset on park
         proc.cgroup_id = 0;
         proc.exec_in_progress = false;
+        proc.procfs_unpublished = false;
         // seccomp_state, pledge_state already reset on park
         proc.seccomp_installing = false;
         proc.has_seccomp_or_pledge.store(false, Ordering::Release);
@@ -7633,7 +7827,19 @@ pub(crate) fn create_process_arc<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None)
+    create_process_arc_inner(name, ppid, priority, None, None, false)
+}
+
+/// N4: Counterpart to [`create_process`] for `sys_clone` that marks the child
+/// `procfs_unpublished = true` BEFORE `PROCESS_TABLE` insertion so procfs hides
+/// the PID until inherited credentials and `exe_path` are installed and
+/// `publish_ready_at()` commits it.
+pub(crate) fn create_process_for_clone<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+) -> Result<ProcessId, ProcessCreateError> {
+    create_process_arc_inner(name, ppid, priority, None, None, true).map(|(pid, _)| pid)
 }
 
 /// Fast path for `sys_fork_with_parent` which already holds `parent_process`
@@ -7649,7 +7855,14 @@ pub(crate) fn create_process_arc_for_fork<N: IntoProcessNameSnapshot>(
         Arc<crate::mount_namespace::MountNamespace>,
     ),
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, Some(parent_process), Some(parent_ns))
+    create_process_arc_inner(
+        name,
+        ppid,
+        priority,
+        Some(parent_process),
+        Some(parent_ns),
+        true,
+    )
 }
 
 fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
@@ -7661,6 +7874,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         crate::pid_namespace::PidNamespaceArc,
         Arc<crate::mount_namespace::MountNamespace>,
     )>,
+    procfs_unpublished: bool,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
     let name = name.into_process_name_snapshot();
     // R158-4 FIX: Reserve parent child slot BEFORE allocating any resources.
@@ -7838,6 +8052,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                 proc.pid_ns_for_children = target_ns;
                 proc.mount_ns = target_mnt_ns.clone();
                 proc.mount_ns_for_children = target_mnt_ns;
+                proc.procfs_unpublished = procfs_unpublished;
                 publication_sources
             }
             Err(e) => {
@@ -7938,6 +8153,27 @@ pub fn create_process_in_namespace<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
     target_ns: crate::pid_namespace::PidNamespaceArc,
+) -> Result<ProcessId, ProcessCreateError> {
+    create_process_in_namespace_inner(name, ppid, priority, target_ns, false)
+}
+
+/// N4: Counterpart to [`create_process_in_namespace`] for `sys_clone` that
+/// marks the child `procfs_unpublished = true` before `PROCESS_TABLE` insertion.
+pub(crate) fn create_process_in_namespace_for_clone<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+    target_ns: crate::pid_namespace::PidNamespaceArc,
+) -> Result<ProcessId, ProcessCreateError> {
+    create_process_in_namespace_inner(name, ppid, priority, target_ns, true)
+}
+
+fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+    target_ns: crate::pid_namespace::PidNamespaceArc,
+    procfs_unpublished: bool,
 ) -> Result<ProcessId, ProcessCreateError> {
     let name = name.into_process_name_snapshot();
     // R158-4 FIX: Reserve parent child slot BEFORE allocating any resources.
@@ -8090,6 +8326,7 @@ pub fn create_process_in_namespace<N: IntoProcessNameSnapshot>(
         let mut proc = process.lock();
         proc.mount_ns = target_mnt_ns.clone();
         proc.mount_ns_for_children = target_mnt_ns;
+        proc.procfs_unpublished = procfs_unpublished;
     }
 
     // RF180-16: hold the exact root-to-leaf namespace lifecycle sources across
@@ -9482,6 +9719,9 @@ pub struct ExecHandoff {
     pub(crate) argv: Vec<Vec<u8>>,
     pub(crate) envp: Vec<Vec<u8>>,
     pub(crate) execfn: Vec<u8>,
+    /// N4: Pre-admitted VFS-resolved canonical `/proc/[pid]/exe` path for the
+    /// final ELF leaf (`None` for anonymous `sys_spawn_image`).
+    pub(crate) exe_path: Option<PreparedExePath>,
     pub(crate) thread: HandoffThreadState,
     /// The exec front-end's staging admission; held until L's exec returns.
     pub(crate) peak: Option<mm::TransientPeakGuard>,
@@ -9535,11 +9775,13 @@ pub struct HandoffThreadState {
 }
 
 impl ExecHandoff {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         elf_data: crate::elf_loader::ExecImage,
         argv: Vec<Vec<u8>>,
         envp: Vec<Vec<u8>>,
         execfn: Vec<u8>,
+        exe_path: Option<PreparedExePath>,
         thread: HandoffThreadState,
         peak: Option<mm::TransientPeakGuard>,
         stub_va: u64,
@@ -9549,6 +9791,7 @@ impl ExecHandoff {
             argv,
             envp,
             execfn,
+            exe_path,
             thread,
             peak,
             stub_va,
@@ -9719,6 +9962,9 @@ pub struct TakenExecHandoff {
     pub argv: Vec<Vec<u8>>,
     pub envp: Vec<Vec<u8>>,
     pub execfn: Vec<u8>,
+    /// N4: Pre-admitted VFS-resolved canonical `/proc/[pid]/exe` path
+    /// (`None` for anonymous `sys_spawn_image`).
+    pub exe_path: Option<PreparedExePath>,
     /// The exec'ing thread's staging admission; drop after the exec.
     pub peak: Option<mm::TransientPeakGuard>,
 }
@@ -9735,6 +9981,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             argv,
             envp,
             execfn,
+            exe_path,
             thread,
             peak,
             ..
@@ -9779,6 +10026,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                 argv,
                 envp,
                 execfn,
+                exe_path,
                 peak,
             },
             released_fds,
@@ -10768,6 +11016,14 @@ impl SharedCredentials {
         assert!(CredentialMutationGuard::try_claim(self));
         let _cancel = Cancel(self);
         body()
+    }
+
+    /// Hosted cross-crate regression seam: mutate credentials directly on a test PCB.
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    pub fn hosted_mutate_credentials(&self, body: impl FnOnce(&mut Credentials)) {
+        let mut guard = self.credentials.write();
+        body(&mut guard);
+        self.publish_mutation();
     }
 
     pub(crate) fn mutate<T>(
@@ -13462,7 +13718,10 @@ mod thread_group_tests {
                     crate::elf_loader::ExecImage::new(),
                     Vec::new(),
                     Vec::new(),
-                    Vec::new(),
+                    b"/usr/bin/script".to_vec(),
+                    Some(
+                        PreparedExePath::try_new("/mnt/test/bin/busybox", None).expect("exe_path"),
+                    ),
                     state,
                     None,
                     0x7FFF_FFFF_E000,
@@ -13501,6 +13760,10 @@ mod thread_group_tests {
         // Taking it installs the exec'ing thread's state and fd table.
         let taken = take_exec_handoff(&leader).expect("pending handoff");
         assert!(taken.elf_data.is_empty());
+        assert_eq!(
+            taken.exe_path.as_ref().map(|p| p.entry.as_str()),
+            Some("/mnt/test/bin/busybox")
+        );
         assert!(matches!(poll_exec_handoff(&leader), HandoffPoll::Taken));
         assert!(take_exec_handoff(&leader).is_none());
         {
@@ -13544,7 +13807,8 @@ mod thread_group_tests {
                     crate::elf_loader::ExecImage::new(),
                     Vec::new(),
                     Vec::new(),
-                    Vec::new(),
+                    b"/exec".to_vec(),
+                    None,
                     state,
                     None,
                     0x7FFF_FFFF_E000,
@@ -13558,7 +13822,9 @@ mod thread_group_tests {
             l.group_live = false;
         }
         match poll_exec_handoff(&leader) {
-            HandoffPoll::Abandoned(Some(_)) => {}
+            HandoffPoll::Abandoned(Some(handoff)) => {
+                assert!(handoff.exe_path.is_none());
+            }
             other => panic!("expected the handoff back, got {:?}", other),
         }
         assert!(leader.lock().exec_handoff.is_none());
@@ -14702,6 +14968,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let retarget_group: Option<Arc<ThreadGroup>>;
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: AdmittedMap<i32, FileDescriptor>;
+        let vfork_parent: Option<ProcessId>;
         // RF184-1: Removed mmap_snapshot (allocation-free validation)
 
         {
@@ -14735,6 +15002,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             proc.state = ProcessState::Zombie;
             proc.exit_code = Some(exit_code);
             parent_pid = proc.ppid;
+            vfork_parent = proc.vfork_parent.take();
             // R158-10 FIX: take() instead of clone()+clear() — avoids infallible alloc on exit.
             children_to_reparent =
                 core::mem::replace(&mut proc.children, AdmittedVec::new(HeapClass::CoreProcess));
@@ -15068,6 +15336,18 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
         }
 
+        // N4: If this exiting task is a `CLONE_VFORK` child that never called
+        // `execve`, switch off the shared CR3 (when self-exiting) and detach its
+        // shared `memory_space`/`mm` BEFORE marking `teardown_done` and waking
+        // the suspended parent. The zombie remains waitable with its exit code,
+        // while the parent is immediately free to `execve()` or exit cleanly.
+        if vfork_parent.is_some() {
+            if current_pid() == Some(pid) {
+                activate_memory_space(0, Some(0));
+            }
+            let _ = detach_vfork_child_shared_vm(pid, &process);
+        }
+
         // R169-9 FIX: heavy teardown (cgroup detach / pid-ns detach / clear_child_tid
         // futex / FPU-owner clear / watchdog / reparent) is now COMPLETE. Publish
         // teardown completion (Release) BEFORE waking/notifying the parent, so the
@@ -15083,6 +15363,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire);
             (Arc::clone(&proc.thread_group), self_exit_on_cpu)
         };
+
+        // N4: Release a parent blocked in `sys_clone(CLONE_VFORK)` once this
+        // child has completed teardown and will never touch the shared VM again.
+        if let Some(vp) = vfork_parent {
+            wake_vfork_parent(vp, pid);
+        }
 
         if tgid == pid {
             // GAP-5 slice 4 G1: a group is reported once, when its last member
@@ -15226,6 +15512,144 @@ fn notify_parent_of_group_exit(
         }
     }
     if wake_parent {
+        let _ = crate::signal::kernel_kick_published();
+    }
+}
+
+static DETACHED_ZOMBIE_MM: spin::Once<Arc<OwnerCpuMutex<MmState>>> = spin::Once::new();
+
+fn detached_zombie_mm() -> Option<Arc<OwnerCpuMutex<MmState>>> {
+    if let Some(mm) = DETACHED_ZOMBIE_MM.get() {
+        return Some(Arc::clone(mm));
+    }
+    let fresh = Arc::try_new(OwnerCpuMutex::new(MmState::new(DEFAULT_MMAP_BASE))).ok()?;
+    Some(Arc::clone(DETACHED_ZOMBIE_MM.call_once(|| fresh)))
+}
+
+/// N4: Atomically swap `proc.memory_space`/`user_memory_space` (and optionally
+/// detach a shared `CLONE_VFORK | CLONE_VM` `MmState` onto `detached_mm`) under
+/// `PROCESS_TABLE.lock()` in canonical `PROCESS_TABLE -> PCB` order, and decide
+/// single-owner final teardown ownership of `old_space`.
+///
+/// Linearizes strictly against `cleanup_zombie()` and `detach_vfork_child_shared_vm()`
+/// (all three take `PROCESS_TABLE.lock()`), so `old_space` is freed by the sole
+/// last owner — never double-freed and never leaked.
+pub(crate) fn commit_exec_memory_space_swap(
+    pid: ProcessId,
+    process: &ProcessArc,
+    new_memory_space: usize,
+    new_user_memory_space: usize,
+    detached_mm: Option<(Arc<OwnerCpuMutex<MmState>>, HeapReservation)>,
+) -> (usize, usize, bool, Option<Arc<OwnerCpuMutex<MmState>>>) {
+    let table = PROCESS_TABLE.lock();
+    let (old_space, old_user_space, displaced_old_mm) = {
+        let mut proc = process.lock();
+        let old_space = proc.memory_space;
+        let old_user_space = proc.user_memory_space;
+        proc.memory_space = new_memory_space;
+        proc.user_memory_space = new_user_memory_space;
+        let displaced = detached_mm.map(|(new_mm, res)| proc.commit_detached_mm(new_mm, res));
+        (old_space, old_user_space, displaced)
+    };
+    let still_shared = old_space != 0
+        && table.iter().enumerate().any(|(idx, slot)| {
+            if idx == pid {
+                return false;
+            }
+            slot.as_ref().is_some_and(|other_arc| {
+                let other = other_arc.lock();
+                other.memory_space == old_space && other.state != ProcessState::Terminated
+            })
+        });
+    let owns_old_space = old_space != 0 && !still_shared;
+    // When another non-Terminated task still references `old_space`, it also
+    // holds a live `Arc` to `displaced_old_mm`. Dropping our clone before
+    // releasing `PROCESS_TABLE` is a pure atomic decrement (never frees
+    // `MmState`) and guarantees a subsequent `cleanup_zombie` on that surviving
+    // owner observes `Arc::strong_count(&mm) == 1`.
+    let returned_old_mm = if owns_old_space {
+        displaced_old_mm
+    } else {
+        drop(displaced_old_mm);
+        None
+    };
+    drop(table);
+    (old_space, old_user_space, owns_old_space, returned_old_mm)
+}
+
+/// N4: Detach an exiting `CLONE_VFORK | CLONE_VM` child from its shared address
+/// space and shared `MmState` under `PROCESS_TABLE.lock()` BEFORE waking the
+/// suspended vfork parent, while keeping the zombie waitable in `PROCESS_TABLE`.
+///
+/// Only detaches when at least one other non-Terminated task still references
+/// `memory_space`. If this child is the sole remaining owner (e.g. parent died
+/// and was reaped first), it retains `memory_space` and `mm` so `cleanup_zombie`
+/// performs the final cgroup uncharge and page-table release.
+pub(crate) fn detach_vfork_child_shared_vm(pid: ProcessId, process: &ProcessArc) -> bool {
+    detach_vfork_child_shared_vm_with_replacement(pid, process, detached_zombie_mm())
+}
+
+fn detach_vfork_child_shared_vm_with_replacement(
+    pid: ProcessId,
+    process: &ProcessArc,
+    replacement_mm: Option<Arc<OwnerCpuMutex<MmState>>>,
+) -> bool {
+    // Fail closed without clearing `memory_space` if no replacement `MmState`
+    // is available: page-table ownership and `MmState` ownership must remain
+    // coupled so parent-first reaping preserves `keep_address_space == true`
+    // and the child's later cleanup owns both page-table and cgroup teardown.
+    let Some(replacement_mm) = replacement_mm else {
+        return false;
+    };
+    let table = PROCESS_TABLE.lock();
+    let ms = {
+        let proc = process.lock();
+        proc.memory_space
+    };
+    if ms == 0 {
+        return false;
+    }
+    let still_shared = table.iter().enumerate().any(|(idx, slot)| {
+        if idx == pid {
+            return false;
+        }
+        slot.as_ref().is_some_and(|other_arc| {
+            let other = other_arc.lock();
+            other.memory_space == ms && other.state != ProcessState::Terminated
+        })
+    });
+    if !still_shared {
+        return false;
+    }
+    let displaced_mm = {
+        let mut proc = process.lock();
+        if proc.memory_space != ms {
+            return false;
+        }
+        proc.memory_space = 0;
+        proc.user_memory_space = 0;
+        core::mem::replace(&mut proc.mm, replacement_mm)
+    };
+    // Safe under `PROCESS_TABLE.lock()`: `still_shared == true` proves another
+    // live/zombie task in `table` holds a strong reference to the shared `MmState`,
+    // so dropping `displaced_mm` only decrements the atomic refcount.
+    drop(displaced_mm);
+    drop(table);
+    true
+}
+
+/// N4: Wake a parent blocked in `sys_clone(CLONE_VFORK)` once `child_pid` has
+/// detached its address space via `execve` or completed exit teardown.
+/// Call with NO process lock held.
+pub fn wake_vfork_parent(vfork_parent_pid: ProcessId, child_pid: ProcessId) {
+    let Some(parent) = get_process(vfork_parent_pid) else {
+        return;
+    };
+    let woke = {
+        let mut parent_proc = parent.lock();
+        parent_proc.wake_for_vfork_done(child_pid, crate::get_ticks())
+    };
+    if woke {
         let _ = crate::signal::kernel_kick_published();
     }
 }
@@ -16781,6 +17205,7 @@ struct DeferredProcessTeardown {
     user_memory_space: usize,
     shared_regions: Option<AdmittedMap<usize, Arc<crate::SharedAnonRegion>>>,
     file_regions: Option<AdmittedMap<usize, FileMmapRegion>>,
+    exe_path: Option<Arc<ExePathEntry>>,
 }
 
 impl DeferredProcessTeardown {
@@ -16803,6 +17228,7 @@ impl DeferredProcessTeardown {
         // detached so each region pin outlives every PTE release.
         drop(self.shared_regions);
         drop(self.file_regions);
+        drop(self.exe_path);
         // R154-3: run FileOps destructors outside the Process lock, returning
         // the now-empty `AdmittedMap` shell for optional PCB recycle reuse.
         self.fds.clear_retaining_capacity();
@@ -17021,6 +17447,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         user_memory_space: deferred_user_memory_space,
         shared_regions: shared_regions_to_drop,
         file_regions: file_regions_to_drop,
+        exe_path: proc.exe_path.take(),
     }
 }
 
@@ -18756,5 +19183,176 @@ mod process_hotpath_tests {
         assert!(!fds.fd_is_reserved(512));
         assert!(fds.set_fd_reserved(1023, false));
         assert!(!fds.fd_is_reserved(1023));
+    }
+
+    #[test]
+    fn n4_vfork_detach_and_exec_swap_single_owner_contract() {
+        mm::publish_heap_budgets();
+        let parent = Process::try_new_pcb(
+            1,
+            0,
+            ProcessNameSnapshot::from_parts("vfork-parent", ""),
+            10,
+        )
+        .expect("parent PCB");
+        let child =
+            Process::try_new_pcb(2, 1, ProcessNameSnapshot::from_parts("vfork-child", ""), 10)
+                .expect("child PCB");
+
+        const SHARED_AS: usize = 0x5555_0000;
+        const SHARED_USER_AS: usize = 0x5556_0000;
+        const NEW_AS: usize = 0x6666_0000;
+        const NEW_USER_AS: usize = 0x6667_0000;
+
+        let shared_mm = {
+            let mut p = parent.lock();
+            p.memory_space = SHARED_AS;
+            p.user_memory_space = SHARED_USER_AS;
+            p.state = ProcessState::Blocked;
+            Arc::clone(&p.mm)
+        };
+        {
+            let mut c = child.lock();
+            c.memory_space = SHARED_AS;
+            c.user_memory_space = SHARED_USER_AS;
+            c.mm = Arc::clone(&shared_mm);
+            c.state = ProcessState::Zombie;
+            c.exit_code = Some(42);
+        }
+
+        // Install into two unused PROCESS_TABLE slots (cleaned up by guard).
+        let (parent_slot, child_slot) = {
+            let mut table = PROCESS_TABLE.lock();
+            let p_idx = table.len();
+            table.try_push(Some(Arc::clone(&parent))).unwrap();
+            let c_idx = table.len();
+            table.try_push(Some(Arc::clone(&child))).unwrap();
+            parent.lock().pid = p_idx;
+            child.lock().pid = c_idx;
+            (p_idx, c_idx)
+        };
+        struct SlotCleanup(usize, usize);
+        impl Drop for SlotCleanup {
+            fn drop(&mut self) {
+                let mut table = PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+                if let Some(s) = table.get_mut(self.1) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = SlotCleanup(parent_slot, child_slot);
+
+        // (0) If replacement `MmState` allocation fails (`None`), detach MUST
+        // leave `memory_space` and `mm` coupled so parent-first reaping still
+        // observes `share_count == 2` (`keep_address_space == true`) and the
+        // child's subsequent reap owns both page-table and cgroup teardown.
+        assert!(!detach_vfork_child_shared_vm_with_replacement(
+            child_slot, &child, None
+        ));
+        assert_eq!(address_space_share_count(SHARED_AS), 2);
+        assert_eq!(Arc::strong_count(&shared_mm), 3);
+        assert_eq!(child.lock().memory_space, SHARED_AS);
+
+        // (1) Exiting vfork child detaches shared memory_space + mm before
+        // waking parent, while staying waitable with exit_code == Some(42).
+        assert!(detach_vfork_child_shared_vm(child_slot, &child));
+        assert_eq!(address_space_share_count(SHARED_AS), 1);
+        assert_eq!(Arc::strong_count(&shared_mm), 2); // parent + local only
+        {
+            let c = child.lock();
+            assert_eq!(c.memory_space, 0);
+            assert_eq!(c.user_memory_space, 0);
+            assert_eq!(c.state, ProcessState::Zombie);
+            assert_eq!(c.exit_code, Some(42));
+        }
+
+        // (2) Re-attach child to shared AS and test `commit_exec_memory_space_swap`:
+        // while parent is live, child does NOT own old_space and drops its mm ref.
+        {
+            let mut c = child.lock();
+            c.memory_space = SHARED_AS;
+            c.user_memory_space = SHARED_USER_AS;
+            c.mm = Arc::clone(&shared_mm);
+            c.state = ProcessState::Running;
+        }
+        let mm_bytes = mm::arc_charge_bytes::<OwnerCpuMutex<MmState>>().unwrap();
+        let res1 = mm::try_reserve_heap(HeapClass::CoreProcess, mm_bytes).unwrap();
+        let new_mm1 = Arc::try_new(OwnerCpuMutex::new(MmState::new(DEFAULT_MMAP_BASE))).unwrap();
+        let exec_ns = crate::user_namespace::UserNamespace::new_child(
+            crate::user_namespace::root_user_namespace(),
+        )
+        .unwrap();
+        child.lock().user_ns = exec_ns.clone();
+        new_mm1.lock().apply_exec_access(true, &exec_ns);
+        assert!(
+            shared_mm.lock().dumpable,
+            "preparation preserves parent policy"
+        );
+        let (old_s, old_u, owns_old, owned_mm) = commit_exec_memory_space_swap(
+            child_slot,
+            &child,
+            NEW_AS,
+            NEW_USER_AS,
+            Some((new_mm1, res1)),
+        );
+        assert_eq!((old_s, old_u), (SHARED_AS, SHARED_USER_AS));
+        assert!(!owns_old, "surviving parent still owns SHARED_AS");
+        assert!(owned_mm.is_none());
+        assert_eq!(Arc::strong_count(&shared_mm), 2); // parent + local only
+        {
+            let c = child.lock();
+            let mm = c.mm.lock();
+            assert!(
+                !mm.dumpable,
+                "secure vfork exec must publish a nondumpable image"
+            );
+            assert!(Arc::ptr_eq(&mm.user_ns, &exec_ns));
+        }
+        assert!(shared_mm.lock().dumpable, "commit preserves parent policy");
+        assert!(Arc::ptr_eq(
+            &shared_mm.lock().user_ns,
+            &crate::user_namespace::root_user_namespace(),
+        ));
+
+        // (3) If parent is already Terminated, child's exec swap takes sole final
+        // ownership (`owns_old == true` and returns `owned_mm`).
+        parent.lock().state = ProcessState::Terminated;
+        {
+            let mut c = child.lock();
+            c.memory_space = SHARED_AS;
+            c.user_memory_space = SHARED_USER_AS;
+            c.mm = Arc::clone(&shared_mm);
+        }
+        let res2 = mm::try_reserve_heap(HeapClass::CoreProcess, mm_bytes).unwrap();
+        let new_mm2 = Arc::try_new(OwnerCpuMutex::new(MmState::new(DEFAULT_MMAP_BASE))).unwrap();
+        shared_mm.lock().dumpable = false;
+        new_mm2.lock().apply_exec_access(false, &exec_ns);
+        assert!(!shared_mm.lock().dumpable);
+        let (old_s2, old_u2, owns_old2, owned_mm2) = commit_exec_memory_space_swap(
+            child_slot,
+            &child,
+            NEW_AS,
+            NEW_USER_AS,
+            Some((new_mm2, res2)),
+        );
+        assert_eq!((old_s2, old_u2), (SHARED_AS, SHARED_USER_AS));
+        assert!(
+            owns_old2,
+            "child is sole remaining owner once parent is Terminated"
+        );
+        assert!(owned_mm2.is_some());
+        assert!(
+            child.lock().mm.lock().dumpable,
+            "ordinary exec resets dumpability"
+        );
+        assert!(
+            !shared_mm.lock().dumpable,
+            "old image policy remains unchanged"
+        );
+        assert!(Arc::ptr_eq(&child.lock().mm.lock().user_ns, &exec_ns));
+        drop(owned_mm2);
     }
 }

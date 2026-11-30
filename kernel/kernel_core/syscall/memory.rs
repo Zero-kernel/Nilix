@@ -1003,8 +1003,12 @@ pub(super) fn copy_user_cstring(ptr: *const u8) -> Result<Vec<u8>, SyscallError>
 /// V-2 fix: 使用 usercopy 容错拷贝机制读取指针数组，防止 TOCTOU 攻击。
 ///
 /// 用于 exec 的 argv 和 envp 参数
-pub(super) fn copy_user_str_array(
+/// N4: Copy a NULL-terminated userspace string pointer array while debiting a
+/// shared `total_bytes` budget (capped at `MAX_ARG_TOTAL` across `argv` + `envp`
+/// combined, including every NUL terminator).
+pub(super) fn copy_user_str_array_budgeted(
     list_ptr: *const *const u8,
+    total_bytes: &mut usize,
 ) -> Result<Vec<Vec<u8>>, SyscallError> {
     // NULL 指针表示空数组
     if list_ptr.is_null() {
@@ -1016,7 +1020,6 @@ pub(super) fn copy_user_str_array(
     // R160-2 FIX: Fallible allocation for argument list. The old infallible
     // push could panic under OOM with up to MAX_ARG_COUNT (256) entries.
     let mut items: Vec<Vec<u8>> = Vec::new();
-    let mut total = 0usize;
 
     for idx in 0..MAX_ARG_COUNT {
         let entry_addr = base.checked_add(idx * word).ok_or(SyscallError::EFAULT)?;
@@ -1031,10 +1034,14 @@ pub(super) fn copy_user_str_array(
         }
 
         let s = copy_user_cstring(entry)?;
-        total = total.checked_add(s.len() + 1).ok_or(SyscallError::E2BIG)?;
-        if total > MAX_ARG_TOTAL {
+        let next_total = total_bytes
+            .checked_add(s.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(SyscallError::E2BIG)?;
+        if next_total > MAX_ARG_TOTAL {
             return Err(SyscallError::E2BIG);
         }
+        *total_bytes = next_total;
 
         items.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
         items.push(s);
@@ -1068,10 +1075,14 @@ pub(super) const MAP_PRIVATE: i32 = 0x02;
 pub(super) const MAP_FIXED: i32 = 0x10;
 pub(super) const MAP_ANONYMOUS: i32 = 0x20;
 /// Linux ABI compatibility flags ignored by the kernel since Linux 2.0/2.6
-/// (glibc `ld.so` passes `MAP_DENYWRITE` when mapping shared libraries).
+/// (glibc `ld.so` passes `MAP_DENYWRITE` when mapping shared libraries;
+/// `posix_spawn`/`pthread_create` pass `MAP_STACK`; `MAP_NORESERVE` is ignored
+/// under `OvercommitPolicy::Never` matching Linux `vm.overcommit_memory=2`).
 pub(super) const MAP_DENYWRITE: i32 = 0x0800;
 pub(super) const MAP_EXECUTABLE: i32 = 0x1000;
+pub(super) const MAP_NORESERVE: i32 = 0x4000;
 pub(super) const MAP_POPULATE: i32 = 0x8000;
+pub(super) const MAP_STACK: i32 = 0x2_0000;
 pub(super) const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 pub(super) const MAP_SHARED_VALIDATE: i32 = 0x03;
 pub(super) const SUPPORTED_MMAP_FLAGS: i32 = MAP_PRIVATE | MAP_ANONYMOUS;
@@ -1224,7 +1235,14 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
     if exact && fixed {
         return Err(SyscallError::EOPNOTSUPP);
     }
-    match flags & !(MAP_FIXED_NOREPLACE | MAP_FIXED | MAP_POPULATE | MAP_DENYWRITE | MAP_EXECUTABLE)
+    match flags
+        & !(MAP_FIXED_NOREPLACE
+            | MAP_FIXED
+            | MAP_POPULATE
+            | MAP_DENYWRITE
+            | MAP_EXECUTABLE
+            | MAP_NORESERVE
+            | MAP_STACK)
     {
         SUPPORTED_MMAP_FLAGS => Ok(MmapShape {
             anonymous: true,
@@ -1404,6 +1422,22 @@ pub fn run_mmap_flags_self_test() {
             true,
             false,
         ),
+        (
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ),
     ] {
         assert_eq!(
             validate_mmap_flags(flags),
@@ -1425,7 +1459,7 @@ pub fn run_mmap_flags_self_test() {
         MAP_SHARED | MAP_FIXED | MAP_FIXED_NOREPLACE,
         MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
         MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE,
-        MAP_PRIVATE | MAP_ANONYMOUS | 0x4000,
+        MAP_PRIVATE | MAP_ANONYMOUS | 0x4_0000, // MAP_HUGETLB
         -1,
     ] {
         assert_eq!(

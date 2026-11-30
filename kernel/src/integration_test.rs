@@ -1249,7 +1249,13 @@ pub fn test_user_stack_builder() {
     klog_always!("    ✓ M0-7 builder floor == guard_top: no string/ptr can land in the unmapped low guard page");
     // M0-7: pin the loader's eager-map geometry (guard carved, +1 anti-guard removed).
     kernel_core::elf_loader::run_user_stack_guard_range_self_test();
-    klog_always!("    ✓ M0-7 stack guard geometry: 511 eager pages, top ends AT USER_STACK_TOP, one unmapped low guard page");
+    let usable_stack_pages = (kernel_core::elf_loader::USER_STACK_SIZE
+        - kernel_core::elf_loader::USER_STACK_GUARD_SIZE)
+        / 4096;
+    klog_always!(
+        "    ✓ M0-7 stack guard geometry: {} usable pages, top ends AT USER_STACK_TOP, one unmapped low guard page",
+        usable_stack_pages
+    );
     // M0-7 slice 2 (SLICE 1): the third-door mmap/brk stack-window exclusion — half-open
     // [base,end) intersection + the page-aligned brk ceiling, guard-INCLUSIVE, single-
     // sourced through user_stack_window(). Closes a hinted/MAP_FIXED mmap (or brk grow)

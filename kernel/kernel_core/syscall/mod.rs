@@ -10,9 +10,10 @@
 use crate::cgroup;
 use crate::fork::{cow_flag, cow_readonly_flag, PAGE_REF_COUNT};
 use crate::process::{
-    cleanup_unscheduled_process, cleanup_zombie, create_process, create_process_in_namespace,
-    current_has_cap_rights, current_net_ns_id, current_pid, get_process, terminate_self_and_halt,
-    try_get_process, wait_should_abort, FileDescriptor, ProcessArc, ProcessId, ProcessState,
+    cleanup_unscheduled_process, cleanup_zombie, create_process_for_clone,
+    create_process_in_namespace_for_clone, current_has_cap_rights, current_net_ns_id, current_pid,
+    get_process, terminate_self_and_halt, try_get_process, wait_should_abort, FileDescriptor,
+    ProcessArc, ProcessId, ProcessState,
 };
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -49,8 +50,8 @@ use trace::counters::{increment_counter, TraceCounter};
 extern crate compliance;
 extern crate livepatch;
 
-/// 最大参数数量（防止恶意用户传递过多参数）
-const MAX_ARG_COUNT: usize = 256;
+/// 最大参数数量（防止恶意用户传递过多参数，支持编译工具链长命令行）
+const MAX_ARG_COUNT: usize = 1024;
 
 mod abi;
 mod cgroups;
@@ -132,15 +133,15 @@ pub use helpers::{
     run_saved_frame_binding_self_test, run_transient_io_admission_self_test,
     set_syscall_frame_owner, test_is_mount_ns_callback_registered, wake_stdin_waiters,
     with_current_syscall_frame, with_current_syscall_frame_and_fpu, with_current_syscall_frame_mut,
-    AuthorizedCapGrant, AuthorizedCapReservation, DirEntry, FdCloseCallback, FdReadCallback,
-    FdWriteCallback, FileType, FutexCallback, GetFrameBindingCallback, GetSyscallFrameCallback,
-    GetSyscallFrameMutCallback, MountNsMaterializeCallback, MountNsMaterializeRollbackCallback,
-    PipeCreateCallback, PreparedVfsOpen, SetFrameBindingCallback, SetFrameOwnerCallback,
-    StagePendingTlsBasesCallback, SyscallFrame, VfsCreateCallback, VfsDirCopyout,
-    VfsExtendedCallbacks, VfsLseekCallback, VfsOpenCallback, VfsOpenWithResolveCallback,
-    VfsPreadCallback, VfsPwriteCallback, VfsReadFileCallback, VfsReaddirCallback,
-    VfsReadlinkCallback, VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs,
-    VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
+    AuthorizedCapGrant, AuthorizedCapReservation, DirEntry, ExecReadResult, FdCloseCallback,
+    FdReadCallback, FdWriteCallback, FileType, FutexCallback, GetFrameBindingCallback,
+    GetSyscallFrameCallback, GetSyscallFrameMutCallback, MountNsMaterializeCallback,
+    MountNsMaterializeRollbackCallback, PipeCreateCallback, PreparedVfsOpen,
+    SetFrameBindingCallback, SetFrameOwnerCallback, StagePendingTlsBasesCallback, SyscallFrame,
+    VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks, VfsLseekCallback, VfsOpenCallback,
+    VfsOpenWithResolveCallback, VfsPreadCallback, VfsPwriteCallback, VfsReadFileCallback,
+    VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat, VfsStatCallback,
+    VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
     VfsUtimeSpec,
 };
 pub(crate) use helpers::{stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES};

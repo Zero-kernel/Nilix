@@ -34,8 +34,8 @@ pub const USER_BASE: usize = 0x0040_0000;
 /// 划出，永不映射。
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_E000;
 
-/// 用户栈保留窗口大小（默认 2MB，含低端 1 页守护）
-pub const USER_STACK_SIZE: usize = 0x20_0000;
+/// 用户栈保留窗口大小（默认 8MB，含低端 1 页守护，对齐 Linux x86_64 默认 RLIMIT_STACK）
+pub const USER_STACK_SIZE: usize = 0x80_0000;
 
 /// M0-7 SLICE 5: Eager-mapped top region size (16 KB = 4 pages).
 ///
@@ -61,31 +61,30 @@ pub const USER_STACK_GUARD_SIZE: usize = 0x1000;
 /// 页大小
 const PAGE_SIZE: usize = 0x1000;
 
-/// N2.1: Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
+/// N2.1 / N4: Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
 ///
-/// Raised from 256 KiB to 16 MiB by backing images larger than
-/// `EXEC_IMAGE_HEAP_FAST_BYTES` with physical 4 KiB frames (`ExecImage::Paged`),
-/// keeping kernel heap usage bounded to ~32 KiB of frame descriptors for a full
-/// 16 MiB static binary (such as unmodified static BusyBox).
-pub const MAX_EXEC_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Raised to 64 MiB (supporting full compiler backends such as GCC `cc1` at ~41 MiB)
+/// by backing images larger than `EXEC_IMAGE_HEAP_FAST_BYTES` with physical 4 KiB
+/// frames (`ExecImage::Paged`), keeping kernel heap usage bounded to ~128 KiB of
+/// frame descriptors for a full 64 MiB binary.
+pub const MAX_EXEC_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Small-image threshold that stays on the kernel heap before spilling to
 /// physical 4 KiB frames (`ExecImage::Paged`). Fits easily inside the 2 MiB
 /// kernel heap alongside argv/envp/stack staging.
 pub const EXEC_IMAGE_HEAP_FAST_BYTES: usize = 64 * 1024;
 
-/// N2.1: Maximum pages per single ELF `PT_LOAD` segment.
+/// N2.1 / N4: Maximum pages per single ELF `PT_LOAD` segment.
 ///
-/// Raised from 256 pages (1 MiB) to 4096 pages (16 MiB). Rollback tracking now
-/// records one `MappedRange` per segment (O(segments), <= 528 bytes total)
-/// instead of a per-page `Vec<(Page, PhysFrame)>`, eliminating the heap pressure
-/// that originally forced the 1 MiB cap.
-pub const MAX_ELF_SEGMENT_PAGES: usize = 4096;
+/// Raised from 4096 pages (16 MiB) to 16384 pages (64 MiB) so large compiler
+/// `.text` segments (e.g. GCC `cc1` ~26.4 MiB) load cleanly while rollback
+/// tracking stays O(segments) (`<= 528` bytes total).
+pub const MAX_ELF_SEGMENT_PAGES: usize = 16384;
 
-/// N2.1: Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
-/// ELF binary (8192 pages = 32 MiB) so a crafted binary with `MAX_ELF_LOAD_SEGMENTS`
+/// N2.1 / N4: Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
+/// ELF binary (32768 pages = 128 MiB) so a crafted binary with `MAX_ELF_LOAD_SEGMENTS`
 /// max-sized segments cannot exhaust physical memory in a single exec.
-pub const MAX_ELF_TOTAL_PAGES: usize = 8192;
+pub const MAX_ELF_TOTAL_PAGES: usize = 32768;
 
 /// Maximum `PT_LOAD` segments permitted in one ELF binary.
 pub const MAX_ELF_LOAD_SEGMENTS: usize = 32;
@@ -829,7 +828,7 @@ impl ElfLoadResult {
 
 /// 为当前进程地址空间加载 ELF 映像
 pub fn load_elf(image: &[u8], cgroup_id: cgroup::CgroupId) -> Result<ElfLoadResult, ElfLoadError> {
-    load_elf_source_with_interp(image, None::<&[u8]>, cgroup_id)
+    load_elf_source_with_interp(image, None::<&[u8]>, cgroup_id, USER_STACK_EAGER_SIZE)
 }
 
 /// N2.1: Load an ELF64 executable from an [`ExecImage`] (either heap-backed or
@@ -838,7 +837,7 @@ pub fn load_elf_image(
     image: &ExecImage,
     cgroup_id: cgroup::CgroupId,
 ) -> Result<ElfLoadResult, ElfLoadError> {
-    load_elf_source_with_interp(image, None::<&ExecImage>, cgroup_id)
+    load_elf_source_with_interp(image, None::<&ExecImage>, cgroup_id, USER_STACK_EAGER_SIZE)
 }
 
 /// N3.3: Load an ELF64 executable (`ET_EXEC` or `ET_DYN` PIE) together with an
@@ -848,7 +847,19 @@ pub fn load_elf_image_with_interp(
     interp: Option<&ExecImage>,
     cgroup_id: cgroup::CgroupId,
 ) -> Result<ElfLoadResult, ElfLoadError> {
-    load_elf_source_with_interp(image, interp, cgroup_id)
+    load_elf_source_with_interp(image, interp, cgroup_id, USER_STACK_EAGER_SIZE)
+}
+
+/// N4: Load an ELF64 executable with optional `PT_INTERP` while sizing the
+/// initial eager stack mapping to cover at least `min_initial_stack_bytes`
+/// (floored at `USER_STACK_EAGER_SIZE`), so large `argv`/`envp` invocations fit.
+pub fn load_elf_image_with_interp_and_stack_bytes(
+    image: &ExecImage,
+    interp: Option<&ExecImage>,
+    cgroup_id: cgroup::CgroupId,
+    min_initial_stack_bytes: usize,
+) -> Result<ElfLoadResult, ElfLoadError> {
+    load_elf_source_with_interp(image, interp, cgroup_id, min_initial_stack_bytes)
 }
 
 fn compute_randomized_load_bias(e_type: u16, is_interp: bool) -> usize {
@@ -987,6 +998,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
     source: &S1,
     interp: Option<&S2>,
     cgroup_id: cgroup::CgroupId,
+    min_initial_stack_bytes: usize,
 ) -> Result<ElfLoadResult, ElfLoadError> {
     let mut all_mappings: Vec<MappedRange> = Vec::new();
     let mut charged_bytes: u64 = 0;
@@ -1049,7 +1061,12 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
 
     let effective_stack_top = security::randomized_user_stack_top(USER_STACK_TOP);
     let (stack_charged, stack_pt, stack_floor, stack_top_aligned, initial_rsp) =
-        match allocate_user_stack_tracked(effective_stack_top, &mut all_mappings, cgroup_id) {
+        match allocate_user_stack_tracked(
+            effective_stack_top,
+            min_initial_stack_bytes,
+            &mut all_mappings,
+            cgroup_id,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 rollback_all_mappings(&mut all_mappings, cgroup_id);
@@ -1628,25 +1645,49 @@ pub fn run_user_stack_guard_range_self_test() {
 /// 成功返回 Ok(charged_bytes)，失败时调用方负责使用 tracked 进行全局回滚。
 /// R125-1 FIX: Returns the number of bytes charged to the cgroup for the
 /// stack so the caller can accumulate the total for exec rollback.
-fn allocate_user_stack_tracked(
+/// N4: Compute `(eager_floor, eager_page_count, clamped_top, initial_rsp)` for
+/// `allocate_user_stack_tracked`, growing the initial eager mapping beyond
+/// `USER_STACK_EAGER_SIZE` (16 KiB) when `min_initial_bytes` (for large
+/// `argv`/`envp`/`auxv` up to `MAX_ARG_TOTAL`) requires additional pages.
+pub(crate) fn compute_eager_stack_window(
     effective_top: u64,
-    tracked: &mut Vec<MappedRange>,
-    cgroup_id: cgroup::CgroupId,
-) -> Result<(u64, Vec<PhysFrame<Size4KiB>>, u64, u64, u64), ElfLoadError> {
+    min_initial_bytes: usize,
+) -> Result<(usize, usize, usize, u64), ElfLoadError> {
     let (_, usable_base, _, _) = user_stack_layout();
+    let required_bytes = min_initial_bytes
+        .checked_add(PAGE_SIZE - 1)
+        .map(|n| n & !(PAGE_SIZE - 1))
+        .ok_or(ElfLoadError::OutOfMemory)?
+        .max(USER_STACK_EAGER_SIZE);
+    let max_usable = USER_STACK_TOP as usize - usable_base;
+    if required_bytes.saturating_add(16) > max_usable {
+        return Err(ElfLoadError::OutOfMemory);
+    }
 
-    // N3.4: Clamp the 16-byte-aligned randomized top inside the usable stack window,
-    // leaving at least USER_STACK_EAGER_SIZE + 16 bytes above the guard page.
-    let min_top = (usable_base + USER_STACK_EAGER_SIZE + 16) as u64;
+    // N3.4 + N4: Clamp the 16-byte-aligned randomized top inside the usable
+    // stack window, leaving at least `required_bytes + 16` above the guard page.
+    let min_top = (usable_base + required_bytes + 16) as u64;
     let clamped_top = (effective_top & !0xFu64).clamp(min_top, USER_STACK_TOP);
     let top_page_end = ((clamped_top as usize).saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1))
         .min(USER_STACK_TOP as usize);
     let top_page_start = (clamped_top as usize) & !(PAGE_SIZE - 1);
     let eager_floor = top_page_start
-        .saturating_sub(USER_STACK_EAGER_SIZE)
+        .saturating_sub(required_bytes)
         .max(usable_base);
     let eager_page_count = (top_page_end - eager_floor) / PAGE_SIZE;
     let initial_rsp = clamped_top - 16;
+    Ok((eager_floor, eager_page_count, top_page_end, initial_rsp))
+}
+
+fn allocate_user_stack_tracked(
+    effective_top: u64,
+    min_initial_bytes: usize,
+    tracked: &mut Vec<MappedRange>,
+    cgroup_id: cgroup::CgroupId,
+) -> Result<(u64, Vec<PhysFrame<Size4KiB>>, u64, u64, u64), ElfLoadError> {
+    let (_, usable_base, _, _) = user_stack_layout();
+    let (eager_floor, eager_page_count, top_page_end, initial_rsp) =
+        compute_eager_stack_window(effective_top, min_initial_bytes)?;
 
     if tracked.try_reserve(1).is_err() {
         return Err(ElfLoadError::OutOfMemory);
@@ -1839,7 +1880,7 @@ mod tests {
 
     #[test]
     fn n2_1_exec_image_append_read_and_e2big_limits() {
-        assert_eq!(MAX_EXEC_IMAGE_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_EXEC_IMAGE_BYTES, 64 * 1024 * 1024);
         assert!(MAX_EXEC_IMAGE_BYTES > 256 * 1024);
 
         let mut img = ExecImage::new();
@@ -1880,26 +1921,26 @@ mod tests {
 
     #[test]
     fn n2_1_elf_segment_and_total_page_budgets() {
-        assert_eq!(MAX_ELF_SEGMENT_PAGES, 4096);
-        assert_eq!(MAX_ELF_TOTAL_PAGES, 8192);
+        assert_eq!(MAX_ELF_SEGMENT_PAGES, 16384);
+        assert_eq!(MAX_ELF_TOTAL_PAGES, 32768);
 
-        // 2 MiB (512 pages) and 16 MiB (4096 pages) segments are now accepted.
+        // 2 MiB (512 pages) and 64 MiB (16384 pages) segments are now accepted.
         assert_eq!(check_segment_page_budget(512, 0).unwrap(), 512);
         assert_eq!(
             check_segment_page_budget(MAX_ELF_SEGMENT_PAGES, 0).unwrap(),
             MAX_ELF_SEGMENT_PAGES
         );
-        // Two 16 MiB segments fit within the 32 MiB aggregate cap.
+        // Two 64 MiB segments fit within the 128 MiB aggregate cap.
         assert_eq!(
             check_segment_page_budget(MAX_ELF_SEGMENT_PAGES, MAX_ELF_SEGMENT_PAGES).unwrap(),
             MAX_ELF_TOTAL_PAGES
         );
-        // Single segment > 16 MiB is rejected.
+        // Single segment > 64 MiB is rejected.
         assert!(matches!(
             check_segment_page_budget(MAX_ELF_SEGMENT_PAGES + 1, 0),
             Err(ElfLoadError::SegmentOutOfRange)
         ));
-        // Aggregate > 32 MiB is rejected.
+        // Aggregate > 128 MiB is rejected.
         assert!(matches!(
             check_segment_page_budget(1, MAX_ELF_TOTAL_PAGES),
             Err(ElfLoadError::SegmentOutOfRange)

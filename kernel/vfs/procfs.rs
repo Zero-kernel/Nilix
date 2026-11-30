@@ -701,16 +701,16 @@ impl Inode for ProcThreadSelfSymlink {
 // /proc/[pid]/ Directory
 // ============================================================================
 
-/// Entries of /proc/[pid]/. `task` is last so the older entries keep their
-/// offsets.
-const PID_DIR_ENTRIES: [&str; 8] = [
-    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "task",
+/// Entries of /proc/[pid]/. New entries are appended so older entries keep
+/// their offsets.
+const PID_DIR_ENTRIES: [&str; 9] = [
+    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "task", "exe",
 ];
 
 /// Entries of /proc/[pid]/task/[tid]/: the per-pid entries without `task`,
 /// as on Linux.
-const TASK_TID_DIR_ENTRIES: [&str; 7] = [
-    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd",
+const TASK_TID_DIR_ENTRIES: [&str; 8] = [
+    "status", "cmdline", "stat", "maps", "uid_map", "gid_map", "fd", "exe",
 ];
 
 /// One fixed entry of a per-pid or per-task directory.
@@ -724,6 +724,8 @@ fn pid_dir_readdir(
     };
     let file_type = if matches!(name, "fd" | "task") {
         FileType::Directory
+    } else if name == "exe" {
+        FileType::Symlink
     } else {
         FileType::Regular
     };
@@ -798,6 +800,11 @@ impl ProcPidDirInode {
                 _heap_charge: Some(charge),
             })?),
             "task" => Ok(try_new_procfs_arc(|charge| ProcPidTaskDirInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "exe" => Ok(try_new_procfs_arc(|charge| ProcPidExeInode {
                 fs_id: self.fs_id,
                 identity: self.identity.clone(),
                 _heap_charge: Some(charge),
@@ -1107,6 +1114,316 @@ impl Inode for ProcPidStatusInode {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let content = generate_status(&self.identity, &process)?;
         read_from_content(&content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ============================================================================
+// /proc/[pid]/exe (symlink to process executable)
+// ============================================================================
+
+pub(crate) struct ProcPidExeInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    _heap_charge: Option<HeapCharge>,
+}
+
+/// Linux `CAP_SYS_PTRACE` capability bit (19).
+const CAP_SYS_PTRACE_BIT: u64 = 1u64 << 19;
+
+fn is_same_or_ancestor_user_ns(
+    candidate: &Arc<kernel_core::UserNamespace>,
+    target: &Arc<kernel_core::UserNamespace>,
+) -> bool {
+    let mut cursor = Some(Arc::clone(target));
+    while let Some(ns) = cursor {
+        if Arc::ptr_eq(&ns, candidate) {
+            return true;
+        }
+        cursor = ns.parent();
+    }
+    false
+}
+
+impl ProcPidExeInode {
+    /// N4: Enforce Linux `PTRACE_MODE_READ_FSCREDS` + `lsm::hook_ptrace(..., READ)`
+    /// atomically bound to the exact `(exe_path, credentials)` snapshot observed
+    /// under the target PCB lock.
+    fn authorize_proc_exe_read(&self) -> Result<Arc<kernel_core::process::ExePathEntry>, FsError> {
+        let target_bound =
+            validate_proc_identity_binding(&self.identity).ok_or(FsError::PermDenied)?;
+        let caller_pid = process::current_pid().ok_or(FsError::PermDenied)?;
+        let caller_arc = {
+            let table = PROCESS_TABLE.lock();
+            table
+                .get(caller_pid)
+                .and_then(|slot| slot.as_ref())
+                .cloned()
+                .ok_or(FsError::PermDenied)?
+        };
+
+        // Snapshot caller identity first (never nest two PCB locks).
+        let (
+            caller_group,
+            caller_user_ns,
+            caller_fsuid,
+            caller_fsgid,
+            caller_cap_effective,
+            tracer_ctx,
+        ) =
+            {
+                let caller = caller_arc.lock();
+                let creds = caller.try_credentials_read().ok_or(FsError::Again)?;
+                let user_ns = Arc::clone(&caller.user_ns);
+                let fsuid = user_ns.map_uid_from_ns(creds.fsuid);
+                let fsgid = user_ns.map_gid_from_ns(creds.fsgid);
+                let h_uid = user_ns.map_uid_from_ns(creds.uid);
+                let h_gid = user_ns.map_gid_from_ns(creds.gid);
+                let h_euid = user_ns.map_uid_from_ns(creds.euid);
+                let h_egid = user_ns.map_gid_from_ns(creds.egid);
+                let ctx =
+                    match (h_uid, h_gid, h_euid, h_egid) {
+                        (Some(uid), Some(gid), Some(euid), Some(egid)) => Some(
+                            lsm::ProcessCtx::new(caller.pid, caller.tgid, uid, gid, euid, egid),
+                        ),
+                        _ => None,
+                    };
+                (
+                    Arc::clone(&caller.thread_group),
+                    user_ns,
+                    fsuid,
+                    fsgid,
+                    creds.cap_effective,
+                    ctx,
+                )
+            };
+
+        // Atomically bind `exe_path`, dumpability, and target credentials under
+        // one target PCB lock. While `exec_in_progress` is set, foreign readers
+        // fail closed with `Again` so they can never observe a newly-published
+        // set-ID executable paired with its pre-exec credentials.
+        let (exe_entry, foreign_check) = {
+            let target = target_bound.lock();
+            if target.generation != self.identity.generation || !proc_task_visible(&target) {
+                return Err(FsError::PermDenied);
+            }
+            let entry = target.exe_path.clone();
+            if Arc::ptr_eq(&target.thread_group, &caller_group) {
+                (entry, None)
+            } else {
+                if target.exec_in_progress {
+                    return Err(FsError::Again);
+                }
+                let creds = target.try_credentials_read().ok_or(FsError::Again)?;
+                let (target_dumpable, mm_user_ns) = {
+                    let mm = target.mm.lock();
+                    (mm.dumpable, Arc::clone(&mm.user_ns))
+                };
+                let user_ns = Arc::clone(&target.user_ns);
+                let t_uid = user_ns.map_uid_from_ns(creds.uid);
+                let t_euid = user_ns.map_uid_from_ns(creds.euid);
+                let t_suid = user_ns.map_uid_from_ns(creds.suid);
+                let t_gid = user_ns.map_gid_from_ns(creds.gid);
+                let t_egid = user_ns.map_gid_from_ns(creds.egid);
+                let t_sgid = user_ns.map_gid_from_ns(creds.sgid);
+                let target_ctx =
+                    match (t_uid, t_gid, t_euid, t_egid) {
+                        (Some(uid), Some(gid), Some(euid), Some(egid)) => Some(
+                            lsm::ProcessCtx::new(target.pid, target.tgid, uid, gid, euid, egid),
+                        ),
+                        _ => None,
+                    };
+                (
+                    entry,
+                    Some((
+                        user_ns,
+                        target_dumpable,
+                        mm_user_ns,
+                        creds.cap_permitted,
+                        t_uid,
+                        t_euid,
+                        t_suid,
+                        t_gid,
+                        t_egid,
+                        t_sgid,
+                        target_ctx,
+                    )),
+                )
+            }
+        };
+
+        if let Some((
+            target_user_ns,
+            target_dumpable,
+            mm_user_ns,
+            target_cap_permitted,
+            t_uid,
+            t_euid,
+            t_suid,
+            t_gid,
+            t_egid,
+            t_sgid,
+            target_ctx,
+        )) = foreign_check
+        {
+            let caller_has_ptrace_cap = (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0;
+            let cap_ok = caller_has_ptrace_cap
+                && is_same_or_ancestor_user_ns(&caller_user_ns, &target_user_ns);
+            // A CLONE_VM child may move into a new user namespace while its
+            // nondumpable image still belongs to an ancestor. Authority over
+            // the task's credentials does not grant authority over that image.
+            if !target_dumpable
+                && !(caller_has_ptrace_cap
+                    && is_same_or_ancestor_user_ns(&caller_user_ns, &mm_user_ns))
+            {
+                return Err(FsError::PermDenied);
+            }
+            // Linux `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`:
+            // - Nondumpable images independently require authority in mm.user_ns.
+            // - Same-ID non-privileged reads require caller effective caps to cover
+            //   target permitted caps within the same user namespace.
+            let ids_and_caps_match = target_dumpable
+                && Arc::ptr_eq(&caller_user_ns, &target_user_ns)
+                && (target_cap_permitted & !caller_cap_effective) == 0
+                && match (
+                    caller_fsuid,
+                    caller_fsgid,
+                    t_uid,
+                    t_euid,
+                    t_suid,
+                    t_gid,
+                    t_egid,
+                    t_sgid,
+                ) {
+                    (
+                        Some(cu),
+                        Some(cg),
+                        Some(tu),
+                        Some(teu),
+                        Some(tsu),
+                        Some(tg),
+                        Some(teg),
+                        Some(tsg),
+                    ) => cu == tu && cu == teu && cu == tsu && cg == tg && cg == teg && cg == tsg,
+                    _ => false,
+                };
+            if !ids_and_caps_match && !cap_ok {
+                return Err(FsError::PermDenied);
+            }
+            let tracer_ctx = tracer_ctx.ok_or(FsError::PermDenied)?;
+            let target_ctx = target_ctx.ok_or(FsError::PermDenied)?;
+            lsm::hook_ptrace(&tracer_ctx, &target_ctx, lsm::ptrace_op::READ)
+                .map_err(|_| FsError::PermDenied)?;
+        }
+
+        exe_entry.ok_or(FsError::NotFound)
+    }
+
+    /// N4: Resolve `/proc/[pid]/exe` as a magiclink directly to the pinned
+    /// executed file handle so rename/replacement/unlink never redirect opens
+    /// and re-exec through `/proc/self/exe` preserves the original identity.
+    pub(crate) fn resolve_handle(
+        &self,
+    ) -> Result<(Arc<crate::path::ExecFileHandle>, String), FsError> {
+        let entry = self.authorize_proc_exe_read()?;
+        let handle_any = entry.file_handle().ok_or(FsError::NotFound)?;
+        let handle = Arc::clone(handle_any)
+            .as_any_arc()
+            .downcast::<crate::path::ExecFileHandle>()
+            .map_err(|_| FsError::NotFound)?;
+        let mut fallback = String::new();
+        let raw = entry.as_str();
+        if !raw.is_empty() {
+            fallback
+                .try_reserve_exact(raw.len())
+                .map_err(|_| FsError::NoMem)?;
+            fallback.push_str(raw);
+        }
+        Ok((handle, fallback))
+    }
+
+    fn render_link_target(&self) -> Result<String, FsError> {
+        let entry = self.authorize_proc_exe_read()?;
+        if let Some(handle_any) = entry.file_handle() {
+            if let Some(handle) = handle_any
+                .as_any()
+                .downcast_ref::<crate::path::ExecFileHandle>()
+            {
+                return crate::manager::VFS.render_exec_handle_path(handle, entry.as_str());
+            }
+        }
+        let path = entry.as_str();
+        if path.is_empty() {
+            return Err(FsError::NotFound);
+        }
+        let mut out = String::new();
+        out.try_reserve_exact(path.len())
+            .map_err(|_| FsError::NoMem)?;
+        out.push_str(path);
+        Ok(out)
+    }
+}
+
+impl Inode for ProcPidExeInode {
+    fn ino(&self) -> u64 {
+        // Distinct band above uid_map (60000) and gid_map (70000).
+        80000 + self.identity.display_pid as u64
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        // Linux `/proc/[pid]/exe` reports `st_size == 0` for `lstat(2)`;
+        // computing the dynamic rendered target here would acquire
+        // `topology::read()` while metadata operations may already hold
+        // `topology::write()`.
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::new(FileType::Symlink, 0o777),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        _flags: OpenFlags,
+        _prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        Err(FsError::Invalid)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let rendered = self.render_link_target()?;
+        read_from_content(&rendered, offset, buf)
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        true
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -2730,6 +3047,9 @@ fn list_pids() -> Result<AdmittedVec<u32>, FsError> {
 /// task still being created is hidden too, as Linux attaches a new task's ids
 /// only when it is complete.
 fn proc_task_visible(task: &kernel_core::process::Process) -> bool {
+    if task.procfs_unpublished {
+        return false;
+    }
     match task.state {
         ProcessState::Provisioning | ProcessState::Terminated => false,
         ProcessState::Zombie => {
@@ -3512,6 +3832,8 @@ mod id_map_tests {
 
     #[test]
     fn r188_id_map_write_is_single_bounded_record() {
+        // The PCB fixture changes CoreProcess charges observed by VFS lifetime tests.
+        let _serial = TEST_LOCK.lock();
         let (inode, _process) = fixture();
         assert_eq!(inode.write_at(1, b"0 1000 1\n"), Err(FsError::Invalid));
         assert_eq!(inode.write_at(0, &[]), Err(FsError::Invalid));

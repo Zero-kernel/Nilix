@@ -239,11 +239,14 @@ pub(crate) fn sys_fork_with_parent(
     }
 
     // Initialize unpublished child placement fields before scheduler admission
-    // (preserving canonical READY_QUEUE -> PCB order).
+    // (preserving canonical READY_QUEUE -> PCB order). Share parent's immutable
+    // `/proc/[pid]/exe` Arc with zero heap allocation on fork.
+    let parent_exe = parent_process.lock().exe_path.clone();
     {
         let mut child = child_process.lock();
         child.allowed_cpus = child_allowed_cpus;
         child.cpuset_id = child_cpuset_id;
+        child.exe_path = parent_exe;
     }
 
     // R180-19 / review-fix: reserve before taking the parent PCB lock.
@@ -1093,6 +1096,8 @@ fn fork_prepare_child_state(
             // POSIX mlock(2): memory locks are not inherited across fork().
             locked_vm_bytes: 0,
             mlockall_flags: 0,
+            dumpable: parent_mm.dumpable,
+            user_ns: Arc::clone(&parent_mm.user_ns),
             elf_charged_bytes: parent_mm.elf_charged_bytes,
             // J2-9 FIX: inherit the page-table-frame kmem charge. The child
             // builds its OWN page tables (so the value, like elf, is a copy of
