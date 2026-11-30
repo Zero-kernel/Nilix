@@ -612,10 +612,34 @@ fn fd_close_callback(
 
     // R155-3 FIX: Extract the FileDescriptor under lock, then drop OUTSIDE
     // to avoid lock inversion (Process → socket waiters → Process).
-    let removed = {
+    let epoll_active = kernel_core::epoll::has_active_instances();
+    let (removed, detach_info) = {
         let mut proc = process.lock();
-        proc.remove_fd(fd).ok_or(SyscallError::EBADF)?
+        let removed = proc.remove_fd(fd).ok_or(SyscallError::EBADF)?;
+        let detach = if epoll_active {
+            let tgid = proc.tgid;
+            let arm = removed.poll_arm();
+            if let Some(wk) = arm.wait_key() {
+                let write_end = arm.is_write_end();
+                // Keep epoll watch alive if another dup'd FD in this process
+                // still references the exact same (WaitKey, write_end) open
+                // file description (isolating pipe read vs write ends).
+                if !proc.has_fd_with_wait_key(wk, write_end) {
+                    Some((tgid, wk, write_end))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (removed, detach)
     };
+    if let Some((tgid, wk, write_end)) = detach_info {
+        kernel_core::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
+    }
     drop(removed);
 
     Ok(())

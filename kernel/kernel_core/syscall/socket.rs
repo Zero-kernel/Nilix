@@ -542,6 +542,10 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         x86_64::instructions::interrupts::without_interrupts(|| {
             SOCKET_WAITERS.lock().wake_one(queue_addr);
         });
+        let sid = queue.socket_id();
+        if sid != 0 {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid));
+        }
     }
 
     fn wake_all(&self, queue: &net::WaitQueue) {
@@ -549,6 +553,10 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         x86_64::instructions::interrupts::without_interrupts(|| {
             SOCKET_WAITERS.lock().wake_all(queue_addr);
         });
+        let sid = queue.socket_id();
+        if sid != 0 {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid));
+        }
     }
 
     fn get_ticks(&self) -> u64 {

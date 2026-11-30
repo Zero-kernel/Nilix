@@ -164,6 +164,7 @@ N3.4 userspace ASLR (stack/PIE/PT_INTERP/vDSO/mmap) and vDSO (clock_gettime/gett
 N3.5 XSAVE/XSAVEOPT state, AT_HWCAP, and signal fpstate sanitization
 N3.6 voluntary kernel preemption (cond_resched) and bounded-chunk MM loops
 N4.1 AF_UNIX (stream/dgram/seqpacket, pathname & abstract), socketpair, SO_PEERCRED, and SCM_RIGHTS
+N4.2 unified wait-key, epoll* (LT/ET/ONESHOT/RDHUP/EXCLUSIVE/nested), and event-driven poll/select
 LEGS
 
 # 3. No leg reported a failure, and the suite ran to completion.

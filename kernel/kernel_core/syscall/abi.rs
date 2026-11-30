@@ -442,6 +442,19 @@ const _: [(); 0] = [(); core::mem::offset_of!(UCred, pid)];
 const _: [(); 4] = [(); core::mem::offset_of!(UCred, uid)];
 const _: [(); 8] = [(); core::mem::offset_of!(UCred, gid)];
 
+/// struct epoll_event (Linux x86_64 ABI, 12 bytes packed, N4.2 `epoll*`)
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EpollEvent {
+    pub(super) events: u32,
+    pub(super) data: u64,
+}
+
+const _: [(); 12] = [(); core::mem::size_of::<EpollEvent>()];
+const _: [(); 1] = [(); core::mem::align_of::<EpollEvent>()];
+const _: [(); 0] = [(); core::mem::offset_of!(EpollEvent, events)];
+const _: [(); 4] = [(); core::mem::offset_of!(EpollEvent, data)];
+
 /// AF_UNSPEC / AF_UNIX / AF_INET constants (Linux x86_64 ABI)
 pub(super) const AF_UNSPEC: u32 = 0;
 pub(super) const AF_UNIX: u32 = 1;
@@ -651,6 +664,9 @@ impl Drop for SocketFile {
         if let Some(sock) = net::socket_table().get(self.socket_id) {
             if sock.decrement_refcount() == 0 {
                 net::socket_table().close(self.socket_id);
+                crate::epoll::detach_watches_for_wait_key(crate::wait_key::WaitKey::InetSocket(
+                    self.socket_id,
+                ));
             }
         }
     }
@@ -795,6 +811,147 @@ impl Drop for UnixSocketFile {
         if let Some(sock) = crate::unix_socket::get_unix_socket(self.unix_id) {
             if sock.decrement_refcount() == 0 {
                 crate::unix_socket::close_unix_socket(self.unix_id);
+            }
+        }
+    }
+}
+
+/// N4.2: `epoll(7)` file descriptor wrapper for `fd_table`.
+///
+/// 16 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
+pub(crate) struct EpollFile {
+    cap_id: core::sync::atomic::AtomicU64,
+    pub(super) epoll_id: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<EpollFile>() == 16);
+
+impl Clone for EpollFile {
+    fn clone(&self) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(
+                self.cap_id.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            epoll_id: self.epoll_id,
+        }
+    }
+}
+
+impl EpollFile {
+    pub(super) fn new(cap_id: cap::CapId, epoll_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            epoll_id,
+        }
+    }
+
+    pub(super) fn new_detached(epoll_id: u64) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
+            epoll_id,
+        }
+    }
+
+    #[inline]
+    pub(super) fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl crate::process::FileOps for EpollFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        Ok(2) // O_RDWR
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let _ = crate::process::mutable_file_status_bits(flags)?;
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
+            ep.increment_refcount();
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
+            ep.increment_refcount();
+        }
+        Ok(prepared.finalize(EpollFile::new_detached(self.epoll_id)))
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        let raw = self.cap_id.load(core::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        let _ = self.cap_id.compare_exchange(
+            0,
+            id.raw(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "EpollFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        crate::poll::PollArm::Epoll {
+            cap_id: self.cap_id_val(),
+            epoll_id: self.epoll_id,
+        }
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.epoll_id,
+            nlink: 1,
+            mode: 0o0600,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+}
+
+impl Drop for EpollFile {
+    fn drop(&mut self) {
+        if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
+            if ep.decrement_refcount() == 0 {
+                crate::epoll::close_epoll_instance(self.epoll_id);
             }
         }
     }

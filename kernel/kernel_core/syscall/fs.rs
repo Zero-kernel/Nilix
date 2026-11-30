@@ -2574,7 +2574,8 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
 
     // R155-3 FIX: Extract old fd under lock, drop OUTSIDE to prevent
     // lock inversion (Process → SocketFile::drop → waiters → Process).
-    let old_fd_entry = {
+    let epoll_active = crate::epoll::has_active_instances();
+    let (old_fd_entry, detach_info) = {
         let mut proc = proc_arc.lock();
         if newfd >= proc.effective_fd_limit() {
             return Err(SyscallError::EBADF);
@@ -2603,8 +2604,21 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
         if let Some(cid) = proc.get_fd(newfd).and_then(|d| d.cap_id()) {
             proc.capability_increment_refcount(cid);
         }
-        displaced
+        let detach = if epoll_active {
+            displaced.as_ref().and_then(|d| {
+                let arm = d.poll_arm();
+                let wk = arm.wait_key()?;
+                let write_end = arm.is_write_end();
+                (!proc.has_fd_with_wait_key(wk, write_end)).then_some((proc.tgid, wk, write_end))
+            })
+        } else {
+            None
+        };
+        (displaced, detach)
     };
+    if let Some((tgid, wk, write_end)) = detach_info {
+        crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
+    }
     drop(old_fd_entry);
 
     Ok(newfd as usize)
@@ -2638,7 +2652,8 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
 
     // R155-3 FIX: Extract old fd under lock, drop OUTSIDE to prevent
     // lock inversion (Process → SocketFile::drop → waiters → Process).
-    let old_fd_entry = {
+    let epoll_active = crate::epoll::has_active_instances();
+    let (old_fd_entry, detach_info) = {
         let mut proc = proc_arc.lock();
         if newfd >= proc.effective_fd_limit() {
             return Err(SyscallError::EBADF);
@@ -2668,8 +2683,21 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
             proc.capability_increment_refcount(cid);
         }
 
-        removed
+        let detach = if epoll_active {
+            removed.as_ref().and_then(|d| {
+                let arm = d.poll_arm();
+                let wk = arm.wait_key()?;
+                let write_end = arm.is_write_end();
+                (!proc.has_fd_with_wait_key(wk, write_end)).then_some((proc.tgid, wk, write_end))
+            })
+        } else {
+            None
+        };
+        (removed, detach)
     };
+    if let Some((tgid, wk, write_end)) = detach_info {
+        crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
+    }
     drop(old_fd_entry);
 
     Ok(newfd as usize)

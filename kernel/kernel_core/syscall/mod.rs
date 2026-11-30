@@ -55,6 +55,7 @@ const MAX_ARG_COUNT: usize = 1024;
 
 mod abi;
 mod cgroups;
+mod epoll;
 mod exec;
 mod fs;
 mod futex;
@@ -74,6 +75,8 @@ mod unix_sock;
 use abi::*;
 #[allow(unused_imports)]
 use cgroups::*;
+#[allow(unused_imports)]
+use epoll::*;
 #[allow(unused_imports)]
 use exec::*;
 #[allow(unused_imports)]
@@ -1113,6 +1116,19 @@ pub fn syscall_dispatcher(
                 arg5,
             ),
             Sc::Ppoll => sys_ppoll(arg0, arg1, arg2 as *mut u8, arg3, arg4),
+            // N4.2: epoll* (Linux x86_64 ABI)
+            Sc::EpollCreate => sys_epoll_create(arg0 as i32),
+            Sc::EpollCreate1 => sys_epoll_create1(arg0 as u32),
+            Sc::EpollCtl => sys_epoll_ctl(arg0 as i32, arg1 as i32, arg2 as i32, arg3 as *const u8),
+            Sc::EpollWait => sys_epoll_wait(arg0 as i32, arg1 as *mut u8, arg2 as i32, arg3 as i32),
+            Sc::EpollPwait => sys_epoll_pwait(
+                arg0 as i32,
+                arg1 as *mut u8,
+                arg2 as i32,
+                arg3 as i32,
+                arg4 as *const u64,
+                arg5 as usize,
+            ),
 
             // Memory management
             Sc::Mremap => sys_mremap(

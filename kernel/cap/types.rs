@@ -424,6 +424,9 @@ pub enum CapObject {
     /// IPv4/IPv6 `CapObject::Socket` so IDs can never alias across domains).
     UnixSocket(Socket),
 
+    /// N4.2: epoll instance identity (plain data, NO Arc).
+    Epoll(u64),
+
     /// Anonymous pipe end (U.S2-SLICE-3: plain data, NO Arc — see [`Pipe`]).
     Pipe(Pipe),
 
@@ -465,6 +468,7 @@ impl CapObject {
             self,
             CapObject::Socket(_)
                 | CapObject::UnixSocket(_)
+                | CapObject::Epoll(_)
                 | CapObject::Pipe(_)
                 | CapObject::RegularFile(_)
         )
@@ -480,6 +484,7 @@ impl fmt::Debug for CapObject {
             CapObject::UnixSocket(s) => {
                 write!(f, "UnixSocket(id={}, ns={})", s.socket_id, s.net_ns_id)
             }
+            CapObject::Epoll(id) => write!(f, "Epoll(id={})", id),
             CapObject::Pipe(p) => write!(f, "Pipe(id={}, {:?})", p.pipe_id, p.end_type),
             CapObject::RegularFile(rf) => {
                 write!(f, "RegularFile(ino={}, fs={})", rf.inode_id, rf.fs_id)

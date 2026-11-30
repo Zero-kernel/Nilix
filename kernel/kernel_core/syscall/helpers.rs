@@ -224,6 +224,7 @@ pub(super) fn stdin_finish_wait() -> bool {
 /// wake (which requires PROCESS_TABLE + Process locks) is performed by
 /// `drain_deferred_stdin_wakes()` in process context.
 pub fn wake_stdin_waiters() {
+    crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
     STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
 }
 
@@ -245,6 +246,12 @@ pub fn drain_deferred_stdin_wakes() {
         || !STDIN_WAKE_PENDING.swap(false, AtomicOrdering::AcqRel)
     {
         return;
+    }
+
+    // N4.2: Notify event-driven poll/select and epoll watchers of ConsoleStdin
+    // using non-blocking try_lock semantics (re-arm flag if contended).
+    if !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin) {
+        STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
     }
 
     // R173: Use try_lock instead of blocking lock to avoid IRQ deadlock
@@ -320,6 +327,18 @@ pub fn run_fileops_cap_id_self_test() {
     assert_eq!(udetached.cap_id(), None);
     udetached.set_cap_id(ucid);
     assert_eq!(udetached.cap_id(), Some(ucid));
+
+    // (4) N4.2: EpollFile MUST override cap_id() and clear it on detached clone.
+    let ecid = cap::CapId::from_parts(9, 44);
+    let epfile = EpollFile::new(ecid, u64::MAX);
+    let edesc: &dyn FileOps = &epfile;
+    assert_eq!(edesc.cap_id(), Some(ecid));
+    let edetached = edesc
+        .try_clone_detached_for_transfer()
+        .expect("self-test epoll detached clone");
+    assert_eq!(edetached.cap_id(), None);
+    edetached.set_cap_id(ecid);
+    assert_eq!(edetached.cap_id(), Some(ecid));
     assert!(
         cloned.cap_id() == Some(cid),
         "U.S3-A2/A3: a dup/fork copy must reference the SAME CapId; the \

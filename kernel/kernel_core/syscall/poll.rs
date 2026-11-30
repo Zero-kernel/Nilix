@@ -35,6 +35,7 @@ pub(super) enum FdKind {
     Dyn {
         probe: crate::poll::OwnedPollProbe,
         write_end: bool,
+        wait_key: Option<crate::wait_key::WaitKey>,
     },
     /// A live socket fd (cap validated, ns snapshotted under the Process lock).
     Socket {
@@ -46,6 +47,10 @@ pub(super) enum FdKind {
         unix_id: u64,
         caller_ns_id: cap::NamespaceId,
     },
+    /// N4.2: A live epoll fd (cap validated under the Process lock).
+    Epoll {
+        epoll_id: u64,
+    },
     /// A socket fd whose capability no longer validates → report IN|ERR|HUP.
     SocketStale,
     /// Linux DEFAULT_POLLMASK (regular files, ns fds, unknown): always ready.
@@ -54,6 +59,22 @@ pub(super) enum FdKind {
     Nval,
     /// fd < 0 → skipped (revents 0, never counted).
     Skip,
+}
+
+impl FdKind {
+    #[inline]
+    fn wait_key(&self) -> Option<crate::wait_key::WaitKey> {
+        use crate::wait_key::WaitKey;
+        match self {
+            Self::ConsoleDevice { readable: true, .. } | Self::Stdin => Some(WaitKey::ConsoleStdin),
+            Self::ConsoleDevice { .. } | Self::ConsoleOut => Some(WaitKey::ConsoleOut),
+            Self::Dyn { wait_key, .. } => *wait_key,
+            Self::Socket { socket_id, .. } => Some(WaitKey::InetSocket(*socket_id)),
+            Self::UnixSocket { unix_id, .. } => Some(WaitKey::UnixSocket(*unix_id)),
+            Self::Epoll { epoll_id } => Some(WaitKey::Epoll(*epoll_id)),
+            Self::SocketStale | Self::AlwaysReady | Self::Nval | Self::Skip => None,
+        }
+    }
 }
 
 /// One polled fd + its resolved readiness for the current scan tick.
@@ -86,7 +107,15 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
                 FdKind::ConsoleDevice { readable, writable }
             }
             crate::poll::PollArm::AlwaysReady => FdKind::AlwaysReady,
-            crate::poll::PollArm::Dyn { probe, write_end } => FdKind::Dyn { probe, write_end },
+            crate::poll::PollArm::Dyn {
+                probe,
+                write_end,
+                wait_key,
+            } => FdKind::Dyn {
+                probe,
+                write_end,
+                wait_key,
+            },
             crate::poll::PollArm::Socket { cap_id, socket_id } => {
                 // Validate the capability references this socket AND snapshot the
                 // caller's net-ns id, all under this ONE Process lock — the probe
@@ -119,6 +148,13 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
                     Err(_) => FdKind::SocketStale,
                 }
             }
+            crate::poll::PollArm::Epoll { cap_id, epoll_id } => match p.capability_lookup(cap_id) {
+                Ok(entry) => match entry.object {
+                    cap::CapObject::Epoll(id) if id == epoll_id => FdKind::Epoll { epoll_id },
+                    _ => FdKind::SocketStale,
+                },
+                Err(_) => FdKind::SocketStale,
+            },
         },
     }
 }
@@ -183,7 +219,9 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
             }
         }
         FdKind::ConsoleOut => POLLOUT | POLLWRNORM,
-        FdKind::Dyn { probe, write_end } => {
+        FdKind::Dyn {
+            probe, write_end, ..
+        } => {
             let st = if *write_end {
                 probe.poll_status_write()
             } else {
@@ -219,6 +257,10 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
                 }
             }
         },
+        FdKind::Epoll { epoll_id } => match crate::epoll::get_epoll_instance(*epoll_id) {
+            None => POLLIN | POLLERR | POLLHUP,
+            Some(ep) => status_to_bits(&ep.poll_readiness()),
+        },
         FdKind::SocketStale => POLLIN | POLLERR | POLLHUP,
         FdKind::AlwaysReady => POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM,
         FdKind::Nval => POLLNVAL,
@@ -241,11 +283,37 @@ pub(super) fn poll_scan(pid: ProcessId, entries: &mut [PollEntry]) -> Result<usi
     Ok(n)
 }
 
-/// The shared wait loop: scan, and if nothing is ready and the timeout has not
-/// expired, drain deferred work + `hlt` to the next tick and re-scan. Linux
-/// ordering: the EINTR gate fires BEFORE timeout expiry (a signal wins over a
-/// just-expired timeout). `select_mode` maps a POLLNVAL (bad fd) to a whole-call
-/// EBADF.
+/// Collect up to `POLL_SLOT_MAX_KEYS + 1` unique wait-keys from the current
+/// classified `entries` without heap allocation.
+fn collect_poll_wait_keys(
+    entries: &[PollEntry],
+    out: &mut [crate::wait_key::WaitKey; crate::wait_key::POLL_SLOT_MAX_KEYS + 1],
+) -> usize {
+    let mut n = 0usize;
+    for e in entries {
+        if let Some(k) = e.kind.wait_key() {
+            if !out[..n].contains(&k) {
+                out[n] = k;
+                n += 1;
+                if n == out.len() {
+                    break;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// N4.2 Event-driven shared wait loop for `poll`/`ppoll`/`select`/`pselect6`.
+///
+/// Subscribes a fixed `.bss` [`crate::wait_key::PollWaitGuard`] to all watched
+/// `WaitKey`s BEFORE scanning readiness so any pipe, `AF_INET`, `AF_UNIX`,
+/// nested `epoll`, or console stdin transition wakes the task immediately via
+/// `wait_key::notify_wait_key` (sub-ms latency, zero 1ms tick polling).
+/// Preserves exact Linux ordering: EINTR gate fires BEFORE timeout expiry;
+/// `select_mode` maps `POLLNVAL` to whole-call `EBADF`. Falls back safely to
+/// bounded tick-wait only if all 64 `.bss` poll-wait slots are simultaneously
+/// occupied.
 pub(super) fn poll_wait_loop(
     pid: ProcessId,
     entries: &mut [PollEntry],
@@ -253,7 +321,52 @@ pub(super) fn poll_wait_loop(
     select_mode: bool,
 ) -> Result<usize, SyscallError> {
     let start = crate::time::get_ticks();
+
+    // Fast path for non-blocking poll (timeout == 0): skip waiter registration.
+    if timeout_ms == Some(0) {
+        let n = poll_scan(pid, entries)?;
+        if select_mode
+            && entries
+                .iter()
+                .any(|e| e.revents & crate::poll::POLLNVAL != 0)
+        {
+            return Err(SyscallError::EBADF);
+        }
+        return Ok(n);
+    }
+
+    // Initial snapshot + scan before registering a blocking wait slot so
+    // already-ready FDs return immediately with zero hub contention.
+    let n0 = poll_scan(pid, entries)?;
+    if select_mode
+        && entries
+            .iter()
+            .any(|e| e.revents & crate::poll::POLLNVAL != 0)
+    {
+        return Err(SyscallError::EBADF);
+    }
+    if n0 > 0 {
+        return Ok(n0);
+    }
+    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+        return Err(SyscallError::EINTR);
+    }
+
+    let mut keys = [crate::wait_key::WaitKey::ConsoleOut; crate::wait_key::POLL_SLOT_MAX_KEYS + 1];
+    let key_len = collect_poll_wait_keys(entries, &mut keys);
+    let wait_guard = if key_len > 0 {
+        crate::wait_key::PollWaitGuard::try_acquire(&keys[..key_len])
+    } else {
+        None
+    };
+
     loop {
+        if let Some(ref guard) = wait_guard {
+            // Drain stale wakeups BEFORE scanning so any event arriving during
+            // or after poll_scan leaves a pending wake token for wait_with_timeout.
+            guard.prepare_scan();
+        }
+
         let n = poll_scan(pid, entries)?;
         if select_mode
             && entries
@@ -266,29 +379,73 @@ pub(super) fn poll_wait_loop(
             return Ok(n);
         }
         // EINTR gate BEFORE the expiry check (Linux order): honor a pending kill
-        // or a deliverable handler signal each tick — the handler delivers at the
+        // or a deliverable handler signal — the handler delivers at the
         // syscall-return tail (ppoll/pselect6 leave the temp mask live for it).
         if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
             return Err(SyscallError::EINTR);
         }
-        match timeout_ms {
+        let remaining_ns: Option<u64> = match timeout_ms {
             Some(0) => return Ok(0),
-            Some(t) if crate::time::get_ticks().saturating_sub(start) >= t => return Ok(0),
-            _ => {}
+            Some(t) => {
+                let elapsed = crate::time::get_ticks().saturating_sub(start);
+                if elapsed >= t {
+                    return Ok(0);
+                }
+                Some((t - elapsed).saturating_mul(1_000_000))
+            }
+            None => None,
+        };
+
+        // Keep watched keys fresh if a sibling thread replaced an FD in fd_table.
+        if let Some(ref guard) = wait_guard {
+            let updated_len = collect_poll_wait_keys(entries, &mut keys);
+            if updated_len > 0 {
+                guard.update_keys(&keys[..updated_len]);
+            }
         }
-        // FULL blocking deferred-work drain (re-acquires sock.tcp/tcp_conns via
-        // run_tcp_timers_blocking) + hlt. ZERO kernel locks may be held here
-        // (R169-5); poll_scan returns all its guards before this point. Wake source
-        // = the periodic 1kHz tick (PIT on the BSP, per-AP periodic LAPIC) — any
-        // move to tickless/one-shot timers must first give poll/nanosleep a real
-        // wake source, exactly like sys_nanosleep.
+
+        // Drain deferred work (TCP timers, deferred stdin wakes) before blocking.
         crate::reschedule_if_needed();
-        debug_assert!(
-            x86_64::instructions::interrupts::are_enabled(),
-            "poll wait loop must hlt with IRQs enabled"
-        );
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+
+        if let Some(ref guard) = wait_guard {
+            match guard.wait_with_timeout(remaining_ns) {
+                net::WaitOutcome::Woken | net::WaitOutcome::Closed => continue,
+                net::WaitOutcome::TimedOut => {
+                    // Re-scan once on timeout in case readiness flipped at expiry.
+                    let nf = poll_scan(pid, entries)?;
+                    if select_mode
+                        && entries
+                            .iter()
+                            .any(|e| e.revents & crate::poll::POLLNVAL != 0)
+                    {
+                        return Err(SyscallError::EBADF);
+                    }
+                    if nf > 0 {
+                        return Ok(nf);
+                    }
+                    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                        return Err(SyscallError::EINTR);
+                    }
+                    if let Some(t) = timeout_ms {
+                        if crate::time::get_ticks().saturating_sub(start) >= t {
+                            return Ok(0);
+                        }
+                    }
+                    continue;
+                }
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        } else {
+            // Empty fd set (sleep-via-poll/select) or all 64 `.bss` slots busy:
+            // safe bounded tick-wait fallback.
+            debug_assert!(
+                x86_64::instructions::interrupts::are_enabled(),
+                "poll wait loop must hlt with IRQs enabled"
+            );
+            unsafe {
+                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
         }
     }
 }

@@ -1,0 +1,430 @@
+//! Syscall family module: `epoll*` (N4.2).
+//!
+//! Implements Linux x86_64:
+//! - `epoll_create(213)`
+//! - `epoll_create1(291)`
+//! - `epoll_ctl(233)`
+//! - `epoll_wait(232)`
+//! - `epoll_pwait(281)`
+//!
+//! Preserves Nilix's exact `RF180-37` FD/capability preflight publication,
+//! capability + LSM enforcement, `TIF_RESTORE_SIGMASK` signal-mask semantics,
+//! and strict usercopy-outside-locks discipline.
+
+use super::*;
+use crate::epoll::{
+    self, EpollInstance, EpollTarget, ReadyEpollEvent, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL,
+    EPOLL_CTL_MOD, EPOLL_MAX_RETURN_EVENTS,
+};
+use crate::wait_key::WaitKey;
+use alloc::sync::Arc;
+use mm::HeapClass;
+
+const EPOLL_EVENT_WIRE_SIZE: usize = core::mem::size_of::<EpollEvent>(); // 12
+
+/// Resolve and capability-verify an `EpollInstance` from `epfd`.
+fn resolve_epoll_fd(epfd: i32) -> Result<Arc<EpollInstance>, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let epoll_id = {
+        let proc = process.lock();
+        let fd_obj = proc.get_fd(epfd).ok_or(SyscallError::EBADF)?;
+        let Some(ep_file) = fd_obj.as_any().downcast_ref::<EpollFile>() else {
+            return Err(SyscallError::EINVAL);
+        };
+        let cap_id = ep_file.cap_id_val();
+        let entry = proc
+            .capability_lookup(cap_id)
+            .map_err(cap_error_to_syscall)?;
+        match entry.object {
+            cap::CapObject::Epoll(id) if id == ep_file.epoll_id => id,
+            _ => return Err(SyscallError::EBADF),
+        }
+    };
+    epoll::get_epoll_instance(epoll_id).ok_or(SyscallError::EBADF)
+}
+
+/// Classify a watched target `fd` under ONE `Process` lock, returning
+/// `(owner_tgid, WaitKey, EpollTarget)`. Rejects regular files/directories
+/// (`PollArm::AlwaysReady`) with `EPERM` per Linux `epoll_ctl(2)`.
+fn classify_epoll_target(
+    process: &ProcessArc,
+    target_fd: i32,
+) -> Result<(ProcessId, WaitKey, EpollTarget), SyscallError> {
+    let proc = process.lock();
+    let owner_tgid = proc.tgid;
+    let fd_obj = proc.get_fd(target_fd).ok_or(SyscallError::EBADF)?;
+
+    if let Some(console) = fd_obj
+        .as_any()
+        .downcast_ref::<crate::process::ConsoleFile>()
+        .copied()
+    {
+        let key = if console.readable {
+            WaitKey::ConsoleStdin
+        } else {
+            WaitKey::ConsoleOut
+        };
+        return Ok((
+            owner_tgid,
+            key,
+            EpollTarget::Console {
+                readable: console.readable,
+                writable: !console.readable,
+            },
+        ));
+    }
+
+    match fd_obj.poll_arm() {
+        crate::poll::PollArm::AlwaysReady => Err(SyscallError::EPERM),
+        crate::poll::PollArm::Console { readable, writable } => {
+            let key = if readable {
+                WaitKey::ConsoleStdin
+            } else {
+                WaitKey::ConsoleOut
+            };
+            Ok((owner_tgid, key, EpollTarget::Console { readable, writable }))
+        }
+        crate::poll::PollArm::Dyn {
+            probe,
+            write_end,
+            wait_key,
+        } => {
+            let key = wait_key.ok_or(SyscallError::EPERM)?;
+            Ok((owner_tgid, key, EpollTarget::Dyn { probe, write_end }))
+        }
+        crate::poll::PollArm::Socket { cap_id, socket_id } => {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::Socket(ref h) if h.socket_id == socket_id => Ok((
+                    owner_tgid,
+                    WaitKey::InetSocket(socket_id),
+                    EpollTarget::InetSocket {
+                        socket_id,
+                        caller_ns_id: proc.net_ns.id(),
+                    },
+                )),
+                _ => Err(SyscallError::EBADF),
+            }
+        }
+        crate::poll::PollArm::UnixSocket { cap_id, unix_id } => {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => Ok((
+                    owner_tgid,
+                    WaitKey::UnixSocket(unix_id),
+                    EpollTarget::UnixSocket {
+                        unix_id,
+                        caller_ns_id: proc.net_ns.id(),
+                    },
+                )),
+                _ => Err(SyscallError::EBADF),
+            }
+        }
+        crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match entry.object {
+                cap::CapObject::Epoll(id) if id == epoll_id => Ok((
+                    owner_tgid,
+                    WaitKey::Epoll(epoll_id),
+                    EpollTarget::Epoll { epoll_id },
+                )),
+                _ => Err(SyscallError::EBADF),
+            }
+        }
+    }
+}
+
+/// Read one 12-byte packed `struct epoll_event` from userspace without
+/// unaligned struct references (`lint-repr-c-copy` clean).
+fn read_epoll_event_from_user(ptr: *const u8) -> Result<(u32, u64), SyscallError> {
+    if ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    validate_user_ptr(ptr, EPOLL_EVENT_WIRE_SIZE)?;
+    let mut raw = [0u8; EPOLL_EVENT_WIRE_SIZE];
+    copy_from_user(&mut raw, ptr)?;
+    let events = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let data = u64::from_ne_bytes([
+        raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+    ]);
+    Ok((events, data))
+}
+
+/// Write `ready` events into userspace `struct epoll_event[ready.len()]`
+/// (12 bytes per packed entry, zero unaligned struct references).
+fn write_epoll_events_to_user(
+    user_events: *mut u8,
+    ready: &[ReadyEpollEvent],
+) -> Result<(), SyscallError> {
+    if ready.is_empty() {
+        return Ok(());
+    }
+    let total_bytes = ready
+        .len()
+        .checked_mul(EPOLL_EVENT_WIRE_SIZE)
+        .ok_or(SyscallError::EINVAL)?;
+    validate_user_ptr_mut(user_events, total_bytes)?;
+    let mut wire = try_admitted_zeroed_buffer(HeapClass::BlockingIo, total_bytes)?;
+    for (i, ev) in ready.iter().enumerate() {
+        let off = i * EPOLL_EVENT_WIRE_SIZE;
+        wire[off..off + 4].copy_from_slice(&ev.events.to_ne_bytes());
+        wire[off + 4..off + 12].copy_from_slice(&ev.data.to_ne_bytes());
+    }
+    copy_to_user(user_events, wire.as_slice())
+}
+
+// ============================================================================
+// Syscall Handlers
+// ============================================================================
+
+/// Linux `epoll_create(2)` (syscall 213).
+pub(super) fn sys_epoll_create(size: i32) -> SyscallResult {
+    if size <= 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    sys_epoll_create1(0)
+}
+
+/// Linux `epoll_create1(2)` (syscall 291).
+pub(super) fn sys_epoll_create1(flags: u32) -> SyscallResult {
+    if (flags & !EPOLL_CLOEXEC) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let cloexec = (flags & EPOLL_CLOEXEC) != 0;
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let (cap_authority, credentials) = {
+        let proc = process.lock();
+        (proc.capability_table_authority(), proc.shared_credentials())
+    };
+
+    // RF180-37: preflight FileDescriptor, FD slot, and LSM-gated capability
+    // BEFORE allocating the kernel EpollInstance.
+    let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let fd_reservation = FdPublicationReservation::try_new(process.clone(), cloexec)?;
+    let authorization = credentials.begin_authorization();
+    let capability = {
+        let proc = process.lock();
+        prepare_cap_allocation_authorized(&proc, &cap_authority, authorization)?
+    };
+
+    let ep = epoll::create_epoll_instance()?;
+
+    let cap_id = capability.cap_id();
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::Epoll(ep.id),
+        cap::CapRights::READ | cap::CapRights::WRITE,
+        cap::CapFlags::empty(),
+    );
+    let grant = capability.install(cap_entry);
+    let desc = descriptor.finalize(EpollFile::new(cap_id, ep.id));
+    let fd = match fd_reservation.install(desc) {
+        Ok(fd) => fd,
+        Err(_) => panic!("RF180-37: prepared epoll FD publication invariant failed"),
+    };
+    let audited = grant.audit();
+    debug_assert_eq!(cap_id, audited);
+    Ok(fd as usize)
+}
+
+/// Linux `epoll_ctl(2)` (syscall 233).
+pub(super) fn sys_epoll_ctl(
+    epfd: i32,
+    op: i32,
+    target_fd: i32,
+    event_ptr: *const u8,
+) -> SyscallResult {
+    let ep = resolve_epoll_fd(epfd)?;
+    if epfd == target_fd {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    match op {
+        EPOLL_CTL_ADD => {
+            let (events, data) = read_epoll_event_from_user(event_ptr)?;
+            let (owner_tgid, wait_key, target) = classify_epoll_target(&process, target_fd)?;
+            epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data)?;
+            Ok(0)
+        }
+        EPOLL_CTL_MOD => {
+            let (events, data) = read_epoll_event_from_user(event_ptr)?;
+            let (_owner_tgid, wait_key, target) = classify_epoll_target(&process, target_fd)?;
+            let write_end = target.is_write_end();
+            drop(target);
+            epoll::epoll_ctl_mod(&ep, target_fd, wait_key, write_end, events, data)?;
+            Ok(0)
+        }
+        EPOLL_CTL_DEL => {
+            let (_owner_tgid, wait_key, target) = classify_epoll_target(&process, target_fd)?;
+            let write_end = target.is_write_end();
+            drop(target);
+            epoll::epoll_ctl_del(&ep, target_fd, wait_key, write_end)?;
+            Ok(0)
+        }
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+/// Shared event-driven wait core for `epoll_wait` and `epoll_pwait`.
+fn epoll_wait_core(
+    pid: ProcessId,
+    ep: &Arc<EpollInstance>,
+    events_ptr: *mut u8,
+    maxevents: i32,
+    timeout_ms: i32,
+) -> SyscallResult {
+    if maxevents <= 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if events_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let cap = (maxevents as usize).min(EPOLL_MAX_RETURN_EVENTS);
+    let total_bytes = cap
+        .checked_mul(EPOLL_EVENT_WIRE_SIZE)
+        .ok_or(SyscallError::EINVAL)?;
+    validate_user_ptr_mut(events_ptr, total_bytes)?;
+
+    let mut ready_buf = try_admitted_vec::<ReadyEpollEvent>(HeapClass::BlockingIo, cap)?;
+    ready_buf.resize(cap, ReadyEpollEvent::default());
+
+    let deadline_ticks: Option<u64> = if timeout_ms < 0 {
+        None
+    } else if timeout_ms == 0 {
+        Some(0)
+    } else {
+        Some(crate::time::get_ticks().saturating_add(timeout_ms as u64))
+    };
+
+    loop {
+        // Clear dirty hint BEFORE scanning so any concurrent notification
+        // arriving during or after collect_ready_events triggers immediate
+        // wakeup in wait_for_events (Dekker-paired with notify_epoll_instance).
+        ep.prepare_scan();
+        let count =
+            ep.collect_ready_events_with_commit(cap, ready_buf.as_mut_slice(), |ready| {
+                write_epoll_events_to_user(events_ptr, ready)
+            })?;
+        if count > 0 {
+            return Ok(count);
+        }
+
+        // EINTR gate BEFORE timeout expiry (Linux order).
+        if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+            return Err(SyscallError::EINTR);
+        }
+
+        let wait_ns: Option<u64> = match deadline_ticks {
+            Some(0) => return Ok(0),
+            Some(dl) => {
+                let now = crate::time::get_ticks();
+                if now >= dl {
+                    return Ok(0);
+                }
+                Some((dl - now).saturating_mul(1_000_000))
+            }
+            None => None,
+        };
+
+        // Drain deferred work (TCP timers, deferred stdin wakes) before blocking.
+        crate::reschedule_if_needed();
+
+        match ep.wait_for_events(wait_ns) {
+            net::WaitOutcome::Woken => continue,
+            net::WaitOutcome::TimedOut => {
+                // Re-check once after timeout in case an event arrived right at expiry.
+                let final_count =
+                    ep.collect_ready_events_with_commit(cap, ready_buf.as_mut_slice(), |ready| {
+                        write_epoll_events_to_user(events_ptr, ready)
+                    })?;
+                return Ok(final_count);
+            }
+            net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+            net::WaitOutcome::Closed => return Err(SyscallError::EBADF),
+            net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+        }
+    }
+}
+
+/// Linux `epoll_wait(2)` (syscall 232).
+pub(super) fn sys_epoll_wait(
+    epfd: i32,
+    events: *mut u8,
+    maxevents: i32,
+    timeout: i32,
+) -> SyscallResult {
+    let ep = resolve_epoll_fd(epfd)?;
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    epoll_wait_core(pid, &ep, events, maxevents, timeout)
+}
+
+/// Linux `epoll_pwait(2)` (syscall 281).
+pub(super) fn sys_epoll_pwait(
+    epfd: i32,
+    events: *mut u8,
+    maxevents: i32,
+    timeout: i32,
+    sigmask_ptr: *const u64,
+    sigsetsize: usize,
+) -> SyscallResult {
+    let ep = resolve_epoll_fd(epfd)?;
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+
+    let new_mask = if !sigmask_ptr.is_null() {
+        if sigsetsize != 8 {
+            return Err(SyscallError::EINVAL);
+        }
+        validate_user_ptr(sigmask_ptr as *const u8, 8)?;
+        let mut bytes = [0u8; 8];
+        copy_from_user(&mut bytes, sigmask_ptr as *const u8)?;
+        let raw = u64::from_ne_bytes(bytes);
+        // SIGKILL (9) and SIGSTOP (19) can never be masked.
+        Some(raw & !((1u64 << 8) | (1u64 << 18)))
+    } else {
+        None
+    };
+
+    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let old_mask = new_mask.map(|mask| {
+        let (old, retarget) = {
+            let mut p = proc_arc.lock();
+            let old = p.blocked;
+            p.blocked = mask;
+            let retarget = p
+                .recalc_shared_signals(true)
+                .then(|| Arc::clone(&p.thread_group));
+            (old, retarget)
+        };
+        if let Some(group) = retarget {
+            crate::process::retarget_shared_signals(pid, &group);
+        }
+        old
+    });
+
+    let res = epoll_wait_core(pid, &ep, events, maxevents, timeout);
+
+    if let Some(old) = old_mask {
+        let mut p = proc_arc.lock();
+        if matches!(res, Err(SyscallError::EINTR))
+            && crate::signal::has_deliverable_signal_locked(&p)
+        {
+            p.poll_restore_blocked = Some(old);
+        } else {
+            p.blocked = old;
+        }
+    }
+
+    res
+}

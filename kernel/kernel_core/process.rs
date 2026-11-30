@@ -5310,6 +5310,24 @@ impl Process {
         self.files.lock().remove_fd(fd, &self.cap_table)
     }
 
+    /// N4.2: True if any currently open FD in this process references the same
+    /// `(wait_key, write_end)` open file description.
+    pub fn has_fd_with_wait_key(
+        &self,
+        wait_key: crate::wait_key::WaitKey,
+        write_end: bool,
+    ) -> bool {
+        let files = self.files.lock();
+        let found = files.fd_table.iter().any(|(&fd, desc)| {
+            if files.fd_is_reserved(fd) {
+                return false;
+            }
+            let arm = desc.poll_arm();
+            arm.wait_key() == Some(wait_key) && arm.is_write_end() == write_end
+        });
+        found
+    }
+
     /// U.S3-B: decrement the CapEntry refcount carried by `desc` (if any) and
     /// revoke the capability at refcount→0 (last fd reference gone).
     ///
