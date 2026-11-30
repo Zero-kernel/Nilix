@@ -1876,9 +1876,10 @@ const DEFAULT_OUR_IP: Ipv4Addr = Ipv4Addr([10, 0, 2, 15]);
 /// Default gateway IP in QEMU user-mode networking.
 const DEFAULT_GATEWAY_IP: Ipv4Addr = Ipv4Addr([10, 0, 2, 2]);
 
-/// Default gateway MAC (QEMU's virtual router).
-/// This is the standard MAC QEMU assigns to its SLIRP gateway.
-const DEFAULT_GATEWAY_MAC: EthAddr = EthAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+/// Default gateway MAC (QEMU's SLIRP virtual router for 10.0.2.2).
+/// libslirp assigns `52:55:<gateway_ip>` = `52:55:0a:00:02:02` to 10.0.2.2
+/// (distinct from the default guest NIC MAC `52:54:00:12:34:56`).
+const DEFAULT_GATEWAY_MAC: EthAddr = EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
 
 /// D3 NETNS-CONFIG: default subnet prefix length for the root namespace's
 /// addressing (QEMU SLIRP provisions 10.0.2.0/24).

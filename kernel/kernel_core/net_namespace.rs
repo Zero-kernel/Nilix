@@ -1174,6 +1174,49 @@ impl Drop for NetNamespace {
     }
 }
 
+pub use net::FirewallControlError;
+
+/// N4.6: Verify caller has network-administration privilege (`CAP_NET_ADMIN` / host root)
+/// and return the caller's network namespace ID.
+fn require_current_netns_firewall_admin() -> Result<u64, net::FirewallControlError> {
+    let ns_id =
+        crate::process::current_net_ns_id().ok_or(net::FirewallControlError::PermissionDenied)?;
+    if !crate::current_is_host_root()
+        && !crate::process::current_has_cap_rights(cap::CapRights::ADMIN)
+    {
+        return Err(net::FirewallControlError::PermissionDenied);
+    }
+    Ok(ns_id.raw())
+}
+
+/// N4.6: Check whether the current process may administer its network namespace firewall.
+pub fn current_can_admin_netns_firewall() -> bool {
+    require_current_netns_firewall_admin().is_ok()
+}
+
+/// N4.6: Format the current network namespace's firewall rules for `/proc/net/firewall`.
+///
+/// Strictly scoped to the caller's network namespace and gated by host root or
+/// `CapRights::ADMIN` so unprivileged processes cannot inspect host/container policy.
+pub fn format_current_netns_firewall() -> Result<alloc::string::String, net::FirewallControlError> {
+    let ns_id = require_current_netns_firewall_admin()?;
+    let table =
+        net::try_firewall_table_for_ns(ns_id).ok_or(net::FirewallControlError::OutOfMemory)?;
+    table.format_rules()
+}
+
+/// N4.6: Apply a single control-plane command to the current network namespace's
+/// firewall table (via `/proc/net/firewall`).
+///
+/// Strictly scoped to the caller's network namespace and gated by host root or
+/// `CapRights::ADMIN`. Preserves R94-12 default-deny and `INVALID -> DROP`.
+pub fn apply_current_netns_firewall_cmd(cmd: &str) -> Result<(), net::FirewallControlError> {
+    let ns_id = require_current_netns_firewall_admin()?;
+    let table =
+        net::try_firewall_table_for_ns(ns_id).ok_or(net::FirewallControlError::OutOfMemory)?;
+    table.apply_control_command(cmd)
+}
+
 // ============================================================================
 // Network Namespace File Descriptor (for sys_setns)
 // ============================================================================

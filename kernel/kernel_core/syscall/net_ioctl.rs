@@ -321,6 +321,12 @@ fn current_net_namespace() -> Result<Arc<NetNamespace>, SyscallError> {
 /// Returns `None` if `fd` is not an INET socket so `sys_ioctl` continues normal
 /// TTY/device ioctl dispatch.
 pub(super) fn try_socket_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<SyscallResult> {
+    // Only intercept socket interface-config / routing SIOC* commands; generic
+    // fd ioctls (FIONBIO, FIOASYNC, FIOCLEX, FIONCLEX, ...) fall through to sys_ioctl.
+    if !is_socket_net_ioctl(cmd) {
+        return None;
+    }
+
     // Only intercept if fd is a valid INET/INET6 socket in the caller's namespace.
     let (cap_id, socket_id, _nonblock) = match socket_handle_from_fd(fd) {
         Ok(triple) => triple,
@@ -329,10 +335,6 @@ pub(super) fn try_socket_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<SyscallRes
     };
     if let Err(e) = resolve_socket(cap_id, socket_id) {
         return Some(Err(e));
-    }
-
-    if !is_socket_net_ioctl(cmd) {
-        return Some(Err(SyscallError::ENOTTY));
     }
 
     Some(handle_net_ioctl(cmd, arg))

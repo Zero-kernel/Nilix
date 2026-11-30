@@ -133,10 +133,17 @@ impl ProcFs {
             "waitstat",
             "schedstat",
             "mounts",
+            "net",
         ] {
             let inode = fs
                 .lookup(&root, name)
                 .expect("RF180-40 admitted procfs inode publication");
+            if name == "net" {
+                let fw = fs
+                    .lookup(&inode, "firewall")
+                    .expect("RF180-40 admitted /proc/net/firewall inode publication");
+                drop(fw);
+            }
             drop(inode);
             assert_eq!(
                 mm::heap_class_snapshot(HeapClass::Procfs),
@@ -232,6 +239,13 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcNetDirInode>() {
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: self.root.clone(),
+                name: crate::types::try_dirent_name("net")?,
+                attached: true,
+            }));
+        }
         Err(FsError::NotDir)
     }
     fn fs_id(&self) -> u64 {
@@ -283,6 +297,11 @@ impl FileSystem for ProcFs {
         // Traverse /proc/thread-self/<...> like /proc/self above.
         if let Some(link) = parent.as_any().downcast_ref::<ProcThreadSelfSymlink>() {
             return task_entry_lookup(self.fs_id, &link.identity, name);
+        }
+
+        // N4.6: Resolve entries under /proc/net
+        if let Some(net_dir) = parent.as_any().downcast_ref::<ProcNetDirInode>() {
+            return net_dir.lookup_child(name);
         }
 
         Err(FsError::NotFound)
@@ -363,6 +382,10 @@ impl ProcRootInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "net" => Ok(try_new_procfs_arc(|charge| ProcNetDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => {
                 // Try to parse as PID
                 if let Ok(ns_pid) = name.parse::<u32>() {
@@ -436,12 +459,15 @@ impl Inode for ProcRootInode {
             "schedstat",
             "thread-self",
             "mounts",
+            "net",
         ];
 
         if offset < static_entries.len() {
             let name = static_entries[offset];
             let file_type = if matches!(name, "self" | "thread-self") {
                 FileType::Symlink
+            } else if name == "net" {
+                FileType::Directory
             } else {
                 FileType::Regular
             };
@@ -2462,6 +2488,205 @@ impl Inode for ProcMountsInode {
     }
 }
 
+// ============================================================================
+// /proc/net and /proc/net/firewall (N4.6)
+// ============================================================================
+
+/// Maximum single-write command length accepted by `/proc/net/firewall`.
+const MAX_FIREWALL_CMD_BYTES: usize = 256;
+
+/// N4.6: `/proc/net` directory inode (inode 11).
+struct ProcNetDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcNetDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "firewall" => Ok(try_new_procfs_arc(|charge| ProcNetFirewallInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcNetDirInode {
+    fn ino(&self) -> u64 {
+        11
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 11,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if offset == 0 {
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("firewall")?,
+                    ino: 12,
+                    file_type: FileType::Regular,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// N4.6: `/proc/net/firewall` per-namespace firewall control plane (inode 12).
+///
+/// Strictly scoped to the calling process's network namespace and gated by
+/// host root or `CapRights::ADMIN` (`CAP_NET_ADMIN`). Default-deny (R94-12)
+/// and `INVALID -> DROP` remain intact unless explicitly opened by admin.
+struct ProcNetFirewallInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+fn map_firewall_ctrl_err(err: kernel_core::net_namespace::FirewallControlError) -> FsError {
+    use kernel_core::net_namespace::FirewallControlError;
+    match err {
+        FirewallControlError::PermissionDenied => FsError::PermDenied,
+        FirewallControlError::InvalidCommand => FsError::Invalid,
+        FirewallControlError::TooManyRules => FsError::NoSpace,
+        FirewallControlError::OutOfMemory => FsError::NoMem,
+    }
+}
+
+impl Inode for ProcNetFirewallInode {
+    fn ino(&self) -> u64 {
+        12
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 12,
+            mode: FileMode::regular(0o600),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if !kernel_core::net_namespace::current_can_admin_netns_firewall() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = kernel_core::net_namespace::format_current_netns_firewall()
+            .map_err(map_firewall_ctrl_err)?;
+        read_from_content(&content, offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        // musl stdio line-buffered writev() splits `cmd` + `"\n"` across two
+        // sequential write() calls. Allow a trailing 1-2 byte ASCII-whitespace
+        // flush at non-zero offset after verifying admin privilege, while still
+        // rejecting any multi-write command composition.
+        if offset != 0 {
+            if !data.is_empty() && data.len() <= 2 && data.iter().all(|b| b.is_ascii_whitespace()) {
+                if !kernel_core::net_namespace::current_can_admin_netns_firewall() {
+                    return Err(FsError::PermDenied);
+                }
+                return Ok(data.len());
+            }
+            return Err(FsError::Invalid);
+        }
+        if data.is_empty() || data.len() > MAX_FIREWALL_CMD_BYTES {
+            return Err(FsError::Invalid);
+        }
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
+        kernel_core::net_namespace::apply_current_netns_firewall_cmd(text)
+            .map_err(map_firewall_ctrl_err)?;
+        Ok(data.len())
+    }
+
+    fn truncate(&self, size: u64) -> Result<(), FsError> {
+        // Allow O_TRUNC (e.g., `echo ... > /proc/net/firewall`) as a verified admin no-op.
+        if size != 0 {
+            return Err(FsError::Invalid);
+        }
+        if !kernel_core::net_namespace::current_can_admin_netns_firewall() {
+            return Err(FsError::PermDenied);
+        }
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// One line per online CPU (`cpuN switches=S migrations_in=M`), then the RCU
 /// callback backlog, the W-3 wait over-wake count and the #92 idle self-arm
 /// count. Every value is read lock-free.
@@ -4338,5 +4563,72 @@ mod thread_listing_tests {
 
         let _ = vfs.umount_in_namespace(&ns, "/proc");
         let _ = vfs.umount_in_namespace(&ns, "/dev");
+    }
+
+    #[test]
+    fn proc_net_firewall_lookup_and_permission_gate() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let fs = ProcFs::try_new().expect("procfs fixture");
+        let root = fs.root_inode();
+
+        // /proc root lists "net" as directory inode #11.
+        let mut found_net = false;
+        let mut off = 0usize;
+        while let Some((next, entry)) = root.readdir(off).expect("proc root readdir") {
+            if entry.name == "net" {
+                assert_eq!(entry.ino, 11);
+                assert_eq!(entry.file_type, FileType::Directory);
+                found_net = true;
+            }
+            off = next;
+        }
+        assert!(found_net, "/proc readdir must include net");
+
+        let net_dir = fs.lookup(&root, "net").expect("/proc/net lookup");
+        let net_st = net_dir.stat().expect("/proc/net stat");
+        assert!(net_st.mode.is_dir());
+        assert_eq!(net_st.ino, 11);
+
+        let parent = fs
+            .directory_parent(&net_dir)
+            .expect("/proc/net directory_parent")
+            .expect("/proc/net has parent");
+        assert_eq!(parent.inode.ino(), 1);
+        assert_eq!(parent.name, "net");
+
+        // /proc/net lists "firewall" as regular 0o600 inode #12.
+        let (next, entry) = net_dir
+            .readdir(0)
+            .expect("/proc/net readdir")
+            .expect("firewall entry");
+        assert_eq!(next, 1);
+        assert_eq!(entry.name, "firewall");
+        assert_eq!(entry.ino, 12);
+        assert_eq!(entry.file_type, FileType::Regular);
+        assert!(net_dir.readdir(1).expect("/proc/net readdir eof").is_none());
+
+        let fw = fs
+            .lookup(&net_dir, "firewall")
+            .expect("/proc/net/firewall lookup");
+        let fw_st = fw.stat().expect("/proc/net/firewall stat");
+        assert!(fw_st.mode.is_file());
+        assert_eq!(fw_st.mode.perm, 0o600);
+        assert_eq!(fw_st.ino, 12);
+
+        // Without a privileged current process context, read/write/truncate fail closed.
+        let mut buf = [0u8; 64];
+        assert!(matches!(fw.read_at(0, &mut buf), Err(FsError::PermDenied)));
+        assert!(matches!(
+            fw.write_at(0, b"allow tcp dport 8080\n"),
+            Err(FsError::PermDenied)
+        ));
+        assert!(matches!(fw.truncate(0), Err(FsError::PermDenied)));
+        // Invalid offset/length fails with Invalid before mutating anything.
+        assert!(matches!(fw.write_at(1, b"reset"), Err(FsError::Invalid)));
+        assert!(matches!(fw.write_at(0, b""), Err(FsError::Invalid)));
+        assert!(matches!(
+            fw.write_at(0, &[b'a'; MAX_FIREWALL_CMD_BYTES + 1]),
+            Err(FsError::Invalid)
+        ));
     }
 }

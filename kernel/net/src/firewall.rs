@@ -450,6 +450,32 @@ pub enum FirewallError {
     TooManyRules,
 }
 
+/// Errors returned by the userspace firewall control plane (`/proc/net/firewall`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirewallControlError {
+    /// Caller lacks `CAP_NET_ADMIN` / host-root privilege.
+    PermissionDenied,
+    /// Malformed command syntax or out-of-range port.
+    InvalidCommand,
+    /// Rule table is at [`MAX_FIREWALL_RULES`].
+    TooManyRules,
+    /// Kernel heap allocation or admission failed.
+    OutOfMemory,
+}
+
+/// First rule ID reserved for administrator-installed control-plane rules.
+/// Default boot rules (`1..=3`) are strictly `< USER_FIREWALL_RULE_ID_BASE` and
+/// cannot be removed by `reset` or `deny`.
+const USER_FIREWALL_RULE_ID_BASE: u32 = 100;
+
+/// Priority for administrator-installed port/protocol rules.
+/// Strictly below `INVALID -> DROP` (1000), `ESTABLISHED|RELATED -> ACCEPT` (900),
+/// and `loopback -> ACCEPT` (850), so `INVALID` packets always drop first.
+const USER_FIREWALL_RULE_PRIORITY: i32 = 800;
+
+/// Maximum byte length rendered by [`FirewallTable::format_rules`].
+const MAX_FIREWALL_FORMAT_BYTES: usize = 16 * 1024;
+
 /// The firewall rule table.
 ///
 /// Thread-safe container for firewall rules with atomic replacement support.
@@ -505,6 +531,191 @@ impl FirewallTable {
     /// Get firewall statistics.
     pub fn stats(&self) -> FirewallStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Apply a single bounded control-plane command from `/proc/net/firewall`.
+    ///
+    /// Supported commands (ASCII, trimmed of leading/trailing whitespace):
+    /// - `allow tcp dport <1..=65535>`
+    /// - `allow udp dport <1..=65535>`
+    /// - `allow icmp`
+    /// - `reject tcp dport <1..=65535>`
+    /// - `deny tcp dport <1..=65535>` (removes matching user-installed rule)
+    /// - `deny udp dport <1..=65535>` (removes matching user-installed rule)
+    /// - `deny icmp` (removes matching user-installed rule)
+    /// - `reset` (removes all user-installed rules, restoring R94-12 default-deny)
+    pub fn apply_control_command(&self, cmd: &str) -> Result<(), FirewallControlError> {
+        let mut parts = cmd.split_ascii_whitespace();
+        let verb = parts.next().ok_or(FirewallControlError::InvalidCommand)?;
+
+        if verb == "reset" {
+            if parts.next().is_some() {
+                return Err(FirewallControlError::InvalidCommand);
+            }
+            let mut rules = self.rules.write();
+            rules.retain(|r| r.id < USER_FIREWALL_RULE_ID_BASE);
+            return Ok(());
+        }
+
+        let proto_tok = parts.next().ok_or(FirewallControlError::InvalidCommand)?;
+        let (proto, dport): (Ipv4Proto, Option<u16>) = match proto_tok {
+            "icmp" => {
+                if parts.next().is_some() {
+                    return Err(FirewallControlError::InvalidCommand);
+                }
+                if verb == "reject" {
+                    return Err(FirewallControlError::InvalidCommand);
+                }
+                (Ipv4Proto::Icmp, None)
+            }
+            "tcp" | "udp" => {
+                let field = parts.next().ok_or(FirewallControlError::InvalidCommand)?;
+                if field != "dport" {
+                    return Err(FirewallControlError::InvalidCommand);
+                }
+                let port_str = parts.next().ok_or(FirewallControlError::InvalidCommand)?;
+                if parts.next().is_some() {
+                    return Err(FirewallControlError::InvalidCommand);
+                }
+                let port: u16 = port_str
+                    .parse()
+                    .map_err(|_| FirewallControlError::InvalidCommand)?;
+                if port == 0 {
+                    return Err(FirewallControlError::InvalidCommand);
+                }
+                if verb == "reject" && proto_tok != "tcp" {
+                    return Err(FirewallControlError::InvalidCommand);
+                }
+                let p = if proto_tok == "tcp" {
+                    Ipv4Proto::Tcp
+                } else {
+                    Ipv4Proto::Udp
+                };
+                (p, Some(port))
+            }
+            _ => return Err(FirewallControlError::InvalidCommand),
+        };
+
+        let target_action = match verb {
+            "allow" => Some(FirewallAction::Accept),
+            "reject" => Some(FirewallAction::Reject { icmp_code: 3 }),
+            "deny" => None,
+            _ => return Err(FirewallControlError::InvalidCommand),
+        };
+
+        let mut rules = self.rules.write();
+        let matches_target = |r: &FirewallRule| -> bool {
+            r.id >= USER_FIREWALL_RULE_ID_BASE
+                && r.proto == Some(proto)
+                && r.src_ip.is_none()
+                && r.dst_ip.is_none()
+                && r.src_port.is_none()
+                && r.loopback.is_none()
+                && match (r.dst_port, dport) {
+                    (Some(range), Some(p)) => range.start == p && range.end == p,
+                    (None, None) => true,
+                    _ => false,
+                }
+        };
+
+        let Some(action) = target_action else {
+            rules.retain(|r| !matches_target(r));
+            return Ok(());
+        };
+
+        // Update in-place if a user rule for this exact (proto, dport) already exists.
+        if let Some(existing) = rules.iter_mut().find(|r| matches_target(r)) {
+            existing.action = action;
+            return Ok(());
+        }
+
+        if rules.len() >= MAX_FIREWALL_RULES {
+            return Err(FirewallControlError::TooManyRules);
+        }
+        let next_id = rules
+            .iter()
+            .map(|r| r.id)
+            .max()
+            .unwrap_or(0)
+            .max(USER_FIREWALL_RULE_ID_BASE - 1)
+            .checked_add(1)
+            .ok_or(FirewallControlError::TooManyRules)?;
+
+        let mut builder = FirewallRule::builder(next_id)
+            .priority(USER_FIREWALL_RULE_PRIORITY)
+            .proto(proto)
+            .action(action)
+            .log(false);
+        if let Some(port) = dport {
+            builder = builder.dst_port(PortRange::single(port));
+        }
+
+        rules
+            .try_reserve(1)
+            .map_err(|_| FirewallControlError::OutOfMemory)?;
+        rules.push(builder.build());
+        Self::sort_rules(&mut rules);
+        Ok(())
+    }
+
+    /// Format the current rule table for `/proc/net/firewall` (fallible & bounded).
+    pub fn format_rules(&self) -> Result<alloc::string::String, FirewallControlError> {
+        use core::fmt::Write;
+        let rules = self.rules.read();
+        let mut out = alloc::string::String::new();
+        let reserve =
+            (rules.len().saturating_mul(64).saturating_add(64)).min(MAX_FIREWALL_FORMAT_BYTES);
+        out.try_reserve(reserve)
+            .map_err(|_| FirewallControlError::OutOfMemory)?;
+
+        let policy = match self.default_action {
+            FirewallAction::Accept => "accept",
+            FirewallAction::Drop => "drop",
+            FirewallAction::Reject { .. } => "reject",
+        };
+        let _ = writeln!(out, "policy={}", policy);
+
+        for rule in rules.iter() {
+            let mut line = alloc::string::String::new();
+            line.try_reserve(96)
+                .map_err(|_| FirewallControlError::OutOfMemory)?;
+            let action = match rule.action {
+                FirewallAction::Accept => "accept",
+                FirewallAction::Drop => "drop",
+                FirewallAction::Reject { .. } => "reject",
+            };
+            let _ = write!(
+                line,
+                "id={} prio={} action={}",
+                rule.id, rule.priority, action
+            );
+            if let Some(proto) = rule.proto {
+                let p = match proto {
+                    Ipv4Proto::Tcp => "tcp",
+                    Ipv4Proto::Udp => "udp",
+                    Ipv4Proto::Icmp => "icmp",
+                };
+                let _ = write!(line, " proto={}", p);
+            }
+            if let Some(port) = rule.dst_port {
+                if port.start == port.end {
+                    let _ = write!(line, " dport={}", port.start);
+                } else {
+                    let _ = write!(line, " dport={}-{}", port.start, port.end);
+                }
+            }
+            if let Some(lo) = rule.loopback {
+                let _ = write!(line, " loopback={}", if lo { 1 } else { 0 });
+            }
+            let _ = writeln!(line);
+            if out.len().saturating_add(line.len()) > MAX_FIREWALL_FORMAT_BYTES {
+                break;
+            }
+            out.try_reserve(line.len())
+                .map_err(|_| FirewallControlError::OutOfMemory)?;
+            out.push_str(&line);
+        }
+        Ok(out)
     }
 
     /// Evaluate a packet against the rule table.
@@ -1010,5 +1221,126 @@ mod tests {
         let verdict = table.evaluate(&lo_new);
         assert_eq!(verdict.action, FirewallAction::Drop);
         assert_eq!(verdict.rule_id, Some(99));
+    }
+
+    #[test]
+    fn n4_6_firewall_control_plane_commands_and_invariants() {
+        let table = FirewallTable::new_with_rules(FirewallAction::Drop, default_rules())
+            .expect("default rules fit");
+
+        let make_pkt = |proto, dport, ct_state| FirewallPacket {
+            net_ns_id: 0,
+            src_ip: Ipv4Addr([10, 0, 2, 2]),
+            dst_ip: Ipv4Addr([10, 0, 2, 15]),
+            proto,
+            src_port: Some(54321),
+            dst_port: dport,
+            ct_state: Some(ct_state),
+            is_loopback: false,
+        };
+
+        // Default-deny blocks new external TCP/8080 and ICMP.
+        assert_eq!(
+            table
+                .evaluate(&make_pkt(Ipv4Proto::Tcp, Some(8080), CtDecision::New))
+                .action,
+            FirewallAction::Drop
+        );
+        assert_eq!(
+            table
+                .evaluate(&make_pkt(Ipv4Proto::Icmp, None, CtDecision::New))
+                .action,
+            FirewallAction::Drop
+        );
+
+        // Allow TCP dport 8080, UDP dport 5353, ICMP, and reject TCP dport 8081.
+        assert_eq!(
+            table.apply_control_command("allow tcp dport 8080\n"),
+            Ok(())
+        );
+        assert_eq!(table.apply_control_command("allow tcp dport 8080"), Ok(())); // idempotent
+        assert_eq!(table.apply_control_command("allow udp dport 5353"), Ok(()));
+        assert_eq!(table.apply_control_command("allow icmp"), Ok(()));
+        assert_eq!(table.apply_control_command("reject tcp dport 8081"), Ok(()));
+        assert_eq!(table.rule_count(), 3 + 4);
+
+        // Allowed port accepts NEW traffic, but INVALID still drops (rule 1 prio 1000 > 800).
+        let v_ok = table.evaluate(&make_pkt(Ipv4Proto::Tcp, Some(8080), CtDecision::New));
+        assert_eq!(v_ok.action, FirewallAction::Accept);
+        assert!(v_ok.rule_id.unwrap() >= USER_FIREWALL_RULE_ID_BASE);
+
+        let v_inv = table.evaluate(&make_pkt(Ipv4Proto::Tcp, Some(8080), CtDecision::Invalid));
+        assert_eq!(v_inv.action, FirewallAction::Drop);
+        assert_eq!(v_inv.rule_id, Some(1));
+
+        // Reject rule returns Reject (ICMP port unreachable) while unconfigured port 8082 stays default-Drop.
+        assert_eq!(
+            table
+                .evaluate(&make_pkt(Ipv4Proto::Tcp, Some(8081), CtDecision::New))
+                .action,
+            FirewallAction::Reject { icmp_code: 3 }
+        );
+        assert_eq!(
+            table
+                .evaluate(&make_pkt(Ipv4Proto::Tcp, Some(8082), CtDecision::New))
+                .action,
+            FirewallAction::Drop
+        );
+        assert_eq!(
+            table
+                .evaluate(&make_pkt(Ipv4Proto::Udp, Some(5353), CtDecision::New))
+                .action,
+            FirewallAction::Accept
+        );
+        assert_eq!(
+            table
+                .evaluate(&make_pkt(Ipv4Proto::Icmp, None, CtDecision::New))
+                .action,
+            FirewallAction::Accept
+        );
+
+        let rendered = table.format_rules().expect("format_rules succeeds");
+        assert!(rendered.starts_with("policy=drop\n"));
+        assert!(rendered.contains("action=accept proto=tcp dport=8080\n"));
+        assert!(rendered.contains("action=reject proto=tcp dport=8081\n"));
+
+        // Deny removes a single user rule; reset removes all user rules while keeping 1..=3.
+        assert_eq!(table.apply_control_command("deny tcp dport 8080"), Ok(()));
+        assert_eq!(
+            table
+                .evaluate(&make_pkt(Ipv4Proto::Tcp, Some(8080), CtDecision::New))
+                .action,
+            FirewallAction::Drop
+        );
+        assert_eq!(table.apply_control_command("reset"), Ok(()));
+        assert_eq!(table.rule_count(), 3);
+        assert_eq!(
+            table
+                .evaluate(&make_pkt(Ipv4Proto::Icmp, None, CtDecision::New))
+                .action,
+            FirewallAction::Drop
+        );
+
+        // Malformed commands fail closed.
+        for bad in [
+            "",
+            "   ",
+            "allow",
+            "allow tcp dport 0",
+            "allow tcp dport 70000",
+            "allow tcp dport 80 extra",
+            "allow tcp sport 80",
+            "allow icmp dport 80",
+            "reject icmp",
+            "reject udp dport 53",
+            "reset all",
+            "flush",
+        ] {
+            assert_eq!(
+                table.apply_control_command(bad),
+                Err(FirewallControlError::InvalidCommand),
+                "expected InvalidCommand for {bad:?}"
+            );
+        }
     }
 }

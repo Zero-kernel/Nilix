@@ -2308,6 +2308,21 @@ impl SocketState {
         Ok(())
     }
 
+    /// N4.6 FIX: Assign a newly allocated socket ID and re-bind all wait queues
+    /// (`rx_waiters`, `tcp.state_waiters`, `tcp.data_waiters`, `listen.accept_waiters`)
+    /// so WaitKey / epoll wakeups target the published socket ID instead of 0.
+    fn assign_published_id(&mut self, id: u64) {
+        self.id = id;
+        self.waiters.bind_socket_id(id);
+        if let Some(tcp) = self.tcp.lock().as_ref() {
+            tcp.state_waiters.bind_socket_id(id);
+            tcp.data_waiters.bind_socket_id(id);
+        }
+        if let Some(listen) = self.listen.lock().as_ref() {
+            listen.accept_waiters.bind_socket_id(id);
+        }
+    }
+
     /// Get the current TCP state (if any).
     pub fn tcp_state(&self) -> Option<TcpState> {
         self.tcp.lock().as_ref().map(|tcp| tcp.control.state)
@@ -5901,17 +5916,17 @@ impl SocketTable {
         mut child: SocketArc,
         syn_ack: WirePacket,
         syn_sent_at: u64,
-    ) -> bool {
+    ) -> Option<SocketArc> {
         if listen_state.syn_queue.len() >= listen_state.syn_backlog
             || listen_state.syn_queue.contains_key(&key)
             || listen_state.syn_queue.ensure_capacity_for(1).is_err()
         {
-            return false;
+            return None;
         }
 
         let mut sockets = self.sockets.write();
         if sockets.ensure_capacity_for(1).is_err() {
-            return false;
+            return None;
         }
 
         let mut conns = self.tcp_conns.lock();
@@ -5920,20 +5935,20 @@ impl SocketTable {
             || conns.get(&key).and_then(|weak| weak.upgrade()).is_some()
             || conns.ensure_capacity_for(1).is_err()
         {
-            return false;
+            return None;
         }
 
         if self.try_inc_ns_count(key.0).is_err() {
-            return false;
+            return None;
         }
         if self.try_inc_ns_conn(key.0).is_err() {
             self.dec_ns_count(key.0);
-            return false;
+            return None;
         }
         if !listen_state.try_reserve_syn_slot(&key, self) {
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
-            return false;
+            return None;
         }
 
         let id = match self.next_socket_id.fetch_update(
@@ -5946,7 +5961,7 @@ impl SocketTable {
                 listen_state.cancel_syn_slot(key.0, self);
                 self.dec_ns_conn(key.0);
                 self.dec_ns_count(key.0);
-                return false;
+                return None;
             }
         };
         let Some(unique_child) = Arc::get_mut(&mut child) else {
@@ -5954,9 +5969,9 @@ impl SocketTable {
             listen_state.cancel_syn_slot(key.0, self);
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
-            return false;
+            return None;
         };
-        unique_child.id = id;
+        unique_child.assign_published_id(id);
 
         let pending = PendingSyn {
             key,
@@ -5968,14 +5983,14 @@ impl SocketTable {
             self.rollback_unpublished_socket_id(id);
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
-            return false;
+            return None;
         }
         if sockets.insert_unique_reserved(id, child.clone()).is_err() {
             listen_state.take_syn(&key, self);
             self.rollback_unpublished_socket_id(id);
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
-            return false;
+            return None;
         }
         if conns
             .insert_unique_reserved(key, Arc::downgrade(&child))
@@ -5986,10 +6001,10 @@ impl SocketTable {
             self.rollback_unpublished_socket_id(id);
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
-            return false;
+            return None;
         }
 
-        true
+        Some(child)
     }
 
     /// Atomically publish a fully prepared SYN-cookie child into the socket,
@@ -6060,7 +6075,7 @@ impl SocketTable {
             self.dec_ns_count(key.0);
             return false;
         };
-        unique_child.id = id;
+        unique_child.assign_published_id(id);
 
         if sockets.insert_unique_reserved(id, child.clone()).is_err() {
             self.rollback_unpublished_socket_id(id);
@@ -6155,7 +6170,7 @@ impl SocketTable {
         };
         Arc::get_mut(&mut sock)
             .expect("new socket Arc unexpectedly aliased before publication")
-            .id = id;
+            .assign_published_id(id);
         if sockets.insert_unique_reserved(id, sock.clone()).is_err() {
             self.rollback_unpublished_socket_id(id);
             drop(sockets);
@@ -7489,25 +7504,19 @@ impl SocketTable {
         // This prevents bursting with a stale (potentially large) cwnd after idle periods
         crate::tcp::validate_cwnd_after_idle(&mut tcp_state.control, now_ms);
 
-        // Respect the peer-advertised send window; refuse to emit data that would overflow it
+        // N4.6 FIX: POSIX SOCK_STREAM partial-write semantics.
+        // Respect peer-advertised send window, cwnd, and per-socket send buffer
+        // cap (R115-3): admit up to min(window_avail, buf_avail) bytes and return
+        // WouldBlock (EAGAIN) only when 0 bytes can be admitted — matching
+        // poll_readiness() EPOLLOUT so non-blocking servers (nginx) drain cleanly.
         let window_avail = tcp_state.control.send_window_available() as usize;
-        if !payload.is_empty() && payload.len() > window_avail {
-            // Window too small - caller should retry later
-            return Err(SocketError::Timeout);
-        }
-
-        // R115-3 FIX: Bound total buffered TX bytes per connection to prevent OOM.
-        // The send_buffer_bytes counter tracks cumulative data in the send_buffer.
-        // If adding this payload would exceed the per-socket cap, reject with
-        // WouldBlock so the caller retries after ACKs drain the buffer.
-        let new_total = tcp_state
-            .control
-            .send_buffer_bytes
-            .checked_add(payload.len())
-            .ok_or(SocketError::WouldBlock)?;
-        if new_total > TCP_MAX_SEND_BUFFER_BYTES {
+        let buf_avail =
+            TCP_MAX_SEND_BUFFER_BYTES.saturating_sub(tcp_state.control.send_buffer_bytes);
+        let send_cap = window_avail.min(buf_avail);
+        if send_cap == 0 {
             return Err(SocketError::WouldBlock);
         }
+        let payload = &payload[..payload.len().min(send_cap)];
 
         // RF184-3 FIX: J2-6 per-namespace TX-memory budget — reserve the requested
         // payload.len() before segmentation while TCP lock is held. The reservation
@@ -9393,16 +9402,16 @@ impl SocketTable {
                                     };
                                     child_state.control.pending_reply_token = Some(token);
                                 }
-                                let binding_owner = child.clone();
-                                let published = self.try_publish_pending_syn_child(
+                                // N4.6 FIX: pass the sole Arc owner into try_publish_pending_syn_child
+                                // so Arc::get_mut succeeds, assigns the real socket ID, and returns
+                                // the published handle for reply_binding.
+                                if let Some(binding_owner) = self.try_publish_pending_syn_child(
                                     listen_state,
                                     syn_key,
                                     child,
                                     cached_syn_ack,
                                     now_ms,
-                                );
-
-                                if published {
+                                ) {
                                     self.created.fetch_add(1, Ordering::Relaxed);
                                     // RF180-41 REVIEW FIX: child publication records
                                     // the accepted ingress SYN, not an unsent SYN-ACK.
@@ -9625,6 +9634,7 @@ impl SocketTable {
                                 if !self.try_publish_cookie_child(&listener, syn_key, child) {
                                     return self.build_tcp_rst(dst_ip, src_ip, header, payload);
                                 }
+                                *ingress_handshake_committed = true;
                                 self.created.fetch_add(1, Ordering::Relaxed);
                                 return None;
                             } else {
@@ -10001,7 +10011,11 @@ impl SocketTable {
                     return Some(win_ack);
                 }
 
+                let mut wake_senders = false;
                 if ack_in_range {
+                    let prev_window_avail = tcp_state.control.send_window_available();
+                    let prev_send_buf = tcp_state.control.send_buffer_bytes;
+
                     // RFC 2018 / RFC 6675: Extract SACK blocks from incoming segment
                     // for sender scoreboard processing and loss-based retransmission.
                     let sack_blocks = if tcp_state.control.sack_enabled() {
@@ -10035,11 +10049,6 @@ impl SocketTable {
                     // signature free of net_ns_id (no change to the hot CC path).
                     self.reconcile_ns_send(sock.net_ns_id, &mut tcp_state.control);
 
-                    // R56-1: RFC 3042 Limited Transmit — wake sender to push new data
-                    if limited_transmit {
-                        sock.wake_tcp_waiters();
-                    }
-
                     // R58: Decode peer's advertised window and update send window
                     let peer_adv_wnd =
                         decode_window(header.window, tcp_state.control.effective_snd_wscale());
@@ -10052,6 +10061,16 @@ impl SocketTable {
                         tcp_state.control.snd_wnd = peer_adv_wnd;
                         tcp_state.control.snd_wl1 = header.seq_num;
                         tcp_state.control.snd_wl2 = header.ack_num;
+                    }
+
+                    // N4.6 FIX: Defer sender/EPOLLOUT wakeup until after drop(guard)
+                    // (calling wake_tcp_waiters under sock.tcp would re-lock sock.tcp)
+                    // and trigger whenever ACK progress opens send window/buffer space.
+                    if limited_transmit
+                        || tcp_state.control.send_window_available() > prev_window_avail
+                        || tcp_state.control.send_buffer_bytes < prev_send_buf
+                    {
+                        wake_senders = true;
                     }
                 } else {
                     // Unacceptable ACK: send duplicate ACK without aborting (RFC 793)
@@ -10412,12 +10431,19 @@ impl SocketTable {
                     if ooo_fin_delivered {
                         sock.wake_tcp_waiters();
                         sock.wake_tcp_data_waiters();
+                    } else if wake_senders {
+                        sock.wake_tcp_waiters();
                     }
 
                     return Some(data_ack);
                 }
 
-                // Pure ACK with no data - nothing more to do
+                // Pure ACK with no data — wake EPOLLOUT/sender waiters if send
+                // space opened up.
+                drop(guard);
+                if wake_senders {
+                    sock.wake_tcp_waiters();
+                }
                 None
             }
 
@@ -16857,7 +16883,9 @@ mod tests {
         let cached =
             WirePacket::try_copy_from_slice(&[1, 2, 3, 4]).expect("cached SYN-ACK admission");
 
-        assert!(!table.try_publish_pending_syn_child(&mut listen, key, child, cached, 0));
+        assert!(table
+            .try_publish_pending_syn_child(&mut listen, key, child, cached, 0)
+            .is_none());
         assert_eq!(table.next_socket_id.load(Ordering::Relaxed), 1);
         assert_eq!(table.sockets.read().len(), 1);
         assert!(table.tcp_conns.lock().is_empty());
@@ -16866,6 +16894,74 @@ mod tests {
         assert!(table.per_ns_conn_counts.lock().is_empty());
         assert!(table.per_ns_syn_counts.lock().is_empty());
         assert_eq!(test_get_half_open_count(), 0);
+    }
+
+    #[test]
+    fn n4_6_published_passive_child_rebinds_wait_queues_and_partial_tcp_send() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        let table = SocketTable::new();
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let namespace = NamespaceId::new(0);
+
+        let child = SocketState::try_new_arc(
+            0,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            namespace,
+        )
+        .expect("child socket");
+        let mut tcb = TcpControlBlock::new_server(
+            Ipv4Addr([10, 0, 2, 15]),
+            8080,
+            Ipv4Addr([10, 0, 2, 2]),
+            50000,
+            1000,
+            2000,
+        );
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        tcb.cwnd = initial_cwnd(TCP_ETHERNET_MSS);
+        tcb.snd_wnd = 65535;
+        tcb.snd_nxt = 1001;
+        tcb.snd_una = 1001;
+        tcb.state = TcpState::Established;
+        child.bind_local(Ipv4Addr([10, 0, 2, 15]), 8080);
+        child.set_remote(Ipv4Addr([10, 0, 2, 2]), 50000);
+        child.attach_tcp(tcb).expect("attach tcp");
+
+        let mut listen = TcpListenState::try_new(8).expect("listen state");
+        let key = (namespace, 0x0a00_020f, 8080, 0x0a00_0202, 50000);
+        let cached = WirePacket::try_copy_from_slice(&[1, 2, 3, 4]).expect("cached");
+        let published = table
+            .try_publish_pending_syn_child(&mut listen, key, child, cached, 1)
+            .expect("unique passive child must publish");
+        assert_ne!(published.id, 0);
+        assert_eq!(published.waiters.socket_id(), published.id);
+        {
+            let tcp = published.tcp.lock();
+            let state = tcp.as_ref().expect("tcp state");
+            assert_eq!(state.state_waiters.socket_id(), published.id);
+            assert_eq!(state.data_waiters.socket_id(), published.id);
+        }
+
+        // Send a 16 KiB payload exceeding initial cwnd: must perform a partial
+        // stream write up to cwnd, then return WouldBlock (EAGAIN) when full.
+        let bulk = alloc::vec![b'X'; 16 * 1024];
+        let (sent, segs) = table
+            .tcp_send(&published, &ctx, CapId::INVALID, &bulk)
+            .expect("partial write within cwnd must succeed");
+        assert_eq!(sent, initial_cwnd(TCP_ETHERNET_MSS) as usize);
+        assert!(!segs.is_empty());
+
+        let err = table
+            .tcp_send(&published, &ctx, CapId::INVALID, &bulk[sent..])
+            .expect_err("full cwnd must return WouldBlock, not Timeout");
+        assert!(matches!(err, SocketError::WouldBlock));
     }
 
     #[test]
