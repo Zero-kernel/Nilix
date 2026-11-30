@@ -3832,6 +3832,8 @@ mod id_map_tests {
 
     #[test]
     fn r188_id_map_write_is_single_bounded_record() {
+        // The PCB fixture changes CoreProcess charges observed by VFS lifetime tests.
+        let _serial = TEST_LOCK.lock();
         let (inode, _process) = fixture();
         assert_eq!(inode.write_at(1, b"0 1000 1\n"), Err(FsError::Invalid));
         assert_eq!(inode.write_at(0, &[]), Err(FsError::Invalid));

@@ -718,6 +718,19 @@ pub trait FileOps: Send + Sync {
         // Default: no-op for non-cap-bearing types
     }
 
+    /// N4.1 (`SCM_RIGHTS`): clone this descriptor for cross-process transfer with
+    /// an unbound (`None`) capability slot so the receiving process can mint and
+    /// attach its own `CapId` via [`FileOps::set_cap_id`].
+    ///
+    /// Default delegates to [`FileOps::try_clone_box`], which is exact for
+    /// non-cap-bearing descriptors (`ConsoleFile`, namespace fds). Every
+    /// cap-bearing implementor (`FileHandle`, `PipeHandle`, `SocketFile`,
+    /// `UnixSocketFile`) MUST override this so a sender's `CapId` is never
+    /// leaked into a receiver's `CapTable`.
+    fn try_clone_detached_for_transfer(&self) -> Result<FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
     /// R41-1 FIX: 获取文件状态信息（用于 fstat）
     ///
     /// 默认返回 EBADF，子类型应覆盖此方法返回正确的元数据。

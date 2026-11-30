@@ -853,12 +853,32 @@ pub fn register_syscall_callbacks() {
                 let file_mode = match ftype {
                     0o040000 => FileMode::directory(perm),
                     0o010000 => FileMode::fifo(perm),
+                    0o140000 => FileMode::socket(perm),
                     0 | 0o100000 => FileMode::regular(perm),
                     _ => return Err(SyscallError::EINVAL),
                 };
                 VFS.create_at(dirfd, path, file_mode)
                     .map(|_| ())
                     .map_err(fs_error_to_syscall)
+            },
+            create_socket_at: |dirfd, path, raw_mode| {
+                let perm = (raw_mode & 0o7777) as u16;
+                let inode = VFS
+                    .create_at(dirfd, path, FileMode::socket(perm))
+                    .map_err(fs_error_to_syscall)?;
+                let stat = inode.stat().map_err(fs_error_to_syscall)?;
+                vfs_stat_from(stat)
+            },
+            unlink_if_ino_at: |dirfd, path, expected_ino| {
+                VFS.unlink_if_ino_at(dirfd, path, expected_ino)
+                    .map_err(fs_error_to_syscall)
+            },
+            resolve_socket_at: |dirfd, path| {
+                let stat = VFS
+                    .resolve_socket_at(dirfd, path)
+                    .map_err(fs_error_to_syscall)?
+                    .ok_or(SyscallError::ECONNREFUSED)?;
+                vfs_stat_from(stat)
             },
             unlink_at: |dirfd, path, must_dir| {
                 VFS.unlink_at(dirfd, path, must_dir)

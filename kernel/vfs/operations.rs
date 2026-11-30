@@ -1608,6 +1608,104 @@ impl Vfs {
         Ok((stat, resolved.mount.id))
     }
 
+    /// N4.1: Resolve a pathname `AF_UNIX` target inode, verify `S_IFSOCK`, and
+    /// enforce full Linux DAC write permission (host-mapped UID/GID +
+    /// supplementary groups) plus LSM file permission on that exact inode.
+    ///
+    /// Returns `Ok(None)` if the resolved inode exists but is not a socket
+    /// (`S_IFSOCK`), so the syscall layer maps it to `ECONNREFUSED`.
+    pub fn resolve_socket_at(&self, dirfd: i32, name: &str) -> Result<Option<Stat>, FsError> {
+        let context = OperationContext::current()?;
+        let base_handle = Self::target_base_handle(&context, dirfd, name, false)?;
+        let resolved = self.observe(&context, |view| {
+            Self::resolve_target_in_view(
+                &context,
+                view,
+                dirfd,
+                base_handle.as_ref(),
+                name,
+                FinalLink::Follow,
+                false,
+            )
+        })?;
+        let stat = resolved.inode.stat()?;
+        if !stat.mode.is_socket() {
+            return Ok(None);
+        }
+        if !context.permits(&stat, false, true, false) {
+            return Err(FsError::PermDenied);
+        }
+        // W_OK = 2
+        lsm::hook_file_permission(&context.subject, stat.ino, 2)
+            .map_err(|_| FsError::PermDenied)?;
+        Ok(Some(stat))
+    }
+
+    /// N4.1: Rollback helper for `AF_UNIX` `bind(2)` — unlink `input` ONLY if
+    /// the directory entry still refers to `expected_ino`. If another task has
+    /// already removed or replaced the path with a different inode, leave it
+    /// untouched and return `Ok(())`.
+    pub fn unlink_if_ino_at(
+        &self,
+        dirfd: i32,
+        input: &str,
+        expected_ino: u64,
+    ) -> Result<(), FsError> {
+        let context = OperationContext::current()?;
+        let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
+        let plan = |view: &MountView| {
+            let base = match base_handle.as_ref() {
+                Some(h) => Some(h.resolved_path(view)?),
+                None => None,
+            };
+            let (parent, name, trailing) =
+                path::resolve_parent_at(&context, view, base.as_ref(), input)?;
+            let victim = parent.mount.fs.lookup(&parent.inode, &name)?;
+            let stat = parent.inode.stat()?;
+            let child = victim.stat()?;
+            if trailing && !child.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            if !context.permits(&stat, false, true, true) {
+                return Err(FsError::PermDenied);
+            }
+            Self::sticky(&context, &stat, &child)?;
+            Ok((parent, name, victim))
+        };
+        let (parent, name, victim) = match self.observe(&context, plan) {
+            Ok(tuple) => tuple,
+            Err(FsError::NotFound) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if victim.ino() != expected_ino {
+            return Ok(());
+        }
+        lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
+            .map_err(|_| FsError::PermDenied)?;
+        let table = self.ensure_namespace_table(&context.namespace)?;
+        let topology = topology::write();
+        let mutation = topology.context(&context);
+        let view = table.view.read();
+        context.revalidate()?;
+        let (current, current_name, current_victim) = match plan(&view) {
+            Ok(tuple) => tuple,
+            Err(FsError::NotFound) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !current.same(&parent) || current_name != name || current_victim.ino() != expected_ino {
+            return Ok(());
+        }
+        if self.covered_in_any_namespace(&current_victim) {
+            return Err(FsError::Busy);
+        }
+        drop(current_victim);
+        drop(victim);
+        current
+            .mount
+            .fs
+            .unlink(&current.inode, &name, expected_ino, Some(false), &mutation)
+    }
+
     pub fn create_at(
         &self,
         dirfd: i32,

@@ -93,6 +93,11 @@ impl FileMode {
         Self::new(FileType::Fifo, perm)
     }
 
+    /// N4.1: Create mode for Unix domain socket (`S_IFSOCK`) with given permissions
+    pub const fn socket(perm: u16) -> Self {
+        Self::new(FileType::Socket, perm)
+    }
+
     /// Convert to raw st_mode value
     pub fn to_raw(&self) -> u32 {
         self.file_type.to_mode_bits() | (self.perm as u32)
@@ -121,6 +126,11 @@ impl FileMode {
     /// Check if this is a FIFO (named pipe)
     pub fn is_fifo(&self) -> bool {
         self.file_type == FileType::Fifo
+    }
+
+    /// N4.1: Check if this is a Unix domain socket (`S_IFSOCK`)
+    pub fn is_socket(&self) -> bool {
+        self.file_type == FileType::Socket
     }
 }
 

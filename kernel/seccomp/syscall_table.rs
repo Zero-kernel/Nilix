@@ -300,6 +300,7 @@ define_syscall_table! {
         (50,  SYS_LISTEN,             Listen,            "listen",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (51,  SYS_GETSOCKNAME,        Getsockname,       "getsockname",        strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (52,  SYS_GETPEERNAME,        Getpeername,       "getpeername",        strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (53,  SYS_SOCKETPAIR,         Socketpair,        "socketpair",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (54,  SYS_SETSOCKOPT,         Setsockopt,        "setsockopt",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (55,  SYS_GETSOCKOPT,         Getsockopt,        "getsockopt",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // Process lifecycle

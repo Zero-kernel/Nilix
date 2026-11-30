@@ -876,7 +876,7 @@ pub(super) fn socket_handle_from_fd(fd: i32) -> Result<(cap::CapId, u64, bool), 
         .get(socket.socket_id)
         .ok_or(SyscallError::EBADF)?;
     Ok((
-        socket.cap_id,
+        socket.cap_id_val(),
         socket.socket_id,
         state.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK != 0,
     ))
@@ -1066,6 +1066,11 @@ pub(super) fn emit_cap_allocate_audit(proc_ctx: &lsm::ProcessCtx, cap_id: cap::C
 /// - Creates CapEntry with READ|WRITE|BIND rights (TCP also gets CONNECT|LISTEN|ACCEPT)
 /// - Stores CapId in fd_table via SocketFile wrapper
 pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResult {
+    // N4.1: Local domain sockets (AF_UNIX / AF_LOCAL)
+    if domain as u32 == AF_UNIX {
+        return sys_unix_socket(type_, protocol);
+    }
+
     // Parse domain
     let domain_val =
         net::SocketDomain::from_raw(domain as u32).ok_or(SyscallError::EAFNOSUPPORT)?;
@@ -1210,6 +1215,9 @@ pub(super) fn prepare_accept_publication<'a>(
 /// - Invokes LSM hook_net_bind for policy check
 /// - Ports < 1024 require euid == 0 or NET_BIND_SERVICE capability
 pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> SyscallResult {
+    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_bind(cap_id, unix_id, addr as *const u8, addrlen);
+    }
     let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -1311,6 +1319,9 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
 /// - Invokes LSM hook_net_listen for policy check
 /// - Auto-binds to ephemeral port if not already bound
 pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
+    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_listen(cap_id, unix_id, backlog);
+    }
     if backlog < 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -1385,6 +1396,16 @@ pub(super) fn sys_accept_common(
     addrlen: *mut u32,
     accept_flags: u32,
 ) -> SyscallResult {
+    if let Some((cap_id, unix_id, listener_nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_accept(
+            cap_id,
+            unix_id,
+            listener_nonblock,
+            addr as *mut u8,
+            addrlen,
+            accept_flags,
+        );
+    }
     let (cap_id, socket_id, listener_nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -1784,6 +1805,9 @@ mod rf180_37_socket_publication_tests {
 /// - EINPROGRESS for non-blocking sockets when handshake is in progress
 /// - EISCONN if already connected
 pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> SyscallResult {
+    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_connect(cap_id, unix_id, addr as *const u8, addrlen);
+    }
     let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -1938,6 +1962,18 @@ pub(super) fn sys_sendto(
 ) -> SyscallResult {
     // Check flags
     let flag_bits = flags as u32;
+    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_sendto(
+            cap_id,
+            unix_id,
+            nonblock,
+            buf,
+            len,
+            flag_bits,
+            dest_addr as *const u8,
+            addrlen,
+        );
+    }
     if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -2141,6 +2177,18 @@ pub(super) fn sys_recvfrom(
 ) -> SyscallResult {
     // Check flags
     let flag_bits = flags as u32;
+    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_recvfrom(
+            cap_id,
+            unix_id,
+            nonblock,
+            buf,
+            len,
+            flag_bits,
+            src_addr as *mut u8,
+            addrlen,
+        );
+    }
     if flag_bits & !MSG_DONTWAIT != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -2242,6 +2290,19 @@ pub(super) fn recv_socket_into_iovecs(
     msg_name_out: Option<(*mut u8, u32)>,
     msg_hdr_user: Option<*mut MsgHdr>,
 ) -> SyscallResult {
+    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
+        return recv_unix_into_iovecs(
+            cap_id,
+            unix_id,
+            nonblock,
+            iovs,
+            total_cap,
+            flag_bits,
+            msg_name_out,
+            None,
+            msg_hdr_user,
+        );
+    }
     let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -2390,6 +2451,9 @@ pub(super) fn write_msghdr_out_fields(
 /// `msg_controllen != 0` (ancillary control messages / SCM_RIGHTS deferred to N4).
 pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallResult {
     let flag_bits = flags as u32;
+    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_sendmsg(cap_id, unix_id, nonblock, msg, flag_bits);
+    }
     if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -2472,6 +2536,38 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
 /// `sys_readv`). Returns `EOPNOTSUPP` when `msg_controllen != 0`.
 pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResult {
     let flag_bits = flags as u32;
+    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
+        let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
+        if (hdr.msg_namelen as i32) < 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
+        let total_cap = iovec_total_len(&iov_array)?;
+        if total_cap > MAX_RW_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let name_out = if hdr.msg_name.is_null() {
+            None
+        } else {
+            Some((hdr.msg_name, hdr.msg_namelen))
+        };
+        let control_out = if hdr.msg_control.is_null() || hdr.msg_controllen == 0 {
+            None
+        } else {
+            Some((hdr.msg_control, hdr.msg_controllen))
+        };
+        return recv_unix_into_iovecs(
+            cap_id,
+            unix_id,
+            nonblock,
+            &iov_array,
+            total_cap,
+            flag_bits,
+            name_out,
+            control_out,
+            Some(msg),
+        );
+    }
     if flag_bits & !MSG_DONTWAIT != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -2506,6 +2602,9 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
 
 /// sys_getsockname - Get local address bound to a socket (syscall 51).
 pub(super) fn sys_getsockname(fd: i32, addr: *mut SockAddrIn, addrlen: *mut u32) -> SyscallResult {
+    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_getsockname(cap_id, unix_id, addr as *mut u8, addrlen);
+    }
     let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
     let (_entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -2522,6 +2621,9 @@ pub(super) fn sys_getsockname(fd: i32, addr: *mut SockAddrIn, addrlen: *mut u32)
 
 /// sys_getpeername - Get remote peer address of a connected socket (syscall 52).
 pub(super) fn sys_getpeername(fd: i32, addr: *mut SockAddrIn, addrlen: *mut u32) -> SyscallResult {
+    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_getpeername(cap_id, unix_id, addr as *mut u8, addrlen);
+    }
     let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
     let (_entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -2570,6 +2672,9 @@ pub(super) fn sys_setsockopt(
     optval: *const u8,
     optlen: u32,
 ) -> SyscallResult {
+    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_setsockopt(cap_id, unix_id, level, optname, optval, optlen);
+    }
     let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
     let (_entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -2684,6 +2789,9 @@ pub(super) fn sys_getsockopt(
     optval: *mut u8,
     optlen: *mut u32,
 ) -> SyscallResult {
+    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_getsockopt(cap_id, unix_id, level, optname, optval, optlen);
+    }
     let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
     let (_entry, socket) = resolve_socket(cap_id, socket_id)?;
 
@@ -2765,6 +2873,9 @@ pub(super) fn sys_getsockopt(
 /// - Verifies CapRights::WRITE for SHUT_WR/SHUT_RDWR
 /// - Invokes LSM hook_net_shutdown for policy check
 pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
+    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
+        return sys_unix_shutdown(cap_id, unix_id, how);
+    }
     // Validate how parameter
     const SHUT_RD: i32 = 0;
     const SHUT_WR: i32 = 1;

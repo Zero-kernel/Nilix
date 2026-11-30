@@ -642,6 +642,10 @@ enum NodeKind {
         channel: Arc<FifoChannel>,
         _heap_charge: HeapCharge,
     },
+    /// N4.1: Unix domain socket filesystem anchor (`S_IFSOCK`).
+    Socket {
+        _heap_charge: HeapCharge,
+    },
 }
 
 #[inline]
@@ -1143,6 +1147,38 @@ impl RamFsInode {
         Ok(inode)
     }
 
+    /// N4.1: Create a new Unix domain socket (`S_IFSOCK`) inode.
+    pub fn new_socket(
+        fs_id: u64,
+        ino: u64,
+        perm: u16,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Arc<Self>, FsError> {
+        let mode = FileMode::socket(perm);
+        let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
+        let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, arc_bytes))?;
+        let charge = heap_no_space(reservation.commit())?;
+        let inode = Arc::try_new(Self {
+            fs_id,
+            ino,
+            cache_id: 0,
+            has_cached_pages: AtomicBool::new(false),
+            meta: RwLock::new(Meta::new(mode, uid, gid)),
+            kind: NodeKind::Socket {
+                _heap_charge: charge,
+            },
+            detached: AtomicBool::new(false),
+            parent: RwLock::new(None),
+            self_weak: spin::Once::new(),
+            retirement: None,
+            allocation_owner: None,
+        })
+        .map_err(|_| FsError::NoSpace)?;
+        inode.self_weak.call_once(|| Arc::downgrade(&inode));
+        Ok(inode)
+    }
+
     /// Create a new symlink inode
     pub fn new_symlink(
         fs_id: u64,
@@ -1207,9 +1243,10 @@ impl RamFsInode {
                 .get(name)
                 .map(|edge| edge.target().clone())
                 .ok_or(FsError::NotFound),
-            NodeKind::File { .. } | NodeKind::Symlink { .. } | NodeKind::Fifo { .. } => {
-                Err(FsError::NotDir)
-            }
+            NodeKind::File { .. }
+            | NodeKind::Symlink { .. }
+            | NodeKind::Fifo { .. }
+            | NodeKind::Socket { .. } => Err(FsError::NotDir),
         }
     }
 
@@ -1286,9 +1323,10 @@ impl RamFsInode {
 
                 Ok(())
             }
-            NodeKind::File { .. } | NodeKind::Symlink { .. } | NodeKind::Fifo { .. } => {
-                Err(FsError::NotDir)
-            }
+            NodeKind::File { .. }
+            | NodeKind::Symlink { .. }
+            | NodeKind::Fifo { .. }
+            | NodeKind::Socket { .. } => Err(FsError::NotDir),
         }
     }
 
@@ -1296,7 +1334,10 @@ impl RamFsInode {
     fn child_count(&self) -> usize {
         match &self.kind {
             NodeKind::Dir { state } => state.read().entries.len(),
-            NodeKind::File { .. } | NodeKind::Symlink { .. } | NodeKind::Fifo { .. } => 0,
+            NodeKind::File { .. }
+            | NodeKind::Symlink { .. }
+            | NodeKind::Fifo { .. }
+            | NodeKind::Socket { .. } => 0,
         }
     }
 
@@ -1338,7 +1379,10 @@ impl RamFsInode {
     fn dir_entries(&self) -> Option<&RwLock<DirectoryState>> {
         match &self.kind {
             NodeKind::Dir { state } => Some(state),
-            NodeKind::File { .. } | NodeKind::Symlink { .. } | NodeKind::Fifo { .. } => None,
+            NodeKind::File { .. }
+            | NodeKind::Symlink { .. }
+            | NodeKind::Fifo { .. }
+            | NodeKind::Socket { .. } => None,
         }
     }
 
@@ -1558,7 +1602,7 @@ impl Drop for RamFsInode {
                     quota_release(state.target.len());
                 }
             }
-            NodeKind::Dir { .. } | NodeKind::Fifo { .. } => {}
+            NodeKind::Dir { .. } | NodeKind::Fifo { .. } | NodeKind::Socket { .. } => {}
         }
     }
 }
@@ -1613,6 +1657,15 @@ impl Inode for RamFsInode {
             let end = FifoEnd::open(Arc::clone(channel), flags)?;
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize_fifo(inode, flags, end));
+        }
+
+        if matches!(self.kind, NodeKind::Socket { .. }) {
+            if flags.is_path() {
+                let inode: Arc<dyn Inode> = self;
+                return Ok(prepared.finalize(inode, flags, false));
+            }
+            // Linux ABI: open(2) on an S_IFSOCK inode fails with ENXIO.
+            return Err(FsError::NoDevice);
         }
 
         let inode: Arc<dyn Inode> = self;
@@ -1673,6 +1726,7 @@ impl Inode for RamFsInode {
                             NodeKind::Dir { .. } => FileType::Directory,
                             NodeKind::Symlink { .. } => FileType::Symlink,
                             NodeKind::Fifo { .. } => FileType::Fifo,
+                            NodeKind::Socket { .. } => FileType::Socket,
                             NodeKind::File { .. } => FileType::Regular,
                         };
                         Ok(Some((
@@ -1689,9 +1743,10 @@ impl Inode for RamFsInode {
                     None => Ok(None),
                 }
             }
-            NodeKind::File { .. } | NodeKind::Symlink { .. } | NodeKind::Fifo { .. } => {
-                Err(FsError::NotDir)
-            }
+            NodeKind::File { .. }
+            | NodeKind::Symlink { .. }
+            | NodeKind::Fifo { .. }
+            | NodeKind::Socket { .. } => Err(FsError::NotDir),
         }
     }
 
@@ -1769,7 +1824,7 @@ impl Inode for RamFsInode {
                 Ok(to_read)
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
-            NodeKind::Fifo { .. } => Err(FsError::Seek),
+            NodeKind::Fifo { .. } | NodeKind::Socket { .. } => Err(FsError::Seek),
         }
     }
 
@@ -1809,7 +1864,7 @@ impl Inode for RamFsInode {
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
             NodeKind::Symlink { .. } => Err(FsError::Invalid), // Symlinks are immutable
-            NodeKind::Fifo { .. } => Err(FsError::Seek),
+            NodeKind::Fifo { .. } | NodeKind::Socket { .. } => Err(FsError::Seek),
         }
     }
 
@@ -1845,7 +1900,9 @@ impl Inode for RamFsInode {
                 Ok((data_in.len(), required_len as u64))
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
-            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } => Err(FsError::Invalid),
+            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } | NodeKind::Socket { .. } => {
+                Err(FsError::Invalid)
+            }
         }
     }
 
@@ -1876,7 +1933,9 @@ impl Inode for RamFsInode {
                 Ok(())
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
-            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } => Err(FsError::Invalid),
+            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } | NodeKind::Socket { .. } => {
+                Err(FsError::Invalid)
+            }
         }
     }
 
@@ -1908,7 +1967,9 @@ impl Inode for RamFsInode {
         let state_lock = match &self.kind {
             NodeKind::File { state } => state,
             NodeKind::Dir { .. } => return Err(FsError::IsDir),
-            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } => return Err(FsError::NotSupported),
+            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } | NodeKind::Socket { .. } => {
+                return Err(FsError::NotSupported)
+            }
         };
         if self.cache_id == 0 {
             return Err(FsError::NotSupported);
@@ -2208,6 +2269,8 @@ impl FileSystem for RamFs {
             RamFsInode::new_dir(self.fs_id, ino, final_perm, uid, gid, &self.retirement)?
         } else if mode.is_fifo() {
             RamFsInode::new_fifo(self.fs_id, ino, final_perm, uid, gid)?
+        } else if mode.is_socket() {
+            RamFsInode::new_socket(self.fs_id, ino, final_perm, uid, gid)?
         } else {
             RamFsInode::new_file(self.fs_id, ino, final_perm, uid, gid)?
         };

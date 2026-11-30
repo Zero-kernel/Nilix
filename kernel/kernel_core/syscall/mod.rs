@@ -68,6 +68,7 @@ mod signal;
 mod socket;
 mod sys;
 mod time;
+mod unix_sock;
 
 #[allow(unused_imports)]
 use abi::*;
@@ -99,9 +100,11 @@ use socket::*;
 use sys::*;
 #[allow(unused_imports)]
 use time::*;
+#[allow(unused_imports)]
+use unix_sock::*;
 
-pub(crate) use abi::SocketFile;
 pub use abi::{run_linux_wire_abi_self_test, LINUX_DIRENT64_NAME_OFFSET};
+pub(crate) use abi::{SocketFile, UnixSocketFile};
 pub use cgroups::CgroupStatsBuf;
 pub use exec::run_exec_disambiguation_self_test;
 pub use futex::{FutexRequest, FutexWakeOp, FutexWakeOpCmp, FutexWakeOpKind};
@@ -1010,6 +1013,9 @@ pub fn syscall_dispatcher(
             }
             Sc::Getpeername => {
                 sys_getpeername(arg0 as i32, arg1 as *mut SockAddrIn, arg2 as *mut u32)
+            }
+            Sc::Socketpair => {
+                sys_socketpair(arg0 as i32, arg1 as i32, arg2 as i32, arg3 as *mut i32)
             }
             Sc::Setsockopt => sys_setsockopt(
                 arg0 as i32,
