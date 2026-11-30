@@ -53,6 +53,12 @@ pub enum WaitKey {
     UnixSocket(u64),
     /// Nested `epoll` instance (keyed by `EpollInstance::id`).
     Epoll(u64),
+    /// N4.3: `eventfd(2)` instance (keyed by `EventFdInstance::id`).
+    EventFd(u64),
+    /// N4.3: `timerfd(2)` instance (keyed by `TimerFdInstance::id`).
+    TimerFd(u64),
+    /// N4.3: `signalfd(2)` instance (keyed by `SignalFdInstance::id`).
+    SignalFd(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -69,6 +75,9 @@ impl WaitKey {
             Self::InetSocket(id) => (2, id),
             Self::UnixSocket(id) => (3, id),
             Self::Epoll(id) => (4, id),
+            Self::EventFd(id) => (8, id),
+            Self::TimerFd(id) => (9, id),
+            Self::SignalFd(id) => (10, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

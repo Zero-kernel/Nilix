@@ -444,6 +444,9 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // N2.6b: Deliver expired process itimers and POSIX timers in safe context.
     crate::time::drain_deferred_process_timers();
 
+    // N4.3: Advance expired timerfds and wake blocked poll/epoll/read waiters.
+    crate::event_fd::drain_deferred_timerfds();
+
     // D3-NETNS-DATAPLANE RX-INGRESS: bounded bring-up RX poll beside the TCP
     // drain. Self-throttled inside the net crate (quiesce flag + ~10ms CAS
     // window + non-reentrant guard); the ready gate above guarantees

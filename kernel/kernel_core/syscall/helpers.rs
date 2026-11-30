@@ -339,6 +339,41 @@ pub fn run_fileops_cap_id_self_test() {
     assert_eq!(edetached.cap_id(), None);
     edetached.set_cap_id(ecid);
     assert_eq!(edetached.cap_id(), Some(ecid));
+
+    // (5) N4.3: EventFdFile, TimerFdFile, and SignalFdFile MUST override cap_id()
+    // and clear it on detached clone for SCM_RIGHTS transfer.
+    let ev_cid = cap::CapId::from_parts(10, 45);
+    let evfile = EventFdFile::new(ev_cid, u64::MAX);
+    let evdesc: &dyn FileOps = &evfile;
+    assert_eq!(evdesc.cap_id(), Some(ev_cid));
+    let evdet = evdesc
+        .try_clone_detached_for_transfer()
+        .expect("self-test eventfd detached clone");
+    assert_eq!(evdet.cap_id(), None);
+    evdet.set_cap_id(ev_cid);
+    assert_eq!(evdet.cap_id(), Some(ev_cid));
+
+    let tm_cid = cap::CapId::from_parts(11, 46);
+    let tmfile = TimerFdFile::new(tm_cid, u64::MAX);
+    let tmdesc: &dyn FileOps = &tmfile;
+    assert_eq!(tmdesc.cap_id(), Some(tm_cid));
+    let tmdet = tmdesc
+        .try_clone_detached_for_transfer()
+        .expect("self-test timerfd detached clone");
+    assert_eq!(tmdet.cap_id(), None);
+    tmdet.set_cap_id(tm_cid);
+    assert_eq!(tmdet.cap_id(), Some(tm_cid));
+
+    let sg_cid = cap::CapId::from_parts(12, 47);
+    let sgfile = SignalFdFile::new(sg_cid, u64::MAX);
+    let sgdesc: &dyn FileOps = &sgfile;
+    assert_eq!(sgdesc.cap_id(), Some(sg_cid));
+    let sgdet = sgdesc
+        .try_clone_detached_for_transfer()
+        .expect("self-test signalfd detached clone");
+    assert_eq!(sgdet.cap_id(), None);
+    sgdet.set_cap_id(sg_cid);
+    assert_eq!(sgdet.cap_id(), Some(sg_cid));
     assert!(
         cloned.cap_id() == Some(cid),
         "U.S3-A2/A3: a dup/fork copy must reference the SAME CapId; the \

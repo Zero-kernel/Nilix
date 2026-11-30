@@ -128,6 +128,15 @@ pub enum EpollTarget {
     Epoll {
         epoll_id: u64,
     },
+    EventFd {
+        eventfd_id: u64,
+    },
+    TimerFd {
+        timerfd_id: u64,
+    },
+    SignalFd {
+        signalfd_id: u64,
+    },
 }
 
 impl EpollTarget {
@@ -247,6 +256,20 @@ pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
                         0
                     }
                 }
+            }
+        }
+        EpollTarget::EventFd { eventfd_id } => match crate::event_fd::get_eventfd(*eventfd_id) {
+            None => EPOLLIN | EPOLLERR | EPOLLHUP,
+            Some(efd) => poll_status_to_epoll_bits(&efd.poll_readiness()),
+        },
+        EpollTarget::TimerFd { timerfd_id } => match crate::event_fd::get_timerfd(*timerfd_id) {
+            None => EPOLLIN | EPOLLERR | EPOLLHUP,
+            Some(tfd) => poll_status_to_epoll_bits(&tfd.poll_readiness()),
+        },
+        EpollTarget::SignalFd { signalfd_id } => {
+            match crate::event_fd::get_signalfd(*signalfd_id) {
+                None => EPOLLIN | EPOLLERR | EPOLLHUP,
+                Some(sfd) => poll_status_to_epoll_bits(&sfd.poll_readiness()),
             }
         }
     }

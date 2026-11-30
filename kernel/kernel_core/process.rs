@@ -5873,10 +5873,7 @@ impl Process {
     }
 
     #[inline]
-    pub(crate) fn capability_lookup(
-        &self,
-        cap_id: cap::CapId,
-    ) -> Result<cap::CapEntry, cap::CapError> {
+    pub fn capability_lookup(&self, cap_id: cap::CapId) -> Result<cap::CapEntry, cap::CapError> {
         self.cap_table.lookup(cap_id)
     }
 
@@ -5991,6 +5988,20 @@ impl Process {
             }
         }
         None
+    }
+
+    /// N4.3: Re-queue a signal popped by `signalfd(2)` read if user `copyout`
+    /// faults (`EFAULT`), ensuring zero lost signals without duplicating
+    /// standard (non-RT) signals in `rt_sigqueue`.
+    pub(crate) fn requeue_signalfd_rollback(
+        &mut self,
+        signal: crate::signal::Signal,
+        info: crate::signal::SigInfo,
+    ) {
+        if signal.is_realtime() || !self.rt_sigqueue.has_signal(signal) {
+            let _ = self.rt_sigqueue.push(info);
+        }
+        self.pending_signals.set(signal);
     }
 
     /// GAP-5 G7 (review D3, Linux `recalc_sigpending` with

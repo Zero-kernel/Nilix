@@ -1,0 +1,1420 @@
+//! N4.3: Linux-compatible `eventfd(2)`, `timerfd(2)`, and `signalfd(2)` core engines.
+//!
+//! All three descriptors integrate directly with Nilix's unified [`WaitKey`]
+//! notification hub so `poll(2)`, `select(2)`, `epoll_wait(2)`, and blocking
+//! `read(2)`/`write(2)` all wake with sub-millisecond event-driven latency.
+//!
+//! # Architecture & Safety Invariants
+//!
+//! - **Zero boot-time heap**: `EVENTFD_TABLE`, `TIMERFD_TABLE`, and
+//!   `SIGNALFD_TABLE` are `const`-initialized `AdmittedMap`s.
+//! - **Zero idle overhead**:
+//!   - `on_timer_tick()` performs a single lock-free `Acquire` load of
+//!     `NEXT_TIMERFD_EXPIRY_NS` (`u64::MAX` when no timerfd is armed).
+//!   - `signal::send_signal_inner()` performs a single lock-free `Acquire` load
+//!     of `ACTIVE_SIGNALFDS` (`0` when no signalfd exists).
+//! - **Usercopy outside locks with `EFAULT` rollback**: every `read_with_commit`
+//!   claims data under its leaf lock, releases all locks, runs `copyout`, and
+//!   rolls back on `EFAULT` so counters, expirations, and signals are never lost.
+//! - **Strict lock hierarchy**:
+//!   Never hold `EVENTFD_TABLE`/`TIMERFD_TABLE`/`SIGNALFD_TABLE` or any instance
+//!   `inner` lock while calling `wait_q.wake_*`, `wait_key::notify_wait_key`,
+//!   `epoll::detach_watches_for_wait_key`, or locking any `Process`.
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, HeapCharge, HeapClass};
+use spin::{Mutex, RwLock};
+
+use crate::poll::PollStatus;
+use crate::process::{current_pid, get_process};
+use crate::signal::{SigInfo, Signal};
+use crate::syscall::SyscallError;
+use crate::wait_key::{self, WaitKey};
+
+// ============================================================================
+// Linux x86-64 ABI Constants
+// ============================================================================
+
+/// `eventfd2(2)` flags (Linux x86-64 ABI).
+pub const EFD_SEMAPHORE: u32 = 1;
+pub const EFD_NONBLOCK: u32 = 0o4000;
+pub const EFD_CLOEXEC: u32 = 0o200_0000;
+pub const EFD_VALID_FLAGS: u32 = EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC;
+
+/// `timerfd_create(2)` flags (Linux x86-64 ABI).
+pub const TFD_NONBLOCK: u32 = 0o4000;
+pub const TFD_CLOEXEC: u32 = 0o200_0000;
+pub const TFD_VALID_CREATE_FLAGS: u32 = TFD_NONBLOCK | TFD_CLOEXEC;
+
+/// `timerfd_settime(2)` flags (Linux x86-64 ABI).
+pub const TFD_TIMER_ABSTIME: u32 = 1;
+pub const TFD_TIMER_CANCEL_ON_SET: u32 = 2;
+pub const TFD_VALID_SETTIME_FLAGS: u32 = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
+
+/// `signalfd4(2)` flags (Linux x86-64 ABI).
+pub const SFD_NONBLOCK: u32 = 0o4000;
+pub const SFD_CLOEXEC: u32 = 0o200_0000;
+pub const SFD_VALID_FLAGS: u32 = SFD_NONBLOCK | SFD_CLOEXEC;
+
+/// Supported Linux clock IDs for `timerfd_create(2)`.
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+pub const CLOCK_BOOTTIME: i32 = 7;
+
+/// Global per-family instance caps (DoS-bounded).
+pub const EVENTFD_MAX_INSTANCES: usize = 256;
+pub const TIMERFD_MAX_INSTANCES: usize = 256;
+pub const SIGNALFD_MAX_INSTANCES: usize = 256;
+
+const NS_PER_SEC: u64 = 1_000_000_000;
+const O_NONBLOCK_FLAG: u32 = 0o4000;
+
+/// Exact Linux x86-64 wire size of `struct signalfd_siginfo`.
+pub const SIGNALFD_SIGINFO_SIZE: usize = 128;
+
+// ============================================================================
+// 1. EventFd Engine
+// ============================================================================
+
+struct EventFdInner {
+    count: u64,
+    closed: bool,
+}
+
+/// Core kernel object for one `eventfd(2)` instance.
+pub struct EventFdInstance {
+    pub id: u64,
+    semaphore: bool,
+    nonblock: AtomicBool,
+    refcount: AtomicUsize,
+    rx_seq: AtomicU64,
+    tx_seq: AtomicU64,
+    rx_wait: net::WaitQueue,
+    tx_wait: net::WaitQueue,
+    inner: Mutex<EventFdInner>,
+    _arc_charge: HeapCharge,
+}
+
+impl EventFdInstance {
+    fn try_new_arc(
+        id: u64,
+        initval: u32,
+        semaphore: bool,
+        nonblock: bool,
+    ) -> Result<Arc<Self>, SyscallError> {
+        let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let reservation =
+            try_reserve_heap(HeapClass::SocketObject, bytes).map_err(|_| SyscallError::ENOMEM)?;
+        let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+        Arc::try_new(Self {
+            id,
+            semaphore,
+            nonblock: AtomicBool::new(nonblock),
+            refcount: AtomicUsize::new(1),
+            rx_seq: AtomicU64::new(0),
+            tx_seq: AtomicU64::new(0),
+            rx_wait: net::WaitQueue::new(HeapClass::SocketObject),
+            tx_wait: net::WaitQueue::new(HeapClass::SocketObject),
+            inner: Mutex::new(EventFdInner {
+                count: initval as u64,
+                closed: false,
+            }),
+            _arc_charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    #[inline]
+    pub fn increment_refcount(&self) {
+        let _ = self
+            .refcount
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+    }
+
+    #[inline]
+    pub fn decrement_refcount(&self) -> usize {
+        let prev = self.refcount.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "EventFdInstance refcount underflow");
+        prev.saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_nonblock(&self) -> bool {
+        self.nonblock.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_nonblock(&self, nb: bool) {
+        self.nonblock.store(nb, Ordering::Release);
+    }
+
+    #[inline]
+    fn bump_rx_seq(&self) {
+        let _ = self
+            .rx_seq
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.wrapping_add(1))
+            });
+    }
+
+    #[inline]
+    fn bump_tx_seq(&self) {
+        let _ = self
+            .tx_seq
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.wrapping_add(1))
+            });
+    }
+
+    /// Compute readiness for `poll`/`select`/`epoll`.
+    pub fn poll_readiness(&self) -> PollStatus {
+        let g = self.inner.lock();
+        if g.closed {
+            return PollStatus {
+                readable: true,
+                writable: false,
+                hup: true,
+                err: false,
+                rdhup: false,
+            };
+        }
+        PollStatus {
+            readable: g.count > 0,
+            writable: g.count < u64::MAX - 1,
+            hup: false,
+            err: g.count == u64::MAX,
+            rdhup: false,
+        }
+    }
+
+    /// Linux `read(2)` on an `eventfd`: reads an 8-byte `u64` counter value,
+    /// rolling back on `copyout` error (`EFAULT`) so events are never lost.
+    pub fn read_with_commit(
+        &self,
+        buf_len: usize,
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        if buf_len < 8 {
+            return Err(SyscallError::EINVAL);
+        }
+
+        loop {
+            let seq = self.rx_seq.load(Ordering::SeqCst);
+            let claimed = {
+                let mut g = self.inner.lock();
+                if g.closed {
+                    return Err(SyscallError::EBADF);
+                }
+                if g.count > 0 {
+                    let (val, remaining) = if self.semaphore {
+                        g.count -= 1;
+                        (1u64, g.count)
+                    } else {
+                        let v = g.count;
+                        g.count = 0;
+                        (v, 0u64)
+                    };
+                    Some((val, remaining))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((val, remaining)) = claimed {
+                let bytes = val.to_ne_bytes();
+                if let Err(err) = copyout(&bytes) {
+                    // Roll back claimed count so EFAULT never loses events.
+                    {
+                        let mut g = self.inner.lock();
+                        if !g.closed {
+                            g.count = g.count.saturating_add(val).min(u64::MAX - 1);
+                        }
+                    }
+                    self.bump_rx_seq();
+                    self.rx_wait.wake_all();
+                    wait_key::notify_wait_key(WaitKey::EventFd(self.id));
+                    return Err(err);
+                }
+                if remaining > 0 {
+                    // Semaphore relay wake so additional blocked readers never starve.
+                    self.bump_rx_seq();
+                    self.rx_wait.wake_one();
+                }
+                self.bump_tx_seq();
+                self.tx_wait.wake_all();
+                wait_key::notify_wait_key(WaitKey::EventFd(self.id));
+                return Ok(8);
+            }
+
+            if self.is_nonblock() {
+                return Err(SyscallError::EAGAIN);
+            }
+
+            if let Some(pid) = current_pid() {
+                if crate::process::wait_should_abort(pid)
+                    || crate::signal::has_deliverable_signal(pid)
+                {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+
+            if self.rx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            crate::reschedule_if_needed();
+            if self.rx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            match self.rx_wait.wait_with_timeout(None) {
+                net::WaitOutcome::Woken => continue,
+                net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Err(SyscallError::EBADF),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        }
+    }
+
+    /// Linux `write(2)` on an `eventfd`: adds an 8-byte `u64` value (`!= u64::MAX`)
+    /// to the counter, blocking (or returning `EAGAIN` if `EFD_NONBLOCK`) if it
+    /// would overflow `u64::MAX - 1`.
+    pub fn write(&self, buf: &[u8]) -> Result<usize, SyscallError> {
+        if buf.len() < 8 {
+            return Err(SyscallError::EINVAL);
+        }
+        let add = u64::from_ne_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        if add == u64::MAX {
+            return Err(SyscallError::EINVAL);
+        }
+
+        loop {
+            let seq = self.tx_seq.load(Ordering::SeqCst);
+            let added = {
+                let mut g = self.inner.lock();
+                if g.closed {
+                    return Err(SyscallError::EBADF);
+                }
+                let max_room = (u64::MAX - 1).saturating_sub(g.count);
+                if add <= max_room {
+                    g.count += add;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if added {
+                if add > 0 {
+                    self.bump_rx_seq();
+                    self.rx_wait.wake_all();
+                    wait_key::notify_wait_key(WaitKey::EventFd(self.id));
+                }
+                return Ok(8);
+            }
+
+            if self.is_nonblock() {
+                return Err(SyscallError::EAGAIN);
+            }
+
+            if let Some(pid) = current_pid() {
+                if crate::process::wait_should_abort(pid)
+                    || crate::signal::has_deliverable_signal(pid)
+                {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+
+            if self.tx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            crate::reschedule_if_needed();
+            if self.tx_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            match self.tx_wait.wait_with_timeout(None) {
+                net::WaitOutcome::Woken => continue,
+                net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Err(SyscallError::EBADF),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        }
+    }
+}
+
+static EVENTFD_TABLE: RwLock<AdmittedMap<u64, Arc<EventFdInstance>>> =
+    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static NEXT_EVENTFD_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn get_eventfd(id: u64) -> Option<Arc<EventFdInstance>> {
+    EVENTFD_TABLE.read().get(&id).cloned()
+}
+
+pub fn create_eventfd(
+    initval: u32,
+    semaphore: bool,
+    nonblock: bool,
+) -> Result<Arc<EventFdInstance>, SyscallError> {
+    let id = NEXT_EVENTFD_ID
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+        .map_err(|_| SyscallError::EMFILE)?;
+    let efd = EventFdInstance::try_new_arc(id, initval, semaphore, nonblock)?;
+    let mut table = EVENTFD_TABLE.write();
+    if table.len() >= EVENTFD_MAX_INSTANCES {
+        drop(table);
+        drop(efd);
+        return Err(SyscallError::EMFILE);
+    }
+    if table.try_insert(id, efd.clone()).is_err() {
+        drop(table);
+        drop(efd);
+        return Err(SyscallError::ENOMEM);
+    }
+    Ok(efd)
+}
+
+pub fn close_eventfd(id: u64) {
+    let Some(efd) = EVENTFD_TABLE.write().remove(&id) else {
+        return;
+    };
+    {
+        let mut g = efd.inner.lock();
+        g.closed = true;
+    }
+    efd.bump_rx_seq();
+    efd.bump_tx_seq();
+    efd.rx_wait.close();
+    efd.rx_wait.wake_all();
+    efd.tx_wait.close();
+    efd.tx_wait.wake_all();
+    wait_key::notify_wait_key(WaitKey::EventFd(id));
+    crate::epoll::detach_watches_for_wait_key(WaitKey::EventFd(id));
+    drop(efd);
+}
+
+// ============================================================================
+// 2. TimerFd Engine
+// ============================================================================
+
+struct TimerFdInner {
+    /// Armed monotonic-clock expiry deadline in nanoseconds (`None` = disarmed).
+    expiry_mono_ns: Option<u64>,
+    /// Periodic reload interval in nanoseconds (`0` = one-shot).
+    interval_ns: u64,
+    /// Accumulated unread expiration count.
+    expirations: u64,
+    closed: bool,
+}
+
+impl TimerFdInner {
+    /// Advance expiration state against `now_mono`. Returns `true` iff at least
+    /// one new expiration occurred.
+    fn advance(&mut self, now_mono: u64) -> bool {
+        let Some(exp) = self.expiry_mono_ns else {
+            return false;
+        };
+        if now_mono < exp {
+            return false;
+        }
+        if self.interval_ns == 0 {
+            self.expirations = self.expirations.saturating_add(1);
+            self.expiry_mono_ns = None;
+        } else {
+            let overdue = now_mono.saturating_sub(exp);
+            let extra = overdue / self.interval_ns;
+            let ticks = extra.saturating_add(1);
+            self.expirations = self.expirations.saturating_add(ticks);
+            self.expiry_mono_ns = Some(exp.saturating_add(ticks.saturating_mul(self.interval_ns)));
+        }
+        true
+    }
+}
+
+/// Core kernel object for one `timerfd(2)` instance.
+pub struct TimerFdInstance {
+    pub id: u64,
+    pub clockid: i32,
+    nonblock: AtomicBool,
+    refcount: AtomicUsize,
+    notify_seq: AtomicU64,
+    wait_q: net::WaitQueue,
+    inner: Mutex<TimerFdInner>,
+    _arc_charge: HeapCharge,
+}
+
+impl TimerFdInstance {
+    fn try_new_arc(id: u64, clockid: i32, nonblock: bool) -> Result<Arc<Self>, SyscallError> {
+        let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let reservation =
+            try_reserve_heap(HeapClass::SocketObject, bytes).map_err(|_| SyscallError::ENOMEM)?;
+        let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+        Arc::try_new(Self {
+            id,
+            clockid,
+            nonblock: AtomicBool::new(nonblock),
+            refcount: AtomicUsize::new(1),
+            notify_seq: AtomicU64::new(0),
+            wait_q: net::WaitQueue::new(HeapClass::SocketObject),
+            inner: Mutex::new(TimerFdInner {
+                expiry_mono_ns: None,
+                interval_ns: 0,
+                expirations: 0,
+                closed: false,
+            }),
+            _arc_charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    #[inline]
+    pub fn increment_refcount(&self) {
+        let _ = self
+            .refcount
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+    }
+
+    #[inline]
+    pub fn decrement_refcount(&self) -> usize {
+        let prev = self.refcount.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "TimerFdInstance refcount underflow");
+        prev.saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_nonblock(&self) -> bool {
+        self.nonblock.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_nonblock(&self, nb: bool) {
+        self.nonblock.store(nb, Ordering::Release);
+    }
+
+    #[inline]
+    fn bump_notify_seq(&self) {
+        let _ = self
+            .notify_seq
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.wrapping_add(1))
+            });
+    }
+
+    /// Convert a `(tv_sec, tv_nsec)` pair to nanoseconds, validating Linux bounds.
+    pub fn timespec_to_ns(sec: i64, nsec: i64) -> Result<u64, SyscallError> {
+        if sec < 0 || !(0..NS_PER_SEC as i64).contains(&nsec) {
+            return Err(SyscallError::EINVAL);
+        }
+        Ok((sec as u64)
+            .saturating_mul(NS_PER_SEC)
+            .saturating_add(nsec as u64))
+    }
+
+    /// Convert nanoseconds to `(tv_sec, tv_nsec)`.
+    #[inline]
+    pub const fn ns_to_timespec(ns: u64) -> (i64, i64) {
+        ((ns / NS_PER_SEC) as i64, (ns % NS_PER_SEC) as i64)
+    }
+
+    /// Arm or disarm this timerfd (`timerfd_settime(2)`).
+    /// Returns the previous `(interval_ns, remaining_ns)`.
+    pub fn settime(
+        &self,
+        flags: u32,
+        new_interval_ns: u64,
+        new_value_ns: u64,
+    ) -> Result<(u64, u64), SyscallError> {
+        if (flags & !TFD_VALID_SETTIME_FLAGS) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
+        let now_mono = crate::time::monotonic_ns();
+        let now_real = crate::time::realtime_ns();
+
+        let (old_interval, old_remaining, expired_now) = {
+            let mut g = self.inner.lock();
+            if g.closed {
+                return Err(SyscallError::EBADF);
+            }
+            let _ = g.advance(now_mono);
+            let old_int = g.interval_ns;
+            let old_rem = match g.expiry_mono_ns {
+                Some(exp) => exp.saturating_sub(now_mono),
+                None => 0,
+            };
+
+            // Linux timerfd_settime always clears prior unread expirations.
+            g.expirations = 0;
+
+            if new_value_ns == 0 {
+                // Disarm timer.
+                g.expiry_mono_ns = None;
+                g.interval_ns = 0;
+                (old_int, old_rem, false)
+            } else {
+                g.interval_ns = new_interval_ns;
+                if abstime && self.clockid == CLOCK_REALTIME && new_value_ns <= now_real {
+                    // Exact CLOCK_REALTIME past-deadline math (never clamps at boot-time
+                    // 0 in monotonic space, preserving exact overrun count and periodic phase).
+                    let overdue = now_real.saturating_sub(new_value_ns);
+                    if new_interval_ns == 0 {
+                        g.expirations = 1;
+                        g.expiry_mono_ns = None;
+                    } else {
+                        let ticks = (overdue / new_interval_ns).saturating_add(1);
+                        let rem_to_next = new_interval_ns - (overdue % new_interval_ns);
+                        g.expirations = ticks;
+                        g.expiry_mono_ns = Some(now_mono.saturating_add(rem_to_next));
+                    }
+                    (old_int, old_rem, true)
+                } else {
+                    let target_mono = if abstime {
+                        if self.clockid == CLOCK_REALTIME {
+                            now_mono.saturating_add(new_value_ns.saturating_sub(now_real))
+                        } else {
+                            new_value_ns
+                        }
+                    } else {
+                        now_mono.saturating_add(new_value_ns)
+                    };
+                    g.expiry_mono_ns = Some(target_mono);
+                    let fired = g.advance(now_mono);
+                    (old_int, old_rem, fired)
+                }
+            }
+        };
+
+        recompute_next_timerfd_expiry();
+
+        if expired_now {
+            self.bump_notify_seq();
+            self.wait_q.wake_all();
+            wait_key::notify_wait_key(WaitKey::TimerFd(self.id));
+        }
+
+        Ok((old_interval, old_remaining))
+    }
+
+    /// Query current `(interval_ns, remaining_ns)` (`timerfd_gettime(2)`).
+    pub fn gettime(&self) -> Result<(u64, u64), SyscallError> {
+        let now_mono = crate::time::monotonic_ns();
+        let (interval, remaining, fired) = {
+            let mut g = self.inner.lock();
+            if g.closed {
+                return Err(SyscallError::EBADF);
+            }
+            let fired = g.advance(now_mono);
+            let rem = match g.expiry_mono_ns {
+                Some(exp) => exp.saturating_sub(now_mono),
+                None => 0,
+            };
+            (g.interval_ns, rem, fired)
+        };
+        if fired {
+            recompute_next_timerfd_expiry();
+            self.bump_notify_seq();
+            self.wait_q.wake_all();
+            wait_key::notify_wait_key(WaitKey::TimerFd(self.id));
+        }
+        Ok((interval, remaining))
+    }
+
+    /// Compute readiness for `poll`/`select`/`epoll`.
+    pub fn poll_readiness(&self) -> PollStatus {
+        let now_mono = crate::time::monotonic_ns();
+        let (closed, readable, fired) = {
+            let mut g = self.inner.lock();
+            if g.closed {
+                (true, true, false)
+            } else {
+                let fired = g.advance(now_mono);
+                (false, g.expirations > 0, fired)
+            }
+        };
+        if fired {
+            recompute_next_timerfd_expiry();
+            // Wake any thread blocked in `read(timerfd)` since we already
+            // advanced `expiry_mono_ns` ahead of `drain_deferred_timerfds()`.
+            self.bump_notify_seq();
+            self.wait_q.wake_all();
+        }
+        if closed {
+            PollStatus {
+                readable: true,
+                writable: false,
+                hup: true,
+                err: false,
+                rdhup: false,
+            }
+        } else {
+            PollStatus {
+                readable,
+                writable: false,
+                hup: false,
+                err: false,
+                rdhup: false,
+            }
+        }
+    }
+
+    /// Linux `read(2)` on a `timerfd`: reads an 8-byte `u64` expiration count,
+    /// rolling back on `EFAULT` so expirations are never lost.
+    pub fn read_with_commit(
+        &self,
+        buf_len: usize,
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        if buf_len < 8 {
+            return Err(SyscallError::EINVAL);
+        }
+
+        loop {
+            let seq = self.notify_seq.load(Ordering::SeqCst);
+            let now_mono = crate::time::monotonic_ns();
+            let (claimed, remaining_ns, fired) = {
+                let mut g = self.inner.lock();
+                if g.closed {
+                    return Err(SyscallError::EBADF);
+                }
+                let fired = g.advance(now_mono);
+                if g.expirations > 0 {
+                    let count = g.expirations;
+                    g.expirations = 0;
+                    (Some(count), None, fired)
+                } else {
+                    let rem = g
+                        .expiry_mono_ns
+                        .map(|exp| exp.saturating_sub(now_mono).max(1_000_000));
+                    (None, rem, fired)
+                }
+            };
+            if fired {
+                recompute_next_timerfd_expiry();
+            }
+
+            if let Some(count) = claimed {
+                let bytes = count.to_ne_bytes();
+                if let Err(err) = copyout(&bytes) {
+                    {
+                        let mut g = self.inner.lock();
+                        if !g.closed {
+                            g.expirations = g.expirations.saturating_add(count);
+                        }
+                    }
+                    self.bump_notify_seq();
+                    self.wait_q.wake_all();
+                    wait_key::notify_wait_key(WaitKey::TimerFd(self.id));
+                    return Err(err);
+                }
+                return Ok(8);
+            }
+
+            if self.is_nonblock() {
+                return Err(SyscallError::EAGAIN);
+            }
+
+            if let Some(pid) = current_pid() {
+                if crate::process::wait_should_abort(pid)
+                    || crate::signal::has_deliverable_signal(pid)
+                {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+
+            if self.notify_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            crate::reschedule_if_needed();
+            if self.notify_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            match self.wait_q.wait_with_timeout(remaining_ns) {
+                net::WaitOutcome::Woken => continue,
+                net::WaitOutcome::TimedOut => {
+                    // Check if timer actually expired or if no hooks are installed.
+                    if current_pid().is_none() {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    continue;
+                }
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Err(SyscallError::EBADF),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        }
+    }
+}
+
+static TIMERFD_TABLE: RwLock<AdmittedMap<u64, Arc<TimerFdInstance>>> =
+    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static NEXT_TIMERFD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Earliest armed `timerfd` monotonic expiry in nanoseconds (`u64::MAX` when idle).
+static NEXT_TIMERFD_EXPIRY_NS: AtomicU64 = AtomicU64::new(u64::MAX);
+static TIMERFD_DEFERRED: AtomicBool = AtomicBool::new(false);
+
+pub fn get_timerfd(id: u64) -> Option<Arc<TimerFdInstance>> {
+    TIMERFD_TABLE.read().get(&id).cloned()
+}
+
+pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstance>, SyscallError> {
+    if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
+        return Err(SyscallError::EINVAL);
+    }
+    let id = NEXT_TIMERFD_ID
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+        .map_err(|_| SyscallError::EMFILE)?;
+    let tfd = TimerFdInstance::try_new_arc(id, clockid, nonblock)?;
+    let mut table = TIMERFD_TABLE.write();
+    if table.len() >= TIMERFD_MAX_INSTANCES {
+        drop(table);
+        drop(tfd);
+        return Err(SyscallError::EMFILE);
+    }
+    if table.try_insert(id, tfd.clone()).is_err() {
+        drop(table);
+        drop(tfd);
+        return Err(SyscallError::ENOMEM);
+    }
+    Ok(tfd)
+}
+
+pub fn close_timerfd(id: u64) {
+    let Some(tfd) = TIMERFD_TABLE.write().remove(&id) else {
+        return;
+    };
+    {
+        let mut g = tfd.inner.lock();
+        g.closed = true;
+        g.expiry_mono_ns = None;
+    }
+    recompute_next_timerfd_expiry();
+    tfd.bump_notify_seq();
+    tfd.wait_q.close();
+    tfd.wait_q.wake_all();
+    wait_key::notify_wait_key(WaitKey::TimerFd(id));
+    crate::epoll::detach_watches_for_wait_key(WaitKey::TimerFd(id));
+    drop(tfd);
+}
+
+fn recompute_next_timerfd_expiry() {
+    let mut earliest = u64::MAX;
+    let table = TIMERFD_TABLE.read();
+    for tfd in table.values() {
+        if let Some(exp) = tfd.inner.lock().expiry_mono_ns {
+            if exp < earliest {
+                earliest = exp;
+            }
+        }
+    }
+    NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
+}
+
+/// Lock-free IRQ check called from `time::on_timer_tick()`.
+/// Costs ONE `Acquire` load when no timerfd is armed.
+#[inline]
+pub fn check_timerfd_tick_irq(now_mono: Option<u64>) {
+    let next_exp = NEXT_TIMERFD_EXPIRY_NS.load(Ordering::Acquire);
+    if next_exp != u64::MAX {
+        let now = now_mono.unwrap_or_else(crate::time::monotonic_ns);
+        if now >= next_exp {
+            TIMERFD_DEFERRED.store(true, Ordering::Release);
+            crate::request_resched_from_irq();
+        }
+    }
+}
+
+/// Process-context deferred drain called from `scheduler_hook::process_deferred_work()`.
+/// Advances all expired timerfds, recomputes `NEXT_TIMERFD_EXPIRY_NS`, and wakes
+/// all blocked `read`/`poll`/`select`/`epoll` waiters strictly outside locks.
+pub fn drain_deferred_timerfds() {
+    if !TIMERFD_DEFERRED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let now_mono = crate::time::monotonic_ns();
+    let mut fired_ids = [0u64; TIMERFD_MAX_INSTANCES];
+    let mut fired_len = 0usize;
+    let mut earliest = u64::MAX;
+
+    {
+        let table = TIMERFD_TABLE.read();
+        for (&id, tfd) in table.iter() {
+            let mut g = tfd.inner.lock();
+            if g.closed {
+                continue;
+            }
+            if g.advance(now_mono) && fired_len < fired_ids.len() {
+                fired_ids[fired_len] = id;
+                fired_len += 1;
+            }
+            if let Some(exp) = g.expiry_mono_ns {
+                if exp < earliest {
+                    earliest = exp;
+                }
+            }
+        }
+    }
+    NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
+
+    for &id in &fired_ids[..fired_len] {
+        if let Some(tfd) = get_timerfd(id) {
+            tfd.bump_notify_seq();
+            tfd.wait_q.wake_all();
+        }
+        wait_key::notify_wait_key(WaitKey::TimerFd(id));
+    }
+}
+
+// ============================================================================
+// 3. SignalFd Engine
+// ============================================================================
+
+/// Encode a kernel [`SigInfo`] into the exact 128-byte Linux x86-64
+/// `struct signalfd_siginfo` wire layout.
+pub fn encode_signalfd_siginfo(sig: Signal, info: SigInfo, dst: &mut [u8; SIGNALFD_SIGINFO_SIZE]) {
+    dst.fill(0);
+    let signo = if info.signo != 0 {
+        info.signo as u32
+    } else {
+        sig.as_u8() as u32
+    };
+    dst[0..4].copy_from_slice(&signo.to_ne_bytes()); // ssi_signo @ 0
+    dst[4..8].copy_from_slice(&info.errno.to_ne_bytes()); // ssi_errno @ 4
+    dst[8..12].copy_from_slice(&info.code.to_ne_bytes()); // ssi_code @ 8
+    dst[12..16].copy_from_slice(&(info.pid as u32).to_ne_bytes()); // ssi_pid @ 12
+    dst[16..20].copy_from_slice(&info.uid.to_ne_bytes()); // ssi_uid @ 16
+    dst[44..48].copy_from_slice(&(info.value as i32).to_ne_bytes()); // ssi_int @ 44
+    dst[48..56].copy_from_slice(&info.value.to_ne_bytes()); // ssi_ptr @ 48
+}
+
+/// Core kernel object for one `signalfd(2)` instance.
+pub struct SignalFdInstance {
+    pub id: u64,
+    mask: AtomicU64,
+    nonblock: AtomicBool,
+    closed: AtomicBool,
+    refcount: AtomicUsize,
+    notify_seq: AtomicU64,
+    wait_q: net::WaitQueue,
+    _arc_charge: HeapCharge,
+}
+
+impl SignalFdInstance {
+    fn try_new_arc(id: u64, raw_mask: u64, nonblock: bool) -> Result<Arc<Self>, SyscallError> {
+        let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let reservation =
+            try_reserve_heap(HeapClass::SocketObject, bytes).map_err(|_| SyscallError::ENOMEM)?;
+        let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+        let clean_mask = raw_mask & !crate::signal::uncatchable_mask();
+        Arc::try_new(Self {
+            id,
+            mask: AtomicU64::new(clean_mask),
+            nonblock: AtomicBool::new(nonblock),
+            closed: AtomicBool::new(false),
+            refcount: AtomicUsize::new(1),
+            notify_seq: AtomicU64::new(0),
+            wait_q: net::WaitQueue::new(HeapClass::SocketObject),
+            _arc_charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    #[inline]
+    pub fn increment_refcount(&self) {
+        let _ = self
+            .refcount
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+    }
+
+    #[inline]
+    pub fn decrement_refcount(&self) -> usize {
+        let prev = self.refcount.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "SignalFdInstance refcount underflow");
+        prev.saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn mask(&self) -> u64 {
+        self.mask.load(Ordering::Acquire)
+    }
+
+    pub fn update_mask(&self, raw_mask: u64) {
+        let clean_mask = raw_mask & !crate::signal::uncatchable_mask();
+        self.mask.store(clean_mask, Ordering::Release);
+        self.bump_notify_seq();
+        self.wait_q.wake_all();
+        wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+    }
+
+    #[inline]
+    pub fn is_nonblock(&self) -> bool {
+        self.nonblock.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_nonblock(&self, nb: bool) {
+        self.nonblock.store(nb, Ordering::Release);
+    }
+
+    #[inline]
+    fn bump_notify_seq(&self) {
+        let _ = self
+            .notify_seq
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.wrapping_add(1))
+            });
+    }
+
+    /// Compute readiness for `poll`/`select`/`epoll` by inspecting the calling
+    /// thread's pending signals against this signalfd's mask (Linux `signalfd_poll`).
+    pub fn poll_readiness(&self) -> PollStatus {
+        if self.closed.load(Ordering::Acquire) {
+            return PollStatus {
+                readable: true,
+                writable: false,
+                hup: true,
+                err: false,
+                rdhup: false,
+            };
+        }
+        let mask = self.mask();
+        let readable = if mask == 0 {
+            false
+        } else if let Some(pid) = current_pid() {
+            if let Some(proc_arc) = get_process(pid) {
+                let proc = proc_arc.lock();
+                (proc.pending_bits() & mask) != 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        PollStatus {
+            readable,
+            writable: false,
+            hup: false,
+            err: false,
+            rdhup: false,
+        }
+    }
+
+    /// Linux `read(2)` on a `signalfd`: dequeues 1..N matching pending signals
+    /// from the calling thread/group into 128-byte `signalfd_siginfo` structs,
+    /// rolling back on `EFAULT` so signals are never lost.
+    pub fn read_with_commit(
+        &self,
+        buf_len: usize,
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        if buf_len < SIGNALFD_SIGINFO_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+        const MAX_BATCH: usize = 8;
+        let max_records = (buf_len / SIGNALFD_SIGINFO_SIZE).min(MAX_BATCH);
+
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(SyscallError::EBADF);
+            }
+            let seq = self.notify_seq.load(Ordering::SeqCst);
+            let mask = self.mask();
+
+            let mut popped: [(Signal, SigInfo); MAX_BATCH] =
+                [(Signal::SIGUSR1, SigInfo::default_for(Signal::SIGUSR1)); MAX_BATCH];
+            let mut count = 0usize;
+            let mut more_matching = false;
+            let mut other_deliverable = false;
+            let nonblock = self.is_nonblock();
+
+            {
+                let mut proc = proc_arc.lock();
+                while count < max_records {
+                    if let Some((sig, info)) = proc.take_pending_for_sigwait(mask) {
+                        popped[count] = (sig, info);
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count > 0 {
+                    more_matching = (proc.pending_bits() & mask) != 0;
+                } else if !nonblock {
+                    let actions = proc.sigactions.lock();
+                    other_deliverable = crate::signal::select_for_delivery(
+                        proc.wait_pending_bits() & !mask & !crate::signal::uncatchable_mask(),
+                        proc.blocked,
+                        proc.in_signal_handler,
+                        &actions,
+                        crate::signal::DeliveryMode::AnyActionable,
+                    )
+                    .is_some();
+                }
+            }
+
+            if count > 0 {
+                let mut wire = [0u8; MAX_BATCH * SIGNALFD_SIGINFO_SIZE];
+                for (i, &(sig, info)) in popped[..count].iter().enumerate() {
+                    let off = i * SIGNALFD_SIGINFO_SIZE;
+                    let slot: &mut [u8; SIGNALFD_SIGINFO_SIZE] = (&mut wire
+                        [off..off + SIGNALFD_SIGINFO_SIZE])
+                        .try_into()
+                        .expect("128B slice");
+                    encode_signalfd_siginfo(sig, info, slot);
+                }
+                let total_bytes = count * SIGNALFD_SIGINFO_SIZE;
+                if let Err(err) = copyout(&wire[..total_bytes]) {
+                    // Roll back popped signals into the calling task so EFAULT never drops them.
+                    {
+                        let mut proc = proc_arc.lock();
+                        for &(sig, info) in &popped[..count] {
+                            proc.requeue_signalfd_rollback(sig, info);
+                        }
+                    }
+                    self.bump_notify_seq();
+                    self.wait_q.wake_all();
+                    wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+                    return Err(err);
+                }
+                if more_matching {
+                    self.bump_notify_seq();
+                    self.wait_q.wake_one();
+                }
+                return Ok(total_bytes);
+            }
+
+            if nonblock {
+                return Err(SyscallError::EAGAIN);
+            }
+            if other_deliverable || crate::process::wait_should_abort(pid) {
+                return Err(SyscallError::EINTR);
+            }
+
+            if self.notify_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            crate::reschedule_if_needed();
+            if self.notify_seq.load(Ordering::SeqCst) != seq {
+                continue;
+            }
+            match self.wait_q.wait_with_timeout(None) {
+                net::WaitOutcome::Woken => continue,
+                net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Err(SyscallError::EBADF),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        }
+    }
+}
+
+static SIGNALFD_TABLE: RwLock<AdmittedMap<u64, Arc<SignalFdInstance>>> =
+    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static NEXT_SIGNALFD_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_SIGNALFDS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub fn has_active_signalfds() -> bool {
+    ACTIVE_SIGNALFDS.load(Ordering::Acquire) != 0
+}
+
+pub fn get_signalfd(id: u64) -> Option<Arc<SignalFdInstance>> {
+    SIGNALFD_TABLE.read().get(&id).cloned()
+}
+
+pub fn create_signalfd(
+    raw_mask: u64,
+    nonblock: bool,
+) -> Result<Arc<SignalFdInstance>, SyscallError> {
+    let id = NEXT_SIGNALFD_ID
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+        .map_err(|_| SyscallError::EMFILE)?;
+    let sfd = SignalFdInstance::try_new_arc(id, raw_mask, nonblock)?;
+    let mut table = SIGNALFD_TABLE.write();
+    if table.len() >= SIGNALFD_MAX_INSTANCES {
+        drop(table);
+        drop(sfd);
+        return Err(SyscallError::EMFILE);
+    }
+    if table.try_insert(id, sfd.clone()).is_err() {
+        drop(table);
+        drop(sfd);
+        return Err(SyscallError::ENOMEM);
+    }
+    let _ =
+        ACTIVE_SIGNALFDS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+    Ok(sfd)
+}
+
+pub fn close_signalfd(id: u64) {
+    let Some(sfd) = ({
+        let mut table = SIGNALFD_TABLE.write();
+        let removed = table.remove(&id);
+        if removed.is_some() {
+            let prev = ACTIVE_SIGNALFDS.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "ACTIVE_SIGNALFDS underflow");
+        }
+        removed
+    }) else {
+        return;
+    };
+    sfd.closed.store(true, Ordering::Release);
+    sfd.bump_notify_seq();
+    sfd.wait_q.close();
+    sfd.wait_q.wake_all();
+    wait_key::notify_wait_key(WaitKey::SignalFd(id));
+    crate::epoll::detach_watches_for_wait_key(WaitKey::SignalFd(id));
+    drop(sfd);
+}
+
+/// Wake every `signalfd` watching `signal` (called from `signal::send_signal_inner`
+/// strictly AFTER releasing all `Process` locks).
+pub fn notify_signalfds_for_signal(signal: Signal) {
+    if !has_active_signalfds() {
+        return;
+    }
+    let bit = signal.bit();
+    let mut matched = [0u64; SIGNALFD_MAX_INSTANCES];
+    let mut n = 0usize;
+    {
+        let table = SIGNALFD_TABLE.read();
+        for (&id, sfd) in table.iter() {
+            if (sfd.mask() & bit) != 0 && n < matched.len() {
+                matched[n] = id;
+                n += 1;
+            }
+        }
+    }
+    for &id in &matched[..n] {
+        if let Some(sfd) = get_signalfd(id) {
+            sfd.bump_notify_seq();
+            sfd.wait_q.wake_all();
+        }
+        wait_key::notify_wait_key(WaitKey::SignalFd(id));
+    }
+}
+
+/// Shared status-flags helper for `FileOps::status_flags` on N4.3 descriptors.
+#[inline]
+pub const fn nonblock_to_o_flags(nonblock: bool) -> u32 {
+    if nonblock {
+        2 | O_NONBLOCK_FLAG // O_RDWR | O_NONBLOCK
+    } else {
+        2 // O_RDWR
+    }
+}
+
+// ============================================================================
+// Hosted Unit Tests (N4.3)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn n4_3_eventfd_normal_semaphore_overflow_and_efault_rollback() {
+        mm::publish_heap_budgets();
+
+        // 1. Normal mode: initval=3, add 4 => read returns 7, then EAGAIN.
+        let efd = create_eventfd(3, false, true).expect("eventfd");
+        assert!(efd.poll_readiness().readable);
+        assert!(efd.poll_readiness().writable);
+        assert_eq!(efd.write(&4u64.to_ne_bytes()), Ok(8));
+
+        // Short read/write rejected with EINVAL.
+        assert_eq!(
+            efd.read_with_commit(4, &mut |_| Ok(())),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(efd.write(&[1, 2, 3, 4]), Err(SyscallError::EINVAL));
+        // u64::MAX rejected with EINVAL.
+        assert_eq!(
+            efd.write(&u64::MAX.to_ne_bytes()),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Simulated EFAULT must preserve count=7!
+        assert_eq!(
+            efd.read_with_commit(8, &mut |_| Err(SyscallError::EFAULT)),
+            Err(SyscallError::EFAULT)
+        );
+        let mut out = [0u8; 8];
+        assert_eq!(
+            efd.read_with_commit(8, &mut |b| {
+                out.copy_from_slice(b);
+                Ok(())
+            }),
+            Ok(8)
+        );
+        assert_eq!(u64::from_ne_bytes(out), 7);
+        assert!(!efd.poll_readiness().readable);
+        assert_eq!(
+            efd.read_with_commit(8, &mut |_| Ok(())),
+            Err(SyscallError::EAGAIN)
+        );
+
+        // Overflow boundary: write u64::MAX - 1 fills counter; next +1 -> EAGAIN.
+        assert_eq!(efd.write(&(u64::MAX - 1).to_ne_bytes()), Ok(8));
+        assert!(!efd.poll_readiness().writable);
+        assert_eq!(efd.write(&1u64.to_ne_bytes()), Err(SyscallError::EAGAIN));
+        close_eventfd(efd.id);
+
+        // 2. Semaphore mode: initval=2 -> two reads each return 1, third EAGAIN.
+        let sfd = create_eventfd(2, true, true).expect("sem eventfd");
+        for _ in 0..2 {
+            assert_eq!(
+                sfd.read_with_commit(8, &mut |b| {
+                    out.copy_from_slice(b);
+                    Ok(())
+                }),
+                Ok(8)
+            );
+            assert_eq!(u64::from_ne_bytes(out), 1);
+        }
+        assert_eq!(
+            sfd.read_with_commit(8, &mut |_| Ok(())),
+            Err(SyscallError::EAGAIN)
+        );
+        close_eventfd(sfd.id);
+    }
+
+    #[test]
+    fn n4_3_timerfd_oneshot_periodic_overrun_disarm_and_abstime() {
+        mm::publish_heap_budgets();
+
+        // Invalid clock rejected with EINVAL.
+        assert!(create_timerfd(99, true).is_err());
+
+        let tfd = create_timerfd(CLOCK_MONOTONIC, true).expect("timerfd");
+        assert!(!tfd.poll_readiness().readable);
+        assert_eq!(
+            tfd.read_with_commit(8, &mut |_| Ok(())),
+            Err(SyscallError::EAGAIN)
+        );
+
+        // Ensure monotonic clock is non-zero in hosted tests (where TICK_COUNT starts at 0)
+        // so an absolute deadline in the past is strictly > 0 (0 disarms timerfd).
+        for _ in 0..10 {
+            crate::time::on_timer_tick();
+        }
+        let now = crate::time::monotonic_ns();
+        let past_exp = now.saturating_sub(3_500_000).max(1);
+        let (old_int, old_rem) = tfd
+            .settime(TFD_TIMER_ABSTIME, 1_000_000, past_exp)
+            .expect("settime abstime");
+        assert_eq!((old_int, old_rem), (0, 0));
+        assert!(tfd.poll_readiness().readable);
+
+        // EFAULT rollback preserves unread expirations.
+        assert_eq!(
+            tfd.read_with_commit(8, &mut |_| Err(SyscallError::EFAULT)),
+            Err(SyscallError::EFAULT)
+        );
+        let mut out = [0u8; 8];
+        assert_eq!(
+            tfd.read_with_commit(8, &mut |b| {
+                out.copy_from_slice(b);
+                Ok(())
+            }),
+            Ok(8)
+        );
+        let exp_count = u64::from_ne_bytes(out);
+        assert!(exp_count >= 1, "expected immediate expiry count >= 1");
+
+        // Disarm returns previous interval=1ms and clears armed deadline.
+        let (prev_int, _prev_rem) = tfd.settime(0, 0, 0).expect("disarm");
+        assert_eq!(prev_int, 1_000_000);
+        assert_eq!(tfd.gettime().unwrap(), (0, 0));
+        assert!(!tfd.poll_readiness().readable);
+
+        close_timerfd(tfd.id);
+    }
+
+    #[test]
+    fn n4_3_signalfd_lifecycle_mask_and_siginfo_wire_layout() {
+        mm::publish_heap_budgets();
+
+        // SIGKILL (bit 8) and SIGSTOP (bit 18) must be stripped from mask.
+        let raw = Signal::SIGUSR1.bit() | Signal::SIGKILL.bit() | Signal::SIGSTOP.bit();
+        let sfd = create_signalfd(raw, true).expect("signalfd");
+        assert_eq!(sfd.mask(), Signal::SIGUSR1.bit());
+        assert!(has_active_signalfds());
+
+        // Update mask to SIGUSR2.
+        sfd.update_mask(Signal::SIGUSR2.bit() | Signal::SIGKILL.bit());
+        assert_eq!(sfd.mask(), Signal::SIGUSR2.bit());
+
+        // Verify exact 128-byte Linux signalfd_siginfo wire encoding.
+        let info = SigInfo {
+            signo: Signal::SIGUSR2.as_u8() as i32,
+            errno: 0,
+            code: -1, // SI_QUEUE
+            pid: 4242,
+            uid: 1000,
+            value: 0x1122_3344_5566_7788,
+        };
+        let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
+        encode_signalfd_siginfo(Signal::SIGUSR2, info, &mut wire);
+        assert_eq!(u32::from_ne_bytes(wire[0..4].try_into().unwrap()), 12); // SIGUSR2 = 12
+        assert_eq!(i32::from_ne_bytes(wire[8..12].try_into().unwrap()), -1);
+        assert_eq!(u32::from_ne_bytes(wire[12..16].try_into().unwrap()), 4242);
+        assert_eq!(u32::from_ne_bytes(wire[16..20].try_into().unwrap()), 1000);
+        assert_eq!(
+            i32::from_ne_bytes(wire[44..48].try_into().unwrap()),
+            0x5566_7788u32 as i32
+        );
+        assert_eq!(
+            u64::from_ne_bytes(wire[48..56].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+
+        close_signalfd(sfd.id);
+    }
+
+    #[test]
+    fn n4_3_timerfd_realtime_past_abstime_and_lazy_poll_wake() {
+        mm::publish_heap_budgets();
+
+        // Advance monotonic clock to >= 5ms and seed a wall-clock offset of 100s
+        // so a CLOCK_REALTIME deadline 50s in the past precedes boot time (0 mono).
+        for _ in 0..5 {
+            crate::time::on_timer_tick();
+        }
+        let now_real = crate::time::realtime_ns();
+        let tfd = create_timerfd(CLOCK_REALTIME, true).expect("realtime timerfd");
+        // Set deadline 2.5ms in the past with 1ms interval -> exact overrun count = 3.
+        let past_real = now_real.saturating_sub(2_500_000).max(1);
+        let expected_min = (now_real.saturating_sub(past_real) / 1_000_000) + 1;
+        tfd.settime(TFD_TIMER_ABSTIME, 1_000_000, past_real)
+            .expect("realtime past abstime");
+
+        let mut out = [0u8; 8];
+        assert_eq!(
+            tfd.read_with_commit(8, &mut |b| {
+                out.copy_from_slice(b);
+                Ok(())
+            }),
+            Ok(8)
+        );
+        assert!(u64::from_ne_bytes(out) >= expected_min);
+
+        // Verify lazy advance in poll_readiness bumps notify_seq so a concurrent
+        // blocked read(tfd) is never stranded.
+        let tfd2 = create_timerfd(CLOCK_MONOTONIC, true).expect("mono timerfd");
+        tfd2.settime(0, 0, 1_000_000).expect("arm 1ms");
+        let seq_before = tfd2.notify_seq.load(Ordering::SeqCst);
+        for _ in 0..2 {
+            crate::time::on_timer_tick();
+        }
+        assert!(tfd2.poll_readiness().readable);
+        assert_ne!(tfd2.notify_seq.load(Ordering::SeqCst), seq_before);
+
+        close_timerfd(tfd.id);
+        close_timerfd(tfd2.id);
+    }
+}

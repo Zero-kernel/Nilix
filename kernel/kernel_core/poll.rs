@@ -185,6 +185,15 @@ pub enum PollArm {
     UnixSocket { cap_id: cap::CapId, unix_id: u64 },
     /// N4.2: An epoll fd; resolved to `Arc<EpollInstance>` fresh in the probe pass.
     Epoll { cap_id: cap::CapId, epoll_id: u64 },
+    /// N4.3: An eventfd; resolved to `Arc<EventFdInstance>` fresh in the probe pass.
+    EventFd { cap_id: cap::CapId, eventfd_id: u64 },
+    /// N4.3: A timerfd; resolved to `Arc<TimerFdInstance>` fresh in the probe pass.
+    TimerFd { cap_id: cap::CapId, timerfd_id: u64 },
+    /// N4.3: A signalfd; resolved to `Arc<SignalFdInstance>` fresh in the probe pass.
+    SignalFd {
+        cap_id: cap::CapId,
+        signalfd_id: u64,
+    },
 }
 
 impl PollArm {
@@ -204,6 +213,9 @@ impl PollArm {
             Self::Socket { socket_id, .. } => Some(WaitKey::InetSocket(*socket_id)),
             Self::UnixSocket { unix_id, .. } => Some(WaitKey::UnixSocket(*unix_id)),
             Self::Epoll { epoll_id, .. } => Some(WaitKey::Epoll(*epoll_id)),
+            Self::EventFd { eventfd_id, .. } => Some(WaitKey::EventFd(*eventfd_id)),
+            Self::TimerFd { timerfd_id, .. } => Some(WaitKey::TimerFd(*timerfd_id)),
+            Self::SignalFd { signalfd_id, .. } => Some(WaitKey::SignalFd(*signalfd_id)),
         }
     }
 
