@@ -782,10 +782,11 @@ pub(super) fn try_admitted_zeroed_io_buffer(len: usize) -> Result<AdmittedVec<u8
 }
 
 /// Maximum I/O size serviced from a per-call stack scratch buffer instead of
+/// Maximum transfer length handled on the 64 KiB kernel stack without
 /// allocating an admitted `BlockingIo` heap vector. Uses zero kernel heap
-/// bytes, so it cannot contribute to heap exhaustion while avoiding allocator
-/// and admission contention on small pipe/console transfers.
-pub(super) const SMALL_IO_STACK_BUF: usize = 256;
+/// bytes (6.25% of the 64 KiB kernel stack), eliminating allocator and
+/// admission overhead on <= 4 KiB read/write/pread64/pwrite64/readv/writev.
+pub(super) const SMALL_IO_STACK_BUF: usize = 4096;
 
 /// Stack-or-heap scratch buffer for `sys_read`/`sys_write`/`sys_writev_console`.
 pub(super) enum IoScratchBuffer {
@@ -1699,10 +1700,40 @@ pub(super) static FD_READ_CALLBACK: spin::Once<FdReadCallback> = spin::Once::new
 pub(super) static FD_WRITE_CALLBACK: spin::Once<FdWriteCallback> = spin::Once::new();
 pub(super) static FD_CLOSE_CALLBACK: spin::Once<FdCloseCallback> = spin::Once::new();
 pub(super) static VFS_OPEN_CALLBACK: spin::Once<VfsOpenCallback> = spin::Once::new();
+pub(super) static FUTEX_CALLBACK: spin::Once<FutexCallback> = spin::Once::new();
+pub(super) static VFS_LSEEK_CALLBACK: spin::Once<VfsLseekCallback> = spin::Once::new();
+pub(super) static VFS_DURABILITY_CALLBACKS: spin::Once<VfsDurabilityCallbacks> = spin::Once::new();
+pub(super) static VFS_PREAD_CALLBACK: spin::Once<VfsPreadCallback> = spin::Once::new();
+pub(super) static VFS_PWRITE_CALLBACK: spin::Once<VfsPwriteCallback> = spin::Once::new();
 
 #[inline]
 pub(super) fn get_vfs_open_callback() -> Option<VfsOpenCallback> {
     VFS_OPEN_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_futex_callback() -> Option<FutexCallback> {
+    FUTEX_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_lseek_callback() -> Option<VfsLseekCallback> {
+    VFS_LSEEK_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_durability_callbacks() -> Option<VfsDurabilityCallbacks> {
+    VFS_DURABILITY_CALLBACKS.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_pread_callback() -> Option<VfsPreadCallback> {
+    VFS_PREAD_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_pwrite_callback() -> Option<VfsPwriteCallback> {
+    VFS_PWRITE_CALLBACK.get().copied()
 }
 
 #[inline]
@@ -1726,16 +1757,12 @@ pub(super) fn get_fd_close_callback() -> Option<FdCloseCallback> {
 }
 
 lazy_static::lazy_static! {
-    /// Futex 操作回调
-    pub(super) static ref FUTEX_CALLBACK: spin::Mutex<Option<FutexCallback>> = spin::Mutex::new(None);
     /// VFS 带 resolve 标志的打开文件回调 (openat2)
     pub(super) static ref VFS_OPEN_WITH_RESOLVE_CALLBACK: spin::Mutex<Option<VfsOpenWithResolveCallback>> = spin::Mutex::new(None);
     /// VFS stat 回调
     pub(super) static ref VFS_STAT_CALLBACK: spin::Mutex<Option<VfsStatCallback>> = spin::Mutex::new(None);
     /// M0-4: VFS read-whole-file-for-exec 回调
     pub(super) static ref VFS_READ_FILE_CALLBACK: spin::Mutex<Option<VfsReadFileCallback>> = spin::Mutex::new(None);
-    /// VFS lseek 回调
-    pub(super) static ref VFS_LSEEK_CALLBACK: spin::Mutex<Option<VfsLseekCallback>> = spin::Mutex::new(None);
     /// VFS 创建回调
     pub(super) static ref VFS_CREATE_CALLBACK: spin::Mutex<Option<VfsCreateCallback>> = spin::Mutex::new(None);
     /// VFS 删除回调
@@ -1746,14 +1773,8 @@ lazy_static::lazy_static! {
     pub(super) static ref VFS_READDIR_CALLBACK: spin::Mutex<Option<VfsReaddirCallback>> = spin::Mutex::new(None);
     /// VFS 截断回调
     pub(super) static ref VFS_TRUNCATE_CALLBACK: spin::Mutex<Option<VfsTruncateCallback>> = spin::Mutex::new(None);
-    /// ST-K4 durability callbacks
-    pub(super) static ref VFS_DURABILITY_CALLBACKS: spin::Mutex<Option<VfsDurabilityCallbacks>> = spin::Mutex::new(None);
     /// Shutdown sync callback invoked when PID 1 exits cleanly
     pub(super) static ref VFS_SHUTDOWN_SYNC_CALLBACK: spin::Mutex<Option<fn()>> = spin::Mutex::new(None);
-    /// VFS positioned read callback (pread64)
-    pub(super) static ref VFS_PREAD_CALLBACK: spin::Mutex<Option<VfsPreadCallback>> = spin::Mutex::new(None);
-    /// VFS positioned write callback (pwrite64)
-    pub(super) static ref VFS_PWRITE_CALLBACK: spin::Mutex<Option<VfsPwriteCallback>> = spin::Mutex::new(None);
     /// VFS symlink creation callback (M0-6 SLICE 3)
     pub(super) static ref VFS_SYMLINK_CALLBACK: spin::Mutex<Option<VfsSymlinkCallback>> = spin::Mutex::new(None);
     /// VFS readlink callback (M0-6 SLICE 3)
@@ -1787,7 +1808,7 @@ pub fn register_fd_close_callback(cb: FdCloseCallback) {
 
 /// 注册 Futex 操作回调
 pub fn register_futex_callback(cb: FutexCallback) {
-    *FUTEX_CALLBACK.lock() = Some(cb);
+    FUTEX_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS 打开文件回调
@@ -1812,7 +1833,7 @@ pub fn register_vfs_read_file_callback(cb: VfsReadFileCallback) {
 
 /// 注册 VFS lseek 回调
 pub fn register_vfs_lseek_callback(cb: VfsLseekCallback) {
-    *VFS_LSEEK_CALLBACK.lock() = Some(cb);
+    VFS_LSEEK_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS 创建回调
@@ -1846,7 +1867,7 @@ pub fn register_vfs_durability_callbacks(
     sync: fn() -> Result<(), SyscallError>,
     sync_file_range: fn(i32, i64, i64, u32) -> Result<(), SyscallError>,
 ) {
-    *VFS_DURABILITY_CALLBACKS.lock() = Some(VfsDurabilityCallbacks {
+    VFS_DURABILITY_CALLBACKS.call_once(|| VfsDurabilityCallbacks {
         fsync,
         sync,
         sync_file_range,
@@ -1869,12 +1890,12 @@ pub fn invoke_vfs_shutdown_sync() {
 
 /// 注册 VFS positioned read 回调 (pread64)
 pub fn register_vfs_pread_callback(cb: VfsPreadCallback) {
-    *VFS_PREAD_CALLBACK.lock() = Some(cb);
+    VFS_PREAD_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS positioned write 回调 (pwrite64)
 pub fn register_vfs_pwrite_callback(cb: VfsPwriteCallback) {
-    *VFS_PWRITE_CALLBACK.lock() = Some(cb);
+    VFS_PWRITE_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS symlink 创建回调 (M0-6 SLICE 3)

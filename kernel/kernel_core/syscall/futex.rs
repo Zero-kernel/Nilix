@@ -422,15 +422,15 @@ pub(super) fn sys_futex(
 
     // R190-1 FIX: MAC-mediate the futex operation (raw Linux op word) after
     // argument validation and before any word read, wait or wake. Unreadable
-    // credentials fail closed with EPERM, as at syscall entry.
-    let lsm_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-    lsm::hook_ipc_futex(&lsm_ctx, uaddr, linux_op).map_err(lsm_error_to_syscall)?;
+    // credentials fail closed with EPERM, as at syscall entry. Skip PCB/Arc
+    // lookup when LSM is in permissive no-op mode.
+    if !lsm::is_permissive_noop() {
+        let lsm_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        lsm::hook_ipc_futex(&lsm_ctx, uaddr, linux_op).map_err(lsm_error_to_syscall)?;
+    }
 
-    // 获取回调函数
-    let futex_fn = {
-        let callback = FUTEX_CALLBACK.lock();
-        *callback.as_ref().ok_or(SyscallError::ENOSYS)?
-    };
+    // 获取回调函数（无锁原子读取）
+    let futex_fn = get_futex_callback().ok_or(SyscallError::ENOSYS)?;
 
     // 对于 WAIT/WAIT_BITSET/WAIT_REQUEUE_PI/CMP_REQUEUE(_PI)，需要先读取当前值。
     // The read also faults the word's page in; the IPC side re-reads it

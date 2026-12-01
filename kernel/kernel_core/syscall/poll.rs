@@ -221,11 +221,13 @@ pub(super) fn poll_snapshot_kinds(
     for e in entries.iter_mut() {
         e.kind = FdKind::Nval;
     }
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let p = proc_arc.lock();
-    for e in entries.iter_mut() {
-        e.kind = poll_classify(&p, e.fd);
-    }
+    crate::process::with_process_ref(pid, |proc_arc| {
+        let p = proc_arc.lock();
+        for e in entries.iter_mut() {
+            e.kind = poll_classify(&p, e.fd);
+        }
+    })
+    .ok_or(SyscallError::ESRCH)?;
     Ok(())
 }
 
@@ -380,10 +382,11 @@ pub(super) fn poll_wait_loop(
     entries: &mut [PollEntry],
     timeout_ms: Option<u64>,
     select_mode: bool,
+    preflight_writable: Option<(u64, usize)>,
 ) -> Result<usize, SyscallError> {
-    let start = crate::time::get_ticks();
-
-    // Fast path for non-blocking poll (timeout == 0): skip waiter registration.
+    // Fast path for non-blocking poll (timeout == 0): skip waiter registration
+    // and skip `get_ticks()` / page-table preflight (`poll_writeback_revents`
+    // immediately validates writability on return).
     if timeout_ms == Some(0) {
         let n = poll_scan(pid, entries)?;
         if select_mode
@@ -395,6 +398,8 @@ pub(super) fn poll_wait_loop(
         }
         return Ok(n);
     }
+
+    let start = crate::time::get_ticks();
 
     // Initial snapshot + scan before registering a blocking wait slot so
     // already-ready FDs return immediately with zero hub contention.
@@ -408,6 +413,13 @@ pub(super) fn poll_wait_loop(
     }
     if n0 > 0 {
         return Ok(n0);
+    }
+    // Preflight writability BEFORE blocking so a read-only/unmapped user
+    // pollfd array surfaces EFAULT immediately instead of sleeping forever.
+    if let Some((fds, bytes)) = preflight_writable {
+        if bytes > 0 {
+            verify_user_memory(fds as *const u8, bytes, true)?;
+        }
     }
     if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
         return Err(SyscallError::EINTR);
@@ -511,23 +523,90 @@ pub(super) fn poll_wait_loop(
     }
 }
 
-/// Copy in `nfds` pollfd structs and build the entry vec (fallible). Validates +
-/// preflights the array WRITABLE (revents are written back even on timeout/EINTR)
-/// so a faulting buffer surfaces before the wait, and clears any garbage the
-/// caller preset in `revents`.
+/// Maximum pollfd count kept inline on the kernel stack without allocating
+/// admitted `BlockingIo` heap vectors.
+const SMALL_POLL_INLINE: usize = 8;
+
+/// Stack-or-heap `PollEntry` collection for `poll`/`ppoll`.
+pub(super) enum SmallPollEntries {
+    Inline {
+        buf: [PollEntry; SMALL_POLL_INLINE],
+        len: usize,
+    },
+    Heap(AdmittedVec<PollEntry>),
+}
+
+impl core::ops::Deref for SmallPollEntries {
+    type Target = [PollEntry];
+
+    #[inline]
+    fn deref(&self) -> &[PollEntry] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl core::ops::DerefMut for SmallPollEntries {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [PollEntry] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+/// Copy in `nfds` pollfd structs and build the entry buffer (fallible).
+/// For `nfds <= 8`, uses zero heap allocations; for blocking calls, writability
+/// is preflighted before sleeping in [`poll_wait_loop`] (and non-blocking/ready
+/// returns validate via `poll_writeback_revents`).
 pub(super) fn poll_copyin_pollfds(
     fds: u64,
     nfds: usize,
     bytes: usize,
-) -> Result<AdmittedVec<PollEntry>, SyscallError> {
+) -> Result<SmallPollEntries, SyscallError> {
+    if nfds == 0 {
+        return Ok(SmallPollEntries::Inline {
+            buf: core::array::from_fn(|_| PollEntry {
+                fd: -1,
+                events: 0,
+                revents: 0,
+                kind: FdKind::Skip,
+            }),
+            len: 0,
+        });
+    }
+    validate_user_ptr(fds as *const u8, bytes)?;
+    if nfds <= SMALL_POLL_INLINE {
+        let mut pfds = [crate::poll::PollFd::default(); SMALL_POLL_INLINE];
+        // lint-repr-c-copy: allow (PollFd[] {i32,i16,i16} = 8 bytes, no padding; user→kernel)
+        let dst = unsafe { core::slice::from_raw_parts_mut(pfds.as_mut_ptr() as *mut u8, bytes) };
+        copy_from_user(dst, fds as *const u8)?;
+        let buf = core::array::from_fn(|i| {
+            if i < nfds {
+                PollEntry {
+                    fd: pfds[i].fd,
+                    events: pfds[i].events,
+                    revents: 0,
+                    kind: FdKind::Skip,
+                }
+            } else {
+                PollEntry {
+                    fd: -1,
+                    events: 0,
+                    revents: 0,
+                    kind: FdKind::Skip,
+                }
+            }
+        });
+        return Ok(SmallPollEntries::Inline { buf, len: nfds });
+    }
     // Both the retained PollEntry vector and the temporary wire-image vector
     // participate in the same aggregate class. The entry owner is returned and
     // remains charged through wait cancellation and final copyout.
     let mut entries = try_admitted_vec(mm::HeapClass::BlockingIo, nfds)?;
-    if nfds == 0 {
-        return Ok(entries);
-    }
-    validate_user_ptr(fds as *const u8, bytes)?;
     verify_user_memory(fds as *const u8, bytes, true)?;
     let mut pfds = try_admitted_vec::<crate::poll::PollFd>(mm::HeapClass::BlockingIo, nfds)?;
     pfds.resize(nfds, crate::poll::PollFd::default());
@@ -542,7 +621,7 @@ pub(super) fn poll_copyin_pollfds(
             kind: FdKind::Skip,
         });
     }
-    Ok(entries)
+    Ok(SmallPollEntries::Heap(entries))
 }
 
 /// Write each entry's `revents` back to the user pollfd array (Linux writes ONLY
@@ -667,7 +746,8 @@ pub(super) fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> Result<usize, Sysca
 
     let mut entries = poll_copyin_pollfds(fds, nfds, bytes)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, false);
+    let preflight = (nfds > 0 && nfds <= SMALL_POLL_INLINE).then_some((fds, bytes));
+    let r = poll_wait_loop(pid, &mut entries, timeout_ms, false, preflight);
     match r {
         Ok(n) => {
             poll_writeback_revents(fds, &entries)?;
@@ -720,17 +800,16 @@ pub(super) fn sys_ppoll(
     let mut entries = poll_copyin_pollfds(fds, nfds, bytes)?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    // Mask swap = the LAST op before the wait; hold this Arc across the wait
-    // (never re-lookup by pid — a None lookup would silently skip the restore).
-    let old_mask: Option<u64> = new_mask.map(|m| {
+    // Mask swap = the LAST op before the wait; only acquire `proc_arc` when a
+    // temporary sigmask was supplied (avoids PROCESS_TABLE lock + Arc clone on
+    // common `ppoll(..., NULL, 8)` calls).
+    let mask_state: Option<(ProcessArc, u64)> = if let Some(m) = new_mask {
+        let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
         let (old, retarget) = {
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
-            // GAP-5 G7 (review D2): a group signal the temporary mask lets
-            // through ends the wait at once, as Linux set_user_sigmask does.
             let retarget = p
                 .recalc_shared_signals(true)
                 .then(|| Arc::clone(&p.thread_group));
@@ -739,23 +818,24 @@ pub(super) fn sys_ppoll(
         if let Some(group) = retarget {
             crate::process::retarget_shared_signals(pid, &group);
         }
-        old
-    });
+        Some((proc_arc, old))
+    } else {
+        None
+    };
 
-    let start = crate::time::get_ticks();
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, false);
+    let start = if !tmo.is_null() && timeout_ms.is_some() {
+        crate::time::get_ticks()
+    } else {
+        0
+    };
+    let preflight = (nfds > 0 && nfds <= SMALL_POLL_INLINE).then_some((fds, bytes));
+    let r = poll_wait_loop(pid, &mut entries, timeout_ms, false, preflight);
 
-    // Restore-or-stash the original mask, BEFORE any write-back. Deliverability is
-    // computed FROM the already-held guard `p` (has_deliverable_signal_locked) —
-    // calling the pid-keyed has_deliverable_signal here would re-lock this same
-    // non-reentrant Process mutex on the same CPU and self-deadlock.
-    if let Some(old) = old_mask {
+    // Restore-or-stash the original mask, BEFORE any write-back.
+    if let Some((proc_arc, old)) = mask_state {
         let mut p = proc_arc.lock();
         if matches!(r, Err(SyscallError::EINTR)) && crate::signal::has_deliverable_signal_locked(&p)
         {
-            // TIF_RESTORE_SIGMASK: leave the temp mask live so the just-woken
-            // signal delivers under it at the dispatcher tail; stash the original
-            // for maybe_deliver_signal / poll_restore_sigmask_tail to restore.
             p.poll_restore_blocked = Some(old);
             crate::process::bump_syscall_slow_event_seq();
         } else {
@@ -967,8 +1047,12 @@ pub(super) fn sys_select(
     let mut entries = select_build_entries(words, &rset, &wset, &eset, nb)?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let start = crate::time::get_ticks();
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true);
+    let start = if !tv.is_null() && timeout_ms.is_some() {
+        crate::time::get_ticks()
+    } else {
+        0
+    };
+    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true, None);
 
     // Remaining-time write-back on EVERY return path (raw-Linux; ignore fault).
     if !tv.is_null() {
@@ -1036,15 +1120,12 @@ pub(super) fn sys_pselect6(
     let mut entries = select_build_entries(words, &rset, &wset, &eset, nb)?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-
-    let old_mask: Option<u64> = new_mask.map(|m| {
+    let mask_state: Option<(ProcessArc, u64)> = if let Some(m) = new_mask {
+        let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
         let (old, retarget) = {
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
-            // GAP-5 G7 (review D2): a group signal the temporary mask lets
-            // through ends the wait at once, as Linux set_user_sigmask does.
             let retarget = p
                 .recalc_shared_signals(true)
                 .then(|| Arc::clone(&p.thread_group));
@@ -1053,15 +1134,20 @@ pub(super) fn sys_pselect6(
         if let Some(group) = retarget {
             crate::process::retarget_shared_signals(pid, &group);
         }
-        old
-    });
+        Some((proc_arc, old))
+    } else {
+        None
+    };
 
-    let start = crate::time::get_ticks();
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true);
+    let start = if !ts.is_null() && timeout_ms.is_some() {
+        crate::time::get_ticks()
+    } else {
+        0
+    };
+    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true, None);
 
-    // Restore-or-stash the original mask (see sys_ppoll): compute deliverability
-    // from the held guard `p`, never the pid-keyed helper (self-deadlock).
-    if let Some(old) = old_mask {
+    // Restore-or-stash the original mask (see sys_ppoll).
+    if let Some((proc_arc, old)) = mask_state {
         let mut p = proc_arc.lock();
         if matches!(r, Err(SyscallError::EINTR)) && crate::signal::has_deliverable_signal_locked(&p)
         {

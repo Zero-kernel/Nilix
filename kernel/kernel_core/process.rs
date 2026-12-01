@@ -584,6 +584,10 @@ impl FileOps for ConsoleFile {
         "ConsoleFile"
     }
 
+    fn try_seek_fast(&self, _offset: i64, _whence: i32) -> Option<Result<u64, SyscallError>> {
+        Some(Err(SyscallError::ESPIPE))
+    }
+
     fn stat(&self) -> Result<VfsStat, SyscallError> {
         Ok(VfsStat {
             dev: 0,
@@ -757,10 +761,18 @@ pub trait FileOps: Send + Sync {
     }
 
     /// Acquire a zero-allocation direct I/O handle under `Process` lock for
-    /// single-lock `sys_read`/`sys_write` dispatch (invoked and dropped
-    /// strictly outside `Process` lock). Default returns `None`, falling back
-    /// to `fd_read_callback`/`fd_write_callback`.
+    /// single-lock `sys_read`/`sys_write`/`sys_pread64`/`sys_pwrite64` dispatch
+    /// (invoked and dropped strictly outside `Process` lock). Default returns
+    /// `None`, falling back to registered callbacks.
     fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+        None
+    }
+
+    /// Lock-order-safe fast `lseek` under `Process` lock for leaf-only modes
+    /// (`SEEK_SET`/`SEEK_CUR` or immediate `ESPIPE`), returning `None` when
+    /// inode/VFS locks are required (`SEEK_END`) so `sys_lseek` drops `Process`
+    /// lock first (preserving `R130-2`).
+    fn try_seek_fast(&self, _offset: i64, _whence: i32) -> Option<Result<u64, SyscallError>> {
         None
     }
 
@@ -10632,21 +10644,26 @@ pub fn syscall_clean_tail_eligible(syscall_num: u64) -> bool {
         | 9 | 10 | 11 | 12 // mmap, mprotect, munmap, brk
         | 17 | 18   // pread64, pwrite64
         | 19 | 20   // readv, writev
-        | 21 | 22 | 23 // access, pipe, select
+        | 21 | 22 | 23 | 24 // access, pipe, select, sched_yield
         | 25 | 28   // mremap, madvise
-        | 32 | 33 | 35 // dup, dup2, nanosleep
+        | 32 | 33 | 35 | 36 | 37 | 38 // dup, dup2, nanosleep, getitimer, alarm, setitimer
         | 39        // getpid
         | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 // sockets
-        | 72        // fcntl
-        | 96        // gettimeofday
-        | 102 | 104 | 107 | 108 | 110 | 111 | 121 | 124 // uid/gid/ppid/pgrp/pgid/sid
+        | 63        // uname
+        | 72 | 73 | 74 | 75 | 76 | 77 | 78 | 79 | 80 | 81 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 // fcntl, flock, fsync..umask
+        | 96 | 97 | 98 | 99 | 100 // gettimeofday, getrlimit, getrusage, sysinfo, times
+        | 102 | 104 | 107 | 108 | 110 | 111 | 115 | 118 | 120 | 121 | 124 | 125 // uid/gid/groups/resuid/resgid/ppid/pgrp/pgid/sid/capget
+        | 131       // sigaltstack
+        | 137 | 138 | 140 | 141 // statfs, fstatfs, getpriority, setpriority
+        | 149 | 150 | 151 | 152 // mlock, munlock, mlockall, munlockall
         | 186       // gettid
-        | 201 | 202 // time, futex
-        | 213 | 232 | 233 // epoll_create, epoll_wait, epoll_ctl
+        | 201 | 202 | 204 // time, futex, sched_getaffinity
+        | 213 | 217 | 218 | 232 | 233 // epoll_create, getdents64, set_tid_address, epoll_wait, epoll_ctl
         | 228 | 229 | 230 // clock_gettime, clock_getres, clock_nanosleep
-        | 257 | 262 // openat, newfstatat
-        | 280 | 283 | 284 | 286 | 287 | 288 | 290 | 291 | 292 | 293 // utimensat, timerfd*, eventfd*, accept4, epoll_create1, dup3, pipe2
-        | 318 // getrandom
+        | 257 | 260 | 262 | 263 | 264 | 265 | 266 | 267 | 268 | 269 // *at metadata ops
+        | 270 | 271 // pselect6, ppoll (sigmask stash bumps SYSCALL_SLOW_EVENT_SEQ)
+        | 280 | 282 | 283 | 284 | 286 | 287 | 288 | 289 | 290 | 291 | 292 | 293 // utimensat, signalfd*, timerfd*, eventfd*, accept4, epoll_create1, dup3, pipe2
+        | 302 | 309 | 316 | 318 | 319 | 324 | 332 // prlimit64, getcpu, renameat2, getrandom, memfd_create, membarrier, statx
     )
 }
 

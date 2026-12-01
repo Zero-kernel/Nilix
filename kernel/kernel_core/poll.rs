@@ -228,6 +228,8 @@ enum OwnedDirectRwInner {
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
         write: unsafe fn(*const u8, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        pread: unsafe fn(*const u8, u64, &mut [u8]) -> Result<usize, crate::syscall::SyscallError>,
+        pwrite: unsafe fn(*const u8, u64, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
         drop_in_place: unsafe fn(*mut u8),
     },
 }
@@ -298,6 +300,22 @@ impl OwnedDirectRw {
             let this = &*(raw as *const T);
             this.write(buf)
         }
+        unsafe fn pread_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.pread(offset, buf)
+        }
+        unsafe fn pwrite_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.pwrite(offset, data)
+        }
         unsafe fn drop_trampoline<T>(raw: *mut u8) {
             core::ptr::drop_in_place(raw as *mut T);
         }
@@ -310,6 +328,8 @@ impl OwnedDirectRw {
                 buf,
                 read_commit: read_trampoline::<T>,
                 write: write_trampoline::<T>,
+                pread: pread_trampoline::<T>,
+                pwrite: pwrite_trampoline::<T>,
                 drop_in_place: drop_trampoline::<T>,
             },
         }
@@ -352,6 +372,34 @@ impl OwnedDirectRw {
             } => unsafe { write(storage.as_ptr().cast::<u8>(), buf) },
         }
     }
+
+    #[inline]
+    pub fn pread(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => Err(crate::syscall::SyscallError::ESPIPE),
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                pread,
+                ..
+            } => unsafe { pread(storage.as_ptr().cast::<u8>(), offset, buf) },
+        }
+    }
+
+    #[inline]
+    pub fn pwrite(&self, offset: u64, data: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => Err(crate::syscall::SyscallError::ESPIPE),
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                pwrite,
+                ..
+            } => unsafe { pwrite(storage.as_ptr().cast::<u8>(), offset, data) },
+        }
+    }
 }
 
 /// Trait implemented by small inline direct-I/O handles carried by [`OwnedDirectRw`].
@@ -363,6 +411,14 @@ pub trait DirectRwInline {
     ) -> Result<usize, crate::syscall::SyscallError>;
 
     fn write(&self, buf: &[u8]) -> Result<usize, crate::syscall::SyscallError>;
+
+    fn pread(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, crate::syscall::SyscallError> {
+        Err(crate::syscall::SyscallError::ESPIPE)
+    }
+
+    fn pwrite(&self, _offset: u64, _data: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
+        Err(crate::syscall::SyscallError::ESPIPE)
+    }
 }
 
 impl Drop for OwnedDirectRw {

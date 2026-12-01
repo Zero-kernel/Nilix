@@ -1486,6 +1486,53 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
         Ok(written)
     }
+
+    fn pread(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_readable() {
+            return Err(SyscallError::EBADF);
+        }
+        if !self.seekable {
+            return Err(SyscallError::ESPIPE);
+        }
+        let count = self
+            .inode
+            .read_at(offset, buf)
+            .map_err(SyscallError::from)?;
+        if count > buf.len() {
+            return Err(SyscallError::EIO);
+        }
+        Ok(count)
+    }
+
+    fn pwrite(&self, offset: u64, data: &[u8]) -> Result<usize, SyscallError> {
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Err(SyscallError::EBADF);
+        }
+        if !self.seekable {
+            return Err(SyscallError::ESPIPE);
+        }
+        let sync = cur_flags.is_sync();
+        let count = if cur_flags.is_append() {
+            if sync {
+                self.inode.append_write(data).map(|(c, _)| c)
+            } else {
+                self.inode.append_write_buffered(data).map(|(c, _)| c)
+            }
+        } else if sync {
+            self.inode.write_at(offset, data)
+        } else {
+            self.inode.write_buffered_at(offset, data)
+        }
+        .map_err(SyscallError::from)?;
+        if count > data.len() {
+            return Err(SyscallError::EIO);
+        }
+        Ok(count)
+    }
 }
 
 impl FileOps for FileHandle {
@@ -1502,6 +1549,35 @@ impl FileOps for FileHandle {
                 seekable: self.seekable,
             },
         ))
+    }
+
+    fn try_seek_fast(&self, offset: i64, whence: i32) -> Option<Result<u64, SyscallError>> {
+        // SEEK_END(2) requires `inode.stat()` which must run outside Process lock (R130-2).
+        if whence == 2 {
+            return None;
+        }
+        if !self.seekable {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        let mut cur_guard = self.offset.lock();
+        let new_offset = match whence {
+            0 => {
+                if offset < 0 {
+                    return Some(Err(SyscallError::EINVAL));
+                }
+                offset as u64
+            }
+            1 => {
+                let cur = *cur_guard as i64;
+                match cur.checked_add(offset) {
+                    Some(v) if v >= 0 => v as u64,
+                    _ => return Some(Err(SyscallError::EINVAL)),
+                }
+            }
+            _ => return Some(Err(SyscallError::EINVAL)),
+        };
+        *cur_guard = new_offset;
+        Some(Ok(new_offset))
     }
     fn poll_arm(&self) -> kernel_core::poll::PollArm {
         if let Some(ref fifo) = self.fifo_end {
