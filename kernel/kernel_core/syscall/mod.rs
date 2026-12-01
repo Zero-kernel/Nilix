@@ -387,6 +387,7 @@ pub fn syscall_dispatcher(
     let mut entry_creds: Option<crate::process::CredentialIds> = None;
     let mut fast_ns_id: Option<Result<usize, ()>> = None;
     let mut fast_clean_tail = false;
+    let mut entry_event_seq: u64 = 0;
     let mut entry_proc: Option<ProcessArc> = None;
 
     // Issue #109 §4.1: Consolidate syscall_entry_safe_point + atomic-gated
@@ -420,8 +421,7 @@ pub fn syscall_dispatcher(
         // snapshots: a non-leader's exec may run on this frame at syscall return.
         let (frame_ptr, owner) = current_syscall_frame_binding();
         let binding = is_valid_frame_binding(frame_ptr, owner, pid).then_some((frame_ptr, owner));
-        let want_snapshot =
-            matches!(syscall_num, 59 | 517) || crate::signal::any_handler_installed();
+        let want_snapshot = matches!(syscall_num, 15 | 59 | 517);
         match crate::process::syscall_entry_prepare(pid, syscall_num, &args, binding, want_snapshot)
         {
             crate::process::SyscallEntryState::Exit(exit_code) => {
@@ -440,6 +440,7 @@ pub fn syscall_dispatcher(
                 creds,
                 fast_ns_id: ns_id,
                 fast_clean_tail: clean_tail,
+                entry_event_seq: event_seq,
             } => {
                 entry_proc = proc_arc;
                 exec_handoff = handoff;
@@ -447,6 +448,7 @@ pub fn syscall_dispatcher(
                 entry_creds = creds;
                 fast_ns_id = ns_id;
                 fast_clean_tail = clean_tail;
+                entry_event_seq = event_seq;
                 verdict
             }
         }
@@ -632,6 +634,7 @@ pub fn syscall_dispatcher(
             false,
             None,
             false,
+            0,
         );
     }
 
@@ -1226,6 +1229,7 @@ pub fn syscall_dispatcher(
         true,
         entry_proc,
         fast_clean_tail,
+        entry_event_seq,
     )
 }
 
@@ -1243,6 +1247,7 @@ fn finish_syscall(
     dispatched: bool,
     entry_proc: Option<ProcessArc>,
     fast_clean_tail: bool,
+    entry_event_seq: u64,
 ) -> i64 {
     if dispatched {
         audit_syscall_exit(syscall_num, args, timestamp, lsm_ctx, &result);
@@ -1258,6 +1263,7 @@ fn finish_syscall(
         restart_nr,
         entry_proc,
         fast_clean_tail && dispatched && !voluntary_yield,
+        entry_event_seq,
     )
 }
 
@@ -1269,46 +1275,28 @@ fn audit_syscall_exit(
     lsm_ctx: &lsm::SyscallCtx,
     result: &SyscallResult,
 ) {
-    // Issue #109 §4.1: Gate syscall audit emission behind an Acquire check on
-    // AUDIT_ENABLED && AUDIT_INITIALIZED, and reuse the subject identity
-    // already captured in `lsm_ctx` instead of re-locking PROCESS_TABLE + PCB.
-    if audit::is_active() {
-        // Emit audit event for syscall completion
-        // Note: This is after the syscall so we capture the outcome
-        let (outcome, errno) = match result {
-            Ok(_) => (AuditOutcome::Success, 0),
-            Err(e) => (AuditOutcome::Error, e.as_i64() as i32),
-        };
-        let subject = AuditSubject::new(lsm_ctx.pid as u32, lsm_ctx.euid, lsm_ctx.egid, None);
-
-        // Emit audit event (ignore errors - audit should never block syscalls).
-        // For zero-argument syscalls, record only `&[syscall_num]` (avoiding
-        // logging uninitialized caller argument registers and keeping the
-        // serialized HMAC-SHA256 payload within 2 inner compression blocks).
-        let zero_arg_buf = [syscall_num];
-        let full_arg_buf = [
-            syscall_num,
-            args[0],
-            args[1],
-            args[2],
-            args[3],
-            args[4],
-            args[5],
-        ];
-        let audit_args: &[u64] = match syscall_num {
-            24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186 => &zero_arg_buf,
-            _ => &full_arg_buf,
-        };
-        let _ = audit::emit(
-            AuditKind::Syscall,
-            outcome,
-            subject,
-            AuditObject::None,
-            audit_args,
-            errno,
-            timestamp,
-        );
-    }
+    // Emit audit event via the in-place per-CPU fast path (single Acquire check
+    // on AUDIT_ACTIVE, single CPU-ID lookup, zero intermediate 128B stack copy,
+    // and reusing the subject identity already captured in `lsm_ctx`).
+    let (outcome, errno) = match result {
+        Ok(_) => (AuditOutcome::Success, 0),
+        Err(e) => (AuditOutcome::Error, e.as_i64() as i32),
+    };
+    let zero_arg = matches!(
+        syscall_num,
+        24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186
+    );
+    let _ = audit::emit_syscall_fast(
+        syscall_num,
+        args,
+        zero_arg,
+        outcome,
+        errno,
+        lsm_ctx.pid as u32,
+        lsm_ctx.euid,
+        lsm_ctx.egid,
+        timestamp,
+    );
 
     // LSM hook: notify security policy of syscall exit
     let ret = match result {
@@ -1325,6 +1313,7 @@ fn finish_syscall_tail(
     restart_nr: Option<u64>,
     entry_proc: Option<ProcessArc>,
     fast_clean_tail: bool,
+    entry_event_seq: u64,
 ) -> i64 {
     // Compute the syscall's return value (→ RAX). Captured here because signal
     // delivery saves it into the sigframe (so `rt_sigreturn` restores the
@@ -1335,9 +1324,9 @@ fn finish_syscall_tail(
         Err(err) => err.as_i64(),
     };
 
-    if fast_clean_tail {
+    if fast_clean_tail && crate::process::syscall_slow_event_seq() == entry_event_seq {
         drop(entry_proc);
-        crate::reschedule_if_needed();
+        crate::scheduler_hook::reschedule_if_needed_syscall_return();
         increment_counter(TraceCounter::SyscallExit, 1);
         return ret_val;
     }
@@ -1419,7 +1408,7 @@ fn finish_syscall_tail(
     if voluntary_yield {
         crate::scheduler_hook::drain_and_yield_reschedule();
     } else {
-        crate::reschedule_if_needed();
+        crate::scheduler_hook::reschedule_if_needed_syscall_return();
     }
 
     // N4.4: Refresh rseq CPU-ID / critical section if the thread migrated CPUs

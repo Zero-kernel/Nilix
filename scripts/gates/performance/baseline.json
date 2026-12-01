@@ -6,10 +6,10 @@
       "mem": "512M",
       "metrics": {
         "ctx_switch_pipe_ns": 5100,
-        "epoll_pipe_ns": 9600,
+        "epoll_pipe_ns": 9400,
         "mmap_alloc_ops_sec": 98000,
         "page_fault_anon_ns": 2200,
-        "syscall_getpid_ns": 2200,
+        "syscall_getpid_ns": 2100,
         "tcp_loopback_mbps": 5800,
         "unix_stream_mbps": 6800,
         "vfs_open_close_ops_sec": 68000
@@ -29,14 +29,14 @@
       ],
       "mem": "512M",
       "metrics": {
-        "ctx_switch_pipe_ns": 2800,
-        "epoll_pipe_ns": 5200,
-        "mmap_alloc_ops_sec": 130000,
+        "ctx_switch_pipe_ns": 2500,
+        "epoll_pipe_ns": 4200,
+        "mmap_alloc_ops_sec": 145000,
         "page_fault_anon_ns": 1800,
-        "syscall_getpid_ns": 1100,
-        "tcp_loopback_mbps": 9000,
-        "unix_stream_mbps": 12000,
-        "vfs_open_close_ops_sec": 100000
+        "syscall_getpid_ns": 800,
+        "tcp_loopback_mbps": 10000,
+        "unix_stream_mbps": 14500,
+        "vfs_open_close_ops_sec": 112000
       }
     }
   },

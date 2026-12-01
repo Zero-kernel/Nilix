@@ -760,6 +760,7 @@ pub(super) fn exec_from_bytes(
         // P1-D: this arm is also the mutual-exclusion edge against concurrent
         // sys_clone(CLONE_VM) attach (clone rechecks exec_in_progress).
         proc.exec_in_progress = true;
+        crate::process::bump_syscall_slow_event_seq();
         if !detaching_vfork_vm {
             proc.mm.lock().exec_pending_bytes = 0; // Clear any stale value
         }
@@ -1372,6 +1373,7 @@ pub(super) fn exec_from_bytes(
             let mut actions = proc.sigactions.lock();
             reset_sigactions_for_exec(&mut actions);
         }
+        proc.sigactions.clear_custom_handler();
         proc.sigactions.note_mutation();
         proc.saved_blocked = 0;
         // Keep the active task-owned kernel-stack frame. Exec replaces user

@@ -157,6 +157,40 @@ static IRQ_SOFT_PROGRESS_PENDING: AtomicBool = AtomicBool::new(false);
 /// Acquire reads below also makes those initialization writes visible to APs.
 static PROCESS_DEFERRED_WORK_READY: AtomicBool = AtomicBool::new(false);
 
+/// Coalesced global bitmask of pending process-context deferred work.
+///
+/// Bit 31 (`DEFERRED_BIT_NOT_READY`) starts set and is cleared once by
+/// `mark_process_deferred_work_ready()`. When `DEFERRED_WORK_BITS == 0`,
+/// `reschedule_if_needed_syscall_return()` proves in a single L1 load that
+/// deferred-work readiness is published and no deferred subsystem has pending work.
+#[repr(align(64))]
+struct CacheAlignedAtomicU32(AtomicU32);
+
+pub const DEFERRED_BIT_SOFT_PROGRESS: u32 = 1 << 0;
+pub const DEFERRED_BIT_TCP_TIMERS: u32 = 1 << 1;
+pub const DEFERRED_BIT_PROCESS_TIMERS: u32 = 1 << 2;
+pub const DEFERRED_BIT_TIMERFDS: u32 = 1 << 3;
+pub const DEFERRED_BIT_STDIN_WAKES: u32 = 1 << 4;
+pub const DEFERRED_BIT_SOCKET_WAITER_CLEANUP: u32 = 1 << 5;
+pub const DEFERRED_BIT_IRQ_TERMINATES: u32 = 1 << 6;
+pub const DEFERRED_BIT_THREAD_AUTOREAP: u32 = 1 << 7;
+pub const DEFERRED_BIT_RCU_OR_KSTACK: u32 = 1 << 8;
+pub const DEFERRED_BIT_PERIODIC_TICK: u32 = 1 << 9;
+pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
+const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
+const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
+
+static DEFERRED_WORK_BITS: CacheAlignedAtomicU32 =
+    CacheAlignedAtomicU32(AtomicU32::new(DEFERRED_BIT_NOT_READY));
+
+/// Mark one or more coalesced deferred-work bits pending (`SeqCst`).
+/// Must be called AFTER setting the producer's subsystem flag so consumers that
+/// clear `DEFERRED_WORK_BITS` before draining cannot miss concurrent publications.
+#[inline]
+pub fn notify_deferred_work(bits: u32) {
+    DEFERRED_WORK_BITS.0.fetch_or(bits, Ordering::SeqCst);
+}
+
 /// R169-L9/L10/L11: cadence of the global stranded-port-charge sweep. One
 /// `sweep_stranded_port_charges()` pass runs every `PORT_CHARGE_SWEEP_INTERVAL`
 /// full process-context deferred-work drains, amortizing its full-map scan. A
@@ -200,6 +234,7 @@ pub fn register_soft_progress_callback(
 #[inline]
 pub fn request_soft_progress_from_irq() {
     IRQ_SOFT_PROGRESS_PENDING.store(true, Ordering::Release);
+    notify_deferred_work(DEFERRED_BIT_SOFT_PROGRESS);
 }
 
 /// Publish that every dependency of the process-context deferred-work drain is
@@ -208,6 +243,9 @@ pub fn request_soft_progress_from_irq() {
 #[inline]
 pub fn mark_process_deferred_work_ready() {
     PROCESS_DEFERRED_WORK_READY.store(true, Ordering::Release);
+    DEFERRED_WORK_BITS
+        .0
+        .fetch_and(!DEFERRED_BIT_NOT_READY, Ordering::SeqCst);
 }
 
 /// Whether process-context deferred work may run on this CPU.
@@ -326,6 +364,27 @@ pub fn on_scheduler_tick() {
     // This not only marks quiescent state but also tries to advance
     // COMPLETED_EPOCH, enabling callback progress on idle CPUs.
     crate::rcu::rcu_timer_tick();
+    notify_deferred_work(DEFERRED_BIT_PERIODIC_TICK);
+}
+
+/// Fast syscall-return deferred-work and reschedule check.
+///
+/// Only valid on a running Ring-3 task's syscall return (where the current CPU
+/// is guaranteed non-idle and interrupts are enabled). When zero global
+/// deferred-work bits, zero per-CPU reschedule/housekeeping flags, and zero
+/// pending port uncharges exist, returns immediately without touching
+/// `wait_kick`, `CpuLocal`, or the indirect `RESCHED_CB` scheduler callback.
+#[inline]
+pub fn reschedule_if_needed_syscall_return() {
+    let per_cpu = current_cpu();
+    if DEFERRED_WORK_BITS.0.load(Ordering::Acquire) == 0
+        && !per_cpu.need_resched.load(Ordering::Acquire)
+        && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
+        && !net::socket_table().has_pending_port_uncharges()
+    {
+        return;
+    }
+    reschedule_if_needed_inner(None, None);
 }
 
 /// 检查并执行重调度（如果需要）
@@ -431,42 +490,45 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         return;
     }
 
+    // Claim coalesced deferred-work bits BEFORE draining so any concurrent
+    // producer that publishes after this `fetch_and` re-arms its bit for the
+    // next pass. `post_drain.is_some()` (RF180-54 AP boot barrier) always runs
+    // every drain unconditionally.
+    let claimed_bits = DEFERRED_WORK_BITS
+        .0
+        .fetch_and(!DEFERRED_WORK_CLEAR_MASK, Ordering::SeqCst);
+    let run_all = post_drain.is_some();
+
     // Share the same level-triggered handoff as the CPL3 IRQ-return soft
     // progress point. The swap happens before snapshot/invocation, so a racing
-    // producer remains armed for the next safe point. (`assert_kernel_entry_state`
-    // is enforced when soft-progress work is pending and before any scheduler
-    // context switch inside `Scheduler::reschedule_now`.)
-    drain_requested_soft_progress_inner(false);
+    // producer remains armed for the next safe point.
+    if run_all || (claimed_bits & (DEFERRED_BIT_SOFT_PROGRESS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
+        drain_requested_soft_progress_inner(false);
+    }
 
     // R65-6 FIX: Drain deferred TCP timer work before scheduling check
-    crate::time::drain_deferred_tcp_timers();
+    if run_all || (claimed_bits & (DEFERRED_BIT_TCP_TIMERS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
+        crate::time::drain_deferred_tcp_timers();
+    }
 
     // N2.6b: Deliver expired process itimers and POSIX timers in safe context.
-    crate::time::drain_deferred_process_timers();
+    if run_all || (claimed_bits & (DEFERRED_BIT_PROCESS_TIMERS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
+        crate::time::drain_deferred_process_timers();
+    }
 
     // N4.3: Advance expired timerfds and wake blocked poll/epoll/read waiters.
-    crate::event_fd::drain_deferred_timerfds();
+    if run_all || (claimed_bits & (DEFERRED_BIT_TIMERFDS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
+        crate::event_fd::drain_deferred_timerfds();
+    }
 
     // D3-NETNS-DATAPLANE RX-INGRESS: bounded bring-up RX poll beside the TCP
-    // drain. Self-throttled inside the net crate (quiesce flag + ~10ms CAS
-    // window + non-reentrant guard); the ready gate above guarantees
-    // kernel_core::init registered the netns device hooks before this runs.
-    crate::time::poll_net_rx_ingress();
+    // drain (10 ms self-throttled; 1 ms periodic tick cadence is 10x finer).
+    if run_all || (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0 {
+        crate::time::poll_net_rx_ingress();
+    }
 
-    // R169-L9/L10/L11: rate-gated ns-agnostic stranded-port-charge sweep. The
-    // alloc-time `reap_dead_bindings` only visits the namespace of an active
-    // ephemeral allocation, so a socket dropped without close(), a charge stranded
-    // in a quiescent sibling netns, or a binding pinned by a zombie process would
-    // never be revisited and its port charge would leak toward ports.max. This
-    // sweep generalizes the proven dead-`Weak` reap across both binding maps and
-    // ALL namespaces (the maps are the single source of truth — no per-socket
-    // mirror, hence no ABA-prone side state). It only ENQUEUES to the deferred
-    // queue drained just below (so reclaimed charges apply this same pass) and
-    // never crosses L8 -> L5 under a lock. Rate-gated (1 pass per
-    // PORT_CHARGE_SWEEP_INTERVAL drains) to amortize the full-map scan.
-    {
-        // Per-CPU wrapping rate-gate tick avoids cross-CPU cache-line bouncing
-        // on every syscall return while preserving the amortized sweep cadence.
+    // R169-L9/L10/L11: rate-gated ns-agnostic stranded-port-charge sweep.
+    if run_all || (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0 {
         let prev = PORT_CHARGE_SWEEP_TICK.with(|tick| {
             let prev = tick.load(Ordering::Relaxed);
             tick.store(prev.wrapping_add(1), Ordering::Relaxed);
@@ -477,40 +539,40 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         }
     }
 
-    // J2-8: Drain deferred per-cgroup port uncharges in process context. Placed
-    // AFTER the TCP-timer drain and the rate-gated sweep because both can tear
-    // down ESTABLISHED connections / reap dead bindings, which ENQUEUE port
-    // uncharges in this same pass. The cgroup uncharge takes CGROUP_REGISTRY
-    // (Level 5) and so must run here (process context, IRQs ENABLED, no
-    // net-binding lock held), never under the binding lock or in IRQ. NOT wired
-    // into force_reschedule(): that hook is reachable from IRQ-adjacent paths
-    // where a Level-5 acquire is illegal. R169-5: every caller of this function
-    // (syscall return, nanosleep, BSP idle, and now the AP idle loop after its
-    // restructure) runs with IRQs enabled, so this drain is genuinely
-    // process-context on all paths — the debug_assert above enforces it. The
-    // fold-by-cgid queue bounds any transient overshoot until this drain runs.
+    // J2-8: Drain deferred per-cgroup port uncharges in process context.
     net::socket_table().drain_deferred_port_uncharges();
 
     // R149-1 FIX: Drain deferred stdin wakes from keyboard/serial IRQ.
-    crate::syscall::drain_deferred_stdin_wakes();
+    if run_all || (claimed_bits & (DEFERRED_BIT_STDIN_WAKES | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
+        crate::syscall::drain_deferred_stdin_wakes();
+    }
 
-    // M4-1c: reap empty socket wait-queue BTreeMap nodes that the timer IRQ
-    // (check_timeouts) deferred out of IRQ context (R151-5 dealloc class). Lock-free
-    // fast-path + try_lock, so this is cheap when nothing emptied and never blocks.
-    crate::syscall::drain_socket_waiter_cleanup();
+    // M4-1c: reap empty socket wait-queue BTreeMap nodes.
+    if run_all
+        || (claimed_bits & (DEFERRED_BIT_SOCKET_WAITER_CLEANUP | DEFERRED_BIT_PERIODIC_TICK)) != 0
+    {
+        crate::syscall::drain_socket_waiter_cleanup();
+    }
 
     // R155-6 FIX: Drain deferred IRQ terminations in process context.
-    crate::process::drain_deferred_irq_terminates();
+    if run_all || (claimed_bits & (DEFERRED_BIT_IRQ_TERMINATES | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
+        crate::process::drain_deferred_irq_terminates();
+    }
 
-    // GAP-5 slice 4 G1: reap exited non-leader threads (process context; a
-    // thread still switching out stays marked for the next pass).
-    crate::process::drain_thread_autoreap();
+    // GAP-5 slice 4 G1: reap exited non-leader threads.
+    if run_all || (claimed_bits & (DEFERRED_BIT_THREAD_AUTOREAP | DEFERRED_BIT_PERIODIC_TICK)) != 0
+    {
+        crate::process::drain_thread_autoreap();
+    }
 
     // E.4 RCU: Drain callbacks in process context.
-    crate::rcu::poll();
+    if run_all || (claimed_bits & (DEFERRED_BIT_RCU_OR_KSTACK | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
+        crate::rcu::poll();
+    }
 
-    // R67-4 FIX: Consume this CPU's IRQ-triggered reschedule request (load-first
-    // avoids an unconditional `xchg` SeqCst RMW on every syscall return).
+    // R67-4 FIX: Clear coalesced IRQ-resched hint BEFORE consuming this CPU's
+    // IRQ_RESCHED_PENDING slot so a racing IRQ re-arms both flags.
+    current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_IRQ_RESCHED);
     let slot = irq_resched_pending_slot();
     let irq_pending = slot.load(Ordering::Acquire) && slot.swap(false, Ordering::SeqCst);
 
@@ -523,7 +585,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
 
     // C3 repair 3: the drains above can wake tasks too (stdin, IRQ kills,
     // thread reaping); send their kicks before the scheduler callback.
-    crate::wait_kick::flush_wake_kicks();
+    if (current_cpu().sched_pending_flags.load(Ordering::Acquire) & cpu_local::SCHED_FLAG_WAKE_KICK)
+        != 0
+    {
+        crate::wait_kick::flush_wake_kicks();
+    }
 
     // R160-3 FIX: Copy callback out of lock before invoking. The previous
     // `if let Some(cb) = *RESCHED_CB.lock() { cb(...); }` pattern held the
@@ -589,6 +655,7 @@ pub fn force_reschedule_from_irq() {
 #[inline]
 pub fn request_resched_from_irq() {
     irq_resched_pending_slot().store(true, Ordering::SeqCst);
+    current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_IRQ_RESCHED);
 }
 
 /// N3.6: Pure fail-closed decision predicate for [`cond_resched`].

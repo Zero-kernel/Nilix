@@ -169,6 +169,9 @@ pub fn on_timer_tick() {
         cached_mono = Some(now_mono);
         if now_mono >= next_exp {
             PROCESS_TIMER_DEFERRED.store(true, Ordering::Release);
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_PROCESS_TIMERS,
+            );
             crate::request_resched_from_irq();
         }
     }
@@ -248,6 +251,7 @@ pub fn on_timer_tick() {
             })
             .ok();
         TCP_TIMER_DEFERRED.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_TCP_TIMERS);
         crate::request_resched_from_irq();
     }
 }
@@ -352,6 +356,9 @@ pub fn drain_deferred_tcp_timers() {
                 // the publisher may still be between its metadata stores and
                 // the Release flag store, so re-arming here is required.
                 TCP_TIMER_DEFERRED.store(true, Ordering::Release);
+                crate::scheduler_hook::notify_deferred_work(
+                    crate::scheduler_hook::DEFERRED_BIT_TCP_TIMERS,
+                );
             }
         }
     }
@@ -490,6 +497,9 @@ impl TimerRegistry {
         NEXT_TIMER_EXPIRY_NS.store(min_ns, Ordering::Release);
         if min_ns != u64::MAX && monotonic_ns() >= min_ns {
             PROCESS_TIMER_DEFERRED.store(true, Ordering::Release);
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_PROCESS_TIMERS,
+            );
         }
     }
 }
@@ -858,6 +868,9 @@ pub fn drain_deferred_process_timers() {
         NEXT_TIMER_EXPIRY_NS.store(min_ns, Ordering::Release);
         if more_pending {
             PROCESS_TIMER_DEFERRED.store(true, Ordering::Release);
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_PROCESS_TIMERS,
+            );
         }
     }
 

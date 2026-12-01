@@ -664,6 +664,9 @@ fn stage_prev_on_cpu(pid: u64, generation: u64) {
         s.generation.store(generation, Ordering::Relaxed);
         s.pid.store(pid, Ordering::Release);
     });
+    if pid != 0 {
+        current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_PENDING_PREV);
+    }
 }
 
 /// GAP-6 F4/F6: identities of a corrupted dispatch context, captured under the
@@ -897,6 +900,8 @@ fn finish_pending_prev() -> bool {
                                 }
                             }
                         });
+                        current_cpu()
+                            .set_sched_pending_flag(cpu_local::SCHED_FLAG_AFFINITY_MIGRATE);
                     }
                 }
             }
@@ -913,6 +918,7 @@ fn finish_pending_prev() -> bool {
     PENDING_PREV_ON_CPU.with(|s| {
         if s.pid.load(Ordering::Acquire) == pid {
             s.pid.store(0, Ordering::Release);
+            current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_PENDING_PREV);
         }
     });
     // get_process == None => the outgoing task was already reaped; its on_cpu is gone with
@@ -1185,6 +1191,7 @@ fn defer_current_tick(pid: Pid) {
         slot.1 = generation;
         slot.2 = slot.2.saturating_add(1);
         TICK_DEBT_PENDING[cpu_id].store(true, Ordering::Release);
+        current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
     } else {
         // A switch with debt outstanding is handled by the process-context
         // drain before the next scheduling decision. Preserve the older debt.
@@ -1200,6 +1207,7 @@ fn take_current_tick_debt(pid: Pid, generation: u64) -> u64 {
         let ticks = slot.2;
         *slot = (0, 0, 0);
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
+        current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
         ticks
     } else {
         0
@@ -1216,6 +1224,7 @@ fn drain_tick_debt_before_switch() -> bool {
     let (pid, generation, ticks) = *slot;
     if pid == 0 || ticks == 0 {
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
+        current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
         return true;
     }
     let pcb = match process::try_get_process(pid) {
@@ -1226,6 +1235,7 @@ fn drain_tick_debt_before_switch() -> bool {
         Some(None) => {
             *slot = (0, 0, 0);
             TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
+            current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
             return true;
         }
         Some(Some(pcb)) => pcb,
@@ -1239,12 +1249,14 @@ fn drain_tick_debt_before_switch() -> bool {
     {
         *slot = (0, 0, 0);
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
+        current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
         return true;
     }
     // Consume only after identity and lifecycle validation. Nothing below may
     // re-resolve the PID or resurrect a teardown state.
     *slot = (0, 0, 0);
     TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
+    current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
     let ns = TICK_NS.saturating_mul(ticks);
     proc.cpu_time = proc.cpu_time.saturating_add(ticks);
     cgroup::account_cpu_time(proc.cgroup_id, ns);
@@ -2176,6 +2188,7 @@ impl Scheduler {
         // can have its `overflow` cleared without leaving `pending == true` with
         // `hint_pid == 0` (which forces a full scan on the next pass).
         let (overflow, hint_pid, hint_gen) = interrupts::without_interrupts(|| {
+            current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_AFFINITY_MIGRATE);
             PENDING_AFFINITY_MIGRATE.with(|slot| {
                 let pid = slot.hint_pid.swap(0, Ordering::AcqRel);
                 let gen = if pid != 0 {
@@ -2258,6 +2271,7 @@ impl Scheduler {
                     slot.overflow.store(true, Ordering::SeqCst);
                     slot.pending.store(true, Ordering::SeqCst);
                 });
+                current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_AFFINITY_MIGRATE);
             });
         }
     }
@@ -2835,6 +2849,10 @@ impl Scheduler {
                 // order) so `source_cpu` performs a full scan after rollback.
                 slot.overflow.store(true, Ordering::SeqCst);
                 slot.pending.store(true, Ordering::SeqCst);
+                cpu_local::set_cpu_sched_pending_flag(
+                    source_cpu,
+                    cpu_local::SCHED_FLAG_AFFINITY_MIGRATE,
+                );
             }
         }
         Self::arm_ready_cpu(source_cpu);
@@ -3399,7 +3417,10 @@ impl Scheduler {
             if cpu_id == 0 {
                 let t = BALANCE_TICKER.fetch_add(1, Ordering::Relaxed) + 1; // lint-fetch-add: allow (coarse cadence)
                 if t % LOAD_BALANCE_INTERVAL_TICKS == 0 {
-                    BALANCE_DUE.store(true, Ordering::Relaxed);
+                    BALANCE_DUE.store(true, Ordering::Release);
+                    kernel_core::scheduler_hook::notify_deferred_work(
+                        kernel_core::scheduler_hook::DEFERRED_BIT_BALANCE_DUE,
+                    );
                 }
             }
         });

@@ -629,8 +629,10 @@ struct PreSerializedKeyedEvent {
 impl PreSerializedKeyedEvent {
     #[inline]
     fn new_reusable() -> Self {
+        let mut buf = [0u8; MAX_SERIALIZED_EVENT_BYTES];
+        buf[..20].copy_from_slice(b"AUDIT-HMAC-SHA256-V1");
         Self {
-            buf: [0u8; MAX_SERIALIZED_EVENT_BYTES],
+            buf,
             padded_len: 0,
             dropped_offset: 0,
         }
@@ -654,6 +656,22 @@ impl PreSerializedKeyedEvent {
         // prefix(20) + prev_hash(32) + header(39) + args(8*arg_count) + errno(4)
         self.dropped_offset = 20 + 32 + 39 + arg_count * 8 + 4;
         // Pad in place for inner HMAC-SHA256 (64-byte ipad block already compressed).
+        self.buf[len] = 0x80;
+        let padded_len = ((len + 9) + 63) & !63;
+        debug_assert!(padded_len <= MAX_SERIALIZED_EVENT_BYTES);
+        self.buf[len + 1..padded_len - 8].fill(0);
+        let inner_bits = (64u64).wrapping_add(len as u64).wrapping_mul(8);
+        self.buf[padded_len - 8..padded_len].copy_from_slice(&inner_bits.to_be_bytes());
+        self.padded_len = padded_len;
+    }
+
+    /// Single-pass keyed serialization + SHA-256 padding for staged batch drains
+    /// whose `prev_hash`, `id`, and `dropped` are already populated on `event`.
+    /// Reuses the pre-written `b"AUDIT-HMAC-SHA256-V1"` prefix in `self.buf[..20]`
+    /// without zero-filling and re-patching chain fields.
+    #[inline]
+    fn fill_from_event_with_chain(&mut self, event: &AuditEvent) {
+        let len = serialize_event_payload_after_prefix(&mut self.buf, 20, event.prev_hash, event);
         self.buf[len] = 0x80;
         let padded_len = ((len + 9) + 63) & !63;
         debug_assert!(padded_len <= MAX_SERIALIZED_EVENT_BYTES);
@@ -692,10 +710,17 @@ fn serialize_event_payload_raw(
     // + errno/dropped (12) + object (<=22) = 181 <= MAX_SERIALIZED_EVENT_BYTES (256).
     assert!(p_len <= 32);
 
-    let mut pos = 0usize;
     buf[..p_len].copy_from_slice(prefix);
-    pos += p_len;
+    serialize_event_payload_after_prefix(buf, p_len, prev_hash, event)
+}
 
+#[inline]
+fn serialize_event_payload_after_prefix(
+    buf: &mut [u8; MAX_SERIALIZED_EVENT_BYTES],
+    mut pos: usize,
+    prev_hash: [u8; 32],
+    event: &AuditEvent,
+) -> usize {
     buf[pos..pos + 32].copy_from_slice(&prev_hash);
     pos += 32;
 
@@ -1324,8 +1349,7 @@ impl AuditRing {
             hash: [0u8; 32],
         });
 
-        preser.fill_from_event(slot);
-        preser.patch_chain_fields(prev_hash, id, dropped);
+        preser.fill_from_event_with_chain(slot);
         let (hash, used_sha_ni) = Sha256::hmac_from_midstates_padded_with_session_sw_batch(
             &self.hmac_key.ipad_state,
             &self.hmac_key.opad_state,
@@ -2286,6 +2310,9 @@ fn ensure_hmac_key_authorized() -> Result<(), AuditError> {
 /// Global audit state
 static AUDIT_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static AUDIT_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Coalesced `AUDIT_ENABLED && AUDIT_INITIALIZED` fast-path latch so syscall exit
+/// checks audit readiness in a single Acquire load.
+static AUDIT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static AUDIT_TOTAL_EMITTED: AtomicU64 = AtomicU64::new(0);
 
 /// R148-I8 FIX: Registered timestamp callback for auto-filling audit event
@@ -2337,7 +2364,7 @@ const MAX_AUDIT_CPUS: usize = 64;
 /// Number of routine syscall events buffered per CPU before batch-committing
 /// into `AUDIT_RING` in a single lock acquisition and single SHA-NI batch.
 /// Must be a power of two for O(1) circular-buffer indexing.
-const PER_CPU_AUDIT_BATCH: usize = 64;
+const PER_CPU_AUDIT_BATCH: usize = 128;
 const PER_CPU_AUDIT_MASK: usize = PER_CPU_AUDIT_BATCH - 1;
 const _: () = assert!(PER_CPU_AUDIT_BATCH.is_power_of_two());
 
@@ -2718,6 +2745,9 @@ pub fn init(capacity: usize) -> Result<(), AuditError> {
         }
         *ring = Some(AuditRing::with_capacity(capacity)?);
         AUDIT_INITIALIZED.store(true, Ordering::SeqCst);
+        if AUDIT_ENABLED.load(Ordering::SeqCst) {
+            AUDIT_ACTIVE.store(true, Ordering::SeqCst);
+        }
         Ok(())
     })?;
 
@@ -2833,6 +2863,9 @@ pub fn is_initialized() -> bool {
 /// Enable audit event emission
 pub fn enable() {
     AUDIT_ENABLED.store(true, Ordering::SeqCst);
+    if AUDIT_INITIALIZED.load(Ordering::SeqCst) {
+        AUDIT_ACTIVE.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Disable audit event emission
@@ -2864,7 +2897,121 @@ pub fn is_enabled() -> bool {
 /// enablement.
 #[inline]
 pub fn is_active() -> bool {
-    AUDIT_ENABLED.load(Ordering::Acquire) && AUDIT_INITIALIZED.load(Ordering::Acquire)
+    AUDIT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Fast-path syscall audit emission: writes the staged `PendingAuditEvent`
+/// directly into the current CPU's per-CPU ring slot under a single
+/// `without_interrupts` + `current_audit_cpu()` check, eliminating the
+/// redundant 128-byte stack copy and duplicate enable/CPU-id probes while
+/// preserving exact `R35-AUDIT-1` global `SeqCst` ordering and HMAC-SHA256
+/// chain semantics.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn emit_syscall_fast(
+    syscall_num: u64,
+    args: &[u64; 6],
+    zero_arg: bool,
+    outcome: AuditOutcome,
+    errno: i32,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    timestamp: u64,
+) -> Result<(), AuditError> {
+    if !AUDIT_ACTIVE.load(Ordering::Acquire) {
+        return if !AUDIT_ENABLED.load(Ordering::Acquire) {
+            Err(AuditError::Disabled)
+        } else {
+            Err(AuditError::Uninitialized)
+        };
+    }
+
+    let resolved_ts = if timestamp == 0 {
+        current_audit_timestamp()
+    } else {
+        timestamp
+    };
+    let subject = AuditSubject::new(pid, uid, gid, None);
+
+    let staged = interrupts::without_interrupts(|| {
+        let c = current_audit_cpu();
+        if c >= MAX_AUDIT_CPUS {
+            return false;
+        }
+        let mut buf = PER_CPU_AUDIT[c].buf.lock();
+        if buf.len < PER_CPU_AUDIT_BATCH {
+            if buf.len == 0 {
+                // Publish CPU bit BEFORE taking `accept_seq` so any drainer
+                // observing `cutoff_seq > accept_seq` MUST observe this bit.
+                PENDING_CPU_MASK.fetch_or(1u64 << c, Ordering::SeqCst);
+            }
+            // Monotonic global ordering sequence, never an identity. lint-fetch-add: allow
+            let accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
+            let tail = (buf.head + buf.len) & PER_CPU_AUDIT_MASK;
+            let dst = buf.events[tail].as_mut_ptr();
+            // SAFETY: `dst` points to a valid uninitialized `PendingAuditEvent` slot
+            // owned exclusively while holding `PER_CPU_AUDIT[c].buf`; every field is
+            // initialized before incrementing `buf.len`.
+            unsafe {
+                core::ptr::addr_of_mut!((*dst).accept_seq).write(accept_seq);
+                core::ptr::addr_of_mut!((*dst).timestamp).write(resolved_ts);
+                core::ptr::addr_of_mut!((*dst).kind).write(AuditKind::Syscall);
+                core::ptr::addr_of_mut!((*dst).outcome).write(outcome);
+                core::ptr::addr_of_mut!((*dst).subject).write(subject);
+                core::ptr::addr_of_mut!((*dst).object).write(AuditObject::None);
+                let arg_buf = if zero_arg {
+                    [syscall_num, 0, 0, 0, 0, 0, 0]
+                } else {
+                    [
+                        syscall_num,
+                        args[0],
+                        args[1],
+                        args[2],
+                        args[3],
+                        args[4],
+                        args[5],
+                    ]
+                };
+                core::ptr::addr_of_mut!((*dst).args).write(arg_buf);
+                core::ptr::addr_of_mut!((*dst).arg_count).write(if zero_arg { 1 } else { 7 });
+                core::ptr::addr_of_mut!((*dst).errno).write(errno);
+            }
+            buf.len += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if staged {
+        return Ok(());
+    }
+
+    // Slow path (~1 in 128 syscalls): per-CPU batch is full; reuse `emit()`.
+    let zero_arg_buf = [syscall_num];
+    let full_arg_buf = [
+        syscall_num,
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        args[4],
+        args[5],
+    ];
+    let audit_args: &[u64] = if zero_arg {
+        &zero_arg_buf
+    } else {
+        &full_arg_buf
+    };
+    emit(
+        AuditKind::Syscall,
+        outcome,
+        subject,
+        AuditObject::None,
+        audit_args,
+        errno,
+        resolved_ts,
+    )
 }
 
 /// Emit an audit event
