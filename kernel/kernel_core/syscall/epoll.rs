@@ -38,7 +38,7 @@ fn resolve_epoll_fd_with_proc(
             &owned_proc
         }
     };
-    let epoll_id = {
+    let (epoll_id, cached) = {
         let proc = process.lock();
         let fd_obj = proc.get_fd(epfd).ok_or(SyscallError::EBADF)?;
         let Some(ep_file) = fd_obj.as_any().downcast_ref::<EpollFile>() else {
@@ -52,10 +52,13 @@ fn resolve_epoll_fd_with_proc(
             return Err(SyscallError::EACCES);
         }
         match entry.object {
-            cap::CapObject::Epoll(id) if id == ep_file.epoll_id => id,
+            cap::CapObject::Epoll(id) if id == ep_file.epoll_id => (id, ep_file.upgrade_cached()),
             _ => return Err(SyscallError::EBADF),
         }
     };
+    if let Some(ep) = cached {
+        return Ok(ep);
+    }
     epoll::get_epoll_instance(epoll_id).ok_or(SyscallError::EBADF)
 }
 
@@ -223,6 +226,9 @@ fn read_epoll_event_from_user(ptr: *const u8) -> Result<(u32, u64), SyscallError
 
 /// Write `ready` events into userspace `struct epoll_event[ready.len()]`
 /// (12 bytes per packed entry, zero unaligned struct references).
+///
+/// Uses a zero-allocation stack staging buffer for up to 32 events (384 B),
+/// avoiding a heap admission + allocation + free on every `epoll_wait`.
 fn write_epoll_events_to_user(
     user_events: *mut u8,
     ready: &[ReadyEpollEvent],
@@ -230,10 +236,27 @@ fn write_epoll_events_to_user(
     if ready.is_empty() {
         return Ok(());
     }
+    if ready.len() == 1 {
+        let ev = ready[0];
+        let mut wire = [0u8; EPOLL_EVENT_WIRE_SIZE];
+        wire[0..4].copy_from_slice(&ev.events.to_ne_bytes());
+        wire[4..12].copy_from_slice(&ev.data.to_ne_bytes());
+        return copy_to_user(user_events, &wire);
+    }
+    const STACK_WIRE_EVENTS: usize = 32;
     let total_bytes = ready
         .len()
         .checked_mul(EPOLL_EVENT_WIRE_SIZE)
         .ok_or(SyscallError::EINVAL)?;
+    if ready.len() <= STACK_WIRE_EVENTS {
+        let mut wire = [0u8; STACK_WIRE_EVENTS * EPOLL_EVENT_WIRE_SIZE];
+        for (i, ev) in ready.iter().enumerate() {
+            let off = i * EPOLL_EVENT_WIRE_SIZE;
+            wire[off..off + 4].copy_from_slice(&ev.events.to_ne_bytes());
+            wire[off + 4..off + 12].copy_from_slice(&ev.data.to_ne_bytes());
+        }
+        return copy_to_user(user_events, &wire[..total_bytes]);
+    }
     validate_user_ptr_mut(user_events, total_bytes)?;
     let mut wire = try_admitted_zeroed_buffer(HeapClass::BlockingIo, total_bytes)?;
     for (i, ev) in ready.iter().enumerate() {
@@ -290,7 +313,11 @@ pub(super) fn sys_epoll_create1(flags: u32) -> SyscallResult {
         cap::CapFlags::empty(),
     );
     let grant = capability.install(cap_entry);
-    let desc = descriptor.finalize(EpollFile::new(cap_id, ep.id));
+    let desc = descriptor.finalize(EpollFile::new_with_cached(
+        cap_id,
+        ep.id,
+        Arc::downgrade(&ep),
+    ));
     let fd = match fd_reservation.install(desc) {
         Ok(fd) => fd,
         Err(_) => panic!("RF180-37: prepared epoll FD publication invariant failed"),
@@ -361,6 +388,65 @@ fn epoll_wait_core(
         .ok_or(SyscallError::EINVAL)?;
     validate_user_ptr_mut(events_ptr, total_bytes)?;
 
+    // Immediate single-event fast path: avoid zero-initializing a 32-slot
+    // stack array (512 B) and skip `get_ticks()` when an event is ready now.
+    if cap == 1 {
+        let mut one = [ReadyEpollEvent::default(); 1];
+        let mut deadline_ticks: Option<Option<u64>> = None;
+        loop {
+            let scan_seq = ep.begin_scan();
+            let count = ep.collect_ready_events_with_commit(1, &mut one, |ready| {
+                write_epoll_events_to_user(events_ptr, ready)
+            })?;
+            if count > 0 {
+                return Ok(count);
+            }
+
+            // EINTR gate BEFORE timeout expiry (Linux order).
+            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                return Err(SyscallError::EINTR);
+            }
+
+            let dl = *deadline_ticks.get_or_insert_with(|| {
+                if timeout_ms < 0 {
+                    None
+                } else if timeout_ms == 0 {
+                    Some(0)
+                } else {
+                    Some(crate::time::get_ticks().saturating_add(timeout_ms as u64))
+                }
+            });
+
+            let wait_ns: Option<u64> = match dl {
+                Some(0) => return Ok(0),
+                Some(dl) => {
+                    let now = crate::time::get_ticks();
+                    if now >= dl {
+                        return Ok(0);
+                    }
+                    Some((dl - now).saturating_mul(1_000_000))
+                }
+                None => None,
+            };
+
+            crate::reschedule_if_needed();
+
+            match ep.wait_for_events(scan_seq, wait_ns) {
+                net::WaitOutcome::Woken => continue,
+                net::WaitOutcome::TimedOut => {
+                    let final_count =
+                        ep.collect_ready_events_with_commit(1, &mut one, |ready| {
+                            write_epoll_events_to_user(events_ptr, ready)
+                        })?;
+                    return Ok(final_count);
+                }
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Err(SyscallError::EBADF),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        }
+    }
+
     const EPOLL_STACK_READY_CAP: usize = 32;
     let mut stack_ready = [ReadyEpollEvent::default(); EPOLL_STACK_READY_CAP];
     let mut heap_ready = if cap > EPOLL_STACK_READY_CAP {
@@ -375,13 +461,7 @@ fn epoll_wait_core(
         None => &mut stack_ready[..cap],
     };
 
-    let deadline_ticks: Option<u64> = if timeout_ms < 0 {
-        None
-    } else if timeout_ms == 0 {
-        Some(0)
-    } else {
-        Some(crate::time::get_ticks().saturating_add(timeout_ms as u64))
-    };
+    let mut deadline_ticks: Option<Option<u64>> = None;
 
     loop {
         // Snapshot monotonic notify_seq BEFORE scanning (read-only, so sibling
@@ -399,7 +479,17 @@ fn epoll_wait_core(
             return Err(SyscallError::EINTR);
         }
 
-        let wait_ns: Option<u64> = match deadline_ticks {
+        let dl = *deadline_ticks.get_or_insert_with(|| {
+            if timeout_ms < 0 {
+                None
+            } else if timeout_ms == 0 {
+                Some(0)
+            } else {
+                Some(crate::time::get_ticks().saturating_add(timeout_ms as u64))
+            }
+        });
+
+        let wait_ns: Option<u64> = match dl {
             Some(0) => return Ok(0),
             Some(dl) => {
                 let now = crate::time::get_ticks();

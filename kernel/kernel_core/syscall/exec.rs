@@ -1487,7 +1487,11 @@ pub(super) fn exec_from_bytes(
     // PML4 is committed to the PCB, re-invoke with the correct user_memory_space
     // to install the dual-root KPTI context.  This replaces the previous
     // sync_kpti_cr3() call that scanned PROCESS_TABLE.
-    activate_memory_space(new_memory_space, Some(new_user_memory_space));
+    crate::process::activate_memory_space_exclusive(
+        new_memory_space,
+        Some(new_user_memory_space),
+        true,
+    );
 
     // N3.6: The new image and address space are committed and all staged ELF
     // buffers have already been dropped. Release the single-holder global

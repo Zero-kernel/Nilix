@@ -402,6 +402,12 @@ pub struct Pipe {
     /// PCB -> `inner` edge would close a cycle with any PROCESS_TABLE -> PCB
     /// scan (the reason the end counts live outside it).
     inner: Mutex<PipeInner>,
+    /// Lock-free atomic mirror of `inner.len` (updated under `inner` lock with
+    /// `Release` on every read/write commit). Enables zero-lock `poll_status_*`
+    /// probing for `epoll_wait` and bounded SMP pre-park adaptive polling.
+    readable_len: AtomicUsize,
+    /// Immutable ring buffer capacity (mirrors `inner.capacity`).
+    capacity: usize,
     /// Each original end is one open description; duplicates share its status.
     read_status: AtomicU32,
     write_status: AtomicU32,
@@ -706,9 +712,12 @@ impl Drop for Pipe {
 impl Pipe {
     /// 创建新管道
     fn new(id: PipeId, storage: PreparedPipeStorage, arc_allocator: PipeArcAllocator) -> Self {
+        let capacity = storage.inner.capacity;
         Pipe {
             id,
             inner: Mutex::new(storage.inner),
+            readable_len: AtomicUsize::new(0),
+            capacity,
             read_status: AtomicU32::new(0),
             write_status: AtomicU32::new(0),
             readers: AtomicUsize::new(1),
@@ -718,6 +727,104 @@ impl Pipe {
             buffer_charge: Some(storage.buffer_charge),
             arc_allocator,
         }
+    }
+
+    /// Bounded SMP pre-park adaptive poll for pipe readers: when a peer writer
+    /// is actively producing on another vCPU (e.g., 2-vCPU pipe ping-pong),
+    /// polling `readable_len` / `writers` for up to ~32k TSC cycles avoids a
+    /// full `enter_blocked` -> `hlt` -> APIC IPI roundtrip while yielding
+    /// immediately on `need_resched`, signals, data arrival, or EOF.
+    #[cfg(target_os = "none")]
+    #[inline]
+    fn smp_pre_park_read_poll(&self) -> bool {
+        if kernel_core::num_online_cpus() <= 1 {
+            return false;
+        }
+        // Budget (~48k TSC cycles ≈ 12-16 us) covers a peer vCPU's full
+        // write->read syscall turnaround (~3-5 us) while yielding immediately
+        // on `need_resched`, signals, data arrival, EOF, or close.
+        // Emit `spin_loop()` (PAUSE) every 8th iteration (>128 cycles apart) so
+        // Intel KVM Pause-Loop Exiting (ple_gap=128, ple_window=4096) does not
+        // falsely VMEXIT mid-turnaround.
+        const PIPE_SPIN_TSC_BUDGET: u64 = 48_000;
+        const PIPE_SPIN_MAX_ITERS: usize = 4_096;
+        let spin_start = kernel_core::time::read_tsc();
+        for iter in 0..PIPE_SPIN_MAX_ITERS {
+            if self.readable_len.load(Ordering::Acquire) > 0
+                || self.writers.load(Ordering::Acquire) == 0
+                || self.read_wait.is_closed()
+            {
+                return true;
+            }
+            if kernel_core::current_cpu_need_resched() {
+                return false;
+            }
+            if (iter & 31) == 31 {
+                if let Some(pid) = current_pid() {
+                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                        return false;
+                    }
+                }
+            }
+            if kernel_core::time::read_tsc().saturating_sub(spin_start) >= PIPE_SPIN_TSC_BUDGET {
+                return false;
+            }
+            if (iter & 7) == 7 {
+                core::hint::spin_loop();
+            }
+        }
+        false
+    }
+
+    #[cfg(not(target_os = "none"))]
+    #[inline]
+    fn smp_pre_park_read_poll(&self) -> bool {
+        false
+    }
+
+    /// Bounded SMP pre-park adaptive poll for pipe writers when the ring is
+    /// momentarily full while a peer reader drains on another vCPU.
+    #[cfg(target_os = "none")]
+    #[inline]
+    fn smp_pre_park_write_poll(&self, needed_space: usize) -> bool {
+        if kernel_core::num_online_cpus() <= 1 {
+            return false;
+        }
+        const PIPE_SPIN_TSC_BUDGET: u64 = 32_000;
+        const PIPE_SPIN_MAX_ITERS: usize = 2_048;
+        let spin_start = kernel_core::time::read_tsc();
+        for iter in 0..PIPE_SPIN_MAX_ITERS {
+            let used = self.readable_len.load(Ordering::Acquire);
+            if self.capacity.saturating_sub(used) >= needed_space
+                || self.readers.load(Ordering::Acquire) == 0
+                || self.write_wait.is_closed()
+            {
+                return true;
+            }
+            if kernel_core::current_cpu_need_resched() {
+                return false;
+            }
+            if (iter & 31) == 31 {
+                if let Some(pid) = current_pid() {
+                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                        return false;
+                    }
+                }
+            }
+            if kernel_core::time::read_tsc().saturating_sub(spin_start) >= PIPE_SPIN_TSC_BUDGET {
+                return false;
+            }
+            if (iter & 7) == 7 {
+                core::hint::spin_loop();
+            }
+        }
+        false
+    }
+
+    #[cfg(not(target_os = "none"))]
+    #[inline]
+    fn smp_pre_park_write_poll(&self, _needed_space: usize) -> bool {
+        false
     }
 
     /// 获取管道ID
@@ -763,6 +870,7 @@ impl Pipe {
                 let mut inner = self.inner.lock();
                 if inner.len > 0 {
                     let count = inner.read(dst);
+                    self.readable_len.store(inner.len, Ordering::Release);
                     drop(inner);
                     self.write_wait.wake_all();
                     self.notify_wait_key();
@@ -777,6 +885,10 @@ impl Pipe {
                 if flags.nonblock {
                     return Err(PipeError::WouldBlock);
                 }
+            }
+
+            if !waited && self.smp_pre_park_read_poll() {
+                continue;
             }
 
             // RF180-42 FIX: allocate possible WaitQueue growth only after
@@ -796,6 +908,7 @@ impl Pipe {
                 let mut inner = self.inner.lock();
                 if inner.len > 0 {
                     let count = inner.read(dst);
+                    self.readable_len.store(inner.len, Ordering::Release);
                     drop(inner);
                     self.write_wait.wake_all();
                     self.notify_wait_key();
@@ -883,7 +996,7 @@ impl Pipe {
                 }
             }
 
-            {
+            let was_empty = {
                 let mut inner = self.inner.lock();
                 if inner.len > 0 && !inner.read_inflight {
                     let Some(count) = inner.begin_read_transaction(dst) else {
@@ -895,6 +1008,7 @@ impl Pipe {
                     match committed {
                         Ok(()) => {
                             inner.finish_read_transaction(count, true);
+                            self.readable_len.store(inner.len, Ordering::Release);
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             drop(inner);
                             let mut woke = self.write_wait.wake_all() > 0;
@@ -928,13 +1042,17 @@ impl Pipe {
                 if flags.nonblock {
                     return Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock));
                 }
-            }
+                inner.len == 0
+            };
 
             if !waited {
                 if let Some(pid) = current_pid() {
                     if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
                         return Err(PipeReadTransactionError::Pipe(PipeError::Interrupted));
                     }
+                }
+                if was_empty && self.smp_pre_park_read_poll() {
+                    continue;
                 }
             }
 
@@ -954,6 +1072,7 @@ impl Pipe {
                     match committed {
                         Ok(()) => {
                             inner.finish_read_transaction(count, true);
+                            self.readable_len.store(inner.len, Ordering::Release);
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             drop(inner);
                             let mut woke = self.write_wait.wake_all() > 0;
@@ -1061,6 +1180,7 @@ impl Pipe {
                 }
                 if inner.space() > 0 {
                     total_written += inner.write(&src[total_written..]);
+                    self.readable_len.store(inner.len, Ordering::Release);
                     drop(inner);
                     self.read_wait.wake_one();
                     self.notify_wait_key();
@@ -1095,6 +1215,7 @@ impl Pipe {
                 }
                 if inner.space() > 0 {
                     total_written += inner.write(&src[total_written..]);
+                    self.readable_len.store(inner.len, Ordering::Release);
                     self.read_wait.wake_one();
                     if total_written == src.len() {
                         drop(inner);
@@ -1176,6 +1297,7 @@ impl Pipe {
                 }
                 if inner.space() >= src.len() {
                     let count = inner.write(src);
+                    self.readable_len.store(inner.len, Ordering::Release);
                     debug_assert_eq!(count, src.len());
                     drop(inner);
                     let woke = self.read_wait.wake_one().is_some();
@@ -1196,6 +1318,9 @@ impl Pipe {
                         return Err(PipeError::Interrupted);
                     }
                 }
+                if self.smp_pre_park_write_poll(src.len()) {
+                    continue;
+                }
             }
 
             let mut capacity = self
@@ -1209,6 +1334,7 @@ impl Pipe {
                 }
                 if inner.space() >= src.len() {
                     let count = inner.write(src);
+                    self.readable_len.store(inner.len, Ordering::Release);
                     debug_assert_eq!(count, src.len());
                     drop(inner);
                     let woke = self.read_wait.wake_one().is_some();
@@ -1372,35 +1498,85 @@ const fn should_wake_on_end_close(remaining_ends: usize) -> bool {
     remaining_ends == 0
 }
 
-/// M0-6 poll/select: non-consuming readiness probe for a pipe.
+/// M0-6 poll/select: lock-free, non-consuming readiness probe for a pipe.
 ///
-/// Takes exactly ONE `inner` lock via `status()`; mutates nothing and fires no
-/// wakeups (unlike `read`/`write`/`close_*`). Read-end readiness: POLLIN when
-/// data is buffered, POLLHUP when all write ends are gone (a read then returns
-/// EOF). Write-end readiness: POLLOUT when buffer space exists, POLLERR when all
-/// read ends are gone (a write then returns EPIPE).
+/// Reads `readable_len` (Release-updated under `inner` on every read/write
+/// commit) and `readers`/`writers` atomics directly — zero lock acquisition,
+/// zero state mutation, and zero wakeups.
 impl kernel_core::poll::PollProbeOps for Pipe {
+    #[inline]
     fn poll_status_read(&self) -> kernel_core::poll::PollStatus {
-        let st = self.status();
+        let available = self.readable_len.load(Ordering::Acquire);
+        let writers = self.writers.load(Ordering::Acquire);
         kernel_core::poll::PollStatus {
-            readable: st.available > 0,
-            hup: st.writers == 0,
+            readable: available > 0,
+            hup: writers == 0,
             writable: false,
             err: false,
             rdhup: false,
         }
     }
 
+    #[inline]
     fn poll_status_write(&self) -> kernel_core::poll::PollStatus {
-        let st = self.status();
+        let used = self.readable_len.load(Ordering::Acquire);
+        let readers = self.readers.load(Ordering::Acquire);
         kernel_core::poll::PollStatus {
-            writable: st.space > 0,
-            err: st.readers == 0,
+            writable: used < self.capacity,
+            err: readers == 0,
             readable: false,
             hup: false,
             rdhup: false,
         }
     }
+}
+
+unsafe fn pipe_direct_read_commit(
+    raw: *const (),
+    is_write_end: bool,
+    buf: &mut [u8],
+    copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+) -> Result<usize, SyscallError> {
+    if is_write_end {
+        return Err(SyscallError::EBADF);
+    }
+    let pipe = unsafe { &*raw.cast::<Pipe>() };
+    let flags = PipeFlags {
+        nonblock: (pipe.read_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0,
+        cloexec: false,
+    };
+    pipe.read_with_commit(buf, flags, copyout)
+        .map_err(|err| match err {
+            PipeReadTransactionError::Pipe(pipe_err) => crate::pipe_error_to_syscall(pipe_err),
+            PipeReadTransactionError::Commit(sys_err) => sys_err,
+        })
+}
+
+unsafe fn pipe_direct_write(
+    raw: *const (),
+    is_write_end: bool,
+    buf: &[u8],
+) -> Result<usize, SyscallError> {
+    if !is_write_end {
+        return Err(SyscallError::EBADF);
+    }
+    let pipe = unsafe { &*raw.cast::<Pipe>() };
+    let flags = PipeFlags {
+        nonblock: (pipe.write_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0,
+        cloexec: false,
+    };
+    pipe.write(buf, flags).map_err(crate::pipe_error_to_syscall)
+}
+
+unsafe fn drop_pipe_direct_rw_owner(raw: *const (), is_write_end: bool) {
+    let pipe = unsafe { &*raw.cast::<Pipe>() };
+    if is_write_end {
+        pipe.close_write();
+    } else {
+        pipe.close_read();
+    }
+    let allocator = pipe.arc_allocator;
+    drop(unsafe { Arc::from_raw_in(raw.cast::<Pipe>(), allocator) });
 }
 
 unsafe fn pipe_poll_status_read(raw: *const ()) -> kernel_core::poll::PollStatus {
@@ -1763,6 +1939,25 @@ impl FileOps for PipeHandle {
             write_end: self.end_type == PipeEndType::Write,
             wait_key: Some(kernel_core::wait_key::WaitKey::Pipe(self.pipe_id() as u64)),
         }
+    }
+
+    fn direct_rw_arm(&self) -> Option<kernel_core::poll::OwnedDirectRw> {
+        let is_write_end = self.end_type == PipeEndType::Write;
+        if is_write_end {
+            self.pipe.add_writer();
+        } else {
+            self.pipe.add_reader();
+        }
+        let (raw, _) = Arc::into_raw_with_allocator(self.pipe.clone());
+        Some(unsafe {
+            kernel_core::poll::OwnedDirectRw::from_raw_owned(
+                raw.cast::<()>(),
+                is_write_end,
+                pipe_direct_read_commit,
+                pipe_direct_write,
+                drop_pipe_direct_rw_owner,
+            )
+        })
     }
 
     /// R41-1 FIX: Return S_IFIFO mode for pipe fstat.

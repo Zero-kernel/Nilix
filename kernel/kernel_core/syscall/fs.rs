@@ -574,8 +574,8 @@ pub(super) fn sys_read(
     // 预先验证用户缓冲区，避免在分配后发现指针无效
     validate_user_ptr_mut(buf, count)?;
 
-    let console = match fd_kind {
-        RwFdLookup::Console(c) => Some(c),
+    let (console, direct_rw) = match fd_kind {
+        RwFdLookup::Console(c) => (Some(c), None),
         RwFdLookup::Socket(resolved) => {
             // POSIX: read() on a socket fd is equivalent to recv(fd, buf, count, 0).
             return sys_recvfrom_resolved(
@@ -587,7 +587,8 @@ pub(super) fn sys_read(
                 core::ptr::null_mut(),
             );
         }
-        RwFdLookup::Other { .. } => None,
+        RwFdLookup::Direct(direct) => (None, Some(direct)),
+        RwFdLookup::Other { .. } => (None, None),
     };
 
     // stdin (fd 0): 从键盘缓冲区读取字符
@@ -667,17 +668,6 @@ pub(super) fn sys_read(
         coverage::trace_pc(1003); // sys_read fd callback path
     }
 
-    // 获取回调函数指针（无锁原子读取）
-    let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
-
-    // R180-10 / N3.7 FIX: ordinary files, pipes, and sockets retain this buffer
-    // across their callback lifetime, which may block. Small transfers (<= 256 B)
-    // use stack storage and consume zero heap bytes. Standard userspace stdio /
-    // GNU coreutils 9.x buffers (128 KiB..512 KiB, e.g. IO_BUFSIZE = 256 KiB)
-    // exceed the 128 KiB per-thread-group BlockingIo ceiling; POSIX read(2)
-    // permits returning a bounded chunk (<= 32 KiB) so concurrent pipeline
-    // stages share the 256 KiB per-UID BlockingIo budget without ENOMEM while
-    // hostile >512 KiB reads (e.g. 1 MiB) still hit the admission ceiling.
     const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
     const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
     const POSIX_READ_CHUNK_MAX_REQUEST: usize = 512 * 1024;
@@ -688,12 +678,18 @@ pub(super) fn sys_read(
             count
         };
     let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
-    let bytes_read = read_fn(
-        fd,
-        tmp.as_mut_slice(),
-        &mut |bytes| copy_to_user(buf, bytes),
-        entry_proc,
-    )?;
+    let bytes_read = if let Some(direct) = direct_rw {
+        direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| copy_to_user(buf, bytes))?
+    } else {
+        // 获取回调函数指针（无锁原子读取）
+        let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
+        read_fn(
+            fd,
+            tmp.as_mut_slice(),
+            &mut |bytes| copy_to_user(buf, bytes),
+            entry_proc,
+        )?
+    };
 
     // Z-4 安全修复：将回调返回值 clamp 到请求的大小
     // 防止恶意/错误回调返回超大值导致切片越界 panic
@@ -750,13 +746,14 @@ pub(super) fn sys_write(
     // 预先验证用户缓冲区，避免在分配后发现指针无效
     validate_user_ptr(buf, count)?;
 
-    let console = match fd_kind {
-        RwFdLookup::Console(c) => Some(c),
+    let (console, direct_rw) = match fd_kind {
+        RwFdLookup::Console(c) => (Some(c), None),
         RwFdLookup::Socket(resolved) => {
             // POSIX: write() on a socket fd is equivalent to send(fd, buf, count, 0).
             return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
         }
-        RwFdLookup::Other { .. } => None,
+        RwFdLookup::Direct(direct) => (None, Some(direct)),
+        RwFdLookup::Other { .. } => (None, None),
     };
 
     // N3.7: For large standard userspace writes (64 KiB < count <= 512 KiB,
@@ -767,6 +764,7 @@ pub(super) fn sys_write(
     const POSIX_WRITE_CHUNK_BYTES: usize = 32 * 1024;
     const POSIX_WRITE_CHUNK_MAX_REQUEST: usize = 512 * 1024;
     if count > POSIX_WRITE_CHUNK_TRIGGER && count <= POSIX_WRITE_CHUNK_MAX_REQUEST {
+        drop(direct_rw);
         let mut total_written = 0usize;
         while total_written < count {
             let chunk = (count - total_written).min(POSIX_WRITE_CHUNK_BYTES);
@@ -819,6 +817,14 @@ pub(super) fn sys_write(
         crate::process::LAST_CONSOLE_WRITE_TICK
             .store(crate::get_ticks(), core::sync::atomic::Ordering::Relaxed);
         Ok(tmp.len())
+    } else if let Some(direct) = direct_rw {
+        #[cfg(feature = "kcov")]
+        {
+            coverage::trace_pc(1013); // sys_write fd callback path
+        }
+        let bytes_written = direct.write(tmp.as_slice())?;
+        // Z-4 安全修复：将回调返回值 clamp 到请求的大小
+        Ok(bytes_written.min(count))
     } else {
         #[cfg(feature = "kcov")]
         {

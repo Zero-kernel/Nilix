@@ -4596,28 +4596,35 @@ pub(super) fn sys_mmap(
         return Err(SyscallError::EPERM);
     }
 
-    // R29-3 FIX: Call the LSM hook before the ST-K2 flag boundary so policy
-    // audit records survive rejected MAP_SHARED/MAP_FIXED/unknown requests.
-    // R192-5 FIX: acquire a fresh credential read guard at this authorization
-    // boundary (failing closed with EPERM on writer contention or lost subject)
-    // while reusing `process` to skip a redundant PROCESS_TABLE lookup.
-    let ctx = {
-        let proc = process.lock();
+    // Pure flag pre-parse (no side effects). The LSM hook runs FIRST below so
+    // R29-3 policy audit records still fire before rejecting unsupported flags.
+    let shape_res = validate_mmap_flags(flags);
+
+    // R29-3 + R192-5 FIX: acquire a fresh credential read guard under Process
+    // lock and run `lsm::hook_memory_mmap` BEFORE the ST-K2 flag boundary.
+    // For anonymous non-MAP_FIXED mappings we retain this single `Process` lock
+    // straight into Phase 1, avoiding a redundant unlock/re-lock round-trip.
+    let mut held_proc = Some(process.lock());
+    {
+        let proc = held_proc.as_ref().expect("held_proc initialized");
         let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
-        lsm::ProcessCtx::from_fresh_credentials(
+        let ctx = lsm::ProcessCtx::from_fresh_credentials(
             proc.pid, proc.tgid, creds.uid, creds.gid, creds.euid, creds.egid,
         )
-        .ok_or(SyscallError::EPERM)?
-    };
-    if lsm::hook_memory_mmap(&ctx, addr as u64, length as u64, prot as u32, flags as u32).is_err() {
-        return Err(SyscallError::EPERM);
+        .ok_or(SyscallError::EPERM)?;
+        drop(creds);
+        if lsm::hook_memory_mmap(&ctx, addr as u64, length as u64, prot as u32, flags as u32)
+            .is_err()
+        {
+            return Err(SyscallError::EPERM);
+        }
     }
 
     // ST-K2 FIX: reject every flag shape whose semantics are not implemented.
     // This includes MAP_SHARED without MAP_ANONYMOUS, MAP_SHARED_VALIDATE,
     // MAP_FIXED, missing MAP_ANONYMOUS, and unknown bits. The check is before
     // any VMA/cgroup/page-table mutation and after the LSM hook above.
-    let shape = match validate_mmap_flags(flags) {
+    let shape = match shape_res {
         Ok(shape) => shape,
         Err(error) => {
             #[cfg(feature = "kcov")]
@@ -4643,7 +4650,7 @@ pub(super) fn sys_mmap(
             return Err(SyscallError::EBADF);
         }
         let cloned_fd = {
-            let proc = process.lock();
+            let proc = held_proc.take().expect("held_proc available");
             let fd_ref = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
             fd_ref.try_clone_box().map_err(|_| SyscallError::ENOMEM)?
         };
@@ -4716,12 +4723,16 @@ pub(super) fn sys_mmap(
     // (outside `Process`/`MmState` locks for PT work) while protecting the user
     // stack window, active `brk`, and untracked ELF image pages.
     if shape.fixed {
+        drop(held_proc.take());
         evict_map_fixed_overlaps(&process, pid, addr, length_aligned)?;
     }
 
     // D3-ARC-MM-SHARED: Phase 1 operates on shared MmState via mm Arc.
     let (base, end, update_next, cgroup_id, old_next_mmap_addr, mm_arc, shared_region, lock_future) = {
-        let mut proc = process.lock();
+        let mut proc = match held_proc.take() {
+            Some(guard) => guard,
+            None => process.lock(),
+        };
         let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
             Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
@@ -5389,7 +5400,7 @@ pub(super) fn sys_munmap(
             return Err(SyscallError::EAGAIN);
         }
 
-        // 检查该区域是否在 mmap 记录中
+        // 检查该区域是否在 mmap 记录中（单次 BTreeMap 查找并就地标记 PENDING_UNMAP）
         let recorded_len_with_flags = *mm.mmap_regions.get(&addr).ok_or(SyscallError::EINVAL)?;
 
         // Reject if another operation is already in progress on this region.
@@ -5437,22 +5448,185 @@ pub(super) fn sys_munmap(
             return Ok(0);
         }
 
-        // Mark as pending-unmap so concurrent mmap/munmap can't race the PT ops.
-        // Preserve committed per-region flags (e.g. PROT_NONE) through the operation.
-        // next-phase #11: `addr` is the region being unmapped (already present),
-        // so setting its PENDING_UNMAP flag is an in-place replace — no alloc.
-        mm.mmap_regions
-            .try_insert(
-                addr,
-                MmapEntry::from_len_flags(recorded_length, committed_flags).with_pending_unmap(),
-            )
-            .map_err(|_| SyscallError::ENOMEM)?;
+        // Mark as pending-unmap in place so concurrent mmap/munmap can't race the PT ops.
+        if let Some(slot) = mm.mmap_regions.get_mut(&addr) {
+            *slot =
+                MmapEntry::from_len_flags(recorded_length, committed_flags).with_pending_unmap();
+        } else {
+            return Err(SyscallError::EINVAL);
+        }
 
         // R145-1 FIX: Do NOT capture cgroup_id here — it may change during
         // the lock-drop window (migration).  Re-read under lock in Phase 3.
         drop(mm);
         (recorded_length, committed_flags, mm_arc)
     }; // Process lock + MmState lock dropped here — Phase 1 complete
+
+    // Single-page (4 KiB) zero-allocation fast path: avoids `UnmappedFrameBuf`
+    // (~512-entry stack return), `free_batch` stack array, and `Vec<PhysFrame>`
+    // heap allocation for pruned PT/PD frames, while executing ONE 4-level walk
+    // (`unmap_single_user_page_and_prune_no_flush`) and preserving 100% of
+    // ST-K2-P2(b) cross-CPU TLB shootdown, R171-CG1x0 free-after-remove PT
+    // ledger accounting, and S2 data-frame scrubbing.
+    if length_aligned == 0x1000 {
+        use x86_64::structures::paging::PhysFrame;
+
+        let single_res: Result<(Option<PhysFrame>, [Option<PhysFrame>; 2], usize), SyscallError> = unsafe {
+            mm::page_table::with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+                let vaddr = VirtAddr::new(addr as u64);
+                let (removed_leaf, pruned, pruned_len) =
+                    manager.unmap_single_user_page_and_prune_no_flush(vaddr);
+                if removed_leaf.is_some() || pruned_len > 0 {
+                    #[cfg(feature = "syscall_test")]
+                    crate::fork::shared_fault_test::before_unmap_flush(pid, addr);
+                    mm::flush_current_as_range(vaddr, 0x1000);
+                    #[cfg(feature = "syscall_test")]
+                    crate::fork::shared_fault_test::after_unmap_flush(pid, addr);
+                }
+                // `unmap_single_user_page_and_prune_no_flush` clears only leaf
+                // PTE / PDE / PDPTE entries and never writes lower-half PML4.
+                (Ok((removed_leaf, pruned, pruned_len)), false)
+            })
+        };
+
+        let (removed_leaf, pruned_tables, pruned_len) = match single_res {
+            Ok(triple) => triple,
+            Err(e) => {
+                if let Some(slot) = mm_arc.lock().mmap_regions.get_mut(&addr) {
+                    *slot = MmapEntry::from_len_flags(recorded_length, committed_flags);
+                }
+                return Err(e);
+            }
+        };
+
+        // Release PAGE_REF_COUNT and scrub/free last-reference data frame
+        // OUTSIDE PT_LOCK (with interrupts enabled), strictly after shootdown.
+        if let Some(frame) = removed_leaf {
+            let phys_addr = frame.start_address().as_u64() as usize;
+            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                mm::buddy_allocator::free_physical_pages_batch(&[frame]);
+            }
+        }
+
+        // Leak-safe stack carrier for up to 2 pruned table frames (PT + PD).
+        struct InlineTableReclaim {
+            frames: [Option<PhysFrame>; 2],
+            len: usize,
+            drained: bool,
+        }
+        impl Drop for InlineTableReclaim {
+            fn drop(&mut self) {
+                if !self.drained && self.len > 0 {
+                    let mut buf = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
+                    let mut n = 0usize;
+                    for f in self.frames.iter().take(self.len).flatten() {
+                        buf[n] = *f;
+                        n += 1;
+                    }
+                    if n > 0 {
+                        // SAFETY: pruned tables were proven 100% zero and flushed.
+                        unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&buf[..n]) };
+                    }
+                    self.len = 0;
+                }
+            }
+        }
+        let mut reclaim = InlineTableReclaim {
+            frames: pruned_tables,
+            len: pruned_len,
+            drained: false,
+        };
+        let removed_leaf_count = usize::from(removed_leaf.is_some());
+
+        let (shared_region_to_drop, file_region_to_drop) = {
+            let proc = process.lock();
+            let mut mm = mm_arc.lock();
+            let cgroup_id = proc.cgroup_id;
+
+            let was_present = mm.mmap_regions.remove(&addr).is_some();
+            if was_present
+                && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0
+                && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
+            {
+                mm.note_lazy_anon_removed(addr, recorded_length);
+            } else if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
+                mm.invalidate_lazy_anon_cache();
+            }
+            let shared_region = if committed_flags & MMAP_REGION_FLAG_SHARED != 0 {
+                mm.shared_regions.remove(&addr)
+            } else {
+                None
+            };
+            let file_region = if committed_flags & MMAP_REGION_FLAG_FILE != 0 {
+                mm.file_regions.remove(&addr)
+            } else {
+                None
+            };
+
+            if was_present && (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
+                mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(recorded_length as u64);
+            }
+
+            let mut total_uncharge = 0u64;
+            if was_present
+                && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
+            {
+                mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(recorded_length as u64);
+                if (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf_count > 0 {
+                    mm.lazy_anon_resident_bytes =
+                        mm.lazy_anon_resident_bytes.saturating_sub(0x1000);
+                }
+                total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
+            }
+
+            if mm.pt_ledger_authoritative {
+                let pt_freed = mm.reclaim_pt_charges(
+                    reclaim
+                        .frames
+                        .iter()
+                        .take(reclaim.len)
+                        .flatten()
+                        .map(|f| f.start_address().as_u64()),
+                );
+                if pt_freed > 0 {
+                    mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
+                    total_uncharge = total_uncharge.saturating_add(pt_freed);
+                }
+            }
+            if total_uncharge > 0 {
+                cgroup::uncharge_memory(cgroup_id, total_uncharge);
+            }
+            (shared_region, file_region)
+        };
+
+        if reclaim.len > 0 {
+            let mut buf = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
+            let mut n = 0usize;
+            for f in reclaim.frames.iter().take(reclaim.len).flatten() {
+                buf[n] = *f;
+                n += 1;
+            }
+            if n > 0 {
+                // SAFETY: pruned tables were proven 100% zero, flushed across CPUs,
+                // and removed from the per-AS PT ledger above.
+                unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&buf[..n]) };
+            }
+            reclaim.len = 0;
+        }
+        reclaim.drained = true;
+
+        drop(shared_region_to_drop);
+        drop(file_region_to_drop);
+
+        #[cfg(debug_assertions)]
+        kprintln!(
+            "sys_munmap: pid={}, unmapped {} bytes at 0x{:x}",
+            pid,
+            length_aligned,
+            addr
+        );
+        return Ok(0);
+    }
 
     // 使用基于当前 CR3 的页表管理器进行取消映射
     // R23-3 / R159-1 / Issue #109 §1.1 (H1) + R171-CG1x0 FIX (M2-1 SLICE-0):
@@ -5692,7 +5866,12 @@ pub(super) fn sys_munmap(
         // Under shared MmState the first remover wins; a racing CLONE_VM sibling
         // sees the entry gone (the shared Mutex serializes; no double-remove).
         let was_present = mm.mmap_regions.remove(&addr).is_some();
-        if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
+        if was_present
+            && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0
+            && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
+        {
+            mm.note_lazy_anon_removed(addr, recorded_length);
+        } else if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
             mm.invalidate_lazy_anon_cache();
         }
         let shared_region = if committed_flags & MMAP_REGION_FLAG_SHARED != 0 {
@@ -5709,6 +5888,7 @@ pub(super) fn sys_munmap(
         if was_present && (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
             mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(recorded_length as u64);
         }
+        let mut total_uncharge = 0u64;
         // DATA leg: uncharge the region bytes only on the first remove and only for
         // a charged (non-PROT_NONE) region.
         if was_present
@@ -5720,7 +5900,7 @@ pub(super) fn sys_munmap(
                     .lazy_anon_resident_bytes
                     .saturating_sub((removed_leaf_count as u64).saturating_mul(0x1000));
             }
-            cgroup::uncharge_memory(cgroup_id, length_aligned as u64);
+            total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
         }
 
         // PT leg: reconcile the ledger with the frames prune reclaimed. Uncharge a
@@ -5735,8 +5915,11 @@ pub(super) fn sys_munmap(
                 mm.reclaim_pt_charges(reclaim.frames.iter().map(|f| f.start_address().as_u64()));
             if pt_freed > 0 {
                 mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
-                cgroup::uncharge_memory(cgroup_id, pt_freed);
+                total_uncharge = total_uncharge.saturating_add(pt_freed);
             }
+        }
+        if total_uncharge > 0 {
+            cgroup::uncharge_memory(cgroup_id, total_uncharge);
         }
         (shared_region, file_region)
     };

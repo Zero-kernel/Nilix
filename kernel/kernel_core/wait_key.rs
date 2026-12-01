@@ -302,7 +302,7 @@ impl Drop for PollWaitGuard {
 // ============================================================================
 
 /// One epoll subscription attached to a `WaitKey`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct EpollSub {
     pub epoll_id: u64,
     /// True if registered with `EPOLLEXCLUSIVE`.
@@ -310,18 +310,39 @@ pub struct EpollSub {
     /// Number of watched FDs in `epoll_id` that map to this same `WaitKey`
     /// (e.g., both read and write ends of the same pipe, or dup'd FDs).
     pub ref_count: u32,
+    /// Weak direct handle to the subscribed `EpollInstance` (skips global
+    /// `EPOLL_TABLE.read()` on every `notify_wait_key`).
+    ep: alloc::sync::Weak<crate::epoll::EpollInstance>,
+    /// True iff `ep` was populated at subscribe time (distinguishes a dead
+    /// instance from unit tests that register by ID only).
+    has_weak: bool,
 }
 
 static EPOLL_SUBSCRIBERS: RwLock<AdmittedMap<WaitKey, AdmittedVec<EpollSub>>> =
     RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
 
 static ACTIVE_EPOLL_SUBS: AtomicUsize = AtomicUsize::new(0);
+/// Number of active nested-epoll subscriptions (`WaitKey::Epoll(_)`).
+/// When 0 and no poll/select waiters are active, `notify_wait_key` skips
+/// depth-1 propagation and avoids multi-KiB stack frontier arrays completely.
+static NESTED_EPOLL_SUBS: AtomicUsize = AtomicUsize::new(0);
 
 /// Maximum nested epoll wake propagation depth (matches Linux `EP_MAX_NESTS`).
 pub const EPOLL_MAX_WAKE_DEPTH: usize = 5;
 
-/// Subscribe `epoll_id` to notifications on `key`.
+/// Subscribe `epoll_id` to notifications on `key` (ID-only compatibility entry).
 pub fn subscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) -> Result<(), SyscallError> {
+    subscribe_epoll_with_weak(key, epoll_id, exclusive, alloc::sync::Weak::new(), false)
+}
+
+/// Subscribe `epoll_id` to notifications on `key` with a cached `Weak` handle.
+pub fn subscribe_epoll_with_weak(
+    key: WaitKey,
+    epoll_id: u64,
+    exclusive: bool,
+    ep: alloc::sync::Weak<crate::epoll::EpollInstance>,
+    has_weak: bool,
+) -> Result<(), SyscallError> {
     with_irq_disabled(|| {
         let mut table = EPOLL_SUBSCRIBERS.write();
         if let Some(vec) = table.get_mut(&key) {
@@ -335,6 +356,8 @@ pub fn subscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) -> Result<(
                 epoll_id,
                 exclusive,
                 ref_count: 1,
+                ep,
+                has_weak,
             })
             .map_err(|_| SyscallError::ENOMEM)?;
         } else {
@@ -343,6 +366,8 @@ pub fn subscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) -> Result<(
                 epoll_id,
                 exclusive,
                 ref_count: 1,
+                ep,
+                has_weak,
             })
             .map_err(|_| SyscallError::ENOMEM)?;
             table
@@ -351,16 +376,20 @@ pub fn subscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) -> Result<(
         }
         let _ = ACTIVE_EPOLL_SUBS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+        if matches!(key, WaitKey::Epoll(_)) {
+            let _ = NESTED_EPOLL_SUBS
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+        }
         Ok(())
     })
 }
 
 /// Unsubscribe one watch reference of `(epoll_id, exclusive)` from `key`.
 pub fn unsubscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) {
-    let removed_vec = with_irq_disabled(|| {
+    let (removed_sub, removed_vec) = with_irq_disabled(|| {
         let mut table = EPOLL_SUBSCRIBERS.write();
         let mut remove_key = false;
-        let mut decremented = false;
+        let mut removed_sub = None;
         if let Some(vec) = table.get_mut(&key) {
             if let Some(pos) = vec
                 .as_slice()
@@ -371,24 +400,25 @@ pub fn unsubscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) {
                 if sub.ref_count > 1 {
                     sub.ref_count -= 1;
                 } else {
-                    let _ = vec.remove(pos);
-                    decremented = true;
+                    removed_sub = vec.remove(pos);
                 }
             }
             if vec.is_empty() {
                 remove_key = true;
             }
         }
-        if decremented {
+        if removed_sub.is_some() {
             let prev = ACTIVE_EPOLL_SUBS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "ACTIVE_EPOLL_SUBS underflow");
+            if matches!(key, WaitKey::Epoll(_)) {
+                let prev_nested = NESTED_EPOLL_SUBS.fetch_sub(1, Ordering::AcqRel);
+                debug_assert!(prev_nested > 0, "NESTED_EPOLL_SUBS underflow");
+            }
         }
-        if remove_key {
-            table.remove(&key)
-        } else {
-            None
-        }
+        let removed_vec = if remove_key { table.remove(&key) } else { None };
+        (removed_sub, removed_vec)
     });
+    drop(removed_sub);
     drop(removed_vec);
 }
 
@@ -433,6 +463,66 @@ pub fn notify_wait_key(key: WaitKey) {
         return;
     }
 
+    // Fast path (99%+ of events): no nested epoll subscriptions exist AND no
+    // poll/select waiter is active, and at most 8 epoll instances watch `key`.
+    // Avoids initializing multi-KiB frontier/sub arrays on the stack and skips
+    // both global `EPOLL_TABLE.read()` and depth-1 table lookup.
+    if NESTED_EPOLL_SUBS.load(Ordering::Acquire) == 0 && !poll_active {
+        const FAST_SUB_CAP: usize = 8;
+        struct FastSub {
+            epoll_id: u64,
+            exclusive: bool,
+            ep: Option<alloc::sync::Arc<crate::epoll::EpollInstance>>,
+            has_weak: bool,
+        }
+        let mut fast_subs: [Option<FastSub>; FAST_SUB_CAP] = [const { None }; FAST_SUB_CAP];
+        let mut fast_len = 0usize;
+        let mut overflow = false;
+
+        with_irq_disabled(|| {
+            let table = EPOLL_SUBSCRIBERS.read();
+            if let Some(vec) = table.get(&key) {
+                let slice = vec.as_slice();
+                if slice.len() > FAST_SUB_CAP {
+                    overflow = true;
+                } else {
+                    for s in slice {
+                        fast_subs[fast_len] = Some(FastSub {
+                            epoll_id: s.epoll_id,
+                            exclusive: s.exclusive,
+                            ep: if s.has_weak { s.ep.upgrade() } else { None },
+                            has_weak: s.has_weak,
+                        });
+                        fast_len += 1;
+                    }
+                }
+            }
+        });
+
+        if !overflow {
+            let mut exclusive_woken = false;
+            for slot in &mut fast_subs[..fast_len] {
+                if let Some(sub) = slot.take() {
+                    if sub.exclusive && exclusive_woken {
+                        continue;
+                    }
+                    let woke_waiter = if let Some(ref ep) = sub.ep {
+                        crate::epoll::notify_epoll_instance_ref(ep, sub.exclusive)
+                    } else if !sub.has_weak {
+                        crate::epoll::notify_epoll_instance(sub.epoll_id, sub.exclusive)
+                    } else {
+                        false
+                    };
+                    if sub.exclusive && woke_waiter {
+                        exclusive_woken = true;
+                    }
+                    let _ = bump_wait_key_epoch_irq(WaitKey::Epoll(sub.epoll_id));
+                }
+            }
+            return;
+        }
+    }
+
     const MAX_WAKE_BATCH: usize = crate::epoll::EPOLL_MAX_INSTANCES;
     let mut frontier = [key; MAX_WAKE_BATCH];
     let mut frontier_len = 1usize;
@@ -445,19 +535,15 @@ pub fn notify_wait_key(key: WaitKey) {
         let mut next_len = 0usize;
 
         for &cur_key in &frontier[..frontier_len] {
-            let mut subs = [EpollSub {
-                epoll_id: 0,
-                exclusive: false,
-                ref_count: 0,
-            }; MAX_WAKE_BATCH];
+            let mut subs = [(0u64, false); MAX_WAKE_BATCH];
             let mut sub_len = 0usize;
 
             with_irq_disabled(|| {
                 let table = EPOLL_SUBSCRIBERS.read();
                 if let Some(vec) = table.get(&cur_key) {
-                    for &s in vec.as_slice() {
+                    for s in vec.as_slice() {
                         if sub_len < MAX_WAKE_BATCH {
-                            subs[sub_len] = s;
+                            subs[sub_len] = (s.epoll_id, s.exclusive);
                             sub_len += 1;
                         }
                     }
@@ -465,20 +551,20 @@ pub fn notify_wait_key(key: WaitKey) {
             });
 
             let mut exclusive_woken = false;
-            for &sub in &subs[..sub_len] {
-                if sub.exclusive && exclusive_woken {
+            for &(epoll_id, exclusive) in &subs[..sub_len] {
+                if exclusive && exclusive_woken {
                     // EPOLLEXCLUSIVE: once one exclusive epoll with a blocked
                     // waiter has been woken, do not wake additional exclusive
                     // epolls for the same event (still mark non-exclusive ones).
                     continue;
                 }
-                let woke_waiter = crate::epoll::notify_epoll_instance(sub.epoll_id, sub.exclusive);
-                if sub.exclusive && woke_waiter {
+                let woke_waiter = crate::epoll::notify_epoll_instance(epoll_id, exclusive);
+                if exclusive && woke_waiter {
                     exclusive_woken = true;
                 }
                 // Propagate readiness up to poll/select or outer epoll watching
                 // this inner epoll fd!
-                let ep_key = WaitKey::Epoll(sub.epoll_id);
+                let ep_key = WaitKey::Epoll(epoll_id);
                 let _ = bump_wait_key_epoch_irq(ep_key);
                 wake_poll_slots_for(ep_key);
                 if next_len < MAX_WAKE_BATCH && !next_frontier[..next_len].contains(&ep_key) {
@@ -570,11 +656,7 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
         let mut next_len = 0usize;
 
         for &cur_key in &frontier[..frontier_len] {
-            let mut subs = [EpollSub {
-                epoll_id: 0,
-                exclusive: false,
-                ref_count: 0,
-            }; MAX_WAKE_BATCH];
+            let mut subs = [(0u64, false); MAX_WAKE_BATCH];
             let mut sub_len = 0usize;
 
             let ok = with_irq_disabled(|| {
@@ -582,9 +664,9 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
                     return false;
                 };
                 if let Some(vec) = table.get(&cur_key) {
-                    for &s in vec.as_slice() {
+                    for s in vec.as_slice() {
                         if sub_len < MAX_WAKE_BATCH {
-                            subs[sub_len] = s;
+                            subs[sub_len] = (s.epoll_id, s.exclusive);
                             sub_len += 1;
                         }
                     }
@@ -596,15 +678,15 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
             }
 
             let mut exclusive_woken = false;
-            for &sub in &subs[..sub_len] {
-                if sub.exclusive && exclusive_woken {
+            for &(epoll_id, exclusive) in &subs[..sub_len] {
+                if exclusive && exclusive_woken {
                     continue;
                 }
-                let woke = crate::epoll::try_notify_epoll_instance(sub.epoll_id, sub.exclusive);
-                if sub.exclusive && woke {
+                let woke = crate::epoll::try_notify_epoll_instance(epoll_id, exclusive);
+                if exclusive && woke {
                     exclusive_woken = true;
                 }
-                let ep_key = WaitKey::Epoll(sub.epoll_id);
+                let ep_key = WaitKey::Epoll(epoll_id);
                 let _ = bump_wait_key_epoch_irq(ep_key);
                 if !try_wake_poll_slots_for(ep_key) {
                     return false;

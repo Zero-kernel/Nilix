@@ -496,6 +496,68 @@ impl EpollInstance {
             return Ok(0);
         }
 
+        // Single-watch level-triggered fast path: check BEFORE allocating or
+        // zero-initializing the 16-slot `SnapBuf` / `ProbeResult` / `RollbackEntry`
+        // stack arrays (~2 KiB). No `EPOLLET` edge state, no `EPOLLONESHOT`
+        // disarm/rollback, and `rr_cursor` is trivially 0 for a single watch.
+        enum FastOrGeneral {
+            Empty,
+            SingleLt {
+                target: EpollTarget,
+                events: u32,
+                data: u64,
+            },
+            General,
+        }
+        let fast_check = {
+            let inner = self.inner.lock();
+            if inner.closed {
+                return Err(SyscallError::EBADF);
+            }
+            let n = inner.watches.len();
+            if n == 0 {
+                FastOrGeneral::Empty
+            } else if n == 1 {
+                let w = &inner.watches.as_slice()[0];
+                if !w.oneshot_disabled
+                    && (w.events & (EPOLLET | EPOLLONESHOT)) == 0
+                    && w.last_ready_bits == 0
+                {
+                    FastOrGeneral::SingleLt {
+                        target: w.target.clone(),
+                        events: w.events,
+                        data: w.data,
+                    }
+                } else {
+                    FastOrGeneral::General
+                }
+            } else {
+                FastOrGeneral::General
+            }
+        };
+        match fast_check {
+            FastOrGeneral::Empty => return Ok(0),
+            FastOrGeneral::SingleLt {
+                target,
+                events,
+                data,
+            } => {
+                let computed = probe_epoll_target(&target, EPOLL_MAX_DEPTH);
+                drop(target);
+                let masked = mask_epoll_events(events, computed);
+                if masked == 0 {
+                    return Ok(0);
+                }
+                out[0] = ReadyEpollEvent {
+                    events: masked,
+                    data,
+                };
+                commit_fn(&out[..1])?;
+                return Ok(1);
+            }
+            FastOrGeneral::General => {}
+        }
+
         struct SnapItem {
             watch_id: u64,
             wait_key: WaitKey,
@@ -1000,6 +1062,31 @@ pub fn close_epoll_instance(id: u64) {
     drop(ep);
 }
 
+/// Direct reference variant of [`notify_epoll_instance`] used when
+/// `wait_key::notify_wait_key` already upgraded a cached `Weak<EpollInstance>`.
+///
+/// Dekker-paired with [`EpollInstance::wait_for_events`]: `bump_notify_seq()`
+/// executes a `SeqCst` RMW BEFORE loading `waiters_count` (`SeqCst`), and
+/// `wait_for_events` increments `waiters_count` (`SeqCst`) BEFORE re-checking
+/// `notify_seq` (`SeqCst`). Thus when `had_waiter == false`, no thread can be
+/// sleeping or about to sleep in `wait_q` without observing the bumped
+/// `notify_seq`, so skipping `wait_q.wake_all()` is 100% lost-wakeup-free.
+#[inline]
+pub fn notify_epoll_instance_ref(ep: &EpollInstance, exclusive: bool) -> bool {
+    ep.bump_notify_seq();
+    let had_waiter = ep.waiters_count.load(Ordering::SeqCst) > 0;
+    if had_waiter {
+        if exclusive {
+            ep.wait_q.wake_one();
+        } else {
+            ep.wait_q.wake_all();
+        }
+        true
+    } else {
+        false
+    }
+}
+
 /// Called by `wait_key::notify_wait_key` to advance `epoll_id`'s monotonic
 /// notification sequence and wake its waiters. Returns `true` iff at least one
 /// thread was actively waiting on this instance (used by `EPOLLEXCLUSIVE`
@@ -1008,19 +1095,7 @@ pub fn notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
     let Some(ep) = get_epoll_instance(epoll_id) else {
         return false;
     };
-    ep.bump_notify_seq();
-    let had_waiter = ep.waiters_count.load(Ordering::SeqCst) > 0;
-    if exclusive {
-        if had_waiter {
-            ep.wait_q.wake_one();
-            true
-        } else {
-            false
-        }
-    } else {
-        ep.wait_q.wake_all();
-        had_waiter
-    }
+    notify_epoll_instance_ref(&ep, exclusive)
 }
 
 /// Non-blocking IRQ-safe variant of [`notify_epoll_instance`] used by
@@ -1033,19 +1108,7 @@ pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
         return false;
     };
     drop(table);
-    ep.bump_notify_seq();
-    let had_waiter = ep.waiters_count.load(Ordering::SeqCst) > 0;
-    if exclusive {
-        if had_waiter {
-            ep.wait_q.wake_one();
-            true
-        } else {
-            false
-        }
-    } else {
-        ep.wait_q.wake_all();
-        had_waiter
-    }
+    notify_epoll_instance_ref(&ep, exclusive)
 }
 
 /// Verify that adding `parent_id -> child_id` creates neither a cycle nor a
@@ -1201,7 +1264,7 @@ pub fn epoll_ctl_add(
 
     // Subscribe in WAIT_KEY_HUB before pushing into ep.watches so no event can
     // slip between add and wait. Roll back subscription if insertion fails.
-    wait_key::subscribe_epoll(wait_key, ep.id, exclusive)?;
+    wait_key::subscribe_epoll_with_weak(wait_key, ep.id, exclusive, Arc::downgrade(ep), true)?;
 
     let mut dropped_watch: Option<EpollWatch> = None;
     let insert_res = {

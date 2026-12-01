@@ -1090,6 +1090,48 @@ where
     })
 }
 
+/// Variant of [`with_current_manager`] where the closure returns `(T, pml4_modified)`
+/// and `sync_kpti_user_root` is skipped when `pml4_modified == false` (e.g.,
+/// single-page leaf unmap/prune that never writes `pml4[0..256]`).
+///
+/// # Safety
+///
+/// Same as [`with_current_manager`], plus the caller MUST return `pml4_modified = true`
+/// if any lower-half PML4 entry (`pml4[0..USER_PML4_ENTRIES]`) was written.
+pub unsafe fn with_current_manager_opt_sync<T, F>(physical_memory_offset: VirtAddr, f: F) -> T
+where
+    F: FnOnce(&mut PageTableManager) -> (T, bool),
+{
+    let root = interrupts::without_interrupts(|| edit_root(kpti_root_pair()));
+    let _pt_guard = lock_as_pt(root);
+    let domain = if is_boot_or_unregistered_root(root) {
+        PtDomain::KernelShared
+    } else {
+        PtDomain::UserAddressSpace
+    };
+
+    interrupts::without_interrupts(|| {
+        let _ = physical_memory_offset;
+        let pair = kpti_root_pair();
+        let live_root = edit_root(pair);
+        debug_assert_eq!(
+            live_root, root,
+            "Issue #109 §1.1: CR3 changed while non-preemptible Ring-0 acquired AS PT lock"
+        );
+        let mapper = OffsetPageTable::new(table_at(live_root), get_phys_offset());
+        let mut manager = PageTableManager {
+            mapper,
+            domain,
+            root_phys: live_root,
+        };
+        let (result, pml4_modified) = f(&mut manager);
+        if pml4_modified {
+            sync_kpti_user_root(live_root, pair);
+        }
+        result
+    })
+}
+
 /// Issue #109 §1.1 (H3): Build a [`PageTableManager`] under the dedicated shared
 /// kernel high-half lock (`KERNEL_PT_LOCK`), regardless of which user CR3 is
 /// currently loaded on this CPU.
@@ -1162,11 +1204,57 @@ where
     }))
 }
 
+/// Nonblocking variant of [`with_current_manager_opt_sync`] for synchronous `#PF`.
+///
+/// # Safety
+///
+/// Same as [`try_with_current_manager`], plus the closure MUST return
+/// `pml4_modified = true` if any lower-half PML4 entry was written.
+pub unsafe fn try_with_current_manager_opt_sync<T, F>(
+    physical_memory_offset: VirtAddr,
+    f: F,
+) -> Option<T>
+where
+    F: FnOnce(&mut PageTableManager) -> (T, bool),
+{
+    let self_cpu = cpu_local::current_cpu_id();
+    if current_cpu_holds_any_pt_lock(self_cpu) {
+        pt_lock_counters_for(self_cpu)
+            .busy
+            .fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+
+    let root = interrupts::without_interrupts(|| edit_root(kpti_root_pair()));
+    let _pt_guard = try_lock_as_pt(root)?;
+    let domain = if is_boot_or_unregistered_root(root) {
+        PtDomain::KernelShared
+    } else {
+        PtDomain::UserAddressSpace
+    };
+    Some(interrupts::without_interrupts(|| {
+        let _ = physical_memory_offset;
+        let pair = kpti_root_pair();
+        let live_root = edit_root(pair);
+        let mapper = OffsetPageTable::new(table_at(live_root), get_phys_offset());
+        let mut manager = PageTableManager {
+            mapper,
+            domain,
+            root_phys: live_root,
+        };
+        let (result, pml4_modified) = f(&mut manager);
+        if pml4_modified {
+            sync_kpti_user_root(live_root, pair);
+        }
+        result
+    }))
+}
+
 /// Outcome of [`PageTableManager::map_single_user_page_existing_pt_no_flush`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SingleMapExistingError {
-    /// One or more intermediate page-table levels (PDPT/PD/PT) do not exist yet.
-    NeedTables,
+    /// `1..=3` intermediate page-table levels (PT, PD+PT, or PDPT+PD+PT) do not exist yet.
+    NeedTables(u8),
     /// A present leaf PTE already exists at this virtual page.
     PageAlreadyMapped,
     /// Virtual address, flags, or parent table entry is invalid or kernel-owned.
@@ -1863,13 +1951,15 @@ impl PageTableManager {
     /// issuing `invlpg` (non-present PTEs are never cached in TLB).
     ///
     /// Designed for the 511/512 common case of demand anonymous `#PF`.
+    /// Returns `Ok(pml4_modified)` where `pml4_modified` is `true` only if the
+    /// lower-half PML4 entry's permission bits were upgraded.
     #[inline]
     pub fn map_single_user_page_existing_pt_no_flush(
         &mut self,
         page: Page<Size4KiB>,
         frame: PhysFrame<Size4KiB>,
         flags: PageTableFlags,
-    ) -> Result<(), SingleMapExistingError> {
+    ) -> Result<bool, SingleMapExistingError> {
         if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
             || flags.contains(PageTableFlags::HUGE_PAGE)
         {
@@ -1894,7 +1984,7 @@ impl PageTableManager {
         let pml4 = self.mapper.level_4_table_mut();
         let pml4e = &mut pml4[p4];
         if pml4e.is_unused() {
-            return Err(SingleMapExistingError::NeedTables);
+            return Err(SingleMapExistingError::NeedTables(3));
         }
         let f4 = pml4e.flags();
         if !f4.contains(PageTableFlags::PRESENT) {
@@ -1905,8 +1995,10 @@ impl PageTableManager {
         {
             return Err(SingleMapExistingError::Invalid);
         }
+        let mut pml4_modified = false;
         if !f4.contains(parent_flags) {
             pml4e.set_addr(pml4e.addr(), f4 | parent_flags);
+            pml4_modified = true;
         }
 
         // SAFETY: caller holds AS PT_LOCK; parent presence/address validated above.
@@ -1914,7 +2006,7 @@ impl PageTableManager {
             unsafe { &mut *(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *mut PageTable) };
         let pdpte = &mut pdpt[p3];
         if pdpte.is_unused() {
-            return Err(SingleMapExistingError::NeedTables);
+            return Err(SingleMapExistingError::NeedTables(2));
         }
         let f3 = pdpte.flags();
         if !f3.contains(PageTableFlags::PRESENT) || f3.contains(PageTableFlags::HUGE_PAGE) {
@@ -1934,7 +2026,7 @@ impl PageTableManager {
             unsafe { &mut *(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *mut PageTable) };
         let pde = &mut pd[p2];
         if pde.is_unused() {
-            return Err(SingleMapExistingError::NeedTables);
+            return Err(SingleMapExistingError::NeedTables(1));
         }
         let f2 = pde.flags();
         if !f2.contains(PageTableFlags::PRESENT) || f2.contains(PageTableFlags::HUGE_PAGE) {
@@ -1957,7 +2049,7 @@ impl PageTableManager {
             return Err(SingleMapExistingError::PageAlreadyMapped);
         }
         pte.set_addr(frame.start_address(), flags);
-        Ok(())
+        Ok(pml4_modified)
     }
 
     /// Map ONE user 4 KiB page using caller-supplied **pre-zeroed** intermediate
@@ -1978,7 +2070,7 @@ impl PageTableManager {
         flags: PageTableFlags,
         table_pool: &mut [Option<PhysFrame<Size4KiB>>; 3],
         used_out: &mut [Option<PhysFrame<Size4KiB>>; 3],
-    ) -> Result<usize, MapError> {
+    ) -> Result<(usize, bool), MapError> {
         if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
             || flags.contains(PageTableFlags::HUGE_PAGE)
         {
@@ -2088,15 +2180,18 @@ impl PageTableManager {
             unreachable!("pre-validated table_pool count")
         };
 
+        let mut pml4_modified = false;
         let pml4e = &mut pml4[p4];
         let pdpt = if pml4e.is_unused() {
             let f = take_table();
             pml4e.set_frame(f, parent_flags);
+            pml4_modified = true;
             &mut *(phys_offset_u.wrapping_add(f.start_address().as_u64()) as *mut PageTable)
         } else {
             let ef = pml4e.flags();
             if !ef.contains(parent_flags) {
                 pml4e.set_addr(pml4e.addr(), ef | parent_flags);
+                pml4_modified = true;
             }
             &mut *(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *mut PageTable)
         };
@@ -2128,7 +2223,7 @@ impl PageTableManager {
         };
 
         pt[p1].set_addr(frame.start_address(), flags);
-        Ok(used)
+        Ok((used, pml4_modified))
     }
 
     /// Map a contiguous range of fresh lower-half user 4 KiB pages to `frames`
@@ -2711,7 +2806,25 @@ impl PageTableManager {
 
         #[inline]
         fn table_empty(table: &PageTable) -> bool {
-            table.iter().all(|entry| entry.is_unused())
+            // SAFETY: `PageTable` is `#[repr(C, align(4096))]` containing 512
+            // `PageTableEntry` values, each a single `u64` (`is_unused() == (raw == 0)`).
+            let words = unsafe { &*(table as *const PageTable as *const [u64; 512]) };
+            let mut i = 0usize;
+            while i < 512 {
+                let acc = words[i]
+                    | words[i + 1]
+                    | words[i + 2]
+                    | words[i + 3]
+                    | words[i + 4]
+                    | words[i + 5]
+                    | words[i + 6]
+                    | words[i + 7];
+                if acc != 0 {
+                    return false;
+                }
+                i += 8;
+            }
+            true
         }
 
         // R192-2 FIX (D0-ISO-1): every caller prunes a user range. A table
@@ -2766,6 +2879,12 @@ impl PageTableManager {
             }
         }
 
+        // If no PT was collapsed, no PD can have become empty during this pass;
+        // skip the 512-entry PD scan.
+        if !reclaimed_any {
+            return false;
+        }
+
         // ── PD pass: free empty PDs, clear their PDPTEs (in the shared PDPT). ──
         cursor = start_u & !(PD_SPAN - 1);
         loop {
@@ -2795,6 +2914,130 @@ impl PageTableManager {
         }
 
         reclaimed_any
+    }
+
+    /// Single-page combined unmap + empty-table prune fast path for 4 KiB
+    /// `sys_munmap`: walks PML4 -> PDPT -> PD -> PT ONCE, clears the user leaf
+    /// (present or non-present `PROT_NONE` backing frame, preserving R192-2
+    /// supervisor-leaf protection), and prunes a now-empty PT (and PD if that
+    /// collapsed the last PDE) directly into a 2-slot stack array with zero
+    /// heap allocation.
+    ///
+    /// # Safety
+    ///
+    /// Caller must hold `PT_LOCK` for the active user address space and MUST
+    /// execute a cross-CPU TLB shootdown (`flush_current_as_range`) before
+    /// releasing `PT_LOCK`, releasing `PAGE_REF_COUNT`, or freeing any returned
+    /// table frame.
+    pub unsafe fn unmap_single_user_page_and_prune_no_flush(
+        &mut self,
+        start: VirtAddr,
+    ) -> (
+        Option<PhysFrame<Size4KiB>>,
+        [Option<PhysFrame<Size4KiB>>; 2],
+        usize,
+    ) {
+        let start_u = start.as_u64();
+        if (start_u & 0xfff) != 0
+            || start_u
+                .checked_add(0x1000)
+                .map_or(true, |e| e > USER_HALF_END)
+        {
+            return (None, [None; 2], 0);
+        }
+        let page = Page::<Size4KiB>::containing_address(start);
+        self.assert_domain_allows_mutation(page);
+
+        #[inline]
+        fn user_parent(flags: PageTableFlags) -> bool {
+            flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+        }
+
+        #[inline]
+        fn table_empty(table: &PageTable) -> bool {
+            let words = unsafe { &*(table as *const PageTable as *const [u64; 512]) };
+            let mut i = 0usize;
+            while i < 512 {
+                let acc = words[i]
+                    | words[i + 1]
+                    | words[i + 2]
+                    | words[i + 3]
+                    | words[i + 4]
+                    | words[i + 5]
+                    | words[i + 6]
+                    | words[i + 7];
+                if acc != 0 {
+                    return false;
+                }
+                i += 8;
+            }
+            true
+        }
+
+        let phys_offset = self.mapper.phys_offset().as_u64();
+        let p4 = usize::from(start.p4_index());
+        let p3 = usize::from(start.p3_index());
+        let p2 = usize::from(start.p2_index());
+        let p1 = usize::from(start.p1_index());
+
+        let pml4 = self.mapper.level_4_table_mut();
+        let pml4e = &pml4[p4];
+        if !user_parent(pml4e.flags()) || !page_table_frame_address_valid(pml4e.addr().as_u64()) {
+            return (None, [None; 2], 0);
+        }
+        let pdpt = &mut *(phys_offset.wrapping_add(pml4e.addr().as_u64()) as *mut PageTable);
+        let pdpte = &mut pdpt[p3];
+        let f3 = pdpte.flags();
+        if !user_parent(f3)
+            || f3.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return (None, [None; 2], 0);
+        }
+        let pd = &mut *(phys_offset.wrapping_add(pdpte.addr().as_u64()) as *mut PageTable);
+        let pde = &mut pd[p2];
+        let f2 = pde.flags();
+        if !user_parent(f2)
+            || f2.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pde.addr().as_u64())
+        {
+            return (None, [None; 2], 0);
+        }
+        let pt = &mut *(phys_offset.wrapping_add(pde.addr().as_u64()) as *mut PageTable);
+        let pte = &mut pt[p1];
+        let flags = pte.flags();
+        let removed_leaf = if flags.contains(PageTableFlags::PRESENT) {
+            if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                None
+            } else {
+                let frame = PhysFrame::containing_address(pte.addr());
+                pte.set_unused();
+                Some(frame)
+            }
+        } else {
+            let phys = pte.addr();
+            if phys.as_u64() != 0 {
+                let frame = PhysFrame::containing_address(phys);
+                pte.set_unused();
+                Some(frame)
+            } else {
+                None
+            }
+        };
+
+        let mut pruned = [None; 2];
+        let mut pruned_len = 0usize;
+        if table_empty(pt) {
+            pruned[pruned_len] = Some(PhysFrame::containing_address(pde.addr()));
+            pruned_len += 1;
+            pde.set_unused();
+            if table_empty(pd) {
+                pruned[pruned_len] = Some(PhysFrame::containing_address(pdpte.addr()));
+                pruned_len += 1;
+                pdpte.set_unused();
+            }
+        }
+        (removed_leaf, pruned, pruned_len)
     }
 
     /// 转换虚拟地址到物理地址

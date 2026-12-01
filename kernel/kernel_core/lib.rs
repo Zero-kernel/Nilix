@@ -199,7 +199,16 @@ pub use cap::{
     CapEntry, CapError, CapFlags, CapId, CapObject, CapRights, CapTable, EndpointId, NamespaceId,
     Shm, Socket, Timer, DEFAULT_CAP_SLOTS,
 };
-pub use cpu_local::{current_cpu_id, online_cpu_mask, MAX_CPUS};
+pub use cpu_local::{current_cpu_id, num_online_cpus, online_cpu_mask, MAX_CPUS};
+
+/// Lock-free check of the current CPU's `need_resched` flag for bounded SMP
+/// pre-park adaptive polling in sibling crates (e.g., `ipc::pipe`).
+#[inline]
+pub fn current_cpu_need_resched() -> bool {
+    cpu_local::current_cpu()
+        .need_resched
+        .load(core::sync::atomic::Ordering::Relaxed)
+}
 pub use scheduler_hook::{
     cond_resched, cond_resched_switches, drain_and_force_reschedule, drain_and_yield_reschedule,
     drain_requested_soft_progress, force_init_resched_locals, force_reschedule,

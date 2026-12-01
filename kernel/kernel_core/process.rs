@@ -756,6 +756,14 @@ pub trait FileOps: Send + Sync {
         crate::poll::PollArm::AlwaysReady
     }
 
+    /// Acquire a zero-allocation direct I/O handle under `Process` lock for
+    /// single-lock `sys_read`/`sys_write` dispatch (invoked and dropped
+    /// strictly outside `Process` lock). Default returns `None`, falling back
+    /// to `fd_read_callback`/`fd_write_callback`.
+    fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+        None
+    }
+
     /// N3.2b: Acquire a regular-file backing handle for `mmap(2)`.
     ///
     /// Called OUTSIDE `Process` lock on a cloned `FileDescriptor` so inode stat,
