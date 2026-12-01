@@ -1056,7 +1056,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         arch::register_ap_security_init(ap_security_and_crypto_init);
         let num_cpus = arch::start_aps();
         let _ = audit::finalize_boot_sha_ni();
-        let _ = mm::tlb_shootdown::finalize_boot_kpti_pcid();
+        // Fixed 2-PCID KPTI is only needed when dual KPTI roots are active;
+        // when RDCL_NO skips KPTI, leave KPTI-PCID inactive to avoid redundant
+        // KPTI_USER_PCID invpcid flushes on TLB invalidations.
+        if security::is_kpti_enabled() {
+            let _ = mm::tlb_shootdown::finalize_boot_kpti_pcid();
+        }
         if num_cpus > 1 {
             klog_always!("      ✓ SMP enabled: {} CPU(s) online", num_cpus);
         } else {

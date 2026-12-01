@@ -503,6 +503,13 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
 /// }
 /// ```
 pub fn init_cpu() -> bool {
+    // Fail-closed heterogeneous SMP guard (unconditional across all hardening
+    // profiles, strictly BEFORE `!policy_enabled()`): if the BSP skipped KPTI
+    // based on hardware RDCL_NO immunity, every AP must also advertise RDCL_NO == 1.
+    if !crate::kaslr::is_kpti_enabled() && !is_meltdown_immune() {
+        return false;
+    }
+
     if !policy_enabled() {
         return true;
     }
@@ -526,12 +533,6 @@ pub fn init_cpu() -> bool {
     // Enable SSBD if supported on this CPU
     if status.ssbd_supported {
         status.ssbd_enabled = enable_ssbd().is_ok();
-    }
-
-    // Fail-closed heterogeneous SMP guard: if the BSP skipped KPTI based on
-    // hardware RDCL_NO immunity, every AP must also advertise RDCL_NO == 1.
-    if !crate::kaslr::is_kpti_enabled() && !is_meltdown_immune() {
-        return false;
     }
 
     // P0-B / RF178-23 FIX: AP admission is relative to the BSP-published floor,
@@ -804,20 +805,11 @@ fn read_arch_capabilities() -> Option<u64> {
     None
 }
 
-/// Execute CPUID leaf 0 to query maximum supported basic leaf.
+/// Execute CPUID leaf 0 to query maximum supported basic leaf without touching
+/// the stack (safe on both bare-metal no-red-zone and hosted red-zone targets).
+#[inline]
 fn cpuid_max_basic_leaf() -> u32 {
-    let eax: u32;
-    unsafe {
-        core::arch::asm!(
-            "push rbx",
-            "cpuid",
-            "pop rbx",
-            inout("eax") 0u32 => eax,
-            lateout("ecx") _,
-            lateout("edx") _,
-        );
-    }
-    eax
+    unsafe { core::arch::x86_64::__cpuid(0).eax }
 }
 
 /// Execute CPUID leaf 7, subleaf 0.

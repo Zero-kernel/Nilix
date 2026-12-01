@@ -4993,7 +4993,14 @@ pub(super) fn sys_mmap(
         let len_with_flags = if is_file {
             MmapEntry::prot_none_file(length_aligned)
         } else {
-            MmapEntry::prot_none(length_aligned)
+            // Virgin private-anonymous PROT_NONE reservation has never had any
+            // PTE or intermediate PT frame built, so tagging UNFAULTED lets a
+            // subsequent Path A PROT_NONE -> real lazy upgrade preserve the
+            // UNFAULTED munmap fast path without masking Path B leftover tables.
+            MmapEntry::from_len_flags(
+                length_aligned,
+                MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_UNFAULTED,
+            )
         };
         {
             let mut mm = mm_arc.lock();
@@ -6415,7 +6422,6 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 };
                 if entry_copy.is_pending_mprotect() {
                     drop(mm);
-                    let cgroup_id = proc.cgroup_id;
                     drop(proc);
                     cgroup::uncharge_memory(cgroup_id, region_len as u64);
                     return Err(SyscallError::EBUSY);
@@ -6449,8 +6455,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     // Phase 2: Private anonymous PROT_NONE -> real upgrade (e.g.
                     // musl pthread_create's 128 KiB guard+stack mprotect) defers
                     // physical allocation and PTE installation to demand paging,
-                    // matching sys_mmap's LAZY_ANON | UNFAULTED contract while
-                    // keeping identical upfront cgroup::try_charge_memory accounting.
+                    // matching sys_mmap's LAZY_ANON contract while keeping
+                    // identical upfront cgroup::try_charge_memory accounting.
+                    // Preserve UNFAULTED ONLY when the PROT_NONE entry was virgin
+                    // (never populated): Path B (real -> PROT_NONE) clears
+                    // UNFAULTED because empty PT/PD frames may remain for munmap
+                    // to prune and reclaim (M2-1 SLICE-4e).
                     if mm
                         .reserve_shared_fault_pt(Some((region_base, region_len)))
                         .is_err()
@@ -6460,18 +6470,25 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         cgroup::uncharge_memory(cgroup_id, region_len as u64);
                         return Err(SyscallError::ENOMEM);
                     }
-                    let preserved = entry_copy.committed_flags_excluding_prot();
+                    let preserved =
+                        entry_copy.committed_flags_excluding_prot() & !MMAP_REGION_FLAG_UNFAULTED;
+                    let unfaulted_bit = if entry_copy.is_unfaulted() {
+                        MMAP_REGION_FLAG_UNFAULTED
+                    } else {
+                        0
+                    };
                     let lazy_entry = MmapEntry::from_len_flags(
                         region_len,
-                        preserved
-                            | new_prot_flags
-                            | MMAP_REGION_FLAG_LAZY_ANON
-                            | MMAP_REGION_FLAG_UNFAULTED,
+                        preserved | new_prot_flags | MMAP_REGION_FLAG_LAZY_ANON | unfaulted_bit,
                     );
                     debug_validate_mmap_entry(lazy_entry);
                     if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                         *slot = lazy_entry;
                     }
+                    // Keep MmState::lazy_anon_cache synchronized with mmap_regions
+                    // (reserve_shared_fault_pt above synced cache while entry was
+                    // still PROT_NONE, so it omitted this region).
+                    mm.note_lazy_anon_inserted(region_base, region_len);
                     mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(region_len as u64);
                     PathAPlan::LazyDone
                 } else {
@@ -6632,8 +6649,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 match mm.mmap_regions.get(&region_base).copied() {
                     Some(old) if old.is_pending_mprotect() => {
                         // Entry present with our transient flag — commit.
-                        // Clear PROT_NONE + old prot bits + transient mprotect flag.
-                        let preserved = old.committed_flags_excluding_prot();
+                        // Clear PROT_NONE + old prot bits + transient mprotect flag
+                        // + UNFAULTED (Eager Path A materialized real PTEs/frames).
+                        let preserved =
+                            old.committed_flags_excluding_prot() & !MMAP_REGION_FLAG_UNFAULTED;
                         let new_entry =
                             MmapEntry::from_len_flags(region_len, preserved | new_prot_flags);
                         // next-phase #11: `region_base` is present (matched just
@@ -6924,7 +6943,8 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
 
     // Stack-inline rollback storage for small mprotect ranges (<= 8 pages) so
     // hot single-page mprotect toggles incur zero heap allocation; larger ranges
-    // spill to a pre-reserved Vec before claiming VMA metadata or touching PTEs.
+    // spill to a pre-reserved Vec before touching PTEs (on ENOMEM, dropping
+    // `MprotectPteReservation` releases PENDING_MPROTECT cleanly).
     const SMALL_PTE_ROLLBACK_INLINE: usize = 8;
     enum SmallPteRollback {
         Inline {
@@ -6979,7 +6999,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             return Err(SyscallError::EAGAIN);
         }
         let mut coverage = addr;
-        let mut all_unfaulted = true;
+        let mut all_unfaulted_real = !is_target_prot_none;
         for (&region_base, entry) in mm.mmap_regions.range(addr..end) {
             if entry.has_transient() {
                 return Err(SyscallError::EBUSY);
@@ -6987,19 +7007,39 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             if region_base > coverage {
                 return Err(SyscallError::ENOMEM);
             }
-            if !entry.is_unfaulted() {
-                all_unfaulted = false;
+            let region_end = region_base.saturating_add(entry.len());
+            // Reject any VMA extending past `end` (e.g., a CLONE_VM sibling
+            // unmapped and replaced `[addr, end)` with a wider VMA after
+            // Phase-0 splitting) so Path C never mutates permissions past `end`.
+            if region_end > end {
+                return Err(SyscallError::EBUSY);
             }
-            coverage = coverage.max(region_base.saturating_add(entry.len()));
+            // If targeting PROT_NONE, Path B already demoted every live real
+            // VMA; if a CLONE_VM sibling materialized a non-PROT_NONE VMA in
+            // the gap, fail with EBUSY rather than stripping RWX bits without
+            // uncharging cgroup memory.
+            if is_target_prot_none && !entry.is_prot_none() {
+                return Err(SyscallError::EBUSY);
+            }
+            if !entry.is_unfaulted() || entry.is_prot_none() {
+                all_unfaulted_real = false;
+            }
+            coverage = coverage.max(region_end);
         }
         if coverage < end {
             return Err(SyscallError::ENOMEM);
         }
-        // Phase 2 fast path: when every covered VMA is still UNFAULTED (zero
-        // PTEs have ever been installed, e.g. right after lazy PROT_NONE -> RW
-        // upgrade or fresh lazy mmap), update VMA protection bits in-place with
-        // zero PT_LOCK, zero heap allocation, and zero TLB shootdown.
-        if all_unfaulted {
+        // If targeting PROT_NONE, all covered entries were verified PROT_NONE
+        // above (no PTEs to update or display bits to rewrite).
+        if is_target_prot_none {
+            return Ok(0);
+        }
+        // Phase 2 fast path: when every covered real VMA is still UNFAULTED
+        // (zero PTEs have ever been installed, e.g. right after virgin
+        // PROT_NONE -> RW upgrade or fresh lazy mmap), update VMA protection
+        // bits in-place with zero PT_LOCK, zero heap allocation, and zero TLB
+        // shootdown.
+        if all_unfaulted_real {
             for (_, entry) in mm.mmap_regions.range_mut(addr..end) {
                 entry.rewrite_prot_bits(new_prot_flags);
             }
