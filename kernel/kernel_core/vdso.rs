@@ -422,11 +422,10 @@ pub fn ensure_vdso_frames() -> Result<(PhysFrame<Size4KiB>, PhysFrame<Size4KiB>)
         let vdso_ptr = phys_to_virt(vdso_frame.start_address()).as_mut_ptr::<[u8; 4096]>();
         build_vdso_elf_page(&mut *vdso_ptr);
 
-        // Seed initial time snapshot before publishing.
+        // Seed initial time snapshot and activate kernel TSC timekeeper before publishing.
         let vvar = &*(vvar_ptr as *const VvarData);
-        let mono = crate::time::monotonic_ns();
+        let (mono, tsc) = crate::time::resync_tsc_from_hpet_and_read();
         let wall = crate::time::wall_clock_offset_ns();
-        let tsc = crate::time::read_tsc();
         let mut flags = 0u64;
         if cpu_local::identity_published_mask() != 0 {
             flags |= VVAR_FLAG_RDTSCP_CPU;

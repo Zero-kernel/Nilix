@@ -428,6 +428,36 @@ fn enforce_monotonic(raw: u64) -> u64 {
     raw.max(prev)
 }
 
+/// Sample the authoritative hardware HPET bracketed by `lfence; rdtsc`,
+/// calibrate/resync `TSC_TIMEKEEPER`, enforce the global monotonicity floor,
+/// and return `(monotonic_ns, tsc_mid)`.
+///
+/// Called from `vdso::ensure_vdso_frames()` (calibrates from the boot HPET
+/// baseline before the first userspace instruction executes) and every 8 ticks
+/// (~8 ms) from `on_timer_tick()` once userspace (vDSO) is active.
+pub(crate) fn resync_tsc_from_hpet_and_read() -> (u64, u64) {
+    let sample = || {
+        let tsc_before = read_tsc_ordered();
+        let raw_hw = raw_hardware_monotonic_ns();
+        let tsc_after = read_tsc_ordered();
+        (tsc_before, raw_hw, tsc_after)
+    };
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    let (tsc_before, raw_hw, tsc_after) =
+        x86_64::instructions::interrupts::without_interrupts(sample);
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    let (tsc_before, raw_hw, tsc_after) = sample();
+
+    if let Some(hpet_ns) = raw_hw {
+        if TSC_TIMEKEEPER.needs_resync() {
+            TSC_TIMEKEEPER.resync(hpet_ns, tsc_before, tsc_after, invariant_tsc_available());
+        }
+    }
+    let mono = enforce_monotonic(raw_hw.unwrap_or_else(|| get_ticks().saturating_mul(1_000_000)));
+    let tsc_mid = tsc_before.wrapping_add(tsc_after.wrapping_sub(tsc_before) >> 1);
+    (mono, tsc_mid)
+}
+
 /// N2.6b: Current monotonic uptime in nanoseconds.
 ///
 /// Fast path: lock-free HPET-calibrated TSC seqlock interpolation on invariant-TSC
@@ -469,36 +499,15 @@ pub fn on_timer_tick() {
     let current = TICK_COUNT.fetch_add(1, Ordering::SeqCst) + 1; // lint-fetch-add: allow (monotonic counter)
 
     // Periodically resync both the kernel TSC timekeeper and the shared vvar
-    // page from a single authoritative HPET read every 8 ticks (~8 ms),
-    // eliminating steady-state HPET MMIO VM-exits while keeping long-term drift
-    // strictly zero on KVM/bare-metal and staying on HPET under QEMU TCG.
+    // page from a single authoritative HPET read every 8 ticks (~8 ms) once
+    // userspace (vDSO) is active. Keeping early boot / kernel runtime tests
+    // HPET-free avoids injecting periodic MMIO VM-exits during oversubscribed
+    // 32-vCPU boot validation while keeping steady-state drift strictly zero.
     let mut cached_mono: Option<u64> = None;
-    if (current & 0x7) == 0 {
-        let vdso_ready = crate::vdso::is_initialized();
-        let need_tsc_resync =
-            MONOTONIC_NS_PROVIDER.get().is_some() && TSC_TIMEKEEPER.needs_resync();
-        if need_tsc_resync || vdso_ready {
-            let tsc_before = read_tsc_ordered();
-            let raw_hw = raw_hardware_monotonic_ns();
-            let tsc_after = read_tsc_ordered();
-            if need_tsc_resync {
-                if let Some(hpet_ns) = raw_hw {
-                    TSC_TIMEKEEPER.resync(
-                        hpet_ns,
-                        tsc_before,
-                        tsc_after,
-                        invariant_tsc_available(),
-                    );
-                }
-            }
-            let mono =
-                enforce_monotonic(raw_hw.unwrap_or_else(|| current.saturating_mul(1_000_000)));
-            cached_mono = Some(mono);
-            if vdso_ready {
-                let tsc_mid = tsc_before.wrapping_add(tsc_after.wrapping_sub(tsc_before) >> 1);
-                crate::vdso::update_vvar_time(mono, wall_clock_offset_ns(), tsc_mid);
-            }
-        }
+    if (current & 0x7) == 0 && crate::vdso::is_initialized() {
+        let (mono, tsc_mid) = resync_tsc_from_hpet_and_read();
+        cached_mono = Some(mono);
+        crate::vdso::update_vvar_time(mono, wall_clock_offset_ns(), tsc_mid);
     }
 
     // N2.6b: Lock-free single-load check for expired process itimers / POSIX timers.
