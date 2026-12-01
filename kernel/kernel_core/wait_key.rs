@@ -396,23 +396,40 @@ pub fn unsubscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) {
 // Unified Event Notification Entry Point
 // ============================================================================
 
+/// Lock-free hint indicating whether any `poll`/`select` waiter or `epoll`
+/// subscriber is currently active across the kernel.
+#[inline]
+pub fn has_active_watchers() -> bool {
+    ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0
+        || ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0
+}
+
 /// Notify all event-driven `poll`/`select` waiters and `epoll` instances
 /// watching `key` that a readiness state transition occurred.
 ///
 /// MUST be called in process/softirq context (NOT from hard IRQ handlers;
 /// hard ISRs use [`bump_wait_key_epoch_irq`] + deferred drain).
 ///
-/// Acquires zero locks when no `poll`/`select` or `epoll` waiters are active.
+/// Acquires zero locks and performs zero shared writes when no `poll`/`select`
+/// or `epoll` waiters are active.
 pub fn notify_wait_key(key: WaitKey) {
-    // Always advance the lock-free epoch first so EPOLLET / poll scan sees the
+    let poll_active = ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0;
+    let epoll_active = ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0;
+    if !poll_active && !epoll_active {
+        return;
+    }
+
+    // Advance the lock-free epoch first so EPOLLET / poll scan sees the
     // transition even if subscribers race concurrently.
     let _ = bump_wait_key_epoch_irq(key);
 
     // 1. Wake any matching event-driven poll/select slots (outside lock!).
-    wake_poll_slots_for(key);
+    if poll_active {
+        wake_poll_slots_for(key);
+    }
 
     // 2. Wake matching epoll instances (plus nested parent epolls up to depth 5).
-    if ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) == 0 {
+    if !epoll_active {
         return;
     }
 

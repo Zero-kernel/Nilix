@@ -320,7 +320,7 @@ impl PreparedUnixPublication<'_> {
         });
         let cap_id = capability.cap_id();
         let grant = capability.install(cap_entry);
-        let desc = descriptor.finalize(UnixSocketFile::new(cap_id, socket.id));
+        let desc = descriptor.finalize(UnixSocketFile::new_with_sock(cap_id, socket));
         let fd = match fd_reservation.install(desc) {
             Ok(fd) => fd,
             Err(_desc) => panic!("RF180-37: prepared AF_UNIX FD publication invariant failed"),
@@ -1081,47 +1081,22 @@ pub(super) fn sys_unix_sendto_resolved(
 
     let timeout = resolve_unix_timeout(&sock, nonblock, flags, true);
 
-    // Fast path for plain `SOCK_STREAM` sends (no explicit target, <= 4 KiB):
-    // copy from user into a stack buffer and write directly into the peer's
-    // circular byte ring buffer with zero heap allocations.
-    const UNIX_STREAM_STACK_BUF: usize = 4096;
-    if sock.ty == UnixSockType::Stream && explicit_target.is_none() && len <= UNIX_STREAM_STACK_BUF
-    {
-        let mut stack_raw = core::mem::MaybeUninit::<[u8; UNIX_STREAM_STACK_BUF]>::uninit();
-        let data_slice: &[u8] = if len > 0 {
+    // Fast zero-alloc, zero-intermediate-copy path for plain `SOCK_STREAM` sends
+    // (no explicit target): copies directly from user memory into the peer's
+    // circular byte ring buffer without holding spinlocks across usercopy.
+    if sock.ty == UnixSockType::Stream && explicit_target.is_none() {
+        if len > 0 {
             validate_user_ptr(buf, len)?;
-            // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
-            // lint-repr-c-copy: allow (u8 byte staging buffer written by copy_from_user, no struct padding)
-            let dst =
-                unsafe { core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, len) };
-            copy_from_user(dst, buf)?;
-            dst
-        } else {
-            &[]
-        };
-        match unix_socket::send_unix_stream_fast(&sock, data_slice, cred, timeout) {
+        }
+        match unix_socket::send_unix_stream_direct(&sock, len, cred, timeout, |off, dst| {
+            // SAFETY: `off + dst.len() <= len` and `validate_user_ptr(buf, len)`
+            // succeeded above; `copy_from_user` re-checks range and faults safely.
+            let src = unsafe { buf.add(off) };
+            copy_from_user(dst, src)
+        }) {
             Ok(Some(n)) => return Ok(n),
             Ok(None) => {
-                // Fallback (e.g., peer has SO_PASSCRED or pending rx_queue msgs):
-                // reuse stack buffer directly without copying from user a second time.
-                let data = if len > 0 {
-                    AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, data_slice)
-                        .map_err(|_| SyscallError::ENOMEM)?
-                } else {
-                    AdmittedVec::new(HeapClass::SocketPayload)
-                };
-                let res = unix_socket::send_unix_message(
-                    &sock,
-                    None,
-                    data,
-                    AdmittedVec::new(HeapClass::SocketPayload),
-                    cred,
-                    timeout,
-                );
-                if matches!(res, Err(SyscallError::EPIPE)) {
-                    maybe_deliver_sigpipe(flags);
-                }
-                return res;
+                // Fallback (e.g., peer has SO_PASSCRED or pending rx_queue msgs).
             }
             Err(e) => {
                 if matches!(e, SyscallError::EPIPE) {
@@ -1132,7 +1107,7 @@ pub(super) fn sys_unix_sendto_resolved(
         }
     }
 
-    // Single-allocation path for DGRAM/SEQPACKET and >4 KiB stream sends.
+    // Single-allocation path for DGRAM/SEQPACKET and fallback stream sends.
     let data = if len > 0 {
         validate_user_ptr(buf, len)?;
         // RF180/R186: pre-admit exact payload storage BEFORE allocating.
@@ -1277,10 +1252,14 @@ pub(super) fn sys_unix_recvfrom_resolved(
     let is_peek = (flags & MSG_PEEK) != 0;
     let timeout = resolve_unix_timeout(&sock, nonblock, flags, false);
 
-    // Fast zero-alloc path for plain `SOCK_STREAM` receives (no MSG_PEEK, no src_addr).
+    // Fast zero-alloc, zero-intermediate-copy path for plain `SOCK_STREAM`
+    // receives (no MSG_PEEK, no src_addr).
     if sock.ty == UnixSockType::Stream && !is_peek && src_addr.is_null() && len > 0 {
-        if let Some(n) = unix_socket::recv_unix_stream_fast(&sock, len, timeout, |slice| {
-            copy_to_user(buf, slice)
+        if let Some(n) = unix_socket::recv_unix_stream_fast(&sock, len, timeout, |off, slice| {
+            // SAFETY: `off + slice.len() <= len` and `validate_user_ptr_mut(buf, len)`
+            // succeeded above; `copy_to_user` re-checks range and faults safely.
+            let dst = unsafe { buf.add(off) };
+            copy_to_user(dst, slice)
         })? {
             return Ok(n);
         }

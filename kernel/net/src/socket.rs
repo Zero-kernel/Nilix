@@ -316,6 +316,21 @@ pub trait SocketWaitHooks: Send + Sync {
     /// * `NoProcess` - No current process context (kernel thread)
     fn wait(&self, queue: &WaitQueue, timeout_ns: Option<u64>) -> WaitOutcome;
 
+    /// Epoch-aware wait: returns `Woken` immediately if `queue.wake_epoch()` has
+    /// advanced past `expected_epoch` (captured before checking the socket condition),
+    /// eliminating stale wakeup token accumulation under high-throughput traffic.
+    fn wait_since(
+        &self,
+        queue: &WaitQueue,
+        expected_epoch: u64,
+        timeout_ns: Option<u64>,
+    ) -> WaitOutcome {
+        if queue.wake_epoch() != expected_epoch {
+            return WaitOutcome::Woken;
+        }
+        self.wait(queue, timeout_ns)
+    }
+
     /// Wake one waiter blocked on this queue.
     ///
     /// If multiple waiters are blocked, wakes the one that blocked first (FIFO).
@@ -662,14 +677,15 @@ fn uncharge_port_cgroup(cgid: u64, n: u64) {
 pub struct WaitQueue {
     /// Flag indicating if the queue is closed
     closed: AtomicBool,
-    /// Wakeup counter (incremented on wake, read on wait to detect wakeup).
+    /// Monotonic wakeup generation counter (incremented on every wake_one/wake_all).
     ///
-    /// R153-I3 NOTE: Under sustained traffic, wake_one()/wake_all() accumulate
-    /// tokens faster than waiters consume them. This is benign — the 2^64
-    /// wraparound is non-exploitable, and try_consume_wakeup() returns early
-    /// `Woken` (not a spin loop). If this becomes a performance concern under
-    /// heavy load, consider a generation counter or 0/1 pending-wake flag.
+    /// Replaces per-token decrementing with generation comparison (`consumed_epoch`
+    /// for legacy `wait_with_timeout`, or caller-snapshotted `expected_epoch` for
+    /// `wait_since`) so high-throughput streams never accumulate thousands of stale
+    /// tokens that force spin-loops through `SOCKET_WAITERS`.
     wakeup_count: AtomicU64,
+    /// Last `wakeup_count` generation consumed by legacy `try_consume_wakeup()`.
+    consumed_epoch: AtomicU64,
     /// N4.2: Optional AF_INET `SocketState::id` bound to this wait queue (`0`
     /// for standalone/AF_UNIX/epoll queues). When non-zero, `KernelSocketWaitHooks`
     /// forwards wakes to `wait_key::notify_wait_key(WaitKey::InetSocket(id))`.
@@ -687,6 +703,7 @@ impl WaitQueue {
         WaitQueue {
             closed: AtomicBool::new(false),
             wakeup_count: AtomicU64::new(0),
+            consumed_epoch: AtomicU64::new(0),
             socket_id: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),
         }
@@ -702,6 +719,7 @@ impl WaitQueue {
         WaitQueue {
             closed: AtomicBool::new(false),
             wakeup_count: AtomicU64::new(0),
+            consumed_epoch: AtomicU64::new(0),
             socket_id: AtomicU64::new(socket_id),
             waiters: AtomicUsize::new(0),
         }
@@ -739,11 +757,18 @@ impl WaitQueue {
         self.socket_id.load(Ordering::Acquire)
     }
 
+    /// Snapshot the current monotonic wakeup generation (`SeqCst`).
+    #[inline]
+    pub fn wake_epoch(&self) -> u64 {
+        self.wakeup_count.load(Ordering::SeqCst)
+    }
+
     /// Drain stale wakeup tokens on a privately-owned wait queue before
     /// starting a fresh readiness scan (N4.2 `PollWaitSlot`).
     #[inline]
     pub fn drain_wakeups(&self) {
-        self.wakeup_count.store(0, Ordering::Release);
+        let cur = self.wakeup_count.load(Ordering::SeqCst);
+        self.consumed_epoch.store(cur, Ordering::Release);
     }
 
     /// Allocate a standalone wait queue under the global socket-object gate.
@@ -751,18 +776,40 @@ impl WaitQueue {
         try_new_socket_arc(Self::new(HeapClass::SocketObject))
     }
 
-    /// Try to consume one pending wake token.
+    /// Try to consume any pending wakeups atomically.
     ///
-    /// Returns `true` if a token was consumed.
+    /// Returns `true` if at least one wake arrived since the previous consume
+    /// or `drain_wakeups()`, collapsing any accumulated burst of wakes in O(1)
+    /// so high-throughput streams never spin draining stale tokens.
     ///
     /// R152-2 FIX: SocketWaitHooks implementations must consume wake tokens
     /// *after* waiter registration to avoid missed-wakeup races.
     pub fn try_consume_wakeup(&self) -> bool {
-        self.wakeup_count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                (current > 0).then(|| current - 1)
-            })
-            .is_ok()
+        let cur = self.wakeup_count.load(Ordering::SeqCst);
+        let prev = self.consumed_epoch.swap(cur, Ordering::SeqCst);
+        cur != prev
+    }
+
+    /// Epoch-aware wait: returns `Woken` immediately if a wake arrived after
+    /// `expected_epoch` (captured before checking the wait predicate), avoiding
+    /// both lost wakeups and stale-token spin loops.
+    pub fn wait_since(&self, expected_epoch: u64, timeout_ns: Option<u64>) -> WaitOutcome {
+        if self.closed.load(Ordering::Acquire) {
+            return WaitOutcome::Closed;
+        }
+        if timeout_ns == Some(0) {
+            return WaitOutcome::TimedOut;
+        }
+        if self.wake_epoch() != expected_epoch {
+            return WaitOutcome::Woken;
+        }
+        if let Some(hooks) = socket_wait_hooks() {
+            hooks.wait_since(self, expected_epoch, timeout_ns)
+        } else if self.wake_epoch() != expected_epoch {
+            WaitOutcome::Woken
+        } else {
+            WaitOutcome::TimedOut
+        }
     }
 
     /// Wait with optional timeout.

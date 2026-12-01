@@ -550,7 +550,7 @@ pub(super) fn sys_read(
     }
 
     // Single-lock FD classification (Console vs Socket vs File/Pipe/EventFd)
-    let fd_kind = classify_rw_fd_unified(fd, count, entry_proc)?;
+    let fd_kind = classify_rw_fd_unified(fd, count, entry_proc, false)?;
 
     // X-2 安全修复：限制大小并提前验证
     let count = match count {
@@ -726,7 +726,7 @@ pub(super) fn sys_write(
     }
 
     // Single-lock FD classification (Console vs Socket vs File/Pipe/EventFd)
-    let fd_kind = classify_rw_fd_unified(fd, count, entry_proc)?;
+    let fd_kind = classify_rw_fd_unified(fd, count, entry_proc, true)?;
 
     // X-2 安全修复：限制大小并提前验证
     let count = match count {
@@ -1562,9 +1562,75 @@ pub(super) fn publish_prepared_open(
     } else {
         credential_generation
     };
+    // Fast path for non-truncate opens (O_RDONLY / O_WRONLY / O_RDWR without
+    // O_TRUNC): `finalize` performs zero mutation, so run it first and complete
+    // credential validation, capability allocation/installation, and FD commit
+    // in ONE `Process` lock while reusing the verified `(dev, ino, mode)` stat.
+    const O_TRUNC_FLAG: u32 = 0o1000;
+    #[cfg(not(feature = "open_fault_probe"))]
+    if (open_flags & O_TRUNC_FLAG) == 0 {
+        let (descriptor, cached_stat) = prepared.finish_no_truncate()?;
+        let (dev, ino, mode) = match cached_stat {
+            Some(s) => s,
+            None => {
+                let st = descriptor.stat().map_err(|_| SyscallError::EIO)?;
+                (st.dev, st.ino, st.mode)
+            }
+        };
+        let (fd, grant) = {
+            let mut proc = process.lock();
+            if !proc.credentials_match_authorization(&authorization)
+                || proc.cred_generation() != credential_generation
+            {
+                return Err(SyscallError::EAGAIN);
+            }
+            let grant = if mode & S_IFMT == 0o100000 {
+                let mut rights = cap::CapRights::empty();
+                let access_mode = open_flags & 0x3;
+                if access_mode == 0 || access_mode == 2 {
+                    rights |= cap::CapRights::READ;
+                }
+                if access_mode == 1 || access_mode == 2 {
+                    rights |= cap::CapRights::WRITE;
+                }
+                let entry = cap::CapEntry::with_flags(
+                    cap::CapObject::RegularFile(cap::RegularFile {
+                        inode_id: ino,
+                        fs_id: dev,
+                    }),
+                    rights,
+                    cap::CapFlags::empty(),
+                );
+                let cap_authority = proc.capability_table_authority();
+                let reservation = prepare_cap_allocation_authorized(
+                    &proc,
+                    &cap_authority,
+                    authorization.derive(),
+                )?;
+                descriptor.set_cap_id(reservation.cap_id());
+                Some(reservation.install(entry))
+            } else {
+                None
+            };
+            let fd = fd_reservation.commit_with_guard(&mut proc, descriptor);
+            (fd, grant)
+        };
+        if let Some(grant) = grant {
+            grant.audit();
+        }
+        return Ok(fd as usize);
+    }
+
     let mut cap_authority_slot = None;
+    let cached_stat = prepared.cached_stat;
     let (descriptor, prepared_cap) = prepared.finish_after(|descriptor| {
-        let stat = descriptor.stat().map_err(|_| SyscallError::EIO)?;
+        let (dev, ino, mode) = match cached_stat {
+            Some(s) => s,
+            None => {
+                let stat = descriptor.stat().map_err(|_| SyscallError::EIO)?;
+                (stat.dev, stat.ino, stat.mode)
+            }
+        };
         let proc = process.lock();
         if !proc.credentials_match_authorization(&authorization)
             || proc.cred_generation() != credential_generation
@@ -1576,7 +1642,7 @@ pub(super) fn publish_prepared_open(
             }
             return Err(SyscallError::EAGAIN);
         }
-        if stat.mode & S_IFMT == 0o100000 {
+        if mode & S_IFMT == 0o100000 {
             let mut rights = cap::CapRights::empty();
             let access_mode = open_flags & 0x3;
             if access_mode == 0 || access_mode == 2 {
@@ -1587,8 +1653,8 @@ pub(super) fn publish_prepared_open(
             }
             let entry = cap::CapEntry::with_flags(
                 cap::CapObject::RegularFile(cap::RegularFile {
-                    inode_id: stat.ino,
-                    fs_id: stat.dev,
+                    inode_id: ino,
+                    fs_id: dev,
                 }),
                 rights,
                 cap::CapFlags::empty(),

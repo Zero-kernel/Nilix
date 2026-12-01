@@ -46,23 +46,25 @@ impl OperationContext {
                 if !proc.credentials_match_authorization(&authorization) {
                     return Err(FsError::PermDenied);
                 }
+                let (fs, umask) = proc.fs.snapshot();
                 (
                     authorization,
                     proc.mount_ns.clone(),
                     proc.user_ns.clone(),
-                    proc.fs.state(),
-                    proc.fs.umask(),
+                    fs,
+                    umask,
                     proc.tgid,
                 )
             } else {
                 let (credentials, namespace, user_namespace, fs, umask, tgid) = {
                     let proc = process.lock();
+                    let (fs, umask) = proc.fs.snapshot();
                     (
                         proc.shared_credentials(),
                         proc.mount_ns.clone(),
                         proc.user_ns.clone(),
-                        proc.fs.state(),
-                        proc.fs.umask(),
+                        fs,
+                        umask,
                         proc.tgid,
                     )
                 };
@@ -83,36 +85,54 @@ impl OperationContext {
             };
         let (uid, gid, groups, subject) = {
             let creds = authorization.read();
-            let map_uid = |value| {
-                user_namespace
-                    .map_uid_from_ns(value)
-                    .ok_or(FsError::PermDenied)
-            };
-            let map_gid = |value| {
-                user_namespace
-                    .map_gid_from_ns(value)
-                    .ok_or(FsError::PermDenied)
-            };
-            let uid = map_uid(creds.euid)?;
-            let gid = map_gid(creds.egid)?;
-            let mut groups = AdmittedVec::new(HeapClass::Vfs);
-            groups
-                .try_reserve_exact(creds.supplementary_groups.len())
-                .map_err(|_| FsError::NoMem)?;
-            for &group in creds.supplementary_groups.iter() {
-                groups
-                    .push_reserved(map_gid(group)?)
-                    .map_err(|_| FsError::NoMem)?;
+            if user_namespace.is_root() {
+                let uid = creds.euid;
+                let gid = creds.egid;
+                let mut groups = AdmittedVec::new(HeapClass::Vfs);
+                if !creds.supplementary_groups.is_empty() {
+                    groups
+                        .try_reserve_exact(creds.supplementary_groups.len())
+                        .map_err(|_| FsError::NoMem)?;
+                    for &group in creds.supplementary_groups.iter() {
+                        groups.push_reserved(group).map_err(|_| FsError::NoMem)?;
+                    }
+                }
+                let subject = lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, uid, gid);
+                (uid, gid, groups, subject)
+            } else {
+                let map_uid = |value| {
+                    user_namespace
+                        .map_uid_from_ns(value)
+                        .ok_or(FsError::PermDenied)
+                };
+                let map_gid = |value| {
+                    user_namespace
+                        .map_gid_from_ns(value)
+                        .ok_or(FsError::PermDenied)
+                };
+                let uid = map_uid(creds.euid)?;
+                let gid = map_gid(creds.egid)?;
+                let mut groups = AdmittedVec::new(HeapClass::Vfs);
+                if !creds.supplementary_groups.is_empty() {
+                    groups
+                        .try_reserve_exact(creds.supplementary_groups.len())
+                        .map_err(|_| FsError::NoMem)?;
+                    for &group in creds.supplementary_groups.iter() {
+                        groups
+                            .push_reserved(map_gid(group)?)
+                            .map_err(|_| FsError::NoMem)?;
+                    }
+                }
+                let subject = lsm::ProcessCtx::new(
+                    pid,
+                    tgid,
+                    map_uid(creds.uid)?,
+                    map_gid(creds.gid)?,
+                    uid,
+                    gid,
+                );
+                (uid, gid, groups, subject)
             }
-            let subject = lsm::ProcessCtx::new(
-                pid,
-                tgid,
-                map_uid(creds.uid)?,
-                map_gid(creds.gid)?,
-                uid,
-                gid,
-            );
-            (uid, gid, groups, subject)
         };
         if fs.root.is_none() || fs.cwd.is_none() {
             return Err(FsError::PermDenied);
