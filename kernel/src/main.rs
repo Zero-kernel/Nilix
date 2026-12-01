@@ -830,10 +830,20 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // switching in syscall entry/exit and enter_usermode() IRETQ paths.
         // All pre-requisite bugs (R118-2, R118-4, R118-5, R118-7) are fixed.
         //
-        // KPTI is enabled unconditionally: all pre-Whiskey Lake Intel CPUs are
-        // vulnerable to Meltdown. A future refinement could check CPUID for
-        // IA32_ARCH_CAPABILITIES.RDCL_NO and skip enablement on safe CPUs.
-        security::kaslr::enable_kpti();
+        // R118-3 / Phase 2: Linux-aligned Meltdown mitigation gate.
+        //
+        // Enable KPTI on every CPU that does NOT explicitly advertise
+        // IA32_ARCH_CAPABILITIES.RDCL_NO == 1 (fail-closed: always enabled on
+        // qemu64, pre-Whiskey Lake Intel CPUs, and unknown CPUs; APs also
+        // verify RDCL_NO in spectre::init_cpu() when KPTI is skipped).
+        if !security::spectre::is_meltdown_immune() {
+            security::kaslr::enable_kpti();
+            klog_always!("      ✓ KPTI enabled (dual page-table roots active)");
+        } else {
+            klog_always!(
+                "      ✓ KPTI skipped (CPU advertises IA32_ARCH_CAPABILITIES.RDCL_NO — Meltdown-immune)"
+            );
+        }
 
         klog_always!("      ✓ SYSCALL MSR configured");
         klog_always!("      ✓ Syscall frame callback registered");
@@ -1046,7 +1056,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         arch::register_ap_security_init(ap_security_and_crypto_init);
         let num_cpus = arch::start_aps();
         let _ = audit::finalize_boot_sha_ni();
-        let _ = mm::tlb_shootdown::finalize_boot_kpti_pcid();
+        // Fixed 2-PCID KPTI is only needed when dual KPTI roots are active;
+        // when RDCL_NO skips KPTI, leave KPTI-PCID inactive to avoid redundant
+        // KPTI_USER_PCID invpcid flushes on TLB invalidations.
+        if security::is_kpti_enabled() {
+            let _ = mm::tlb_shootdown::finalize_boot_kpti_pcid();
+        }
         if num_cpus > 1 {
             klog_always!("      ✓ SMP enabled: {} CPU(s) online", num_cpus);
         } else {

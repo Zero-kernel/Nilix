@@ -280,13 +280,13 @@ run_suite iommu 67 0 \
     --features mm/host_harness \
     --lib --locked
 
-run_suite mitigation-status 3 17 \
+run_suite mitigation-status 4 17 \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- spectre::status_tests
 
-run_suite security-wxorx 6 14 \
+run_suite security-wxorx 6 15 \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \

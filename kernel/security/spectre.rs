@@ -331,10 +331,55 @@ pub fn current_cpu_status() -> MitigationStatus {
     }
 }
 
+/// Pure, testable Linux-aligned Meltdown immunity decision.
+///
+/// Matches Linux `arch/x86/kernel/cpu/common.c`: a CPU is considered Meltdown-
+/// immune ONLY when it explicitly advertises CPUID leaf 7, subleaf 0, EDX[29]
+/// (`IA32_ARCH_CAPABILITIES`) AND MSR `0x10A` bit 0 (`RDCL_NO == 1`). Any
+/// missing leaf, missing MSR bit, or unreadable MSR fails closed (`false`),
+/// keeping KPTI enabled (including on `qemu64` and all pre-Whiskey Lake Intel CPUs).
+#[inline]
+pub const fn meltdown_immune_from_cpuid_and_msr(
+    max_basic_leaf: u32,
+    cpuid7_edx: u32,
+    arch_capabilities: Option<u64>,
+) -> bool {
+    if max_basic_leaf < 7 || (cpuid7_edx & (1 << 29)) == 0 {
+        return false;
+    }
+    match arch_capabilities {
+        Some(cap) => (cap & ARCH_CAP_RDCL_NO) != 0,
+        None => false,
+    }
+}
+
+/// Returns `true` iff the current CPU hardware explicitly reports
+/// `IA32_ARCH_CAPABILITIES.RDCL_NO == 1` (architecturally immune to Meltdown).
+///
+/// Fail-closed: returns `false` on `qemu64`, unknown CPUs, and hosted builds.
+pub fn is_meltdown_immune() -> bool {
+    let max_leaf = cpuid_max_basic_leaf();
+    if max_leaf < 7 {
+        return false;
+    }
+    let (_, _, _, edx) = cpuid_7_0();
+    let cap = if (edx & (1 << 29)) != 0 {
+        read_arch_capabilities()
+    } else {
+        None
+    };
+    meltdown_immune_from_cpuid_and_msr(max_leaf, edx, cap)
+}
+
 /// Get detailed CPU vulnerability information.
 pub fn get_vulnerabilities() -> VulnerabilityInfo {
-    let (_, _, _, edx) = cpuid_7_0();
-    let has_arch_cap = (edx & (1 << 29)) != 0;
+    let max_leaf = cpuid_max_basic_leaf();
+    let (_, _, _, edx) = if max_leaf >= 7 {
+        cpuid_7_0()
+    } else {
+        (0, 0, 0, 0)
+    };
+    let has_arch_cap = max_leaf >= 7 && (edx & (1 << 29)) != 0;
 
     let mut info = VulnerabilityInfo {
         meltdown_susceptible: true,
@@ -458,6 +503,13 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
 /// }
 /// ```
 pub fn init_cpu() -> bool {
+    // Fail-closed heterogeneous SMP guard (unconditional across all hardening
+    // profiles, strictly BEFORE `!policy_enabled()`): if the BSP skipped KPTI
+    // based on hardware RDCL_NO immunity, every AP must also advertise RDCL_NO == 1.
+    if !crate::kaslr::is_kpti_enabled() && !is_meltdown_immune() {
+        return false;
+    }
+
     if !policy_enabled() {
         return true;
     }
@@ -753,6 +805,13 @@ fn read_arch_capabilities() -> Option<u64> {
     None
 }
 
+/// Execute CPUID leaf 0 to query maximum supported basic leaf without touching
+/// the stack (safe on both bare-metal no-red-zone and hosted red-zone targets).
+#[inline]
+fn cpuid_max_basic_leaf() -> u32 {
+    unsafe { core::arch::x86_64::__cpuid(0).eax }
+}
+
 /// Execute CPUID leaf 7, subleaf 0.
 ///
 /// R72-4 FIX: Remove nostack and nomem since push/pop uses stack memory.
@@ -819,5 +878,36 @@ mod status_tests {
         let status = current_cpu_status();
         assert!(!status.ibrs_enabled && !status.stibp_enabled && !status.ssbd_enabled);
         assert!(!status.retpoline_compiler);
+    }
+
+    #[test]
+    fn rdcl_no_meltdown_immunity_is_fail_closed() {
+        const ARCH_CAP_BIT: u32 = 1 << 29;
+        // Missing leaf 7 -> not immune
+        assert!(!meltdown_immune_from_cpuid_and_msr(
+            6,
+            ARCH_CAP_BIT,
+            Some(ARCH_CAP_RDCL_NO)
+        ));
+        // Missing IA32_ARCH_CAPABILITIES CPUID bit (e.g. qemu64) -> not immune
+        assert!(!meltdown_immune_from_cpuid_and_msr(
+            13,
+            0,
+            Some(ARCH_CAP_RDCL_NO)
+        ));
+        // Unreadable MSR -> not immune
+        assert!(!meltdown_immune_from_cpuid_and_msr(13, ARCH_CAP_BIT, None));
+        // RDCL_NO == 0 (pre-Whiskey Lake vulnerable Intel CPU) -> not immune
+        assert!(!meltdown_immune_from_cpuid_and_msr(
+            13,
+            ARCH_CAP_BIT,
+            Some(ARCH_CAP_IBRS_ALL | ARCH_CAP_MDS_NO)
+        ));
+        // Leaf >= 7, ARCH_CAP bit set, and RDCL_NO == 1 -> Meltdown-immune
+        assert!(meltdown_immune_from_cpuid_and_msr(
+            13,
+            ARCH_CAP_BIT,
+            Some(ARCH_CAP_RDCL_NO)
+        ));
     }
 }
