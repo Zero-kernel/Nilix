@@ -31,6 +31,21 @@ import time
 from typing import Any
 
 CPU_MODEL = "qemu64,+smep,+smap,+umip,+rdrand,+rdtscp"
+# Optional modern x86_64 hardware-acceleration profile (`--hw-features` /
+# `kvm_4vcpu_hw`): enables the kernel's already-implemented Fixed 2-PCID KPTI
+# (`+pcid,+invpcid`), hardware SHA-NI audit HMAC-SHA256 (`+ssse3,+sse4.1,+sha-ni`),
+# and fast string copy (`+erms,+fsrm`) while preserving 100% of KPTI/SMAP/audit
+# security invariants and keeping the default `kvm_4vcpu` (`qemu64`) profile intact.
+HW_EXTRA_FEATURES = ",+pcid,+invpcid,+ssse3,+sse4.1,+sha-ni,+erms,+fsrm"
+HW_REQUIRED_HOST_FLAGS: tuple[str, ...] = (
+    "pcid",
+    "invpcid",
+    "ssse3",
+    "sse4_1",
+    "sha_ni",
+    "erms",
+    "fsrm",
+)
 
 METRIC_RE = re.compile(
     r"^PERF-METRIC\s+name=([a-z0-9_]+)\s+value=([0-9]+)\s+unit=([A-Za-z0-9_/]+)\s*$",
@@ -232,6 +247,32 @@ def find_ovmf() -> Path:
     raise RuntimeError("OVMF firmware not found; set OVMF_PATH")
 
 
+def check_host_hw_features(cpuinfo_text: str | None = None) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed check that host Linux exposes all flags required by `--hw-features`."""
+    if cpuinfo_text is None:
+        cpuinfo_path = Path("/proc/cpuinfo")
+        if not cpuinfo_path.is_file():
+            return False, HW_REQUIRED_HOST_FLAGS
+        cpuinfo_text = cpuinfo_path.read_text(encoding="utf-8", errors="replace")
+    host_flags: set[str] = set()
+    for line in cpuinfo_text.splitlines():
+        if line.startswith("flags"):
+            _, _, rhs = line.partition(":")
+            host_flags.update(rhs.split())
+            break
+    missing = tuple(f for f in HW_REQUIRED_HOST_FLAGS if f not in host_flags)
+    return (len(missing) == 0), missing
+
+
+def resolve_cpu_model(*, hw_features: bool) -> str:
+    return (CPU_MODEL + HW_EXTRA_FEATURES) if hw_features else CPU_MODEL
+
+
+def resolve_profile_key(*, accel: str, cpus: int, hw_features: bool) -> str:
+    suffix = "_hw" if hw_features else ""
+    return f"{accel}_{cpus}vcpu{suffix}"
+
+
 def run_guest_benchmark(
     esp: Path,
     disk: Path,
@@ -241,6 +282,7 @@ def run_guest_benchmark(
     mem: str,
     accel: str,
     timeout: int,
+    cpu_model: str = CPU_MODEL,
 ) -> str:
     qemu = shutil.which("qemu-system-x86_64")
     if not qemu:
@@ -264,7 +306,7 @@ def run_guest_benchmark(
         "-no-reboot",
         "-no-shutdown",
         "-cpu",
-        CPU_MODEL,
+        cpu_model,
         "-netdev",
         "user,id=net0,restrict=on,ipv6=off",
         "-device",
@@ -342,6 +384,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--threshold-pct", type=float, default=35.0)
     parser.add_argument("--compare-host", action="store_true")
+    parser.add_argument(
+        "--hw-features",
+        action="store_true",
+        help="Enable PCID/INVPCID KPTI, SHA-NI audit, and ERMS/FSRM (selects *_hw baseline profile)",
+    )
     args = parser.parse_args(argv)
 
     if not args.esp.is_dir() or not (args.esp / "kernel.elf").is_file():
@@ -350,7 +397,19 @@ def main(argv: list[str]) -> int:
     if not args.busybox.is_file():
         print(f"PERF-BASELINE BLOCKED: missing {args.busybox}", file=sys.stderr)
         return 2
+    if args.hw_features:
+        if args.accel != "kvm":
+            print("PERF-BASELINE BLOCKED: --hw-features requires --accel kvm", file=sys.stderr)
+            return 2
+        ok, missing = check_host_hw_features()
+        if not ok:
+            print(
+                f"PERF-BASELINE BLOCKED: host CPU missing required flags for --hw-features: {', '.join(missing)}",
+                file=sys.stderr,
+            )
+            return 2
 
+    cpu_model = resolve_cpu_model(hw_features=args.hw_features)
     ovmf = find_ovmf()
 
     with tempfile.TemporaryDirectory(prefix="nilix-perf-baseline-") as td:
@@ -368,6 +427,7 @@ def main(argv: list[str]) -> int:
             mem=args.mem,
             accel=args.accel,
             timeout=args.timeout,
+            cpu_model=cpu_model,
         )
         parsed = parse_metrics(serial)
         measured = {k: v[0] for k, v in parsed.items()}
@@ -378,7 +438,7 @@ def main(argv: list[str]) -> int:
             host_parsed = parse_metrics(res.stdout)
             host_measured = {k: v[0] for k, v in host_parsed.items()}
 
-    profile_key = f"{args.accel}_{args.cpus}vcpu"
+    profile_key = resolve_profile_key(accel=args.accel, cpus=args.cpus, hw_features=args.hw_features)
     receipt: dict[str, Any] = {
         "schema": "nilix.perf_baseline.v1",
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -386,6 +446,7 @@ def main(argv: list[str]) -> int:
         "accel": args.accel,
         "cpus": args.cpus,
         "mem": args.mem,
+        "cpu_model": cpu_model,
         "host_arch": platform.machine(),
         "metrics": measured,
     }
@@ -397,12 +458,15 @@ def main(argv: list[str]) -> int:
         if args.write_baseline.is_file():
             doc = json.loads(args.write_baseline.read_text(encoding="utf-8"))
         doc.setdefault("schema", "nilix.perf_baseline.v1")
-        doc.setdefault("profiles", {})[profile_key] = {
+        entry: dict[str, Any] = {
             "accel": args.accel,
             "cpus": args.cpus,
             "mem": args.mem,
             "metrics": measured,
         }
+        if args.hw_features:
+            entry["hw_features"] = [f.lstrip("+") for f in HW_EXTRA_FEATURES.split(",") if f]
+        doc.setdefault("profiles", {})[profile_key] = entry
         args.write_baseline.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"PERF-BASELINE WROTE profile={profile_key} to {args.write_baseline}")
 

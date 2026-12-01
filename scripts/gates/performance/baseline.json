@@ -14,6 +14,30 @@
         "unix_stream_mbps": 6800,
         "vfs_open_close_ops_sec": 68000
       }
+    },
+    "kvm_4vcpu_hw": {
+      "accel": "kvm",
+      "cpus": 4,
+      "hw_features": [
+        "pcid",
+        "invpcid",
+        "ssse3",
+        "sse4.1",
+        "sha-ni",
+        "erms",
+        "fsrm"
+      ],
+      "mem": "512M",
+      "metrics": {
+        "ctx_switch_pipe_ns": 2800,
+        "epoll_pipe_ns": 5200,
+        "mmap_alloc_ops_sec": 130000,
+        "page_fault_anon_ns": 1800,
+        "syscall_getpid_ns": 1100,
+        "tcp_loopback_mbps": 9000,
+        "unix_stream_mbps": 12000,
+        "vfs_open_close_ops_sec": 100000
+      }
     }
   },
   "schema": "nilix.perf_baseline.v1"

@@ -69,6 +69,25 @@ class PerfBaselineTest(unittest.TestCase):
         ev2 = pb.evaluate_metrics(zeroed, SAMPLE_BASELINE, threshold_pct=25.0)
         self.assertFalse(ev2.ok)
 
+    def test_hw_profile_and_cpu_model_selection(self) -> None:
+        self.assertEqual(pb.resolve_profile_key(accel="kvm", cpus=4, hw_features=False), "kvm_4vcpu")
+        self.assertEqual(pb.resolve_profile_key(accel="kvm", cpus=4, hw_features=True), "kvm_4vcpu_hw")
+        self.assertEqual(pb.resolve_cpu_model(hw_features=False), pb.CPU_MODEL)
+        hw_model = pb.resolve_cpu_model(hw_features=True)
+        for feat in ("+pcid", "+invpcid", "+ssse3", "+sse4.1", "+sha-ni", "+erms", "+fsrm"):
+            self.assertIn(feat, hw_model)
+
+    def test_host_hw_feature_preflight_fails_closed(self) -> None:
+        full = "flags\t\t: fpu pcid invpcid ssse3 sse4_1 sha_ni erms fsrm\n"
+        ok, missing = pb.check_host_hw_features(full)
+        self.assertTrue(ok)
+        self.assertEqual(missing, ())
+
+        partial = "flags\t\t: fpu pcid invpcid erms\n"
+        ok2, missing2 = pb.check_host_hw_features(partial)
+        self.assertFalse(ok2)
+        self.assertEqual(missing2, ("ssse3", "sse4_1", "sha_ni", "fsrm"))
+
 
 if __name__ == "__main__":
     unittest.main()
