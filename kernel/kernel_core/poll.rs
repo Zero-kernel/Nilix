@@ -161,6 +161,82 @@ impl Drop for OwnedPollProbe {
     }
 }
 
+/// Allocation-free, allocator-erased strong owner for single-lock direct
+/// `read`/`write` dispatch on out-of-crate descriptors (e.g., `ipc::PipeHandle`).
+///
+/// Mirrors [`OwnedPollProbe`]: constructed under ONE `Process` lock inside
+/// `classify_rw_fd_unified`, then invoked and dropped strictly OUTSIDE the
+/// `Process` lock in `sys_read`/`sys_write`, eliminating a redundant second
+/// `Process.lock()` + `files.lock()` acquisition on every pipe I/O.
+pub struct OwnedDirectRw {
+    ptr: *const (),
+    is_write_end: bool,
+    read_commit: unsafe fn(
+        *const (),
+        bool,
+        &mut [u8],
+        &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError>,
+    write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+    drop_owner: unsafe fn(*const (), bool),
+}
+
+// Safety: `ptr` points to a thread-safe (`Send + Sync`) kernel object (`Pipe`)
+// with atomic refcounting and end-count management handled by `drop_owner`.
+unsafe impl Send for OwnedDirectRw {}
+unsafe impl Sync for OwnedDirectRw {}
+
+impl OwnedDirectRw {
+    /// Build a type-erased direct I/O handle from one raw strong reference.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must remain valid until `drop_owner(ptr, is_write_end)` consumes
+    /// that strong reference. `read_commit` and `write` must only operate on
+    /// the live object, and `drop_owner` must be callable once per handle.
+    pub unsafe fn from_raw_owned(
+        ptr: *const (),
+        is_write_end: bool,
+        read_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [u8],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError>,
+        write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        drop_owner: unsafe fn(*const (), bool),
+    ) -> Self {
+        debug_assert!(!ptr.is_null());
+        Self {
+            ptr,
+            is_write_end,
+            read_commit,
+            write,
+            drop_owner,
+        }
+    }
+
+    #[inline]
+    pub fn read_with_commit(
+        &self,
+        buf: &mut [u8],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        unsafe { (self.read_commit)(self.ptr, self.is_write_end, buf, copyout) }
+    }
+
+    #[inline]
+    pub fn write(&self, buf: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
+        unsafe { (self.write)(self.ptr, self.is_write_end, buf) }
+    }
+}
+
+impl Drop for OwnedDirectRw {
+    fn drop(&mut self) {
+        unsafe { (self.drop_owner)(self.ptr, self.is_write_end) };
+    }
+}
+
 /// Classification of an fd for polling, produced under the Process lock and
 /// consumed by the lock-free probe pass. The socket arm carries ONLY Copy ids
 /// (never an `Arc<SocketState>`): a Drop-bearing socket handle parked here would

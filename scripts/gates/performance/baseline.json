@@ -5,9 +5,9 @@
       "cpus": 4,
       "mem": "512M",
       "metrics": {
-        "ctx_switch_pipe_ns": 5900,
-        "epoll_pipe_ns": 10500,
-        "mmap_alloc_ops_sec": 90000,
+        "ctx_switch_pipe_ns": 5100,
+        "epoll_pipe_ns": 9600,
+        "mmap_alloc_ops_sec": 98000,
         "page_fault_anon_ns": 2200,
         "syscall_getpid_ns": 2200,
         "tcp_loopback_mbps": 5800,

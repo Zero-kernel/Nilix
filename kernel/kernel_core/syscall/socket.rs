@@ -2245,6 +2245,7 @@ pub(super) enum SocketFdLookup {
 pub(super) enum RwFdLookup {
     Console(crate::process::ConsoleFile),
     Socket(ResolvedSocketFd),
+    Direct(crate::poll::OwnedDirectRw),
     Other { is_event_timer_signal: bool },
 }
 
@@ -2372,6 +2373,8 @@ pub(super) fn classify_rw_fd_unified(
                 ns_egid,
                 non_root_user_ns,
             }
+        } else if let Some(direct) = fd_obj.direct_rw_arm() {
+            return Ok(RwFdLookup::Direct(direct));
         } else {
             return Ok(RwFdLookup::Other {
                 is_event_timer_signal: false,

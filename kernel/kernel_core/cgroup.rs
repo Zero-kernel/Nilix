@@ -503,6 +503,38 @@ impl FaultMemoryCharge {
     /// Phase-3's J2-9 forced PT-charge contract without spurious `memory.max`
     /// OOMs on already-admitted mappings.
     pub fn try_new_soft_deferred(cgroup_id: CgroupId) -> Result<Self, FaultChargeError> {
+        // Root cgroup fast path: depth == 0, has no parent, and lives in
+        // `ROOT_CGROUP` directly — skip `CGROUP_REGISTRY.try_read()` and its
+        // BTreeMap lookup while preserving exact limits/deleted checks.
+        if cgroup_id == 0 {
+            let origin = ROOT_CGROUP.clone();
+            if origin.deleted.load(Ordering::Acquire) {
+                return Err(FaultChargeError::NotFound);
+            }
+            let mut chain: [Option<CgroupArc>; FAULT_CHARGE_CHAIN_CAPACITY] =
+                [const { None }; FAULT_CHARGE_CHAIN_CAPACITY];
+            let mut limits = [(None, None); FAULT_CHARGE_CHAIN_CAPACITY];
+            let mut chain_len = 0usize;
+            if origin.controllers.contains(CgroupControllers::MEMORY) {
+                let snapshot = origin
+                    .limits
+                    .try_lock()
+                    .ok_or(FaultChargeError::Contended)?;
+                limits[0] = (None, snapshot.memory_high);
+                drop(snapshot);
+                chain[0] = Some(origin.clone());
+                chain_len = 1;
+            }
+            return Ok(Self {
+                origin,
+                chain,
+                limits,
+                chain_len,
+                charged_bytes: 0,
+                armed: true,
+            });
+        }
+
         let registry = CGROUP_REGISTRY
             .try_read()
             .ok_or(FaultChargeError::Contended)?;
@@ -3818,10 +3850,45 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
     // take the writer lock after lookup returns but before the pin, sample zero,
     // remove the node, and strand an unaccounted charge on a detached Arc.
     let origin: CgroupArc = if cgroup_id == 0 {
-        let root = ROOT_CGROUP.clone();
+        // Root cgroup fast return: depth 0 with no parent. Pin origin, enforce
+        // `memory.max` / `memory.high` when MEMORY controller is enabled, and
+        // return without cloning `ROOT_CGROUP` or building a chain array.
+        let root = &*ROOT_CGROUP;
         root.stats
             .pin_origin(&root.stats.mem_pinned, allocation_bytes);
-        root
+        if root.controllers.contains(CgroupControllers::MEMORY) {
+            let (root_max, root_high) = {
+                let l = root.limits.lock();
+                (l.memory_max, l.memory_high)
+            };
+            match root.stats.memory_current.fetch_update(
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+                |current| {
+                    let new = current.saturating_add(allocation_bytes);
+                    if let Some(max) = root_max {
+                        if new > max {
+                            return None;
+                        }
+                    }
+                    Some(new)
+                },
+            ) {
+                Ok(old) => {
+                    if let Some(high) = root_high {
+                        if old.saturating_add(allocation_bytes) > high {
+                            root.stats.record_memory_high();
+                        }
+                    }
+                }
+                Err(_) => {
+                    root.stats.record_memory_max();
+                    root.stats.unpin_origin_mem(allocation_bytes);
+                    return Err(CgroupError::MemoryLimitExceeded);
+                }
+            }
+        }
+        return Ok(());
     } else {
         // Ensure ROOT_CGROUP is initialized before taking CGROUP_REGISTRY.read()
         // so the depth-1 fast path below can never trigger lazy initialization

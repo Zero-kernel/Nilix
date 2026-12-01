@@ -1060,13 +1060,16 @@ impl Drop for UnixSocketFile {
 
 /// N4.2: `epoll(7)` file descriptor wrapper for `fd_table`.
 ///
-/// 16 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
+/// 24 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
+/// Carries a cached `Weak<EpollInstance>` so `epoll_wait` skips global
+/// `EPOLL_TABLE.read()` after full capability verification.
 pub(crate) struct EpollFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub(super) epoll_id: u64,
+    cached: alloc::sync::Weak<crate::epoll::EpollInstance>,
 }
 
-const _: () = assert!(core::mem::size_of::<EpollFile>() == 16);
+const _: () = assert!(core::mem::size_of::<EpollFile>() == 24);
 
 impl Clone for EpollFile {
     fn clone(&self) -> Self {
@@ -1075,23 +1078,42 @@ impl Clone for EpollFile {
                 self.cap_id.load(core::sync::atomic::Ordering::Acquire),
             ),
             epoll_id: self.epoll_id,
+            cached: self.cached.clone(),
         }
     }
 }
 
 impl EpollFile {
     pub(super) fn new(cap_id: cap::CapId, epoll_id: u64) -> Self {
+        Self::new_with_cached(cap_id, epoll_id, alloc::sync::Weak::new())
+    }
+
+    pub(super) fn new_with_cached(
+        cap_id: cap::CapId,
+        epoll_id: u64,
+        cached: alloc::sync::Weak<crate::epoll::EpollInstance>,
+    ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
             epoll_id,
+            cached,
         }
     }
 
-    pub(super) fn new_detached(epoll_id: u64) -> Self {
+    pub(super) fn new_detached(
+        epoll_id: u64,
+        cached: alloc::sync::Weak<crate::epoll::EpollInstance>,
+    ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
             epoll_id,
+            cached,
         }
+    }
+
+    #[inline]
+    pub(super) fn upgrade_cached(&self) -> Option<Arc<crate::epoll::EpollInstance>> {
+        self.cached.upgrade()
     }
 
     #[inline]
@@ -1127,7 +1149,7 @@ impl crate::process::FileOps for EpollFile {
         if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
             ep.increment_refcount();
         }
-        Ok(prepared.finalize(EpollFile::new_detached(self.epoll_id)))
+        Ok(prepared.finalize(EpollFile::new_detached(self.epoll_id, self.cached.clone())))
     }
 
     fn cap_id(&self) -> Option<cap::CapId> {

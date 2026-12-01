@@ -2550,7 +2550,7 @@ unsafe fn handle_private_anon_page_fault_locked(
     use mm::buddy_allocator::{
         try_alloc_zeroed_order0_nonblocking, try_return_unused_zeroed_pcp_frame, AllocError,
     };
-    use mm::page_table::{try_with_current_manager, MapError, SingleMapExistingError};
+    use mm::page_table::{try_with_current_manager_opt_sync, MapError, SingleMapExistingError};
     use x86_64::structures::paging::{Page, PageTableFlags};
 
     let page_base = fault_addr & !0xfff;
@@ -2604,9 +2604,80 @@ unsafe fn handle_private_anon_page_fault_locked(
 
     // Clear UNFAULTED BEFORE installing any PTE while `mm_state` is held,
     // so any subsequent `sys_munmap` is guaranteed to run the full PT-unmap path.
-    if entry.is_unfaulted() {
+    let was_unfaulted = entry.is_unfaulted();
+    if was_unfaulted {
         if let Some(slot) = mm_state.mmap_regions.get_mut(&region_base) {
             slot.clear_unfaulted();
+        }
+    }
+
+    // Single-PT_LOCK fast path for a fresh 4 KiB VMA's first fault: when a
+    // single-page mapping is created and faulted immediately after a prior
+    // munmap pruned its leaf PT, pre-popping 1 pre-zeroed PT frame lets us
+    // link the L1 PT + data leaf in ONE `PT_LOCK` acquisition instead of two.
+    // Multi-page VMAs (e.g., 16 MiB) skip this branch completely so their
+    // 511/512 existing-PT fast path pays zero extra PCP/cgroup work.
+    if was_unfaulted && region_len == SHARED_FAULT_PAGE_SIZE as usize {
+        let spare_ledger = mm_state
+            .shared_fault_pt_frames
+            .capacity()
+            .saturating_sub(mm_state.shared_fault_pt_frames.len());
+        if spare_ledger >= 1 {
+            if let Ok(mut charge) = FaultMemoryCharge::try_new_soft_deferred(proc.cgroup_id) {
+                if let Ok(pt_frame) = try_alloc_zeroed_order0_nonblocking() {
+                    let mut table_pool: [Option<PhysFrame<Size4KiB>>; 3] =
+                        [Some(pt_frame), None, None];
+                    let mut used_tables: [Option<PhysFrame<Size4KiB>>; 3] = [None; 3];
+                    let mapped = try_with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+                        // SAFETY: `pt_frame` came from `try_alloc_zeroed_order0_nonblocking`.
+                        match manager.map_single_user_page_with_prezeroed_tables_no_flush(
+                            page,
+                            data_frame,
+                            flags,
+                            &mut table_pool,
+                            &mut used_tables,
+                        ) {
+                            Ok((used, pml4_mod)) => (Ok(used), pml4_mod),
+                            Err(e) => (Err(e), false),
+                        }
+                    });
+                    if let Some(unused) = table_pool[0].take() {
+                        let _ = try_return_unused_zeroed_pcp_frame(unused);
+                    }
+                    match mapped {
+                        Some(Ok(used_count)) => {
+                            mm_state.lazy_anon_resident_bytes = mm_state
+                                .lazy_anon_resident_bytes
+                                .saturating_add(SHARED_FAULT_PAGE_SIZE);
+                            let pt_bytes =
+                                (used_count as u64).saturating_mul(SHARED_FAULT_PAGE_SIZE);
+                            if pt_bytes > 0 {
+                                let _ = charge.try_add_soft(pt_bytes);
+                                let committed_pt_bytes = charge.charged_bytes();
+                                mm_state.record_shared_fault_pt_charge(
+                                    &used_tables,
+                                    committed_pt_bytes,
+                                );
+                            }
+                            charge.commit();
+                            return SharedFaultResult::Handled;
+                        }
+                        None => {
+                            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+                            return SharedFaultResult::Busy;
+                        }
+                        Some(Err(MapError::FrameAllocationFailed))
+                        | Some(Err(MapError::PageAlreadyMapped)) => {
+                            // Fall through to the general path (e.g., 2..=3 missing
+                            // upper tables or concurrent sibling mapping).
+                        }
+                        Some(Err(_)) => {
+                            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+                            return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2616,16 +2687,18 @@ unsafe fn handle_private_anon_page_fault_locked(
     // `CGROUP_REGISTRY` or `BUDDY_ALLOCATOR`.
     enum FastMapOutcome {
         Mapped,
-        NeedTables,
+        NeedTables(u8),
         AlreadyMappedHandled,
         AlreadyMappedNotShared,
         MappingFailed,
     }
 
-    let fast = try_with_current_manager(VirtAddr::new(0), |manager| {
+    let fast = try_with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
         match manager.map_single_user_page_existing_pt_no_flush(page, data_frame, flags) {
-            Ok(()) => FastMapOutcome::Mapped,
-            Err(SingleMapExistingError::NeedTables) => FastMapOutcome::NeedTables,
+            Ok(pml4_mod) => (FastMapOutcome::Mapped, pml4_mod),
+            Err(SingleMapExistingError::NeedTables(missing)) => {
+                (FastMapOutcome::NeedTables(missing), false)
+            }
             Err(SingleMapExistingError::PageAlreadyMapped) => {
                 if let Some((_phys, existing_flags)) = manager.translate_with_flags(virt) {
                     let present_user = existing_flags
@@ -2636,16 +2709,16 @@ unsafe fn handle_private_anon_page_fault_locked(
                     let exec_ok = !is_exec || !existing_flags.contains(PageTableFlags::NO_EXECUTE);
                     if present_user && write_ok && exec_ok {
                         mm::tlb_shootdown::flush_page_local(virt);
-                        return FastMapOutcome::AlreadyMappedHandled;
+                        return (FastMapOutcome::AlreadyMappedHandled, false);
                     }
                 }
-                FastMapOutcome::AlreadyMappedNotShared
+                (FastMapOutcome::AlreadyMappedNotShared, false)
             }
-            Err(SingleMapExistingError::Invalid) => FastMapOutcome::MappingFailed,
+            Err(SingleMapExistingError::Invalid) => (FastMapOutcome::MappingFailed, false),
         }
     });
 
-    match fast {
+    let missing_levels = match fast {
         Some(FastMapOutcome::Mapped) => {
             mm_state.lazy_anon_resident_bytes = mm_state
                 .lazy_anon_resident_bytes
@@ -2668,13 +2741,14 @@ unsafe fn handle_private_anon_page_fault_locked(
             let _ = try_return_unused_zeroed_pcp_frame(data_frame);
             return SharedFaultResult::Busy;
         }
-        Some(FastMapOutcome::NeedTables) => {
+        Some(FastMapOutcome::NeedTables(missing)) => {
             // Intermediate PT/PD/PDPT table frames must be linked and
             // soft-charged to the cgroup. Keep our already-zeroed `data_frame`
-            // and pull up to `min(spare_ledger, 3)` pre-zeroed table frames from
-            // this CPU's PCP magazine (zero buddy lock, zero 12 KiB re-zero).
+            // and pull only the exact missing table count (1..=3) from this
+            // CPU's PCP magazine (zero buddy lock, zero re-zero).
+            (missing as usize).clamp(1, SHARED_FAULT_PT_PAGES)
         }
-    }
+    };
 
     // If a CLONE_VM sibling has an in-flight munmap/mprotect/mremap that has
     // detached page tables not yet reconciled out of `shared_fault_pt_frames`,
@@ -2713,11 +2787,9 @@ unsafe fn handle_private_anon_page_fault_locked(
         }
     };
 
-    // Pre-allocate up to `min(spare_ledger, 3)` already-zeroed table frames from
-    // this CPU's PCP magazine strictly OUTSIDE `PT_LOCK` (zero buddy lock and
-    // zero table memset on PCP hits — pairs with `free_prezeroed_pages_batch` in
-    // `sys_munmap`).
-    let want_tables = spare_ledger.min(SHARED_FAULT_PT_PAGES);
+    // Pre-allocate up to `min(spare_ledger, missing_levels)` already-zeroed table
+    // frames from this CPU's PCP magazine strictly OUTSIDE `PT_LOCK`.
+    let want_tables = spare_ledger.min(missing_levels);
     let mut table_pool: [Option<PhysFrame<Size4KiB>>; 3] = [None; 3];
     for slot in table_pool.iter_mut().take(want_tables) {
         match try_alloc_zeroed_order0_nonblocking() {
@@ -2745,14 +2817,17 @@ unsafe fn handle_private_anon_page_fault_locked(
     }
 
     let mut used_tables: [Option<PhysFrame<Size4KiB>>; 3] = [None; 3];
-    let mapped = try_with_current_manager(VirtAddr::new(0), |manager| {
-        manager.map_single_user_page_with_prezeroed_tables_no_flush(
+    let mapped = try_with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+        match manager.map_single_user_page_with_prezeroed_tables_no_flush(
             page,
             data_frame,
             flags,
             &mut table_pool,
             &mut used_tables,
-        )
+        ) {
+            Ok((used, pml4_mod)) => (Ok(used), pml4_mod),
+            Err(e) => (Err(e), false),
+        }
     });
 
     // Return any unused pre-zeroed table frames straight back to the PCP magazine.

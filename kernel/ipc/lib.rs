@@ -736,7 +736,7 @@ fn fd_close_callback(
 }
 
 /// PipeError 到 SyscallError 的转换
-fn pipe_error_to_syscall(err: PipeError) -> SyscallError {
+pub(crate) fn pipe_error_to_syscall(err: PipeError) -> SyscallError {
     match err {
         PipeError::WouldBlock => SyscallError::EAGAIN,
         PipeError::BrokenPipe => SyscallError::EPIPE,
