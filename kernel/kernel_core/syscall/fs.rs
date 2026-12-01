@@ -3779,9 +3779,10 @@ pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> SyscallResul
         };
         let old_files = match unshare_res {
             Ok(old) => old,
-            Err((err, rollback_fds)) => {
+            Err((err, rollback_fds, extra_drop)) => {
                 // P0-2 FIX: drop any partially cloned descriptors strictly
                 // outside Process.lock() to preserve R154-3 / R155-3 lock order.
+                drop(extra_drop);
                 drop(rollback_fds);
                 return Err(err);
             }
@@ -4378,6 +4379,21 @@ pub(super) fn sys_splice(
         return Ok(0);
     }
 
+    // R2-P0-1 & R2-P0-2 FIX: destination writes inside a read transaction are
+    // ALWAYS strictly non-blocking so we never sleep while holding
+    // `in_pipe.read_inflight`, `unix.rx_in_progress`, or `sock.operation`.
+    // When blocking `splice` hits `EAGAIN` on a full destination with `total == 0`,
+    // the read transaction aborts cleanly (0 bytes consumed) and we park outside
+    // all locks/transactions on `dst_wait_guard` (lost-wakeup-free via `prepare_scan`).
+    let dst_wait_guard = (!force_nonblock)
+        .then(|| {
+            out_desc
+                .poll_arm()
+                .wait_key()
+                .and_then(|wk| crate::wait_key::PollWaitGuard::try_acquire(&[wk]))
+        })
+        .flatten();
+
     let mut buf = [0u8; 4096];
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
@@ -4392,21 +4408,23 @@ pub(super) fn sys_splice(
                 return Err(SyscallError::EINTR);
             }
         }
+        if let Some(ref guard) = dst_wait_guard {
+            guard.prepare_scan();
+        }
         let chunk = remaining.min(buf.len());
         let nonblock_now = force_nonblock || total > 0;
 
         if in_pipe.is_some() {
-            // P0-3 FIX: transactional partial-commit pipe read — ONLY bytes
-            // actually accepted by `out_desc`/`out_target` are consumed from `in_pipe`.
+            // P0-3 + R2-P0-2 FIX: transactional partial-commit pipe read with
+            // strictly non-blocking destination write (never holds `read_inflight`
+            // across a blocking destination wait; SIGPIPE delivered outside).
             let mut commit_err: Option<SyscallError> = None;
             let transferred = in_desc.pipe_read_with_partial_commit_opt_nonblock(
                 &mut buf[..chunk],
                 nonblock_now,
                 &mut |data| {
                     let w_res = if out_pipe.is_some() {
-                        out_desc
-                            .pipe_write_partial_opt_nonblock(data, nonblock_now)
-                            .inspect_err(|&e| deliver_sigpipe_if_epipe(e))
+                        out_desc.pipe_write_partial_opt_nonblock(data, true)
                     } else if let Some(off) = user_off_out {
                         match out_target.as_ref() {
                             Some(PinnedIoTarget::Direct(direct)) => direct.pwrite(off, data),
@@ -4416,7 +4434,7 @@ pub(super) fn sys_splice(
                         out_target
                             .as_ref()
                             .expect("non-pipe out_target")
-                            .write_slice(data, nonblock_now)
+                            .write_slice(data, true)
                     };
                     match w_res {
                         Ok(0) => {
@@ -4443,6 +4461,22 @@ pub(super) fn sys_splice(
                 }
                 Err(e) => {
                     let real_err = commit_err.unwrap_or(e);
+                    if out_pipe.is_some() && matches!(real_err, SyscallError::EPIPE) {
+                        deliver_sigpipe_if_epipe(real_err);
+                    }
+                    if matches!(real_err, SyscallError::EAGAIN)
+                        && commit_err.is_some()
+                        && !nonblock_now
+                    {
+                        // Destination is full on a blocking splice (total == 0):
+                        // wait outside all locks/transactions, then retry.
+                        if let Some(ref guard) = dst_wait_guard {
+                            let _ = guard.wait_with_timeout(None);
+                        } else {
+                            crate::scheduler_hook::drain_and_force_reschedule();
+                        }
+                        continue;
+                    }
                     if total > 0 {
                         break;
                     }
@@ -4454,25 +4488,39 @@ pub(super) fn sys_splice(
             debug_assert!(out_pipe.is_some());
             match in_target.as_ref().expect("non-pipe in_target") {
                 PinnedIoTarget::Socket(sock) => {
-                    // P0-3 FIX: transactional socket receive -> atomic pipe write.
-                    // Clamp read size to currently available pipe space (`<= PIPE_BUF`)
-                    // and commit via `pipe_write_opt_nonblock` (`write_atomic`), which
-                    // is strictly all-or-nothing: either all `data.len()` bytes enter
-                    // `out_pipe` and the socket commits, or 0 bytes enter `out_pipe`
-                    // and the socket rolls back — zero data loss AND zero duplication
-                    // even under concurrent writers.
+                    // R2-P0-1 & R2-P0-2 FIX:
+                    // - TCP drops `sock.tcp.lock()` before invoking `on_data` and
+                    //   supports partial commit (`write_partial(..., true)`).
+                    // - AF_UNIX stages outside spinlocks and uses atomic
+                    //   `pipe_write_opt_nonblock(..., true)` bounded by `avail`.
+                    // - In BOTH cases `on_data` is strictly non-blocking and NEVER
+                    //   delivers signals while socket locks are held.
                     let avail = out_desc.pipe_available_write_space();
                     let sock_chunk = if avail > 0 { chunk.min(avail) } else { chunk };
-                    let recv_res =
-                        sock.recv_kernel_slice_with_commit(sock_chunk, nonblock_now, |data| {
-                            let written = out_desc
-                                .pipe_write_opt_nonblock(data, nonblock_now)
-                                .inspect_err(|&e| deliver_sigpipe_if_epipe(e))?;
-                            if written != data.len() {
-                                return Err(SyscallError::EIO);
+                    let is_tcp = matches!(sock, ResolvedSocketFd::Inet { .. });
+                    let mut commit_err: Option<SyscallError> = None;
+                    let recv_res = sock.recv_kernel_slice_with_commit(
+                        &mut buf[..sock_chunk],
+                        nonblock_now,
+                        |data| {
+                            let w_res = if is_tcp {
+                                out_desc.pipe_write_partial_opt_nonblock(data, true)
+                            } else {
+                                out_desc.pipe_write_opt_nonblock(data, true)
+                            };
+                            match w_res {
+                                Ok(0) => {
+                                    commit_err = Some(SyscallError::EIO);
+                                    Err(SyscallError::EIO)
+                                }
+                                Ok(w) => Ok(w.min(data.len())),
+                                Err(e) => {
+                                    commit_err = Some(e);
+                                    Err(e)
+                                }
                             }
-                            Ok(())
-                        });
+                        },
+                    );
                     match recv_res {
                         Ok(0) => break,
                         Ok(n) => {
@@ -4481,10 +4529,28 @@ pub(super) fn sys_splice(
                             since_yield += n;
                         }
                         Err(e) => {
+                            let real_err = commit_err.unwrap_or(e);
+                            if commit_err.is_some() && matches!(real_err, SyscallError::EPIPE) {
+                                deliver_sigpipe_if_epipe(real_err);
+                            }
+                            if matches!(real_err, SyscallError::EAGAIN)
+                                && commit_err.is_some()
+                                && !nonblock_now
+                            {
+                                // Pipe full on blocking splice (total == 0):
+                                // socket recv rolled back cleanly; park on pipe
+                                // write readiness outside all locks and retry.
+                                if let Some(ref guard) = dst_wait_guard {
+                                    let _ = guard.wait_with_timeout(None);
+                                } else {
+                                    crate::scheduler_hook::drain_and_force_reschedule();
+                                }
+                                continue;
+                            }
                             if total > 0 {
                                 break;
                             }
-                            return Err(e);
+                            return Err(real_err);
                         }
                     }
                 }

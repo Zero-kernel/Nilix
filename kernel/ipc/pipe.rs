@@ -1311,7 +1311,7 @@ impl Pipe {
                     }
                 } else if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
                     return Ok(0);
-                } else if flags.nonblock && !inner.read_inflight {
+                } else if flags.nonblock {
                     return Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock));
                 }
             }
@@ -1364,7 +1364,7 @@ impl Pipe {
                 if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
                     return Ok(0);
                 }
-                if flags.nonblock && !inner.read_inflight {
+                if flags.nonblock {
                     return Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock));
                 }
                 self.read_wait

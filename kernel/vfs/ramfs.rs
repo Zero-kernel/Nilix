@@ -2202,6 +2202,7 @@ impl Inode for RamFsInode {
                     let start = usize::try_from(offset).unwrap_or(cur_len).min(cur_len);
                     let end = usize::try_from(end_u64).unwrap_or(cur_len).min(cur_len);
                     if start < end {
+                        state.claim_for_write()?;
                         state.data[start..end].fill(0);
                         self.zero_page_cache_range(start, end);
                         mutated = true;

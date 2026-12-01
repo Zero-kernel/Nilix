@@ -8335,6 +8335,223 @@ impl SocketTable {
         }
     }
 
+    /// Transactional TCP receive for in-kernel splicing (`splice(2)`): copies
+    /// up to `buf.len()` bytes into `buf`, **drops `sock.tcp.lock()`**, invokes
+    /// non-blocking `commit(&buf[..actual]) -> Result<consumed, E>`, and drains
+    /// ONLY `consumed.min(actual)` bytes from the TCP receive buffer.
+    ///
+    /// Because `sock.tcp.lock()` is NOT held across `commit`, RX/IRQ/timer
+    /// paths never stall and pipe locks are never nested inside `sock.tcp`.
+    /// Callers MUST ensure `commit` is strictly non-blocking.
+    #[inline(never)]
+    pub fn tcp_recv_with_unlocked_partial_commit<E, F>(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        buf: &mut [u8],
+        timeout_ns: Option<u64>,
+        mut commit: F,
+    ) -> Result<usize, RecvTransactionError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<usize, E>,
+    {
+        if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
+            return Err(RecvTransactionError::Socket(SocketError::InvalidType));
+        }
+        if sock.is_closed() {
+            return Err(RecvTransactionError::Socket(SocketError::Closed));
+        }
+        if buf.is_empty() {
+            let mut ctx = self.ctx_from_socket(sock);
+            ctx.cap = Some(cap_id);
+            hook_net_recv(current, &ctx, 0)
+                .map_err(|error| RecvTransactionError::Socket(error.into()))?;
+            return Ok(0);
+        }
+
+        loop {
+            let waiters = sock
+                .tcp_data_waiters()
+                .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
+
+            {
+                let _operation = self.lock_socket_operation(sock);
+                if sock.is_closed() {
+                    return Err(RecvTransactionError::Socket(SocketError::Closed));
+                }
+                let mut guard = sock.tcp.lock();
+                let tcp_state = guard
+                    .as_mut()
+                    .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
+                if tcp_state.control.state.is_closed() {
+                    return Err(RecvTransactionError::Socket(SocketError::Closed));
+                }
+                if !tcp_state.control.state.can_receive() {
+                    return Err(RecvTransactionError::Socket(SocketError::InvalidState));
+                }
+
+                if !tcp_state.control.recv_buffer.is_empty() {
+                    let requested = core::cmp::min(buf.len(), tcp_state.control.recv_buffer.len());
+                    drop(guard);
+
+                    let mut ctx = self.ctx_from_socket(sock);
+                    ctx.cap = Some(cap_id);
+                    hook_net_recv(current, &ctx, requested)
+                        .map_err(|error| RecvTransactionError::Socket(error.into()))?;
+
+                    let actual = {
+                        let mut guard = sock.tcp.lock();
+                        let tcp_state = guard
+                            .as_mut()
+                            .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
+                        let n = core::cmp::min(requested, tcp_state.control.recv_buffer.len());
+                        if n > 0 {
+                            buf[..n]
+                                .copy_from_slice(&tcp_state.control.recv_buffer.as_slice()[..n]);
+                        }
+                        n
+                    };
+                    if actual == 0 {
+                        continue;
+                    }
+
+                    // `sock.tcp.lock()` is released here before invoking non-blocking `commit`.
+                    let consumed = commit(&buf[..actual])
+                        .map_err(RecvTransactionError::Commit)?
+                        .min(actual);
+                    if consumed == 0 {
+                        return Ok(0);
+                    }
+
+                    let mut guard = sock.tcp.lock();
+                    let tcp_state = guard
+                        .as_mut()
+                        .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
+                    let drain_n = core::cmp::min(consumed, tcp_state.control.recv_buffer.len());
+
+                    let prev_consumed = (tcp_state.control.recv_buffer.len() as u32)
+                        .saturating_add(tcp_state.control.ooo_bytes);
+                    let prev_avail = tcp_state.control.rcv_wnd.saturating_sub(prev_consumed);
+                    let prev_adv = Self::current_adv_window(&tcp_state.control);
+
+                    tcp_state.control.recv_buffer.drain_prefix(drain_n);
+                    tcp_state.control.ooo_drain_contiguous();
+                    self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                    if tcp_state.control.state == TcpState::TimeWait
+                        && tcp_state.control.time_wait_start == 0
+                    {
+                        tcp_state.control.time_wait_start = self.time_wait_now();
+                    }
+
+                    let new_consumed = (tcp_state.control.recv_buffer.len() as u32)
+                        .saturating_add(tcp_state.control.ooo_bytes);
+                    let new_avail = tcp_state.control.rcv_wnd.saturating_sub(new_consumed);
+                    let new_adv = Self::current_adv_window(&tcp_state.control);
+                    let half_wnd = tcp_state.control.rcv_wnd / 2;
+                    let need_win_update = matches!(
+                        tcp_state.control.state,
+                        TcpState::Established | TcpState::CloseWait
+                    ) && ((prev_adv == 0 && new_adv > 0)
+                        || (prev_avail < half_wnd && new_avail >= half_wnd));
+                    let (direct_loopback_wake, win_ack) = if need_win_update {
+                        let meta = sock.meta_snapshot();
+                        if let (Some(li), Some(lp), Some(ri), Some(rp)) = (
+                            meta.local_ip.map(Ipv4Addr),
+                            meta.local_port,
+                            meta.remote_ip.map(Ipv4Addr),
+                            meta.remote_port,
+                        ) {
+                            if li.is_loopback() && ri.is_loopback() {
+                                (Some((li, lp, ri, rp, new_adv)), None)
+                            } else {
+                                (
+                                    None,
+                                    crate::tcp::try_build_tcp_segment(
+                                        li,
+                                        ri,
+                                        lp,
+                                        rp,
+                                        tcp_state.control.snd_nxt,
+                                        tcp_state.control.rcv_nxt,
+                                        TCP_FLAG_ACK,
+                                        new_adv,
+                                        &[],
+                                    )
+                                    .ok()
+                                    .map(|seg| (li, ri, seg, sock.ip_ttl())),
+                                )
+                            }
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    };
+
+                    drop(guard);
+                    drop(_operation);
+                    sock.rx_bytes.fetch_add(drain_n as u64, Ordering::Relaxed);
+                    if let Some((li, lp, ri, rp, adv)) = direct_loopback_wake {
+                        if let Some(peer) = self.lookup_tcp_conn(sock.net_ns_id, ri, rp, li, lp) {
+                            let peer_waiters = {
+                                let mut pg = peer.tcp.lock();
+                                pg.as_mut().and_then(|ps| {
+                                    if matches!(
+                                        ps.control.state,
+                                        TcpState::Established | TcpState::CloseWait
+                                    ) {
+                                        ps.control.snd_wnd =
+                                            decode_window(adv, ps.control.effective_snd_wscale());
+                                        Some(ps.state_waiters.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
+                            if let Some(waiters) = peer_waiters {
+                                waiters.wake_all();
+                            }
+                        }
+                    }
+                    if let Some((li, ri, ack_seg, ttl)) = win_ack {
+                        let _ = crate::stack::transmit_tcp_segment_opts(
+                            Some(li),
+                            ri,
+                            &ack_seg,
+                            sock.net_ns_id.0,
+                            ttl,
+                        );
+                    }
+                    return Ok(drain_n);
+                }
+
+                if tcp_state.control.fin_received {
+                    return Ok(0);
+                }
+            }
+
+            if timeout_ns == Some(0) {
+                return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
+            }
+            match waiters.wait_with_timeout(timeout_ns) {
+                WaitOutcome::Woken => continue,
+                WaitOutcome::TimedOut => {
+                    return Err(RecvTransactionError::Socket(SocketError::Timeout))
+                }
+                WaitOutcome::Closed => {
+                    return Err(RecvTransactionError::Socket(SocketError::Closed))
+                }
+                WaitOutcome::NoProcess => {
+                    return Err(RecvTransactionError::Socket(SocketError::NoProcess))
+                }
+                WaitOutcome::Interrupted => {
+                    return Err(RecvTransactionError::Socket(SocketError::Interrupted))
+                }
+            }
+        }
+    }
+
     /// Deliver an inbound UDP datagram to a bound socket.
     ///
     /// Called from the network stack's packet processing path.

@@ -4282,19 +4282,28 @@ impl ResolvedSocketFd {
         }
     }
 
-    /// Transactionally receive up to `max_len` bytes from this pinned socket
-    /// and deliver them to `on_data`. If `on_data` returns `Err(e)`, the socket
-    /// receive is rolled back so ZERO bytes are lost.
+    /// Transactionally receive up to `buf.len()` bytes from this pinned socket
+    /// and deliver them to non-blocking `on_data(&[u8]) -> Result<consumed, SyscallError>`.
+    ///
+    /// - For TCP: copies into `buf` and **drops `sock.tcp.lock()`** before
+    ///   invoking `on_data`, draining ONLY `consumed` bytes (0 on `Err`).
+    /// - For AF_UNIX: stages under `begin_unix_recv` (no spinlock held), requires
+    ///   full atomic consumption (`consumed == data.len()`) on `Ok`, or rolls
+    ///   back with 0 bytes consumed on `Err`.
+    ///
+    /// Callers MUST ensure `on_data` is strictly non-blocking and does NOT
+    /// deliver signals (`SIGPIPE` must be delivered by the caller AFTER this
+    /// method returns).
     pub(super) fn recv_kernel_slice_with_commit<F>(
         &self,
-        max_len: usize,
+        buf: &mut [u8],
         nonblock_override: bool,
         mut on_data: F,
     ) -> Result<usize, SyscallError>
     where
-        F: FnMut(&[u8]) -> Result<(), SyscallError>,
+        F: FnMut(&[u8]) -> Result<usize, SyscallError>,
     {
-        if max_len == 0 {
+        if buf.is_empty() {
             return Ok(0);
         }
         match self {
@@ -4317,12 +4326,19 @@ impl ResolvedSocketFd {
                 let (timeout, has_rcvtimeo) =
                     resolve_recv_timeout(socket, *nonblock || nonblock_override, flags);
                 net::socket_table()
-                    .tcp_recv_with_commit(socket, ctx, *cap_id, max_len, timeout, |data| {
-                        if !data.is_empty() {
-                            on_data(data)?;
-                        }
-                        Ok(())
-                    })
+                    .tcp_recv_with_unlocked_partial_commit(
+                        socket,
+                        ctx,
+                        *cap_id,
+                        buf,
+                        timeout,
+                        |data| {
+                            if data.is_empty() {
+                                return Ok(0);
+                            }
+                            on_data(data)
+                        },
+                    )
                     .map_err(|error| match error {
                         net::RecvTransactionError::Socket(net::SocketError::Timeout)
                             if has_rcvtimeo =>
@@ -4344,6 +4360,7 @@ impl ResolvedSocketFd {
                 if !entry.rights.allows(cap::CapRights::READ) {
                     return Err(SyscallError::EACCES);
                 }
+                let max_len = buf.len();
                 let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
                 lsm::hook_net_recv(ctx, &lsm_ctx, max_len).map_err(lsm_error_to_syscall)?;
                 let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
@@ -4357,9 +4374,16 @@ impl ResolvedSocketFd {
                 let data = staged.chunk().data.as_slice();
                 let n = data.len();
                 if n > 0 {
-                    if let Err(e) = on_data(data) {
-                        crate::unix_socket::rollback_unix_recv(sock, staged);
-                        return Err(e);
+                    match on_data(data) {
+                        Ok(consumed) if consumed == n => {}
+                        Ok(_) => {
+                            crate::unix_socket::rollback_unix_recv(sock, staged);
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        Err(e) => {
+                            crate::unix_socket::rollback_unix_recv(sock, staged);
+                            return Err(e);
+                        }
                     }
                 }
                 crate::unix_socket::commit_unix_recv(sock, staged);

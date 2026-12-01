@@ -5852,18 +5852,25 @@ impl Process {
     /// outside `exclude_range` into a fresh private `FilesTable`.
     ///
     /// Returns `Ok(Some(old_arc))` so the caller drops `old_arc` outside `Process`
-    /// lock, or `Err((err, rollback_fds))` so any partially cloned descriptors
-    /// also drop strictly outside `Process` lock (preserving R154-3 / R155-3).
+    /// lock, or `Err((err, rollback_fds, extra_drop))` so any partially cloned
+    /// descriptors also drop strictly outside `Process` lock (preserving R154-3 / R155-3).
     pub fn unshare_files_excluding(
         &mut self,
         exclude_range: Option<(i32, i32)>,
-    ) -> Result<Option<Arc<FilesTable>>, (SyscallError, AdmittedVec<(i32, FileDescriptor)>)> {
+    ) -> Result<
+        Option<Arc<FilesTable>>,
+        (
+            SyscallError,
+            AdmittedVec<(i32, FileDescriptor)>,
+            Option<FileDescriptor>,
+        ),
+    > {
         let empty_rollback = || AdmittedVec::new(HeapClass::CoreProcess);
         if self.files.lock().owners <= 1 {
             return Ok(None);
         }
         let new_table = Arc::try_new(FilesTable::new())
-            .map_err(|_| (SyscallError::ENOMEM, empty_rollback()))?;
+            .map_err(|_| (SyscallError::ENOMEM, empty_rollback(), None))?;
         let charge_cgroup = self.cgroup_id;
         let cloned_count: u64;
         {
@@ -5886,18 +5893,18 @@ impl Process {
             let mut cloned_fds: AdmittedVec<(i32, FileDescriptor)> =
                 AdmittedVec::new(HeapClass::CoreProcess);
             if cloned_fds.try_reserve_exact(fd_count).is_err() {
-                return Err((SyscallError::ENOMEM, empty_rollback()));
+                return Err((SyscallError::ENOMEM, empty_rollback(), None));
             }
             let mut clone_failed = false;
+            let mut extra_drop: Option<FileDescriptor> = None;
             for (&fd, desc) in old_state.fd_table.iter() {
                 if !keep_fd(fd) {
                     continue;
                 }
                 match desc.try_clone_box() {
                     Ok(cloned) => {
-                        if let Err((_, failed_entry)) = cloned_fds.try_push((fd, cloned)) {
-                            // Push failed despite reserve: keep ownership out of lock via Vec.
-                            let _ = failed_entry;
+                        if let Err((_, (_, failed_desc))) = cloned_fds.try_push((fd, cloned)) {
+                            extra_drop = Some(failed_desc);
                             clone_failed = true;
                             break;
                         }
@@ -5910,7 +5917,7 @@ impl Process {
             }
             if clone_failed {
                 drop(old_state);
-                return Err((SyscallError::ENOMEM, cloned_fds));
+                return Err((SyscallError::ENOMEM, cloned_fds, extra_drop));
             }
 
             let mut new_state = new_table.lock();
@@ -5923,7 +5930,7 @@ impl Process {
             {
                 drop(new_state);
                 drop(old_state);
-                return Err((SyscallError::ENOMEM, cloned_fds));
+                return Err((SyscallError::ENOMEM, cloned_fds, None));
             }
 
             cloned_count = cloned_fds.len() as u64;
@@ -5932,7 +5939,7 @@ impl Process {
             {
                 drop(new_state);
                 drop(old_state);
-                return Err((SyscallError::EMFILE, cloned_fds));
+                return Err((SyscallError::EMFILE, cloned_fds, None));
             }
 
             let mut bumped_caps: AdmittedVec<cap::CapId> = AdmittedVec::new(HeapClass::CoreProcess);
@@ -5942,7 +5949,7 @@ impl Process {
                 }
                 drop(new_state);
                 drop(old_state);
-                return Err((SyscallError::ENOMEM, cloned_fds));
+                return Err((SyscallError::ENOMEM, cloned_fds, None));
             }
             let mut cap_bump_failed = false;
             for (_, desc) in cloned_fds.iter() {
@@ -5967,7 +5974,7 @@ impl Process {
                 }
                 drop(new_state);
                 drop(old_state);
-                return Err((SyscallError::EMFILE, cloned_fds));
+                return Err((SyscallError::EMFILE, cloned_fds, None));
             }
             while let Some((fd, desc)) = cloned_fds.pop() {
                 let _ = new_state.fd_table.insert_unique_reserved(fd, desc);
