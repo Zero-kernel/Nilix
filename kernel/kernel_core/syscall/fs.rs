@@ -500,6 +500,382 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     }
 }
 
+/// Reconstruct 64-bit signed file offset from Linux x86-64 `(pos_l, pos_h)` pair.
+///
+/// Matches Linux `fs/read_write.c::pos_from_hilo`: on 64-bit architectures,
+/// `pos_l` carries the full 64-bit signed `off_t` and `pos_h` is shifted out.
+#[inline]
+pub(super) const fn preadv_pos_from_hilo(pos_l: u64, _pos_h: u64) -> i64 {
+    pos_l as i64
+}
+
+/// Validate `RWF_*` flags for `preadv2`/`pwritev2`, returning `EOPNOTSUPP` on
+/// any unknown flag bit (matching Linux `kiocb_set_rw_flags`).
+#[inline]
+pub(super) const fn validate_rwf_flags(flags: u32) -> Result<u32, SyscallError> {
+    if flags & !RWF_SUPPORTED != 0 {
+        Err(SyscallError::EOPNOTSUPP)
+    } else {
+        Ok(flags)
+    }
+}
+
+/// Shared implementation for `preadv(295)` and `preadv2(327)`.
+fn sys_preadv_common(
+    fd: i32,
+    iov: *const Iovec,
+    iovcnt: usize,
+    offset: i64,
+    allow_cur_offset: bool,
+    flags: u32,
+) -> SyscallResult {
+    let _rwf_flags = validate_rwf_flags(flags)?;
+    if allow_cur_offset && offset == -1 {
+        return sys_readv(fd, iov, iovcnt);
+    }
+    if offset < 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let iov_array = copy_iovec_array_from_user(iov, iovcnt)?;
+    let total_req = iovec_total_len(&iov_array)?;
+    let target = classify_positioned_fd(fd)?;
+    if total_req == 0 {
+        return Ok(0);
+    }
+
+    // Fast path: <= 4 KiB single stack buffer (zero heap alloc, single inode read).
+    if total_req <= SMALL_IO_STACK_BUF {
+        validate_iovecs_writable(&iov_array, total_req)?;
+        let mut tmp = IoScratchBuffer::try_zeroed(total_req)?;
+        let bytes_read = match target {
+            PositionedFd::Direct(direct) => direct.pread(offset as u64, tmp.as_mut_slice())?,
+            PositionedFd::Fallback => {
+                let pread_fn = get_vfs_pread_callback().ok_or(SyscallError::ENOSYS)?;
+                pread_fn(fd, tmp.as_mut_slice(), offset as u64)?
+            }
+        };
+        let bytes_read = bytes_read.min(total_req);
+        if bytes_read > 0 {
+            copy_slice_to_iovecs(&iov_array, &tmp.as_slice()[..bytes_read])?;
+        }
+        return Ok(bytes_read);
+    }
+
+    // Large multi-segment positioned read: stream in <= 32 KiB chunks without mutating fd offset.
+    const PREADV_CHUNK_BYTES: usize = 32 * 1024;
+    let mut cur_off = offset as u64;
+    let mut total_read: usize = 0;
+    for entry in iov_array.iter() {
+        if entry.iov_len == 0 {
+            continue;
+        }
+        if entry.iov_len > MAX_RW_SIZE {
+            if total_read > 0 {
+                return Ok(total_read);
+            }
+            return Err(SyscallError::E2BIG);
+        }
+        if let Err(e) = validate_user_ptr_mut(entry.iov_base as *mut u8, entry.iov_len) {
+            if total_read > 0 {
+                return Ok(total_read);
+            }
+            return Err(e);
+        }
+        let mut seg_done = 0usize;
+        let mut short_read = false;
+        while seg_done < entry.iov_len {
+            let chunk = (entry.iov_len - seg_done).min(PREADV_CHUNK_BYTES);
+            let mut tmp = match IoScratchBuffer::try_zeroed(chunk) {
+                Ok(t) => t,
+                Err(e) => {
+                    if total_read > 0 {
+                        return Ok(total_read);
+                    }
+                    return Err(e);
+                }
+            };
+            let res = match &target {
+                PositionedFd::Direct(direct) => direct.pread(cur_off, tmp.as_mut_slice()),
+                PositionedFd::Fallback => match get_vfs_pread_callback() {
+                    Some(pread_fn) => pread_fn(fd, tmp.as_mut_slice(), cur_off),
+                    None => Err(SyscallError::ENOSYS),
+                },
+            };
+            match res {
+                Ok(0) => {
+                    short_read = true;
+                    break;
+                }
+                Ok(n) => {
+                    let n = n.min(chunk);
+                    let dst = unsafe { (entry.iov_base as *mut u8).add(seg_done) };
+                    if let Err(e) = copy_to_user(dst, &tmp.as_slice()[..n]) {
+                        if total_read > 0 {
+                            return Ok(total_read);
+                        }
+                        return Err(e);
+                    }
+                    total_read = total_read.checked_add(n).ok_or(SyscallError::EOVERFLOW)?;
+                    cur_off = cur_off
+                        .checked_add(n as u64)
+                        .ok_or(SyscallError::EOVERFLOW)?;
+                    seg_done += n;
+                    if n < chunk {
+                        short_read = true;
+                        break;
+                    }
+                    if total_read >= 65536 {
+                        crate::scheduler_hook::cond_resched();
+                    }
+                }
+                Err(e) => {
+                    if total_read > 0 {
+                        return Ok(total_read);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if short_read {
+            break;
+        }
+    }
+    Ok(total_read)
+}
+
+/// Shared implementation for `pwritev(296)` and `pwritev2(328)`.
+fn sys_pwritev_common(
+    fd: i32,
+    iov: *const Iovec,
+    iovcnt: usize,
+    offset: i64,
+    allow_cur_offset: bool,
+    flags: u32,
+) -> SyscallResult {
+    let rwf_flags = validate_rwf_flags(flags)?;
+    if allow_cur_offset && offset == -1 {
+        let written = sys_writev(fd, iov, iovcnt)?;
+        if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+            if let Ok(cb) = durability_callbacks() {
+                let _ = (cb.fsync)(fd);
+            }
+        }
+        return Ok(written);
+    }
+    if offset < 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let iov_array = copy_iovec_array_from_user(iov, iovcnt)?;
+    let total_req = iovec_total_len(&iov_array)?;
+    let target = classify_positioned_fd(fd)?;
+    if total_req == 0 {
+        return Ok(0);
+    }
+
+    // Fast path: <= 4 KiB single stack buffer (zero heap alloc, single inode write).
+    // Also serves musl's pwrite() wrapper which issues pwritev2(..., RWF_NOAPPEND)
+    // with iovcnt=1, avoiding a 3-syscall ENOSYS -> fcntl -> pwrite64 fallback.
+    if total_req <= SMALL_IO_STACK_BUF {
+        for entry in iov_array.iter() {
+            if entry.iov_len != 0 {
+                validate_user_ptr(entry.iov_base, entry.iov_len)?;
+            }
+        }
+        let mut tmp = IoScratchBuffer::try_zeroed(total_req)?;
+        let mut off = 0usize;
+        for entry in iov_array.iter() {
+            if entry.iov_len == 0 {
+                continue;
+            }
+            let end = off + entry.iov_len;
+            copy_from_user(&mut tmp.as_mut_slice()[off..end], entry.iov_base)?;
+            off = end;
+        }
+        let written = match target {
+            PositionedFd::Direct(direct) => {
+                direct.pwrite_flags(offset as u64, tmp.as_slice(), rwf_flags)?
+            }
+            PositionedFd::Fallback => {
+                if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
+                let n = pwrite_fn(fd, tmp.as_slice(), offset as u64)?;
+                if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+                    if let Ok(cb) = durability_callbacks() {
+                        let _ = (cb.fsync)(fd);
+                    }
+                }
+                n
+            }
+        };
+        return Ok(written.min(total_req));
+    }
+
+    // Large multi-segment positioned write: stream in <= 32 KiB chunks without mutating fd offset.
+    const PWRITEV_CHUNK_BYTES: usize = 32 * 1024;
+    let mut cur_off = offset as u64;
+    let mut total_written: usize = 0;
+    for entry in iov_array.iter() {
+        if entry.iov_len == 0 {
+            continue;
+        }
+        if entry.iov_len > MAX_RW_SIZE {
+            if total_written > 0 {
+                return Ok(total_written);
+            }
+            return Err(SyscallError::E2BIG);
+        }
+        if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
+            if total_written > 0 {
+                return Ok(total_written);
+            }
+            return Err(e);
+        }
+        let mut seg_done = 0usize;
+        let mut short_write = false;
+        while seg_done < entry.iov_len {
+            let chunk = (entry.iov_len - seg_done).min(PWRITEV_CHUNK_BYTES);
+            let src = unsafe { entry.iov_base.add(seg_done) };
+            let mut tmp = match IoScratchBuffer::try_zeroed(chunk) {
+                Ok(t) => t,
+                Err(e) => {
+                    if total_written > 0 {
+                        return Ok(total_written);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Err(e) = copy_from_user(tmp.as_mut_slice(), src) {
+                if total_written > 0 {
+                    return Ok(total_written);
+                }
+                return Err(e);
+            }
+            let res = match &target {
+                PositionedFd::Direct(direct) => {
+                    direct.pwrite_flags(cur_off, tmp.as_slice(), rwf_flags)
+                }
+                PositionedFd::Fallback => {
+                    if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
+                        Err(SyscallError::EOPNOTSUPP)
+                    } else {
+                        match get_vfs_pwrite_callback() {
+                            Some(pwrite_fn) => pwrite_fn(fd, tmp.as_slice(), cur_off),
+                            None => Err(SyscallError::ENOSYS),
+                        }
+                    }
+                }
+            };
+            match res {
+                Ok(w) => {
+                    let w = w.min(chunk);
+                    total_written = total_written
+                        .checked_add(w)
+                        .ok_or(SyscallError::EOVERFLOW)?;
+                    cur_off = cur_off
+                        .checked_add(w as u64)
+                        .ok_or(SyscallError::EOVERFLOW)?;
+                    seg_done += w;
+                    if w < chunk {
+                        short_write = true;
+                        break;
+                    }
+                    if total_written >= 65536 {
+                        crate::scheduler_hook::cond_resched();
+                    }
+                }
+                Err(e) => {
+                    if total_written > 0 {
+                        return Ok(total_written);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if short_write {
+            break;
+        }
+    }
+    Ok(total_written)
+}
+
+/// sys_preadv(295) - vectored positioned read (does not modify fd offset).
+pub(super) fn sys_preadv(
+    fd: i32,
+    iov: *const Iovec,
+    iovcnt: usize,
+    pos_l: u64,
+    pos_h: u64,
+) -> SyscallResult {
+    sys_preadv_common(
+        fd,
+        iov,
+        iovcnt,
+        preadv_pos_from_hilo(pos_l, pos_h),
+        false,
+        0,
+    )
+}
+
+/// sys_pwritev(296) - vectored positioned write (does not modify fd offset).
+pub(super) fn sys_pwritev(
+    fd: i32,
+    iov: *const Iovec,
+    iovcnt: usize,
+    pos_l: u64,
+    pos_h: u64,
+) -> SyscallResult {
+    sys_pwritev_common(
+        fd,
+        iov,
+        iovcnt,
+        preadv_pos_from_hilo(pos_l, pos_h),
+        false,
+        0,
+    )
+}
+
+/// sys_preadv2(327) - vectored positioned read with RWF_* flags (offset == -1 uses/advances fd offset).
+pub(super) fn sys_preadv2(
+    fd: i32,
+    iov: *const Iovec,
+    iovcnt: usize,
+    pos_l: u64,
+    pos_h: u64,
+    flags: u32,
+) -> SyscallResult {
+    sys_preadv_common(
+        fd,
+        iov,
+        iovcnt,
+        preadv_pos_from_hilo(pos_l, pos_h),
+        true,
+        flags,
+    )
+}
+
+/// sys_pwritev2(328) - vectored positioned write with RWF_* flags (offset == -1 uses/advances fd offset).
+pub(super) fn sys_pwritev2(
+    fd: i32,
+    iov: *const Iovec,
+    iovcnt: usize,
+    pos_l: u64,
+    pos_h: u64,
+    flags: u32,
+) -> SyscallResult {
+    sys_pwritev_common(
+        fd,
+        iov,
+        iovcnt,
+        preadv_pos_from_hilo(pos_l, pos_h),
+        true,
+        flags,
+    )
+}
+
 /// sys_read - 从文件描述符读取数据
 ///
 /// # Security (X-2 fix)
@@ -3975,5 +4351,18 @@ mod n2_3_vfs_abi_tests {
             parse_utime_spec(0, 1_000_000_000),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn wave1_preadv2_pwritev2_flags_and_offset_decoding() {
+        assert_eq!(preadv_pos_from_hilo(0, 0), 0);
+        assert_eq!(preadv_pos_from_hilo(4096, 0), 4096);
+        assert_eq!(preadv_pos_from_hilo(u64::MAX, u64::MAX), -1);
+        assert_eq!(preadv_pos_from_hilo((-2i64) as u64, u64::MAX), -2);
+        assert_eq!(validate_rwf_flags(0), Ok(0));
+        assert_eq!(validate_rwf_flags(RWF_NOAPPEND), Ok(RWF_NOAPPEND));
+        assert_eq!(validate_rwf_flags(RWF_SUPPORTED), Ok(RWF_SUPPORTED));
+        assert_eq!(validate_rwf_flags(0x40), Err(SyscallError::EOPNOTSUPP));
+        assert_eq!(validate_rwf_flags(u32::MAX), Err(SyscallError::EOPNOTSUPP));
     }
 }

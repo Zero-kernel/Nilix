@@ -1047,11 +1047,13 @@ impl PreparedFileHandle {
             .status()
             .store(flags.0 & FILE_STATUS_MUTABLE, Ordering::Relaxed);
         let has_pending_context = self.context.is_some();
+        let is_dir = inode.is_dir();
         self.descriptor.finalize(FileHandle {
             inode,
             offset: self.offset,
             flags,
             seekable,
+            is_dir,
             cap_id: core::sync::atomic::AtomicU64::new(0), // U.S2 SLICE-3B: born uninitialized; set at install
             owner,
             has_pending_context: core::sync::atomic::AtomicBool::new(has_pending_context),
@@ -1075,6 +1077,9 @@ pub struct FileHandle {
     flags: OpenFlags,
     /// Whether this handle supports seeking
     pub seekable: bool,
+    /// Cached directory bit captured at open() time so `try_seek_fast` can allow
+    /// Linux-compatible directory `lseek(SEEK_SET/SEEK_CUR)` under `Process.lock()`.
+    is_dir: bool,
     /// U.S2 SLICE-3B: Capability ID for this regular file handle (`0` = unset,
     /// write-once via CAS so dup/fork clones share capability identity).
     pub(crate) cap_id: core::sync::atomic::AtomicU64,
@@ -1107,6 +1112,7 @@ impl Clone for FileHandle {
             offset: self.offset.clone(),
             flags: self.flags,
             seekable: self.seekable,
+            is_dir: self.is_dir,
             cap_id: core::sync::atomic::AtomicU64::new(raw_cap),
             fifo_end: self.fifo_end.clone(),
         }
@@ -1231,6 +1237,7 @@ impl FileHandle {
             offset: self.offset.clone(),
             flags: self.flags,
             seekable: self.seekable,
+            is_dir: self.is_dir,
             cap_id: core::sync::atomic::AtomicU64::new(0),
             fifo_end: self.fifo_end.clone(),
         };
@@ -1332,7 +1339,8 @@ impl FileHandle {
 
     /// Seek to new offset
     pub fn seek(&self, off: i64, whence: crate::types::SeekWhence) -> Result<u64, FsError> {
-        if !self.seekable {
+        let dir_seek = self.is_dir && !self.flags.is_path();
+        if !self.seekable && !dir_seek {
             return Err(FsError::Seek);
         }
 
@@ -1353,6 +1361,10 @@ impl FileHandle {
                 new as u64
             }
             crate::types::SeekWhence::End => {
+                if !self.seekable {
+                    // Linux dcache_dir_lseek rejects SEEK_END on directory fds.
+                    return Err(FsError::Invalid);
+                }
                 let stat = self.inode.stat()?;
                 let size = stat.size as i64;
                 let new = size.checked_add(off).ok_or(FsError::Invalid)?;
@@ -1387,6 +1399,7 @@ struct FileDirectRw {
     offset: SharedFileOffset,
     flags: OpenFlags,
     seekable: bool,
+    is_dir: bool,
 }
 
 impl kernel_core::poll::DirectRwInline for FileDirectRw {
@@ -1488,6 +1501,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     }
 
     fn pread(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+        if self.is_dir {
+            return Err(SyscallError::EISDIR);
+        }
         let status = self.offset.status().load(Ordering::Relaxed);
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
         if !cur_flags.is_readable() {
@@ -1507,6 +1523,21 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     }
 
     fn pwrite(&self, offset: u64, data: &[u8]) -> Result<usize, SyscallError> {
+        self.pwrite_flags(offset, data, 0)
+    }
+
+    fn pwrite_flags(
+        &self,
+        offset: u64,
+        data: &[u8],
+        rwf_flags: u32,
+    ) -> Result<usize, SyscallError> {
+        // Linux RWF_* bitmask values (uapi/linux/fs.h)
+        const RWF_DSYNC: u32 = 0x0000_0002;
+        const RWF_SYNC: u32 = 0x0000_0004;
+        const RWF_APPEND: u32 = 0x0000_0010;
+        const RWF_NOAPPEND: u32 = 0x0000_0020;
+
         let status = self.offset.status().load(Ordering::Relaxed);
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
         if !cur_flags.is_writable() {
@@ -1515,8 +1546,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !self.seekable {
             return Err(SyscallError::ESPIPE);
         }
-        let sync = cur_flags.is_sync();
-        let count = if cur_flags.is_append() {
+        let sync = cur_flags.is_sync() || (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0);
+        // Linux 6.9+ RWF_NOAPPEND overrides O_APPEND for this positioned write.
+        let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
+            && (rwf_flags & RWF_NOAPPEND == 0);
+        let count = if append {
             if sync {
                 self.inode.append_write(data).map(|(c, _)| c)
             } else {
@@ -1547,17 +1581,23 @@ impl FileOps for FileHandle {
                 offset: self.offset.clone(),
                 flags: self.flags,
                 seekable: self.seekable,
+                is_dir: self.is_dir,
             },
         ))
     }
 
     fn try_seek_fast(&self, offset: i64, whence: i32) -> Option<Result<u64, SyscallError>> {
-        // SEEK_END(2) requires `inode.stat()` which must run outside Process lock (R130-2).
-        if whence == 2 {
-            return None;
-        }
-        if !self.seekable {
+        let dir_seek = self.is_dir && !self.flags.is_path();
+        if !self.seekable && !dir_seek {
             return Some(Err(SyscallError::EINVAL));
+        }
+        // SEEK_END(2) on regular files requires `inode.stat()` outside Process lock (R130-2);
+        // on directories Linux rejects SEEK_END with EINVAL.
+        if whence == 2 {
+            if !self.seekable {
+                return Some(Err(SyscallError::EINVAL));
+            }
+            return None;
         }
         let mut cur_guard = self.offset.lock();
         let new_offset = match whence {
@@ -1914,6 +1954,55 @@ mod rf180_37_tests {
         let mut bytes = [0; 3];
         assert_eq!(inode.read_at(0, &mut bytes), Ok(3));
         assert_eq!(&bytes, b"Zbc");
+
+        // RWF_NOAPPEND (0x20) overrides O_APPEND on positioned direct writes;
+        // RWF_APPEND (0x10) forces append even when O_APPEND is cleared.
+        let direct = original.direct_rw_arm().unwrap();
+        duplicate.set_status_flags(OpenFlags::O_APPEND).unwrap();
+        assert_eq!(direct.pwrite_flags(0, b"X", 0x20), Ok(1));
+        assert_eq!(inode.read_at(0, &mut bytes), Ok(3));
+        assert_eq!(&bytes, b"Xbc");
+        original.set_status_flags(0).unwrap();
+        assert_eq!(direct.pwrite_flags(0, b"!", 0x10), Ok(1));
+        let mut bytes4 = [0; 4];
+        assert_eq!(inode.read_at(0, &mut bytes4), Ok(4));
+        assert_eq!(&bytes4, b"Xbc!");
+    }
+
+    #[test]
+    fn dir_handle_supports_seek_set_and_cur_but_rejects_seek_end_and_opath() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = crate::ramfs::RamFs::try_new().unwrap();
+        let dir = fs.root_inode();
+        let dir_fd = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(fs.clone())
+            .finalize(dir.clone(), OpenFlags::new(OpenFlags::O_RDONLY), false);
+        let h = file_handle(&dir_fd);
+
+        // SEEK_SET / SEEK_CUR work on both try_seek_fast and seek()
+        assert_eq!(h.try_seek_fast(4, 0), Some(Ok(4)));
+        assert_eq!(h.try_seek_fast(2, 1), Some(Ok(6)));
+        assert_eq!(h.try_seek_fast(0, 0), Some(Ok(0)));
+        assert_eq!(h.try_seek_fast(-1, 0), Some(Err(SyscallError::EINVAL)));
+        assert_eq!(h.try_seek_fast(0, 2), Some(Err(SyscallError::EINVAL)));
+        assert_eq!(h.seek(3, crate::types::SeekWhence::Set), Ok(3));
+        assert_eq!(h.seek(-1, crate::types::SeekWhence::Cur), Ok(2));
+        assert_eq!(
+            h.seek(0, crate::types::SeekWhence::End),
+            Err(FsError::Invalid)
+        );
+
+        // O_PATH directory rejects lseek
+        let opath_dir = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(fs)
+            .finalize(dir, OpenFlags::new(OpenFlags::O_PATH), false);
+        assert_eq!(
+            file_handle(&opath_dir).try_seek_fast(0, 0),
+            Some(Err(SyscallError::EINVAL))
+        );
     }
 
     #[test]
