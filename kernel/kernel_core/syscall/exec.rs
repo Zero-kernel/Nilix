@@ -335,6 +335,9 @@ pub(super) fn begin_exec_handoff(
             seccomp_state,
             seccomp_generation: proc.seccomp_generation,
             pledge_state: proc.pledge_state.clone(),
+            spec_ctrl_flags: proc
+                .spec_ctrl_flags
+                .load(core::sync::atomic::Ordering::Acquire),
             pid_ns_for_children: proc.pid_ns_for_children.clone(),
             files,
             fs: (!Arc::ptr_eq(&proc.fs, &leader_fs)).then(|| Arc::clone(&proc.fs)),

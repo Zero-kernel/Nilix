@@ -20,9 +20,10 @@
 //!
 //! # IRQ Safety
 //!
-//! All operations are safe to call from IRQ context. The per-CPU design means
-//! there's no lock contention with other CPUs, and atomics don't require
-//! disabling interrupts.
+//! [`increment_counter`] is lock-free and safe to call from any context,
+//! including IRQ handlers. [`reset_counter`] and [`snapshot_counters`] acquire
+//! the cold `RESET_BASELINES` mutex (and `snapshot_counters` allocates the
+//! return `Vec`) and must only be invoked from process context.
 
 extern crate alloc;
 
@@ -321,18 +322,24 @@ pub fn snapshot_counters() -> Result<TraceCounterSnapshot, TraceError> {
     ensure_metrics_read_allowed()?;
 
     let mut total = [0u64; TRACE_COUNTER_COUNT];
-    let mut per_cpu = Vec::new();
-
     let max = cpu_local::max_cpus().min(cpu_local::MAX_CPUS);
-    let baselines = RESET_BASELINES.lock();
-    for (cpu, slot) in PER_CPU_COUNTERS[..max].iter().enumerate() {
-        let raw = slot.snapshot();
-        let mut counts = [0u64; TRACE_COUNTER_COUNT];
-        for idx in 0..TRACE_COUNTER_COUNT {
-            let delta = raw[idx].wrapping_sub(baselines[cpu][idx]);
-            counts[idx] = delta;
-            total[idx] = total[idx].saturating_add(delta);
+    let mut per_cpu = Vec::with_capacity(max);
+
+    // Snapshot raw counts and baselines under `RESET_BASELINES` without
+    // performing heap allocation while holding the lock.
+    let mut cpu_counts = [[0u64; TRACE_COUNTER_COUNT]; cpu_local::MAX_CPUS];
+    {
+        let baselines = RESET_BASELINES.lock();
+        for (cpu, slot) in PER_CPU_COUNTERS[..max].iter().enumerate() {
+            let raw = slot.snapshot();
+            for idx in 0..TRACE_COUNTER_COUNT {
+                let delta = raw[idx].wrapping_sub(baselines[cpu][idx]);
+                cpu_counts[cpu][idx] = delta;
+                total[idx] = total[idx].saturating_add(delta);
+            }
         }
+    }
+    for (cpu, counts) in cpu_counts[..max].iter().copied().enumerate() {
         per_cpu.push(CpuCounterSnapshot { cpu, counts });
     }
 

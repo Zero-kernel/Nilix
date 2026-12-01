@@ -85,14 +85,34 @@ static CACHED_SPEC_CAPS: AtomicU8 = AtomicU8::new(0);
 /// legacy CPUs).
 static CACHED_BASE_SPEC_CTRL: AtomicU64 = AtomicU64::new(0);
 
+/// Bitmask flags returned by [`speculation_ctrl_caps`] for `prctl(PR_GET/SET_SPECULATION_CTRL)`.
+pub const SPEC_CAP_POLICY_ENABLED: u8 = 1 << 0;
+pub const SPEC_CAP_SSBD_SUPPORTED: u8 = 1 << 1;
+pub const SPEC_CAP_SSB_NO: u8 = 1 << 2;
+pub const SPEC_CAP_SSBD_GLOBAL: u8 = 1 << 3;
+pub const SPEC_CAP_STIBP_SUPPORTED: u8 = 1 << 4;
+pub const SPEC_CAP_IBPB_SUPPORTED: u8 = 1 << 5;
+pub const SPEC_CAP_IB_GLOBAL: u8 = 1 << 6;
+
+/// Cache-line-isolated per-CPU `IA32_SPEC_CTRL` shadow (eliminates false sharing
+/// across CPUs when toggling per-task `SSBD`/`STIBP` on seccomp/prctl tasks).
+#[repr(align(64))]
+struct CacheAlignedSpecCtrl(AtomicU64);
+
+impl CacheAlignedSpecCtrl {
+    const fn new(val: u64) -> Self {
+        Self(AtomicU64::new(val))
+    }
+}
+
 /// Per-CPU shadow of the live `IA32_SPEC_CTRL` MSR value.
 ///
 /// Updated strictly under `interrupts::without_interrupts` on the owning CPU so
 /// context switches between tasks with identical mitigation requirements execute
 /// zero `WRMSR IA32_SPEC_CTRL` instructions, while seccomp/pledge/`prctl` tasks
 /// toggle `SPEC_CTRL_SSBD` / `SPEC_CTRL_STIBP` dynamically in hardware.
-static PER_CPU_SPEC_CTRL: [AtomicU64; cpu_local::MAX_CPUS] =
-    [const { AtomicU64::new(0) }; cpu_local::MAX_CPUS];
+static PER_CPU_SPEC_CTRL: [CacheAlignedSpecCtrl; cpu_local::MAX_CPUS] =
+    [const { CacheAlignedSpecCtrl::new(0) }; cpu_local::MAX_CPUS];
 
 /// P0-B / RF178-23 FIX: BSP-published Spectre floor used for AP admission.
 ///
@@ -618,7 +638,7 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
         0
     });
     let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
-    PER_CPU_SPEC_CTRL[cpu].store(base_msr, Ordering::Release);
+    PER_CPU_SPEC_CTRL[cpu].0.store(base_msr, Ordering::Release);
     CACHED_BASE_SPEC_CTRL.store(base_msr, Ordering::Release);
 
     let mut caps = CAP_INITIALIZED;
@@ -735,7 +755,7 @@ pub fn init_cpu() -> bool {
         0
     });
     let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
-    PER_CPU_SPEC_CTRL[cpu].store(ap_msr, Ordering::Release);
+    PER_CPU_SPEC_CTRL[cpu].0.store(ap_msr, Ordering::Release);
 
     // P0-B / RF178-23 FIX: AP admission is relative to the BSP-published floor,
     // not a second absolute RetpolineRequired gate that the BSP itself soft-
@@ -757,10 +777,14 @@ pub fn enable_ibrs() -> Result<(), SpectreError> {
     unsafe {
         let mut msr = Msr::new(IA32_SPEC_CTRL);
         let current = msr.read();
-        msr.write(current | SPEC_CTRL_IBRS);
-        if msr.read() & SPEC_CTRL_IBRS == 0 {
+        let next = current | SPEC_CTRL_IBRS;
+        msr.write(next);
+        let readback = msr.read();
+        if readback & SPEC_CTRL_IBRS == 0 {
             return Err(SpectreError::MsrIo("IBRS enable readback failed"));
         }
+        let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        PER_CPU_SPEC_CTRL[cpu].0.store(readback, Ordering::Release);
     }
 
     Ok(())
@@ -771,7 +795,10 @@ pub fn disable_ibrs() -> Result<(), SpectreError> {
     unsafe {
         let mut msr = Msr::new(IA32_SPEC_CTRL);
         let current = msr.read();
-        msr.write(current & !SPEC_CTRL_IBRS);
+        let next = current & !SPEC_CTRL_IBRS;
+        msr.write(next);
+        let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        PER_CPU_SPEC_CTRL[cpu].0.store(next, Ordering::Release);
     }
     Ok(())
 }
@@ -789,10 +816,14 @@ pub fn enable_stibp() -> Result<(), SpectreError> {
     unsafe {
         let mut msr = Msr::new(IA32_SPEC_CTRL);
         let current = msr.read();
-        msr.write(current | SPEC_CTRL_STIBP);
-        if msr.read() & SPEC_CTRL_STIBP == 0 {
+        let next = current | SPEC_CTRL_STIBP;
+        msr.write(next);
+        let readback = msr.read();
+        if readback & SPEC_CTRL_STIBP == 0 {
             return Err(SpectreError::MsrIo("STIBP enable readback failed"));
         }
+        let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        PER_CPU_SPEC_CTRL[cpu].0.store(readback, Ordering::Release);
     }
 
     Ok(())
@@ -810,10 +841,14 @@ pub fn enable_ssbd() -> Result<(), SpectreError> {
     unsafe {
         let mut msr = Msr::new(IA32_SPEC_CTRL);
         let current = msr.read();
-        msr.write(current | SPEC_CTRL_SSBD);
-        if msr.read() & SPEC_CTRL_SSBD == 0 {
+        let next = current | SPEC_CTRL_SSBD;
+        msr.write(next);
+        let readback = msr.read();
+        if readback & SPEC_CTRL_SSBD == 0 {
             return Err(SpectreError::MsrIo("SSBD enable readback failed"));
         }
+        let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        PER_CPU_SPEC_CTRL[cpu].0.store(readback, Ordering::Release);
     }
 
     Ok(())
@@ -971,20 +1006,57 @@ pub(crate) unsafe fn fill_rsb_if_needed() {
     rsb_fill();
 }
 
-/// Return hardware speculation-control capabilities `(ssbd_supported, ssb_no, stibp_supported)`
-/// for `prctl(PR_GET_SPECULATION_CTRL)`. Uses the boot-cached summary once initialized.
-pub fn speculation_ctrl_caps() -> (bool, bool, bool) {
+/// Return a `SPEC_CAP_*` bitmask describing active boot policy, hardware
+/// capabilities (`SSBD`, `SSB_NO`, `STIBP`, `IBPB`), and whether boot policy
+/// already forced global `SSBD` or indirect-branch mitigations on.
+///
+/// Used by `prctl(PR_GET_SPECULATION_CTRL / PR_SET_SPECULATION_CTRL)` so
+/// userspace queries and mutations accurately match Linux `bugs.c` semantics.
+pub fn speculation_ctrl_caps() -> u8 {
+    let mut out = if policy_enabled() {
+        SPEC_CAP_POLICY_ENABLED
+    } else {
+        0
+    };
     let caps = CACHED_SPEC_CAPS.load(Ordering::Acquire);
     if (caps & CAP_INITIALIZED) != 0 {
-        (
-            (caps & CAP_SSBD_SUPPORTED) != 0,
-            (caps & CAP_SSB_NO) != 0,
-            (caps & CAP_STIBP_SUPPORTED) != 0,
-        )
+        let base_msr = CACHED_BASE_SPEC_CTRL.load(Ordering::Acquire);
+        if (caps & CAP_SSBD_SUPPORTED) != 0 {
+            out |= SPEC_CAP_SSBD_SUPPORTED;
+        }
+        if (caps & CAP_SSB_NO) != 0 {
+            out |= SPEC_CAP_SSB_NO;
+        }
+        if (base_msr & SPEC_CTRL_SSBD) != 0 {
+            out |= SPEC_CAP_SSBD_GLOBAL;
+        }
+        if (caps & CAP_STIBP_SUPPORTED) != 0 {
+            out |= SPEC_CAP_STIBP_SUPPORTED;
+        }
+        if (caps & CAP_IBPB_SUPPORTED) != 0 {
+            out |= SPEC_CAP_IBPB_SUPPORTED;
+        }
+        if (base_msr & SPEC_CTRL_STIBP) != 0
+            || ((caps & CAP_IBPB_SUPPORTED) != 0 && (caps & CAP_EIBRS_ACTIVE) == 0)
+        {
+            out |= SPEC_CAP_IB_GLOBAL;
+        }
     } else {
         let st = detect();
-        (st.ssbd_supported, cpu_has_ssb_no(), st.stibp_supported)
+        if st.ssbd_supported {
+            out |= SPEC_CAP_SSBD_SUPPORTED;
+        }
+        if cpu_has_ssb_no() {
+            out |= SPEC_CAP_SSB_NO;
+        }
+        if st.stibp_supported {
+            out |= SPEC_CAP_STIBP_SUPPORTED;
+        }
+        if st.ibpb_supported {
+            out |= SPEC_CAP_IBPB_SUPPORTED;
+        }
     }
+    out
 }
 
 /// Synchronize the current CPU's `IA32_SPEC_CTRL` MSR for a task's per-task
@@ -1011,13 +1083,13 @@ pub fn sync_current_task_spec_ctrl(task_ssbd: bool, task_stibp: bool) {
     );
     let update = || {
         let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
-        if PER_CPU_SPEC_CTRL[cpu].load(Ordering::Relaxed) != desired {
+        if PER_CPU_SPEC_CTRL[cpu].0.load(Ordering::Relaxed) != desired {
             #[cfg(target_os = "none")]
             unsafe {
                 let mut msr = Msr::new(IA32_SPEC_CTRL);
                 msr.write(desired);
             }
-            PER_CPU_SPEC_CTRL[cpu].store(desired, Ordering::Release);
+            PER_CPU_SPEC_CTRL[cpu].0.store(desired, Ordering::Release);
         }
     };
     #[cfg(target_os = "none")]

@@ -667,13 +667,24 @@ pub(super) fn sys_prctl(
                     .load(core::sync::atomic::Ordering::Acquire)
             })
             .ok_or(SyscallError::ESRCH)?;
-            let (ssbd_supported, ssb_no, _stibp_supported) = crate::process::query_spec_ctrl_caps();
+            let caps = crate::process::query_spec_ctrl_caps();
+            let policy_on = (caps & crate::process::SPEC_CAP_POLICY_ENABLED) != 0;
+            let ssbd_supported = (caps & crate::process::SPEC_CAP_SSBD_SUPPORTED) != 0;
+            let ssb_no = (caps & crate::process::SPEC_CAP_SSB_NO) != 0;
+            let ssbd_global = (caps & crate::process::SPEC_CAP_SSBD_GLOBAL) != 0;
+            let stibp_supported = (caps & crate::process::SPEC_CAP_STIBP_SUPPORTED) != 0;
+            let ibpb_supported = (caps & crate::process::SPEC_CAP_IBPB_SUPPORTED) != 0;
+            let ib_global = (caps & crate::process::SPEC_CAP_IB_GLOBAL) != 0;
             match arg2 {
                 PR_SPEC_STORE_BYPASS => {
                     if ssb_no {
                         Ok(PR_SPEC_NOT_AFFECTED)
-                    } else if !ssbd_supported {
+                    } else if !policy_on || !ssbd_supported {
+                        // Vulnerable without active hardware/policy SSBD control.
                         Ok(PR_SPEC_ENABLE)
+                    } else if ssbd_global {
+                        // Globally forced on by boot policy; not controllable per-task.
+                        Ok(PR_SPEC_DISABLE)
                     } else {
                         let state = if (flags & crate::process::SPEC_FLAG_SSBD_FORCE) != 0 {
                             PR_SPEC_FORCE_DISABLE
@@ -686,14 +697,22 @@ pub(super) fn sys_prctl(
                     }
                 }
                 PR_SPEC_INDIRECT_BRANCH => {
-                    let state = if (flags & crate::process::SPEC_FLAG_IB_FORCE) != 0 {
-                        PR_SPEC_FORCE_DISABLE
-                    } else if (flags & crate::process::SPEC_FLAG_IB) != 0 {
-                        PR_SPEC_DISABLE
+                    if !policy_on || (!ibpb_supported && !stibp_supported) {
+                        // No active hardware/policy indirect-branch control.
+                        Ok(PR_SPEC_ENABLE)
+                    } else if ib_global {
+                        // Globally forced on by legacy boot policy; not controllable per-task.
+                        Ok(PR_SPEC_DISABLE)
                     } else {
-                        PR_SPEC_ENABLE
-                    };
-                    Ok(PR_SPEC_PRCTL | state)
+                        let state = if (flags & crate::process::SPEC_FLAG_IB_FORCE) != 0 {
+                            PR_SPEC_FORCE_DISABLE
+                        } else if (flags & crate::process::SPEC_FLAG_IB) != 0 {
+                            PR_SPEC_DISABLE
+                        } else {
+                            PR_SPEC_ENABLE
+                        };
+                        Ok(PR_SPEC_PRCTL | state)
+                    }
                 }
                 _ => Err(SyscallError::ENODEV),
             }
@@ -703,8 +722,14 @@ pub(super) fn sys_prctl(
                 return Err(SyscallError::EINVAL);
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let (_ssbd_supported, ssb_no, _stibp_supported) =
-                crate::process::query_spec_ctrl_caps();
+            let caps = crate::process::query_spec_ctrl_caps();
+            let policy_on = (caps & crate::process::SPEC_CAP_POLICY_ENABLED) != 0;
+            let ssbd_supported = (caps & crate::process::SPEC_CAP_SSBD_SUPPORTED) != 0;
+            let ssb_no = (caps & crate::process::SPEC_CAP_SSB_NO) != 0;
+            let ssbd_global = (caps & crate::process::SPEC_CAP_SSBD_GLOBAL) != 0;
+            let stibp_supported = (caps & crate::process::SPEC_CAP_STIBP_SUPPORTED) != 0;
+            let ibpb_supported = (caps & crate::process::SPEC_CAP_IBPB_SUPPORTED) != 0;
+            let ib_global = (caps & crate::process::SPEC_CAP_IB_GLOBAL) != 0;
             let val = arg3 as usize;
             let new_flags = crate::process::with_process_ref(pid, |proc_arc| {
                 let proc = proc_arc.lock();
@@ -713,8 +738,8 @@ pub(super) fn sys_prctl(
                     .load(core::sync::atomic::Ordering::Acquire);
                 match arg2 {
                     PR_SPEC_STORE_BYPASS => {
-                        if ssb_no {
-                            return Ok(f);
+                        if ssb_no || !policy_on || !ssbd_supported || ssbd_global {
+                            return Err(SyscallError::ENXIO);
                         }
                         match val {
                             PR_SPEC_ENABLE => {
@@ -733,21 +758,27 @@ pub(super) fn sys_prctl(
                             _ => return Err(SyscallError::ERANGE),
                         }
                     }
-                    PR_SPEC_INDIRECT_BRANCH => match val {
-                        PR_SPEC_ENABLE => {
-                            if (f & crate::process::SPEC_FLAG_IB_FORCE) != 0 {
-                                return Err(SyscallError::EPERM);
+                    PR_SPEC_INDIRECT_BRANCH => {
+                        if !policy_on || (!ibpb_supported && !stibp_supported) || ib_global {
+                            return Err(SyscallError::ENXIO);
+                        }
+                        match val {
+                            PR_SPEC_ENABLE => {
+                                if (f & crate::process::SPEC_FLAG_IB_FORCE) != 0 {
+                                    return Err(SyscallError::EPERM);
+                                }
+                                f &= !crate::process::SPEC_FLAG_IB;
                             }
-                            f &= !crate::process::SPEC_FLAG_IB;
+                            PR_SPEC_DISABLE => {
+                                f |= crate::process::SPEC_FLAG_IB;
+                            }
+                            PR_SPEC_FORCE_DISABLE => {
+                                f |= crate::process::SPEC_FLAG_IB
+                                    | crate::process::SPEC_FLAG_IB_FORCE;
+                            }
+                            _ => return Err(SyscallError::ERANGE),
                         }
-                        PR_SPEC_DISABLE => {
-                            f |= crate::process::SPEC_FLAG_IB;
-                        }
-                        PR_SPEC_FORCE_DISABLE => {
-                            f |= crate::process::SPEC_FLAG_IB | crate::process::SPEC_FLAG_IB_FORCE;
-                        }
-                        _ => return Err(SyscallError::ERANGE),
-                    },
+                    }
                     _ => return Err(SyscallError::ENODEV),
                 }
                 proc.spec_ctrl_flags

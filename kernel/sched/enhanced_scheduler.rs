@@ -3796,8 +3796,8 @@ impl Scheduler {
         let cross_domain = if !addr_space_changed {
             false
         } else if let Some(old_ref) = old.as_ref() {
-            match (old_ref.try_effective_ids(), next.try_effective_ids()) {
-                (Some(old_ids), Some(next_ids)) => old_ids != next_ids,
+            match (old_ref.try_security_domain(), next.try_security_domain()) {
+                (Some(old_dom), Some(next_dom)) => old_dom != next_dom,
                 _ => true,
             }
         } else {
