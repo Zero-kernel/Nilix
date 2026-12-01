@@ -135,7 +135,7 @@ run_standalone_rust_suite() {
     echo "OK: ${name} matched its ${expected_passed}-test fail-closed oracle."
 }
 
-run_suite audit 23 0 \
+run_suite audit 25 0 \
     --manifest-path kernel/audit/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --lib --locked
@@ -280,13 +280,13 @@ run_suite iommu 67 0 \
     --features mm/host_harness \
     --lib --locked
 
-run_suite mitigation-status 4 17 \
+run_suite mitigation-status 5 17 \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- spectre::status_tests
 
-run_suite security-wxorx 6 15 \
+run_suite security-wxorx 6 16 \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \

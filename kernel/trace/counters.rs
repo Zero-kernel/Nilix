@@ -5,25 +5,31 @@
 //!
 //! # Design
 //!
-//! - **Lock-free increments**: Each CPU has its own counter array accessed via
-//!   `CpuLocal`. Increments are single atomic fetch-add operations with
-//!   `Relaxed` ordering (no inter-CPU synchronization needed for incrementing).
+//! - **Lock-free increments**: Each CPU owns a cache-line-aligned static `.bss`
+//!   counter array (`PER_CPU_COUNTERS[cpu]`) that is strictly monotonic and never
+//!   written by remote CPUs. On bare-metal x86-64 (non-preemptive Ring-0), each
+//!   increment is a single non-`LOCK` `add qword ptr [ptr], delta`, atomic with
+//!   respect to local IRQs and visible to remote `Acquire` readers under x86 TSO.
+//!   Hosted builds use `AtomicU64::fetch_add(delta, Ordering::Relaxed)`.
 //!
-//! - **Aggregated snapshots**: The [`snapshot_counters`] function iterates all
-//!   CPU slots and sums the values. This is slower but provides a consistent
-//!   global view. Snapshots are guarded by the read guard from the parent module.
+//! - **Race-free resets & aggregated snapshots**: [`reset_counter`] records
+//!   per-CPU snapshot baselines in `RESET_BASELINES` without ever mutating
+//!   `PER_CPU_COUNTERS`, eliminating cross-CPU lost-reset / count-resurrection
+//!   races. [`snapshot_counters`] sums `raw.wrapping_sub(baseline)` across all
+//!   CPUs and is guarded by the read guard from the parent module.
 //!
 //! # IRQ Safety
 //!
-//! All operations are safe to call from IRQ context. The per-CPU design means
-//! there's no lock contention with other CPUs, and atomics don't require
-//! disabling interrupts.
+//! [`increment_counter`] is lock-free and safe to call from any context,
+//! including IRQ handlers. [`reset_counter`] and [`snapshot_counters`] acquire
+//! the cold `RESET_BASELINES` mutex (and `snapshot_counters` allocates the
+//! return `Vec`) and must only be invoked from process context.
 
 extern crate alloc;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use cpu_local::CpuLocal;
+use spin::Mutex;
 
 use crate::{ensure_metrics_read_allowed, TraceError};
 
@@ -106,16 +112,18 @@ pub fn counter_name(counter: TraceCounter) -> &'static str {
 // Per-CPU Counter Storage
 // ============================================================================
 
-/// Per-CPU counter array. Each CPU has its own instance.
+/// Per-CPU counter array. Each CPU has its own cache-line-aligned static `.bss`
+/// slot so hot-path increments avoid `Once` / heap indirection and false sharing.
+#[repr(align(64))]
 struct PerCpuCounters {
     counts: [AtomicU64; TRACE_COUNTER_COUNT],
 }
 
 impl PerCpuCounters {
-    /// Create a zeroed counter array.
-    fn new() -> Self {
+    /// Create a zeroed counter array at compile time.
+    const fn new() -> Self {
         Self {
-            counts: core::array::from_fn(|_| AtomicU64::new(0)),
+            counts: [const { AtomicU64::new(0) }; TRACE_COUNTER_COUNT],
         }
     }
 
@@ -127,19 +135,41 @@ impl PerCpuCounters {
     /// are ever needed, use fetch_update with saturating_add at cost of CAS loop.
     #[inline]
     fn add(&self, counter: TraceCounter, delta: u64) {
-        self.counts[counter as usize].fetch_add(delta, Ordering::Relaxed);
-    }
-
-    /// Reset a single counter to zero.
-    fn reset_single(&self, counter: TraceCounter) {
-        self.counts[counter as usize].store(0, Ordering::Relaxed);
-    }
-
-    /// Reset all counters to zero.
-    fn reset_all(&self) {
-        for c in &self.counts {
-            c.store(0, Ordering::Relaxed);
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        {
+            // SAFETY:
+            // 1. Zero-OS Ring-0 execution is non-preemptive (timer/IRQ reschedule
+            //    is gated strictly on `returning_to_user` in `arch/interrupts.rs`),
+            //    so a kernel caller cannot migrate CPUs between `current_cpu_id()`
+            //    and this instruction.
+            // 2. `PER_CPU_COUNTERS[cpu]` is strictly single-writer per CPU (even
+            //    `reset_counter()` never mutates `PER_CPU_COUNTERS`, recording
+            //    baselines in `RESET_BASELINES` instead).
+            // 3. On x86-64, a single non-LOCK `add qword ptr [ptr], delta` is
+            //    architecturally atomic with respect to local interrupts on the
+            //    same CPU and visible in-order to remote `Acquire` snapshots
+            //    under x86 TSO, avoiding ~25 ns `LOCK XADD` twice per syscall.
+            // 4. `add` modifies EFLAGS, so `preserves_flags` MUST NOT be set.
+            let ptr = self.counts[counter as usize].as_ptr();
+            unsafe {
+                core::arch::asm!(
+                    "add qword ptr [{ptr}], {delta}",
+                    ptr = in(reg) ptr,
+                    delta = in(reg) delta,
+                    options(nostack),
+                );
+            }
         }
+        #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+        {
+            self.counts[counter as usize].fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    /// Load a single counter with Acquire ordering for cross-CPU visibility.
+    #[inline]
+    fn load_single(&self, counter: TraceCounter) -> u64 {
+        self.counts[counter as usize].load(Ordering::Acquire)
     }
 
     /// Snapshot all counters with Acquire ordering for cross-CPU visibility.
@@ -156,17 +186,23 @@ impl PerCpuCounters {
 unsafe impl Send for PerCpuCounters {}
 unsafe impl Sync for PerCpuCounters {}
 
-/// Global per-CPU counter storage.
-static PER_CPU_COUNTERS: CpuLocal<PerCpuCounters> = CpuLocal::new(PerCpuCounters::new);
+/// Global per-CPU counter storage in static `.bss` (zero `Once`/heap indirection,
+/// strictly monotonic and single-writer per CPU).
+static PER_CPU_COUNTERS: [PerCpuCounters; cpu_local::MAX_CPUS] =
+    [const { PerCpuCounters::new() }; cpu_local::MAX_CPUS];
 
-/// M4-1 (force-init): pre-allocate the `PER_CPU_COUNTERS` per-CPU slab before IRQs are
-/// enabled. `increment_counter()` runs in the raw timer ISR (arch/interrupts.rs) BEFORE
-/// `on_scheduler_tick`; without this the first AP timer IRQ would lazily heap-allocate
-/// the CpuLocal slab in IRQ and deadlock on the heap lock (the R151-5 class). Call on the
-/// BSP before `start_aps()`; the single global `Once` covers every CPU.
-pub fn force_init_per_cpu_counters() {
-    PER_CPU_COUNTERS.force_init();
-}
+/// Per-CPU counter reset baselines maintained exclusively by cold administrative
+/// `reset_counter()` and `snapshot_counters()` calls. Never touched on hot paths,
+/// ensuring remote resets never write into `PER_CPU_COUNTERS` and cannot race
+/// with non-LOCK local increments.
+static RESET_BASELINES: Mutex<[[u64; TRACE_COUNTER_COUNT]; cpu_local::MAX_CPUS]> =
+    Mutex::new([[0u64; TRACE_COUNTER_COUNT]; cpu_local::MAX_CPUS]);
+
+/// M4-1 (force-init): retained as a no-op hook for BSP init compatibility.
+/// `PER_CPU_COUNTERS` now lives in static `.bss`, so IRQ-context counter
+/// increments can never trigger lazy heap allocation.
+#[inline]
+pub fn force_init_per_cpu_counters() {}
 
 // ============================================================================
 // Public API
@@ -174,8 +210,8 @@ pub fn force_init_per_cpu_counters() {
 
 /// Increment a kernel counter on the current CPU.
 ///
-/// This is the hot-path entry point. It's a single atomic fetch-add with
-/// no lock contention, safe to call from any context including IRQ handlers.
+/// This is the hot-path entry point: direct per-CPU `.bss` slot lookup with
+/// zero lock contention and safe to call from any context including IRQ handlers.
 ///
 /// # Arguments
 ///
@@ -190,28 +226,32 @@ pub fn force_init_per_cpu_counters() {
 /// ```
 #[inline]
 pub fn increment_counter(counter: TraceCounter, delta: u64) {
-    PER_CPU_COUNTERS.with(|slot| slot.add(counter, delta));
+    let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+    PER_CPU_COUNTERS[cpu].add(counter, delta);
 }
 
 /// Reset a specific counter across all CPUs, or reset all counters.
 ///
-/// This is NOT lock-free (iterates CPUs) and should only be used for
-/// administrative purposes, not in hot paths.
+/// Records current per-CPU raw counts as new baselines without mutating
+/// `PER_CPU_COUNTERS`, preventing cross-CPU lost-reset races with local
+/// non-`LOCK` increments. Not intended for hot paths.
 ///
 /// # Arguments
 ///
 /// * `counter` - Specific counter to reset, or `None` to reset all
 pub fn reset_counter(counter: Option<TraceCounter>) {
-    let max = cpu_local::max_cpus();
+    let max = cpu_local::max_cpus().min(cpu_local::MAX_CPUS);
+    let mut baselines = RESET_BASELINES.lock();
     match counter {
         Some(c) => {
-            for cpu in 0..max {
-                let _ = PER_CPU_COUNTERS.with_cpu(cpu, |slot| slot.reset_single(c));
+            let idx = c as usize;
+            for (cpu, slot) in PER_CPU_COUNTERS[..max].iter().enumerate() {
+                baselines[cpu][idx] = slot.load_single(c);
             }
         }
         None => {
-            for cpu in 0..max {
-                let _ = PER_CPU_COUNTERS.with_cpu(cpu, |slot| slot.reset_all());
+            for (cpu, slot) in PER_CPU_COUNTERS[..max].iter().enumerate() {
+                baselines[cpu] = slot.snapshot();
             }
         }
     }
@@ -282,16 +322,25 @@ pub fn snapshot_counters() -> Result<TraceCounterSnapshot, TraceError> {
     ensure_metrics_read_allowed()?;
 
     let mut total = [0u64; TRACE_COUNTER_COUNT];
-    let mut per_cpu = Vec::new();
+    let max = cpu_local::max_cpus().min(cpu_local::MAX_CPUS);
+    let mut per_cpu = Vec::with_capacity(max);
 
-    let max = cpu_local::max_cpus();
-    for cpu in 0..max {
-        if let Some(counts) = PER_CPU_COUNTERS.with_cpu(cpu, |slot| slot.snapshot()) {
-            for (idx, val) in counts.iter().enumerate() {
-                total[idx] = total[idx].saturating_add(*val);
+    // Snapshot raw counts and baselines under `RESET_BASELINES` without
+    // performing heap allocation while holding the lock.
+    let mut cpu_counts = [[0u64; TRACE_COUNTER_COUNT]; cpu_local::MAX_CPUS];
+    {
+        let baselines = RESET_BASELINES.lock();
+        for (cpu, slot) in PER_CPU_COUNTERS[..max].iter().enumerate() {
+            let raw = slot.snapshot();
+            for idx in 0..TRACE_COUNTER_COUNT {
+                let delta = raw[idx].wrapping_sub(baselines[cpu][idx]);
+                cpu_counts[cpu][idx] = delta;
+                total[idx] = total[idx].saturating_add(delta);
             }
-            per_cpu.push(CpuCounterSnapshot { cpu, counts });
         }
+    }
+    for (cpu, counts) in cpu_counts[..max].iter().copied().enumerate() {
+        per_cpu.push(CpuCounterSnapshot { cpu, counts });
     }
 
     Ok(TraceCounterSnapshot { total, per_cpu })

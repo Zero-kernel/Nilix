@@ -1070,8 +1070,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     }
 
     klog_always!("[6/8] Initializing scheduler...");
+    kernel_core::process::register_spec_ctrl_hooks(
+        security::spectre::sync_current_task_spec_ctrl,
+        security::spectre::speculation_ctrl_caps,
+    );
     sched::enhanced_scheduler::register_security_switch_hook(
-        security::spectre::context_switch_barrier,
+        security::spectre::context_switch_barrier_ex,
     );
     sched::enhanced_scheduler::init(); // 注册定时器和重调度回调
     klog_always!("      ✓ Enhanced scheduler initialized");

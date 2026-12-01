@@ -1199,6 +1199,10 @@ fn fork_prepare_child_state(
         .try_clone()
         .map_err(|_| ForkError::MemoryAllocationFailed)?;
     child.pledge_state = parent.pledge_state.clone();
+    child.spec_ctrl_flags.store(
+        parent.spec_ctrl_flags.load(Ordering::Acquire),
+        Ordering::Release,
+    );
     child.sync_seccomp_or_pledge_flag();
 
     // Finish every infallible PCB field before scheduler admission. The
