@@ -3723,6 +3723,768 @@ pub(super) fn sys_ftruncate(fd: i32, length: i64) -> SyscallResult {
     Ok(0)
 }
 
+/// BSD `flock(2)` (syscall 73) — advisory open-file-description locking.
+pub(super) fn sys_flock(fd: i32, operation: i32) -> SyscallResult {
+    let flock_fn = get_vfs_flock_callback().ok_or(SyscallError::ENOSYS)?;
+    flock_fn(fd, operation)?;
+    Ok(0)
+}
+
+/// Linux `fallocate(2)` (syscall 285) — file space preallocation / hole punching / zero range.
+pub(super) fn sys_fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> SyscallResult {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    if offset < 0 || len <= 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let fallocate_fn = get_vfs_fallocate_callback().ok_or(SyscallError::ENOSYS)?;
+    fallocate_fn(fd, mode, offset as u64, len as u64)?;
+    Ok(0)
+}
+
+/// Linux `close_range(2)` flags (`uapi/linux/close_range.h`).
+const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+
+#[inline]
+pub(super) fn validate_close_range_args(
+    first: u32,
+    last: u32,
+    flags: u32,
+) -> Result<Option<(i32, i32)>, SyscallError> {
+    if (flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC)) != 0 || first > last {
+        return Err(SyscallError::EINVAL);
+    }
+    if first > i32::MAX as u32 {
+        return Ok(None);
+    }
+    Ok(Some((first as i32, last.min(i32::MAX as u32) as i32)))
+}
+
+/// Linux `close_range(2)` (syscall 436) — bulk close / CLOEXEC / unshare over `[first, last]`.
+pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> SyscallResult {
+    let Some((lo, hi)) = validate_close_range_args(first, last, flags)? else {
+        return Ok(0);
+    };
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let cloexec_only = (flags & CLOSE_RANGE_CLOEXEC) != 0;
+
+    if (flags & CLOSE_RANGE_UNSHARE) != 0 {
+        let exclude = (!cloexec_only).then_some((lo, hi));
+        let old_files = {
+            let mut proc = proc_arc.lock();
+            proc.unshare_files_excluding(exclude)?
+        };
+        if let Some(old_arc) = old_files {
+            drop(old_arc);
+            if !cloexec_only {
+                // FDs in `[lo, hi]` were already excluded from the unshared table.
+                return Ok(0);
+            }
+        }
+    }
+
+    if cloexec_only {
+        let mut proc = proc_arc.lock();
+        proc.set_fd_cloexec_range(lo, hi)?;
+        return Ok(0);
+    }
+
+    let epoll_active = crate::epoll::has_active_instances();
+    loop {
+        let mut batch: [Option<(
+            crate::process::FileDescriptor,
+            Option<(crate::wait_key::WaitKey, bool)>,
+        )>; 32] = [const { None }; 32];
+        let (count, tgid) = {
+            let mut proc = proc_arc.lock();
+            let tgid = proc.tgid;
+            let count = proc.take_fds_in_range_batch(lo, hi, &mut batch, epoll_active);
+            (count, tgid)
+        };
+        if count == 0 {
+            break;
+        }
+        for slot in batch.iter_mut().take(count) {
+            if let Some((desc, detach)) = slot.take() {
+                if let Some((wk, write_end)) = detach {
+                    crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
+                }
+                drop(desc);
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// Linux `splice(2)` / `tee(2)` / `vmsplice(2)` flags (`uapi/linux/fcntl.h`).
+const SPLICE_F_NONBLOCK: u32 = 0x02;
+const SPLICE_F_ALL: u32 = 0x0F;
+const MAX_KERNEL_TRANSFER: usize = 0x7fff_f000;
+const O_APPEND_FLAG: u32 = 0o2000;
+const S_IFMT_MASK: u32 = 0o170000;
+const S_IFREG_MODE: u32 = 0o100000;
+const S_IFDIR_MODE: u32 = 0o040000;
+
+#[inline]
+pub(super) fn ranges_overlap(off1: u64, off2: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end1 = off1.saturating_add(len);
+    let end2 = off2.saturating_add(len);
+    off1 < end2 && off2 < end1
+}
+
+#[inline]
+pub(super) fn validate_splice_flags(flags: u32) -> Result<bool, SyscallError> {
+    if (flags & !SPLICE_F_ALL) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok((flags & SPLICE_F_NONBLOCK) != 0)
+}
+
+fn read_user_opt_offset(ptr: *mut i64) -> Result<Option<u64>, SyscallError> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    validate_user_ptr_mut(ptr as *mut u8, 8)?;
+    let mut raw = [0u8; 8];
+    crate::usercopy::copy_from_user_safe(&mut raw, ptr as *const u8)
+        .map_err(|_| SyscallError::EFAULT)?;
+    let val = i64::from_ne_bytes(raw);
+    if val < 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(Some(val as u64))
+}
+
+fn write_user_offset(ptr: *mut i64, off: u64) -> Result<(), SyscallError> {
+    if off > i64::MAX as u64 {
+        return Err(SyscallError::EOVERFLOW);
+    }
+    let bytes = (off as i64).to_ne_bytes();
+    crate::usercopy::copy_to_user_safe(ptr as *mut u8, &bytes).map_err(|_| SyscallError::EFAULT)
+}
+
+fn clone_fd_pair(
+    fd_in: i32,
+    fd_out: i32,
+) -> Result<
+    (
+        crate::process::FileDescriptor,
+        crate::process::FileDescriptor,
+    ),
+    SyscallError,
+> {
+    if fd_in < 0 || fd_out < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    crate::process::with_process_ref(pid, |proc_arc| {
+        let proc = proc_arc.lock();
+        let in_desc = proc
+            .get_fd(fd_in)
+            .ok_or(SyscallError::EBADF)?
+            .try_clone_box()
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let out_desc = proc
+            .get_fd(fd_out)
+            .ok_or(SyscallError::EBADF)?
+            .try_clone_box()
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok((in_desc, out_desc))
+    })
+    .ok_or(SyscallError::ESRCH)?
+}
+
+#[inline]
+fn check_fd_access(
+    status_flags: u32,
+    want_read: bool,
+    want_write: bool,
+) -> Result<(), SyscallError> {
+    let acc = status_flags & 0o3;
+    if want_read && acc == 1 {
+        return Err(SyscallError::EBADF);
+    }
+    if want_write && acc == 0 {
+        return Err(SyscallError::EBADF);
+    }
+    Ok(())
+}
+
+#[inline]
+fn deliver_sigpipe_if_epipe(err: SyscallError) {
+    if matches!(err, SyscallError::EPIPE) {
+        if let Some(pid) = current_pid() {
+            let _ = crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+        }
+    }
+}
+
+/// Linux `sendfile(2)` (syscall 40) — in-kernel zero-heap copy from regular file to fd/socket/pipe.
+pub(super) fn sys_sendfile(
+    out_fd: i32,
+    in_fd: i32,
+    offset_ptr: *mut i64,
+    count: usize,
+) -> SyscallResult {
+    let mut user_off = read_user_opt_offset(offset_ptr)?;
+    let (in_desc, out_desc) = clone_fd_pair(in_fd, out_fd)?;
+
+    let in_flags = in_desc.status_flags()?;
+    let out_flags = out_desc.status_flags()?;
+    check_fd_access(in_flags, true, false)?;
+    check_fd_access(out_flags, false, true)?;
+    if (out_flags & O_APPEND_FLAG) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if in_desc.pipe_id().is_some() {
+        return Err(SyscallError::EINVAL);
+    }
+    let in_stat = in_desc.stat().map_err(|_| SyscallError::EINVAL)?;
+    if (in_stat.mode & S_IFMT_MASK) != S_IFREG_MODE {
+        return Err(SyscallError::EINVAL);
+    }
+    drop(in_desc);
+    drop(out_desc);
+
+    let mut remaining = count.min(MAX_KERNEL_TRANSFER);
+    if remaining == 0 {
+        return Ok(0);
+    }
+
+    let pread_fn = get_vfs_pread_callback().ok_or(SyscallError::ENOSYS)?;
+    let read_fn = get_fd_read_callback().ok_or(SyscallError::ENOSYS)?;
+    let write_fn = get_fd_write_callback().ok_or(SyscallError::ENOSYS)?;
+
+    let mut buf = [0u8; 4096];
+    let mut total: usize = 0;
+    let mut since_yield: usize = 0;
+    while remaining > 0 {
+        if let Some(pid) = current_pid() {
+            if crate::process::wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
+            {
+                if total > 0 {
+                    break;
+                }
+                return Err(SyscallError::EINTR);
+            }
+        }
+        let chunk = remaining.min(buf.len());
+        let read_res = match user_off {
+            Some(off) => pread_fn(in_fd, &mut buf[..chunk], off),
+            None => read_fn(in_fd, &mut buf[..chunk], &mut |_| Ok(()), None),
+        };
+        let n = match read_res {
+            Ok(0) => break,
+            Ok(n) => n.min(chunk),
+            Err(e) => {
+                if total > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        };
+
+        let mut written_chunk = 0usize;
+        let mut write_err: Option<SyscallError> = None;
+        while written_chunk < n {
+            let slice = &buf[written_chunk..n];
+            let w_res = match try_write_kernel_slice_special_fd(out_fd, slice, total > 0) {
+                Ok(Some(w)) => Ok(w),
+                Ok(None) => write_fn(out_fd, slice, None).inspect_err(|&e| {
+                    deliver_sigpipe_if_epipe(e);
+                }),
+                Err(e) => Err(e),
+            };
+            match w_res {
+                Ok(0) => {
+                    write_err = Some(SyscallError::EIO);
+                    break;
+                }
+                Ok(w) => {
+                    written_chunk += w.min(n - written_chunk);
+                }
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if written_chunk < n && user_off.is_none() {
+            let rewind = -((n - written_chunk) as i64);
+            let _ = sys_lseek(in_fd, rewind, 1);
+        }
+        total += written_chunk;
+        remaining -= written_chunk;
+        if let Some(ref mut off) = user_off {
+            *off = off.saturating_add(written_chunk as u64);
+        }
+        if let Some(e) = write_err {
+            if total > 0 {
+                break;
+            }
+            return Err(e);
+        }
+        since_yield += written_chunk;
+        if since_yield >= 65536 {
+            since_yield = 0;
+            crate::reschedule_if_needed();
+        }
+    }
+
+    if let Some(off) = user_off {
+        write_user_offset(offset_ptr, off)?;
+    }
+    Ok(total)
+}
+
+/// Linux `copy_file_range(2)` (syscall 326) — in-kernel file-to-file copy.
+pub(super) fn sys_copy_file_range(
+    fd_in: i32,
+    off_in_ptr: *mut i64,
+    fd_out: i32,
+    off_out_ptr: *mut i64,
+    len: usize,
+    flags: u32,
+) -> SyscallResult {
+    if flags != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut user_off_in = read_user_opt_offset(off_in_ptr)?;
+    let mut user_off_out = read_user_opt_offset(off_out_ptr)?;
+    let (in_desc, out_desc) = clone_fd_pair(fd_in, fd_out)?;
+
+    let in_flags = in_desc.status_flags()?;
+    let out_flags = out_desc.status_flags()?;
+    check_fd_access(in_flags, true, false)?;
+    check_fd_access(out_flags, false, true)?;
+    if (out_flags & O_APPEND_FLAG) != 0 {
+        return Err(SyscallError::EBADF);
+    }
+    if in_desc.pipe_id().is_some() || out_desc.pipe_id().is_some() {
+        return Err(SyscallError::EINVAL);
+    }
+    let in_stat = in_desc.stat().map_err(|_| SyscallError::EINVAL)?;
+    let out_stat = out_desc.stat().map_err(|_| SyscallError::EINVAL)?;
+    if (in_stat.mode & S_IFMT_MASK) == S_IFDIR_MODE || (out_stat.mode & S_IFMT_MASK) == S_IFDIR_MODE
+    {
+        return Err(SyscallError::EISDIR);
+    }
+    if (in_stat.mode & S_IFMT_MASK) != S_IFREG_MODE || (out_stat.mode & S_IFMT_MASK) != S_IFREG_MODE
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    drop(in_desc);
+    drop(out_desc);
+
+    let start_in = match user_off_in {
+        Some(off) => off,
+        None => sys_lseek(fd_in, 0, 1)? as u64,
+    };
+    let start_out = match user_off_out {
+        Some(off) => off,
+        None => sys_lseek(fd_out, 0, 1)? as u64,
+    };
+
+    let mut remaining = len.min(MAX_KERNEL_TRANSFER);
+    if remaining == 0 {
+        return Ok(0);
+    }
+    if in_stat.dev == out_stat.dev
+        && in_stat.ino == out_stat.ino
+        && ranges_overlap(start_in, start_out, remaining as u64)
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    if start_out
+        .checked_add(remaining as u64)
+        .is_none_or(|e| e > i64::MAX as u64)
+    {
+        return Err(SyscallError::EFBIG);
+    }
+
+    let pread_fn = get_vfs_pread_callback().ok_or(SyscallError::ENOSYS)?;
+    let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
+    let read_fn = get_fd_read_callback().ok_or(SyscallError::ENOSYS)?;
+    let write_fn = get_fd_write_callback().ok_or(SyscallError::ENOSYS)?;
+
+    let mut buf = [0u8; 4096];
+    let mut total: usize = 0;
+    let mut since_yield: usize = 0;
+    while remaining > 0 {
+        if let Some(pid) = current_pid() {
+            if crate::process::wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
+            {
+                if total > 0 {
+                    break;
+                }
+                return Err(SyscallError::EINTR);
+            }
+        }
+        let chunk = remaining.min(buf.len());
+        let read_res = match user_off_in {
+            Some(off) => pread_fn(fd_in, &mut buf[..chunk], off),
+            None => read_fn(fd_in, &mut buf[..chunk], &mut |_| Ok(()), None),
+        };
+        let n = match read_res {
+            Ok(0) => break,
+            Ok(n) => n.min(chunk),
+            Err(e) => {
+                if total > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        };
+
+        let mut written_chunk = 0usize;
+        let mut write_err: Option<SyscallError> = None;
+        while written_chunk < n {
+            let w_res = match user_off_out {
+                Some(off) => pwrite_fn(
+                    fd_out,
+                    &buf[written_chunk..n],
+                    off.saturating_add(written_chunk as u64),
+                ),
+                None => write_fn(fd_out, &buf[written_chunk..n], None),
+            };
+            match w_res {
+                Ok(0) => {
+                    write_err = Some(SyscallError::EIO);
+                    break;
+                }
+                Ok(w) => written_chunk += w.min(n - written_chunk),
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if written_chunk < n && user_off_in.is_none() {
+            let _ = sys_lseek(fd_in, -((n - written_chunk) as i64), 1);
+        }
+        total += written_chunk;
+        remaining -= written_chunk;
+        if let Some(ref mut off) = user_off_in {
+            *off = off.saturating_add(written_chunk as u64);
+        }
+        if let Some(ref mut off) = user_off_out {
+            *off = off.saturating_add(written_chunk as u64);
+        }
+        if let Some(e) = write_err {
+            if total > 0 {
+                break;
+            }
+            return Err(e);
+        }
+        since_yield += written_chunk;
+        if since_yield >= 65536 {
+            since_yield = 0;
+            crate::reschedule_if_needed();
+        }
+    }
+
+    if let Some(off) = user_off_in {
+        write_user_offset(off_in_ptr, off)?;
+    }
+    if let Some(off) = user_off_out {
+        write_user_offset(off_out_ptr, off)?;
+    }
+    Ok(total)
+}
+
+/// Linux `splice(2)` (syscall 275) — move data between a pipe and another fd.
+pub(super) fn sys_splice(
+    fd_in: i32,
+    off_in_ptr: *mut i64,
+    fd_out: i32,
+    off_out_ptr: *mut i64,
+    len: usize,
+    flags: u32,
+) -> SyscallResult {
+    let force_nonblock = validate_splice_flags(flags)?;
+    let (in_desc, out_desc) = clone_fd_pair(fd_in, fd_out)?;
+
+    let in_pipe = in_desc.pipe_id();
+    let out_pipe = out_desc.pipe_id();
+    if in_pipe.is_none() && out_pipe.is_none() {
+        return Err(SyscallError::EINVAL);
+    }
+    if in_pipe.is_some() && in_pipe == out_pipe {
+        return Err(SyscallError::EINVAL);
+    }
+    if in_pipe.is_some() && !off_in_ptr.is_null() {
+        return Err(SyscallError::ESPIPE);
+    }
+    if out_pipe.is_some() && !off_out_ptr.is_null() {
+        return Err(SyscallError::ESPIPE);
+    }
+
+    if let Some(is_read) = in_desc.pipe_is_read_end() {
+        if !is_read {
+            return Err(SyscallError::EBADF);
+        }
+    } else {
+        check_fd_access(in_desc.status_flags()?, true, false)?;
+    }
+    if let Some(is_read) = out_desc.pipe_is_read_end() {
+        if is_read {
+            return Err(SyscallError::EBADF);
+        }
+    } else {
+        let out_flags = out_desc.status_flags()?;
+        check_fd_access(out_flags, false, true)?;
+        if (out_flags & O_APPEND_FLAG) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+
+    let mut user_off_in = read_user_opt_offset(off_in_ptr)?;
+    let mut user_off_out = read_user_opt_offset(off_out_ptr)?;
+    let mut remaining = len.min(MAX_KERNEL_TRANSFER);
+    if remaining == 0 {
+        return Ok(0);
+    }
+
+    let pread_fn = get_vfs_pread_callback();
+    let pwrite_fn = get_vfs_pwrite_callback();
+    let read_fn = get_fd_read_callback().ok_or(SyscallError::ENOSYS)?;
+    let write_fn = get_fd_write_callback().ok_or(SyscallError::ENOSYS)?;
+
+    let mut buf = [0u8; 4096];
+    let mut total: usize = 0;
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len());
+        let nonblock_now = force_nonblock || total > 0;
+        let read_res = if in_pipe.is_some() {
+            in_desc.pipe_read_opt_nonblock(&mut buf[..chunk], nonblock_now)
+        } else if let Some(off) = user_off_in {
+            pread_fn.ok_or(SyscallError::ENOSYS)?(fd_in, &mut buf[..chunk], off)
+        } else {
+            match try_read_kernel_slice_socket_fd(fd_in, &mut buf[..chunk], nonblock_now) {
+                Ok(Some(n)) => Ok(n),
+                Ok(None) => read_fn(fd_in, &mut buf[..chunk], &mut |_| Ok(()), None),
+                Err(e) => Err(e),
+            }
+        };
+        let n = match read_res {
+            Ok(0) => break,
+            Ok(n) => n.min(chunk),
+            Err(e) => {
+                if total > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        };
+
+        let mut written_chunk = 0usize;
+        let mut write_err: Option<SyscallError> = None;
+        while written_chunk < n {
+            let w_nonblock = force_nonblock || total > 0 || written_chunk > 0;
+            let w_res = if out_pipe.is_some() {
+                out_desc
+                    .pipe_write_opt_nonblock(&buf[written_chunk..n], w_nonblock)
+                    .inspect_err(|&e| {
+                        deliver_sigpipe_if_epipe(e);
+                    })
+            } else if let Some(off) = user_off_out {
+                pwrite_fn.ok_or(SyscallError::ENOSYS)?(
+                    fd_out,
+                    &buf[written_chunk..n],
+                    off.saturating_add(written_chunk as u64),
+                )
+            } else {
+                let slice = &buf[written_chunk..n];
+                match try_write_kernel_slice_special_fd(fd_out, slice, w_nonblock) {
+                    Ok(Some(w)) => Ok(w),
+                    Ok(None) => write_fn(fd_out, slice, None).inspect_err(|&e| {
+                        deliver_sigpipe_if_epipe(e);
+                    }),
+                    Err(e) => Err(e),
+                }
+            };
+            match w_res {
+                Ok(0) => {
+                    write_err = Some(SyscallError::EIO);
+                    break;
+                }
+                Ok(w) => written_chunk += w.min(n - written_chunk),
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if written_chunk < n && in_pipe.is_none() && user_off_in.is_none() {
+            let _ = sys_lseek(fd_in, -((n - written_chunk) as i64), 1);
+        }
+        total += written_chunk;
+        remaining -= written_chunk;
+        if let Some(ref mut off) = user_off_in {
+            *off = off.saturating_add(written_chunk as u64);
+        }
+        if let Some(ref mut off) = user_off_out {
+            *off = off.saturating_add(written_chunk as u64);
+        }
+        if let Some(e) = write_err {
+            if total > 0 {
+                break;
+            }
+            return Err(e);
+        }
+    }
+
+    if let Some(off) = user_off_in {
+        write_user_offset(off_in_ptr, off)?;
+    }
+    if let Some(off) = user_off_out {
+        write_user_offset(off_out_ptr, off)?;
+    }
+    Ok(total)
+}
+
+/// Linux `tee(2)` (syscall 276) — duplicate data between two pipes without consuming input.
+pub(super) fn sys_tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> SyscallResult {
+    let force_nonblock = validate_splice_flags(flags)?;
+    let (in_desc, out_desc) = clone_fd_pair(fd_in, fd_out)?;
+
+    let in_pipe = in_desc.pipe_id().ok_or(SyscallError::EINVAL)?;
+    let out_pipe = out_desc.pipe_id().ok_or(SyscallError::EINVAL)?;
+    if in_pipe == out_pipe {
+        return Err(SyscallError::EINVAL);
+    }
+    if in_desc.pipe_is_read_end() != Some(true) || out_desc.pipe_is_read_end() != Some(false) {
+        return Err(SyscallError::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+
+    let mut buf = [0u8; 4096];
+    let chunk = len.min(buf.len());
+    let n = in_desc.pipe_peek(&mut buf[..chunk], force_nonblock)?;
+    if n == 0 {
+        return Ok(0);
+    }
+    out_desc
+        .pipe_write_opt_nonblock(&buf[..n], force_nonblock)
+        .inspect_err(|&e| {
+            deliver_sigpipe_if_epipe(e);
+        })
+}
+
+/// Linux `vmsplice(2)` (syscall 278) — splice user iovecs into/from a pipe.
+pub(super) fn sys_vmsplice(
+    fd: i32,
+    iov_ptr: *const u8,
+    nr_segs: usize,
+    flags: u32,
+) -> SyscallResult {
+    let force_nonblock = validate_splice_flags(flags)?;
+    if nr_segs > IOV_MAX {
+        return Err(SyscallError::EINVAL);
+    }
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let desc = crate::process::with_process_ref(pid, |proc_arc| {
+        proc_arc
+            .lock()
+            .get_fd(fd)
+            .ok_or(SyscallError::EBADF)?
+            .try_clone_box()
+            .map_err(|_| SyscallError::ENOMEM)
+    })
+    .ok_or(SyscallError::ESRCH)??;
+    let is_read_end = desc.pipe_is_read_end().ok_or(SyscallError::EBADF)?;
+    if nr_segs == 0 {
+        return Ok(0);
+    }
+
+    let iovecs = copy_iovec_array_from_user(iov_ptr as *const Iovec, nr_segs)?;
+    let mut buf = [0u8; 4096];
+    let mut total: usize = 0;
+
+    if !is_read_end {
+        // Pipe write end: copy from user iovecs into pipe.
+        for iov in &*iovecs {
+            if iov.iov_len == 0 {
+                continue;
+            }
+            validate_user_ptr(iov.iov_base as *const u8, iov.iov_len)?;
+            let mut seg_off = 0usize;
+            while seg_off < iov.iov_len {
+                let chunk = (iov.iov_len - seg_off)
+                    .min(buf.len())
+                    .min(MAX_KERNEL_TRANSFER.saturating_sub(total));
+                if chunk == 0 {
+                    return Ok(total);
+                }
+                let src_ptr = (iov.iov_base as usize + seg_off) as *const u8;
+                crate::usercopy::copy_from_user_safe(&mut buf[..chunk], src_ptr)
+                    .map_err(|_| SyscallError::EFAULT)?;
+                match desc.pipe_write_opt_nonblock(&buf[..chunk], force_nonblock || total > 0) {
+                    Ok(0) => return Ok(total),
+                    Ok(w) => {
+                        total += w.min(chunk);
+                        seg_off += w.min(chunk);
+                    }
+                    Err(e) => {
+                        deliver_sigpipe_if_epipe(e);
+                        if total > 0 {
+                            return Ok(total);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    } else {
+        // Pipe read end: read from pipe into user iovecs.
+        for iov in &*iovecs {
+            if iov.iov_len == 0 {
+                continue;
+            }
+            validate_user_ptr_mut(iov.iov_base as *mut u8, iov.iov_len)?;
+            let mut seg_off = 0usize;
+            while seg_off < iov.iov_len {
+                let chunk = (iov.iov_len - seg_off)
+                    .min(buf.len())
+                    .min(MAX_KERNEL_TRANSFER.saturating_sub(total));
+                if chunk == 0 {
+                    return Ok(total);
+                }
+                match desc.pipe_read_opt_nonblock(&mut buf[..chunk], force_nonblock || total > 0) {
+                    Ok(0) => return Ok(total),
+                    Ok(n) => {
+                        let n = n.min(chunk);
+                        let dst_ptr = (iov.iov_base as usize + seg_off) as *mut u8;
+                        crate::usercopy::copy_to_user_safe(dst_ptr, &buf[..n])
+                            .map_err(|_| SyscallError::EFAULT)?;
+                        total += n;
+                        seg_off += n;
+                    }
+                    Err(e) => {
+                        if total > 0 {
+                            return Ok(total);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(total)
+}
+
 /// ST-K4: lock-free load of durability callbacks (registered once at boot).
 #[inline]
 pub(super) fn durability_callbacks() -> Result<VfsDurabilityCallbacks, SyscallError> {
@@ -4364,5 +5126,40 @@ mod n2_3_vfs_abi_tests {
         assert_eq!(validate_rwf_flags(RWF_SUPPORTED), Ok(RWF_SUPPORTED));
         assert_eq!(validate_rwf_flags(0x40), Err(SyscallError::EOPNOTSUPP));
         assert_eq!(validate_rwf_flags(u32::MAX), Err(SyscallError::EOPNOTSUPP));
+    }
+
+    #[test]
+    fn wave2_close_range_overlap_and_splice_validation() {
+        // close_range argument validation
+        assert_eq!(validate_close_range_args(3, 10, 0), Ok(Some((3, 10))));
+        assert_eq!(
+            validate_close_range_args(3, u32::MAX, CLOSE_RANGE_CLOEXEC),
+            Ok(Some((3, i32::MAX)))
+        );
+        assert_eq!(
+            validate_close_range_args(i32::MAX as u32 + 1, u32::MAX, 0),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_close_range_args(10, 3, 0),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_close_range_args(0, 10, 1),
+            Err(SyscallError::EINVAL)
+        );
+
+        // copy_file_range overlap detection
+        assert!(!ranges_overlap(0, 4096, 4096));
+        assert!(!ranges_overlap(4096, 0, 4096));
+        assert!(!ranges_overlap(100, 100, 0));
+        assert!(ranges_overlap(0, 4095, 4096));
+        assert!(ranges_overlap(100, 100, 1));
+
+        // splice/tee/vmsplice flags validation
+        assert_eq!(validate_splice_flags(0), Ok(false));
+        assert_eq!(validate_splice_flags(SPLICE_F_NONBLOCK), Ok(true));
+        assert_eq!(validate_splice_flags(SPLICE_F_ALL), Ok(true));
+        assert_eq!(validate_splice_flags(0x10), Err(SyscallError::EINVAL));
     }
 }

@@ -956,6 +956,98 @@ impl Pipe {
         }
     }
 
+    /// Non-consuming prefix copy from the pipe ring buffer (`tee(2)`).
+    ///
+    /// Copies up to `dst.len()` buffered bytes without advancing `read_pos` or
+    /// waking writers, honoring `flags.nonblock` and RF180-42 allocation-outside-
+    /// lock wait capacity preparation.
+    pub fn peek(&self, dst: &mut [u8], flags: PipeFlags) -> Result<usize, PipeError> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let mut waited = false;
+        loop {
+            if let Some(pid) = current_pid() {
+                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                    if waited {
+                        self.pass_on_read_wake();
+                    }
+                    return Err(PipeError::Interrupted);
+                }
+            }
+
+            {
+                let inner = self.inner.lock();
+                if inner.len > 0 && !inner.read_inflight {
+                    let count = inner.peek(dst);
+                    drop(inner);
+                    if waited {
+                        self.pass_on_read_wake();
+                    }
+                    return Ok(count);
+                }
+                if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
+                    return Ok(0);
+                }
+                if flags.nonblock {
+                    return Err(PipeError::WouldBlock);
+                }
+            }
+
+            let mut capacity = self
+                .read_wait
+                .prepare_current_wait_capacity()
+                .map_err(|_| PipeError::NoMemory)?;
+            let arm = {
+                let inner = self.inner.lock();
+                if inner.len > 0 && !inner.read_inflight {
+                    let count = inner.peek(dst);
+                    drop(inner);
+                    drop(capacity);
+                    if waited {
+                        self.pass_on_read_wake();
+                    }
+                    return Ok(count);
+                }
+                if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
+                    return Ok(0);
+                }
+                if flags.nonblock {
+                    return Err(PipeError::WouldBlock);
+                }
+                self.read_wait
+                    .try_prepare_to_wait_with_capacity(&mut capacity)
+            };
+            drop(capacity);
+
+            match arm {
+                PrepareToWaitCapacityOutcome::Prepared(true) => {
+                    self.read_wait.finish_wait();
+                    waited = true;
+                }
+                PrepareToWaitCapacityOutcome::RetryCapacity => continue,
+                PrepareToWaitCapacityOutcome::Prepared(false) => {
+                    if current_pid().is_none() {
+                        return Err(PipeError::NoCurrentProcess);
+                    }
+                    if self.read_wait.is_closed() {
+                        return Err(PipeError::Closed);
+                    }
+                    if let Some(pid) = current_pid() {
+                        if wait_should_abort(pid)
+                            || kernel_core::signal::has_deliverable_signal(pid)
+                        {
+                            if waited {
+                                self.pass_on_read_wake();
+                            }
+                            return Err(PipeError::Interrupted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// GAP-6: a read wake goes to one reader (`write` and a failed commit wake
     /// one). A reader that leaves bytes behind passes it on, so a reader that
     /// slept behind it, or behind a read transaction, does not wait for the
@@ -1730,6 +1822,34 @@ impl PipeHandle {
         self.pipe.read(dst, self.io_flags())
     }
 
+    /// Read with an optional per-call `SPLICE_F_NONBLOCK` override.
+    pub fn read_with_nonblock(
+        &self,
+        dst: &mut [u8],
+        force_nonblock: bool,
+    ) -> Result<usize, PipeError> {
+        if self.end_type != PipeEndType::Read {
+            return Err(PipeError::InvalidOperation);
+        }
+        let mut flags = self.io_flags();
+        flags.nonblock |= force_nonblock;
+        self.pipe.read(dst, flags)
+    }
+
+    /// Non-consuming peek from the pipe read end (`tee(2)`).
+    pub fn peek_with_nonblock(
+        &self,
+        dst: &mut [u8],
+        force_nonblock: bool,
+    ) -> Result<usize, PipeError> {
+        if self.end_type != PipeEndType::Read {
+            return Err(PipeError::InvalidOperation);
+        }
+        let mut flags = self.io_flags();
+        flags.nonblock |= force_nonblock;
+        self.pipe.peek(dst, flags)
+    }
+
     pub fn read_with_commit<E, F>(
         &self,
         dst: &mut [u8],
@@ -1750,6 +1870,20 @@ impl PipeHandle {
             return Err(PipeError::InvalidOperation);
         }
         self.pipe.write(src, self.io_flags())
+    }
+
+    /// Write with an optional per-call `SPLICE_F_NONBLOCK` override.
+    pub fn write_with_nonblock(
+        &self,
+        src: &[u8],
+        force_nonblock: bool,
+    ) -> Result<usize, PipeError> {
+        if self.end_type != PipeEndType::Write {
+            return Err(PipeError::InvalidOperation);
+        }
+        let mut flags = self.io_flags();
+        flags.nonblock |= force_nonblock;
+        self.pipe.write(src, flags)
     }
 
     /// 设置非阻塞模式
@@ -1916,6 +2050,37 @@ impl FileOps for PipeHandle {
             PipeEndType::Read => "PipeRead",
             PipeEndType::Write => "PipeWrite",
         }
+    }
+
+    fn pipe_id(&self) -> Option<u64> {
+        Some(self.pipe.id())
+    }
+
+    fn pipe_is_read_end(&self) -> Option<bool> {
+        Some(self.end_type == PipeEndType::Read)
+    }
+
+    fn pipe_read_opt_nonblock(
+        &self,
+        dst: &mut [u8],
+        force_nonblock: bool,
+    ) -> Result<usize, SyscallError> {
+        self.read_with_nonblock(dst, force_nonblock)
+            .map_err(crate::pipe_error_to_syscall)
+    }
+
+    fn pipe_write_opt_nonblock(
+        &self,
+        src: &[u8],
+        force_nonblock: bool,
+    ) -> Result<usize, SyscallError> {
+        self.write_with_nonblock(src, force_nonblock)
+            .map_err(crate::pipe_error_to_syscall)
+    }
+
+    fn pipe_peek(&self, dst: &mut [u8], force_nonblock: bool) -> Result<usize, SyscallError> {
+        self.peek_with_nonblock(dst, force_nonblock)
+            .map_err(crate::pipe_error_to_syscall)
     }
 
     /// U.S2-SLICE-3: pipe fds are cap-BEARING — expose the CapId allocated at

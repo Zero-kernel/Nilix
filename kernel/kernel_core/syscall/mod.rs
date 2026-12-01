@@ -135,10 +135,10 @@ pub use helpers::{
     register_stage_pending_tls_bases_callback, register_syscall_frame_callback,
     register_syscall_frame_mut_callback, register_vfs_create_callback,
     register_vfs_durability_callbacks, register_vfs_extended_callbacks,
-    register_vfs_lseek_callback, register_vfs_open_callback,
-    register_vfs_open_with_resolve_callback, register_vfs_pread_callback,
-    register_vfs_pwrite_callback, register_vfs_read_file_callback, register_vfs_readdir_callback,
-    register_vfs_readlink_callback, register_vfs_rename_callback,
+    register_vfs_fallocate_callback, register_vfs_flock_callback, register_vfs_lseek_callback,
+    register_vfs_open_callback, register_vfs_open_with_resolve_callback,
+    register_vfs_pread_callback, register_vfs_pwrite_callback, register_vfs_read_file_callback,
+    register_vfs_readdir_callback, register_vfs_readlink_callback, register_vfs_rename_callback,
     register_vfs_shutdown_sync_callback, register_vfs_stat_callback,
     register_vfs_stat_nofollow_callback, register_vfs_symlink_callback,
     register_vfs_truncate_callback, register_vfs_unlink_callback,
@@ -293,6 +293,7 @@ pub enum SyscallError {
     ENFILE = -23,       // 系统打开文件过多
     EMFILE = -24,       // 进程打开文件过多
     ENOTTY = -25,       // 不是终端设备
+    EFBIG = -27,        // 文件过大 (file too large)
     ESPIPE = -29,       // Illegal seek (不支持seek操作，如管道/socket)
     EPIPE = -32,        // 管道破裂
     ERANGE = -34,       // 结果超出范围
@@ -835,6 +836,7 @@ pub fn syscall_dispatcher(
                 arg3 as usize,
             ),
             Sc::Close => sys_close(arg0 as i32, entry_proc.as_ref()),
+            Sc::CloseRange => sys_close_range(arg0 as u32, arg1 as u32, arg2 as u32),
             Sc::Stat => sys_stat(arg0 as *const u8, arg1 as *mut VfsStat),
             Sc::Fstat => sys_fstat(arg0 as i32, arg1 as *mut VfsStat),
             Sc::Lstat => sys_lstat(arg0 as *const u8, arg1 as *mut VfsStat),
@@ -863,6 +865,29 @@ pub fn syscall_dispatcher(
             Sc::Dup3 => sys_dup3(arg0 as i32, arg1 as i32, arg2 as i32),
             Sc::Truncate => sys_truncate(arg0 as *const u8, arg1 as i64),
             Sc::Ftruncate => sys_ftruncate(arg0 as i32, arg1 as i64),
+            Sc::Flock => sys_flock(arg0 as i32, arg1 as i32),
+            Sc::Fallocate => sys_fallocate(arg0 as i32, arg1 as i32, arg2 as i64, arg3 as i64),
+            Sc::Sendfile => sys_sendfile(arg0 as i32, arg1 as i32, arg2 as *mut i64, arg3 as usize),
+            Sc::CopyFileRange => sys_copy_file_range(
+                arg0 as i32,
+                arg1 as *mut i64,
+                arg2 as i32,
+                arg3 as *mut i64,
+                arg4 as usize,
+                arg5 as u32,
+            ),
+            Sc::Splice => sys_splice(
+                arg0 as i32,
+                arg1 as *mut i64,
+                arg2 as i32,
+                arg3 as *mut i64,
+                arg4 as usize,
+                arg5 as u32,
+            ),
+            Sc::Tee => sys_tee(arg0 as i32, arg1 as i32, arg2 as usize, arg3 as u32),
+            Sc::Vmsplice => {
+                sys_vmsplice(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3 as u32)
+            }
             Sc::Fsync => sys_fsync(arg0 as i32),
             Sc::Fdatasync => sys_fdatasync(arg0 as i32),
             Sc::Sync => sys_sync(),
@@ -1194,6 +1219,15 @@ pub fn syscall_dispatcher(
                 arg1 as *mut u8,
                 arg2 as i32,
                 arg3 as i32,
+                arg4 as *const u64,
+                arg5 as usize,
+                entry_proc.as_ref(),
+            ),
+            Sc::EpollPwait2 => sys_epoll_pwait2(
+                arg0 as i32,
+                arg1 as *mut u8,
+                arg2 as i32,
+                arg3 as *const u8,
                 arg4 as *const u64,
                 arg5 as usize,
                 entry_proc.as_ref(),

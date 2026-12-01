@@ -374,7 +374,7 @@ fn epoll_wait_core(
     ep: &Arc<EpollInstance>,
     events_ptr: *mut u8,
     maxevents: i32,
-    timeout_ms: i32,
+    timeout_ns: Option<u64>,
 ) -> SyscallResult {
     if maxevents <= 0 {
         return Err(SyscallError::EINVAL);
@@ -403,7 +403,7 @@ fn epoll_wait_core(
         // Nothing ready immediately: arm Dekker waiter count BEFORE `begin_scan()`
         // and re-scan so concurrent `notify_wait_key` cannot skip our wake.
         let waiter_guard = crate::wait_key::enter_epoll_wait();
-        let mut deadline_ticks: Option<Option<u64>> = None;
+        let mut deadline_ns: Option<Option<u64>> = None;
         loop {
             let scan_seq = ep.begin_scan_armed(&waiter_guard);
             let count = ep.collect_ready_events_with_commit(1, &mut one, |ready| {
@@ -418,24 +418,24 @@ fn epoll_wait_core(
                 return Err(SyscallError::EINTR);
             }
 
-            let dl = *deadline_ticks.get_or_insert_with(|| {
-                if timeout_ms < 0 {
-                    None
-                } else if timeout_ms == 0 {
-                    Some(0)
-                } else {
-                    Some(crate::time::get_ticks().saturating_add(timeout_ms as u64))
-                }
+            let dl = *deadline_ns.get_or_insert_with(|| {
+                timeout_ns.map(|ns| {
+                    if ns == 0 {
+                        0
+                    } else {
+                        crate::time::monotonic_ns().saturating_add(ns)
+                    }
+                })
             });
 
             let wait_ns: Option<u64> = match dl {
                 Some(0) => return Ok(0),
                 Some(dl) => {
-                    let now = crate::time::get_ticks();
+                    let now = crate::time::monotonic_ns();
                     if now >= dl {
                         return Ok(0);
                     }
-                    Some((dl - now).saturating_mul(1_000_000))
+                    Some(dl - now)
                 }
                 None => None,
             };
@@ -480,7 +480,7 @@ fn epoll_wait_core(
     }
 
     let waiter_guard = crate::wait_key::enter_epoll_wait();
-    let mut deadline_ticks: Option<Option<u64>> = None;
+    let mut deadline_ns: Option<Option<u64>> = None;
 
     loop {
         // Snapshot monotonic notify_seq BEFORE scanning (read-only, so sibling
@@ -498,24 +498,24 @@ fn epoll_wait_core(
             return Err(SyscallError::EINTR);
         }
 
-        let dl = *deadline_ticks.get_or_insert_with(|| {
-            if timeout_ms < 0 {
-                None
-            } else if timeout_ms == 0 {
-                Some(0)
-            } else {
-                Some(crate::time::get_ticks().saturating_add(timeout_ms as u64))
-            }
+        let dl = *deadline_ns.get_or_insert_with(|| {
+            timeout_ns.map(|ns| {
+                if ns == 0 {
+                    0
+                } else {
+                    crate::time::monotonic_ns().saturating_add(ns)
+                }
+            })
         });
 
         let wait_ns: Option<u64> = match dl {
             Some(0) => return Ok(0),
             Some(dl) => {
-                let now = crate::time::get_ticks();
+                let now = crate::time::monotonic_ns();
                 if now >= dl {
                     return Ok(0);
                 }
-                Some((dl - now).saturating_mul(1_000_000))
+                Some(dl - now)
             }
             None => None,
         };
@@ -540,6 +540,17 @@ fn epoll_wait_core(
     }
 }
 
+#[inline]
+fn epoll_timeout_ms_to_ns(timeout_ms: i32) -> Option<u64> {
+    if timeout_ms < 0 {
+        None
+    } else if timeout_ms == 0 {
+        Some(0)
+    } else {
+        Some((timeout_ms as u64).saturating_mul(1_000_000))
+    }
+}
+
 /// Linux `epoll_wait(2)` (syscall 232).
 pub(super) fn sys_epoll_wait(
     epfd: i32,
@@ -550,15 +561,14 @@ pub(super) fn sys_epoll_wait(
 ) -> SyscallResult {
     let ep = resolve_epoll_fd_with_proc(epfd, cap::CapRights::READ, entry_proc)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    epoll_wait_core(pid, &ep, events, maxevents, timeout)
+    epoll_wait_core(pid, &ep, events, maxevents, epoll_timeout_ms_to_ns(timeout))
 }
 
-/// Linux `epoll_pwait(2)` (syscall 281).
-pub(super) fn sys_epoll_pwait(
+fn epoll_pwait_common(
     epfd: i32,
     events: *mut u8,
     maxevents: i32,
-    timeout: i32,
+    timeout_ns: Option<u64>,
     sigmask_ptr: *const u64,
     sigsetsize: usize,
     entry_proc: Option<&ProcessArc>,
@@ -597,7 +607,7 @@ pub(super) fn sys_epoll_pwait(
         old
     });
 
-    let res = epoll_wait_core(pid, &ep, events, maxevents, timeout);
+    let res = epoll_wait_core(pid, &ep, events, maxevents, timeout_ns);
 
     if let Some(old) = old_mask {
         let mut p = proc_arc.lock();
@@ -612,4 +622,67 @@ pub(super) fn sys_epoll_pwait(
     }
 
     res
+}
+
+/// Linux `epoll_pwait(2)` (syscall 281).
+pub(super) fn sys_epoll_pwait(
+    epfd: i32,
+    events: *mut u8,
+    maxevents: i32,
+    timeout: i32,
+    sigmask_ptr: *const u64,
+    sigsetsize: usize,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    epoll_pwait_common(
+        epfd,
+        events,
+        maxevents,
+        epoll_timeout_ms_to_ns(timeout),
+        sigmask_ptr,
+        sigsetsize,
+        entry_proc,
+    )
+}
+
+/// Linux `epoll_pwait2(2)` (syscall 441): nanosecond-timeout `epoll_pwait`.
+pub(super) fn sys_epoll_pwait2(
+    epfd: i32,
+    events: *mut u8,
+    maxevents: i32,
+    timeout_ptr: *const u8,
+    sigmask_ptr: *const u64,
+    sigsetsize: usize,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    let timeout_ns = if timeout_ptr.is_null() {
+        None
+    } else {
+        let mut raw = [0u8; 16];
+        crate::usercopy::copy_from_user_safe(&mut raw, timeout_ptr)
+            .map_err(|_| SyscallError::EFAULT)?;
+        let tv_sec = i64::from_ne_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let tv_nsec = i64::from_ne_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+        if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+            return Err(SyscallError::EINVAL);
+        }
+        Some(
+            (tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(tv_nsec as u64),
+        )
+    };
+    epoll_pwait_common(
+        epfd,
+        events,
+        maxevents,
+        timeout_ns,
+        sigmask_ptr,
+        sigsetsize,
+        entry_proc,
+    )
 }

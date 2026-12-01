@@ -938,6 +938,8 @@ pub fn register_syscall_callbacks() {
     kernel_core::syscall::register_vfs_shutdown_sync_callback(vfs_shutdown_sync_callback);
     kernel_core::register_vfs_pread_callback(vfs_pread_callback); // R173-07 proper fix
     kernel_core::register_vfs_pwrite_callback(vfs_pwrite_callback); // R173-07 proper fix
+    kernel_core::syscall::register_vfs_flock_callback(vfs_flock_callback);
+    kernel_core::syscall::register_vfs_fallocate_callback(vfs_fallocate_callback);
     kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback); // M0-6 SLICE 3
     kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback); // M0-6 SLICE 3
     kernel_core::syscall::register_vfs_stat_nofollow_callback(vfs_stat_nofollow_callback); // M0-6 SLICE 3 (lstat)
@@ -1584,6 +1586,138 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
     lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
     file.inode.truncate(length).map_err(fs_error_to_syscall)
+}
+
+/// BSD `flock(2)` callback (syscall 73).
+fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let cmd = operation & !crate::flock::LOCK_NB;
+    if !matches!(
+        cmd,
+        crate::flock::LOCK_SH | crate::flock::LOCK_EX | crate::flock::LOCK_UN
+    ) {
+        return Err(SyscallError::EINVAL);
+    }
+    let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
+    let maybe_file = kernel_core::process::with_process_ref(
+        pid,
+        |process| -> Result<Option<FileHandle>, SyscallError> {
+            let proc = process.lock();
+            let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            Ok(handle.as_any().downcast_ref::<FileHandle>().cloned())
+        },
+    )
+    .ok_or(SyscallError::ESRCH)??;
+
+    let Some(file) = maybe_file else {
+        // Non-VFS valid descriptor (pipe/socket/eventfd/etc.): validated fd & op.
+        return Ok(());
+    };
+    let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
+    let owner_id = file.offset.get_or_init_flock_owner_id()?;
+    let key = crate::flock::FlockKey {
+        fs_id: stat.dev,
+        ino: stat.ino,
+    };
+    crate::flock::apply_flock(key, owner_id, operation)
+}
+
+/// Linux `fallocate(2)` callback (syscall 285).
+fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(), SyscallError> {
+    const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+    const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+    const FALLOC_FL_ZERO_RANGE: i32 = 0x10;
+    const FALLOC_FL_SUPPORTED: i32 =
+        FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE;
+
+    if (mode & !FALLOC_FL_SUPPORTED) != 0 {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    let keep_size = (mode & FALLOC_FL_KEEP_SIZE) != 0;
+    let punch_hole = (mode & FALLOC_FL_PUNCH_HOLE) != 0;
+    let zero_range = (mode & FALLOC_FL_ZERO_RANGE) != 0;
+    if punch_hole && (!keep_size || zero_range) {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    let end = offset
+        .checked_add(len)
+        .filter(|&e| e <= i64::MAX as u64)
+        .ok_or(SyscallError::EFBIG)?;
+
+    let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
+    let process = context.process.as_ref().ok_or(SyscallError::ESRCH)?;
+    let file = {
+        let proc = process.lock();
+        let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        if handle.pipe_id().is_some() {
+            return Err(SyscallError::ESPIPE);
+        }
+        let file = handle
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .ok_or(SyscallError::ENODEV)?;
+        if !file.flags().is_writable() {
+            return Err(SyscallError::EBADF);
+        }
+        file.clone()
+    };
+
+    let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
+    match stat.mode.file_type {
+        FileType::Regular => {}
+        FileType::Directory => return Err(SyscallError::EISDIR),
+        FileType::Fifo => return Err(SyscallError::ESPIPE),
+        _ => return Err(SyscallError::ENODEV),
+    }
+
+    let target_size = if keep_size {
+        stat.size
+    } else {
+        stat.size.max(end)
+    };
+    lsm::hook_file_truncate(&context.subject, stat.ino, target_size)
+        .map_err(|_| SyscallError::EPERM)?;
+
+    if punch_hole || zero_range {
+        let zero_end = if keep_size { end.min(stat.size) } else { end };
+        let zeros = [0u8; 4096];
+        let mut pos = offset;
+        let mut since_yield: usize = 0;
+        while pos < zero_end {
+            if let Some(pid) = kernel_core::current_pid() {
+                if kernel_core::process::wait_should_abort(pid)
+                    || kernel_core::signal::has_deliverable_signal(pid)
+                {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            let chunk = ((zero_end - pos) as usize).min(zeros.len());
+            let written = file
+                .inode
+                .write_at(pos, &zeros[..chunk])
+                .map_err(fs_error_to_syscall)?;
+            if written == 0 {
+                return Err(SyscallError::EIO);
+            }
+            pos = pos.saturating_add(written as u64);
+            since_yield = since_yield.saturating_add(written);
+            if since_yield >= 65536 {
+                since_yield = 0;
+                kernel_core::reschedule_if_needed();
+            }
+        }
+        return Ok(());
+    }
+
+    if !keep_size && end > stat.size {
+        file.inode.truncate(end).map_err(fs_error_to_syscall)?;
+    } else {
+        // Validate write seals / read-only FS even when KEEP_SIZE or end <= size.
+        let _ = file.inode.write_at(0, &[]).map_err(fs_error_to_syscall)?;
+    }
+    Ok(())
 }
 
 /// ST-K4: clone the descriptor's file handle so its filesystem owner stays

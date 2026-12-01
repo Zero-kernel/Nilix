@@ -1705,6 +1705,11 @@ pub(super) static VFS_LSEEK_CALLBACK: spin::Once<VfsLseekCallback> = spin::Once:
 pub(super) static VFS_DURABILITY_CALLBACKS: spin::Once<VfsDurabilityCallbacks> = spin::Once::new();
 pub(super) static VFS_PREAD_CALLBACK: spin::Once<VfsPreadCallback> = spin::Once::new();
 pub(super) static VFS_PWRITE_CALLBACK: spin::Once<VfsPwriteCallback> = spin::Once::new();
+pub(super) static VFS_FLOCK_CALLBACK: spin::Once<fn(i32, i32) -> Result<(), SyscallError>> =
+    spin::Once::new();
+pub(super) static VFS_FALLOCATE_CALLBACK: spin::Once<
+    fn(i32, i32, u64, u64) -> Result<(), SyscallError>,
+> = spin::Once::new();
 
 #[inline]
 pub(super) fn get_vfs_open_callback() -> Option<VfsOpenCallback> {
@@ -1734,6 +1739,17 @@ pub(super) fn get_vfs_pread_callback() -> Option<VfsPreadCallback> {
 #[inline]
 pub(super) fn get_vfs_pwrite_callback() -> Option<VfsPwriteCallback> {
     VFS_PWRITE_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_flock_callback() -> Option<fn(i32, i32) -> Result<(), SyscallError>> {
+    VFS_FLOCK_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_fallocate_callback(
+) -> Option<fn(i32, i32, u64, u64) -> Result<(), SyscallError>> {
+    VFS_FALLOCATE_CALLBACK.get().copied()
 }
 
 #[inline]
@@ -1896,6 +1912,16 @@ pub fn register_vfs_pread_callback(cb: VfsPreadCallback) {
 /// 注册 VFS positioned write 回调 (pwrite64)
 pub fn register_vfs_pwrite_callback(cb: VfsPwriteCallback) {
     VFS_PWRITE_CALLBACK.call_once(|| cb);
+}
+
+/// Register BSD `flock(2)` callback.
+pub fn register_vfs_flock_callback(cb: fn(i32, i32) -> Result<(), SyscallError>) {
+    VFS_FLOCK_CALLBACK.call_once(|| cb);
+}
+
+/// Register Linux `fallocate(2)` callback.
+pub fn register_vfs_fallocate_callback(cb: fn(i32, i32, u64, u64) -> Result<(), SyscallError>) {
+    VFS_FALLOCATE_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS symlink 创建回调 (M0-6 SLICE 3)

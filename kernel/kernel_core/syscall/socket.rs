@@ -3992,3 +3992,209 @@ pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
         Err(e) => Err(socket_error_to_syscall(e)),
     }
 }
+
+/// Write a kernel-resident byte slice to `fd` if `fd` is a socket or console,
+/// returning `Ok(Some(written))` when handled or `Ok(None)` for regular files,
+/// pipes, and other descriptors handled by `fd_write_callback`.
+pub(super) fn try_write_kernel_slice_special_fd(
+    fd: i32,
+    data: &[u8],
+    nonblock_override: bool,
+) -> Result<Option<usize>, SyscallError> {
+    if data.is_empty() {
+        return Ok(Some(0));
+    }
+    match classify_rw_fd_unified(fd, data.len(), None, true)? {
+        RwFdLookup::Console(console) => {
+            if console.readable {
+                return Err(SyscallError::EBADF);
+            }
+            let mut session = console_write_session();
+            write_console_lossy(&mut session, data);
+            Ok(Some(data.len()))
+        }
+        RwFdLookup::Socket(ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            nonblock,
+            ctx,
+        }) => {
+            if !entry.rights.allows(cap::CapRights::WRITE) {
+                return Err(SyscallError::EACCES);
+            }
+            let is_tcp =
+                socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
+            if !is_tcp {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+            let n = send_tcp_payload(
+                &socket,
+                &ctx,
+                cap_id,
+                data,
+                nonblock || nonblock_override,
+                flags,
+            )?;
+            Ok(Some(n))
+        }
+        RwFdLookup::Socket(ResolvedSocketFd::Unix {
+            cap_id,
+            entry,
+            sock,
+            nonblock,
+            ctx,
+            cred,
+        }) => {
+            if !entry.rights.allows(cap::CapRights::WRITE) {
+                return Err(SyscallError::EACCES);
+            }
+            let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+            lsm::hook_net_send(&ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+            let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+            let timeout =
+                unix_sock::resolve_unix_timeout(&sock, nonblock || nonblock_override, flags, true);
+            if sock.ty == crate::unix_socket::UnixSockType::Stream {
+                match crate::unix_socket::send_unix_stream_direct(
+                    &sock,
+                    data.len(),
+                    cred,
+                    timeout,
+                    |off, dst| {
+                        let end = off.checked_add(dst.len()).ok_or(SyscallError::EIO)?;
+                        let src = data.get(off..end).ok_or(SyscallError::EIO)?;
+                        dst.copy_from_slice(src);
+                        Ok(())
+                    },
+                ) {
+                    Ok(Some(n)) => return Ok(Some(n)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        if matches!(e, SyscallError::EPIPE) {
+                            if let Some(pid) = current_pid() {
+                                let _ = crate::signal::send_signal_kernel(
+                                    pid,
+                                    crate::signal::Signal::SIGPIPE,
+                                );
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let mut admitted =
+                mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, data.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            admitted.as_mut_slice().copy_from_slice(data);
+            let res = crate::unix_socket::send_unix_message(
+                &sock,
+                None,
+                admitted,
+                mm::AdmittedVec::new(mm::HeapClass::SocketPayload),
+                cred,
+                timeout,
+            );
+            if matches!(res, Err(SyscallError::EPIPE)) {
+                if let Some(pid) = current_pid() {
+                    let _ = crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+                }
+            }
+            res.map(Some)
+        }
+        RwFdLookup::Direct(_) | RwFdLookup::Other { .. } => Ok(None),
+    }
+}
+
+/// Read into a kernel-resident byte slice from `fd` if `fd` is a socket,
+/// returning `Ok(Some(read_bytes))` when handled or `Ok(None)` for regular files,
+/// pipes, and other descriptors handled by `fd_read_callback`.
+pub(super) fn try_read_kernel_slice_socket_fd(
+    fd: i32,
+    dst: &mut [u8],
+    nonblock_override: bool,
+) -> Result<Option<usize>, SyscallError> {
+    if dst.is_empty() {
+        return Ok(Some(0));
+    }
+    match classify_rw_fd_unified(fd, dst.len(), None, false)? {
+        RwFdLookup::Socket(ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            nonblock,
+            ctx,
+        }) => {
+            if !entry.rights.allows(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            let is_tcp =
+                socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
+            if !is_tcp {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+            let (timeout, has_rcvtimeo) =
+                resolve_recv_timeout(&socket, nonblock || nonblock_override, flags);
+            let copied = net::socket_table()
+                .tcp_recv_with_commit(&socket, &ctx, cap_id, dst.len(), timeout, |data| {
+                    if !data.is_empty() {
+                        let target = dst.get_mut(..data.len()).ok_or(SyscallError::EIO)?;
+                        target.copy_from_slice(data);
+                    }
+                    Ok(())
+                })
+                .map_err(|error| match error {
+                    net::RecvTransactionError::Socket(net::SocketError::Timeout)
+                        if has_rcvtimeo =>
+                    {
+                        SyscallError::EAGAIN
+                    }
+                    net::RecvTransactionError::Socket(e) => socket_error_to_syscall(e),
+                    net::RecvTransactionError::Commit(e) => e,
+                })?;
+            Ok(Some(copied))
+        }
+        RwFdLookup::Socket(ResolvedSocketFd::Unix {
+            cap_id,
+            entry,
+            sock,
+            nonblock,
+            ctx,
+            cred: _,
+        }) => {
+            if !entry.rights.allows(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+            lsm::hook_net_recv(&ctx, &lsm_ctx, dst.len()).map_err(lsm_error_to_syscall)?;
+            let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+            let timeout =
+                unix_sock::resolve_unix_timeout(&sock, nonblock || nonblock_override, flags, false);
+            if sock.ty == crate::unix_socket::UnixSockType::Stream {
+                if let Some(n) = crate::unix_socket::recv_unix_stream_fast(
+                    &sock,
+                    dst.len(),
+                    timeout,
+                    |off, slice| {
+                        let end = off.checked_add(slice.len()).ok_or(SyscallError::EIO)?;
+                        let target = dst.get_mut(off..end).ok_or(SyscallError::EIO)?;
+                        target.copy_from_slice(slice);
+                        Ok(())
+                    },
+                )? {
+                    return Ok(Some(n));
+                }
+            }
+            let staged = crate::unix_socket::begin_unix_recv(&sock, dst.len(), false, timeout)?;
+            let data = staged.chunk().data.as_slice();
+            let n = data.len().min(dst.len());
+            if n > 0 {
+                dst[..n].copy_from_slice(&data[..n]);
+            }
+            crate::unix_socket::commit_unix_recv(&sock, staged);
+            Ok(Some(n))
+        }
+        RwFdLookup::Console(_) | RwFdLookup::Direct(_) | RwFdLookup::Other { .. } => Ok(None),
+    }
+}
