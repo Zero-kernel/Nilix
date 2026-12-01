@@ -531,7 +531,7 @@ impl TimerFdInstance {
         }
         let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
         let now_mono = crate::time::monotonic_ns();
-        let now_real = crate::time::realtime_ns();
+        let now_real = crate::time::wall_clock_offset_ns().saturating_add(now_mono);
 
         let (old_interval, old_remaining, expired_now) = {
             let mut g = self.inner.lock();

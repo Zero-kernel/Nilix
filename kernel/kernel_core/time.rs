@@ -3,8 +3,304 @@
 //! 提供基于时钟中断的时间戳支持
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use spin::{Mutex, Once};
+
+/// Calibration stage: uncalibrated (waiting for initial >= 10 ms HPET window).
+const TSC_CAL_STAGE_NONE: u64 = 0;
+/// Calibration stage: initial >= 10 ms calibration active, awaiting >= 100 ms refinement.
+const TSC_CAL_STAGE_INITIAL: u64 = 1;
+/// Calibration stage: refined >= 100 ms calibration complete.
+const TSC_CAL_STAGE_REFINED: u64 = 2;
+/// Calibration stage: non-invariant TSC (e.g. QEMU TCG), permanently disabled.
+const TSC_CAL_STAGE_DISABLED: u64 = 3;
+
+/// Initial TSC calibration window (10 ms of authoritative HPET time).
+const TSC_CAL_INITIAL_NS: u64 = 10_000_000;
+/// Precision refinement window (100 ms of authoritative HPET time).
+const TSC_CAL_REFINED_NS: u64 = 100_000_000;
+/// Maximum interpolation window from the last HPET resync anchor (~64 ms, 8x
+/// the 8 ms periodic resync cadence). Older anchors fall back to HPET.
+const TSC_MAX_INTERP_NS: u64 = 64_000_000;
+/// Reject calibration brackets wider than 5M cycles (~1–2 ms) so a hypervisor
+/// vCPU preemption between `tsc_before` and `tsc_after` cannot skew `tsc_mult`.
+const TSC_CAL_MAX_BRACKET_CYCLES: u64 = 5_000_000;
+/// Reject steady-state resync brackets wider than 500 us while the existing
+/// anchor is still fresh (< half of `TSC_MAX_INTERP_NS`).
+const TSC_RESYNC_MAX_BRACKET_NS: u64 = 500_000;
+/// Maximum Q32.32 multiplier (1000 ns/cycle = 1 MHz minimum supported TSC).
+const TSC_MAX_Q32_32_MULT: u128 = 1000u128 << 32;
+/// Maximum seqlock reader retries before falling back to hardware HPET.
+const TSC_SEQLOCK_MAX_RETRIES: usize = 8;
+
+/// Check whether TSC runs at a constant, invariant rate suitable for
+/// HPET-anchored kernel and userspace vDSO timekeeping.
+///
+/// Mirrors Linux `arch/x86/kernel/tsc.c`:
+/// 1. Architectural `CPUID.80000007H:EDX[8]` (Invariant TSC) on bare metal or
+///    KVM `-cpu host` / `+invtsc`.
+/// 2. KVM paravirtualized guest (`CPUID.01H:ECX[31]` Hypervisor Present,
+///    `CPUID.40000000H` signature `"KVMKVMKVM\0\0\0"`, and `CPUID.40000001H:EAX`
+///    bit 3 `KVM_FEATURE_CLOCKSOURCE2`), which exposes a host-synchronized
+///    constant TSC even when QEMU presents `-cpu qemu64`.
+///
+/// QEMU TCG does not advertise either bit and stays on direct HPET reads.
+#[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+#[inline]
+pub(crate) fn invariant_tsc_available() -> bool {
+    // SAFETY: CPUID leaves 0x1, 0x4000_0000/0x4000_0001 (gated on HV bit), and
+    // 0x8000_0000/0x8000_0007 (gated on max extended leaf) are architecturally safe.
+    unsafe {
+        let ext = core::arch::x86_64::__cpuid(0x8000_0000);
+        if ext.eax >= 0x8000_0007 {
+            let apm = core::arch::x86_64::__cpuid(0x8000_0007);
+            if (apm.edx & (1 << 8)) != 0 {
+                return true;
+            }
+        }
+        let feat = core::arch::x86_64::__cpuid(0x1);
+        if (feat.ecx & (1 << 31)) != 0 {
+            let hv = core::arch::x86_64::__cpuid(0x4000_0000);
+            // "KVMKVMKVM\0\0\0" in EBX, ECX, EDX
+            const KVM_EBX: u32 = u32::from_le_bytes(*b"KVMK");
+            const KVM_ECX: u32 = u32::from_le_bytes(*b"VMKV");
+            const KVM_EDX: u32 = u32::from_le_bytes(*b"M\0\0\0");
+            if hv.ebx == KVM_EBX && hv.ecx == KVM_ECX && hv.edx == KVM_EDX && hv.eax >= 0x4000_0001
+            {
+                let kvm_feat = core::arch::x86_64::__cpuid(0x4000_0001);
+                // KVM_FEATURE_CLOCKSOURCE2 (bit 3) indicates stable KVM clock/TSC.
+                if (kvm_feat.eax & (1 << 3)) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+#[inline]
+pub(crate) fn invariant_tsc_available() -> bool {
+    false
+}
+
+/// Seqlock-protected HPET-calibrated TSC timekeeper for lock-free, zero-MMIO
+/// kernel monotonic timekeeping.
+///
+/// Anchored to the authoritative hardware HPET every 8 ms in `on_timer_tick()`
+/// so long-term drift is strictly zero, while steady-state `monotonic_ns()` /
+/// `realtime_ns()` calls avoid KVM HPET MMIO VM-exits completely.
+#[repr(align(64))]
+pub(crate) struct TscTimekeeper {
+    /// 0 = inactive, even (>0) = consistent snapshot, odd = resync in progress.
+    seq: AtomicU64,
+    /// Authoritative HPET monotonic nanoseconds at `tsc_base`.
+    base_ns: AtomicU64,
+    /// Midpoint TSC reading captured around the HPET read for `base_ns`.
+    tsc_base: AtomicU64,
+    /// Q32.32 fixed-point nanoseconds-per-TSC-cycle multiplier.
+    tsc_mult: AtomicU64,
+    /// Maximum TSC delta from `tsc_base` before falling back to HPET (~64 ms).
+    tsc_max_delta: AtomicU64,
+    /// Calibration baseline HPET nanoseconds.
+    cal_start_ns: AtomicU64,
+    /// Calibration baseline TSC midpoint.
+    cal_start_tsc: AtomicU64,
+    /// Calibration state machine (`TSC_CAL_STAGE_*`).
+    cal_stage: AtomicU64,
+    /// Non-blocking IRQ-safe writer guard.
+    update_lock: AtomicBool,
+}
+
+impl TscTimekeeper {
+    pub(crate) const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            base_ns: AtomicU64::new(0),
+            tsc_base: AtomicU64::new(0),
+            tsc_mult: AtomicU64::new(0),
+            tsc_max_delta: AtomicU64::new(0),
+            cal_start_ns: AtomicU64::new(0),
+            cal_start_tsc: AtomicU64::new(0),
+            cal_stage: AtomicU64::new(TSC_CAL_STAGE_NONE),
+            update_lock: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns `true` while TSC timekeeping is eligible for periodic HPET resync.
+    #[inline]
+    pub(crate) fn needs_resync(&self) -> bool {
+        self.cal_stage.load(Ordering::Relaxed) != TSC_CAL_STAGE_DISABLED
+    }
+
+    /// Lock-free seqlock read using an explicit TSC sampling function.
+    ///
+    /// Returns `None` if uncalibrated, disabled, contended beyond the bounded
+    /// retry limit, stale (`> tsc_max_delta`), or wildly regressed.
+    #[inline]
+    pub(crate) fn try_read_with(&self, mut read_tsc_fn: impl FnMut() -> u64) -> Option<u64> {
+        for _ in 0..TSC_SEQLOCK_MAX_RETRIES {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let base_ns = self.base_ns.load(Ordering::Relaxed);
+            let tsc_base = self.tsc_base.load(Ordering::Relaxed);
+            let tsc_mult = self.tsc_mult.load(Ordering::Relaxed);
+            let tsc_max_delta = self.tsc_max_delta.load(Ordering::Relaxed);
+            let tsc_now = read_tsc_fn();
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                if tsc_mult == 0 || tsc_max_delta == 0 {
+                    return None;
+                }
+                let signed_delta = tsc_now.wrapping_sub(tsc_base) as i64;
+                let delta_tsc = if signed_delta <= 0 {
+                    // Small cross-CPU TSC skew clamps to 0 (global floor preserves
+                    // strict monotonicity); huge backward jumps fall back to HPET.
+                    if signed_delta.unsigned_abs() > tsc_max_delta {
+                        return None;
+                    }
+                    0u64
+                } else {
+                    let d = signed_delta as u64;
+                    if d > tsc_max_delta {
+                        return None;
+                    }
+                    d
+                };
+                let delta_ns = (((delta_tsc as u128) * (tsc_mult as u128)) >> 32) as u64;
+                return Some(base_ns.saturating_add(delta_ns));
+            }
+        }
+        None
+    }
+
+    /// Lock-free seqlock read using serialized `lfence; rdtsc`.
+    #[inline]
+    pub(crate) fn try_read_ns(&self) -> Option<u64> {
+        self.try_read_with(read_tsc_ordered)
+    }
+
+    /// IRQ-safe, non-blocking HPET calibration and anchor resync.
+    ///
+    /// `hpet_ns` must come from the authoritative hardware HPET bracketed by
+    /// `tsc_before` and `tsc_after`.
+    pub(crate) fn resync(
+        &self,
+        hpet_ns: u64,
+        tsc_before: u64,
+        tsc_after: u64,
+        invariant_tsc: bool,
+    ) {
+        if self.cal_stage.load(Ordering::Relaxed) == TSC_CAL_STAGE_DISABLED {
+            return;
+        }
+        if self
+            .update_lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+
+        self.resync_locked(hpet_ns, tsc_before, tsc_after, invariant_tsc);
+        self.update_lock.store(false, Ordering::Release);
+    }
+
+    fn resync_locked(&self, hpet_ns: u64, tsc_before: u64, tsc_after: u64, invariant_tsc: bool) {
+        if !invariant_tsc {
+            self.cal_stage
+                .store(TSC_CAL_STAGE_DISABLED, Ordering::Relaxed);
+            return;
+        }
+
+        let tsc_span = tsc_after.wrapping_sub(tsc_before);
+        let tsc_mid = tsc_before.wrapping_add(tsc_span >> 1);
+
+        let mut mult = self.tsc_mult.load(Ordering::Relaxed);
+        let mut max_delta = self.tsc_max_delta.load(Ordering::Relaxed);
+        let stage = self.cal_stage.load(Ordering::Relaxed);
+
+        if stage < TSC_CAL_STAGE_REFINED && tsc_span <= TSC_CAL_MAX_BRACKET_CYCLES {
+            let start_ns = self.cal_start_ns.load(Ordering::Relaxed);
+            if start_ns == 0 {
+                if hpet_ns > 0 && tsc_mid > 0 {
+                    self.cal_start_ns.store(hpet_ns, Ordering::Relaxed);
+                    self.cal_start_tsc.store(tsc_mid, Ordering::Relaxed);
+                }
+            } else {
+                let dt_ns = hpet_ns.saturating_sub(start_ns);
+                let dt_tsc = tsc_mid.wrapping_sub(self.cal_start_tsc.load(Ordering::Relaxed));
+                let target_ns = if stage == TSC_CAL_STAGE_NONE {
+                    TSC_CAL_INITIAL_NS
+                } else {
+                    TSC_CAL_REFINED_NS
+                };
+                if dt_ns >= target_ns && dt_tsc >= 100_000 {
+                    // Nearest-integer Q32.32 fixed-point multiplier:
+                    // mult = round((dt_ns << 32) / dt_tsc).
+                    let dt_tsc_u128 = dt_tsc as u128;
+                    let raw_mult =
+                        (((dt_ns as u128) << 32).saturating_add(dt_tsc_u128 >> 1)) / dt_tsc_u128;
+                    if raw_mult > 0 && raw_mult <= TSC_MAX_Q32_32_MULT {
+                        let clamp_tsc = ((TSC_MAX_INTERP_NS as u128) << 32) / raw_mult;
+                        let clamped_max = clamp_tsc.clamp(1, i64::MAX as u128) as u64;
+                        mult = raw_mult as u64;
+                        max_delta = clamped_max;
+                        let next_stage = if dt_ns >= TSC_CAL_REFINED_NS {
+                            TSC_CAL_STAGE_REFINED
+                        } else {
+                            TSC_CAL_STAGE_INITIAL
+                        };
+                        self.cal_stage.store(next_stage, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        if mult == 0 || max_delta == 0 {
+            return;
+        }
+
+        // If already active, skip a resync sample whose HPET read suffered a
+        // hypervisor vCPU preemption (> 500 us) while the current anchor is
+        // still well within half of its validity window.
+        let cur_seq = self.seq.load(Ordering::Relaxed);
+        if cur_seq >= 2 {
+            let span_ns = (((tsc_span as u128) * (mult as u128)) >> 32) as u64;
+            let prev_tsc = self.tsc_base.load(Ordering::Relaxed);
+            let age_tsc = tsc_mid.wrapping_sub(prev_tsc);
+            if span_ns > TSC_RESYNC_MAX_BRACKET_NS && age_tsc < (max_delta >> 1) {
+                return;
+            }
+        }
+
+        let odd_seq = cur_seq.wrapping_add(1);
+        let mut even_seq = cur_seq.wrapping_add(2);
+        if even_seq == 0 {
+            even_seq = 2;
+        }
+        self.seq.store(odd_seq, Ordering::Release);
+        fence(Ordering::Release);
+
+        self.base_ns.store(hpet_ns, Ordering::Relaxed);
+        self.tsc_base.store(tsc_mid, Ordering::Relaxed);
+        self.tsc_mult.store(mult, Ordering::Relaxed);
+        self.tsc_max_delta.store(max_delta, Ordering::Relaxed);
+
+        fence(Ordering::Release);
+        self.seq.store(even_seq, Ordering::Release);
+    }
+}
+
+/// Global HPET-anchored kernel TSC timekeeper.
+static TSC_TIMEKEEPER: TscTimekeeper = TscTimekeeper::new();
 
 /// 全局时钟计数器（每次时钟中断递增）
 static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -90,8 +386,17 @@ pub fn register_monotonic_ns_provider(provider: MonotonicNsProvider, resolution_
     let clamped_res = resolution_ns.max(1);
     HIGHRES_RESOLUTION_NS.store(clamped_res, Ordering::Release);
     MONOTONIC_NS_PROVIDER.call_once(|| provider);
-    // Advance floor so monotonic_ns() stays smooth after registration.
-    let _ = monotonic_ns();
+    // Seed the TSC calibration baseline immediately from the authoritative HPET
+    // so the fast path activates on the first >= 10 ms tick after IRQs start.
+    let tsc_before = read_tsc_ordered();
+    let raw_hw = raw_hardware_monotonic_ns();
+    let tsc_after = read_tsc_ordered();
+    if let Some(hpet_ns) = raw_hw {
+        TSC_TIMEKEEPER.resync(hpet_ns, tsc_before, tsc_after, invariant_tsc_available());
+        let _ = enforce_monotonic(hpet_ns);
+    } else {
+        let _ = monotonic_ns();
+    }
 }
 
 /// N2.6b: Seed the wall-clock offset for `CLOCK_REALTIME` / `gettimeofday`
@@ -110,19 +415,32 @@ pub fn wall_clock_offset_ns() -> u64 {
     WALL_CLOCK_OFFSET_NS.load(Ordering::Acquire)
 }
 
-/// N2.6b: Current monotonic uptime in nanoseconds.
-///
-/// Uses the registered 64-bit HPET provider when available, falling back to
-/// `get_ticks() * 1_000_000`. Enforces strict cross-CPU monotonicity via
-/// `fetch_max`.
+/// Read the authoritative hardware monotonic clock source directly (HPET MMIO).
 #[inline]
-pub fn monotonic_ns() -> u64 {
-    let raw = MONOTONIC_NS_PROVIDER
-        .get()
-        .and_then(|f| f())
-        .unwrap_or_else(|| get_ticks().saturating_mul(1_000_000));
+fn raw_hardware_monotonic_ns() -> Option<u64> {
+    MONOTONIC_NS_PROVIDER.get().and_then(|f| f())
+}
+
+/// Enforce strict cross-CPU monotonic non-regression via `LAST_MONOTONIC_NS`.
+#[inline]
+fn enforce_monotonic(raw: u64) -> u64 {
     let prev = LAST_MONOTONIC_NS.fetch_max(raw, Ordering::AcqRel);
     raw.max(prev)
+}
+
+/// N2.6b: Current monotonic uptime in nanoseconds.
+///
+/// Fast path: lock-free HPET-calibrated TSC seqlock interpolation on invariant-TSC
+/// CPUs (zero HPET MMIO reads / zero KVM VM-exits). Falls back transparently to
+/// the registered 64-bit HPET provider (and then `get_ticks() * 1_000_000`) on
+/// non-invariant TSCs (QEMU TCG), before calibration, or if an anchor is stale.
+/// Enforces strict cross-CPU monotonicity via `LAST_MONOTONIC_NS`.
+#[inline]
+pub fn monotonic_ns() -> u64 {
+    let raw = TSC_TIMEKEEPER.try_read_ns().unwrap_or_else(|| {
+        raw_hardware_monotonic_ns().unwrap_or_else(|| get_ticks().saturating_mul(1_000_000))
+    });
+    enforce_monotonic(raw)
 }
 
 /// N2.6b: Current wall-clock Unix epoch time in nanoseconds (`CLOCK_REALTIME`).
@@ -150,15 +468,37 @@ pub fn clock_resolution_ns(coarse: bool) -> u64 {
 pub fn on_timer_tick() {
     let current = TICK_COUNT.fetch_add(1, Ordering::SeqCst) + 1; // lint-fetch-add: allow (monotonic counter)
 
-    // N3.4: Periodically resync the shared vvar timekeeping page (every 8 ticks
-    // = ~8 ms) rather than reading the virtual HPET MMIO register on every 1 kHz
-    // tick, avoiding unnecessary VM-exits while keeping vDSO timekeeping fresh
-    // on both Invariant-TSC (KVM/hardware) and non-invariant-TSC (QEMU TCG) CPUs.
+    // Periodically resync both the kernel TSC timekeeper and the shared vvar
+    // page from a single authoritative HPET read every 8 ticks (~8 ms),
+    // eliminating steady-state HPET MMIO VM-exits while keeping long-term drift
+    // strictly zero on KVM/bare-metal and staying on HPET under QEMU TCG.
     let mut cached_mono: Option<u64> = None;
-    if (current & 0x7) == 0 && crate::vdso::is_initialized() {
-        let mono = monotonic_ns();
-        cached_mono = Some(mono);
-        crate::vdso::update_vvar_time(mono, wall_clock_offset_ns(), read_tsc());
+    if (current & 0x7) == 0 {
+        let vdso_ready = crate::vdso::is_initialized();
+        let need_tsc_resync =
+            MONOTONIC_NS_PROVIDER.get().is_some() && TSC_TIMEKEEPER.needs_resync();
+        if need_tsc_resync || vdso_ready {
+            let tsc_before = read_tsc_ordered();
+            let raw_hw = raw_hardware_monotonic_ns();
+            let tsc_after = read_tsc_ordered();
+            if need_tsc_resync {
+                if let Some(hpet_ns) = raw_hw {
+                    TSC_TIMEKEEPER.resync(
+                        hpet_ns,
+                        tsc_before,
+                        tsc_after,
+                        invariant_tsc_available(),
+                    );
+                }
+            }
+            let mono =
+                enforce_monotonic(raw_hw.unwrap_or_else(|| current.saturating_mul(1_000_000)));
+            cached_mono = Some(mono);
+            if vdso_ready {
+                let tsc_mid = tsc_before.wrapping_add(tsc_after.wrapping_sub(tsc_before) >> 1);
+                crate::vdso::update_vvar_time(mono, wall_clock_offset_ns(), tsc_mid);
+            }
+        }
     }
 
     // N2.6b: Lock-free single-load check for expired process itimers / POSIX timers.
@@ -284,6 +624,29 @@ pub fn read_tsc() -> u64 {
             out("eax") low,
             out("edx") high,
             options(nostack, nomem)
+        );
+        ((high as u64) << 32) | (low as u64)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+/// Read the CPU timestamp counter with an `lfence` serialization barrier so
+/// `rdtsc` cannot execute speculatively ahead of prior seqlock loads.
+#[inline]
+pub fn read_tsc_ordered() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let low: u32;
+        let high: u32;
+        core::arch::asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") low,
+            out("edx") high,
+            options(nostack, nomem, preserves_flags)
         );
         ((high as u64) << 32) | (low as u64)
     }
@@ -886,5 +1249,117 @@ pub fn drain_deferred_process_timers() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tsc_timekeeper_tests {
+    use super::*;
+
+    #[test]
+    fn tsc_timekeeper_calibrates_refines_and_interpolates() {
+        let tk = TscTimekeeper::new();
+        assert!(tk.needs_resync());
+        assert_eq!(tk.try_read_with(|| 1_000_000), None);
+
+        // Simulate a 2.5 GHz TSC (2.5 cycles/ns -> 0.4 ns/cycle).
+        // Seed baseline at t = 1 ms, tsc = 2_500_000.
+        tk.resync(1_000_000, 2_499_900, 2_500_100, true);
+        assert_eq!(tk.try_read_with(|| 2_500_000), None);
+
+        // At t = 9 ms (only 8 ms elapsed < 10 ms), still uncalibrated.
+        tk.resync(9_000_000, 22_499_900, 22_500_100, true);
+        assert_eq!(tk.try_read_with(|| 22_500_000), None);
+
+        // At t = 13 ms (12 ms elapsed >= 10 ms), initial calibration activates.
+        tk.resync(13_000_000, 32_499_900, 32_500_100, true);
+        assert_eq!(tk.cal_stage.load(Ordering::Relaxed), TSC_CAL_STAGE_INITIAL);
+
+        // Interpolate +4 ms (+10_000_000 cycles) cleanly to 17 ms (+/- 1 ns).
+        let read_17ms = tk.try_read_with(|| 42_500_000).expect("calibrated");
+        assert!(
+            read_17ms.abs_diff(17_000_000) <= 1,
+            "expected ~17_000_000 ns, got {}",
+            read_17ms
+        );
+
+        // At t = 113 ms (112 ms >= 100 ms), precision refinement completes.
+        tk.resync(113_000_000, 282_499_900, 282_500_100, true);
+        assert_eq!(tk.cal_stage.load(Ordering::Relaxed), TSC_CAL_STAGE_REFINED);
+
+        // Interpolate +8 ms (+20_000_000 cycles) -> 121 ms (+/- 1 ns).
+        let read_121ms = tk.try_read_with(|| 302_500_000).expect("refined");
+        assert!(
+            read_121ms.abs_diff(121_000_000) <= 1,
+            "expected ~121_000_000 ns, got {}",
+            read_121ms
+        );
+    }
+
+    #[test]
+    fn tsc_timekeeper_handles_skew_stale_and_preemption() {
+        let tk = TscTimekeeper::new();
+        // 2.0 GHz TSC (2 cycles/ns).
+        tk.resync(1_000_000, 2_000_000, 2_000_200, true);
+        // Preempted calibration bracket (> 5M cycles) must be ignored.
+        tk.resync(20_000_000, 40_000_000, 46_000_000, true);
+        assert_eq!(tk.cal_stage.load(Ordering::Relaxed), TSC_CAL_STAGE_NONE);
+
+        // Clean calibration sample at t = 21 ms (dt = 20 ms, dt_tsc = 40_000_000).
+        tk.resync(21_000_000, 42_000_000, 42_000_200, true);
+        assert_eq!(tk.cal_stage.load(Ordering::Relaxed), TSC_CAL_STAGE_INITIAL);
+
+        // Small cross-CPU negative TSC skew (-500 cycles) clamps to base_ns.
+        assert_eq!(tk.try_read_with(|| 42_000_100 - 500), Some(21_000_000));
+
+        // Huge negative skew (> 64 ms backward) falls back to HPET (`None`).
+        assert_eq!(
+            tk.try_read_with(|| 42_000_100u64.wrapping_sub(200_000_000)),
+            None
+        );
+
+        // Stale forward window (> 64 ms = > 128M cycles) falls back to HPET (`None`).
+        assert_eq!(tk.try_read_with(|| 42_000_100 + 130_000_000), None);
+
+        // Preempted steady-state resync (> 500 us span = > 1M cycles) is skipped
+        // while the anchor is still fresh (< 32 ms old).
+        let base_before = tk.base_ns.load(Ordering::Relaxed);
+        tk.resync(29_000_000, 58_000_000, 60_000_000, true);
+        assert_eq!(tk.base_ns.load(Ordering::Relaxed), base_before);
+
+        // Once the anchor is older than half the window (>= 32 ms = 64M cycles),
+        // even a wide bracket is accepted so the anchor does not go stale.
+        tk.resync(61_000_000, 122_000_000, 124_000_000, true);
+        assert_eq!(tk.base_ns.load(Ordering::Relaxed), 61_000_000);
+    }
+
+    #[test]
+    fn tsc_timekeeper_disables_on_non_invariant_and_bounds_seqlock() {
+        // Non-invariant TSC (e.g. QEMU TCG) permanently disables fast path.
+        let tcg = TscTimekeeper::new();
+        tcg.resync(10_000_000, 1_000, 1_100, false);
+        assert!(!tcg.needs_resync());
+        assert_eq!(tcg.try_read_with(|| 2_000), None);
+
+        // Sub-1 GHz TSC (500 MHz -> 2.0 ns/cycle, Q32.32 mult = 2 << 32 > u32::MAX)
+        // calibrates cleanly without truncation or overflow.
+        let slow = TscTimekeeper::new();
+        slow.resync(2_000_000, 1_000_000, 1_000_020, true);
+        slow.resync(22_000_000, 11_000_000, 11_000_020, true);
+        assert_eq!(
+            slow.cal_stage.load(Ordering::Relaxed),
+            TSC_CAL_STAGE_INITIAL
+        );
+        let read_24ms = slow.try_read_with(|| 12_000_010).expect("500 MHz TSC");
+        assert!(
+            read_24ms.abs_diff(24_000_000) <= 2,
+            "expected ~24_000_000 ns, got {}",
+            read_24ms
+        );
+
+        // Odd seqlock (simulated concurrent writer) returns `None` after bounded
+        // retries instead of spinning indefinitely.
+        slow.seq.store(3, Ordering::Release);
+        assert_eq!(slow.try_read_with(|| 12_000_010), None);
     }
 }

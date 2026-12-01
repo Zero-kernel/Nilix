@@ -284,6 +284,9 @@ pub(super) fn sys_clock_nanosleep(
     crate::usercopy::copy_from_user_safe(ts_bytes, req as *const u8)
         .map_err(|_| SyscallError::EFAULT)?;
     let req_ns = timespec_to_ns(&ts)?;
+    if !abstime && req_ns == 0 {
+        return Ok(0);
+    }
 
     let now_mono = crate::time::monotonic_ns();
     let deadline_mono = if abstime {
