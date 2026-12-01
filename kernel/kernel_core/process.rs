@@ -1047,6 +1047,8 @@ struct InlineFileOpsVtable {
     as_ref: unsafe fn(*const u8) -> *const (dyn FileOps + 'static),
     as_mut: unsafe fn(*mut u8) -> *mut (dyn FileOps + 'static),
     drop_in_place: unsafe fn(*mut u8),
+    size: usize,
+    align: usize,
 }
 
 impl InlineFileOpsVtable {
@@ -1071,24 +1073,281 @@ impl InlineFileOpsVtable {
             as_ref: as_ref_impl::<T>,
             as_mut: as_mut_impl::<T>,
             drop_in_place: drop_impl::<T>,
+            size: core::mem::size_of::<T>(),
+            align: core::mem::align_of::<T>(),
         }
     }
+}
+
+// ============================================================================
+// Bounded per-CPU boxed FileDescriptor backing recycle pool (Round 7)
+// ============================================================================
+
+const FD_BOX_POOL_CAP: usize = 8;
+const FD_BOX_POOL_GLOBAL_CAP: usize = 32;
+
+struct RecycledFdBox {
+    ptr: core::ptr::NonNull<u8>,
+    size: usize,
+    align: usize,
+    class: HeapClass,
+    charge: Option<HeapCharge>,
+}
+
+// SAFETY: `ptr` owns a uniquely-allocated raw heap block whose payload has been
+// dropped; `charge` is `Send`.
+unsafe impl Send for RecycledFdBox {}
+
+impl RecycledFdBox {
+    #[inline]
+    fn owner_key(&self) -> usize {
+        self.charge.as_ref().map_or(0, HeapCharge::owner_key)
+    }
+
+    #[inline]
+    fn into_raw(mut self) -> (core::ptr::NonNull<u8>, HeapCharge) {
+        let ptr = self.ptr;
+        let charge = self.charge.take().expect("recycled fd box missing charge");
+        core::mem::forget(self);
+        (ptr, charge)
+    }
+}
+
+impl Drop for RecycledFdBox {
+    fn drop(&mut self) {
+        if let Some(charge) = self.charge.take() {
+            // RF180-37: deallocate physical heap memory strictly BEFORE
+            // releasing its lifetime admission charge.
+            if self.size > 0 {
+                unsafe {
+                    let layout =
+                        core::alloc::Layout::from_size_align_unchecked(self.size, self.align);
+                    alloc::alloc::dealloc(self.ptr.as_ptr(), layout);
+                }
+            }
+            drop(charge);
+        }
+    }
+}
+
+#[repr(align(64))]
+struct PerCpuFdBoxPool {
+    count: AtomicUsize,
+    entries: Mutex<[Option<RecycledFdBox>; FD_BOX_POOL_CAP]>,
+}
+
+impl PerCpuFdBoxPool {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            entries: Mutex::new([const { None }; FD_BOX_POOL_CAP]),
+        }
+    }
+}
+
+static FD_BOX_POOLS: [PerCpuFdBoxPool; crate::MAX_CPUS] =
+    [const { PerCpuFdBoxPool::new() }; crate::MAX_CPUS];
+static FD_BOX_POOL_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static FD_BOX_POOL_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+#[inline]
+fn fd_box_pool_cpu_idx() -> usize {
+    #[cfg(target_os = "none")]
+    {
+        crate::current_cpu_id().min(crate::MAX_CPUS - 1)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+fn drain_all_recycled_fd_boxes() -> usize {
+    if FD_BOX_POOL_TOTAL.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    for slot in &FD_BOX_POOLS {
+        if slot.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut drained: [Option<RecycledFdBox>; FD_BOX_POOL_CAP] =
+            [const { None }; FD_BOX_POOL_CAP];
+        let mut local_count = 0usize;
+        if let Some(mut entries) = slot.entries.try_lock() {
+            for entry in entries.iter_mut() {
+                if let Some(item) = entry.take() {
+                    drained[local_count] = Some(item);
+                    local_count += 1;
+                }
+            }
+            if local_count != 0 {
+                slot.count.fetch_sub(local_count, Ordering::AcqRel);
+                FD_BOX_POOL_TOTAL.fetch_sub(local_count, Ordering::AcqRel);
+            }
+        }
+        for item in drained.iter_mut().take(local_count) {
+            drop(item.take());
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
+fn drain_recycled_fd_boxes_for_owner(owner_key: usize) -> usize {
+    if owner_key == 0 || FD_BOX_POOL_TOTAL.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    for slot in &FD_BOX_POOLS {
+        if slot.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut drained: [Option<RecycledFdBox>; FD_BOX_POOL_CAP] =
+            [const { None }; FD_BOX_POOL_CAP];
+        let mut local_count = 0usize;
+        {
+            let mut entries = slot.entries.lock();
+            for entry in entries.iter_mut() {
+                let matches = entry.as_ref().is_some_and(|b| b.owner_key() == owner_key);
+                if matches {
+                    if let Some(item) = entry.take() {
+                        drained[local_count] = Some(item);
+                        local_count += 1;
+                    }
+                }
+            }
+            if local_count != 0 {
+                slot.count.fetch_sub(local_count, Ordering::AcqRel);
+                FD_BOX_POOL_TOTAL.fetch_sub(local_count, Ordering::AcqRel);
+            }
+        }
+        for item in drained.iter_mut().take(local_count) {
+            drop(item.take());
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
+fn try_pop_recycled_fd_box(
+    size: usize,
+    align: usize,
+    class: HeapClass,
+    owner_key: usize,
+) -> Option<(core::ptr::NonNull<u8>, HeapCharge)> {
+    if owner_key == 0 || size == 0 || FD_BOX_POOL_TOTAL.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let slot = &FD_BOX_POOLS[fd_box_pool_cpu_idx()];
+    if slot.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut entries = slot.entries.try_lock()?;
+    for entry in entries.iter_mut() {
+        let matches = entry.as_ref().is_some_and(|b| {
+            b.size == size && b.align == align && b.class == class && b.owner_key() == owner_key
+        });
+        if matches {
+            if let Some(item) = entry.take() {
+                slot.count.fetch_sub(1, Ordering::AcqRel);
+                FD_BOX_POOL_TOTAL.fetch_sub(1, Ordering::AcqRel);
+                return Some(item.into_raw());
+            }
+        }
+    }
+    None
+}
+
+fn try_push_recycled_fd_box(
+    ptr: core::ptr::NonNull<u8>,
+    size: usize,
+    align: usize,
+    class: HeapClass,
+    charge: HeapCharge,
+) {
+    let owner_key = charge.owner_key();
+    let boxed = RecycledFdBox {
+        ptr,
+        size,
+        align,
+        class,
+        charge: Some(charge),
+    };
+    if size == 0 || owner_key == 0 || mm::heap_admission::current_owner_key() != owner_key {
+        drop(boxed);
+        return;
+    }
+    let mut cur = FD_BOX_POOL_TOTAL.load(Ordering::Acquire);
+    loop {
+        if cur >= FD_BOX_POOL_GLOBAL_CAP {
+            drop(boxed);
+            return;
+        }
+        match FD_BOX_POOL_TOTAL.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    FD_BOX_POOL_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_cache_reclaim_callback(drain_all_recycled_fd_boxes);
+        mm::heap_admission::register_owner_cache_drain_callback(drain_recycled_fd_boxes_for_owner);
+    });
+    let slot = &FD_BOX_POOLS[fd_box_pool_cpu_idx()];
+    if let Some(mut entries) = slot.entries.try_lock() {
+        for entry in entries.iter_mut() {
+            if entry.is_none() {
+                *entry = Some(boxed);
+                // lint-fetch-add: allow (bounded per-CPU fd box pool count <= FD_BOX_POOL_CAP)
+                slot.count.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+    }
+    FD_BOX_POOL_TOTAL.fetch_sub(1, Ordering::AcqRel);
+    drop(boxed);
 }
 
 enum PreparedFileDescriptorInner<T: FileOps + 'static> {
     Inline,
     Boxed {
-        storage: Box<core::mem::MaybeUninit<T>>,
+        ptr: core::ptr::NonNull<u8>,
+        class: HeapClass,
         charge: Option<HeapCharge>,
+        _marker: core::marker::PhantomData<T>,
     },
 }
 
 /// caller performs externally visible work. Finalization only initializes the
-/// already-allocated slot and unsizes its Box (or writes into the inline SBO
-/// buffer); it cannot allocate or fail.
+/// already-allocated slot and writes into the inline SBO buffer or pre-admitted
+/// boxed slot; it cannot allocate or fail.
 #[must_use = "dropping a prepared descriptor releases its private allocation and admission"]
 pub struct PreparedFileDescriptor<T: FileOps + 'static> {
     inner: PreparedFileDescriptorInner<T>,
+}
+
+impl<T: FileOps + 'static> Drop for PreparedFileDescriptor<T> {
+    fn drop(&mut self) {
+        if let PreparedFileDescriptorInner::Boxed {
+            ptr, class, charge, ..
+        } = &mut self.inner
+        {
+            if let Some(charge) = charge.take() {
+                try_push_recycled_fd_box(
+                    *ptr,
+                    core::mem::size_of::<T>(),
+                    core::mem::align_of::<T>(),
+                    *class,
+                    charge,
+                );
+            }
+        }
+    }
 }
 
 impl<T: FileOps + 'static> PreparedFileDescriptor<T> {
@@ -1098,15 +1357,30 @@ impl<T: FileOps + 'static> PreparedFileDescriptor<T> {
                 inner: PreparedFileDescriptorInner::Inline,
             });
         }
-        let bytes = allocation_charge_bytes(core::mem::size_of::<T>(), core::mem::align_of::<T>())
-            .map_err(|_| ())?;
+        let size = core::mem::size_of::<T>();
+        let align = core::mem::align_of::<T>();
+        let owner_key = mm::heap_admission::current_owner_key();
+        if let Some((ptr, charge)) = try_pop_recycled_fd_box(size, align, class, owner_key) {
+            return Ok(Self {
+                inner: PreparedFileDescriptorInner::Boxed {
+                    ptr,
+                    class,
+                    charge: Some(charge),
+                    _marker: core::marker::PhantomData,
+                },
+            });
+        }
+        let bytes = allocation_charge_bytes(size, align).map_err(|_| ())?;
         let reservation = try_reserve_heap(class, bytes).map_err(|_| ())?;
         let storage = Box::<T>::try_new_uninit().map_err(|_| ())?;
         let charge = reservation.commit().map_err(|_| ())?;
+        let ptr = unsafe { core::ptr::NonNull::new_unchecked(Box::into_raw(storage).cast::<u8>()) };
         Ok(Self {
             inner: PreparedFileDescriptorInner::Boxed {
-                storage,
+                ptr,
+                class,
                 charge: Some(charge),
+                _marker: core::marker::PhantomData,
             },
         })
     }
@@ -1114,11 +1388,10 @@ impl<T: FileOps + 'static> PreparedFileDescriptor<T> {
     /// Initialize and publish the already-admitted descriptor allocation.
     ///
     /// This function is intentionally infallible. For boxed descriptors,
-    /// `storage` is declared before `charge` both here and in [`FileDescriptor`],
-    /// so every rollback and live drop destroys/deallocates the concrete value
-    /// before releasing admission.
-    pub fn finalize(self, value: T) -> FileDescriptor {
-        match self.inner {
+    /// `Drop` destroys the concrete value and deallocates (or recycles) the
+    /// backing slot strictly before releasing admission.
+    pub fn finalize(mut self, value: T) -> FileDescriptor {
+        match &mut self.inner {
             PreparedFileDescriptorInner::Inline => {
                 debug_assert!(fd_fits_inline::<T>());
                 let mut storage = [core::mem::MaybeUninit::<u64>::uninit(); INLINE_FD_WORDS];
@@ -1133,21 +1406,22 @@ impl<T: FileOps + 'static> PreparedFileDescriptor<T> {
                 }
             }
             PreparedFileDescriptorInner::Boxed {
-                mut storage,
-                mut charge,
+                ptr, class, charge, ..
             } => {
-                unsafe {
-                    storage.as_mut_ptr().write(value);
-                }
-                let concrete = unsafe { storage.assume_init() };
-                let ops: Box<dyn FileOps> = concrete;
+                let ptr = *ptr;
+                let class = *class;
                 let charge = charge
                     .take()
                     .expect("prepared file descriptor lost its heap charge");
+                unsafe {
+                    ptr.as_ptr().cast::<T>().write(value);
+                }
                 FileDescriptor {
                     storage: FileDescriptorStorage::Boxed {
-                        ops,
-                        _charge: charge,
+                        ptr,
+                        vtable: InlineFileOpsVtable::for_type::<T>(),
+                        class,
+                        charge: Some(charge),
                     },
                 }
             }
@@ -1165,8 +1439,10 @@ enum FileDescriptorStorage {
         vtable: &'static InlineFileOpsVtable,
     },
     Boxed {
-        ops: Box<dyn FileOps>,
-        _charge: HeapCharge,
+        ptr: core::ptr::NonNull<u8>,
+        vtable: &'static InlineFileOpsVtable,
+        class: HeapClass,
+        charge: Option<HeapCharge>,
     },
 }
 
@@ -1175,24 +1451,38 @@ enum FileDescriptorStorage {
 /// Small `FileOps` handles (`<= 40` bytes, `align <= 8`, including
 /// `ConsoleFile`, `PipeHandle`, `SocketFile`, and namespace FDs) are stored
 /// inline without heap allocation or per-descriptor slab/admission overhead.
-/// Larger handles (`FileHandle`) use the boxed variant where `ops` is declared
-/// before `_charge` (RF180-37) so deallocation precedes admission release.
+/// Larger handles (`FileHandle`) use the boxed variant backed by a bounded
+/// per-CPU owner-isolated recycle pool while preserving RF180-37 drop order
+/// (payload drop + deallocate strictly before uncharge).
 pub struct FileDescriptor {
     storage: FileDescriptorStorage,
 }
 
-// SAFETY: Every concrete `T` placed into `FileDescriptorStorage::Inline`
-// implements `FileOps: Send + Sync + 'static`, and the `Boxed` variant holds
-// `Box<dyn FileOps>` (`Send + Sync`) and `HeapCharge` (`Send + Sync`).
+// SAFETY: Every concrete `T` placed into `FileDescriptorStorage::Inline` or
+// `Boxed` implements `FileOps: Send + Sync + 'static`, and `HeapCharge` is
+// `Send + Sync`.
 unsafe impl Send for FileDescriptor {}
 unsafe impl Sync for FileDescriptor {}
 
 impl Drop for FileDescriptor {
     #[inline]
     fn drop(&mut self) {
-        if let FileDescriptorStorage::Inline { buf, vtable } = &mut self.storage {
-            unsafe {
+        match &mut self.storage {
+            FileDescriptorStorage::Inline { buf, vtable } => unsafe {
                 (vtable.drop_in_place)(buf.get_mut().as_mut_ptr().cast::<u8>());
+            },
+            FileDescriptorStorage::Boxed {
+                ptr,
+                vtable,
+                class,
+                charge,
+            } => {
+                unsafe {
+                    (vtable.drop_in_place)(ptr.as_ptr());
+                }
+                if let Some(charge) = charge.take() {
+                    try_push_recycled_fd_box(*ptr, vtable.size, vtable.align, *class, charge);
+                }
             }
         }
     }
@@ -1229,7 +1519,9 @@ impl core::ops::Deref for FileDescriptor {
             FileDescriptorStorage::Inline { buf, vtable } => unsafe {
                 &*(vtable.as_ref)(buf.get().cast::<u8>())
             },
-            FileDescriptorStorage::Boxed { ops, .. } => ops.as_ref(),
+            FileDescriptorStorage::Boxed { ptr, vtable, .. } => unsafe {
+                &*(vtable.as_ref)(ptr.as_ptr())
+            },
         }
     }
 }
@@ -1241,7 +1533,9 @@ impl core::ops::DerefMut for FileDescriptor {
             FileDescriptorStorage::Inline { buf, vtable } => unsafe {
                 &mut *(vtable.as_mut)(buf.get_mut().as_mut_ptr().cast::<u8>())
             },
-            FileDescriptorStorage::Boxed { ops, .. } => ops.as_mut(),
+            FileDescriptorStorage::Boxed { ptr, vtable, .. } => unsafe {
+                &mut *(vtable.as_mut)(ptr.as_ptr())
+            },
         }
     }
 }
@@ -1253,7 +1547,9 @@ impl AsRef<dyn FileOps> for FileDescriptor {
             FileDescriptorStorage::Inline { buf, vtable } => unsafe {
                 &*(vtable.as_ref)(buf.get().cast::<u8>())
             },
-            FileDescriptorStorage::Boxed { ops, .. } => ops.as_ref(),
+            FileDescriptorStorage::Boxed { ptr, vtable, .. } => unsafe {
+                &*(vtable.as_ref)(ptr.as_ptr())
+            },
         }
     }
 }
@@ -6010,6 +6306,14 @@ impl Process {
     #[inline]
     pub fn capability_lookup(&self, cap_id: cap::CapId) -> Result<cap::CapEntry, cap::CapError> {
         self.cap_table.lookup(cap_id)
+    }
+
+    #[inline]
+    pub fn capability_with_entry<R, F>(&self, cap_id: cap::CapId, f: F) -> Result<R, cap::CapError>
+    where
+        F: FnOnce(&cap::CapEntry) -> R,
+    {
+        self.cap_table.with_entry(cap_id, f)
     }
 
     #[inline]

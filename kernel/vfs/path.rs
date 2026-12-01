@@ -107,6 +107,11 @@ pub(crate) struct MountView {
     pub root: Option<u64>,
     pub epoch: u64,
     pub transitions: AdmittedVec<RootTransition>,
+    /// 64-bit bloom filter over `mount.covered_ino & 63` for all non-root
+    /// mounts in `self.mounts`. Only trusted when `covered_bloom_count ==
+    /// self.mounts.len()` (fail-closed against direct map mutation in tests).
+    pub covered_ino_bloom: u64,
+    pub covered_bloom_count: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,7 +155,21 @@ impl MountView {
             root: None,
             epoch: 0,
             transitions: AdmittedVec::new(HeapClass::Vfs),
+            covered_ino_bloom: 0,
+            covered_bloom_count: 0,
         }
+    }
+
+    /// Recompute the covered-inode bloom summary from `self.mounts`.
+    pub(crate) fn recompute_covered_bloom(&mut self) {
+        let mut bloom = 0u64;
+        for mount in self.mounts.values() {
+            if mount.covered.is_some() {
+                bloom |= 1u64 << (mount.covered_ino & 63);
+            }
+        }
+        self.covered_ino_bloom = bloom;
+        self.covered_bloom_count = self.mounts.len();
     }
 
     pub(crate) fn root_path(&self) -> Result<ResolvedPath, FsError> {
@@ -249,6 +268,7 @@ impl MountView {
                 return Err(FsError::Invalid);
             }
         }
+        next.recompute_covered_bloom();
         Ok(next)
     }
 }
@@ -276,6 +296,7 @@ impl NamespaceMountTable {
             view.transitions =
                 AdmittedVec::try_copy_from_slice(HeapClass::Vfs, &source.transitions)
                     .map_err(|_| FsError::NoMem)?;
+            view.recompute_covered_bloom();
         }
         Arc::try_new(Self {
             view: RwLock::new(view),
@@ -556,10 +577,14 @@ fn cross_down(
     if !path.inode.is_dir() || view.mounts.len() <= 1 {
         return Ok(path);
     }
+    let bloom_valid = view.covered_bloom_count == view.mounts.len();
     for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+        let cur_ino = path.inode.ino();
+        if bloom_valid && (view.covered_ino_bloom & (1u64 << (cur_ino & 63))) == 0 {
+            return Ok(path);
+        }
         let cur_mount_id = path.mount.id;
         let cur_fs_id = path.inode.fs_id();
-        let cur_ino = path.inode.ino();
         let crossing = view.mounts.values().find(|mount| {
             mount.parent_id == cur_mount_id
                 && mount.covered_fs_id == cur_fs_id
@@ -572,7 +597,7 @@ fn cross_down(
         if no_xdev {
             return Err(FsError::CrossDev);
         }
-        if !context.permits(&path.inode.stat()?, false, false, true) {
+        if context.uid != 0 && !context.permits_dac(&path.inode.dac_meta()?, false, false, true) {
             return Err(FsError::PermDenied);
         }
         path = mount.root(view.epoch);
@@ -1046,7 +1071,8 @@ fn resolve_at_inner(
         if !current.inode.is_dir() {
             return Err(FsError::NotDir);
         }
-        if !context.permits(&current.inode.stat()?, false, false, true) {
+        if context.uid != 0 && !context.permits_dac(&current.inode.dac_meta()?, false, false, true)
+        {
             return Err(FsError::PermDenied);
         }
         if component.len() > 255 {

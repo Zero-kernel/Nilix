@@ -604,7 +604,7 @@ pub fn syscall_dispatcher(
         }
     };
     // GAP-5 exec step 2: the handed-over exec runs its own LSM exec hook.
-    let enter_verdict = if exec_handoff {
+    let enter_verdict = if exec_handoff || lsm::is_permissive_noop() {
         Ok(())
     } else {
         lsm::hook_syscall_enter(&lsm_ctx)
@@ -1299,11 +1299,13 @@ fn audit_syscall_exit(
     );
 
     // LSM hook: notify security policy of syscall exit
-    let ret = match result {
-        Ok(val) => *val as isize,
-        Err(e) => e.as_i64() as isize,
-    };
-    let _ = lsm::hook_syscall_exit(lsm_ctx, ret);
+    if !lsm::is_permissive_noop() {
+        let ret = match result {
+            Ok(val) => *val as isize,
+            Err(e) => e.as_i64() as isize,
+        };
+        let _ = lsm::hook_syscall_exit(lsm_ctx, ret);
+    }
 }
 
 /// Return safe point, signal delivery and rescheduling for every syscall.

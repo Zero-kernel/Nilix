@@ -1418,11 +1418,46 @@ pub fn copy_user_cstring_into_uninit<'a>(
         let chunk_len = chunk_end - offset;
         let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
         let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, chunk_start, chunk_len, false);
-        for i in offset..chunk_end {
+        let mut i = offset;
+        while i < chunk_end {
             let byte_addr = match start_addr.checked_add(i) {
                 Some(addr) if addr < USER_SPACE_TOP => addr,
                 _ => return Err(()),
             };
+            // Fast 8-byte SWAR scan while strictly inside the same 4 KiB page
+            // and within `chunk_end` and `USER_SPACE_TOP`. Never crosses a page
+            // boundary, so a fault can only reflect an unmapped target page.
+            if i + 8 <= chunk_end
+                && (byte_addr & 0xfff) <= (4096 - 8)
+                && byte_addr <= USER_SPACE_TOP - 8
+            {
+                let mut word = 0u64;
+                if unsafe {
+                    __zero_os_usercopy_get_u64(&mut word as *mut u64, byte_addr as *const u64)
+                } != 0
+                {
+                    return Err(());
+                }
+                let has_zero =
+                    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080;
+                let bytes = word.to_ne_bytes();
+                if has_zero == 0 {
+                    for (k, &b) in bytes.iter().enumerate() {
+                        dst[i + k].write(b);
+                    }
+                    i += 8;
+                    continue;
+                }
+                let nul_idx = (has_zero.trailing_zeros() / 8) as usize;
+                for (k, &b) in bytes[..nul_idx].iter().enumerate() {
+                    dst[i + k].write(b);
+                }
+                let len = i + nul_idx;
+                // SAFETY: Every element in `dst[..len]` was initialized above.
+                // lint-repr-c-copy: allow (initialized u8 byte prefix from SWAR usercopy)
+                let slice = unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), len) };
+                return Ok(Some(slice));
+            }
             let mut byte = 0u8;
             unsafe { copy_byte_from_user(&mut byte as *mut u8, byte_addr as *const u8) }?;
             if byte == 0 {
@@ -1432,6 +1467,7 @@ pub fn copy_user_cstring_into_uninit<'a>(
                 return Ok(Some(slice));
             }
             dst[i].write(byte);
+            i += 1;
         }
         offset = chunk_end;
     }

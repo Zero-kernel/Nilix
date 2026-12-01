@@ -1497,12 +1497,14 @@ pub(super) fn sys_open_internal(
         coverage::trace_pc(1021); // sys_open_internal entry
     }
 
-    // 获取当前进程（复用 syscall_entry_prepare 的 ProcessArc，避免 PROCESS_TABLE 读锁）
-    let process = match entry_proc {
-        Some(arc) => arc.clone(),
+    // 获取当前进程（直接借用 syscall_entry_prepare 的 ProcessArc，避免多余 Arc::clone/drop）
+    let owned_process;
+    let process: &ProcessArc = match entry_proc {
+        Some(arc) => arc,
         None => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            get_process(pid).ok_or(SyscallError::ESRCH)?
+            owned_process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &owned_process
         }
     };
 
@@ -1522,6 +1524,7 @@ pub(super) fn sys_open_internal(
     // the numeric FD slot and files.max credit, AND snapshot fs/mount_ns/user_ns
     // in ONE Process lock so VFS does not re-lock `Process` to build its
     // `OperationContext`. The guard rolls back on every `?` below.
+    let need_cwd = !path_str.starts_with('/');
     let (credentials, fd_reservation, open_snapshot) = {
         let mut proc = process.lock();
         let snapshot_seq = crate::process::fs_ctx_mutation_seq();
@@ -1531,7 +1534,7 @@ pub(super) fn sys_open_internal(
             &mut proc,
             open_flags & 0x80000 != 0,
         )?;
-        let (fs, umask) = proc.fs.snapshot();
+        let (fs, umask, cwd_omitted) = proc.fs.snapshot_for_open(need_cwd);
         let snapshot = VfsOpenProcessSnapshot {
             pid: proc.pid,
             tgid: proc.tgid,
@@ -1541,6 +1544,7 @@ pub(super) fn sys_open_internal(
             fs,
             umask,
             snapshot_seq,
+            cwd_omitted,
         };
         (credentials, fd_reservation, snapshot)
     };
@@ -1557,7 +1561,7 @@ pub(super) fn sys_open_internal(
         Some(open_snapshot),
     )?;
     publish_prepared_open(
-        &process,
+        process,
         open_flags,
         prepared,
         fd_reservation,

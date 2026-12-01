@@ -1011,10 +1011,13 @@ impl Pipe {
                             self.readable_len.store(inner.len, Ordering::Release);
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             drop(inner);
-                            let mut woke = self.write_wait.wake_all() > 0;
+                            // `notify_wait_key` executes a `SeqCst` epoch bump
+                            // after releasing `inner`, satisfying the Dekker
+                            // barrier for `wake_all_after_seqcst` / `wake_one_after_seqcst`.
                             self.notify_wait_key();
+                            let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
                             // Another reader may have slept on the reservation.
-                            if data_left && self.read_wait.wake_one().is_some() {
+                            if data_left && self.read_wait.wake_one_after_seqcst().is_some() {
                                 woke = true;
                             }
                             if woke {
@@ -1075,10 +1078,13 @@ impl Pipe {
                             self.readable_len.store(inner.len, Ordering::Release);
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             drop(inner);
-                            let mut woke = self.write_wait.wake_all() > 0;
+                            // `notify_wait_key` executes a `SeqCst` epoch bump
+                            // after releasing `inner`, satisfying the Dekker
+                            // barrier for `wake_all_after_seqcst` / `wake_one_after_seqcst`.
                             self.notify_wait_key();
+                            let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
                             // Another reader may have slept on the reservation.
-                            if data_left && self.read_wait.wake_one().is_some() {
+                            if data_left && self.read_wait.wake_one_after_seqcst().is_some() {
                                 woke = true;
                             }
                             if woke {
@@ -1300,8 +1306,11 @@ impl Pipe {
                     self.readable_len.store(inner.len, Ordering::Release);
                     debug_assert_eq!(count, src.len());
                     drop(inner);
-                    let woke = self.read_wait.wake_one().is_some();
+                    // `notify_wait_key` executes a `SeqCst` epoch bump after
+                    // releasing `inner`, satisfying the Dekker barrier for
+                    // `wake_one_after_seqcst` without a redundant `mfence`.
                     self.notify_wait_key();
+                    let woke = self.read_wait.wake_one_after_seqcst().is_some();
                     if woke {
                         kernel_core::wait_kick::flush_wake_kicks();
                     }
@@ -1337,8 +1346,11 @@ impl Pipe {
                     self.readable_len.store(inner.len, Ordering::Release);
                     debug_assert_eq!(count, src.len());
                     drop(inner);
-                    let woke = self.read_wait.wake_one().is_some();
+                    // `notify_wait_key` executes a `SeqCst` epoch bump after
+                    // releasing `inner`, satisfying the Dekker barrier for
+                    // `wake_one_after_seqcst` without a redundant `mfence`.
                     self.notify_wait_key();
+                    let woke = self.read_wait.wake_one_after_seqcst().is_some();
                     if woke {
                         kernel_core::wait_kick::flush_wake_kicks();
                     }
@@ -1453,15 +1465,27 @@ impl Pipe {
     }
 
     /// 增加读端引用
+    #[inline]
     fn add_reader(&self) {
-        // R161-14 FIX: saturating, like the decrement. No `inner`: see `readers`.
-        let _ = saturating_step(&self.readers, true);
+        // Fast single-instruction `lock xadd` when far below saturation;
+        // saturating CAS fallback preserves R161-14 near `usize::MAX`.
+        if self.readers.load(Ordering::Relaxed) < (usize::MAX >> 1) {
+            // lint-fetch-add: allow (guarded below usize::MAX/2; R161-14 saturating fallback)
+            self.readers.fetch_add(1, Ordering::AcqRel);
+        } else {
+            let _ = saturating_step(&self.readers, true);
+        }
     }
 
     /// 增加写端引用
+    #[inline]
     fn add_writer(&self) {
-        // R161-14 FIX: saturating, like the decrement. No `inner`: see `writers`.
-        let _ = saturating_step(&self.writers, true);
+        if self.writers.load(Ordering::Relaxed) < (usize::MAX >> 1) {
+            // lint-fetch-add: allow (guarded below usize::MAX/2; R161-14 saturating fallback)
+            self.writers.fetch_add(1, Ordering::AcqRel);
+        } else {
+            let _ = saturating_step(&self.writers, true);
+        }
     }
 
     /// 获取管道状态
