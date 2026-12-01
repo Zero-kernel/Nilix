@@ -505,8 +505,8 @@ fn prepare_syscall_open_at_with_proc(
             .map_err(fs_error_to_syscall)?,
     };
 
-    let descriptor = VFS
-        .open_at_with_resolve_using(
+    let (descriptor, cached_stat) = VFS
+        .open_at_with_resolve_using_with_stat(
             dirfd,
             path,
             open_flags,
@@ -521,6 +521,11 @@ fn prepare_syscall_open_at_with_proc(
     #[cfg(not(feature = "open_fault_probe"))]
     let finalize = finish_syscall_open;
     let prepared = kernel_core::syscall::PreparedVfsOpen::new(descriptor, finalize);
+    let prepared = if let Some((dev, ino, mode)) = cached_stat {
+        prepared.with_cached_stat(dev, ino, mode)
+    } else {
+        prepared
+    };
     #[cfg(feature = "open_fault_probe")]
     let prepared = prepared.with_fault_probe(probe);
     Ok(prepared)
@@ -540,10 +545,12 @@ fn finish_open_using(
         .as_any()
         .downcast_ref::<FileHandle>()
         .ok_or(FsError::BadFd)?;
-    let context = file.pending_context.lock().take();
     if !file.flags().is_truncate() || !file.flags().is_writable() {
         return Ok(false);
     }
+    let context = file.pending_context.lock().take();
+    file.has_pending_context
+        .store(false, core::sync::atomic::Ordering::Release);
     let stat = file.inode.stat()?;
     if stat.mode.file_type != FileType::Regular {
         return Ok(false);

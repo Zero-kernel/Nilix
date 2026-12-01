@@ -307,8 +307,18 @@ pub(super) static SOCKET_WAITER_CLEANUP_PENDING: AtomicBool = AtomicBool::new(fa
 /// Provides true blocking waits with scheduler integration and timeout support.
 pub struct KernelSocketWaitHooks;
 
-impl net::SocketWaitHooks for KernelSocketWaitHooks {
-    fn wait(&self, queue: &net::WaitQueue, timeout_ns: Option<u64>) -> net::WaitOutcome {
+impl KernelSocketWaitHooks {
+    fn wait_impl(
+        &self,
+        queue: &net::WaitQueue,
+        expected_epoch: Option<u64>,
+        timeout_ns: Option<u64>,
+    ) -> net::WaitOutcome {
+        if let Some(epoch) = expected_epoch {
+            if queue.wake_epoch() != epoch {
+                return net::WaitOutcome::Woken;
+            }
+        }
         // Get current process
         let pid = match current_pid() {
             Some(p) => p,
@@ -331,9 +341,9 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         let queue_addr = queue as *const _ as usize;
 
         // Dekker waiter guard: increment `queue.waiters` with `SeqCst` BEFORE
-        // registering and checking `try_consume_wakeup()`, and decrement on any
-        // return path so `wake_one`/`wake_all` can safely skip `SOCKET_WAITERS`
-        // when zero waiters are active or arming on this queue.
+        // registering and checking `try_consume_wakeup()` / `wake_epoch()`, and
+        // decrement on any return path so `wake_one`/`wake_all` can safely skip
+        // `SOCKET_WAITERS` when zero waiters are active or arming on this queue.
         struct QueueWaiterGuard<'a>(&'a net::WaitQueue);
         impl Drop for QueueWaiterGuard<'_> {
             #[inline]
@@ -345,7 +355,7 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         let _queue_waiter_guard = QueueWaiterGuard(queue);
 
         // Phase 1: Add to wait queue and mark blocked (with interrupts disabled)
-        // R152-2 FIX: Consume wake token *after* registering the waiter,
+        // R152-2 FIX: Check pending wake *after* registering the waiter,
         // while interrupts are disabled and SOCKET_WAITERS is locked.
         // This closes the missed-wakeup race where wake_one() can run between
         // a pre-check and waiter registration.
@@ -369,9 +379,13 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
                 }
 
                 // R152-2 FIX: Check for pending wake AFTER registration.
-                // If a wake arrived before we registered, consume the token and
-                // remove ourselves — no need to block.
-                if queue.try_consume_wakeup() {
+                // If a wake arrived before we registered, remove ourselves —
+                // no need to block.
+                let woken = match expected_epoch {
+                    Some(epoch) => queue.wake_epoch() != epoch,
+                    None => queue.try_consume_wakeup(),
+                };
+                if woken {
                     waiters.remove_waiter(queue_addr, pid, Some(my_gen));
                     return (my_gen, Some(net::WaitOutcome::Woken), false);
                 }
@@ -551,6 +565,21 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         }
 
         net::WaitOutcome::Woken
+    }
+}
+
+impl net::SocketWaitHooks for KernelSocketWaitHooks {
+    fn wait(&self, queue: &net::WaitQueue, timeout_ns: Option<u64>) -> net::WaitOutcome {
+        self.wait_impl(queue, None, timeout_ns)
+    }
+
+    fn wait_since(
+        &self,
+        queue: &net::WaitQueue,
+        expected_epoch: u64,
+        timeout_ns: Option<u64>,
+    ) -> net::WaitOutcome {
+        self.wait_impl(queue, Some(expected_epoch), timeout_ns)
     }
 
     fn wake_one(&self, queue: &net::WaitQueue) {
@@ -2226,6 +2255,7 @@ pub(super) fn classify_rw_fd_unified(
     fd: i32,
     count: usize,
     entry_proc: Option<&ProcessArc>,
+    need_unix_cred: bool,
 ) -> Result<RwFdLookup, SyscallError> {
     let owned_proc;
     let process = match entry_proc {
@@ -2248,13 +2278,14 @@ pub(super) fn classify_rw_fd_unified(
         Unix {
             cap_id: cap::CapId,
             unix_id: u64,
+            cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
             entry: cap::CapEntry,
             caller_ns_id: cap::NamespaceId,
             ctx: lsm::ProcessCtx,
-            host_tgid: crate::process::ProcessId,
+            cred: crate::unix_socket::UnixPeerCred,
             ns_euid: u32,
             ns_egid: u32,
-            user_ns: Arc<crate::user_namespace::UserNamespace>,
+            non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
         },
     }
 
@@ -2307,16 +2338,39 @@ pub(super) fn classify_rw_fd_unified(
             let ns_euid = creds.euid;
             let ns_egid = creds.egid;
             drop(creds);
+            let cached_sock = unix_file.cached_sock_upgrade();
+            let (cred, non_root_user_ns) = if !need_unix_cred {
+                (crate::unix_socket::UnixPeerCred::default(), None)
+            } else if proc.user_ns.is_root() {
+                (
+                    crate::unix_socket::UnixPeerCred {
+                        host_tgid: proc.tgid,
+                        host_uid: Some(ns_euid),
+                        host_gid: Some(ns_egid),
+                    },
+                    None,
+                )
+            } else {
+                (
+                    crate::unix_socket::UnixPeerCred {
+                        host_tgid: proc.tgid,
+                        host_uid: None,
+                        host_gid: None,
+                    },
+                    Some(proc.user_ns.clone()),
+                )
+            };
             RawRwKind::Unix {
                 cap_id,
                 unix_id,
+                cached_sock,
                 entry,
                 caller_ns_id,
                 ctx,
-                host_tgid: proc.tgid,
+                cred,
                 ns_euid,
                 ns_egid,
-                user_ns: proc.user_ns.clone(),
+                non_root_user_ns,
             }
         } else {
             return Ok(RwFdLookup::Other {
@@ -2351,32 +2405,34 @@ pub(super) fn classify_rw_fd_unified(
         RawRwKind::Unix {
             cap_id,
             unix_id,
+            cached_sock,
             entry,
             caller_ns_id,
             ctx,
-            host_tgid,
+            mut cred,
             ns_euid,
             ns_egid,
-            user_ns,
+            non_root_user_ns,
         } => {
-            let sock = crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?;
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+            };
             if sock.net_ns_id != caller_ns_id {
                 return Err(SyscallError::EACCES);
             }
             let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
-            let host_uid = user_ns.map_uid_from_ns(ns_euid);
-            let host_gid = user_ns.map_gid_from_ns(ns_egid);
+            if let Some(user_ns) = non_root_user_ns {
+                cred.host_uid = user_ns.map_uid_from_ns(ns_euid);
+                cred.host_gid = user_ns.map_gid_from_ns(ns_egid);
+            }
             Ok(RwFdLookup::Socket(ResolvedSocketFd::Unix {
                 cap_id,
                 entry,
                 sock,
                 nonblock,
                 ctx,
-                cred: crate::unix_socket::UnixPeerCred {
-                    host_tgid,
-                    host_uid,
-                    host_gid,
-                },
+                cred,
             }))
         }
     }
@@ -2385,6 +2441,7 @@ pub(super) fn classify_rw_fd_unified(
 pub(super) fn resolve_socket_fd_unified(
     fd: i32,
     entry_proc: Option<&ProcessArc>,
+    need_unix_cred: bool,
 ) -> Result<SocketFdLookup, SyscallError> {
     let owned_proc;
     let process = match entry_proc {
@@ -2407,13 +2464,14 @@ pub(super) fn resolve_socket_fd_unified(
         Unix {
             cap_id: cap::CapId,
             unix_id: u64,
+            cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
             entry: cap::CapEntry,
             caller_ns_id: cap::NamespaceId,
             ctx: lsm::ProcessCtx,
-            host_tgid: crate::process::ProcessId,
+            cred: crate::unix_socket::UnixPeerCred,
             ns_euid: u32,
             ns_egid: u32,
-            user_ns: Arc<crate::user_namespace::UserNamespace>,
+            non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
         },
     }
 
@@ -2457,16 +2515,39 @@ pub(super) fn resolve_socket_fd_unified(
             let ns_euid = creds.euid;
             let ns_egid = creds.egid;
             drop(creds);
+            let cached_sock = unix_file.cached_sock_upgrade();
+            let (cred, non_root_user_ns) = if !need_unix_cred {
+                (crate::unix_socket::UnixPeerCred::default(), None)
+            } else if proc.user_ns.is_root() {
+                (
+                    crate::unix_socket::UnixPeerCred {
+                        host_tgid: proc.tgid,
+                        host_uid: Some(ns_euid),
+                        host_gid: Some(ns_egid),
+                    },
+                    None,
+                )
+            } else {
+                (
+                    crate::unix_socket::UnixPeerCred {
+                        host_tgid: proc.tgid,
+                        host_uid: None,
+                        host_gid: None,
+                    },
+                    Some(proc.user_ns.clone()),
+                )
+            };
             RawFdKind::Unix {
                 cap_id,
                 unix_id,
+                cached_sock,
                 entry,
                 caller_ns_id,
                 ctx,
-                host_tgid: proc.tgid,
+                cred,
                 ns_euid,
                 ns_egid,
-                user_ns: proc.user_ns.clone(),
+                non_root_user_ns,
             }
         } else {
             return Ok(SocketFdLookup::NotSocket);
@@ -2499,24 +2580,27 @@ pub(super) fn resolve_socket_fd_unified(
         RawFdKind::Unix {
             cap_id,
             unix_id,
+            cached_sock,
             entry,
             caller_ns_id,
             ctx,
-            host_tgid,
+            mut cred,
             ns_euid,
             ns_egid,
-            user_ns,
+            non_root_user_ns,
         } => {
-            let sock = crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?;
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+            };
             if sock.net_ns_id != caller_ns_id {
                 return Err(SyscallError::EACCES);
             }
             let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
-            let cred = crate::unix_socket::UnixPeerCred {
-                host_tgid,
-                host_uid: user_ns.map_uid_from_ns(ns_euid),
-                host_gid: user_ns.map_gid_from_ns(ns_egid),
-            };
+            if let Some(user_ns) = non_root_user_ns {
+                cred.host_uid = user_ns.map_uid_from_ns(ns_euid);
+                cred.host_gid = user_ns.map_gid_from_ns(ns_egid);
+            }
             Ok(SocketFdLookup::Resolved(ResolvedSocketFd::Unix {
                 cap_id,
                 entry,
@@ -2539,7 +2623,7 @@ pub(super) fn sys_sendto(
     addrlen: u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    let resolved = match resolve_socket_fd_unified(fd, entry_proc)? {
+    let resolved = match resolve_socket_fd_unified(fd, entry_proc, true)? {
         SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
         SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
         SocketFdLookup::Resolved(r) => r,
@@ -2965,7 +3049,7 @@ pub(super) fn sys_recvfrom(
     addrlen: *mut u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    let resolved = match resolve_socket_fd_unified(fd, entry_proc)? {
+    let resolved = match resolve_socket_fd_unified(fd, entry_proc, false)? {
         SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
         SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
         SocketFdLookup::Resolved(r) => r,

@@ -584,13 +584,32 @@ impl Vfs {
     where
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
     {
+        self.open_at_with_resolve_using_with_stat(
+            dirfd, name, flags, mode, resolve, prepare, context,
+        )
+        .map(|(fd, _)| fd)
+    }
+
+    pub(super) fn open_at_with_resolve_using_with_stat<P>(
+        &self,
+        dirfd: i32,
+        name: &str,
+        flags: OpenFlags,
+        mode: u16,
+        resolve: ResolveFlags,
+        prepare: P,
+        context: OperationContext,
+    ) -> Result<(FileDescriptor, Option<(u64, u64, u32)>), FsError>
+    where
+        P: FnOnce() -> Result<PreparedFileHandle, FsError>,
+    {
         let base_handle = Self::dirfd_base_handle(
             &context,
             dirfd,
             name,
             resolve.beneath() || resolve.in_root(),
         )?;
-        self.open_at_authorized(
+        self.open_at_authorized_with_stat(
             base_handle.as_ref(),
             name,
             flags,
@@ -639,8 +658,37 @@ impl Vfs {
         resolve: ResolveFlags,
         prepare: P,
         context: OperationContext,
-        mut authorize: H,
+        authorize: H,
     ) -> Result<FileDescriptor, FsError>
+    where
+        P: FnOnce() -> Result<PreparedFileHandle, FsError>,
+        H: FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
+    {
+        self.open_at_authorized_with_stat(
+            base_handle,
+            name,
+            flags,
+            mode,
+            resolve,
+            prepare,
+            context,
+            authorize,
+        )
+        .map(|(fd, _)| fd)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_at_authorized_with_stat<P, H>(
+        &self,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        mode: u16,
+        resolve: ResolveFlags,
+        prepare: P,
+        context: OperationContext,
+        mut authorize: H,
+    ) -> Result<(FileDescriptor, Option<(u64, u64, u32)>), FsError>
     where
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
         H: FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
@@ -670,15 +718,16 @@ impl Vfs {
             Ok(stat)
         };
         let table = self.ensure_namespace_table(&context.namespace)?;
-        let plan = {
+        let (plan, static_no_symlink, seq_before) = {
             let _topology = topology::read();
+            let seq = topology::sequence();
             let view = table.view.read();
             context.revalidate()?;
             let base = match base_handle {
                 Some(h) => Some(h.resolved_path(&view)?),
                 None => None,
             };
-            path::resolve_at(
+            let (plan, stable) = path::resolve_at_tracked(
                 &context,
                 &view,
                 base.as_ref(),
@@ -686,9 +735,11 @@ impl Vfs {
                 resolve,
                 final_link,
                 flags.is_create(),
-            )?
+            )?;
+            (plan, stable, seq)
         };
         let mut authorized_mode = None;
+        let mut authorized_stat_summary: Option<(u64, u64, u32)> = None;
         match &plan {
             Resolution::Found(path) => {
                 if flags.is_create() && flags.is_exclusive() {
@@ -697,6 +748,7 @@ impl Vfs {
                 let stat = check_file(path)?;
                 authorize(&context, path, &stat)?;
                 authorized_mode = Some(stat.mode.to_raw());
+                authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
             }
             Resolution::Missing { parent, name } => {
                 let stat = parent.inode.stat()?;
@@ -715,28 +767,42 @@ impl Vfs {
             let _topology = topology::read();
             let view = table.view.read();
             context.revalidate()?;
-            let base = match base_handle {
-                Some(h) => Some(h.resolved_path(&view)?),
-                None => None,
-            };
-            let current = path::resolve_at(
-                &context,
-                &view,
-                base.as_ref(),
-                name,
-                resolve,
-                final_link,
-                false,
-            )?;
-            match current {
-                Resolution::Found(current) if expected.same(&current) => {
-                    let stat = check_file(&current)?;
-                    if Some(stat.mode.to_raw()) != authorized_mode {
-                        return Err(FsError::Again);
+            if static_no_symlink
+                && base_handle.is_none()
+                && topology::sequence() == seq_before
+                && view.epoch == expected.epoch
+            {
+                // Zero VFS structural/metadata mutations (`topology::write()`
+                // covers create/unlink/rename/mount/umount/chmod/chown/setattr),
+                // zero mount-view changes, and revalidated credentials/root/cwd
+                // prove `name` still resolves identically to `expected` with
+                // unchanged DAC/mode metadata from Pass 1.
+                (expected.clone(), false)
+            } else {
+                let base = match base_handle {
+                    Some(h) => Some(h.resolved_path(&view)?),
+                    None => None,
+                };
+                let current = path::resolve_at(
+                    &context,
+                    &view,
+                    base.as_ref(),
+                    name,
+                    resolve,
+                    final_link,
+                    false,
+                )?;
+                match current {
+                    Resolution::Found(current) if expected.same(&current) => {
+                        let stat = check_file(&current)?;
+                        if Some(stat.mode.to_raw()) != authorized_mode {
+                            return Err(FsError::Again);
+                        }
+                        authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
+                        (current, false)
                     }
-                    (current, false)
+                    _ => return Err(FsError::Again),
                 }
-                _ => return Err(FsError::Again),
             }
         } else {
             let topology = topology::write();
@@ -810,11 +876,15 @@ impl Vfs {
             {
                 return Err(FsError::Again);
             }
+            authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
         }
-        resolved
-            .inode
-            .clone()
-            .open(flags, prepared.bind_path(&resolved, context))
+        let prepared = if flags.is_truncate() && flags.is_writable() {
+            prepared.bind_path(&resolved, context)
+        } else {
+            prepared.bind_mount_only(&resolved)
+        };
+        let fd = resolved.inode.clone().open(flags, prepared)?;
+        Ok((fd, authorized_stat_summary))
     }
 
     fn stat_using(

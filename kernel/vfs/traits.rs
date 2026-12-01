@@ -723,6 +723,12 @@ impl PreparedFileHandle {
         self
     }
 
+    pub(crate) fn bind_mount_only(mut self, path: &crate::path::ResolvedPath) -> Self {
+        self.owner = Some(FileLifetime::Mount(path.mount.clone()));
+        self.context = None;
+        self
+    }
+
     pub fn finalize(
         self,
         inode: Arc<dyn Inode>,
@@ -761,13 +767,15 @@ impl PreparedFileHandle {
         self.offset
             .status()
             .store(flags.0 & FILE_STATUS_MUTABLE, Ordering::Relaxed);
+        let has_pending_context = self.context.is_some();
         self.descriptor.finalize(FileHandle {
             inode,
             offset: self.offset,
             flags,
             seekable,
-            cap_id: spin::once::Once::new(), // U.S2 SLICE-3B: born uninitialized; set at install
+            cap_id: core::sync::atomic::AtomicU64::new(0), // U.S2 SLICE-3B: born uninitialized; set at install
             owner,
+            has_pending_context: core::sync::atomic::AtomicBool::new(has_pending_context),
             pending_context: spin::Mutex::new(self.context),
             fifo_end,
         })
@@ -779,6 +787,7 @@ pub struct FileHandle {
     /// The underlying inode
     pub inode: Arc<dyn Inode>,
     owner: FileLifetime,
+    pub(crate) has_pending_context: core::sync::atomic::AtomicBool,
     pub(crate) pending_context: spin::Mutex<Option<crate::context::OperationContext>>,
     /// Current file offset (shared via Arc for clone to share offset)
     pub offset: SharedFileOffset,
@@ -786,17 +795,9 @@ pub struct FileHandle {
     flags: OpenFlags,
     /// Whether this handle supports seeking
     pub seekable: bool,
-    /// U.S2 SLICE-3B: Capability ID for this regular file handle.
-    ///
-    /// Allocated lazily on first successful fd install (set by the syscall layer
-    /// via set_cap_id after LSM authorization). OnceCell ensures immutability after
-    /// first write — a handle can be installed at most once, and clone() preserves
-    /// the cap_id so dup/fork children share the same capability identity.
-    ///
-    /// None (uninitialized) means this handle was never successfully installed in
-    /// an fd_table (e.g., open failed after PreparedFileHandle allocation but before
-    /// install). The FileOps::cap_id() accessor returns None for uninstalled handles.
-    pub(crate) cap_id: spin::once::Once<cap::CapId>,
+    /// U.S2 SLICE-3B: Capability ID for this regular file handle (`0` = unset,
+    /// write-once via CAS so dup/fork clones share capability identity).
+    pub(crate) cap_id: core::sync::atomic::AtomicU64,
     /// N2.3: Active FIFO endpoint guard when this handle refers to an open named pipe.
     fifo_end: Option<crate::ramfs::FifoEnd>,
 }
@@ -808,27 +809,25 @@ pub struct FileHandle {
 /// This enables fd_read/fd_write to release the process lock before performing
 /// potentially blocking I/O operations while maintaining correct file position.
 ///
-/// U.S2 SLICE-3B: Clone also copies the cap_id if set. OnceCell's poll() is
-/// lock-free; if the original has a cap_id, the clone gets the same cap_id
-/// (dup/fork children share capability identity). If unset, the clone stays unset.
+/// U.S2 SLICE-3B: Clone also copies the cap_id if set.
 impl Clone for FileHandle {
     fn clone(&self) -> Self {
-        assert!(
-            self.pending_context.lock().is_none(),
-            "unfinalized file handle cloned"
-        );
-        let cap_id = spin::once::Once::new();
-        if let Some(&id) = self.cap_id.poll() {
-            cap_id.call_once(|| id);
+        if self.has_pending_context.load(Ordering::Acquire) {
+            assert!(
+                self.pending_context.lock().is_none(),
+                "unfinalized file handle cloned"
+            );
         }
+        let raw_cap = self.cap_id.load(Ordering::Acquire);
         Self {
             inode: Arc::clone(&self.inode),
             owner: self.owner.clone(),
+            has_pending_context: core::sync::atomic::AtomicBool::new(false),
             pending_context: spin::Mutex::new(None),
             offset: self.offset.clone(),
             flags: self.flags,
             seekable: self.seekable,
-            cap_id,
+            cap_id: core::sync::atomic::AtomicU64::new(raw_cap),
             fifo_end: self.fifo_end.clone(),
         }
     }
@@ -937,19 +936,22 @@ impl FileHandle {
     /// N4.1 (`SCM_RIGHTS`): clone this handle with a fresh unbound `cap_id`
     /// so the receiving process can install its own capability entry.
     fn try_clone_detached_descriptor(&self) -> Result<FileDescriptor, ()> {
-        assert!(
-            self.pending_context.lock().is_none(),
-            "unfinalized file handle cloned for transfer"
-        );
+        if self.has_pending_context.load(Ordering::Acquire) {
+            assert!(
+                self.pending_context.lock().is_none(),
+                "unfinalized file handle cloned for transfer"
+            );
+        }
         let prepared = FileDescriptor::try_prepare(HeapClass::Vfs)?;
         let detached = Self {
             inode: Arc::clone(&self.inode),
             owner: self.owner.clone(),
+            has_pending_context: core::sync::atomic::AtomicBool::new(false),
             pending_context: spin::Mutex::new(None),
             offset: self.offset.clone(),
             flags: self.flags,
             seekable: self.seekable,
-            cap_id: spin::once::Once::new(),
+            cap_id: core::sync::atomic::AtomicU64::new(0),
             fifo_end: self.fifo_end.clone(),
         };
         Ok(prepared.finalize(detached))
@@ -966,7 +968,9 @@ impl FileHandle {
     ///
     /// Panics if called twice with different cap_ids (impossible under correct usage).
     pub(crate) fn set_cap_id(&self, id: cap::CapId) {
-        self.cap_id.call_once(|| id);
+        let _ = self
+            .cap_id
+            .compare_exchange(0, id.raw(), Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Read from current offset
@@ -1162,7 +1166,8 @@ impl FileOps for FileHandle {
     /// None if this handle was never installed (e.g., open failed after allocation
     /// but before install, or a transient clone used for lock-free I/O).
     fn cap_id(&self) -> Option<cap::CapId> {
-        self.cap_id.poll().copied()
+        let raw = self.cap_id.load(Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
     }
 
     /// U.S2 SLICE-3B: Set the capability ID for this file handle.

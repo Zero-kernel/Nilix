@@ -44,6 +44,11 @@ pub(crate) struct Mount {
     pub fs: Arc<dyn FileSystem>,
     pub covered: Option<Arc<dyn Inode>>,
     pub parent: Option<Edge<Mount>>,
+    /// Cached `(parent_mount_id, covered_fs_id, covered_ino)` for zero-vtable
+    /// `cross_down()` mount-point matching (`0` when root mount).
+    pub parent_id: u64,
+    pub covered_fs_id: u64,
+    pub covered_ino: u64,
     _charge: HeapCharge,
 }
 
@@ -67,6 +72,10 @@ impl Mount {
         covered: Option<&ResolvedPath>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
+        let (parent_id, covered_fs_id, covered_ino) = match covered {
+            Some(path) => (path.mount.id, path.inode.fs_id(), path.inode.ino()),
+            None => (0, 0, 0),
+        };
         let parent = covered
             .map(|path| Edge::try_new(path.mount.clone(), retirement))
             .transpose()?;
@@ -76,6 +85,9 @@ impl Mount {
             fs,
             covered,
             parent,
+            parent_id,
+            covered_fs_id,
+            covered_ino,
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
@@ -538,14 +550,21 @@ fn cross_down(
     context: &OperationContext,
     no_xdev: bool,
 ) -> Result<ResolvedPath, FsError> {
+    // Mounts can only cover directory inodes (enforced by `insert_mount`).
+    // Regular files / symlinks / sockets and single-mount namespaces can never
+    // trigger a mount crossing.
+    if !path.inode.is_dir() || view.mounts.len() <= 1 {
+        return Ok(path);
+    }
     for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+        let cur_mount_id = path.mount.id;
+        let cur_fs_id = path.inode.fs_id();
+        let cur_ino = path.inode.ino();
         let crossing = view.mounts.values().find(|mount| {
-            mount.parent.as_ref().map(|edge| edge.id) == Some(path.mount.id)
-                && mount
-                    .covered
-                    .as_ref()
-                    .map(|inode| (inode.fs_id(), inode.ino()))
-                    == Some((path.inode.fs_id(), path.inode.ino()))
+            mount.parent_id == cur_mount_id
+                && mount.covered_fs_id == cur_fs_id
+                && mount.covered_ino == cur_ino
+                && mount.covered.is_some()
         });
         let Some(mount) = crossing else {
             return Ok(path);
@@ -796,7 +815,7 @@ pub(crate) fn resolve(
         allow_missing,
         false,
     )
-    .map(|(res, _, _)| res)
+    .map(|(res, _, _, _)| res)
 }
 
 /// N4: How a resolved executable maps to an [`ExecFileHandle`].
@@ -822,9 +841,16 @@ pub(crate) fn resolve_with_canonical_path(
     flags: ResolveFlags,
     final_link: FinalLink,
 ) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
-    let (res, canonical, binding) =
+    let (res, canonical, binding, _) =
         resolve_at_inner(context, view, None, input, flags, final_link, false, true)?;
     Ok((res.found()?, canonical, binding))
+}
+
+/// Returns `true` iff `fs` is a VFS-serialized static filesystem whose every
+/// structural and metadata mutation acquires `topology::write()`.
+#[inline]
+fn is_static_topology_fs(fs: &Arc<dyn FileSystem>) -> bool {
+    matches!(fs.fs_type(), "ramfs" | "ext2")
 }
 
 /// N2.3: General path resolution starting either from `cwd` (`base == None`,
@@ -848,7 +874,33 @@ pub(crate) fn resolve_at(
         allow_missing,
         false,
     )
-    .map(|(res, _, _)| res)
+    .map(|(res, _, _, _)| res)
+}
+
+/// Like [`resolve_at`], additionally returning `true` iff zero symlinks were
+/// traversed and every visited mount belonged to a static VFS-serialized
+/// filesystem (`ramfs`/`ext2`), allowing `open_at_authorized` to prove Pass-2
+/// invariance via `topology::sequence()` + `view.epoch` + `context.revalidate()`.
+pub(crate) fn resolve_at_tracked(
+    context: &OperationContext,
+    view: &MountView,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+) -> Result<(Resolution, bool), FsError> {
+    resolve_at_inner(
+        context,
+        view,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        false,
+    )
+    .map(|(res, _, _, stable)| (res, stable))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -861,7 +913,7 @@ fn resolve_at_inner(
     final_link: FinalLink,
     allow_missing: bool,
     want_canonical: bool,
-) -> Result<(Resolution, Option<String>, ExecBinding), FsError> {
+) -> Result<(Resolution, Option<String>, ExecBinding, bool), FsError> {
     validate_path(input)?;
     if flags.bits() & !0x3f != 0 || (flags.beneath() && flags.in_root()) {
         return Err(FsError::Invalid);
@@ -917,6 +969,7 @@ fn resolve_at_inner(
     let mut pending_owned: Option<String> = None;
     let mut cursor = 0;
     let mut symlinks = 0;
+    let mut all_static_fs = is_static_topology_fs(&current.mount.fs);
     let mut last_step: Option<(ResolvedPath, ExecEntryName)> = None;
     let mut carried_exec: Option<(Arc<ExecFileHandle>, String)> = None;
     loop {
@@ -947,6 +1000,7 @@ fn resolve_at_inner(
                         Resolution::Found(current),
                         canonical,
                         ExecBinding::ReusedHandle(orig_handle),
+                        false,
                     ));
                 }
             }
@@ -974,7 +1028,12 @@ fn resolve_at_inner(
             } else {
                 ExecBinding::NewLocation(None)
             };
-            return Ok((Resolution::Found(current), canonical, binding));
+            return Ok((
+                Resolution::Found(current),
+                canonical,
+                binding,
+                all_static_fs && symlinks == 0,
+            ));
         }
         let end = pending[cursor..]
             .find('/')
@@ -1036,6 +1095,7 @@ fn resolve_at_inner(
                     },
                     None,
                     ExecBinding::NewLocation(None),
+                    false,
                 ));
             }
             Err(error) => return Err(error),
@@ -1053,6 +1113,9 @@ fn resolve_at_inner(
             context,
             flags.no_xdev(),
         )?;
+        if all_static_fs && !is_static_topology_fs(&next.mount.fs) {
+            all_static_fs = false;
+        }
         if next.inode.is_symlink() {
             if flags.no_symlinks() || (flags.no_magiclinks() && next.mount.fs.fs_type() == "proc") {
                 return Err(FsError::SymlinkLoop);
@@ -1077,7 +1140,7 @@ fn resolve_at_inner(
                         } else {
                             ExecBinding::NewLocation(None)
                         };
-                        return Ok((Resolution::Found(next), canonical, binding));
+                        return Ok((Resolution::Found(next), canonical, binding, false));
                     }
                     FinalLink::Reject => return Err(FsError::SymlinkLoop),
                     FinalLink::Follow => {}

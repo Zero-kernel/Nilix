@@ -874,13 +874,16 @@ impl Drop for SocketFile {
 
 /// N4.1: `AF_UNIX` socket file descriptor wrapper for `fd_table`.
 ///
-/// 16 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
+/// 24 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
+/// Caches a `Weak<UnixSocketState>` so hot `read`/`write`/`sendto`/`recvfrom`
+/// calls resolve the socket without locking the global `UNIX_TABLE`.
 pub(crate) struct UnixSocketFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub(super) unix_id: u64,
+    cached_sock: alloc::sync::Weak<crate::unix_socket::UnixSocketState>,
 }
 
-const _: () = assert!(core::mem::size_of::<UnixSocketFile>() == 16);
+const _: () = assert!(core::mem::size_of::<UnixSocketFile>() == 24);
 
 impl Clone for UnixSocketFile {
     fn clone(&self) -> Self {
@@ -889,6 +892,7 @@ impl Clone for UnixSocketFile {
                 self.cap_id.load(core::sync::atomic::Ordering::Acquire),
             ),
             unix_id: self.unix_id,
+            cached_sock: self.cached_sock.clone(),
         }
     }
 }
@@ -898,14 +902,49 @@ impl UnixSocketFile {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
             unix_id,
+            cached_sock: alloc::sync::Weak::new(),
         }
     }
 
-    pub(super) fn new_detached(unix_id: u64) -> Self {
+    pub(super) fn new_with_sock(
+        cap_id: cap::CapId,
+        sock: &alloc::sync::Arc<crate::unix_socket::UnixSocketState>,
+    ) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            unix_id: sock.id,
+            cached_sock: alloc::sync::Arc::downgrade(sock),
+        }
+    }
+
+    pub(super) fn new_detached_with_sock(
+        unix_id: u64,
+        cached_sock: alloc::sync::Weak<crate::unix_socket::UnixSocketState>,
+    ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
             unix_id,
+            cached_sock,
         }
+    }
+
+    #[inline]
+    pub(super) fn cached_sock_upgrade(
+        &self,
+    ) -> Option<alloc::sync::Arc<crate::unix_socket::UnixSocketState>> {
+        self.cached_sock
+            .upgrade()
+            .filter(|sock| sock.id == self.unix_id)
+    }
+
+    #[inline]
+    pub(super) fn resolve_sock(
+        &self,
+    ) -> Option<alloc::sync::Arc<crate::unix_socket::UnixSocketState>> {
+        if let Some(sock) = self.cached_sock_upgrade() {
+            return Some(sock);
+        }
+        crate::unix_socket::get_unix_socket(self.unix_id)
     }
 
     #[inline]
@@ -916,13 +955,13 @@ impl UnixSocketFile {
 
 impl crate::process::FileOps for UnixSocketFile {
     fn status_flags(&self) -> Result<u32, SyscallError> {
-        let sock = crate::unix_socket::get_unix_socket(self.unix_id).ok_or(SyscallError::EBADF)?;
+        let sock = self.resolve_sock().ok_or(SyscallError::EBADF)?;
         Ok(2 | sock.file_status_flags()) // O_RDWR | mutable flags
     }
 
     fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
         let flags = crate::process::mutable_file_status_bits(flags)?;
-        let sock = crate::unix_socket::get_unix_socket(self.unix_id).ok_or(SyscallError::EBADF)?;
+        let sock = self.resolve_sock().ok_or(SyscallError::EBADF)?;
         sock.set_file_status_flags(flags);
         Ok(())
     }
@@ -933,7 +972,7 @@ impl crate::process::FileOps for UnixSocketFile {
 
     fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
-        if let Some(sock) = crate::unix_socket::get_unix_socket(self.unix_id) {
+        if let Some(sock) = self.resolve_sock() {
             sock.increment_refcount();
         }
         Ok(prepared.finalize(self.clone()))
@@ -941,10 +980,13 @@ impl crate::process::FileOps for UnixSocketFile {
 
     fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
-        if let Some(sock) = crate::unix_socket::get_unix_socket(self.unix_id) {
+        if let Some(sock) = self.resolve_sock() {
             sock.increment_refcount();
         }
-        Ok(prepared.finalize(UnixSocketFile::new_detached(self.unix_id)))
+        Ok(prepared.finalize(UnixSocketFile::new_detached_with_sock(
+            self.unix_id,
+            self.cached_sock.clone(),
+        )))
     }
 
     fn cap_id(&self) -> Option<cap::CapId> {

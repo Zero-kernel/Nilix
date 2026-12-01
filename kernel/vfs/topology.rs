@@ -1,6 +1,7 @@
 //! Admitted ownership edges with bounded-stack, allocation-free retirement.
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 use mm::{allocation_charge_bytes, arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -8,6 +9,18 @@ use crate::context::OperationContext;
 use crate::types::FsError;
 
 static TOPOLOGY: RwLock<()> = RwLock::new(());
+/// Monotonic VFS mutation sequence counter bumped on every `topology::write()`
+/// acquire and release. Because every VFS structural and metadata mutator
+/// (create, unlink, rename, mkdir, rmdir, link, symlink, mount, umount,
+/// pivot_root, chmod, chown, setattr) holds `topology::write()`, an unchanged
+/// sequence observed under two `topology::read()` guards proves zero VFS
+/// structural or metadata mutations occurred in the interval.
+static TOPOLOGY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn sequence() -> u64 {
+    TOPOLOGY_SEQ.load(Ordering::Acquire)
+}
 
 pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
     TOPOLOGY.read()
@@ -19,8 +32,11 @@ pub(crate) struct WriteGuard {
 }
 
 pub(crate) fn write() -> WriteGuard {
+    let lock = TOPOLOGY.write();
+    // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+    TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
     WriteGuard {
-        lock: Some(TOPOLOGY.write()),
+        lock: Some(lock),
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
 }
@@ -59,7 +75,11 @@ impl WriteGuard {
 
 impl Drop for WriteGuard {
     fn drop(&mut self) {
-        drop(self.lock.take());
+        if let Some(lock) = self.lock.take() {
+            // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+            TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+            drop(lock);
+        }
         for owner in self.deferred.get_mut().iter_mut() {
             if let Some((_, owner)) = owner.take() {
                 owner.release();

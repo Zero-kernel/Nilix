@@ -1293,6 +1293,9 @@ pub enum OpenFaultProbe {
 pub struct PreparedVfsOpen {
     pub(super) descriptor: FileDescriptor,
     pub(super) finalize: fn(&dyn crate::process::FileOps) -> Result<(), SyscallError>,
+    /// Optional verified `(dev, ino, mode)` captured at the end of VFS open so
+    /// `publish_prepared_open` can avoid a redundant `descriptor.stat()` call.
+    pub(super) cached_stat: Option<(u64, u64, u32)>,
     #[cfg(feature = "open_fault_probe")]
     pub(super) probe: OpenFaultProbe,
 }
@@ -1305,9 +1308,15 @@ impl PreparedVfsOpen {
         Self {
             descriptor,
             finalize,
+            cached_stat: None,
             #[cfg(feature = "open_fault_probe")]
             probe: OpenFaultProbe::None,
         }
+    }
+
+    pub fn with_cached_stat(mut self, dev: u64, ino: u64, mode: u32) -> Self {
+        self.cached_stat = Some((dev, ino, mode));
+        self
     }
 
     #[cfg(feature = "open_fault_probe")]
@@ -1323,6 +1332,16 @@ impl PreparedVfsOpen {
         let publication = preflight(&self.descriptor)?;
         (self.finalize)(self.descriptor.as_ref())?;
         Ok((self.descriptor, publication))
+    }
+
+    /// Non-truncate fast path: invoke the no-op finalizer before entering the
+    /// single publication `Process` lock so credential check, capability
+    /// allocation/installation, and FD commit all complete in ONE lock hold.
+    pub(super) fn finish_no_truncate(
+        self,
+    ) -> Result<(FileDescriptor, Option<(u64, u64, u32)>), SyscallError> {
+        (self.finalize)(self.descriptor.as_ref())?;
+        Ok((self.descriptor, self.cached_stat))
     }
 }
 
