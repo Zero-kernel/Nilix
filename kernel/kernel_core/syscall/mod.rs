@@ -352,7 +352,9 @@ pub fn init() {
 ///
 /// # Audit Trail
 ///
-/// All syscalls emit an audit event after completion with:
+/// Security-relevant syscalls and permission denials (`EPERM`/`EACCES`) emit
+/// an audit event after completion (or every syscall when `SyscallAuditMode::All`
+/// is active) with:
 /// - Syscall number and up to 6 arguments
 /// - Success/Error outcome
 /// - Process context (pid, uid, gid)
@@ -1304,14 +1306,7 @@ fn audit_syscall_exit(
         Ok(_) => (AuditOutcome::Success, 0),
         Err(e) => (AuditOutcome::Error, e.as_i64() as i32),
     };
-    if audit::should_audit_syscall(
-        syscall_num,
-        args[0],
-        args[1],
-        lsm_ctx.pid as u64,
-        lsm_ctx.tgid as u64,
-        errno,
-    ) {
+    if audit::should_audit_syscall(syscall_num, args[0], args[2], errno) {
         let zero_arg = matches!(
             syscall_num,
             24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186

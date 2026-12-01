@@ -45,7 +45,7 @@
 //! }
 //! ```
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use spin::Once;
 use x86_64::registers::model_specific::Msr;
 
@@ -57,15 +57,42 @@ compile_error!("retpoline is unsupported: no verified compiler transformation an
 /// the selected profile has explicitly opted in.
 static MITIGATIONS_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Cached hardware IBPB availability published by BSP `spectre::init()`.
-static CACHED_IBPB_SUPPORTED: AtomicBool = AtomicBool::new(false);
-
-/// Cached context-switch IBPB decision (`ibpb_supported && !(enhanced_ibrs && ibrs_enabled)`).
+/// Bit flags passed by the scheduler to [`context_switch_barrier_ex`].
 ///
-/// Eliminates per-switch `CPUID(7, 0)` VM-exits on every CPU (including `qemu64`)
-/// and matches Linux's `IBPB: conditional` policy on eIBRS CPUs while keeping
-/// unconditional per-switch IBPB on legacy CPUs and explicit IBPB on `execve`.
-static CACHED_SWITCH_IBPB_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Mirrors Linux's `arch/x86/mm/tlb.c` `cond_mitigation()` and per-task
+/// `TIF_SSBD` / `TIF_SPEC_IB` `IA32_SPEC_CTRL` switching.
+pub const SWITCH_FLAG_ADDR_SPACE_CHANGED: u8 = 1 << 0;
+pub const SWITCH_FLAG_CROSS_DOMAIN: u8 = 1 << 1;
+pub const SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB: u8 = 1 << 2;
+pub const SWITCH_FLAG_NEXT_SSBD: u8 = 1 << 3;
+pub const SWITCH_FLAG_NEXT_STIBP: u8 = 1 << 4;
+
+// Cached capability/policy bits packed into `CACHED_SPEC_CAPS`.
+const CAP_IBPB_SUPPORTED: u8 = 1 << 0;
+const CAP_STIBP_SUPPORTED: u8 = 1 << 1;
+const CAP_SSBD_SUPPORTED: u8 = 1 << 2;
+const CAP_SSB_NO: u8 = 1 << 3;
+const CAP_EIBRS_ACTIVE: u8 = 1 << 4;
+const CAP_INITIALIZED: u8 = 1 << 5;
+
+/// Packed boot-time hardware Spectre capability/policy summary published by BSP
+/// `spectre::init()`. Eliminates per-switch `CPUID(7, 0)` VM-exits on every CPU
+/// while retaining a fail-closed `detect()` fallback if `CAP_INITIALIZED` is 0.
+static CACHED_SPEC_CAPS: AtomicU8 = AtomicU8::new(0);
+
+/// Boot-time baseline `IA32_SPEC_CTRL` value applied to normal (unrestricted) tasks
+/// (e.g. `SPEC_CTRL_IBRS` on eIBRS CPUs; `IBRS | STIBP | SSBD` as supported on
+/// legacy CPUs).
+static CACHED_BASE_SPEC_CTRL: AtomicU64 = AtomicU64::new(0);
+
+/// Per-CPU shadow of the live `IA32_SPEC_CTRL` MSR value.
+///
+/// Updated strictly under `interrupts::without_interrupts` on the owning CPU so
+/// context switches between tasks with identical mitigation requirements execute
+/// zero `WRMSR IA32_SPEC_CTRL` instructions, while seccomp/pledge/`prctl` tasks
+/// toggle `SPEC_CTRL_SSBD` / `SPEC_CTRL_STIBP` dynamically in hardware.
+static PER_CPU_SPEC_CTRL: [AtomicU64; cpu_local::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; cpu_local::MAX_CPUS];
 
 /// P0-B / RF178-23 FIX: BSP-published Spectre floor used for AP admission.
 ///
@@ -336,10 +363,9 @@ pub fn detect() -> MitigationStatus {
 /// Pure Linux-aligned policy: enable global STIBP on boot only when STIBP is
 /// supported and persistent hardware eIBRS is NOT active.
 ///
-/// Matches Linux's default conditional STIBP policy on eIBRS CPUs (avoiding
-/// global cross-SMT branch throttling when hardware eIBRS is active), while
-/// preserving global STIBP on legacy CPUs and keeping `enable_stibp()`
-/// available for explicit opt-in.
+/// On eIBRS CPUs, STIBP is toggled dynamically per-task in `IA32_SPEC_CTRL`
+/// for seccomp/pledge/`prctl(PR_SET_SPECULATION_CTRL)` tasks (matching Linux's
+/// `STIBP: conditional` policy); on legacy CPUs it remains globally enabled.
 #[inline]
 pub const fn should_enable_global_stibp(stibp_supported: bool, eibrs_active: bool) -> bool {
     stibp_supported && !eibrs_active
@@ -349,10 +375,10 @@ pub const fn should_enable_global_stibp(stibp_supported: bool, eibrs_active: boo
 /// supported, the CPU does not advertise hardware `SSB_NO` immunity, and
 /// persistent hardware eIBRS is NOT active.
 ///
-/// Matches Linux's default `spec_store_bypass: prctl` policy on modern eIBRS
-/// CPUs (avoiding the 20-35% CPU-wide store-to-load forwarding penalty of
-/// global `SPEC_CTRL_SSBD`), while retaining global SSBD on legacy vulnerable
-/// CPUs and keeping `enable_ssbd()` available for explicit opt-in.
+/// On eIBRS CPUs, SSBD is toggled dynamically per-task in `IA32_SPEC_CTRL` for
+/// seccomp/pledge/`prctl(PR_SET_SPECULATION_CTRL)` tasks (matching Linux's
+/// `spec_store_bypass: prctl` + seccomp mitigation policy); on legacy CPUs
+/// without `SSB_NO` it remains globally enabled.
 #[inline]
 pub const fn should_enable_global_ssbd(
     ssbd_supported: bool,
@@ -362,14 +388,48 @@ pub const fn should_enable_global_ssbd(
     ssbd_supported && !ssb_no && !eibrs_active
 }
 
-/// Pure Linux-aligned policy: issue unconditional IBPB on every address-space
-/// context switch only when IBPB is supported and persistent hardware eIBRS is
-/// NOT active (matching Linux's `IBPB: conditional` on eIBRS CPUs while
-/// preserving unconditional switch IBPB on legacy CPUs and explicit
-/// `exec_barrier()` IBPB on `execve`).
+/// Pure Linux-aligned per-task `IA32_SPEC_CTRL` target computation.
+///
+/// Starts from the CPU's boot-time baseline MSR bits and layers per-task
+/// `SPEC_CTRL_SSBD` (when supported and `!ssb_no`) and `SPEC_CTRL_STIBP`
+/// (when supported) for seccomp/pledge/`prctl(PR_SET_SPECULATION_CTRL)` tasks.
 #[inline]
-pub const fn should_issue_switch_ibpb(ibpb_supported: bool, eibrs_active: bool) -> bool {
-    ibpb_supported && !eibrs_active
+pub const fn desired_task_spec_ctrl(
+    base_msr: u64,
+    stibp_supported: bool,
+    ssbd_supported: bool,
+    ssb_no: bool,
+    task_ssbd: bool,
+    task_stibp: bool,
+) -> u64 {
+    let mut msr = base_msr;
+    if task_ssbd && ssbd_supported && !ssb_no {
+        msr |= SPEC_CTRL_SSBD;
+    }
+    if task_stibp && stibp_supported {
+        msr |= SPEC_CTRL_STIBP;
+    }
+    msr
+}
+
+/// Pure Linux-aligned conditional switch-IBPB predicate (`cond_mitigation`).
+///
+/// - No address-space change or no hardware IBPB -> `false`.
+/// - Legacy CPU (`!eibrs_active`) -> `true` (unconditional IBPB on every CR3 switch).
+/// - Active hardware eIBRS -> `true` iff the switch crosses security domains
+///   (different effective UID/GID or unknown outgoing task) or either outgoing
+///   or incoming task has `TIF_SPEC_IB` (seccomp/pledge/`PR_SPEC_INDIRECT_BRANCH`).
+#[inline]
+pub const fn should_issue_conditional_switch_ibpb(
+    ibpb_supported: bool,
+    eibrs_active: bool,
+    address_space_changed: bool,
+    cross_domain_or_spec_ib: bool,
+) -> bool {
+    if !address_space_changed || !ibpb_supported {
+        return false;
+    }
+    !eibrs_active || cross_domain_or_spec_ib
 }
 
 /// Returns `true` iff the current CPU advertises `IA32_ARCH_CAPABILITIES.SSB_NO == 1`.
@@ -544,13 +604,40 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
         }
     }
 
-    // Publish cached IBPB/switch-IBPB flags before releasing the BSP floor so
-    // hot context-switch barriers avoid per-switch CPUID VM-exits.
-    CACHED_IBPB_SUPPORTED.store(status.ibpb_supported, Ordering::Release);
-    CACHED_SWITCH_IBPB_ENABLED.store(
-        should_issue_switch_ibpb(status.ibpb_supported, eibrs_active),
-        Ordering::Release,
-    );
+    let base_msr = (if status.ibrs_enabled {
+        SPEC_CTRL_IBRS
+    } else {
+        0
+    }) | (if status.stibp_enabled {
+        SPEC_CTRL_STIBP
+    } else {
+        0
+    }) | (if status.ssbd_enabled {
+        SPEC_CTRL_SSBD
+    } else {
+        0
+    });
+    let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+    PER_CPU_SPEC_CTRL[cpu].store(base_msr, Ordering::Release);
+    CACHED_BASE_SPEC_CTRL.store(base_msr, Ordering::Release);
+
+    let mut caps = CAP_INITIALIZED;
+    if status.ibpb_supported {
+        caps |= CAP_IBPB_SUPPORTED;
+    }
+    if status.stibp_supported {
+        caps |= CAP_STIBP_SUPPORTED;
+    }
+    if status.ssbd_supported {
+        caps |= CAP_SSBD_SUPPORTED;
+    }
+    if ssb_no {
+        caps |= CAP_SSB_NO;
+    }
+    if eibrs_active {
+        caps |= CAP_EIBRS_ACTIVE;
+    }
+    CACHED_SPEC_CAPS.store(caps, Ordering::Release);
 
     // P0-B VT-1 FIX: publish the *actual* BSP floor before any Ok/Err return so
     // AP admission can compare against what this boot established — including
@@ -604,6 +691,7 @@ pub fn init_cpu() -> bool {
     }
     let mut status = detect();
     let ssb_no = cpu_has_ssb_no();
+    let floor = bsp_spectre_floor();
 
     // Enable IBRS if supported on this CPU
     if status.ibrs_supported {
@@ -612,8 +700,11 @@ pub fn init_cpu() -> bool {
 
     let eibrs_active = status.enhanced_ibrs && status.ibrs_enabled;
 
-    // Enable STIBP per the same Linux-aligned policy used on the BSP
-    if should_enable_global_stibp(status.stibp_supported, eibrs_active) {
+    // Enable STIBP per the Linux-aligned policy (also honoring any BSP-enabled
+    // floor bit so a stronger heterogeneous AP matches the BSP baseline).
+    let need_stibp = should_enable_global_stibp(status.stibp_supported, eibrs_active)
+        || (status.stibp_supported && floor.is_some_and(|f| f.stibp_enabled));
+    if need_stibp {
         status.stibp_enabled = enable_stibp().is_ok();
     }
 
@@ -622,10 +713,29 @@ pub fn init_cpu() -> bool {
         let _ = issue_ibpb();
     }
 
-    // Enable SSBD per the same Linux-aligned policy used on the BSP
-    if should_enable_global_ssbd(status.ssbd_supported, eibrs_active, ssb_no) {
+    // Enable SSBD per the Linux-aligned policy (also honoring any BSP-enabled
+    // floor bit for stronger heterogeneous APs).
+    let need_ssbd = should_enable_global_ssbd(status.ssbd_supported, eibrs_active, ssb_no)
+        || (status.ssbd_supported && floor.is_some_and(|f| f.ssbd_enabled));
+    if need_ssbd {
         status.ssbd_enabled = enable_ssbd().is_ok();
     }
+
+    let ap_msr = (if status.ibrs_enabled {
+        SPEC_CTRL_IBRS
+    } else {
+        0
+    }) | (if status.stibp_enabled {
+        SPEC_CTRL_STIBP
+    } else {
+        0
+    }) | (if status.ssbd_enabled {
+        SPEC_CTRL_SSBD
+    } else {
+        0
+    });
+    let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+    PER_CPU_SPEC_CTRL[cpu].store(ap_msr, Ordering::Release);
 
     // P0-B / RF178-23 FIX: AP admission is relative to the BSP-published floor,
     // not a second absolute RetpolineRequired gate that the BSP itself soft-
@@ -709,11 +819,22 @@ pub fn enable_ssbd() -> Result<(), SpectreError> {
     Ok(())
 }
 
+/// Write `IA32_PRED_CMD.IBPB` on bare-metal x86-64 (no-op on hosted builds).
+#[inline]
+fn write_ibpb_msr() {
+    #[cfg(target_os = "none")]
+    unsafe {
+        let mut msr = Msr::new(IA32_PRED_CMD);
+        msr.write(PRED_CMD_IBPB);
+    }
+}
+
 /// Fast cached IBPB support check (zero CPUID after `spectre::init()`).
 #[inline]
 fn ibpb_supported_fast() -> bool {
-    if BSP_SPECTRE_FLOOR.get().is_some() {
-        CACHED_IBPB_SUPPORTED.load(Ordering::Acquire)
+    let caps = CACHED_SPEC_CAPS.load(Ordering::Acquire);
+    if (caps & CAP_INITIALIZED) != 0 {
+        (caps & CAP_IBPB_SUPPORTED) != 0
     } else {
         detect().ibpb_supported
     }
@@ -729,10 +850,7 @@ pub fn issue_ibpb() -> Result<(), SpectreError> {
         return Err(SpectreError::Unsupported("IBPB not supported"));
     }
 
-    unsafe {
-        let mut msr = Msr::new(IA32_PRED_CMD);
-        msr.write(PRED_CMD_IBPB);
-    }
+    write_ibpb_msr();
 
     Ok(())
 }
@@ -757,6 +875,9 @@ pub fn try_ibpb() {
 /// - CPU doesn't have IBRS_ALL (full hardware mitigation), or
 /// - No hardware mitigation is available
 pub fn rsb_stuffing_required() -> bool {
+    if cpuid_max_basic_leaf() < 7 {
+        return true;
+    }
     let (_, _, _, edx) = cpuid_7_0();
     let has_arch_cap = (edx & (1 << 29)) != 0;
 
@@ -850,43 +971,138 @@ pub(crate) unsafe fn fill_rsb_if_needed() {
     rsb_fill();
 }
 
-/// R178-27 FIX: Issue IBPB on context switch between address spaces.
-///
-/// Called by the scheduler before switching to a different trust domain (process).
-/// Uses the boot-cached `CACHED_SWITCH_IBPB_ENABLED` flag (zero per-switch
-/// `CPUID`/`RDMSR`), matching Linux's `IBPB: conditional` on eIBRS CPUs while
-/// issuing `IA32_PRED_CMD.IBPB` on legacy CPUs where hardware eIBRS is inactive.
-#[inline]
-pub fn issue_ibpb_on_switch() {
-    if !CACHED_SWITCH_IBPB_ENABLED.load(Ordering::Acquire) {
-        return;
-    }
-    #[cfg(target_os = "none")]
-    unsafe {
-        let mut msr = Msr::new(IA32_PRED_CMD);
-        msr.write(PRED_CMD_IBPB);
+/// Return hardware speculation-control capabilities `(ssbd_supported, ssb_no, stibp_supported)`
+/// for `prctl(PR_GET_SPECULATION_CTRL)`. Uses the boot-cached summary once initialized.
+pub fn speculation_ctrl_caps() -> (bool, bool, bool) {
+    let caps = CACHED_SPEC_CAPS.load(Ordering::Acquire);
+    if (caps & CAP_INITIALIZED) != 0 {
+        (
+            (caps & CAP_SSBD_SUPPORTED) != 0,
+            (caps & CAP_SSB_NO) != 0,
+            (caps & CAP_STIBP_SUPPORTED) != 0,
+        )
+    } else {
+        let st = detect();
+        (st.ssbd_supported, cpu_has_ssb_no(), st.stibp_supported)
     }
 }
 
-/// RF178-23 FIX: Complete the switch mitigation contract at one hook used by
-/// both fresh-user and resumed-context scheduler branches.
-pub fn context_switch_barrier(address_space_changed: bool) {
+/// Synchronize the current CPU's `IA32_SPEC_CTRL` MSR for a task's per-task
+/// `SSBD` and `STIBP` requirements (`seccomp`, `pledge`, `PR_SET_SPECULATION_CTRL`).
+///
+/// Executes ZERO `WRMSR` instructions when the desired MSR value matches the
+/// CPU's cached `PER_CPU_SPEC_CTRL[cpu]` value (the common case for normal tasks).
+#[inline]
+pub fn sync_current_task_spec_ctrl(task_ssbd: bool, task_stibp: bool) {
     if !policy_enabled() {
         return;
     }
-    if address_space_changed {
-        issue_ibpb_on_switch();
+    let caps = CACHED_SPEC_CAPS.load(Ordering::Acquire);
+    if (caps & CAP_INITIALIZED) == 0 {
+        return;
     }
-    // SAFETY: scheduler callers invoke this before changing RSP, and exec calls
-    // it on the current task's valid kernel stack after address-space commit.
+    let desired = desired_task_spec_ctrl(
+        CACHED_BASE_SPEC_CTRL.load(Ordering::Acquire),
+        (caps & CAP_STIBP_SUPPORTED) != 0,
+        (caps & CAP_SSBD_SUPPORTED) != 0,
+        (caps & CAP_SSB_NO) != 0,
+        task_ssbd,
+        task_stibp,
+    );
+    let update = || {
+        let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        if PER_CPU_SPEC_CTRL[cpu].load(Ordering::Relaxed) != desired {
+            #[cfg(target_os = "none")]
+            unsafe {
+                let mut msr = Msr::new(IA32_SPEC_CTRL);
+                msr.write(desired);
+            }
+            PER_CPU_SPEC_CTRL[cpu].store(desired, Ordering::Release);
+        }
+    };
+    #[cfg(target_os = "none")]
+    x86_64::instructions::interrupts::without_interrupts(update);
+    #[cfg(not(target_os = "none"))]
+    update();
+}
+
+/// R178-27 FIX: Issue IBPB on context switch between address spaces.
+///
+/// Conservative helper that treats the switch as cross-domain (`SWITCH_FLAG_CROSS_DOMAIN`),
+/// using the boot-cached capability summary (zero per-switch `CPUID`) with a
+/// fail-closed `detect()` fallback before `spectre::init()`.
+#[inline]
+pub fn issue_ibpb_on_switch() {
+    issue_ibpb_on_switch_flags(SWITCH_FLAG_ADDR_SPACE_CHANGED | SWITCH_FLAG_CROSS_DOMAIN);
+}
+
+#[inline]
+fn issue_ibpb_on_switch_flags(flags: u8) {
+    let address_space_changed = (flags & SWITCH_FLAG_ADDR_SPACE_CHANGED) != 0;
+    if !address_space_changed {
+        return;
+    }
+    let caps = CACHED_SPEC_CAPS.load(Ordering::Acquire);
+    if (caps & CAP_INITIALIZED) == 0 {
+        // Degraded/pre-init fallback: fail closed by probing hardware IBPB.
+        if detect().ibpb_supported {
+            write_ibpb_msr();
+        }
+        return;
+    }
+    let cross_domain_or_spec_ib =
+        (flags & (SWITCH_FLAG_CROSS_DOMAIN | SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB)) != 0;
+    if should_issue_conditional_switch_ibpb(
+        (caps & CAP_IBPB_SUPPORTED) != 0,
+        (caps & CAP_EIBRS_ACTIVE) != 0,
+        true,
+        cross_domain_or_spec_ib,
+    ) {
+        write_ibpb_msr();
+    }
+}
+
+/// Full Linux-aligned context-switch mitigation hook invoked by the scheduler.
+///
+/// 1. Synchronizes per-task `IA32_SPEC_CTRL` (`SSBD`/`STIBP`) with zero `WRMSR`
+///    when unchanged.
+/// 2. Issues conditional `IBPB` on address-space switches when crossing security
+///    domains (different UID/GID or unknown outgoing task), when either task has
+///    `TIF_SPEC_IB` (`seccomp`/`pledge`/`PR_SPEC_INDIRECT_BRANCH`), or on legacy
+///    non-eIBRS CPUs.
+/// 3. Performs RSB stuffing before switching stacks.
+pub fn context_switch_barrier_ex(flags: u8) {
+    if !policy_enabled() {
+        return;
+    }
+    sync_current_task_spec_ctrl(
+        (flags & SWITCH_FLAG_NEXT_SSBD) != 0,
+        (flags & SWITCH_FLAG_NEXT_STIBP) != 0,
+    );
+    if (flags & SWITCH_FLAG_ADDR_SPACE_CHANGED) != 0 {
+        issue_ibpb_on_switch_flags(flags);
+    }
+    // SAFETY: scheduler callers invoke this on the outgoing task's valid kernel
+    // stack before changing RSP.
     unsafe { rsb_fill_on_context_switch() };
+}
+
+/// RF178-23 FIX: Compatibility wrapper for callers without domain metadata
+/// (fails closed by treating address-space changes as cross-domain).
+pub fn context_switch_barrier(address_space_changed: bool) {
+    let flags = if address_space_changed {
+        SWITCH_FLAG_ADDR_SPACE_CHANGED | SWITCH_FLAG_CROSS_DOMAIN
+    } else {
+        0
+    };
+    context_switch_barrier_ex(flags);
 }
 
 /// RF178-38 FIX: Execve trust-domain replacement barrier.
 ///
 /// Always issues IBPB when hardware supports it (zero per-call `CPUID` via the
-/// boot-cached flag) plus RSB stuffing, even on eIBRS CPUs where routine
-/// scheduler context switches elide unconditional IBPB.
+/// boot-cached flag) plus RSB stuffing, even on eIBRS CPUs where same-domain
+/// scheduler switches elide unconditional IBPB.
 pub fn exec_barrier() {
     if !policy_enabled() {
         return;
@@ -1028,20 +1244,53 @@ mod status_tests {
 
     #[test]
     fn linux_aligned_spectre_policy_matches_eibrs_and_legacy_modes() {
-        // Active eIBRS: skip global STIBP, global SSBD, and unconditional switch IBPB
+        // Active eIBRS: boot baseline skips global STIBP/SSBD (toggled per-task)
         assert!(!should_enable_global_stibp(true, true));
         assert!(!should_enable_global_ssbd(true, true, false));
         assert!(!should_enable_global_ssbd(true, true, true));
-        assert!(!should_issue_switch_ibpb(true, true));
 
         // Legacy CPU (eIBRS inactive) or failed eIBRS enablement: fail-closed
-        // to full STIBP + SSBD (unless SSB_NO) + switch IBPB when supported.
+        // to full global STIBP + SSBD (unless SSB_NO).
         assert!(should_enable_global_stibp(true, false));
         assert!(!should_enable_global_stibp(false, false));
         assert!(should_enable_global_ssbd(true, false, false));
         assert!(!should_enable_global_ssbd(true, false, true)); // hardware SSB_NO
         assert!(!should_enable_global_ssbd(false, false, false));
-        assert!(should_issue_switch_ibpb(true, false));
-        assert!(!should_issue_switch_ibpb(false, false));
+
+        // Per-task SPEC_CTRL layering on eIBRS base (IBRS=1):
+        // Normal task keeps baseline; seccomp/prctl task layers SSBD & STIBP
+        // (except SSBD when hardware advertises SSB_NO).
+        assert_eq!(
+            desired_task_spec_ctrl(SPEC_CTRL_IBRS, true, true, false, false, false),
+            SPEC_CTRL_IBRS
+        );
+        assert_eq!(
+            desired_task_spec_ctrl(SPEC_CTRL_IBRS, true, true, false, true, true),
+            SPEC_CTRL_IBRS | SPEC_CTRL_SSBD | SPEC_CTRL_STIBP
+        );
+        assert_eq!(
+            desired_task_spec_ctrl(SPEC_CTRL_IBRS, true, true, true, true, true),
+            SPEC_CTRL_IBRS | SPEC_CTRL_STIBP
+        );
+
+        // Conditional switch IBPB (cond_mitigation):
+        // - Active eIBRS + same domain + normal tasks -> skip IBPB
+        assert!(!should_issue_conditional_switch_ibpb(
+            true, true, true, false
+        ));
+        // - Active eIBRS + cross-UID or seccomp/spec_ib -> MUST issue IBPB
+        assert!(should_issue_conditional_switch_ibpb(true, true, true, true));
+        // - Same address space (threads) -> skip IBPB
+        assert!(!should_issue_conditional_switch_ibpb(
+            true, true, false, true
+        ));
+        // - Legacy non-eIBRS + address space change -> ALWAYS issue IBPB
+        assert!(should_issue_conditional_switch_ibpb(
+            true, false, true, false
+        ));
+        // - CPU without IBPB -> never issue IBPB
+        assert!(!should_issue_conditional_switch_ibpb(
+            false, false, true, true
+        ));
     }
 }

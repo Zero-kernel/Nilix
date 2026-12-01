@@ -655,6 +655,109 @@ pub(super) fn sys_prctl(
                 _ => Err(SyscallError::EINVAL),
             }
         }
+        PR_GET_SPECULATION_CTRL => {
+            if arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let flags = crate::process::with_process_ref(pid, |proc_arc| {
+                proc_arc
+                    .lock()
+                    .spec_ctrl_flags
+                    .load(core::sync::atomic::Ordering::Acquire)
+            })
+            .ok_or(SyscallError::ESRCH)?;
+            let (ssbd_supported, ssb_no, _stibp_supported) = crate::process::query_spec_ctrl_caps();
+            match arg2 {
+                PR_SPEC_STORE_BYPASS => {
+                    if ssb_no {
+                        Ok(PR_SPEC_NOT_AFFECTED)
+                    } else if !ssbd_supported {
+                        Ok(PR_SPEC_ENABLE)
+                    } else {
+                        let state = if (flags & crate::process::SPEC_FLAG_SSBD_FORCE) != 0 {
+                            PR_SPEC_FORCE_DISABLE
+                        } else if (flags & crate::process::SPEC_FLAG_SSBD) != 0 {
+                            PR_SPEC_DISABLE
+                        } else {
+                            PR_SPEC_ENABLE
+                        };
+                        Ok(PR_SPEC_PRCTL | state)
+                    }
+                }
+                PR_SPEC_INDIRECT_BRANCH => {
+                    let state = if (flags & crate::process::SPEC_FLAG_IB_FORCE) != 0 {
+                        PR_SPEC_FORCE_DISABLE
+                    } else if (flags & crate::process::SPEC_FLAG_IB) != 0 {
+                        PR_SPEC_DISABLE
+                    } else {
+                        PR_SPEC_ENABLE
+                    };
+                    Ok(PR_SPEC_PRCTL | state)
+                }
+                _ => Err(SyscallError::ENODEV),
+            }
+        }
+        PR_SET_SPECULATION_CTRL => {
+            if _arg4 != 0 || _arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let (_ssbd_supported, ssb_no, _stibp_supported) =
+                crate::process::query_spec_ctrl_caps();
+            let val = arg3 as usize;
+            let new_flags = crate::process::with_process_ref(pid, |proc_arc| {
+                let proc = proc_arc.lock();
+                let mut f = proc
+                    .spec_ctrl_flags
+                    .load(core::sync::atomic::Ordering::Acquire);
+                match arg2 {
+                    PR_SPEC_STORE_BYPASS => {
+                        if ssb_no {
+                            return Ok(f);
+                        }
+                        match val {
+                            PR_SPEC_ENABLE => {
+                                if (f & crate::process::SPEC_FLAG_SSBD_FORCE) != 0 {
+                                    return Err(SyscallError::EPERM);
+                                }
+                                f &= !crate::process::SPEC_FLAG_SSBD;
+                            }
+                            PR_SPEC_DISABLE => {
+                                f |= crate::process::SPEC_FLAG_SSBD;
+                            }
+                            PR_SPEC_FORCE_DISABLE => {
+                                f |= crate::process::SPEC_FLAG_SSBD
+                                    | crate::process::SPEC_FLAG_SSBD_FORCE;
+                            }
+                            _ => return Err(SyscallError::ERANGE),
+                        }
+                    }
+                    PR_SPEC_INDIRECT_BRANCH => match val {
+                        PR_SPEC_ENABLE => {
+                            if (f & crate::process::SPEC_FLAG_IB_FORCE) != 0 {
+                                return Err(SyscallError::EPERM);
+                            }
+                            f &= !crate::process::SPEC_FLAG_IB;
+                        }
+                        PR_SPEC_DISABLE => {
+                            f |= crate::process::SPEC_FLAG_IB;
+                        }
+                        PR_SPEC_FORCE_DISABLE => {
+                            f |= crate::process::SPEC_FLAG_IB | crate::process::SPEC_FLAG_IB_FORCE;
+                        }
+                        _ => return Err(SyscallError::ERANGE),
+                    },
+                    _ => return Err(SyscallError::ENODEV),
+                }
+                proc.spec_ctrl_flags
+                    .store(f, core::sync::atomic::Ordering::Release);
+                Ok(f)
+            })
+            .ok_or(SyscallError::ESRCH)??;
+            crate::process::apply_current_task_spec_ctrl(new_flags);
+            Ok(0)
+        }
         _ => {
             // Other prctl options not implemented
             Err(SyscallError::EINVAL)

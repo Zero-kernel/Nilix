@@ -4690,6 +4690,12 @@ pub struct Process {
     /// skipped.
     pub has_seccomp_or_pledge: AtomicBool,
 
+    /// Per-task Linux-aligned Spectre speculation mitigation flags (`SPEC_FLAG_*`):
+    /// inherited across `fork`/`clone`, armed by `seccomp`/`pledge` and
+    /// `prctl(PR_SET_SPECULATION_CTRL)`, and consumed by the scheduler to drive
+    /// per-task `IA32_SPEC_CTRL` (`SSBD`/`STIBP`) and conditional switch `IBPB`.
+    pub spec_ctrl_flags: core::sync::atomic::AtomicU8,
+
     /// RF180-1 FIX: monotonic revision of the committed seccomp filter stack.
     ///
     /// Clone snapshots this value with the filter state, then re-validates it
@@ -5406,6 +5412,7 @@ impl Process {
                 pledge_state: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
+                spec_ctrl_flags: _,
                 seccomp_generation: _,
                 watchdog_handle: _,
                 teardown_claimed: _,
@@ -5559,6 +5566,7 @@ impl Process {
         addr_of_mut!((*dst).seccomp_installing).write(false);
         // Issue #109 §4.1: no seccomp/pledge filters installed at birth.
         addr_of_mut!((*dst).has_seccomp_or_pledge).write(AtomicBool::new(false));
+        addr_of_mut!((*dst).spec_ctrl_flags).write(core::sync::atomic::AtomicU8::new(0));
         // RF180-1: no committed filter installations at process birth.
         addr_of_mut!((*dst).seccomp_generation).write(0);
         // G.1: Watchdog not registered until process starts running
@@ -7897,6 +7905,7 @@ fn try_pop_recycled_pcb_for_fork(
                 pledge_state: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
+                spec_ctrl_flags: _,
                 seccomp_generation: _,
                 watchdog_handle: _,
                 teardown_claimed: _,
@@ -7995,6 +8004,7 @@ fn try_pop_recycled_pcb_for_fork(
         // seccomp_state, pledge_state already reset on park
         proc.seccomp_installing = false;
         proc.has_seccomp_or_pledge.store(false, Ordering::Release);
+        proc.spec_ctrl_flags.store(0, Ordering::Release);
         proc.seccomp_generation = 0;
         proc.watchdog_handle = None;
         proc.teardown_claimed.store(false, Ordering::Release);
@@ -13187,17 +13197,71 @@ use seccomp::SeccompVerdict;
 /// `Acquire` are guaranteed that no seccomp/pledge filter exists.
 static ANY_SECCOMP_OR_PLEDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Per-task Spectre speculation control bits stored in [`Process::spec_ctrl_flags`].
+pub const SPEC_FLAG_SSBD: u8 = 1 << 0;
+pub const SPEC_FLAG_SSBD_FORCE: u8 = 1 << 1;
+pub const SPEC_FLAG_IB: u8 = 1 << 2;
+pub const SPEC_FLAG_IB_FORCE: u8 = 1 << 3;
+
+static SPEC_CTRL_SYNC_HOOK: Once<fn(bool, bool)> = Once::new();
+static SPEC_CTRL_CAPS_HOOK: Once<fn() -> (bool, bool, bool)> = Once::new();
+
+/// Register `security::spectre` per-task `IA32_SPEC_CTRL` sync and capability hooks
+/// without introducing a crate cycle between `kernel_core` and `security`.
+pub fn register_spec_ctrl_hooks(sync: fn(bool, bool), caps: fn() -> (bool, bool, bool)) {
+    let _ = SPEC_CTRL_SYNC_HOOK.call_once(|| sync);
+    let _ = SPEC_CTRL_CAPS_HOOK.call_once(|| caps);
+}
+
+/// Immediately synchronize the current CPU's `IA32_SPEC_CTRL` MSR with the
+/// calling task's `SPEC_FLAG_SSBD` / `SPEC_FLAG_IB` bits.
+#[inline]
+pub fn apply_current_task_spec_ctrl(flags: u8) {
+    if let Some(hook) = SPEC_CTRL_SYNC_HOOK.get().copied() {
+        hook((flags & SPEC_FLAG_SSBD) != 0, (flags & SPEC_FLAG_IB) != 0);
+    }
+}
+
+/// Query hardware speculation-control capabilities `(ssbd_supported, ssb_no, stibp_supported)`.
+#[inline]
+pub fn query_spec_ctrl_caps() -> (bool, bool, bool) {
+    SPEC_CTRL_CAPS_HOOK
+        .get()
+        .copied()
+        .map_or((false, false, false), |hook| hook())
+}
+
 impl Process {
+    /// Non-blocking snapshot of `(euid, egid)` for scheduler cross-domain
+    /// mitigation checks (`None` on write contention -> caller fails closed).
+    #[inline]
+    pub fn try_effective_ids(&self) -> Option<(u32, u32)> {
+        self.credentials.try_read().map(|c| (c.euid, c.egid))
+    }
+
     /// Publish the current `seccomp_state` / `pledge_state` activity into the
     /// fail-closed atomic fast-path flags.
     ///
     /// Must be called by every writer after mutating `seccomp_state` or
     /// `pledge_state` (before releasing the PCB lock or exposing a new child).
+    /// Also arms sticky per-task Spectre v2/v4 (`SPEC_FLAG_SSBD` + `SPEC_FLAG_IB`)
+    /// mitigations when any seccomp/pledge sandbox is active (matching Linux's
+    /// `arch_seccomp_spec_mitigate()`).
     #[inline]
     pub fn sync_seccomp_or_pledge_flag(&self) {
         let active = self.seccomp_state.has_filters() || self.pledge_state.is_some();
         if active {
             ANY_SECCOMP_OR_PLEDGE_ACTIVE.store(true, Ordering::Release);
+            let new_flags = self.spec_ctrl_flags.fetch_or(
+                SPEC_FLAG_SSBD | SPEC_FLAG_SSBD_FORCE | SPEC_FLAG_IB | SPEC_FLAG_IB_FORCE,
+                Ordering::Release,
+            ) | SPEC_FLAG_SSBD
+                | SPEC_FLAG_SSBD_FORCE
+                | SPEC_FLAG_IB
+                | SPEC_FLAG_IB_FORCE;
+            if current_pid() == Some(self.pid) {
+                apply_current_task_spec_ctrl(new_flags);
+            }
         }
         self.has_seccomp_or_pledge.store(active, Ordering::Release);
         bump_syscall_slow_event_seq();

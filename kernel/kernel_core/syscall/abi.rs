@@ -22,6 +22,17 @@ pub(super) const PR_GET_SECCOMP: i32 = 21;
 pub(super) const PR_SET_SECCOMP: i32 = 22;
 pub(super) const PR_SET_NO_NEW_PRIVS: i32 = 38;
 pub(super) const PR_GET_NO_NEW_PRIVS: i32 = 39;
+pub(super) const PR_GET_SPECULATION_CTRL: i32 = 52;
+pub(super) const PR_SET_SPECULATION_CTRL: i32 = 53;
+
+/// Linux prctl(PR_GET/SET_SPECULATION_CTRL) sub-operations and flags (uapi/linux/prctl.h)
+pub(super) const PR_SPEC_STORE_BYPASS: u64 = 0;
+pub(super) const PR_SPEC_INDIRECT_BRANCH: u64 = 1;
+pub(super) const PR_SPEC_NOT_AFFECTED: usize = 0;
+pub(super) const PR_SPEC_PRCTL: usize = 1 << 0;
+pub(super) const PR_SPEC_ENABLE: usize = 1 << 1;
+pub(super) const PR_SPEC_DISABLE: usize = 1 << 2;
+pub(super) const PR_SPEC_FORCE_DISABLE: usize = 1 << 3;
 
 /// Per-I/O flags for preadv2(2) / pwritev2(2) (uapi/linux/fs.h)
 pub(super) const RWF_HIPRI: u32 = 0x0000_0001;

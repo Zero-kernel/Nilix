@@ -52,9 +52,22 @@ use trace::watchdog::{heartbeat, WatchdogHandle};
 
 /// RF178-23 FIX: Security owns the mitigation implementation; the scheduler
 /// owns the switch point. Root wiring bridges them without a crate cycle.
-static SECURITY_SWITCH_HOOK: Once<fn(bool)> = Once::new();
+///
+/// The `u8` bitmask matches `security::spectre::SWITCH_FLAG_*`:
+/// - bit 0: address space changed (`old_space != next_space`)
+/// - bit 1: cross-security-domain switch (different euid/egid or unknown outgoing task)
+/// - bit 2: outgoing or incoming task has `SPEC_FLAG_IB` (seccomp/pledge/prctl)
+/// - bit 3: incoming task requires `SPEC_CTRL_SSBD`
+/// - bit 4: incoming task requires `SPEC_CTRL_STIBP`
+const SWITCH_FLAG_ADDR_SPACE_CHANGED: u8 = 1 << 0;
+const SWITCH_FLAG_CROSS_DOMAIN: u8 = 1 << 1;
+const SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB: u8 = 1 << 2;
+const SWITCH_FLAG_NEXT_SSBD: u8 = 1 << 3;
+const SWITCH_FLAG_NEXT_STIBP: u8 = 1 << 4;
 
-pub fn register_security_switch_hook(callback: fn(bool)) {
+static SECURITY_SWITCH_HOOK: Once<fn(u8)> = Once::new();
+
+pub fn register_security_switch_hook(callback: fn(u8)) {
     SECURITY_SWITCH_HOOK.call_once(|| callback);
 }
 
@@ -1169,6 +1182,7 @@ struct PreparedSwitch {
     next_gs_base: u64,
     next_wd_handle: Option<WatchdogHandle>,
     next_kcov_token: usize,
+    security_switch_flags: u8,
 }
 
 /// An ordinary synchronous teardown must finish before its stack is abandoned.
@@ -3549,6 +3563,9 @@ impl Scheduler {
                         let old_pid = old.pid;
                         let old_generation = old.generation;
                         let old_space = old.memory_space;
+                        let old_spec_ib = (old.spec_ctrl_flags.load(Ordering::Acquire)
+                            & process::SPEC_FLAG_IB)
+                            != 0;
                         let old_ctx_ptr = &mut old.context as *mut _ as *mut ArchContext;
                         current_cpu().clear_fpu_owner_if(old_pid);
                         drop(old);
@@ -3563,6 +3580,14 @@ impl Scheduler {
                             current_cpu().set_need_resched();
                         }
                         record_sched_stat_switch(local_cpu);
+                        let mut security_switch_flags = if old_space != 0 {
+                            SWITCH_FLAG_ADDR_SPACE_CHANGED | SWITCH_FLAG_CROSS_DOMAIN
+                        } else {
+                            0
+                        };
+                        if old_spec_ib {
+                            security_switch_flags |= SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB;
+                        }
                         return Some(PreparedSwitch {
                             old_pid,
                             old_generation,
@@ -3578,6 +3603,7 @@ impl Scheduler {
                             next_gs_base: bootstrap.gs_base,
                             next_wd_handle: None,
                             next_kcov_token: 0,
+                            security_switch_flags,
                         });
                     }
                     let old_runnable =
@@ -3607,6 +3633,9 @@ impl Scheduler {
                                 let old_pid = old.pid;
                                 let old_generation = old.generation;
                                 let old_space = old.memory_space;
+                                let old_spec_ib = (old.spec_ctrl_flags.load(Ordering::Acquire)
+                                    & process::SPEC_FLAG_IB)
+                                    != 0;
                                 Self::save_outgoing_tls_and_fpu(old_pid, &mut old);
                                 old.enter_ready_at(kernel_core::get_ticks());
                                 let old_ctx_ptr = &mut old.context as *mut _ as *mut ArchContext;
@@ -3625,6 +3654,14 @@ impl Scheduler {
                                     current_cpu().set_need_resched();
                                 }
                                 record_sched_stat_switch(local_cpu);
+                                let mut security_switch_flags = if old_space != 0 {
+                                    SWITCH_FLAG_ADDR_SPACE_CHANGED | SWITCH_FLAG_CROSS_DOMAIN
+                                } else {
+                                    0
+                                };
+                                if old_spec_ib {
+                                    security_switch_flags |= SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB;
+                                }
                                 return Some(PreparedSwitch {
                                     old_pid,
                                     old_generation,
@@ -3640,6 +3677,7 @@ impl Scheduler {
                                     next_gs_base: bootstrap.gs_base,
                                     next_wd_handle: None,
                                     next_kcov_token: 0,
+                                    security_switch_flags,
                                 });
                             }
                         }
@@ -3751,6 +3789,41 @@ impl Scheduler {
         let next_generation = next.generation;
         let next_heap_owner = next.thread_group.heap_owner.clone();
 
+        // Compute Linux-aligned Spectre switch flags while both PCBs are already
+        // locked (zero extra lock acquisitions; fail closed on contention or
+        // missing outgoing PCB).
+        let addr_space_changed = old_space != next_space;
+        let cross_domain = if !addr_space_changed {
+            false
+        } else if let Some(old_ref) = old.as_ref() {
+            match (old_ref.try_effective_ids(), next.try_effective_ids()) {
+                (Some(old_ids), Some(next_ids)) => old_ids != next_ids,
+                _ => true,
+            }
+        } else {
+            true
+        };
+        let old_spec = old
+            .as_ref()
+            .map_or(0, |o| o.spec_ctrl_flags.load(Ordering::Acquire));
+        let next_spec = next.spec_ctrl_flags.load(Ordering::Acquire);
+        let mut security_switch_flags: u8 = 0;
+        if addr_space_changed {
+            security_switch_flags |= SWITCH_FLAG_ADDR_SPACE_CHANGED;
+        }
+        if cross_domain {
+            security_switch_flags |= SWITCH_FLAG_CROSS_DOMAIN;
+        }
+        if ((old_spec | next_spec) & process::SPEC_FLAG_IB) != 0 {
+            security_switch_flags |= SWITCH_FLAG_PREV_OR_NEXT_SPEC_IB;
+        }
+        if (next_spec & process::SPEC_FLAG_SSBD) != 0 {
+            security_switch_flags |= SWITCH_FLAG_NEXT_SSBD;
+        }
+        if (next_spec & process::SPEC_FLAG_IB) != 0 {
+            security_switch_flags |= SWITCH_FLAG_NEXT_STIBP;
+        }
+
         if let Some(old) = old.as_mut() {
             if matches!(old.state, ProcessState::Running | ProcessState::Ready) {
                 old.enter_ready_at(now_tick);
@@ -3787,6 +3860,7 @@ impl Scheduler {
             next_gs_base,
             next_wd_handle,
             next_kcov_token,
+            security_switch_flags,
         })
     }
 
@@ -3821,7 +3895,7 @@ impl Scheduler {
             .get()
             .copied()
             .expect("scheduler security switch hook not registered");
-        switch_hook(prepared.old_space != prepared.next_space);
+        switch_hook(prepared.security_switch_flags);
 
         let next_is_user = (prepared.next_cs & 0x3) == 0x3;
         if next_is_user {

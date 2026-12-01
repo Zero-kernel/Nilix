@@ -1686,6 +1686,12 @@ pub(super) fn sys_clone(
         let mut child = child_arc.lock();
         child.seccomp_state = parent_seccomp_state;
         child.pledge_state = parent_pledge_state;
+        child.spec_ctrl_flags.store(
+            parent
+                .spec_ctrl_flags
+                .load(core::sync::atomic::Ordering::Acquire),
+            core::sync::atomic::Ordering::Release,
+        );
         child.sync_seccomp_or_pledge_flag();
         // Keep the parent locked until both assignments are visible.  A new
         // installation therefore cannot commit in the snapshot->publish gap.
