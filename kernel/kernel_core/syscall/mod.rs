@@ -389,6 +389,7 @@ pub fn syscall_dispatcher(
     let mut entry_tgid: ProcessId = 0;
     let mut entry_creds: Option<crate::process::CredentialIds> = None;
     let mut fast_ns_id: Option<Result<usize, ()>> = None;
+    let mut fast_cache: Option<crate::process::SyscallEntryFastCache> = None;
     let mut fast_clean_tail = false;
     let mut entry_event_seq: u64 = 0;
     let mut entry_proc: Option<ProcessArc> = None;
@@ -442,6 +443,7 @@ pub fn syscall_dispatcher(
                 tgid,
                 creds,
                 fast_ns_id: ns_id,
+                fast_cache: entry_fast_cache,
                 fast_clean_tail: clean_tail,
                 entry_event_seq: event_seq,
             } => {
@@ -450,6 +452,7 @@ pub fn syscall_dispatcher(
                 entry_tgid = tgid;
                 entry_creds = creds;
                 fast_ns_id = ns_id;
+                fast_cache = entry_fast_cache;
                 fast_clean_tail = clean_tail;
                 entry_event_seq = event_seq;
                 verdict
@@ -710,17 +713,17 @@ pub fn syscall_dispatcher(
             ),
             Sc::Getpid => sys_getpid_fast(fast_ns_id),
             Sc::Gettid => sys_gettid_fast(fast_ns_id),
-            Sc::Getppid => sys_getppid(),
+            Sc::Getppid => sys_getppid(fast_cache.as_ref()),
             // N2.5: Process groups & sessions.
             Sc::Setpgid => sys_setpgid(arg0 as i32, arg1 as i32),
-            Sc::Getpgrp => sys_getpgrp(),
+            Sc::Getpgrp => sys_getpgrp(fast_cache.as_ref()),
             Sc::Setsid => sys_setsid(),
-            Sc::Getpgid => sys_getpgid(arg0 as i32),
+            Sc::Getpgid => sys_getpgid(arg0 as i32, fast_cache.as_ref()),
             Sc::Getsid => sys_getsid(arg0 as i32),
-            Sc::Getuid => sys_getuid(),
-            Sc::Geteuid => sys_geteuid(),
-            Sc::Getgid => sys_getgid(),
-            Sc::Getegid => sys_getegid(),
+            Sc::Getuid => sys_getuid(entry_creds),
+            Sc::Geteuid => sys_geteuid(entry_creds),
+            Sc::Getgid => sys_getgid(entry_creds),
+            Sc::Getegid => sys_getegid(entry_creds),
             // N2.4: set*id, supplementary groups, and POSIX capabilities.
             Sc::Setuid => sys_setuid(arg0 as u32),
             Sc::Setgid => sys_setgid(arg0 as u32),
@@ -729,9 +732,21 @@ pub fn syscall_dispatcher(
             Sc::Getgroups => sys_getgroups(arg0 as i32, arg1 as *mut u32),
             Sc::Setgroups => sys_setgroups(arg0 as usize, arg1 as *const u32),
             Sc::Setresuid => sys_setresuid(arg0 as u32, arg1 as u32, arg2 as u32),
-            Sc::Getresuid => sys_getresuid(arg0 as *mut u32, arg1 as *mut u32, arg2 as *mut u32),
+            Sc::Getresuid => sys_getresuid(
+                arg0 as *mut u32,
+                arg1 as *mut u32,
+                arg2 as *mut u32,
+                entry_creds,
+                fast_cache.as_ref(),
+            ),
             Sc::Setresgid => sys_setresgid(arg0 as u32, arg1 as u32, arg2 as u32),
-            Sc::Getresgid => sys_getresgid(arg0 as *mut u32, arg1 as *mut u32, arg2 as *mut u32),
+            Sc::Getresgid => sys_getresgid(
+                arg0 as *mut u32,
+                arg1 as *mut u32,
+                arg2 as *mut u32,
+                entry_creds,
+                fast_cache.as_ref(),
+            ),
             Sc::Setfsuid => sys_setfsuid(arg0 as u32),
             Sc::Setfsgid => sys_setfsgid(arg0 as u32),
             Sc::Capget => sys_capget(arg0 as *mut u8, arg1 as *mut u8),
@@ -751,6 +766,8 @@ pub fn syscall_dispatcher(
                 arg1 as *const u8,
                 arg2 as *mut u8,
                 arg3 as usize,
+                entry_proc.as_ref(),
+                fast_cache.as_ref(),
             ),
             Sc::RtSigprocmask => sys_rt_sigprocmask(
                 arg0 as i32,
@@ -758,10 +775,16 @@ pub fn syscall_dispatcher(
                 arg2 as *mut u8,
                 arg3 as usize,
                 entry_proc.as_ref(),
+                fast_cache.as_ref(),
             ),
             Sc::RtSigreturn => sys_rt_sigreturn(),
             // N2.6a: Extended POSIX/Linux RT signal syscalls + alternate signal stack.
-            Sc::RtSigpending => sys_rt_sigpending(arg0 as *mut u8, arg1 as usize),
+            Sc::RtSigpending => sys_rt_sigpending(
+                arg0 as *mut u8,
+                arg1 as usize,
+                entry_proc.as_ref(),
+                fast_cache.as_ref(),
+            ),
             Sc::RtSigtimedwait => sys_rt_sigtimedwait(
                 arg0 as *const u8,
                 arg1 as *mut u8,
@@ -770,7 +793,12 @@ pub fn syscall_dispatcher(
             ),
             Sc::RtSigqueueinfo => sys_rt_sigqueueinfo(arg0 as i32, arg1 as i32, arg2 as *const u8),
             Sc::RtSigsuspend => sys_rt_sigsuspend(arg0 as *const u8, arg1 as usize),
-            Sc::Sigaltstack => sys_sigaltstack(arg0 as *const u8, arg1 as *mut u8),
+            Sc::Sigaltstack => sys_sigaltstack(
+                arg0 as *const u8,
+                arg1 as *mut u8,
+                entry_proc.as_ref(),
+                fast_cache.as_ref(),
+            ),
             Sc::RtTgsigqueueinfo => {
                 sys_rt_tgsigqueueinfo(arg0 as i32, arg1 as i32, arg2 as i32, arg3 as *const u8)
             }
@@ -837,14 +865,15 @@ pub fn syscall_dispatcher(
             ),
             Sc::Close => sys_close(arg0 as i32, entry_proc.as_ref()),
             Sc::CloseRange => sys_close_range(arg0 as u32, arg1 as u32, arg2 as u32),
-            Sc::Stat => sys_stat(arg0 as *const u8, arg1 as *mut VfsStat),
-            Sc::Fstat => sys_fstat(arg0 as i32, arg1 as *mut VfsStat),
-            Sc::Lstat => sys_lstat(arg0 as *const u8, arg1 as *mut VfsStat),
+            Sc::Stat => sys_stat(arg0 as *const u8, arg1 as *mut VfsStat, fast_cache.as_ref()),
+            Sc::Fstat => sys_fstat(arg0 as i32, arg1 as *mut VfsStat, entry_proc.as_ref()),
+            Sc::Lstat => sys_lstat(arg0 as *const u8, arg1 as *mut VfsStat, fast_cache.as_ref()),
             Sc::Fstatat => sys_fstatat(
                 arg0 as i32,
                 arg1 as *const u8,
                 arg2 as *mut VfsStat,
                 arg3 as i32,
+                fast_cache.as_ref(),
             ),
             // M0-6: statx - modern extended stat interface
             Sc::Statx => sys_statx(
@@ -894,7 +923,12 @@ pub fn syscall_dispatcher(
             Sc::SyncFileRange => {
                 sys_sync_file_range(arg0 as i32, arg1 as i64, arg2 as i64, arg3 as u32)
             }
-            Sc::Getdents64 => sys_getdents64(arg0 as i32, arg1 as *mut u8, arg2 as usize),
+            Sc::Getdents64 => sys_getdents64(
+                arg0 as i32,
+                arg1 as *mut u8,
+                arg2 as usize,
+                fast_cache.as_ref(),
+            ),
             Sc::Pipe2 => sys_pipe2(arg0 as *mut i32, arg1 as i32, entry_proc.as_ref()),
 
             // 文件系统操作
@@ -972,13 +1006,20 @@ pub fn syscall_dispatcher(
 
             // M0-6: POSIX resource limits (closes the RLIMIT allowed-but-ENOSYS seam).
             // prlimit64 arg order: (pid, resource, NEW=arg2, OLD=arg3) — keep new=arg2/old=arg3.
-            Sc::Getrlimit => sys_getrlimit(arg0 as u32, arg1 as *mut u8),
-            Sc::Setrlimit => sys_setrlimit(arg0 as u32, arg1 as *const u8),
+            Sc::Getrlimit => sys_getrlimit(
+                arg0 as u32,
+                arg1 as *mut u8,
+                entry_proc.as_ref(),
+                fast_cache.as_ref(),
+            ),
+            Sc::Setrlimit => sys_setrlimit(arg0 as u32, arg1 as *const u8, entry_proc.as_ref()),
             Sc::Prlimit64 => sys_prlimit64(
                 arg0 as ProcessId,
                 arg1 as u32,
                 arg2 as *const u8,
                 arg3 as *mut u8,
+                entry_proc.as_ref(),
+                fast_cache.as_ref(),
             ),
 
             // 内存管理
@@ -1046,10 +1087,15 @@ pub fn syscall_dispatcher(
 
             // 系统信息 & N2.7 资源使用/优先级/CPU
             Sc::Uname => sys_uname(arg0 as *mut UtsName),
-            Sc::Getrusage => sys_getrusage(arg0 as i32, arg1 as *mut u8),
-            Sc::Sysinfo => sys_sysinfo(arg0 as *mut u8),
+            Sc::Getrusage => sys_getrusage(arg0 as i32, arg1 as *mut u8, entry_proc.as_ref()),
+            Sc::Sysinfo => sys_sysinfo(arg0 as *mut u8, fast_cache.as_ref()),
             Sc::Times => sys_times(arg0 as *mut u8),
-            Sc::Getpriority => sys_getpriority(arg0 as i32, arg1 as u32),
+            Sc::Getpriority => sys_getpriority(
+                arg0 as i32,
+                arg1 as u32,
+                entry_proc.as_ref(),
+                fast_cache.as_ref(),
+            ),
             Sc::Setpriority => sys_setpriority(arg0 as i32, arg1 as u32, arg2 as i32),
             Sc::Getcpu => sys_getcpu(arg0 as *mut u32, arg1 as *mut u32, arg2 as usize),
 
@@ -1098,12 +1144,18 @@ pub fn syscall_dispatcher(
             Sc::Shutdown => sys_shutdown(arg0 as i32, arg1 as i32),
             Sc::Bind => sys_bind(arg0 as i32, arg1 as *const SockAddrIn, arg2 as u32),
             Sc::Listen => sys_listen(arg0 as i32, arg1 as i32),
-            Sc::Getsockname => {
-                sys_getsockname(arg0 as i32, arg1 as *mut SockAddrIn, arg2 as *mut u32)
-            }
-            Sc::Getpeername => {
-                sys_getpeername(arg0 as i32, arg1 as *mut SockAddrIn, arg2 as *mut u32)
-            }
+            Sc::Getsockname => sys_getsockname(
+                arg0 as i32,
+                arg1 as *mut SockAddrIn,
+                arg2 as *mut u32,
+                entry_proc.as_ref(),
+            ),
+            Sc::Getpeername => sys_getpeername(
+                arg0 as i32,
+                arg1 as *mut SockAddrIn,
+                arg2 as *mut u32,
+                entry_proc.as_ref(),
+            ),
             Sc::Socketpair => {
                 sys_socketpair(arg0 as i32, arg1 as i32, arg2 as i32, arg3 as *mut i32)
             }
@@ -1113,6 +1165,7 @@ pub fn syscall_dispatcher(
                 arg2 as i32,
                 arg3 as *const u8,
                 arg4 as u32,
+                entry_proc.as_ref(),
             ),
             Sc::Getsockopt => sys_getsockopt(
                 arg0 as i32,
@@ -1120,6 +1173,7 @@ pub fn syscall_dispatcher(
                 arg2 as i32,
                 arg3 as *mut u8,
                 arg4 as *mut u32,
+                entry_proc.as_ref(),
             ),
 
             // F.2 Cgroup v2 syscalls (Zero-OS specific, 500-504, 513, 516)

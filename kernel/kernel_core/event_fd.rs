@@ -1014,11 +1014,29 @@ impl SignalFdInstance {
         buf_len: usize,
         copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
     ) -> Result<usize, SyscallError> {
+        self.read_with_commit_proc(buf_len, None, copyout)
+    }
+
+    /// `read_with_commit` variant reusing the syscall-entry `ProcessArc` (when
+    /// available) and using a 128-byte stack buffer on the common single-signal read.
+    pub fn read_with_commit_proc(
+        &self,
+        buf_len: usize,
+        entry_proc: Option<&crate::process::ProcessArc>,
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
         if buf_len < SIGNALFD_SIGINFO_SIZE {
             return Err(SyscallError::EINVAL);
         }
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+        let fallback;
+        let proc_arc = match entry_proc {
+            Some(arc) => arc,
+            None => {
+                fallback = get_process(pid).ok_or(SyscallError::ESRCH)?;
+                &fallback
+            }
+        };
         const MAX_BATCH: usize = 8;
         let max_records = (buf_len / SIGNALFD_SIGINFO_SIZE).min(MAX_BATCH);
 
@@ -1062,17 +1080,24 @@ impl SignalFdInstance {
             }
 
             if count > 0 {
-                let mut wire = [0u8; MAX_BATCH * SIGNALFD_SIGINFO_SIZE];
-                for (i, &(sig, info)) in popped[..count].iter().enumerate() {
-                    let off = i * SIGNALFD_SIGINFO_SIZE;
-                    let slot: &mut [u8; SIGNALFD_SIGINFO_SIZE] = (&mut wire
-                        [off..off + SIGNALFD_SIGINFO_SIZE])
-                        .try_into()
-                        .expect("128B slice");
-                    encode_signalfd_siginfo(sig, info, slot);
-                }
                 let total_bytes = count * SIGNALFD_SIGINFO_SIZE;
-                if let Err(err) = copyout(&wire[..total_bytes]) {
+                let copy_res = if count == 1 {
+                    let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
+                    encode_signalfd_siginfo(popped[0].0, popped[0].1, &mut wire);
+                    copyout(&wire)
+                } else {
+                    let mut wire = [0u8; MAX_BATCH * SIGNALFD_SIGINFO_SIZE];
+                    for (i, &(sig, info)) in popped[..count].iter().enumerate() {
+                        let off = i * SIGNALFD_SIGINFO_SIZE;
+                        let slot: &mut [u8; SIGNALFD_SIGINFO_SIZE] = (&mut wire
+                            [off..off + SIGNALFD_SIGINFO_SIZE])
+                            .try_into()
+                            .expect("128B slice");
+                        encode_signalfd_siginfo(sig, info, slot);
+                    }
+                    copyout(&wire[..total_bytes])
+                };
+                if let Err(err) = copy_res {
                     // Roll back popped signals into the calling task so EFAULT never drops them.
                     {
                         let mut proc = proc_arc.lock();

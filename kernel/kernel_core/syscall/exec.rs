@@ -1387,6 +1387,7 @@ pub(super) fn exec_from_bytes(
         proc.poll_restore_blocked = None;
         // N2.6a: POSIX/Linux execve(2) disables any established alternate signal stack.
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
+        crate::process::bump_syscall_slow_event_seq();
         // N2.5: Mark process as having executed a new image (POSIX setpgid EACCES rule).
         proc.thread_group.mark_execed();
         let exec_tgid = proc.tgid;
@@ -1631,10 +1632,7 @@ pub(super) fn exec_read_file(path: &str) -> Result<ExecReadResult, SyscallError>
     // The callback fn pointer is `Copy`: dereference it and DROP the table lock
     // BEFORE the call, so the faultable, lock-taking callback never runs under
     // the callback-table spinlock.
-    let cb = {
-        let guard = VFS_READ_FILE_CALLBACK.lock();
-        *guard.as_ref().ok_or(SyscallError::ENOSYS)?
-    };
+    let cb = get_vfs_read_file_callback().ok_or(SyscallError::ENOSYS)?;
     cb(path, MAX_EXEC_IMAGE_SIZE)
 }
 

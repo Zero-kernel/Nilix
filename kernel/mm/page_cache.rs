@@ -1076,6 +1076,12 @@ impl GlobalPageCache {
     }
 
     /// Get cache statistics
+    /// Lock-free atomic count of resident cached pages (for `sysinfo(2)`).
+    #[inline]
+    pub fn nr_pages(&self) -> u64 {
+        self.nr_pages.load(Ordering::Relaxed)
+    }
+
     pub fn stats(&self) -> PageCacheStats {
         let index_capacity = self.index.read().capacity() as u64;
         PageCacheStats {

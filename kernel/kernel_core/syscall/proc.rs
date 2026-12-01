@@ -892,7 +892,7 @@ pub(super) fn sys_clone(
                 drop(fd_snapshot);
                 return Err(SyscallError::ENOMEM);
             }
-            snap.extend(parent_files.cloexec_fds.iter().copied().take(source_len));
+            snap.extend(parent_files.cloexec_fds.iter().take(source_len));
             snap
         };
         drop(parent_files);
@@ -2106,6 +2106,7 @@ pub(super) fn sys_clone(
     if flags & CLONE_THREAD != 0 {
         parent_arc.lock().children.retain(|&p| p != child_pid);
         child_arc.lock().ppid = 0;
+        crate::process::bump_syscall_slow_event_seq();
     }
 
     // N4: Share parent's immutable `/proc/[pid]/exe` Arc into the cloned child
@@ -3933,7 +3934,16 @@ pub(super) fn sys_getpid() -> SyscallResult {
 /// F.1 PID Namespace: Returns the parent's PID as seen from the current process's
 /// owning namespace. If the parent is not visible in the namespace (e.g., parent
 /// is in an ancestor namespace), returns 0 (orphan/adopted by namespace init).
-pub(super) fn sys_getppid() -> SyscallResult {
+pub(super) fn sys_getppid(
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
+    if let Some(cache) = fast_cache {
+        if cache.ns_ppid != u32::MAX {
+            #[cfg(feature = "kcov")]
+            coverage::trace_pc(1124); // sys_getppid cached fast path
+            return Ok(cache.ns_ppid as usize);
+        }
+    }
     let global_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let proc_arc = get_process(global_pid).ok_or(SyscallError::ESRCH)?;
 
@@ -3991,6 +4001,11 @@ pub(super) fn sys_getppid() -> SyscallResult {
 
         // Try to translate parent's global PID to namespace-local PID
         if let Some(ns) = owning_ns {
+            if ns.is_root() {
+                #[cfg(feature = "kcov")]
+                coverage::trace_pc(1124); // sys_getppid root namespace path
+                return Ok(parent_global_pid);
+            }
             // Look up parent's PID in our namespace
             if let Some(ns_ppid) = ns.lookup_ns_pid(parent_global_pid) {
                 #[cfg(feature = "kcov")]
@@ -4235,42 +4250,50 @@ pub(super) fn sys_set_robust_list(head: *const u8, len: usize) -> SyscallResult 
 // ============================================================================
 
 /// sys_getuid - 获取真实用户ID
-pub(super) fn sys_getuid() -> SyscallResult {
+pub(super) fn sys_getuid(entry_creds: Option<crate::process::CredentialIds>) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1100); // sys_getuid entry
     }
-    let creds = crate::process::current_credentials().ok_or(SyscallError::EPERM)?;
+    let creds = entry_creds
+        .or_else(crate::process::current_credentials)
+        .ok_or(SyscallError::EPERM)?;
     Ok(creds.uid as usize)
 }
 
 /// sys_geteuid - 获取有效用户ID
-pub(super) fn sys_geteuid() -> SyscallResult {
+pub(super) fn sys_geteuid(entry_creds: Option<crate::process::CredentialIds>) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1101); // sys_geteuid entry
     }
-    let creds = crate::process::current_credentials().ok_or(SyscallError::EPERM)?;
+    let creds = entry_creds
+        .or_else(crate::process::current_credentials)
+        .ok_or(SyscallError::EPERM)?;
     Ok(creds.euid as usize)
 }
 
 /// sys_getgid - 获取真实组ID
-pub(super) fn sys_getgid() -> SyscallResult {
+pub(super) fn sys_getgid(entry_creds: Option<crate::process::CredentialIds>) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1102); // sys_getgid entry
     }
-    let creds = crate::process::current_credentials().ok_or(SyscallError::EPERM)?;
+    let creds = entry_creds
+        .or_else(crate::process::current_credentials)
+        .ok_or(SyscallError::EPERM)?;
     Ok(creds.gid as usize)
 }
 
 /// sys_getegid - 获取有效组ID
-pub(super) fn sys_getegid() -> SyscallResult {
+pub(super) fn sys_getegid(entry_creds: Option<crate::process::CredentialIds>) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1103); // sys_getegid entry
     }
-    let creds = crate::process::current_credentials().ok_or(SyscallError::EPERM)?;
+    let creds = entry_creds
+        .or_else(crate::process::current_credentials)
+        .ok_or(SyscallError::EPERM)?;
     Ok(creds.egid as usize)
 }
 
@@ -4768,14 +4791,25 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
 }
 
 /// `getresuid(118)`
-pub(super) fn sys_getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> SyscallResult {
+pub(super) fn sys_getresuid(
+    ruid: *mut u32,
+    euid: *mut u32,
+    suid: *mut u32,
+    entry_creds: Option<crate::process::CredentialIds>,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if ruid.is_null() || euid.is_null() || suid.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let creds = crate::process::current_full_credentials().ok_or(SyscallError::EPERM)?;
-    copy_to_user(ruid as *mut u8, &creds.uid.to_ne_bytes())?;
-    copy_to_user(euid as *mut u8, &creds.euid.to_ne_bytes())?;
-    copy_to_user(suid as *mut u8, &creds.suid.to_ne_bytes())?;
+    let (u_real, u_eff, u_saved) = match (entry_creds, fast_cache) {
+        (Some(c), Some(cache)) => (c.uid, c.euid, cache.suid),
+        _ => {
+            let creds = crate::process::current_full_credentials().ok_or(SyscallError::EPERM)?;
+            (creds.uid, creds.euid, creds.suid)
+        }
+    };
+    crate::usercopy::copy_to_user_u32_triple(ruid, u_real, euid, u_eff, suid, u_saved)
+        .map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
 }
 
@@ -4808,14 +4842,25 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
 }
 
 /// `getresgid(120)`
-pub(super) fn sys_getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u32) -> SyscallResult {
+pub(super) fn sys_getresgid(
+    rgid: *mut u32,
+    egid: *mut u32,
+    sgid: *mut u32,
+    entry_creds: Option<crate::process::CredentialIds>,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if rgid.is_null() || egid.is_null() || sgid.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let creds = crate::process::current_full_credentials().ok_or(SyscallError::EPERM)?;
-    copy_to_user(rgid as *mut u8, &creds.gid.to_ne_bytes())?;
-    copy_to_user(egid as *mut u8, &creds.egid.to_ne_bytes())?;
-    copy_to_user(sgid as *mut u8, &creds.sgid.to_ne_bytes())?;
+    let (g_real, g_eff, g_saved) = match (entry_creds, fast_cache) {
+        (Some(c), Some(cache)) => (c.gid, c.egid, cache.sgid),
+        _ => {
+            let creds = crate::process::current_full_credentials().ok_or(SyscallError::EPERM)?;
+            (creds.gid, creds.egid, creds.sgid)
+        }
+    };
+    crate::usercopy::copy_to_user_u32_triple(rgid, g_real, egid, g_eff, sgid, g_saved)
+        .map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
 }
 
@@ -5097,20 +5142,33 @@ fn translate_id_for_caller(
     owning_ns: &Option<crate::pid_namespace::PidNamespaceArc>,
 ) -> ProcessId {
     match owning_ns {
+        Some(ns) if ns.is_root() => global_id,
         Some(ns) => ns.lookup_ns_pid(global_id).unwrap_or(0),
         None => global_id,
     }
 }
 
 /// sys_getpgrp - get process group ID of calling process (syscall 111, N2.5).
-pub(super) fn sys_getpgrp() -> SyscallResult {
-    sys_getpgid(0)
+pub(super) fn sys_getpgrp(
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
+    sys_getpgid(0, fast_cache)
 }
 
 /// sys_getpgid - get process group ID of `pid` (0 = caller) (syscall 121, N2.5).
-pub(super) fn sys_getpgid(pid: i32) -> SyscallResult {
+pub(super) fn sys_getpgid(
+    pid: i32,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if pid < 0 {
         return Err(SyscallError::ESRCH);
+    }
+    if pid == 0 {
+        if let Some(cache) = fast_cache {
+            if cache.ns_pgid != u32::MAX {
+                return Ok(cache.ns_pgid as usize);
+            }
+        }
     }
     let caller = current_pid().ok_or(SyscallError::ESRCH)?;
     let (caller_pgid, owning_ns) = {

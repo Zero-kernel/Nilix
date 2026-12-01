@@ -596,6 +596,7 @@ fn epoll_pwait_common(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = mask;
+            crate::process::bump_syscall_slow_event_seq();
             let retarget = p
                 .recalc_shared_signals(true)
                 .then(|| Arc::clone(&p.thread_group));
@@ -620,6 +621,7 @@ fn epoll_pwait_common(
                 None
             } else {
                 p.blocked = old;
+                crate::process::bump_syscall_slow_event_seq();
                 (p.thread_group.members() > 1 && p.recalc_shared_signals(false))
                     .then(|| Arc::clone(&p.thread_group))
             }

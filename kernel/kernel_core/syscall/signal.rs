@@ -463,12 +463,24 @@ pub(super) fn sys_rt_sigprocmask(
     oldset: *mut u8,
     sigsetsize: usize,
     entry_proc: Option<&ProcessArc>,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
 ) -> SyscallResult {
     // M0 item 5 (sub-slice 1a): upgraded from the M0-2 zeroed stub to a REAL per-task
     // blocked mask. SIGKILL/SIGSTOP are force-stripped from any stored mask (POSIX:
     // they can never be blocked). A born-clean process starts with blocked == 0, so
     // the musl crt's startup mask query still observes an all-zero oldset.
     validate_rt_sigprocmask_args(how, set.is_null(), sigsetsize)?;
+
+    // Zero-lock fast path for pure query `rt_sigprocmask(_, NULL, oldset, 8)`
+    // when validated against the per-CPU syscall entry cache.
+    if set.is_null() {
+        if let Some(cache) = fast_cache {
+            if !oldset.is_null() {
+                copy_to_user(oldset, &cache.blocked.to_ne_bytes())?;
+            }
+            return Ok(0);
+        }
+    }
 
     // Read the new mask (if any) BEFORE mutating (fault-before-mutation).
     let new_set: Option<u64> = if !set.is_null() {
@@ -502,7 +514,11 @@ pub(super) fn sys_rt_sigprocmask(
         let (pid, retarget) = {
             let mut proc = proc_arc.lock();
             let old = proc.blocked;
-            proc.blocked = crate::signal::apply_sigprocmask(old, how, s);
+            let next = crate::signal::apply_sigprocmask(old, how, s);
+            proc.blocked = next;
+            if next != old {
+                crate::process::bump_syscall_slow_event_seq();
+            }
             // GAP-5 G7 (review D3): group signals this task now blocks are left
             // to another member, which is woken if it waits. Always invoke
             // `recalc_shared_signals(true)` first so `shared_chosen` / returned
@@ -532,6 +548,8 @@ pub(super) fn sys_rt_sigaction(
     act: *const u8,
     oldact: *mut u8,
     sigsetsize: usize,
+    entry_proc: Option<&ProcessArc>,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
 ) -> SyscallResult {
     use crate::signal::{SigAction, Signal, SA_RESTORER, SA_SUPPORTED_FLAGS, SIG_DFL, SIG_IGN};
     if sigsetsize != LINUX_KERNEL_SIGSET_SIZE {
@@ -542,11 +560,33 @@ pub(super) fn sys_rt_sigaction(
     if sig.is_uncatchable() {
         return Err(SyscallError::EINVAL);
     }
-    let idx = (sig.as_u8() - 1) as usize;
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     const SIGACTION_BYTES: usize = 32;
+    // Zero-lock fast path for pure query `rt_sigaction(sig, NULL, oldact, 8)`
+    // when the task's signal table has never been mutated (all entries are SIG_DFL).
+    if act.is_null() {
+        if let Some(cache) = fast_cache {
+            if cache.all_sigactions_dfl {
+                if !oldact.is_null() {
+                    let zeros = [0u8; SIGACTION_BYTES];
+                    copy_to_user(oldact, &zeros)?;
+                }
+                return Ok(0);
+            }
+        }
+    }
+
+    let idx = (sig.as_u8() - 1) as usize;
+    let fallback;
+    let proc_arc = match entry_proc {
+        Some(arc) => arc,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            fallback = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &fallback
+        }
+    };
+
     // Parse + validate the new action BEFORE any mutation.
     let new_act: Option<SigAction> = if !act.is_null() {
         let mut b = [0u8; SIGACTION_BYTES];
@@ -589,7 +629,9 @@ pub(super) fn sys_rt_sigaction(
         None
     };
 
-    if !oldact.is_null() {
+    // Preflight `oldact` only when mutating (`new_act.is_some()`): pure queries
+    // cannot mutate state before `copy_to_user` faults via the exception table.
+    if new_act.is_some() && !oldact.is_null() {
         verify_user_memory(oldact as *const u8, SIGACTION_BYTES, true)?;
     }
 
@@ -628,17 +670,37 @@ pub(super) fn sys_rt_sigaction(
 // ============================================================================
 
 /// sys_rt_sigpending - examine pending signals for the calling thread/process (127).
-pub(super) fn sys_rt_sigpending(set: *mut u8, sigsetsize: usize) -> SyscallResult {
+pub(super) fn sys_rt_sigpending(
+    set: *mut u8,
+    sigsetsize: usize,
+    entry_proc: Option<&ProcessArc>,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if sigsetsize != LINUX_KERNEL_SIGSET_SIZE {
         return Err(SyscallError::EINVAL);
     }
     if set.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    verify_user_memory(set as *const u8, LINUX_KERNEL_SIGSET_SIZE, true)?;
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    // Every `SyscallEntryFastCache` entry is populated only when both private
+    // and shared pending signal bitmasks are zero, and any signal enqueue bumps
+    // `SYSCALL_SLOW_EVENT_SEQ`. Pure read-only copy_to_user relies on the
+    // exception table without a redundant page-table walk.
+    if fast_cache.is_some() {
+        copy_to_user(set, &0u64.to_ne_bytes())?;
+        return Ok(0);
+    }
+
+    let fallback;
+    let proc_arc = match entry_proc {
+        Some(arc) => arc,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            fallback = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &fallback
+        }
+    };
     let pending = proc_arc.lock().pending_bits();
     copy_to_user(set, &pending.to_ne_bytes())?;
     Ok(0)
@@ -669,6 +731,7 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
         let mut p = proc_arc.lock();
         let old = p.blocked;
         p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, temp_mask);
+        crate::process::bump_syscall_slow_event_seq();
         let retarget = p
             .recalc_shared_signals(true)
             .then(|| Arc::clone(&p.thread_group));
@@ -700,6 +763,7 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
             None
         } else {
             p.blocked = old_mask & !crate::signal::uncatchable_mask();
+            crate::process::bump_syscall_slow_event_seq();
             p.recalc_shared_signals(false)
                 .then(|| Arc::clone(&p.thread_group))
         }
@@ -884,7 +948,36 @@ pub(super) fn apply_sigaltstack_update(
 }
 
 /// sys_sigaltstack - set and/or get alternate signal stack context (131).
-pub(super) fn sys_sigaltstack(ss: *const u8, old_ss: *mut u8) -> SyscallResult {
+pub(super) fn sys_sigaltstack(
+    ss: *const u8,
+    old_ss: *mut u8,
+    entry_proc: Option<&ProcessArc>,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
+    // Zero-lock fast path for pure query `sigaltstack(NULL, old_ss)`.
+    if ss.is_null() {
+        if let Some(cache) = fast_cache {
+            if !old_ss.is_null() {
+                let current = crate::signal::SigAltStack {
+                    sp: cache.altstack_sp,
+                    size: cache.altstack_size,
+                    flags: cache.altstack_flags,
+                };
+                let user_rsp = with_current_syscall_frame(|f| f.rsp).unwrap_or(0);
+                let (_, old_stack) = apply_sigaltstack_update(current, user_rsp, None)?;
+                // lint-repr-c-copy: allow (StackT is 24-byte #[repr(C)] with explicit _pad; kernel→user)
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        &old_stack as *const StackT as *const u8,
+                        core::mem::size_of::<StackT>(),
+                    )
+                };
+                copy_to_user(old_ss, bytes)?;
+            }
+            return Ok(0);
+        }
+    }
+
     let new_req: Option<StackT> = if !ss.is_null() {
         let mut req = StackT::default();
         // lint-repr-c-copy: allow (StackT is 24-byte #[repr(C)] with explicit _pad; user→kernel)
@@ -900,18 +993,28 @@ pub(super) fn sys_sigaltstack(ss: *const u8, old_ss: *mut u8) -> SyscallResult {
         None
     };
 
-    if !old_ss.is_null() {
+    if new_req.is_some() && !old_ss.is_null() {
         verify_user_memory(old_ss as *const u8, core::mem::size_of::<StackT>(), true)?;
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let fallback;
+    let proc_arc = match entry_proc {
+        Some(arc) => arc,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            fallback = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &fallback
+        }
+    };
     let user_rsp = with_current_syscall_frame(|f| f.rsp).unwrap_or(0);
 
     let old_stack = {
         let mut proc = proc_arc.lock();
         let (next, old_stack) = apply_sigaltstack_update(proc.sigaltstack, user_rsp, new_req)?;
-        proc.sigaltstack = next;
+        if new_req.is_some() && next != proc.sigaltstack {
+            proc.sigaltstack = next;
+            crate::process::bump_syscall_slow_event_seq();
+        }
         old_stack
     };
 
@@ -1070,6 +1173,7 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
         proc.blocked = proc.saved_blocked & !crate::signal::uncatchable_mask();
         proc.saved_blocked = 0;
         proc.in_signal_handler = false;
+        crate::process::bump_syscall_slow_event_seq();
     }
 
     // Return the interrupted syscall's saved RAX (the exit asm does NOT reload RAX
@@ -1354,6 +1458,7 @@ pub fn run_sigframe_stack_locator_self_test() {
 pub(super) fn restore_poll_blocked_locked(proc: &mut crate::process::Process) {
     if let Some(old) = proc.poll_restore_blocked.take() {
         proc.blocked = old & !crate::signal::uncatchable_mask();
+        crate::process::bump_syscall_slow_event_seq();
     }
 }
 
@@ -1766,6 +1871,7 @@ pub(super) fn finish_signal_tail_step(
             newmask |= sig.bit();
         }
         proc.blocked = newmask & !crate::signal::uncatchable_mask();
+        crate::process::bump_syscall_slow_event_seq();
         // INVARIANT FOR FUTURE EDITS (M0-7 SLICE 3b FIX B): The IRQ-return delivery
         // hook in arch/interrupts.rs (timer_interrupt_body) relies on this entire
         // Phase 2/3 signal-frame build completing at Ring-0 with no SYSRET-to-user
@@ -2244,6 +2350,7 @@ pub fn try_deliver_signal_on_irq_return(
     }
     proc.blocked = newmask & !crate::signal::uncatchable_mask();
     proc.in_signal_handler = true;
+    crate::process::bump_syscall_slow_event_seq();
     if sa_flags & crate::signal::SA_RESETHAND != 0 {
         actions[index] = crate::signal::SigAction::default_action();
         drop(actions);

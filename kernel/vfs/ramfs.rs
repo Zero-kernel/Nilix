@@ -1773,6 +1773,11 @@ impl Inode for RamFsInode {
     }
 
     #[inline]
+    fn stat_is_leaf_safe(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn dac_meta(&self) -> Result<crate::traits::DacMeta, FsError> {
         let ug = self.dac_uid_gid.load(Ordering::Acquire);
         let perm = self.dac_perm.load(Ordering::Acquire);

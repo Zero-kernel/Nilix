@@ -1552,13 +1552,11 @@ pub(super) fn recv_unix_into_iovecs(
     }
 }
 
-pub(super) fn sys_unix_getsockname(
-    cap_id: cap::CapId,
-    unix_id: u64,
+pub(super) fn sys_unix_getsockname_resolved(
+    sock: Arc<crate::unix_socket::UnixSocketState>,
     addr: *mut u8,
     addrlen: *mut u32,
 ) -> SyscallResult {
-    let (_entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
     if addr.is_null() || addrlen.is_null() {
         return Err(SyscallError::EFAULT);
     }
@@ -1567,13 +1565,11 @@ pub(super) fn sys_unix_getsockname(
     Ok(0)
 }
 
-pub(super) fn sys_unix_getpeername(
-    cap_id: cap::CapId,
-    unix_id: u64,
+pub(super) fn sys_unix_getpeername_resolved(
+    sock: Arc<crate::unix_socket::UnixSocketState>,
     addr: *mut u8,
     addrlen: *mut u32,
 ) -> SyscallResult {
-    let (_entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
     if addr.is_null() || addrlen.is_null() {
         return Err(SyscallError::EFAULT);
     }
@@ -1582,18 +1578,24 @@ pub(super) fn sys_unix_getpeername(
     Ok(0)
 }
 
-pub(super) fn sys_unix_setsockopt(
+pub(super) fn sys_unix_setsockopt_resolved(
     cap_id: cap::CapId,
-    unix_id: u64,
+    sock: Arc<crate::unix_socket::UnixSocketState>,
+    lsm_ctx: Option<lsm::ProcessCtx>,
     level: i32,
     optname: i32,
     optval: *const u8,
     optlen: u32,
 ) -> SyscallResult {
-    let (_entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-    let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_setsockopt(&proc_ctx, &lsm_ctx, level, optname).map_err(lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let proc_ctx = match lsm_ctx {
+            Some(ctx) => ctx,
+            None => lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?,
+        };
+        let net_ctx = sock.lsm_ctx(Some(cap_id));
+        lsm::hook_net_setsockopt(&proc_ctx, &net_ctx, level, optname)
+            .map_err(lsm_error_to_syscall)?;
+    }
 
     if (optlen as i32) < 0 {
         return Err(SyscallError::EINVAL);
@@ -1667,15 +1669,13 @@ pub(super) fn sys_unix_setsockopt(
     }
 }
 
-pub(super) fn sys_unix_getsockopt(
-    cap_id: cap::CapId,
-    unix_id: u64,
+pub(super) fn sys_unix_getsockopt_resolved(
+    sock: Arc<crate::unix_socket::UnixSocketState>,
     level: i32,
     optname: i32,
     optval: *mut u8,
     optlen: *mut u32,
 ) -> SyscallResult {
-    let (_entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
     if optval.is_null() || optlen.is_null() {
         return Err(SyscallError::EFAULT);
     }

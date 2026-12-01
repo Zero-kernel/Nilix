@@ -2489,6 +2489,10 @@ impl FileOps for PipeHandle {
             unused2: 0,
         })
     }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
 }
 
 /// 下一个管道ID

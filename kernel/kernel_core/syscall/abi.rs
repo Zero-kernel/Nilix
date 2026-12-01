@@ -865,6 +865,10 @@ impl crate::process::FileOps for SocketFile {
             unused2: 0,
         })
     }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
 }
 
 /// Socket cleanup on Drop with reference counting.
@@ -1069,6 +1073,10 @@ impl crate::process::FileOps for UnixSocketFile {
             unused2: 0,
         })
     }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
 }
 
 impl Drop for UnixSocketFile {
@@ -1232,6 +1240,10 @@ impl crate::process::FileOps for EpollFile {
             unused2: 0,
         })
     }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
 }
 
 impl Drop for EpollFile {
@@ -1374,6 +1386,10 @@ impl crate::process::FileOps for EventFdFile {
             unused1: 0,
             unused2: 0,
         })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
     }
 }
 
@@ -1518,6 +1534,10 @@ impl crate::process::FileOps for TimerFdFile {
             unused2: 0,
         })
     }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
 }
 
 impl Drop for TimerFdFile {
@@ -1660,6 +1680,10 @@ impl crate::process::FileOps for SignalFdFile {
             unused1: 0,
             unused2: 0,
         })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
     }
 }
 
