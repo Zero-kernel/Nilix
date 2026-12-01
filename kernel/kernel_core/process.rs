@@ -3312,6 +3312,9 @@ impl FdState {
 
     #[inline]
     fn remove_cloexec_preserving_reservations(&mut self, fd: i32) -> bool {
+        if self.cloexec_fds.is_empty() {
+            return false;
+        }
         if self.pending_cloexec_reservations() == 0 {
             self.cloexec_fds.remove(&fd)
         } else {
@@ -6229,9 +6232,21 @@ impl Process {
         authorization: CredentialAuthorization,
         entry: cap::CapEntry,
     ) -> Result<(cap::CapId, crate::syscall::AuthorizedCapGrant), SyscallError> {
-        if !self.credentials_match_authorization(&authorization)
-            || !Arc::ptr_eq(&self.cap_table, &authority.table)
-        {
+        if !Arc::ptr_eq(&self.cap_table, &authority.table) {
+            return Err(SyscallError::EPERM);
+        }
+        self.allocate_capability_authorized_in_place(authorization, entry)
+    }
+
+    /// Zero-clone sibling of [`Self::allocate_capability_authorized_direct`]
+    /// for callers already holding the locked `&Process` directly (avoids
+    /// cloning and dropping `Arc<CapTable>` via `capability_table_authority()`).
+    pub fn allocate_capability_authorized_in_place(
+        &self,
+        authorization: CredentialAuthorization,
+        entry: cap::CapEntry,
+    ) -> Result<(cap::CapId, crate::syscall::AuthorizedCapGrant), SyscallError> {
+        if !self.credentials_match_authorization(&authorization) {
             return Err(SyscallError::EPERM);
         }
         let credentials = authorization.read();
@@ -6243,10 +6258,12 @@ impl Process {
             credentials.euid,
             credentials.egid,
         );
-        lsm::hook_task_cap_modify(&proc_ctx, cap::CapId::INVALID, lsm::cap_op::ALLOCATE)
-            .map_err(|_| SyscallError::EPERM)?;
-        let cap_id = authority
-            .table
+        if !lsm::is_permissive_noop() {
+            lsm::hook_task_cap_modify(&proc_ctx, cap::CapId::INVALID, lsm::cap_op::ALLOCATE)
+                .map_err(|_| SyscallError::EPERM)?;
+        }
+        let cap_id = self
+            .cap_table
             .allocate(entry)
             .map_err(crate::syscall::cap_error_to_syscall)?;
         drop(credentials);

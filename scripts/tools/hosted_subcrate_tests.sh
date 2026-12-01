@@ -135,7 +135,7 @@ run_standalone_rust_suite() {
     echo "OK: ${name} matched its ${expected_passed}-test fail-closed oracle."
 }
 
-run_suite audit 22 0 \
+run_suite audit 23 0 \
     --manifest-path kernel/audit/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --lib --locked
@@ -231,7 +231,7 @@ run_suite ipc-robust-futex 31 17 \
     --features mm/host_harness \
     --lib --locked -- robust_ futex_parity_ futex_pi_ pipe_close_
 
-run_suite vfs 115 0 \
+run_suite vfs 116 0 \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \

@@ -494,6 +494,28 @@ impl kernel_core::fs_context::FsExecFileHandle for ExecFileHandle {
     }
 }
 
+/// Zero-clone `(mount_id, inode_ino)` identity extraction for the caller's root
+/// directory handle when the mount view has no pending pivot transitions and
+/// the stored epoch is current (used by the per-CPU open path cache).
+#[inline]
+pub(crate) fn root_identity(
+    handle: &Option<Arc<dyn FsDirectoryHandle>>,
+    view: &MountView,
+) -> Option<(u64, u64)> {
+    if !view.transitions.is_empty() {
+        return None;
+    }
+    let dir = handle
+        .as_ref()?
+        .as_any()
+        .downcast_ref::<DirectoryHandle>()?;
+    if dir.path.epoch == view.epoch {
+        Some((dir.path.mount.id, dir.path.inode.ino()))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn handle_path(
     handle: &Option<Arc<dyn FsDirectoryHandle>>,
     view: &MountView,
@@ -501,15 +523,18 @@ pub(crate) fn handle_path(
     let original = handle
         .as_ref()
         .and_then(|handle| handle.as_any().downcast_ref::<DirectoryHandle>())
-        .map(|handle| handle.path.clone())
+        .map(|handle| &handle.path)
         .ok_or(FsError::PermDenied)?;
-    let mut identity = PathIdentity::of(&original);
+    if view.transitions.is_empty() && original.epoch == view.epoch {
+        return Ok(original.clone());
+    }
+    let mut identity = PathIdentity::of(original);
     for transition in &view.transitions {
         if transition.epoch > original.epoch && transition.old == identity {
             identity = transition.new;
         }
     }
-    if identity != PathIdentity::of(&original) {
+    if identity != PathIdentity::of(original) {
         // Once a saved root transforms, every later pivot remaps that root
         // again. The final identity is always the active namespace root; the
         // bounded history needs no owners of obsolete mount graphs.
@@ -519,7 +544,7 @@ pub(crate) fn handle_path(
         }
         return Ok(root);
     }
-    view.canonical(&original)
+    view.canonical(original)
 }
 
 pub(crate) fn initial_state(path: &ResolvedPath) -> Result<FsContextState, FsError> {
@@ -952,10 +977,11 @@ fn resolve_at_inner(
     let root = handle_path(&context.fs.root, view)?;
     let needs_start_dir =
         base.is_some() || !input.starts_with('/') || flags.beneath() || flags.in_root();
-    let (boundary, mut current) = if !needs_start_dir {
-        // Absolute path without RESOLVE_BENEATH/RESOLVE_IN_ROOT: starts at
-        // process root directly without touching `cwd` mount/inode Arcs.
-        (root.clone(), root.clone())
+    let owned_boundary: Option<ResolvedPath>;
+    let (boundary, mut current): (&ResolvedPath, ResolvedPath) = if !needs_start_dir {
+        // Absolute path without RESOLVE_BENEATH/RESOLVE_IN_ROOT: borrow `root`
+        // as boundary and clone only `current` (saving 1 Mount + 1 Inode Arc clone).
+        (&root, root.clone())
     } else {
         let start_dir = match base {
             Some(dir) => {
@@ -975,17 +1001,18 @@ fn resolve_at_inner(
                 cwd
             }
         };
-        let boundary = if flags.beneath() || flags.in_root() {
-            start_dir.clone()
+        if flags.beneath() || flags.in_root() {
+            let initial = start_dir.clone();
+            owned_boundary = Some(start_dir);
+            (owned_boundary.as_ref().unwrap(), initial)
         } else {
-            root.clone()
-        };
-        let initial = if input.starts_with('/') {
-            boundary.clone()
-        } else {
-            start_dir
-        };
-        (boundary, initial)
+            let initial = if input.starts_with('/') {
+                root.clone()
+            } else {
+                start_dir
+            };
+            (&root, initial)
+        }
     };
     // A stored cwd/root is already an exact mount/inode capability. A later
     // overmount must not retarget it; only a name lookup enters a mount edge.
@@ -1133,6 +1160,20 @@ fn resolve_at_inner(
         if inode.fs_id() != current.mount.fs.fs_id() {
             return Err(FsError::CrossDev);
         }
+        // Fast in-place step for non-symlink components when canonical path
+        // tracking is not requested: moves `current.mount` directly instead of
+        // cloning and immediately dropping the mount `Arc` on every component.
+        if !want_canonical && !inode.is_symlink() {
+            current.inode = inode;
+            current.epoch = view.epoch;
+            current = cross_down(current, view, context, flags.no_xdev())?;
+            if all_static_fs && !is_static_topology_fs(&current.mount.fs) {
+                all_static_fs = false;
+            }
+            carried_exec = None;
+            cursor = end;
+            continue;
+        }
         let next = cross_down(
             ResolvedPath {
                 mount: current.mount.clone(),
@@ -1226,7 +1267,7 @@ fn resolve_at_inner(
                 if flags.no_xdev() && next.mount.id != boundary.mount.id {
                     return Err(FsError::CrossDev);
                 }
-                current = boundary.clone();
+                current = (*boundary).clone();
             }
             let mut expanded = String::new();
             let length = target

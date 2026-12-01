@@ -246,6 +246,28 @@ pub struct DacMeta {
     pub gid: u32,
 }
 
+/// Compact metadata needed to validate and publish an `open()` syscall without
+/// acquiring full `stat()` metadata locks on lock-free filesystems like RamFS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenStat {
+    pub dev: u64,
+    pub ino: u64,
+    pub file_type: FileType,
+    pub dac: DacMeta,
+}
+
+impl OpenStat {
+    #[inline]
+    pub fn is_dir(&self) -> bool {
+        self.file_type == FileType::Directory
+    }
+
+    #[inline]
+    pub fn mode_raw(&self) -> u32 {
+        self.file_type.to_mode_bits() | (self.dac.perm as u32)
+    }
+}
+
 /// Inode trait
 ///
 /// Represents an in-memory inode. Each filesystem creates its own inode type
@@ -268,6 +290,22 @@ pub trait Inode: Send + Sync {
             perm: s.mode.perm,
             uid: s.uid,
             gid: s.gid,
+        })
+    }
+
+    /// Lightweight metadata (`dev`, `ino`, `file_type`, `dac`) for `open()`.
+    #[inline]
+    fn open_stat(&self) -> Result<OpenStat, FsError> {
+        let s = self.stat()?;
+        Ok(OpenStat {
+            dev: s.dev,
+            ino: s.ino,
+            file_type: s.mode.file_type,
+            dac: DacMeta {
+                perm: s.mode.perm,
+                uid: s.uid,
+                gid: s.gid,
+            },
         })
     }
 
@@ -1357,7 +1395,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         buf: &mut [u8],
         copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
     ) -> Result<usize, SyscallError> {
-        if self.inode.is_dir() {
+        if !self.seekable && self.inode.is_dir() {
             return Err(SyscallError::EISDIR);
         }
         let status = self.offset.status().load(Ordering::Relaxed);

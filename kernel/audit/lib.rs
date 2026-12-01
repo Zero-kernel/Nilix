@@ -2364,9 +2364,53 @@ const MAX_AUDIT_CPUS: usize = 64;
 /// Number of routine syscall events buffered per CPU before batch-committing
 /// into `AUDIT_RING` in a single lock acquisition and single SHA-NI batch.
 /// Must be a power of two for O(1) circular-buffer indexing.
-const PER_CPU_AUDIT_BATCH: usize = 128;
+const PER_CPU_AUDIT_BATCH: usize = 256;
 const PER_CPU_AUDIT_MASK: usize = PER_CPU_AUDIT_BATCH - 1;
 const _: () = assert!(PER_CPU_AUDIT_BATCH.is_power_of_two());
+
+/// Packed state tags in `PerCpuAuditSlot::prod_state` (`(tail << 2) | tag`):
+/// - `UNMARKED (0b00)`: `PENDING_CPU_MASK` bit is `0`; idle (`head == tail`).
+/// - `CLEARING (0b01)`: consumer holds `AUDIT_RING` and is clearing the mask bit.
+/// - `MARKED   (0b10)`: `PENDING_CPU_MASK` bit is `1`; idle producer fast path.
+/// - `INFLIGHT (0b11)`: `PENDING_CPU_MASK` bit is `1`; producer is taking
+///   `AUDIT_ACCEPT_SEQ` and committing `events[tail & MASK].accept_seq`.
+const AUDIT_TAG_MASK: usize = 0b11;
+const AUDIT_TAG_UNMARKED: usize = 0b00;
+const AUDIT_TAG_CLEARING: usize = 0b01;
+const AUDIT_TAG_MARKED: usize = 0b10;
+const AUDIT_TAG_INFLIGHT: usize = 0b11;
+const AUDIT_TAIL_MASK: usize = usize::MAX >> 2;
+
+/// Cache-line-isolated atomic `usize` to prevent producer/consumer false sharing.
+#[repr(align(64))]
+struct CacheAlignedAtomicUsize(core::sync::atomic::AtomicUsize);
+
+impl CacheAlignedAtomicUsize {
+    const fn new(v: usize) -> Self {
+        Self(core::sync::atomic::AtomicUsize::new(v))
+    }
+
+    #[inline(always)]
+    fn load(&self, ordering: Ordering) -> usize {
+        self.0.load(ordering)
+    }
+
+    #[inline(always)]
+    fn store(&self, val: usize, ordering: Ordering) {
+        self.0.store(val, ordering)
+    }
+
+    #[inline(always)]
+    fn compare_exchange(
+        &self,
+        current: usize,
+        new: usize,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<usize, usize> {
+        self.0.compare_exchange(current, new, success, failure)
+    }
+}
 
 /// Cache-line-isolated atomic counter to prevent cross-CPU false sharing between
 /// `AUDIT_ACCEPT_SEQ`, `PENDING_CPU_MASK`, `AUDIT_RING`, and `AUDIT_TOTAL_EMITTED`.
@@ -2471,63 +2515,137 @@ impl PendingAuditEvent {
     }
 }
 
-struct PerCpuAuditBuf {
-    events: [core::mem::MaybeUninit<PendingAuditEvent>; PER_CPU_AUDIT_BATCH],
-    head: usize,
-    len: usize,
-}
-
-impl PerCpuAuditBuf {
-    const fn new() -> Self {
-        Self {
-            events: [const { core::mem::MaybeUninit::uninit() }; PER_CPU_AUDIT_BATCH],
-            head: 0,
-            len: 0,
-        }
-    }
-
-    #[inline]
-    fn peek_front_seq(&self) -> Option<u64> {
-        if self.len == 0 {
-            None
-        } else {
-            // SAFETY: `events[head]` is initialized whenever `len > 0`.
-            Some(unsafe { self.events[self.head].assume_init_ref().accept_seq })
-        }
-    }
-
-    #[inline]
-    fn pop_front(&mut self) -> PendingAuditEvent {
-        debug_assert!(self.len > 0);
-        // SAFETY: `events[head]` is initialized whenever `len > 0`.
-        let ev = unsafe { self.events[self.head].assume_init() };
-        self.head = (self.head + 1) & PER_CPU_AUDIT_MASK;
-        self.len -= 1;
-        ev
-    }
-}
-
-/// Cache-line-isolated per-CPU audit staging slot.
+/// Lock-free, cache-line-isolated per-CPU SPSC audit staging slot.
 ///
-/// Strict lock ordering DAG (all under `interrupts::without_interrupts`):
-/// `AUDIT_RING` -> `AUDIT_DRAIN_SCRATCH` -> single `PER_CPU_AUDIT[cpu].buf` (leaf).
-/// No path may acquire `AUDIT_RING` or `AUDIT_DRAIN_SCRATCH` while holding any
-/// `PER_CPU_AUDIT[c].buf`, and no path may hold two `PER_CPU_AUDIT` locks simultaneously.
-/// Bit `c` of `PENDING_CPU_MASK` is ONLY mutated while holding
-/// `PER_CPU_AUDIT[c].buf`. On empty->non-empty push, bit `c` is set with
-/// `SeqCst` BEFORE `AUDIT_ACCEPT_SEQ.fetch_add(1, SeqCst)`; on empty drain,
-/// bit `c` is cleared under `AUDIT_RING` + `PER_CPU_AUDIT[c].buf`.
+/// On bare-metal (`target_os = "none"`), `interrupts::without_interrupts`
+/// pins execution exclusively to CPU `c`, giving a true single-producer /
+/// single-consumer (SPSC) ring with ZERO per-CPU mutex:
+/// - Single Producer: CPU `c` under `interrupts::without_interrupts`.
+/// - Single Consumer: whichever CPU holds `AUDIT_RING` + `AUDIT_DRAIN_SCRATCH`.
+///
+/// On hosted test builds (`not(target_os = "none")`), all host threads map to
+/// CPU 0, so a host-only `host_prod_lock` serializes concurrent host producers
+/// onto slot 0 while exercising the exact same lock-free 4-state SPSC consumer.
+///
+/// Linearizability invariant (`R35-AUDIT-1`):
+/// 1. Producer writes payload fields BEFORE entering `AUDIT_TAG_INFLIGHT`.
+/// 2. Producer ensures `PENDING_CPU_MASK` bit `c` is set (`SeqCst`) and
+///    transitions `prod_state` to `AUDIT_TAG_INFLIGHT` (`SeqCst`) strictly
+///    BEFORE `AUDIT_ACCEPT_SEQ.fetch_add(1, SeqCst)`.
+/// 3. Consumer reads `cutoff_seq = AUDIT_ACCEPT_SEQ.load(SeqCst)` BEFORE
+///    `active_mask = PENDING_CPU_MASK.load(SeqCst)` BEFORE observing
+///    `slot.prod_state.load(Acquire)`, spinning out `AUDIT_TAG_INFLIGHT` (~3
+///    instructions). Thus every event with `accept_seq < cutoff_seq` is
+///    guaranteed visible in `[head, observed_tail)` and merged in strict
+///    ascending `accept_seq` order.
+/// 4. Consumer clears `PENDING_CPU_MASK` bit `c` ONLY after atomically
+///    transitioning `prod_state` from `(cur << 2) | MARKED` to
+///    `(cur << 2) | CLEARING` (proving `head == tail` and producer idle),
+///    preventing any lost-mask race.
 #[repr(align(64))]
 struct PerCpuAuditSlot {
-    buf: Mutex<PerCpuAuditBuf>,
+    prod_state: CacheAlignedAtomicUsize,
+    head: CacheAlignedAtomicUsize,
+    events:
+        core::cell::UnsafeCell<[core::mem::MaybeUninit<PendingAuditEvent>; PER_CPU_AUDIT_BATCH]>,
+    #[cfg(not(target_os = "none"))]
+    host_prod_lock: Mutex<()>,
 }
+
+// SAFETY: `events` entries in `[head, tail)` are exclusively read by the single
+// consumer under `AUDIT_RING`, while slots outside `[head, tail)` are exclusively
+// written by the single producer on CPU `c` (serialized by IRQ disable on bare
+// metal, and by `host_prod_lock` on hosted tests), synchronized via
+// Release/Acquire on `prod_state` and `head`.
+unsafe impl Sync for PerCpuAuditSlot {}
 
 impl PerCpuAuditSlot {
     const fn new() -> Self {
         Self {
-            buf: Mutex::new(PerCpuAuditBuf::new()),
+            prod_state: CacheAlignedAtomicUsize::new(AUDIT_TAG_UNMARKED),
+            head: CacheAlignedAtomicUsize::new(0),
+            events: core::cell::UnsafeCell::new(
+                [const { core::mem::MaybeUninit::uninit() }; PER_CPU_AUDIT_BATCH],
+            ),
+            #[cfg(not(target_os = "none"))]
+            host_prod_lock: Mutex::new(()),
         }
     }
+}
+
+/// Lock-free per-CPU SPSC event staging helper. Caller MUST have interrupts
+/// disabled (guaranteeing single-producer ownership of `PER_CPU_AUDIT[cpu]`).
+/// `write_payload` initializes every field of `PendingAuditEvent` EXCEPT
+/// `accept_seq`, which is stamped inside the 3-instruction `INFLIGHT` window.
+#[inline(always)]
+fn try_stage_on_cpu_irqs_disabled<F>(cpu: usize, write_payload: F) -> bool
+where
+    F: FnOnce(*mut PendingAuditEvent),
+{
+    let slot = &PER_CPU_AUDIT[cpu];
+    #[cfg(not(target_os = "none"))]
+    let _host_guard = slot.host_prod_lock.lock();
+
+    let mut state = slot.prod_state.load(Ordering::Relaxed);
+    let mut tag = state & AUDIT_TAG_MASK;
+    if tag == AUDIT_TAG_CLEARING {
+        loop {
+            core::hint::spin_loop();
+            state = slot.prod_state.load(Ordering::Acquire);
+            tag = state & AUDIT_TAG_MASK;
+            if tag != AUDIT_TAG_CLEARING {
+                break;
+            }
+        }
+    }
+    let t = state >> 2;
+    let h = slot.head.load(Ordering::Acquire);
+    if (t.wrapping_sub(h) & AUDIT_TAIL_MASK) >= PER_CPU_AUDIT_BATCH {
+        return false;
+    }
+
+    // SAFETY: `(t - h) < PER_CPU_AUDIT_BATCH`, so slot `t & MASK` is not in
+    // `[h, t)` and cannot be read by the consumer until `prod_state` advances.
+    let dst = unsafe { (*slot.events.get())[t & PER_CPU_AUDIT_MASK].as_mut_ptr() };
+    write_payload(dst);
+
+    let inflight = (t << 2) | AUDIT_TAG_INFLIGHT;
+    loop {
+        if tag == AUDIT_TAG_MARKED {
+            match slot.prod_state.compare_exchange(
+                (t << 2) | AUDIT_TAG_MARKED,
+                inflight,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => {
+                    tag = observed & AUDIT_TAG_MASK;
+                    continue;
+                }
+            }
+        } else if tag == AUDIT_TAG_UNMARKED {
+            // Publish CPU bit BEFORE entering INFLIGHT and taking `accept_seq`.
+            PENDING_CPU_MASK.fetch_or(1u64 << cpu, Ordering::SeqCst);
+            slot.prod_state.store(inflight, Ordering::SeqCst);
+            break;
+        } else {
+            core::hint::spin_loop();
+            tag = slot.prod_state.load(Ordering::Acquire) & AUDIT_TAG_MASK;
+        }
+    }
+
+    // Monotonic global ordering sequence, never an identity. lint-fetch-add: allow
+    let accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: `dst` points to our exclusively owned slot `t & MASK`; consumer
+    // cannot read it until the Release store below advances `prod_state`.
+    unsafe {
+        core::ptr::addr_of_mut!((*dst).accept_seq).write(accept_seq);
+    }
+    let next_t = t.wrapping_add(1) & AUDIT_TAIL_MASK;
+    slot.prod_state
+        .store((next_t << 2) | AUDIT_TAG_MARKED, Ordering::Release);
+    true
 }
 
 static PENDING_CPU_MASK: CacheAlignedAtomicU64 = CacheAlignedAtomicU64::new(0);
@@ -2589,10 +2707,10 @@ fn drain_all_per_cpu_with_token(
         return false;
     }
 
-    // Phase 1: Drain each marked CPU's `< cutoff_seq` prefix in ONE short
-    // per-CPU lock hold into `AUDIT_DRAIN_SCRATCH`, then immediately release
-    // `PER_CPU_AUDIT[cpu]` so remote CPUs never spin while Phase 2 runs SHA-NI.
-    // Lock order: `AUDIT_RING` (held) -> `AUDIT_DRAIN_SCRATCH` -> single `PER_CPU_AUDIT[c]`.
+    // Phase 1: Lock-free drain of each marked CPU's `< cutoff_seq` prefix into
+    // `AUDIT_DRAIN_SCRATCH`. Spins only over a producer's 3-instruction
+    // `AUDIT_TAG_INFLIGHT` window; never acquires any per-CPU lock.
+    // Lock order: `AUDIT_RING` (held) -> `AUDIT_DRAIN_SCRATCH`.
     let mut drain = AUDIT_DRAIN_SCRATCH.lock();
     let mut heads = [0usize; MAX_AUDIT_CPUS];
     let mut lens = [0usize; MAX_AUDIT_CPUS];
@@ -2601,20 +2719,47 @@ fn drain_all_per_cpu_with_token(
     while active_mask != 0 {
         let cpu = active_mask.trailing_zeros() as usize;
         active_mask &= active_mask - 1;
-        let mut count = 0usize;
-        {
-            let mut buf = PER_CPU_AUDIT[cpu].buf.lock();
-            while let Some(seq) = buf.peek_front_seq() {
-                if seq >= cutoff_seq {
-                    break;
-                }
-                drain.events[cpu][count].write(buf.pop_front());
-                count += 1;
+        let slot = &PER_CPU_AUDIT[cpu];
+        let observed_tail = loop {
+            let s = slot.prod_state.load(Ordering::Acquire);
+            if (s & AUDIT_TAG_MASK) != AUDIT_TAG_INFLIGHT {
+                break s >> 2;
             }
-            if buf.len == 0 {
-                // Clear bit while holding `PER_CPU_AUDIT[cpu].buf` so no
-                // concurrent empty->non-empty push on this CPU can race it.
+            core::hint::spin_loop();
+        };
+        let mut cur = slot.head.load(Ordering::Relaxed);
+        let mut count = 0usize;
+        while cur != observed_tail {
+            // SAFETY: `cur` is strictly inside `[head, observed_tail)` published
+            // by CPU `cpu` before `prod_state` Release, synchronized by our
+            // Acquire above. `AUDIT_RING` guarantees a single consumer.
+            let ev = unsafe { (*slot.events.get())[cur & PER_CPU_AUDIT_MASK].assume_init_read() };
+            if ev.accept_seq >= cutoff_seq {
+                break;
+            }
+            drain.events[cpu][count].write(ev);
+            count += 1;
+            cur = cur.wrapping_add(1) & AUDIT_TAIL_MASK;
+        }
+        if count > 0 {
+            slot.head.store(cur, Ordering::Release);
+        }
+        if cur == observed_tail {
+            // Clear `PENDING_CPU_MASK` bit ONLY after atomically claiming
+            // `MARKED -> CLEARING` at `tail == cur` (queue empty & idle).
+            if slot
+                .prod_state
+                .compare_exchange(
+                    (cur << 2) | AUDIT_TAG_MARKED,
+                    (cur << 2) | AUDIT_TAG_CLEARING,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
                 PENDING_CPU_MASK.fetch_and(!(1u64 << cpu), Ordering::SeqCst);
+                slot.prod_state
+                    .store((cur << 2) | AUDIT_TAG_UNMARKED, Ordering::Release);
             }
         }
         if count > 0 {
@@ -2629,14 +2774,31 @@ fn drain_all_per_cpu_with_token(
         return false;
     }
 
-    // Phase 2: With ZERO `PER_CPU_AUDIT` locks held, k-way merge all drained
-    // `< cutoff_seq` events in strict ascending `accept_seq` order inside the
-    // active scoped SHA-NI/software batch, reusing one serialization buffer and
-    // one software HMAC scratch across the batch (`SwHmacBatchScratch::drop`
-    // scrubs all intermediates + calls `scrub_crypto_stack` once before exit).
+    // Phase 2: Commit all drained `< cutoff_seq` events in strict ascending
+    // `accept_seq` order inside the active scoped SHA-NI/software batch.
     let mut used_sha_ni = false;
     let mut preser = PreSerializedKeyedEvent::new_reusable();
     let mut sw_scratch = kernel_crypto::sha256::SwHmacBatchScratch::new();
+    // Single-CPU fast path: when only one CPU contributed events, its slice is
+    // already strictly ascending in `accept_seq` — skip the k-way merge scan.
+    if remaining_mask & (remaining_mask - 1) == 0 {
+        let cpu = remaining_mask.trailing_zeros() as usize;
+        let end = lens[cpu];
+        for idx in 0..end {
+            // SAFETY: `drain.events[cpu][idx]` was initialized in Phase 1.
+            let pending = unsafe { drain.events[cpu][idx].assume_init_ref() };
+            if ring.push_staged_in_session(
+                pending,
+                &mut preser,
+                token,
+                sha_scratch,
+                &mut sw_scratch,
+            ) {
+                used_sha_ni = true;
+            }
+        }
+        return used_sha_ni;
+    }
     while remaining_mask != 0 {
         let mut scan = remaining_mask;
         let mut best_cpu = 0usize;
@@ -2939,49 +3101,29 @@ pub fn emit_syscall_fast(
         if c >= MAX_AUDIT_CPUS {
             return false;
         }
-        let mut buf = PER_CPU_AUDIT[c].buf.lock();
-        if buf.len < PER_CPU_AUDIT_BATCH {
-            if buf.len == 0 {
-                // Publish CPU bit BEFORE taking `accept_seq` so any drainer
-                // observing `cutoff_seq > accept_seq` MUST observe this bit.
-                PENDING_CPU_MASK.fetch_or(1u64 << c, Ordering::SeqCst);
-            }
-            // Monotonic global ordering sequence, never an identity. lint-fetch-add: allow
-            let accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
-            let tail = (buf.head + buf.len) & PER_CPU_AUDIT_MASK;
-            let dst = buf.events[tail].as_mut_ptr();
-            // SAFETY: `dst` points to a valid uninitialized `PendingAuditEvent` slot
-            // owned exclusively while holding `PER_CPU_AUDIT[c].buf`; every field is
-            // initialized before incrementing `buf.len`.
-            unsafe {
-                core::ptr::addr_of_mut!((*dst).accept_seq).write(accept_seq);
-                core::ptr::addr_of_mut!((*dst).timestamp).write(resolved_ts);
-                core::ptr::addr_of_mut!((*dst).kind).write(AuditKind::Syscall);
-                core::ptr::addr_of_mut!((*dst).outcome).write(outcome);
-                core::ptr::addr_of_mut!((*dst).subject).write(subject);
-                core::ptr::addr_of_mut!((*dst).object).write(AuditObject::None);
-                let arg_buf = if zero_arg {
-                    [syscall_num, 0, 0, 0, 0, 0, 0]
-                } else {
-                    [
-                        syscall_num,
-                        args[0],
-                        args[1],
-                        args[2],
-                        args[3],
-                        args[4],
-                        args[5],
-                    ]
-                };
-                core::ptr::addr_of_mut!((*dst).args).write(arg_buf);
-                core::ptr::addr_of_mut!((*dst).arg_count).write(if zero_arg { 1 } else { 7 });
-                core::ptr::addr_of_mut!((*dst).errno).write(errno);
-            }
-            buf.len += 1;
-            true
-        } else {
-            false
-        }
+        try_stage_on_cpu_irqs_disabled(c, |dst| unsafe {
+            core::ptr::addr_of_mut!((*dst).timestamp).write(resolved_ts);
+            core::ptr::addr_of_mut!((*dst).kind).write(AuditKind::Syscall);
+            core::ptr::addr_of_mut!((*dst).outcome).write(outcome);
+            core::ptr::addr_of_mut!((*dst).subject).write(subject);
+            core::ptr::addr_of_mut!((*dst).object).write(AuditObject::None);
+            let arg_buf = if zero_arg {
+                [syscall_num, 0, 0, 0, 0, 0, 0]
+            } else {
+                [
+                    syscall_num,
+                    args[0],
+                    args[1],
+                    args[2],
+                    args[3],
+                    args[4],
+                    args[5],
+                ]
+            };
+            core::ptr::addr_of_mut!((*dst).args).write(arg_buf);
+            core::ptr::addr_of_mut!((*dst).arg_count).write(if zero_arg { 1 } else { 7 });
+            core::ptr::addr_of_mut!((*dst).errno).write(errno);
+        })
     });
     if staged {
         return Ok(());
@@ -3080,33 +3222,20 @@ pub fn emit(
                         || op == AuditCapOperation::Revoke as u64
             ));
     if stageable && cpu < MAX_AUDIT_CPUS {
-        let mut pending =
+        let pending =
             PendingAuditEvent::from_parts(resolved_ts, kind, outcome, subject, object, args, errno);
-        let try_stage_local = |pending: &mut PendingAuditEvent| -> bool {
+        let try_stage_local = |pending: &PendingAuditEvent| -> bool {
             interrupts::without_interrupts(|| {
                 let c = current_audit_cpu();
                 if c >= MAX_AUDIT_CPUS {
                     return false;
                 }
-                let mut buf = PER_CPU_AUDIT[c].buf.lock();
-                if buf.len < PER_CPU_AUDIT_BATCH {
-                    if buf.len == 0 {
-                        // Publish CPU bit BEFORE taking `accept_seq` so any drainer
-                        // observing `cutoff_seq > accept_seq` MUST observe this bit.
-                        PENDING_CPU_MASK.fetch_or(1u64 << c, Ordering::SeqCst);
-                    }
-                    // Monotonic global ordering sequence, never an identity. lint-fetch-add: allow
-                    pending.accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
-                    let tail = (buf.head + buf.len) & PER_CPU_AUDIT_MASK;
-                    buf.events[tail].write(*pending);
-                    buf.len += 1;
-                    true
-                } else {
-                    false
-                }
+                try_stage_on_cpu_irqs_disabled(c, |dst| unsafe {
+                    dst.write(*pending);
+                })
             })
         };
-        if try_stage_local(&mut pending) {
+        if try_stage_local(&pending) {
             return Ok(());
         }
 
@@ -3159,7 +3288,7 @@ pub fn emit(
                 break;
             }
             core::hint::spin_loop();
-            if try_stage_local(&mut pending) {
+            if try_stage_local(&pending) {
                 return Ok(());
             }
         }
@@ -3422,43 +3551,24 @@ pub fn emit_capability_event(
             if c >= MAX_AUDIT_CPUS {
                 return false;
             }
-            let mut buf = PER_CPU_AUDIT[c].buf.lock();
-            if buf.len < PER_CPU_AUDIT_BATCH {
-                if buf.len == 0 {
-                    PENDING_CPU_MASK.fetch_or(1u64 << c, Ordering::SeqCst);
-                }
-                // Monotonic global ordering sequence, never an identity. lint-fetch-add: allow
-                let accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
-                let tail = (buf.head + buf.len) & PER_CPU_AUDIT_MASK;
-                let dst = buf.events[tail].as_mut_ptr();
-                // SAFETY: `dst` points to a valid uninitialized `PendingAuditEvent` slot
-                // owned exclusively while holding `PER_CPU_AUDIT[c].buf`; every field is
-                // initialized before incrementing `buf.len`.
-                unsafe {
-                    core::ptr::addr_of_mut!((*dst).accept_seq).write(accept_seq);
-                    core::ptr::addr_of_mut!((*dst).timestamp).write(resolved_ts);
-                    core::ptr::addr_of_mut!((*dst).kind).write(AuditKind::Security);
-                    core::ptr::addr_of_mut!((*dst).outcome).write(AuditOutcome::Success);
-                    core::ptr::addr_of_mut!((*dst).subject).write(subject);
-                    core::ptr::addr_of_mut!((*dst).object)
-                        .write(AuditObject::Capability { cap_id });
-                    core::ptr::addr_of_mut!((*dst).args).write([
-                        AuditSecurityClass::Capability as u64,
-                        op as u64,
-                        target,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ]);
-                    core::ptr::addr_of_mut!((*dst).arg_count).write(3);
-                    core::ptr::addr_of_mut!((*dst).errno).write(errno);
-                }
-                buf.len += 1;
-                true
-            } else {
-                false
-            }
+            try_stage_on_cpu_irqs_disabled(c, |dst| unsafe {
+                core::ptr::addr_of_mut!((*dst).timestamp).write(resolved_ts);
+                core::ptr::addr_of_mut!((*dst).kind).write(AuditKind::Security);
+                core::ptr::addr_of_mut!((*dst).outcome).write(AuditOutcome::Success);
+                core::ptr::addr_of_mut!((*dst).subject).write(subject);
+                core::ptr::addr_of_mut!((*dst).object).write(AuditObject::Capability { cap_id });
+                core::ptr::addr_of_mut!((*dst).args).write([
+                    AuditSecurityClass::Capability as u64,
+                    op as u64,
+                    target,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
+                core::ptr::addr_of_mut!((*dst).arg_count).write(3);
+                core::ptr::addr_of_mut!((*dst).errno).write(errno);
+            })
         });
         if staged {
             return Ok(());
@@ -4775,10 +4885,19 @@ mod tests {
         assert!(verify_chain_hmac(&drained_fast, &key));
     }
 
+    static PER_CPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_per_cpu_staging_batch_drain_and_hmac_chain() {
+        let _guard = PER_CPU_TEST_LOCK.lock();
         let mut ring = AuditRing::with_capacity(64).expect("audit ring");
         let key = [0x42u8; 32];
+        ring.set_key(&key).expect("set key");
+
+        // Drain any residual staged events from earlier tests first.
+        let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
+        let _ = drain_all_per_cpu_locked(&mut ring, &mut sha_scratch);
+        let mut ring = AuditRing::with_capacity(64).expect("audit ring");
         ring.set_key(&key).expect("set key");
 
         // Interleave staged events across two CPUs in explicit happens-before
@@ -4795,11 +4914,7 @@ mod tests {
             (3, 105, false),
         ];
         for &(cpu, marker, is_cap_alloc) in &schedule {
-            let mut buf = PER_CPU_AUDIT[cpu].buf.lock();
-            if buf.len == 0 {
-                PENDING_CPU_MASK.fetch_or(1u64 << cpu, Ordering::SeqCst);
-            }
-            let mut pending = if is_cap_alloc {
+            let pending = if is_cap_alloc {
                 PendingAuditEvent::from_parts(
                     marker,
                     AuditKind::Security,
@@ -4824,17 +4939,18 @@ mod tests {
                     0,
                 )
             };
-            pending.accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
-            let tail = (buf.head + buf.len) & PER_CPU_AUDIT_MASK;
-            buf.events[tail].write(pending);
-            buf.len += 1;
+            assert!(
+                try_stage_on_cpu_irqs_disabled(cpu, |dst| unsafe {
+                    dst.write(pending);
+                }),
+                "lock-free staging must succeed on non-full slot"
+            );
         }
 
         let mask_before = PENDING_CPU_MASK.load(Ordering::SeqCst);
         assert_ne!(mask_before & (1u64 << 3), 0);
         assert_ne!(mask_before & (1u64 << 7), 0);
 
-        let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
         let used_sha_ni = drain_all_per_cpu_locked(&mut ring, &mut sha_scratch);
         if used_sha_ni {
             kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
@@ -4865,5 +4981,108 @@ mod tests {
             }
         }
         assert!(verify_chain_hmac(&drained, &key));
+    }
+
+    #[cfg(not(target_os = "none"))]
+    #[test]
+    fn test_lockfree_per_cpu_spsc_concurrent_drain_linearizability() {
+        extern crate std;
+        use core::sync::atomic::AtomicUsize;
+
+        let _guard = PER_CPU_TEST_LOCK.lock();
+        let key = [0x99u8; 32];
+        let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
+
+        // Drain any residual staged state first.
+        let mut init_ring = AuditRing::with_capacity(256).expect("init ring");
+        init_ring.set_key(&key).expect("set key");
+        let _ = drain_all_per_cpu_locked(&mut init_ring, &mut sha_scratch);
+
+        const PRODUCERS: usize = 4;
+        const EVENTS_PER_PRODUCER: usize = 1000;
+        const BASE_CPU: usize = 10;
+        let expected_total = PRODUCERS * EVENTS_PER_PRODUCER;
+        let done_producers = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let mut handles = std::vec::Vec::with_capacity(PRODUCERS);
+        for p in 0..PRODUCERS {
+            let cpu = BASE_CPU + p;
+            let done = std::sync::Arc::clone(&done_producers);
+            handles.push(std::thread::spawn(move || {
+                let subject = AuditSubject::new((1000 + p) as u32, 1000, 1000, None);
+                for i in 0..EVENTS_PER_PRODUCER {
+                    let pending = PendingAuditEvent::from_parts(
+                        ((p as u64) << 32) | (i as u64),
+                        AuditKind::Syscall,
+                        AuditOutcome::Success,
+                        subject,
+                        AuditObject::None,
+                        &[39, p as u64, i as u64],
+                        0,
+                    );
+                    while !try_stage_on_cpu_irqs_disabled(cpu, |dst| unsafe {
+                        dst.write(pending);
+                    }) {
+                        std::thread::yield_now();
+                    }
+                }
+                done.fetch_add(1, Ordering::Release);
+            }));
+        }
+
+        // Concurrently drain on the consumer thread while all 4 producers hammer
+        // their lock-free SPSC slots, forcing repeated MARKED<->CLEARING<->UNMARKED
+        // and INFLIGHT interleavings.
+        let mut ring = AuditRing::with_capacity(expected_total + 64).expect("stress ring");
+        ring.set_key(&key).expect("set key");
+        let mut batch = alloc::vec::Vec::with_capacity(expected_total + 64);
+        let mut all_events = alloc::vec::Vec::with_capacity(expected_total);
+        loop {
+            let _ = drain_all_per_cpu_locked(&mut ring, &mut sha_scratch);
+            batch.clear();
+            let _ = ring.drain_into(&mut batch);
+            all_events.extend_from_slice(&batch);
+            if done_producers.load(Ordering::Acquire) == PRODUCERS {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        for h in handles {
+            h.join().expect("producer thread join");
+        }
+        // Final drain must collect every remaining event and clear every test CPU bit.
+        let _ = drain_all_per_cpu_locked(&mut ring, &mut sha_scratch);
+        batch.clear();
+        let _ = ring.drain_into(&mut batch);
+        all_events.extend_from_slice(&batch);
+
+        let test_mask = ((1u64 << PRODUCERS) - 1) << BASE_CPU;
+        assert_eq!(
+            PENDING_CPU_MASK.load(Ordering::SeqCst) & test_mask,
+            0,
+            "stale PENDING_CPU_MASK bit left after final drain"
+        );
+        assert_eq!(
+            all_events.len(),
+            expected_total,
+            "lost or duplicated events in lock-free per-CPU SPSC audit"
+        );
+
+        // Verify per-producer FIFO order and full HMAC-SHA256 chain integrity.
+        let mut next_expected = [0u64; PRODUCERS];
+        for ev in &all_events {
+            let p = ev.args[1] as usize;
+            let seq = ev.args[2];
+            assert_eq!(
+                seq, next_expected[p],
+                "out-of-order event for producer {}",
+                p
+            );
+            next_expected[p] += 1;
+        }
+        for &count in &next_expected {
+            assert_eq!(count, EVENTS_PER_PRODUCER as u64);
+        }
+        assert!(verify_chain_hmac(&all_events, &key));
     }
 }

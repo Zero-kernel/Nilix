@@ -1482,6 +1482,58 @@ impl Drop for FdPublicationReservation {
     }
 }
 
+/// Zero-clone borrowed sibling of `FdPublicationReservation` for callers that
+/// already hold `&'a ProcessArc` across the entire open transaction.
+#[must_use = "dropping an uncommitted FD reservation cancels its files.max admission"]
+struct ScopedFdReservation<'a> {
+    process: &'a crate::process::ProcessArc,
+    fd: i32,
+    active: bool,
+}
+
+impl<'a> ScopedFdReservation<'a> {
+    #[inline]
+    fn try_new_with_guard(
+        process: &'a crate::process::ProcessArc,
+        proc_guard: &mut crate::process::Process,
+        cloexec: bool,
+    ) -> Result<Self, SyscallError> {
+        let fd = proc_guard
+            .reserve_fd_with_cloexec(cloexec)
+            .ok_or(SyscallError::EMFILE)?;
+        Ok(Self {
+            process,
+            fd,
+            active: true,
+        })
+    }
+
+    #[inline]
+    fn commit_with_guard(
+        mut self,
+        process: &mut crate::process::Process,
+        descriptor: FileDescriptor,
+    ) -> i32 {
+        process.commit_reserved_fd(self.fd, descriptor);
+        self.active = false;
+        self.fd
+    }
+}
+
+impl Drop for ScopedFdReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let cancelled = self.process.lock().cancel_fd_reservation(self.fd);
+            if !cancelled {
+                klog!(
+                    Error,
+                    "R180-23/RF180-37: stale or corrupt scoped FD publication reservation rollback"
+                );
+            }
+        }
+    }
+}
+
 /// R96-5 FIX: Internal helper for sys_open that works on already-copied path.
 ///
 /// This eliminates TOCTOU window in sys_openat where the path could be modified
@@ -1525,22 +1577,30 @@ pub(super) fn sys_open_internal(
     // in ONE Process lock so VFS does not re-lock `Process` to build its
     // `OperationContext`. The guard rolls back on every `?` below.
     let need_cwd = !path_str.starts_with('/');
+    let root_mnt_ns_id = crate::mount_namespace::ROOT_MNT_NAMESPACE.id();
     let (credentials, fd_reservation, open_snapshot) = {
         let mut proc = process.lock();
         let snapshot_seq = crate::process::fs_ctx_mutation_seq();
         let credentials = proc.shared_credentials();
-        let fd_reservation = FdPublicationReservation::try_new_with_guard(
-            process.clone(),
-            &mut proc,
-            open_flags & 0x80000 != 0,
-        )?;
+        let fd_reservation =
+            ScopedFdReservation::try_new_with_guard(process, &mut proc, open_flags & 0x80000 != 0)?;
         let (fs, umask, cwd_omitted) = proc.fs.snapshot_for_open(need_cwd);
+        let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {
+            None
+        } else {
+            Some(proc.mount_ns.clone())
+        };
+        let user_ns = if proc.user_ns.is_root() {
+            None
+        } else {
+            Some(proc.user_ns.clone())
+        };
         let snapshot = VfsOpenProcessSnapshot {
             pid: proc.pid,
             tgid: proc.tgid,
-            process: process.clone(),
-            mount_ns: proc.mount_ns.clone(),
-            user_ns: proc.user_ns.clone(),
+            process: None,
+            mount_ns,
+            user_ns,
             fs,
             umask,
             snapshot_seq,
@@ -1560,11 +1620,11 @@ pub(super) fn sys_open_internal(
         &credential_authorization,
         Some(open_snapshot),
     )?;
-    publish_prepared_open(
+    publish_prepared_open_with_commit(
         process,
         open_flags,
         prepared,
-        fd_reservation,
+        |proc_guard, descriptor| fd_reservation.commit_with_guard(proc_guard, descriptor),
         credential_authorization,
         cred_gen_before,
     )
@@ -1578,6 +1638,27 @@ pub(super) fn publish_prepared_open(
     authorization: crate::process::CredentialAuthorization,
     credential_generation: u64,
 ) -> SyscallResult {
+    publish_prepared_open_with_commit(
+        process,
+        open_flags,
+        prepared,
+        |proc_guard, descriptor| fd_reservation.commit_with_guard(proc_guard, descriptor),
+        authorization,
+        credential_generation,
+    )
+}
+
+fn publish_prepared_open_with_commit<F>(
+    process: &crate::process::ProcessArc,
+    open_flags: u32,
+    prepared: PreparedVfsOpen,
+    commit_fd: F,
+    authorization: crate::process::CredentialAuthorization,
+    credential_generation: u64,
+) -> SyscallResult
+where
+    F: FnOnce(&mut crate::process::Process, FileDescriptor) -> i32,
+{
     #[cfg(feature = "open_fault_probe")]
     let probe = prepared.probe;
     #[cfg(feature = "open_fault_probe")]
@@ -1625,19 +1706,14 @@ pub(super) fn publish_prepared_open(
                     rights,
                     cap::CapFlags::empty(),
                 );
-                let cap_authority = proc.capability_table_authority();
-                let (cap_id, grant) = allocate_cap_authorized_direct(
-                    &proc,
-                    &cap_authority,
-                    authorization.derive(),
-                    entry,
-                )?;
+                let (cap_id, grant) =
+                    proc.allocate_capability_authorized_in_place(authorization.derive(), entry)?;
                 descriptor.set_cap_id(cap_id);
                 Some(grant)
             } else {
                 None
             };
-            let fd = fd_reservation.commit_with_guard(&mut proc, descriptor);
+            let fd = commit_fd(&mut proc, descriptor);
             (fd, grant)
         };
         if let Some(grant) = grant {
@@ -1700,7 +1776,7 @@ pub(super) fn publish_prepared_open(
     })?;
     let (fd, grant) = {
         let mut proc = process.lock();
-        let fd = fd_reservation.commit_with_guard(&mut proc, descriptor);
+        let fd = commit_fd(&mut proc, descriptor);
         let grant = prepared_cap.map(|(reservation, entry)| reservation.install(entry));
         (fd, grant)
     };

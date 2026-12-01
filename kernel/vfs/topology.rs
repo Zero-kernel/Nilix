@@ -35,6 +35,10 @@ pub(crate) fn write() -> WriteGuard {
     let lock = TOPOLOGY.write();
     // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+    // Invalidate all per-CPU open-path cache entries while holding the exclusive
+    // topology write lock (zero readers active, and before unlink/umount removes
+    // any live directory/mount reference so cached Arcs never drop the last ref).
+    crate::manager::operations::clear_open_path_cache();
     WriteGuard {
         lock: Some(lock),
         deferred: Mutex::new(core::array::from_fn(|_| None)),

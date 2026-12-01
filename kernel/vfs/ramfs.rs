@@ -1779,6 +1779,23 @@ impl Inode for RamFsInode {
         })
     }
 
+    #[inline]
+    fn open_stat(&self) -> Result<crate::traits::OpenStat, FsError> {
+        let file_type = match &self.kind {
+            NodeKind::File { .. } => FileType::Regular,
+            NodeKind::Dir { .. } => FileType::Directory,
+            NodeKind::Symlink { .. } => FileType::Symlink,
+            NodeKind::Fifo { .. } => FileType::Fifo,
+            NodeKind::Socket { .. } => FileType::Socket,
+        };
+        Ok(crate::traits::OpenStat {
+            dev: self.fs_id,
+            ino: self.ino,
+            file_type,
+            dac: self.dac_meta()?,
+        })
+    }
+
     fn open(
         self: Arc<Self>,
         flags: OpenFlags,
@@ -1970,6 +1987,20 @@ impl Inode for RamFsInode {
             NodeKind::Dir { .. } => Err(FsError::IsDir),
             NodeKind::Fifo { .. } | NodeKind::Socket { .. } => Err(FsError::Seek),
         }
+    }
+
+    #[inline]
+    fn read_at_with_commit(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+    ) -> Result<usize, FsError> {
+        let count = RamFsInode::read_at(self, offset, buf)?;
+        if count > 0 {
+            commit(&buf[..count])?;
+        }
+        Ok(count)
     }
 
     fn write_at(&self, offset: u64, data_in: &[u8]) -> Result<usize, FsError> {

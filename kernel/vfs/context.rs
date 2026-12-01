@@ -9,9 +9,15 @@ use crate::types::{FileMode, FsError, Stat};
 
 pub(crate) struct OperationContext {
     pub process: Option<ProcessArc>,
+    /// PID captured alongside an omitted `process` snapshot (`AT_FDCWD` opens)
+    /// so `revalidate()` can resolve the process on the rare `snapshot_seq`
+    /// mismatch path without cloning `ProcessArc` on the hot path.
+    snapshot_pid: Option<kernel_core::ProcessId>,
     pub authorization: Option<CredentialAuthorization>,
-    pub namespace: Arc<MountNamespace>,
-    pub user_namespace: Arc<UserNamespace>,
+    /// `None` denotes `ROOT_MNT_NAMESPACE` (avoids global `Arc` refcount bounce).
+    namespace: Option<Arc<MountNamespace>>,
+    /// `None` denotes `ROOT_USER_NAMESPACE` (avoids global `Arc` refcount bounce).
+    user_namespace: Option<Arc<UserNamespace>>,
     pub fs: FsContextState,
     pub umask: u16,
     pub uid: u32,
@@ -28,6 +34,28 @@ pub(crate) struct OperationContext {
 }
 
 impl OperationContext {
+    #[inline]
+    pub fn is_root_mount_ns(&self) -> bool {
+        match &self.namespace {
+            None => true,
+            Some(ns) => ns.id() == kernel_core::ROOT_MNT_NAMESPACE.id(),
+        }
+    }
+
+    #[inline]
+    pub fn mount_namespace(&self) -> &Arc<MountNamespace> {
+        self.namespace
+            .as_ref()
+            .unwrap_or(&*kernel_core::ROOT_MNT_NAMESPACE)
+    }
+
+    #[inline]
+    pub fn user_namespace(&self) -> &Arc<UserNamespace> {
+        self.user_namespace
+            .as_ref()
+            .unwrap_or(&*kernel_core::ROOT_USER_NAMESPACE)
+    }
+
     pub fn current() -> Result<Self, FsError> {
         Self::current_using(None)
     }
@@ -76,10 +104,10 @@ impl OperationContext {
     fn finish_from_parts(
         pid: kernel_core::ProcessId,
         tgid: kernel_core::ProcessId,
-        process: ProcessArc,
+        process: Option<ProcessArc>,
         authorization: CredentialAuthorization,
-        namespace: Arc<MountNamespace>,
-        user_namespace: Arc<UserNamespace>,
+        namespace: Option<Arc<MountNamespace>>,
+        user_namespace: Option<Arc<UserNamespace>>,
         fs: FsContextState,
         umask: u16,
         snapshot_seq: u64,
@@ -87,7 +115,11 @@ impl OperationContext {
     ) -> Result<Self, FsError> {
         let (uid, gid, groups, subject) = {
             let creds = authorization.read();
-            if user_namespace.is_root() {
+            let is_root_user_ns = match &user_namespace {
+                None => true,
+                Some(ns) => ns.is_root(),
+            };
+            if is_root_user_ns {
                 let uid = creds.euid;
                 let gid = creds.egid;
                 let mut groups = AdmittedVec::new(HeapClass::Vfs);
@@ -102,16 +134,11 @@ impl OperationContext {
                 let subject = lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, uid, gid);
                 (uid, gid, groups, subject)
             } else {
-                let map_uid = |value| {
-                    user_namespace
-                        .map_uid_from_ns(value)
-                        .ok_or(FsError::PermDenied)
-                };
-                let map_gid = |value| {
-                    user_namespace
-                        .map_gid_from_ns(value)
-                        .ok_or(FsError::PermDenied)
-                };
+                let uns = user_namespace
+                    .as_ref()
+                    .expect("non-root user_namespace present");
+                let map_uid = |value| uns.map_uid_from_ns(value).ok_or(FsError::PermDenied);
+                let map_gid = |value| uns.map_gid_from_ns(value).ok_or(FsError::PermDenied);
                 let uid = map_uid(creds.euid)?;
                 let gid = map_gid(creds.egid)?;
                 let mut groups = AdmittedVec::new(HeapClass::Vfs);
@@ -140,7 +167,8 @@ impl OperationContext {
             return Err(FsError::PermDenied);
         }
         Ok(Self {
-            process: Some(process),
+            snapshot_pid: if process.is_none() { Some(pid) } else { None },
+            process,
             authorization: Some(authorization),
             namespace,
             user_namespace,
@@ -160,6 +188,7 @@ impl OperationContext {
         process: ProcessArc,
         existing: Option<&CredentialAuthorization>,
     ) -> Result<Self, FsError> {
+        let root_mnt_ns_id = kernel_core::ROOT_MNT_NAMESPACE.id();
         let (authorization, namespace, user_namespace, fs, umask, tgid, snapshot_seq) =
             if let Some(existing) = existing {
                 // Fast path (syscall open/openat): caller already holds a live
@@ -172,23 +201,35 @@ impl OperationContext {
                     return Err(FsError::PermDenied);
                 }
                 let (fs, umask) = proc.fs.snapshot();
-                (
-                    authorization,
-                    proc.mount_ns.clone(),
-                    proc.user_ns.clone(),
-                    fs,
-                    umask,
-                    proc.tgid,
-                    seq,
-                )
+                let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {
+                    None
+                } else {
+                    Some(proc.mount_ns.clone())
+                };
+                let user_ns = if proc.user_ns.is_root() {
+                    None
+                } else {
+                    Some(proc.user_ns.clone())
+                };
+                (authorization, mount_ns, user_ns, fs, umask, proc.tgid, seq)
             } else {
                 let (credentials, namespace, user_namespace, fs, umask, tgid) = {
                     let proc = process.lock();
                     let (fs, umask) = proc.fs.snapshot();
+                    let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {
+                        None
+                    } else {
+                        Some(proc.mount_ns.clone())
+                    };
+                    let user_ns = if proc.user_ns.is_root() {
+                        None
+                    } else {
+                        Some(proc.user_ns.clone())
+                    };
                     (
                         proc.shared_credentials(),
-                        proc.mount_ns.clone(),
-                        proc.user_ns.clone(),
+                        mount_ns,
+                        user_ns,
                         fs,
                         umask,
                         proc.tgid,
@@ -200,9 +241,15 @@ impl OperationContext {
                 let seq = {
                     let proc = process.lock();
                     let seq = kernel_core::process::fs_ctx_mutation_seq();
+                    let expected_mnt = namespace
+                        .as_ref()
+                        .unwrap_or(&*kernel_core::ROOT_MNT_NAMESPACE);
+                    let expected_usr = user_namespace
+                        .as_ref()
+                        .unwrap_or(&*kernel_core::ROOT_USER_NAMESPACE);
                     if !proc.credentials_match_authorization(&authorization)
-                        || !Arc::ptr_eq(&proc.mount_ns, &namespace)
-                        || !Arc::ptr_eq(&proc.user_ns, &user_namespace)
+                        || !Arc::ptr_eq(&proc.mount_ns, expected_mnt)
+                        || !Arc::ptr_eq(&proc.user_ns, expected_usr)
                         || !proc.fs.matches(&fs)
                     {
                         return Err(FsError::PermDenied);
@@ -222,7 +269,7 @@ impl OperationContext {
         Self::finish_from_parts(
             pid,
             tgid,
-            process,
+            Some(process),
             authorization,
             namespace,
             user_namespace,
@@ -238,9 +285,10 @@ impl OperationContext {
     pub(crate) fn trusted(namespace: Arc<MountNamespace>, fs: FsContextState) -> Self {
         Self {
             process: None,
+            snapshot_pid: None,
             authorization: None,
-            namespace,
-            user_namespace: kernel_core::ROOT_USER_NAMESPACE.clone(),
+            namespace: Some(namespace),
+            user_namespace: None,
             fs,
             umask: 0,
             uid: 0,
@@ -297,29 +345,39 @@ impl OperationContext {
     }
 
     pub fn revalidate(&self) -> Result<(), FsError> {
-        if let Some(process) = &self.process {
-            if self.snapshot_seq != 0
-                && kernel_core::process::fs_ctx_mutation_seq() == self.snapshot_seq
-            {
-                return Ok(());
+        if self.process.is_none() && self.snapshot_pid.is_none() {
+            return Ok(());
+        }
+        if self.snapshot_seq != 0
+            && kernel_core::process::fs_ctx_mutation_seq() == self.snapshot_seq
+        {
+            return Ok(());
+        }
+        let resolved;
+        let process = match &self.process {
+            Some(p) => p,
+            None => {
+                let pid = self.snapshot_pid.ok_or(FsError::PermDenied)?;
+                resolved = get_process(pid).ok_or(FsError::PermDenied)?;
+                &resolved
             }
-            let proc = process.lock();
-            let fs_ok = if self.cwd_omitted {
-                proc.fs.matches_root(&self.fs)
-            } else {
-                proc.fs.matches(&self.fs)
-            };
-            if !self
-                .authorization
-                .as_ref()
-                .map(|authorization| proc.credentials_match_authorization(authorization))
-                .unwrap_or(false)
-                || !Arc::ptr_eq(&proc.mount_ns, &self.namespace)
-                || !Arc::ptr_eq(&proc.user_ns, &self.user_namespace)
-                || !fs_ok
-            {
-                return Err(FsError::PermDenied);
-            }
+        };
+        let proc = process.lock();
+        let fs_ok = if self.cwd_omitted {
+            proc.fs.matches_root(&self.fs)
+        } else {
+            proc.fs.matches(&self.fs)
+        };
+        if !self
+            .authorization
+            .as_ref()
+            .map(|authorization| proc.credentials_match_authorization(authorization))
+            .unwrap_or(false)
+            || !Arc::ptr_eq(&proc.mount_ns, self.mount_namespace())
+            || !Arc::ptr_eq(&proc.user_ns, self.user_namespace())
+            || !fs_ok
+        {
+            return Err(FsError::PermDenied);
         }
         Ok(())
     }

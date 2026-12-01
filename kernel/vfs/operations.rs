@@ -4,7 +4,197 @@ use crate::path::{
     self, FinalLink, Mount, MountView, NamespaceMountTable, Resolution, ResolvedPath,
 };
 use crate::topology::{self, Retirement};
+use core::ops::Deref;
+use core::sync::atomic::{AtomicU64, Ordering};
 use mm::HeapClass;
+use spin::Mutex;
+
+const OPEN_PATH_CACHE_CPUS: usize = 64;
+const OPEN_PATH_CACHE_SLOTS: usize = 4;
+const OPEN_PATH_CACHE_MAX_LEN: usize = 64;
+
+struct OpenPathCacheEntry {
+    topology_seq: u64,
+    view_epoch: u64,
+    root_mount_id: u64,
+    root_ino: u64,
+    uid: u32,
+    gid: u32,
+    path_len: u8,
+    path: [u8; OPEN_PATH_CACHE_MAX_LEN],
+    mount: Arc<Mount>,
+    inode: Arc<dyn Inode>,
+}
+
+struct OpenPathCacheBank {
+    slots: [Option<OpenPathCacheEntry>; OPEN_PATH_CACHE_SLOTS],
+    next_evict: usize,
+}
+
+impl OpenPathCacheBank {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; OPEN_PATH_CACHE_SLOTS],
+            next_evict: 0,
+        }
+    }
+}
+
+#[repr(align(64))]
+struct PerCpuOpenPathCache {
+    bank: Mutex<OpenPathCacheBank>,
+}
+
+impl PerCpuOpenPathCache {
+    const fn new() -> Self {
+        Self {
+            bank: Mutex::new(OpenPathCacheBank::new()),
+        }
+    }
+}
+
+static OPEN_PATH_CACHE_DIRTY_MASK: AtomicU64 = AtomicU64::new(0);
+static OPEN_PATH_CACHE: [PerCpuOpenPathCache; OPEN_PATH_CACHE_CPUS] =
+    [const { PerCpuOpenPathCache::new() }; OPEN_PATH_CACHE_CPUS];
+
+#[inline]
+fn open_path_cache_cpu() -> usize {
+    #[cfg(target_os = "none")]
+    {
+        kernel_core::current_cpu_id()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+/// Clear every dirty per-CPU open-path cache bank.
+///
+/// Called from `topology::write()` while holding the exclusive topology write
+/// lock (zero readers active, and before `unlink`/`umount` detaches any live
+/// directory/mount edge). Entries are moved onto the stack and dropped AFTER
+/// releasing each leaf bank lock.
+pub(crate) fn clear_open_path_cache() {
+    let mut mask = OPEN_PATH_CACHE_DIRTY_MASK.swap(0, Ordering::AcqRel);
+    while mask != 0 {
+        let cpu = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if cpu >= OPEN_PATH_CACHE_CPUS {
+            continue;
+        }
+        let drained = {
+            let mut bank = OPEN_PATH_CACHE[cpu].bank.lock();
+            bank.next_evict = 0;
+            core::mem::replace(&mut bank.slots, [const { None }; OPEN_PATH_CACHE_SLOTS])
+        };
+        drop(drained);
+    }
+}
+
+#[inline]
+fn probe_open_path_cache(
+    topology_seq: u64,
+    view_epoch: u64,
+    root_mount_id: u64,
+    root_ino: u64,
+    uid: u32,
+    gid: u32,
+    name: &str,
+) -> Option<ResolvedPath> {
+    let cpu = open_path_cache_cpu();
+    if cpu >= OPEN_PATH_CACHE_CPUS {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    let bank = OPEN_PATH_CACHE[cpu].bank.try_lock()?;
+    for entry in bank.slots.iter().flatten() {
+        if entry.path_len as usize == len
+            && entry.topology_seq == topology_seq
+            && entry.view_epoch == view_epoch
+            && entry.root_mount_id == root_mount_id
+            && entry.root_ino == root_ino
+            && entry.uid == uid
+            && entry.gid == gid
+            && &entry.path[..len] == bytes
+        {
+            return Some(ResolvedPath {
+                mount: Arc::clone(&entry.mount),
+                inode: Arc::clone(&entry.inode),
+                epoch: view_epoch,
+            });
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn insert_open_path_cache(
+    topology_seq: u64,
+    view_epoch: u64,
+    root_mount_id: u64,
+    root_ino: u64,
+    uid: u32,
+    gid: u32,
+    name: &str,
+    resolved: &ResolvedPath,
+) {
+    let cpu = open_path_cache_cpu();
+    if cpu >= OPEN_PATH_CACHE_CPUS {
+        return;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() > OPEN_PATH_CACHE_MAX_LEN {
+        return;
+    }
+    let mut path_buf = [0u8; OPEN_PATH_CACHE_MAX_LEN];
+    path_buf[..bytes.len()].copy_from_slice(bytes);
+    let new_entry = OpenPathCacheEntry {
+        topology_seq,
+        view_epoch,
+        root_mount_id,
+        root_ino,
+        uid,
+        gid,
+        path_len: bytes.len() as u8,
+        path: path_buf,
+        mount: Arc::clone(&resolved.mount),
+        inode: Arc::clone(&resolved.inode),
+    };
+    let evicted = {
+        let Some(mut bank) = OPEN_PATH_CACHE[cpu].bank.try_lock() else {
+            return;
+        };
+        let slot_idx = bank.next_evict % OPEN_PATH_CACHE_SLOTS;
+        bank.next_evict = slot_idx.wrapping_add(1);
+        let old = bank.slots[slot_idx].replace(new_entry);
+        let bit = 1u64 << cpu;
+        if (OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Relaxed) & bit) == 0 {
+            OPEN_PATH_CACHE_DIRTY_MASK.fetch_or(bit, Ordering::Release);
+        }
+        old
+    };
+    drop(evicted);
+}
+
+enum NamespaceTableRef<'a> {
+    Borrowed(&'a NamespaceMountTable),
+    Owned(Arc<NamespaceMountTable>),
+}
+
+impl Deref for NamespaceTableRef<'_> {
+    type Target = NamespaceMountTable;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(t) => t,
+            Self::Owned(t) => t,
+        }
+    }
+}
 
 impl Vfs {
     pub const fn new() -> Self {
@@ -95,7 +285,7 @@ impl Vfs {
         context: &OperationContext,
     ) -> Result<String, FsError> {
         let nlink_zero = handle.target.inode.stat()?.nlink == 0;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
         let view = table.view.read();
         context.revalidate()?;
@@ -156,6 +346,20 @@ impl Vfs {
         }
         let prepared = Retirement::try_new(HeapClass::Vfs)?;
         Ok(self.retirement.write().get_or_insert(prepared).clone())
+    }
+
+    #[inline]
+    fn resolve_namespace_table(
+        &self,
+        context: &OperationContext,
+    ) -> Result<NamespaceTableRef<'_>, FsError> {
+        if context.is_root_mount_ns() {
+            if let Some(table) = self.root_mount_table.get() {
+                return Ok(NamespaceTableRef::Borrowed(table));
+            }
+        }
+        self.ensure_namespace_table(context.mount_namespace())
+            .map(NamespaceTableRef::Owned)
     }
 
     fn ensure_namespace_table(
@@ -363,7 +567,7 @@ impl Vfs {
             .map_err(|_| FsError::PermDenied)?;
         lsm::hook_file_mount(&context.subject, 0, hash_path(name), 0, 0)
             .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let retirement = self.retirement()?;
         let topology = topology::write();
         let mutation = topology.context(&context);
@@ -392,7 +596,7 @@ impl Vfs {
         let target = self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
         lsm::hook_file_umount(&context.subject, hash_path(name), 0)
             .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let removed =
             {
                 let _topology = topology::write();
@@ -453,7 +657,7 @@ impl Vfs {
         final_link: FinalLink,
         context: &OperationContext,
     ) -> Result<ResolvedPath, FsError> {
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
         let view = table.view.read();
         context.revalidate()?;
@@ -475,7 +679,7 @@ impl Vfs {
         ),
         FsError,
     > {
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
         let view = table.view.read();
         context.revalidate()?;
@@ -500,7 +704,7 @@ impl Vfs {
         context: &OperationContext,
         observe: impl FnOnce(&MountView) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
         let view = table.view.read();
         context.revalidate()?;
@@ -727,48 +931,99 @@ impl Vfs {
             FinalLink::Follow
         };
         let check_file = |path: &ResolvedPath| {
-            let stat = path.inode.stat()?;
-            if flags.is_directory() && !stat.mode.is_dir() {
+            let stat = path.inode.open_stat()?;
+            if flags.is_directory() && !stat.is_dir() {
                 return Err(FsError::NotDir);
             }
-            if stat.mode.is_dir() && flags.is_writable() {
+            if stat.is_dir() && flags.is_writable() {
                 return Err(FsError::IsDir);
             }
             if !flags.is_path()
-                && !context.permits(&stat, flags.is_readable(), flags.is_writable(), false)
+                && !context.permits_dac(&stat.dac, flags.is_readable(), flags.is_writable(), false)
             {
                 return Err(FsError::PermDenied);
             }
             Ok(stat)
         };
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.resolve_namespace_table(&context)?;
 
         // Single-pass existing-file open fast path: when `authorize` is proven to
         // be the built-in `PermissivePolicy` no-op and `O_CREAT` is unset, we
-        // can validate `check_file` (leaf inode stat + DAC check) under Pass 1's
-        // `topology::read()` + `table.view.read()` without dropping and
-        // re-acquiring both locks for Pass 2.
+        // can validate `check_file` (lock-free `open_stat()` + DAC check) under
+        // Pass 1's `topology::read()` + `table.view.read()`, and reuse the
+        // topology-validated per-CPU positive path cache for root-namespace
+        // absolute paths.
         if authorize_is_noop && !flags.is_create() {
             let (resolved, stat_summary) = {
                 let _topology = topology::read();
                 let view = table.view.read();
                 context.revalidate()?;
-                let base = match base_handle {
-                    Some(h) => Some(h.resolved_path(&view)?),
-                    None => None,
+                let cache_eligible = base_handle.is_none()
+                    && resolve == ResolveFlags::empty()
+                    && context.is_root_mount_ns()
+                    && context.groups.is_empty()
+                    && name.starts_with('/')
+                    && !name.ends_with('/')
+                    && name.len() <= OPEN_PATH_CACHE_MAX_LEN
+                    && !name.contains('\0');
+                let cache_key = if cache_eligible {
+                    path::root_identity(&context.fs.root, &view).map(|(root_mnt_id, root_ino)| {
+                        (topology::sequence(), root_mnt_id, root_ino)
+                    })
+                } else {
+                    None
                 };
-                let (plan, _) = path::resolve_at_tracked(
-                    &context,
-                    &view,
-                    base.as_ref(),
-                    name,
-                    resolve,
-                    final_link,
-                    false,
-                )?;
-                let path = plan.found()?;
-                let stat = check_file(&path)?;
-                let summary = (stat.dev, stat.ino, stat.mode.to_raw());
+                let (path, open_stat) = if let Some((seq, root_mnt_id, root_ino)) = cache_key {
+                    if let Some(hit) = probe_open_path_cache(
+                        seq,
+                        view.epoch,
+                        root_mnt_id,
+                        root_ino,
+                        context.uid,
+                        context.gid,
+                        name,
+                    ) {
+                        let st = check_file(&hit)?;
+                        (hit, st)
+                    } else {
+                        let (plan, static_no_symlink) = path::resolve_at_tracked(
+                            &context, &view, None, name, resolve, final_link, false,
+                        )?;
+                        let resolved_path = plan.found()?;
+                        let st = check_file(&resolved_path)?;
+                        if static_no_symlink && st.file_type == FileType::Regular {
+                            insert_open_path_cache(
+                                seq,
+                                view.epoch,
+                                root_mnt_id,
+                                root_ino,
+                                context.uid,
+                                context.gid,
+                                name,
+                                &resolved_path,
+                            );
+                        }
+                        (resolved_path, st)
+                    }
+                } else {
+                    let base = match base_handle {
+                        Some(h) => Some(h.resolved_path(&view)?),
+                        None => None,
+                    };
+                    let (plan, _) = path::resolve_at_tracked(
+                        &context,
+                        &view,
+                        base.as_ref(),
+                        name,
+                        resolve,
+                        final_link,
+                        false,
+                    )?;
+                    let resolved_path = plan.found()?;
+                    let st = check_file(&resolved_path)?;
+                    (resolved_path, st)
+                };
+                let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
                 (path, summary)
             };
             let prepared = if flags.is_truncate() && flags.is_writable() {
@@ -806,7 +1061,18 @@ impl Vfs {
                 if flags.is_create() && flags.is_exclusive() {
                     return Err(FsError::Exists);
                 }
-                let stat = check_file(path)?;
+                let stat = path.inode.stat()?;
+                if flags.is_directory() && !stat.mode.is_dir() {
+                    return Err(FsError::NotDir);
+                }
+                if stat.mode.is_dir() && flags.is_writable() {
+                    return Err(FsError::IsDir);
+                }
+                if !flags.is_path()
+                    && !context.permits(&stat, flags.is_readable(), flags.is_writable(), false)
+                {
+                    return Err(FsError::PermDenied);
+                }
                 authorize(&context, path, &stat)?;
                 authorized_mode = Some(stat.mode.to_raw());
                 authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
@@ -856,10 +1122,10 @@ impl Vfs {
                 match current {
                     Resolution::Found(current) if expected.same(&current) => {
                         let stat = check_file(&current)?;
-                        if Some(stat.mode.to_raw()) != authorized_mode {
+                        if Some(stat.mode_raw()) != authorized_mode {
                             return Err(FsError::Again);
                         }
-                        authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
+                        authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
                         (current, false)
                     }
                     _ => return Err(FsError::Again),
@@ -912,7 +1178,18 @@ impl Vfs {
             }
         };
         if created {
-            let stat = check_file(&resolved)?;
+            let stat = resolved.inode.stat()?;
+            if flags.is_directory() && !stat.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            if stat.mode.is_dir() && flags.is_writable() {
+                return Err(FsError::IsDir);
+            }
+            if !flags.is_path()
+                && !context.permits(&stat, flags.is_readable(), flags.is_writable(), false)
+            {
+                return Err(FsError::PermDenied);
+            }
             // Creation selected this real inode. Its open hook executes with no
             // topology/filesystem lock, then identity is checked before opening.
             authorize(&context, &resolved, &stat)?;
@@ -933,8 +1210,7 @@ impl Vfs {
                 false,
             )?
             .found()?;
-            if !current.same(&resolved) || check_file(&current)?.mode.to_raw() != stat.mode.to_raw()
-            {
+            if !current.same(&resolved) || check_file(&current)?.mode_raw() != stat.mode.to_raw() {
                 return Err(FsError::Again);
             }
             authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
@@ -1003,7 +1279,7 @@ impl Vfs {
             lsm::hook_file_create(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
                 .map_err(|_| FsError::PermDenied)?;
         }
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -1055,7 +1331,7 @@ impl Vfs {
             hash_path(target),
         )
         .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -1147,7 +1423,7 @@ impl Vfs {
             lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
                 .map_err(|_| FsError::PermDenied)?;
         }
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -1228,7 +1504,7 @@ impl Vfs {
             hash_path(&new_name),
         )
         .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -1459,7 +1735,7 @@ impl Vfs {
 
     pub fn getcwd(&self) -> Result<String, FsError> {
         let context = OperationContext::current()?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
         context.revalidate()?;
         let result = path::render_cwd(&context, &table.view.read());
@@ -1470,7 +1746,7 @@ impl Vfs {
     /// for `/proc/mounts`.
     pub(crate) fn render_mounts(&self) -> Result<mm::AdmittedString, FsError> {
         let context = OperationContext::current()?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
         context.revalidate()?;
         let result = path::render_mounts(&context, &table.view.read());
@@ -1483,7 +1759,7 @@ impl Vfs {
         ns: &Arc<MountNamespace>,
     ) -> Result<mm::AdmittedString, FsError> {
         let context = self.trusted_context(ns)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
         context.revalidate()?;
         let result = path::render_mounts(&context, &table.view.read());
@@ -1563,7 +1839,7 @@ impl Vfs {
         }
         lsm::hook_file_permission(&context.subject, stat.ino, 1)
             .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let old = {
             let _topology = topology::write();
             let view = table.view.read();
@@ -1606,8 +1882,8 @@ impl Vfs {
             }
             let process = context.process.as_ref().ok_or(FsError::PermDenied)?;
             let proc = process.lock();
-            let published = if !Arc::ptr_eq(&proc.mount_ns, &context.namespace)
-                || !Arc::ptr_eq(&proc.user_ns, &context.user_namespace)
+            let published = if !Arc::ptr_eq(&proc.mount_ns, context.mount_namespace())
+                || !Arc::ptr_eq(&proc.user_ns, context.user_namespace())
                 || !context
                     .authorization
                     .as_ref()
@@ -1838,7 +2114,7 @@ impl Vfs {
         }
         lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
             .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -1892,7 +2168,7 @@ impl Vfs {
             lsm::hook_file_create(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
                 .map_err(|_| FsError::PermDenied)?;
         }
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -1950,7 +2226,7 @@ impl Vfs {
             lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
                 .map_err(|_| FsError::PermDenied)?;
         }
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -2034,7 +2310,7 @@ impl Vfs {
             hash_path(&new_name),
         )
         .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -2122,7 +2398,7 @@ impl Vfs {
             hash_path(target),
         )
         .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -2258,7 +2534,7 @@ impl Vfs {
         }
         lsm::hook_file_permission(&context.subject, stat.ino, 1)
             .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let old = {
             let _topology = topology::write();
             let view = table.view.read();
@@ -2276,8 +2552,8 @@ impl Vfs {
             replacement.cwd = Some(dir_handle);
             let process = context.process.as_ref().ok_or(FsError::PermDenied)?;
             let proc = process.lock();
-            let published = if !Arc::ptr_eq(&proc.mount_ns, &context.namespace)
-                || !Arc::ptr_eq(&proc.user_ns, &context.user_namespace)
+            let published = if !Arc::ptr_eq(&proc.mount_ns, context.mount_namespace())
+                || !Arc::ptr_eq(&proc.user_ns, context.user_namespace())
                 || !context
                     .authorization
                     .as_ref()
@@ -2402,7 +2678,7 @@ impl Vfs {
         } else {
             Some(
                 context
-                    .user_namespace
+                    .user_namespace()
                     .map_uid_from_ns(uid)
                     .ok_or(FsError::Invalid)?,
             )
@@ -2412,7 +2688,7 @@ impl Vfs {
         } else {
             Some(
                 context
-                    .user_namespace
+                    .user_namespace()
                     .map_gid_from_ns(gid)
                     .ok_or(FsError::Invalid)?,
             )
@@ -2622,7 +2898,7 @@ impl Vfs {
             hash_path(&new_name),
         )
         .map_err(|_| FsError::PermDenied)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
@@ -2727,7 +3003,7 @@ impl Vfs {
             Self::pivot_pair(&context, view, new_name, old_name)
         })?;
         authorize(&context, &new_root, &put_old)?;
-        let table = self.ensure_namespace_table(&context.namespace)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
         let retirement = self.retirement()?;
         let old_view = {
             let topology = topology::write();
@@ -4973,5 +5249,128 @@ mod tests {
         let mut check = [0u8; 16];
         let n = handle.target.inode.read_at(0, &mut check).unwrap();
         assert_eq!(&check[..n], b"\x7fELF-DEEP");
+    }
+
+    #[test]
+    fn open_path_cache_invalidates_on_unlink_rename_chmod_and_umount() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+
+        vfs.create_trusted("/sub", FileMode::directory(0o755))
+            .unwrap();
+        let sub_fs = RamFs::try_new().unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/sub", sub_fs)
+            .unwrap();
+        let file = vfs
+            .create_trusted("/sub/probe.txt", FileMode::regular(0o644))
+            .unwrap();
+        file.write_at(0, b"hello-cache").unwrap();
+        drop(file);
+
+        let open_noop = |path: &str, uid: u32| {
+            let ctx = context_at(&vfs, "/", "/", uid);
+            vfs.open_at_authorized_with_stat(
+                None,
+                path,
+                OpenFlags::from_bits(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                ctx,
+                true,
+                |_, _, _| Ok(()),
+            )
+        };
+
+        // Populate cache (miss) and hit cache on second open.
+        let (fd1, st1) = open_noop("/sub/probe.txt", 1000).unwrap();
+        let (fd2, st2) = open_noop("/sub/probe.txt", 1000).unwrap();
+        assert_eq!(st1, st2);
+        assert_ne!(OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Acquire), 0);
+        drop(fd1);
+        drop(fd2);
+
+        // Chmod via topology::write() must immediately invalidate cache & enforce DAC.
+        let root_ctx = context_at(&vfs, "/", "/", 0);
+        {
+            let inode = vfs
+                .lookup_using(
+                    "/sub/probe.txt",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx,
+                )
+                .unwrap()
+                .inode;
+            let topo = topology::write();
+            let mut_ctx = topo.setup(0, 0);
+            inode
+                .setattr(
+                    &crate::types::SetAttr {
+                        mode: Some(0o000),
+                        ..Default::default()
+                    },
+                    &mut_ctx,
+                )
+                .unwrap();
+        }
+        assert_eq!(OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Acquire), 0);
+        assert!(matches!(
+            open_noop("/sub/probe.txt", 1000),
+            Err(FsError::PermDenied)
+        ));
+
+        // Restore permissions, re-populate cache, then rename: old path must be NotFound.
+        {
+            let inode = vfs
+                .lookup_using(
+                    "/sub/probe.txt",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx,
+                )
+                .unwrap()
+                .inode;
+            let topo = topology::write();
+            let mut_ctx = topo.setup(0, 0);
+            inode
+                .setattr(
+                    &crate::types::SetAttr {
+                        mode: Some(0o644),
+                        ..Default::default()
+                    },
+                    &mut_ctx,
+                )
+                .unwrap();
+        }
+        let (fd3, _) = open_noop("/sub/probe.txt", 1000).unwrap();
+        drop(fd3);
+        vfs.rename_trusted("/sub/probe.txt", "/sub/probe2.txt", false)
+            .unwrap();
+        assert!(matches!(
+            open_noop("/sub/probe.txt", 1000),
+            Err(FsError::NotFound)
+        ));
+
+        // Re-populate on renamed path, then unlink: must immediately fail NotFound.
+        let (fd4, _) = open_noop("/sub/probe2.txt", 1000).unwrap();
+        drop(fd4);
+        vfs.unlink_trusted("/sub/probe2.txt", Some(false)).unwrap();
+        assert!(matches!(
+            open_noop("/sub/probe2.txt", 1000),
+            Err(FsError::NotFound)
+        ));
+
+        // Re-create & populate cache inside `/sub`, drop FD, then unmount `/sub`:
+        // cache MUST NOT retain a Mount Arc that causes `umount` -> `Busy`.
+        vfs.create_trusted("/sub/live.txt", FileMode::regular(0o644))
+            .unwrap();
+        let (fd5, _) = open_noop("/sub/live.txt", 1000).unwrap();
+        drop(fd5);
+        assert_ne!(OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Acquire), 0);
+        vfs.umount_in_namespace(&ROOT_MNT_NAMESPACE, "/sub")
+            .expect("cached open entry must never pin mount against umount");
+        assert_eq!(OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Acquire), 0);
     }
 }
