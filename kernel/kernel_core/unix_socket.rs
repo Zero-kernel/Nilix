@@ -1011,7 +1011,13 @@ impl UnixSocketState {
 
                 let rdhup = peer_closed || peer_shut_wr || shut_rd;
                 let hup = peer_closed || (peer_shut_wr && shut_wr) || (peer_shut_rd && shut_rd);
-                let readable = has_rx || peer_closed || peer_shut_wr || shut_rd;
+                // P0-1 FIX: DGRAM recv does not treat peer_closed as EOF when rx_queue is empty,
+                // so only connection-oriented sockets (STREAM/SEQPACKET) report POLLIN on peer close.
+                let readable = if self.ty.is_connection_oriented() {
+                    has_rx || peer_closed || peer_shut_wr || shut_rd
+                } else {
+                    has_rx || shut_rd
+                };
                 let writable = peer_space;
 
                 PollStatus {

@@ -456,8 +456,9 @@ pub(super) fn sys_pidfd_send_signal(
     let target_gen = pfd.target_generation;
     drop(pfd);
 
-    // Verify generation and live state before delegating to kill_global_target.
-    {
+    // Verify generation and live state and pin the target's `ThreadGroup` Arc
+    // so PID recycling can never divert the signal to a newly spawned process.
+    let target_group = {
         let target_arc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
         let t = target_arc.lock();
         if t.generation != target_gen
@@ -467,14 +468,17 @@ pub(super) fn sys_pidfd_send_signal(
         {
             return Err(SyscallError::ESRCH);
         }
-    }
+        Arc::clone(&t.thread_group)
+    };
 
+    // R111-4: never pass raw global `target_tgid` as `log_pid` into kprintln!.
     kill_global_target(
         target_tgid,
-        target_tgid,
+        0,
         sig,
         KillTarget::Process,
         explicit_info,
+        Some(&target_group),
     )
 }
 
@@ -482,8 +486,10 @@ pub(super) fn sys_pidfd_send_signal(
 ///
 /// Duplicates file descriptor `targetfd` from the process identified by `pidfd`
 /// into the caller's FD table (with `O_CLOEXEC` always set). Enforces Linux
-/// `PTRACE_MODE_ATTACH_REALCREDS` DAC + mandatory `lsm::hook_ptrace(..., ATTACH)`
-/// and `lsm::hook_task_cap_modify(..., DELEGATE)`.
+/// `PTRACE_MODE_ATTACH_REALCREDS` DAC (including `mm.dumpable` & `mm.user_ns`) +
+/// mandatory `lsm::hook_ptrace(..., ATTACH)` + `CapFlags::NOXFER` +
+/// `lsm::hook_task_cap_modify(..., DELEGATE)` + atomic `RF180-37` FD/cap
+/// publication, with Phase 2 credential/exec TOCTOU re-verification.
 pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallResult {
     if flags != 0 {
         return Err(SyscallError::EINVAL);
@@ -525,9 +531,23 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
 
     let target_arc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
 
-    // Phase 1: Snapshot target state + credentials for PTRACE_MODE_ATTACH_REALCREDS + LSM.
-    let (same_group, target_ctx, dac_allowed) = {
-        let t = target_arc.lock();
+    struct TargetAuthSnapshot {
+        uid: u32,
+        euid: u32,
+        suid: u32,
+        gid: u32,
+        egid: u32,
+        sgid: u32,
+        user_ns: Arc<crate::user_namespace::UserNamespace>,
+        mm_ptr: usize,
+        mm_dumpable: bool,
+        mm_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    }
+
+    let capture_target_auth = |t: &crate::process::Process| -> Result<
+        (bool, lsm::ProcessCtx, TargetAuthSnapshot, bool),
+        SyscallError,
+    > {
         if t.generation != target_gen
             || t.pid != t.tgid
             || t.thread_group.live() == 0
@@ -535,24 +555,45 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         {
             return Err(SyscallError::ESRCH);
         }
+        if t.exec_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
         let same_group = Arc::ptr_eq(&t.thread_group, &caller_group);
-        let target_ctx = lsm_process_ctx_from(&t)?;
+        let target_ctx = lsm_process_ctx_from(t)?;
+        let (raw_uid, raw_euid, raw_suid, raw_gid, raw_egid, raw_sgid) = {
+            let t_creds = t.shared_credentials();
+            let tc = t_creds.try_read().ok_or(SyscallError::EAGAIN)?;
+            (tc.uid, tc.euid, tc.suid, tc.gid, tc.egid, tc.sgid)
+        };
+        // Lock order: Process -> MmState (canonical across process.rs).
+        let (mm_dumpable, mm_user_ns) = {
+            let mm = t.mm.lock();
+            (mm.dumpable, Arc::clone(&mm.user_ns))
+        };
+        let mm_ptr = Arc::as_ptr(&t.mm) as usize;
         let dac_ok = if same_group || privileged {
             true
         } else {
-            let ns_ok = Arc::ptr_eq(&caller_user_ns, &t.user_ns)
-                || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &t.user_ns);
-            if !ns_ok {
+            // P0-2 FIX: Linux PTRACE_MODE_ATTACH_REALCREDS requires:
+            // 1) target mm is dumpable,
+            // 2) caller user_ns is same or strict ancestor of BOTH target.user_ns and mm.user_ns,
+            // 3) caller real UID/GID match target's real, effective, and saved IDs.
+            let ns_ok = (Arc::ptr_eq(&caller_user_ns, &t.user_ns)
+                || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &t.user_ns))
+                && (Arc::ptr_eq(&caller_user_ns, &mm_user_ns)
+                    || crate::signal::user_namespace_is_strict_ancestor(
+                        &caller_user_ns,
+                        &mm_user_ns,
+                    ));
+            if !mm_dumpable || !ns_ok {
                 false
             } else {
-                let t_creds = t.shared_credentials();
-                let tc = t_creds.try_read().ok_or(SyscallError::EAGAIN)?;
-                let tu = t.user_ns.map_uid_from_ns(tc.uid);
-                let teu = t.user_ns.map_uid_from_ns(tc.euid);
-                let tsu = t.user_ns.map_uid_from_ns(tc.suid);
-                let tg = t.user_ns.map_gid_from_ns(tc.gid);
-                let teg = t.user_ns.map_gid_from_ns(tc.egid);
-                let tsg = t.user_ns.map_gid_from_ns(tc.sgid);
+                let tu = t.user_ns.map_uid_from_ns(raw_uid);
+                let teu = t.user_ns.map_uid_from_ns(raw_euid);
+                let tsu = t.user_ns.map_uid_from_ns(raw_suid);
+                let tg = t.user_ns.map_gid_from_ns(raw_gid);
+                let teg = t.user_ns.map_gid_from_ns(raw_egid);
+                let tsg = t.user_ns.map_gid_from_ns(raw_sgid);
                 caller_ruid.is_some()
                     && caller_rgid.is_some()
                     && caller_ruid == tu
@@ -563,7 +604,25 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
                     && caller_rgid == tsg
             }
         };
-        (same_group, target_ctx, dac_ok)
+        let snap = TargetAuthSnapshot {
+            uid: raw_uid,
+            euid: raw_euid,
+            suid: raw_suid,
+            gid: raw_gid,
+            egid: raw_egid,
+            sgid: raw_sgid,
+            user_ns: Arc::clone(&t.user_ns),
+            mm_ptr,
+            mm_dumpable,
+            mm_user_ns,
+        };
+        Ok((same_group, target_ctx, snap, dac_ok))
+    };
+
+    // Phase 1: Snapshot target state + credentials for PTRACE_MODE_ATTACH_REALCREDS + LSM.
+    let (same_group, target_ctx, snap1, dac_allowed) = {
+        let t = target_arc.lock();
+        capture_target_auth(&t)?
     };
 
     if !dac_allowed {
@@ -577,20 +636,38 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             .map_err(lsm_error_to_syscall)?;
     }
 
-    // Phase 2: Clone a detached FileDescriptor + optional CapEntry from target.
+    // Phase 2: Re-verify credentials/mm/dumpable (P0-3 TOCTOU fix), enforce
+    // CapFlags::NOXFER (P0-4 fix), and clone a detached FileDescriptor + CapEntry.
     let (detached, cap_entry_opt, delegate_cid) = {
         let t = target_arc.lock();
-        if t.generation != target_gen
-            || t.pid != t.tgid
-            || t.thread_group.live() == 0
-            || t.state == crate::process::ProcessState::Terminated
+        let (same_group2, target_ctx2, snap2, dac_allowed2) = capture_target_auth(&t)?;
+        if !dac_allowed2
+            || same_group2 != same_group
+            || snap2.uid != snap1.uid
+            || snap2.euid != snap1.euid
+            || snap2.suid != snap1.suid
+            || snap2.gid != snap1.gid
+            || snap2.egid != snap1.egid
+            || snap2.sgid != snap1.sgid
+            || snap2.mm_ptr != snap1.mm_ptr
+            || snap2.mm_dumpable != snap1.mm_dumpable
+            || !Arc::ptr_eq(&snap2.user_ns, &snap1.user_ns)
+            || !Arc::ptr_eq(&snap2.mm_user_ns, &snap1.mm_user_ns)
+            || target_ctx2.uid != target_ctx.uid
+            || target_ctx2.euid != target_ctx.euid
+            || target_ctx2.gid != target_ctx.gid
+            || target_ctx2.egid != target_ctx.egid
         {
-            return Err(SyscallError::ESRCH);
+            return Err(SyscallError::EPERM);
         }
         let fd_obj = t.get_fd(targetfd).ok_or(SyscallError::EBADF)?;
         let (cap_entry_opt, delegate_cid) = match fd_obj.cap_id() {
             Some(cid) => {
                 let entry = t.capability_lookup(cid).map_err(cap_error_to_syscall)?;
+                // P0-4 FIX: honor CapFlags::NOXFER just like SCM_RIGHTS / CapTable::delegate.
+                if entry.flags.contains(cap::CapFlags::NOXFER) {
+                    return Err(SyscallError::EPERM);
+                }
                 (
                     Some(cap::CapEntry::with_flags(
                         entry.object.clone(),

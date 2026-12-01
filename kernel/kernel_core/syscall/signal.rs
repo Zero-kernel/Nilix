@@ -276,21 +276,25 @@ pub(super) fn kill_common(
     // not pin the namespace Arc on the abandoned syscall stack.
     drop(owning_ns);
 
-    kill_global_target(target_global_pid, pid, sig, mode, explicit_info)
+    kill_global_target(target_global_pid, pid, sig, mode, explicit_info, None)
 }
 
 /// Shared authorization and delivery for a resolved global target PID
 /// (used by `kill`/`tkill`/`tgkill`/`rt_*sigqueueinfo` and `pidfd_send_signal`).
+///
+/// When `expected_group` is `Some`, every target lookup and final delivery is
+/// bound to that exact `Arc<ThreadGroup>` (eliminating PID-recycling TOCTOU).
 pub(super) fn kill_global_target(
     target_global_pid: ProcessId,
     log_pid: ProcessId,
     sig: i32,
     mode: KillTarget,
     explicit_info: Option<crate::signal::SigInfo>,
+    expected_group: Option<&Arc<crate::process::ThreadGroup>>,
 ) -> SyscallResult {
     use crate::signal::{
-        send_signal, send_signal_queueinfo, send_signal_tgsigqueueinfo, send_signal_thread,
-        signal_name, Signal,
+        send_signal, send_signal_queueinfo, send_signal_queueinfo_to_group,
+        send_signal_tgsigqueueinfo, send_signal_thread, send_signal_to_group, signal_name, Signal,
     };
 
     let self_global_pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -313,14 +317,17 @@ pub(super) fn kill_global_target(
         .ok_or(SyscallError::ESRCH)?
         .lock()
         .tgid;
-    let target_tgid = get_process(target_global_pid)
-        .ok_or(SyscallError::ESRCH)?
-        .lock()
-        .tgid;
-    let has_dac_permission = {
-        let signal_target = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
-        crate::signal::user_signal_dac_allowed(&signal_target)?
+    let target_arc = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
+    let target_tgid = {
+        let t = target_arc.lock();
+        if let Some(exp_group) = expected_group {
+            if !Arc::ptr_eq(&t.thread_group, exp_group) {
+                return Err(SyscallError::ESRCH);
+            }
+        }
+        t.tgid
     };
+    let has_dac_permission = crate::signal::user_signal_dac_allowed(&target_arc)?;
     let mut namespace_init_supervisor = false;
     if self_tgid != target_tgid {
         let target = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
@@ -401,16 +408,22 @@ pub(super) fn kill_global_target(
     // 验证信号编号
     let signal = Signal::from_raw(sig)?;
 
-    // 发送信号 (using global PID)
-    let _action = match (mode, explicit_info) {
-        (KillTarget::Process, None) => send_signal(target_global_pid, signal)?,
-        (KillTarget::Process, Some(info)) => {
+    // 发送信号 (using global PID; pinned to expected_group when invoked via pidfd)
+    let _action = match (mode, explicit_info, expected_group) {
+        (KillTarget::Process, None, Some(group)) => {
+            send_signal_to_group(target_global_pid, signal, group)?
+        }
+        (KillTarget::Process, Some(info), Some(group)) => {
+            send_signal_queueinfo_to_group(target_global_pid, signal, info, group)?
+        }
+        (KillTarget::Process, None, None) => send_signal(target_global_pid, signal)?,
+        (KillTarget::Process, Some(info), None) => {
             send_signal_queueinfo(target_global_pid, signal, info)?
         }
-        (KillTarget::Thread | KillTarget::ThreadInGroup(_), None) => {
+        (KillTarget::Thread | KillTarget::ThreadInGroup(_), None, _) => {
             send_signal_thread(target_global_pid, signal)?
         }
-        (KillTarget::Thread | KillTarget::ThreadInGroup(_), Some(info)) => {
+        (KillTarget::Thread | KillTarget::ThreadInGroup(_), Some(info), _) => {
             send_signal_tgsigqueueinfo(target_global_pid, signal, info)?
         }
     };
@@ -1072,7 +1085,8 @@ pub(super) fn is_restartable_syscall(syscall_num: u64, args: &[u64; 6]) -> bool 
         | st::SYS_SENDTO
         | st::SYS_RECVFROM
         | st::SYS_SENDMSG
-        | st::SYS_RECVMSG => true,
+        | st::SYS_RECVMSG
+        | st::SYS_SENDMMSG => true,
         st::SYS_FUTEX => {
             let op = (args[1] as u32) & 0x7f;
             let timeout_ptr = args[3];

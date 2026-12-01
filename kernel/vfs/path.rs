@@ -896,6 +896,21 @@ pub(crate) fn resolve_with_canonical_path(
     Ok((res.found()?, canonical, binding))
 }
 
+/// Wave 3 (P1-3 / P2-4 FIX): Resolve relative to an optional pinned `dirfd`
+/// base while also rendering the canonical path and executable binding.
+pub(crate) fn resolve_at_with_canonical_path(
+    context: &OperationContext,
+    view: &MountView,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
+    let (res, canonical, binding, _) =
+        resolve_at_inner(context, view, base, input, flags, final_link, false, true)?;
+    Ok((res.found()?, canonical, binding))
+}
+
 /// Returns `true` iff `fs` is a VFS-serialized static filesystem whose every
 /// structural and metadata mutation acquires `topology::write()`.
 #[inline]

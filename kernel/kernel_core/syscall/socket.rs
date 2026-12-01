@@ -3747,6 +3747,12 @@ pub(super) fn sys_recvmmsg(
     let stride = core::mem::size_of::<MMsgHdr>();
     let mut datagrams: usize = 0;
 
+    enum RecvMmsgStep {
+        Got(usize),
+        DeadlineExpired,
+        Err(SyscallError),
+    }
+
     for i in 0..count {
         let elem_addr = base_addr
             .checked_add(i.checked_mul(stride).ok_or(SyscallError::EFAULT)?)
@@ -3756,19 +3762,27 @@ pub(super) fn sys_recvmmsg(
             .checked_add(core::mem::offset_of!(MMsgHdr, msg_len))
             .ok_or(SyscallError::EFAULT)? as *mut u8;
 
-        let recv_res = if let Some(deadline) = deadline_ns {
+        let step = if let Some(deadline) = deadline_ns {
             if (per_msg_flags & MSG_DONTWAIT) != 0 {
-                sys_recvmsg(fd, hdr_ptr, per_msg_flags as i32)
+                match sys_recvmsg(fd, hdr_ptr, per_msg_flags as i32) {
+                    Ok(n) => RecvMmsgStep::Got(n),
+                    Err(e) => RecvMmsgStep::Err(e),
+                }
             } else {
                 // Bounded timed receive loop: try non-blocking first, then wait
                 // via the event-driven poll hub until `deadline`.
+                let mut immediate_retries: u32 = 0;
                 loop {
                     match sys_recvmsg(fd, hdr_ptr, (per_msg_flags | MSG_DONTWAIT) as i32) {
-                        Ok(n) => break Ok(n),
+                        Ok(n) => break RecvMmsgStep::Got(n),
                         Err(SyscallError::EAGAIN) => {
+                            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
+                            {
+                                break RecvMmsgStep::Err(SyscallError::EINTR);
+                            }
                             let now = crate::time::monotonic_ns();
                             if now >= deadline {
-                                break Err(SyscallError::ETIMEDOUT);
+                                break RecvMmsgStep::DeadlineExpired;
                             }
                             let rem_ns = deadline - now;
                             let rem_ms = rem_ns.div_ceil(1_000_000);
@@ -3782,25 +3796,43 @@ pub(super) fn sys_recvmmsg(
                                 Ok(0) => {
                                     // Poll timeout expired — re-check monotonic deadline.
                                     if crate::time::monotonic_ns() >= deadline {
-                                        break Err(SyscallError::ETIMEDOUT);
+                                        break RecvMmsgStep::DeadlineExpired;
                                     }
                                 }
                                 Ok(_) => {
-                                    // Socket is readable/error/hup — retry recvmsg.
+                                    // Defense-in-depth against spurious poll readiness:
+                                    // if only HUP/ERR/NVAL fired without POLLIN or retries
+                                    // repeat without progress, yield and check signals so
+                                    // ring-0 can never spin unkillably.
+                                    if (entry[0].revents & crate::poll::POLLIN) == 0 {
+                                        break RecvMmsgStep::Err(SyscallError::EAGAIN);
+                                    }
+                                    immediate_retries = immediate_retries.saturating_add(1);
+                                    if immediate_retries > 2 {
+                                        if wait_should_abort(pid)
+                                            || crate::signal::has_deliverable_signal(pid)
+                                        {
+                                            break RecvMmsgStep::Err(SyscallError::EINTR);
+                                        }
+                                        yield_with_deferred_work();
+                                    }
                                 }
-                                Err(e) => break Err(e),
+                                Err(e) => break RecvMmsgStep::Err(e),
                             }
                         }
-                        Err(e) => break Err(e),
+                        Err(e) => break RecvMmsgStep::Err(e),
                     }
                 }
             }
         } else {
-            sys_recvmsg(fd, hdr_ptr, per_msg_flags as i32)
+            match sys_recvmsg(fd, hdr_ptr, per_msg_flags as i32) {
+                Ok(n) => RecvMmsgStep::Got(n),
+                Err(e) => RecvMmsgStep::Err(e),
+            }
         };
 
-        match recv_res {
-            Ok(recvd) => {
+        match step {
+            RecvMmsgStep::Got(recvd) => {
                 let len_u32 = recvd.min(u32::MAX as usize) as u32;
                 if crate::usercopy::copy_to_user_safe(len_ptr, &len_u32.to_ne_bytes()).is_err() {
                     if datagrams > 0 {
@@ -3818,12 +3850,12 @@ pub(super) fn sys_recvmmsg(
                     }
                 }
             }
-            Err(SyscallError::ETIMEDOUT) => {
+            RecvMmsgStep::DeadlineExpired => {
                 // Timed out: update remaining timeout to {0, 0} and return datagrams
                 // received so far (0 if none, matching Linux recvmmsg(2)).
                 break;
             }
-            Err(err) => {
+            RecvMmsgStep::Err(err) => {
                 if datagrams > 0 {
                     break;
                 }

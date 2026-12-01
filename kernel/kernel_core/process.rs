@@ -6603,13 +6603,25 @@ impl Process {
         self.sched_util_min = parent.sched_util_min;
         self.sched_util_max = parent.sched_util_max;
         if parent.sched_reset_on_fork {
-            self.sched_policy = 0; // SCHED_OTHER
+            // P1-6 FIX: Linux SCHED_RESET_ON_FORK only resets RT/deadline policies
+            // (SCHED_FIFO=1, SCHED_RR=2, SCHED_DEADLINE=6) to SCHED_OTHER=0; it
+            // preserves SCHED_BATCH(3) and SCHED_IDLE(5) so an unprivileged
+            // SCHED_IDLE task cannot escalate to SCHED_OTHER via fork().
+            self.sched_policy = if matches!(parent.sched_policy, 1 | 2 | 6) {
+                0 // SCHED_OTHER
+            } else {
+                parent.sched_policy
+            };
             self.sched_rt_priority = 0;
             self.sched_runtime = 0;
             self.sched_deadline = 0;
             self.sched_period = 0;
             self.nice = parent.nice.max(0);
-            let prio = (120 + self.nice).clamp(100, 139) as Priority;
+            let prio = if self.sched_policy == 5 {
+                139
+            } else {
+                (120 + self.nice).clamp(100, 139) as Priority
+            };
             self.priority = prio;
             self.base_dynamic_priority = prio;
             self.dynamic_priority = prio;
@@ -18733,6 +18745,10 @@ pub fn cleanup_zombie(pid: ProcessId) {
         // member or concurrent Phase-2 reaper remains. Kernel-stack RCU lag is
         // independently guarded by create_process's AlreadyMapped retry path.
         finish_reaping_identity(reaped_pid, tgid, &group);
+        if reaped_pid == tgid {
+            // Wake edge-triggered or EPOLLHUP pidfd waiters on zombie -> reaped transition.
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));
+        }
         // If this exiting process had parked recycled child PCBs or subsystem
         // caches (e.g. recycled pipe buffers) charged to its own `HeapOwner`,
         // drain them now so the owner's retained charges and `Arc<HeapOwner>`

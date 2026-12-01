@@ -2423,10 +2423,11 @@ pub const fn is_security_relevant_syscall(
         return true;
     }
     match syscall_nr {
-        // Process creation, image execution, tracing, process-group/session/priority/rlimit changes
-        56 | 57 | 58 | 59 | 101 | 109 | 112 | 141 | 160 | 322 | 435 | 517 => true,
+        // Process creation, image execution, tracing, process-group/session/priority/sched/rlimit/pidfd_getfd changes
+        56 | 57 | 58 | 59 | 101 | 109 | 112 | 141 | 142 | 144 | 160 | 314 | 322 | 435 | 438
+        | 517 => true,
         // Signal-sending syscalls (unconditional; avoids PID-namespace comparison bypass)
-        62 | 129 | 200 | 234 | 297 => true,
+        62 | 129 | 200 | 234 | 297 | 424 => true,
         // Mutating prlimit64 (arg2 = new_limit != NULL)
         302 => arg2 != 0,
         // Credentials, capabilities, sandboxing

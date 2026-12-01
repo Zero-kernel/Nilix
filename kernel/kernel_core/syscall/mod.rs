@@ -425,7 +425,7 @@ pub fn syscall_dispatcher(
         // snapshots: a non-leader's exec may run on this frame at syscall return.
         let (frame_ptr, owner) = current_syscall_frame_binding();
         let binding = is_valid_frame_binding(frame_ptr, owner, pid).then_some((frame_ptr, owner));
-        let want_snapshot = matches!(syscall_num, 15 | 59 | 517);
+        let want_snapshot = matches!(syscall_num, 15 | 59 | 322 | 517);
         match crate::process::syscall_entry_prepare(pid, syscall_num, &args, binding, want_snapshot)
         {
             crate::process::SyscallEntryState::Exit(exit_code) => {

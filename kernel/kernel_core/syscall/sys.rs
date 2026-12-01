@@ -1274,8 +1274,8 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
         return Err(SyscallError::ESRCH);
     }
 
-    // Pass 2: apply new nice value and recompute scheduler priority.
-    let sched_prio = nice_to_sched_priority(new_nice);
+    // Pass 2: apply new nice value and recompute scheduler priority while
+    // preserving RT / SCHED_IDLE / SCHED_DEADLINE scheduling policies (P1-5 FIX).
     for slot in table.iter() {
         let Some(proc_arc) = slot else {
             continue;
@@ -1285,6 +1285,8 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             continue;
         }
         p.nice = new_nice;
+        let sched_prio =
+            sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
         p.priority = sched_prio;
         p.base_dynamic_priority = sched_prio;
         p.recompute_effective_priority();
@@ -1439,13 +1441,16 @@ fn sched_resolve_target(pid: i32) -> Result<(ProcessId, ProcessArc), SyscallErro
 fn sched_caller_privilege() -> Result<(u32, bool), SyscallError> {
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let caller_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
-    let host_euid = {
+    let (host_euid, cap_effective) = {
         let caller = caller_arc.lock();
         let creds = caller.shared_credentials();
         let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
-        caller.user_ns.map_uid_from_ns(c.euid)
+        (caller.user_ns.map_uid_from_ns(c.euid), c.cap_effective)
     };
-    let privileged = current_has_cap_rights(cap::CapRights::ADMIN) || crate::current_is_host_root();
+    // P1-7 FIX: honor POSIX CAP_SYS_NICE alongside host root and CapRights::ADMIN.
+    let privileged = crate::current_is_host_root()
+        || (cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0
+        || current_has_cap_rights(cap::CapRights::ADMIN);
     Ok((host_euid.unwrap_or(u32::MAX), privileged))
 }
 
@@ -1485,13 +1490,16 @@ fn sched_check_set_permission(
     if target.sched_reset_on_fork && !new_reset_on_fork {
         return Err(SyscallError::EPERM);
     }
-    // Unprivileged callers cannot switch into SCHED_DEADLINE or raise RT priority
-    // or enter RT from a non-RT policy.
+    // Unprivileged callers cannot switch into SCHED_DEADLINE, leave SCHED_IDLE,
+    // switch RT policy (e.g. SCHED_RR -> SCHED_FIFO), raise RT priority, or lower nice.
     if new_policy == SCHED_DEADLINE {
         return Err(SyscallError::EPERM);
     }
+    if target.sched_policy == SCHED_IDLE && new_policy != SCHED_IDLE {
+        return Err(SyscallError::EPERM);
+    }
     if sched_policy_is_rt(new_policy) {
-        if !sched_policy_is_rt(target.sched_policy) || new_rt_prio > target.sched_rt_priority {
+        if target.sched_policy != new_policy || new_rt_prio > target.sched_rt_priority {
             return Err(SyscallError::EPERM);
         }
     } else if new_nice < clamp_nice(target.nice) {
@@ -1752,8 +1760,13 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
     }
     let keep_policy = (sched_flags & SCHED_FLAG_KEEP_POLICY) != 0;
     let keep_params = (sched_flags & SCHED_FLAG_KEEP_PARAMS) != 0;
-    let reset_on_fork = (sched_flags & SCHED_FLAG_RESET_ON_FORK) != 0
-        || (!keep_policy && (req_policy_raw & SCHED_RESET_ON_FORK) != 0);
+    // P2-2 FIX: Linux sched_setattr rejects SCHED_RESET_ON_FORK OR'd into attr.sched_policy
+    // (must use SCHED_FLAG_RESET_ON_FORK in attr.sched_flags).
+    if !keep_policy && (req_policy_raw & SCHED_RESET_ON_FORK) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let reset_on_fork = (sched_flags & SCHED_FLAG_RESET_ON_FORK) != 0;
+    let dl_only_flags = (sched_flags & (SCHED_FLAG_RECLAIM | SCHED_FLAG_DL_OVERRUN)) != 0;
     let uclamp_min_flag = (sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) != 0;
     let uclamp_max_flag = (sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) != 0;
 
@@ -1774,9 +1787,12 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         let new_policy = if keep_policy {
             t.sched_policy
         } else {
-            req_policy_raw & !SCHED_RESET_ON_FORK
+            req_policy_raw
         };
         if !sched_policy_is_valid_attr(new_policy) {
+            return Err(SyscallError::EINVAL);
+        }
+        if dl_only_flags && new_policy != SCHED_DEADLINE {
             return Err(SyscallError::EINVAL);
         }
 
