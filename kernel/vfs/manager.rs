@@ -1615,7 +1615,25 @@ fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
         // Non-VFS valid descriptor (pipe/socket/eventfd/etc.): validated fd & op.
         return Ok(());
     };
-    let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
+    // Linux flock(2): O_PATH file descriptors cannot be locked (EBADF).
+    if file.flags().is_path() {
+        return Err(SyscallError::EBADF);
+    }
+    // Use FileHandle::stat() (not raw inode.stat()) so LSM file_permission runs.
+    let stat = file.stat()?;
+    if cmd == crate::flock::LOCK_UN {
+        // Fast path: never-locked open file description needs no ID allocation
+        // or global lock table scan.
+        let existing_id = file.offset.flock_owner_id();
+        if existing_id == 0 {
+            return Ok(());
+        }
+        let key = crate::flock::FlockKey {
+            fs_id: stat.dev,
+            ino: stat.ino,
+        };
+        return crate::flock::apply_flock(key, existing_id, operation);
+    }
     let owner_id = file.offset.get_or_init_flock_owner_id()?;
     let key = crate::flock::FlockKey {
         fs_id: stat.dev,
@@ -1658,7 +1676,7 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
             .as_any()
             .downcast_ref::<FileHandle>()
             .ok_or(SyscallError::ENODEV)?;
-        if !file.flags().is_writable() {
+        if file.flags().is_path() || !file.flags().is_writable() {
             return Err(SyscallError::EBADF);
         }
         file.clone()
@@ -1680,44 +1698,11 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
     lsm::hook_file_truncate(&context.subject, stat.ino, target_size)
         .map_err(|_| SyscallError::EPERM)?;
 
-    if punch_hole || zero_range {
-        let zero_end = if keep_size { end.min(stat.size) } else { end };
-        let zeros = [0u8; 4096];
-        let mut pos = offset;
-        let mut since_yield: usize = 0;
-        while pos < zero_end {
-            if let Some(pid) = kernel_core::current_pid() {
-                if kernel_core::process::wait_should_abort(pid)
-                    || kernel_core::signal::has_deliverable_signal(pid)
-                {
-                    return Err(SyscallError::EINTR);
-                }
-            }
-            let chunk = ((zero_end - pos) as usize).min(zeros.len());
-            let written = file
-                .inode
-                .write_at(pos, &zeros[..chunk])
-                .map_err(fs_error_to_syscall)?;
-            if written == 0 {
-                return Err(SyscallError::EIO);
-            }
-            pos = pos.saturating_add(written as u64);
-            since_yield = since_yield.saturating_add(written);
-            if since_yield >= 65536 {
-                since_yield = 0;
-                kernel_core::reschedule_if_needed();
-            }
-        }
-        return Ok(());
-    }
-
-    if !keep_size && end > stat.size {
-        file.inode.truncate(end).map_err(fs_error_to_syscall)?;
-    } else {
-        // Validate write seals / read-only FS even when KEEP_SIZE or end <= size.
-        let _ = file.inode.write_at(0, &[]).map_err(fs_error_to_syscall)?;
-    }
-    Ok(())
+    // Delegate atomically to inode-level fallocate so read-only FS checks,
+    // memfd seals, and grow-only semantics are enforced under inode locking.
+    file.inode
+        .fallocate(mode, offset, len)
+        .map_err(fs_error_to_syscall)
 }
 
 /// ST-K4: clone the descriptor's file handle so its filesystem owner stays

@@ -832,6 +832,36 @@ pub trait FileOps: Send + Sync {
     fn pipe_peek(&self, _dst: &mut [u8], _force_nonblock: bool) -> Result<usize, SyscallError> {
         Err(SyscallError::EINVAL)
     }
+
+    /// Non-atomic partial write to a pipe write end (used by `splice(2)`/`tee(2)`
+    /// so partial free space `< PIPE_BUF` transfers immediately instead of
+    /// returning false `EAGAIN` or deadlocking).
+    fn pipe_write_partial_opt_nonblock(
+        &self,
+        _src: &[u8],
+        _force_nonblock: bool,
+    ) -> Result<usize, SyscallError> {
+        Err(SyscallError::EINVAL)
+    }
+
+    /// Transactional pipe read with partial commit: peeks into `buf`, invokes
+    /// `consume(&buf[..n]) -> Result<actually_consumed, SyscallError>`, and
+    /// consumes ONLY `actually_consumed` bytes (0 on `Err`, eliminating data
+    /// loss in `splice(2)` and `vmsplice(2)`).
+    fn pipe_read_with_partial_commit_opt_nonblock(
+        &self,
+        _buf: &mut [u8],
+        _force_nonblock: bool,
+        _consume: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        Err(SyscallError::EINVAL)
+    }
+
+    /// Snapshot of currently available free write bytes in a pipe ring buffer
+    /// (used to bound socket-to-pipe splice reads).
+    fn pipe_available_write_space(&self) -> usize {
+        0
+    }
 }
 
 /// N3.2b/N3.2c: Regular-file backing interface stored in `MmState::file_regions`.
@@ -5817,15 +5847,23 @@ impl Process {
     /// with siblings (`owners > 1`), clone all open non-reserved descriptors
     /// outside `exclude_range` into a fresh private `FilesTable`, charge the
     /// cgroup FD budget, bump capability refcounts, and return the previous
-    /// shared `Arc<FilesTable>` so the caller drops it outside `Process` lock.
+    /// `close_range(2)` `CLOSE_RANGE_UNSHARE`: if `self.files` is currently shared
+    /// with siblings (`owners > 1`), clone all open non-reserved descriptors
+    /// outside `exclude_range` into a fresh private `FilesTable`.
+    ///
+    /// Returns `Ok(Some(old_arc))` so the caller drops `old_arc` outside `Process`
+    /// lock, or `Err((err, rollback_fds))` so any partially cloned descriptors
+    /// also drop strictly outside `Process` lock (preserving R154-3 / R155-3).
     pub fn unshare_files_excluding(
         &mut self,
         exclude_range: Option<(i32, i32)>,
-    ) -> Result<Option<Arc<FilesTable>>, SyscallError> {
+    ) -> Result<Option<Arc<FilesTable>>, (SyscallError, AdmittedVec<(i32, FileDescriptor)>)> {
+        let empty_rollback = || AdmittedVec::new(HeapClass::CoreProcess);
         if self.files.lock().owners <= 1 {
             return Ok(None);
         }
-        let new_table = Arc::try_new(FilesTable::new()).map_err(|_| SyscallError::ENOMEM)?;
+        let new_table = Arc::try_new(FilesTable::new())
+            .map_err(|_| (SyscallError::ENOMEM, empty_rollback()))?;
         let charge_cgroup = self.cgroup_id;
         let cloned_count: u64;
         {
@@ -5833,8 +5871,6 @@ impl Process {
             if old_state.owners <= 1 {
                 return Ok(None);
             }
-            let mut new_state = new_table.lock();
-            new_state.charge_cgroup = charge_cgroup;
 
             let keep_fd = |fd: i32| -> bool {
                 !old_state.fd_is_reserved(fd)
@@ -5846,26 +5882,26 @@ impl Process {
                 .iter()
                 .filter(|&&fd| keep_fd(fd))
                 .count();
-            new_state
-                .fd_table
-                .ensure_capacity_for(fd_count)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            new_state
-                .cloexec_fds
-                .ensure_capacity_for(cloexec_count)
-                .map_err(|_| SyscallError::ENOMEM)?;
 
-            let mut cloned_fds = Vec::new();
-            cloned_fds
-                .try_reserve_exact(fd_count)
-                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut cloned_fds: AdmittedVec<(i32, FileDescriptor)> =
+                AdmittedVec::new(HeapClass::CoreProcess);
+            if cloned_fds.try_reserve_exact(fd_count).is_err() {
+                return Err((SyscallError::ENOMEM, empty_rollback()));
+            }
             let mut clone_failed = false;
             for (&fd, desc) in old_state.fd_table.iter() {
                 if !keep_fd(fd) {
                     continue;
                 }
                 match desc.try_clone_box() {
-                    Ok(cloned) => cloned_fds.push((fd, cloned)),
+                    Ok(cloned) => {
+                        if let Err((_, failed_entry)) = cloned_fds.try_push((fd, cloned)) {
+                            // Push failed despite reserve: keep ownership out of lock via Vec.
+                            let _ = failed_entry;
+                            clone_failed = true;
+                            break;
+                        }
+                    }
                     Err(()) => {
                         clone_failed = true;
                         break;
@@ -5873,11 +5909,21 @@ impl Process {
                 }
             }
             if clone_failed {
-                // Rollback: drop cloned descriptors outside both table locks.
+                drop(old_state);
+                return Err((SyscallError::ENOMEM, cloned_fds));
+            }
+
+            let mut new_state = new_table.lock();
+            new_state.charge_cgroup = charge_cgroup;
+            if new_state.fd_table.ensure_capacity_for(fd_count).is_err()
+                || new_state
+                    .cloexec_fds
+                    .ensure_capacity_for(cloexec_count)
+                    .is_err()
+            {
                 drop(new_state);
                 drop(old_state);
-                drop(cloned_fds);
-                return Err(SyscallError::ENOMEM);
+                return Err((SyscallError::ENOMEM, cloned_fds));
             }
 
             cloned_count = cloned_fds.len() as u64;
@@ -5886,32 +5932,34 @@ impl Process {
             {
                 drop(new_state);
                 drop(old_state);
-                drop(cloned_fds);
-                return Err(SyscallError::EMFILE);
+                return Err((SyscallError::EMFILE, cloned_fds));
             }
 
-            let mut bumped_caps = Vec::new();
+            let mut bumped_caps: AdmittedVec<cap::CapId> = AdmittedVec::new(HeapClass::CoreProcess);
             if bumped_caps.try_reserve_exact(cloned_fds.len()).is_err() {
                 if cloned_count > 0 {
                     crate::cgroup::uncharge_fds(charge_cgroup, cloned_count);
                 }
                 drop(new_state);
                 drop(old_state);
-                drop(cloned_fds);
-                return Err(SyscallError::ENOMEM);
+                return Err((SyscallError::ENOMEM, cloned_fds));
             }
             let mut cap_bump_failed = false;
-            for (_, desc) in &cloned_fds {
+            for (_, desc) in cloned_fds.iter() {
                 if let Some(cap_id) = desc.cap_id() {
                     if self.cap_table.increment_refcount(cap_id).is_err() {
                         cap_bump_failed = true;
                         break;
                     }
-                    bumped_caps.push(cap_id);
+                    if bumped_caps.try_push(cap_id).is_err() {
+                        let _ = self.cap_table.decrement_refcount(cap_id);
+                        cap_bump_failed = true;
+                        break;
+                    }
                 }
             }
             if cap_bump_failed {
-                for cap_id in bumped_caps {
+                for &cap_id in bumped_caps.iter() {
                     let _ = self.cap_table.decrement_refcount(cap_id);
                 }
                 if cloned_count > 0 {
@@ -5919,10 +5967,9 @@ impl Process {
                 }
                 drop(new_state);
                 drop(old_state);
-                drop(cloned_fds);
-                return Err(SyscallError::EMFILE);
+                return Err((SyscallError::EMFILE, cloned_fds));
             }
-            for (fd, desc) in cloned_fds {
+            while let Some((fd, desc)) = cloned_fds.pop() {
                 let _ = new_state.fd_table.insert_unique_reserved(fd, desc);
             }
             for &fd in old_state.cloexec_fds.iter() {
@@ -5992,13 +6039,17 @@ impl Process {
     /// non-reserved descriptors in `[lo, hi]` with their optional epoll detach
     /// metadata so the caller detaches watches and drops descriptors outside
     /// `Process` lock (preserving R155-3 / R169-4).
+    ///
+    /// Returns `(written, highest_examined_fd)` so callers advance their scan
+    /// cursor monotonically and always terminate even if a `CLONE_FILES` sibling
+    /// opens new descriptors concurrently.
     pub fn take_fds_in_range_batch(
         &mut self,
         lo: i32,
         hi: i32,
         out: &mut [Option<(FileDescriptor, Option<(crate::wait_key::WaitKey, bool)>)>],
         epoll_active: bool,
-    ) -> usize {
+    ) -> (usize, Option<i32>) {
         let mut fds = [0i32; 32];
         let cap = out.len().min(fds.len());
         let n = {
@@ -6015,6 +6066,7 @@ impl Process {
             }
             count
         };
+        let highest_examined = (n > 0).then(|| fds[n - 1]);
         let mut written = 0usize;
         for &fd in &fds[..n] {
             if let Some(desc) = self.remove_fd(fd) {
@@ -6031,7 +6083,7 @@ impl Process {
                 written += 1;
             }
         }
-        written
+        (written, highest_examined)
     }
 
     /// R39-4 / R169-4: drain the close-on-exec descriptors into the caller's

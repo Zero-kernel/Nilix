@@ -3993,208 +3993,378 @@ pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
     }
 }
 
-/// Write a kernel-resident byte slice to `fd` if `fd` is a socket or console,
-/// returning `Ok(Some(written))` when handled or `Ok(None)` for regular files,
-/// pipes, and other descriptors handled by `fd_write_callback`.
-pub(super) fn try_write_kernel_slice_special_fd(
-    fd: i32,
-    data: &[u8],
-    nonblock_override: bool,
-) -> Result<Option<usize>, SyscallError> {
-    if data.is_empty() {
-        return Ok(Some(0));
+/// Resolve a pinned `FileDescriptor` into a `ResolvedSocketFd` if it is an
+/// `AF_INET` or `AF_UNIX` socket, verifying capability rights, net_ns, LSM ctx,
+/// and UNIX credentials directly against the pinned descriptor (eliminating any
+/// FD-number TOCTOU under concurrent `CLONE_FILES` replacement).
+pub(super) fn resolve_pinned_socket_from_desc(
+    desc: &crate::process::FileDescriptor,
+    need_unix_cred: bool,
+) -> Result<Option<ResolvedSocketFd>, SyscallError> {
+    enum RawPinnedSocket {
+        Inet {
+            cap_id: cap::CapId,
+            socket_id: u64,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+        },
+        Unix {
+            cap_id: cap::CapId,
+            unix_id: u64,
+            cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+            cred: crate::unix_socket::UnixPeerCred,
+            ns_euid: u32,
+            ns_egid: u32,
+            non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+        },
     }
-    match classify_rw_fd_unified(fd, data.len(), None, true)? {
-        RwFdLookup::Console(console) => {
-            if console.readable {
-                return Err(SyscallError::EBADF);
-            }
-            let mut session = console_write_session();
-            write_console_lossy(&mut session, data);
-            Ok(Some(data.len()))
-        }
-        RwFdLookup::Socket(ResolvedSocketFd::Inet {
-            cap_id,
-            entry,
-            socket,
-            nonblock,
-            ctx,
-        }) => {
-            if !entry.rights.allows(cap::CapRights::WRITE) {
-                return Err(SyscallError::EACCES);
-            }
-            let is_tcp =
-                socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
-            if !is_tcp {
-                return Err(SyscallError::EOPNOTSUPP);
-            }
-            let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
-            let n = send_tcp_payload(
-                &socket,
-                &ctx,
-                cap_id,
-                data,
-                nonblock || nonblock_override,
-                flags,
-            )?;
-            Ok(Some(n))
-        }
-        RwFdLookup::Socket(ResolvedSocketFd::Unix {
-            cap_id,
-            entry,
-            sock,
-            nonblock,
-            ctx,
-            cred,
-        }) => {
-            if !entry.rights.allows(cap::CapRights::WRITE) {
-                return Err(SyscallError::EACCES);
-            }
-            let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-            lsm::hook_net_send(&ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
-            let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
-            let timeout =
-                unix_sock::resolve_unix_timeout(&sock, nonblock || nonblock_override, flags, true);
-            if sock.ty == crate::unix_socket::UnixSockType::Stream {
-                match crate::unix_socket::send_unix_stream_direct(
-                    &sock,
-                    data.len(),
+
+    let any = desc.as_any();
+    let is_inet = any.downcast_ref::<SocketFile>();
+    let is_unix = any.downcast_ref::<UnixSocketFile>();
+    if is_inet.is_none() && is_unix.is_none() {
+        return Ok(None);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let raw =
+        crate::process::with_process_ref(pid, |process| -> Result<RawPinnedSocket, SyscallError> {
+            let proc = process.lock();
+            if let Some(sock_file) = is_inet {
+                let cap_id = sock_file.cap_id_val();
+                let socket_id = sock_file.socket_id;
+                let entry = proc
+                    .capability_lookup(cap_id)
+                    .map_err(cap_error_to_syscall)?;
+                match &entry.object {
+                    cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
+                    _ => return Err(SyscallError::ENOTSOCK),
+                }
+                let caller_ns_id = proc.net_ns.id();
+                let ctx = lsm_process_ctx_from(&proc)?;
+                Ok(RawPinnedSocket::Inet {
+                    cap_id,
+                    socket_id,
+                    entry,
+                    caller_ns_id,
+                    ctx,
+                })
+            } else {
+                let unix_file = is_unix.expect("checked above");
+                let cap_id = unix_file.cap_id_val();
+                let unix_id = unix_file.unix_id;
+                let entry = proc
+                    .capability_lookup(cap_id)
+                    .map_err(cap_error_to_syscall)?;
+                match &entry.object {
+                    cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
+                    _ => return Err(SyscallError::ENOTSOCK),
+                }
+                let caller_ns_id = proc.net_ns.id();
+                let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+                let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
+                let ns_euid = creds.euid;
+                let ns_egid = creds.egid;
+                drop(creds);
+                let cached_sock = unix_file.cached_sock_upgrade();
+                let (cred, non_root_user_ns) = if !need_unix_cred {
+                    (crate::unix_socket::UnixPeerCred::default(), None)
+                } else if proc.user_ns.is_root() {
+                    (
+                        crate::unix_socket::UnixPeerCred {
+                            host_tgid: proc.tgid,
+                            host_uid: Some(ns_euid),
+                            host_gid: Some(ns_egid),
+                        },
+                        None,
+                    )
+                } else {
+                    (
+                        crate::unix_socket::UnixPeerCred {
+                            host_tgid: proc.tgid,
+                            host_uid: None,
+                            host_gid: None,
+                        },
+                        Some(proc.user_ns.clone()),
+                    )
+                };
+                Ok(RawPinnedSocket::Unix {
+                    cap_id,
+                    unix_id,
+                    cached_sock,
+                    entry,
+                    caller_ns_id,
+                    ctx,
                     cred,
-                    timeout,
-                    |off, dst| {
-                        let end = off.checked_add(dst.len()).ok_or(SyscallError::EIO)?;
-                        let src = data.get(off..end).ok_or(SyscallError::EIO)?;
-                        dst.copy_from_slice(src);
-                        Ok(())
-                    },
-                ) {
-                    Ok(Some(n)) => return Ok(Some(n)),
-                    Ok(None) => {}
-                    Err(e) => {
-                        if matches!(e, SyscallError::EPIPE) {
-                            if let Some(pid) = current_pid() {
-                                let _ = crate::signal::send_signal_kernel(
-                                    pid,
-                                    crate::signal::Signal::SIGPIPE,
-                                );
-                            }
-                        }
-                        return Err(e);
-                    }
-                }
+                    ns_euid,
+                    ns_egid,
+                    non_root_user_ns,
+                })
             }
-            let mut admitted =
-                mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, data.len())
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            admitted.as_mut_slice().copy_from_slice(data);
-            let res = crate::unix_socket::send_unix_message(
-                &sock,
-                None,
-                admitted,
-                mm::AdmittedVec::new(mm::HeapClass::SocketPayload),
-                cred,
-                timeout,
-            );
-            if matches!(res, Err(SyscallError::EPIPE)) {
-                if let Some(pid) = current_pid() {
-                    let _ = crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
-                }
+        })
+        .ok_or(SyscallError::ESRCH)??;
+
+    match raw {
+        RawPinnedSocket::Inet {
+            cap_id,
+            socket_id,
+            entry,
+            caller_ns_id,
+            ctx,
+        } => {
+            let socket = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
             }
-            res.map(Some)
+            let nonblock = (socket.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            Ok(Some(ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            }))
         }
-        RwFdLookup::Direct(_) | RwFdLookup::Other { .. } => Ok(None),
+        RawPinnedSocket::Unix {
+            cap_id,
+            unix_id,
+            cached_sock,
+            entry,
+            caller_ns_id,
+            ctx,
+            mut cred,
+            ns_euid,
+            ns_egid,
+            non_root_user_ns,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+            };
+            if sock.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            if let Some(user_ns) = non_root_user_ns {
+                cred.host_uid = user_ns.map_uid_from_ns(ns_euid);
+                cred.host_gid = user_ns.map_gid_from_ns(ns_egid);
+            }
+            Ok(Some(ResolvedSocketFd::Unix {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred,
+            }))
+        }
     }
 }
 
-/// Read into a kernel-resident byte slice from `fd` if `fd` is a socket,
-/// returning `Ok(Some(read_bytes))` when handled or `Ok(None)` for regular files,
-/// pipes, and other descriptors handled by `fd_read_callback`.
-pub(super) fn try_read_kernel_slice_socket_fd(
-    fd: i32,
-    dst: &mut [u8],
-    nonblock_override: bool,
-) -> Result<Option<usize>, SyscallError> {
-    if dst.is_empty() {
-        return Ok(Some(0));
-    }
-    match classify_rw_fd_unified(fd, dst.len(), None, false)? {
-        RwFdLookup::Socket(ResolvedSocketFd::Inet {
-            cap_id,
-            entry,
-            socket,
-            nonblock,
-            ctx,
-        }) => {
-            if !entry.rights.allows(cap::CapRights::READ) {
-                return Err(SyscallError::EACCES);
-            }
-            let is_tcp =
-                socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
-            if !is_tcp {
-                return Err(SyscallError::EOPNOTSUPP);
-            }
-            let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
-            let (timeout, has_rcvtimeo) =
-                resolve_recv_timeout(&socket, nonblock || nonblock_override, flags);
-            let copied = net::socket_table()
-                .tcp_recv_with_commit(&socket, &ctx, cap_id, dst.len(), timeout, |data| {
-                    if !data.is_empty() {
-                        let target = dst.get_mut(..data.len()).ok_or(SyscallError::EIO)?;
-                        target.copy_from_slice(data);
-                    }
-                    Ok(())
-                })
-                .map_err(|error| match error {
-                    net::RecvTransactionError::Socket(net::SocketError::Timeout)
-                        if has_rcvtimeo =>
-                    {
-                        SyscallError::EAGAIN
-                    }
-                    net::RecvTransactionError::Socket(e) => socket_error_to_syscall(e),
-                    net::RecvTransactionError::Commit(e) => e,
-                })?;
-            Ok(Some(copied))
+impl ResolvedSocketFd {
+    /// Send a kernel-resident byte slice over this pinned socket, delivering
+    /// `SIGPIPE` on `EPIPE` uniformly for both `AF_INET` TCP and `AF_UNIX`.
+    pub(super) fn send_kernel_slice(
+        &self,
+        data: &[u8],
+        nonblock_override: bool,
+    ) -> Result<usize, SyscallError> {
+        if data.is_empty() {
+            return Ok(0);
         }
-        RwFdLookup::Socket(ResolvedSocketFd::Unix {
-            cap_id,
-            entry,
-            sock,
-            nonblock,
-            ctx,
-            cred: _,
-        }) => {
-            if !entry.rights.allows(cap::CapRights::READ) {
-                return Err(SyscallError::EACCES);
-            }
-            let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-            lsm::hook_net_recv(&ctx, &lsm_ctx, dst.len()).map_err(lsm_error_to_syscall)?;
-            let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
-            let timeout =
-                unix_sock::resolve_unix_timeout(&sock, nonblock || nonblock_override, flags, false);
-            if sock.ty == crate::unix_socket::UnixSockType::Stream {
-                if let Some(n) = crate::unix_socket::recv_unix_stream_fast(
-                    &sock,
-                    dst.len(),
-                    timeout,
-                    |off, slice| {
-                        let end = off.checked_add(slice.len()).ok_or(SyscallError::EIO)?;
-                        let target = dst.get_mut(off..end).ok_or(SyscallError::EIO)?;
-                        target.copy_from_slice(slice);
-                        Ok(())
-                    },
-                )? {
-                    return Ok(Some(n));
+        match self {
+            ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            } => {
+                if !entry.rights.allows(cap::CapRights::WRITE) {
+                    return Err(SyscallError::EACCES);
                 }
+                let is_tcp = socket.ty == net::SocketType::Stream
+                    && socket.proto == net::SocketProtocol::Tcp;
+                if !is_tcp {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                let res = send_tcp_payload(
+                    socket,
+                    ctx,
+                    *cap_id,
+                    data,
+                    *nonblock || nonblock_override,
+                    flags,
+                );
+                if matches!(res, Err(SyscallError::EPIPE)) {
+                    if let Some(pid) = current_pid() {
+                        let _ =
+                            crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+                    }
+                }
+                res
             }
-            let staged = crate::unix_socket::begin_unix_recv(&sock, dst.len(), false, timeout)?;
-            let data = staged.chunk().data.as_slice();
-            let n = data.len().min(dst.len());
-            if n > 0 {
-                dst[..n].copy_from_slice(&data[..n]);
+            ResolvedSocketFd::Unix {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred,
+            } => {
+                if !entry.rights.allows(cap::CapRights::WRITE) {
+                    return Err(SyscallError::EACCES);
+                }
+                let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
+                lsm::hook_net_send(ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                let timeout = unix_sock::resolve_unix_timeout(
+                    sock,
+                    *nonblock || nonblock_override,
+                    flags,
+                    true,
+                );
+                if sock.ty == crate::unix_socket::UnixSockType::Stream {
+                    match crate::unix_socket::send_unix_stream_direct(
+                        sock,
+                        data.len(),
+                        *cred,
+                        timeout,
+                        |off, dst| {
+                            let end = off.checked_add(dst.len()).ok_or(SyscallError::EIO)?;
+                            let src = data.get(off..end).ok_or(SyscallError::EIO)?;
+                            dst.copy_from_slice(src);
+                            Ok(())
+                        },
+                    ) {
+                        Ok(Some(n)) => return Ok(n),
+                        Ok(None) => {}
+                        Err(e) => {
+                            if matches!(e, SyscallError::EPIPE) {
+                                if let Some(pid) = current_pid() {
+                                    let _ = crate::signal::send_signal_kernel(
+                                        pid,
+                                        crate::signal::Signal::SIGPIPE,
+                                    );
+                                }
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                let mut admitted =
+                    mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, data.len())
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                admitted.as_mut_slice().copy_from_slice(data);
+                let res = crate::unix_socket::send_unix_message(
+                    sock,
+                    None,
+                    admitted,
+                    mm::AdmittedVec::new(mm::HeapClass::SocketPayload),
+                    *cred,
+                    timeout,
+                );
+                if matches!(res, Err(SyscallError::EPIPE)) {
+                    if let Some(pid) = current_pid() {
+                        let _ =
+                            crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+                    }
+                }
+                res
             }
-            crate::unix_socket::commit_unix_recv(&sock, staged);
-            Ok(Some(n))
         }
-        RwFdLookup::Console(_) | RwFdLookup::Direct(_) | RwFdLookup::Other { .. } => Ok(None),
+    }
+
+    /// Transactionally receive up to `max_len` bytes from this pinned socket
+    /// and deliver them to `on_data`. If `on_data` returns `Err(e)`, the socket
+    /// receive is rolled back so ZERO bytes are lost.
+    pub(super) fn recv_kernel_slice_with_commit<F>(
+        &self,
+        max_len: usize,
+        nonblock_override: bool,
+        mut on_data: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnMut(&[u8]) -> Result<(), SyscallError>,
+    {
+        if max_len == 0 {
+            return Ok(0);
+        }
+        match self {
+            ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            } => {
+                if !entry.rights.allows(cap::CapRights::READ) {
+                    return Err(SyscallError::EACCES);
+                }
+                let is_tcp = socket.ty == net::SocketType::Stream
+                    && socket.proto == net::SocketProtocol::Tcp;
+                if !is_tcp {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                let (timeout, has_rcvtimeo) =
+                    resolve_recv_timeout(socket, *nonblock || nonblock_override, flags);
+                net::socket_table()
+                    .tcp_recv_with_commit(socket, ctx, *cap_id, max_len, timeout, |data| {
+                        if !data.is_empty() {
+                            on_data(data)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|error| match error {
+                        net::RecvTransactionError::Socket(net::SocketError::Timeout)
+                            if has_rcvtimeo =>
+                        {
+                            SyscallError::EAGAIN
+                        }
+                        net::RecvTransactionError::Socket(e) => socket_error_to_syscall(e),
+                        net::RecvTransactionError::Commit(e) => e,
+                    })
+            }
+            ResolvedSocketFd::Unix {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred: _,
+            } => {
+                if !entry.rights.allows(cap::CapRights::READ) {
+                    return Err(SyscallError::EACCES);
+                }
+                let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
+                lsm::hook_net_recv(ctx, &lsm_ctx, max_len).map_err(lsm_error_to_syscall)?;
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                let timeout = unix_sock::resolve_unix_timeout(
+                    sock,
+                    *nonblock || nonblock_override,
+                    flags,
+                    false,
+                );
+                let staged = crate::unix_socket::begin_unix_recv(sock, max_len, false, timeout)?;
+                let data = staged.chunk().data.as_slice();
+                let n = data.len();
+                if n > 0 {
+                    if let Err(e) = on_data(data) {
+                        crate::unix_socket::rollback_unix_recv(sock, staged);
+                        return Err(e);
+                    }
+                }
+                crate::unix_socket::commit_unix_recv(sock, staged);
+                Ok(n)
+            }
+        }
     }
 }

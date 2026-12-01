@@ -395,6 +395,16 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotSupported)
     }
 
+    /// Linux `fallocate(2)` inode-level serialized allocation / hole-punch / zero-range.
+    ///
+    /// Implementations must serialize size checks against concurrent writers so
+    /// `fallocate` never shrinks a file, and enforce read-only/seal checks even
+    /// when `FALLOC_FL_KEEP_SIZE` or `offset >= current_size` produces a no-op.
+    fn fallocate(&self, mode: i32, offset: u64, len: u64) -> Result<(), FsError> {
+        let _ = (mode, offset, len);
+        Err(FsError::NotSupported)
+    }
+
     /// N2.3: Mutate inode attributes (mode, uid, gid, atime, mtime).
     fn setattr(&self, attr: &SetAttr, context: &MutationContext<'_>) -> Result<(), FsError> {
         let _ = (attr, context);
@@ -819,6 +829,12 @@ impl SharedFileOffset {
         let inner = unsafe { self.ptr.as_ref() };
         let implicit = usize::from(inner.strong.load(Ordering::Acquire) != 0);
         inner.weak.load(Ordering::Acquire).saturating_sub(implicit)
+    }
+
+    /// Read the BSD `flock(2)` owner ID without allocating one (`0` if never locked).
+    #[inline]
+    pub fn flock_owner_id(&self) -> u64 {
+        unsafe { self.ptr.as_ref().flock_owner_id.load(Ordering::Acquire) }
     }
 
     /// Lazily assign and return the unique BSD `flock(2)` owner ID for this

@@ -1233,6 +1233,257 @@ impl Pipe {
         }
     }
 
+    /// Snapshot of currently available free bytes in the pipe ring buffer.
+    #[inline]
+    pub fn available_write_space(&self) -> usize {
+        self.capacity
+            .saturating_sub(self.readable_len.load(Ordering::Acquire))
+    }
+
+    /// Transactional pipe read supporting partial commit (`splice(2)`, `vmsplice(2)`).
+    ///
+    /// Peeks up to `dst.len()` bytes under `read_inflight` serialization, drops
+    /// `Pipe.inner`, invokes `consume(&dst[..peeked]) -> Result<consumed, E>`,
+    /// and advances the pipe read cursor by ONLY `consumed.min(peeked)` bytes
+    /// (consuming 0 bytes on `Err`, eliminating silent data loss on short writes
+    /// or usercopy faults).
+    pub fn read_with_partial_commit<E, F>(
+        &self,
+        dst: &mut [u8],
+        flags: PipeFlags,
+        mut consume: F,
+    ) -> Result<usize, PipeReadTransactionError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<usize, E>,
+    {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let mut waited = false;
+        loop {
+            if let Some(pid) = current_pid() {
+                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                    if waited {
+                        self.pass_on_read_wake();
+                    }
+                    return Err(PipeReadTransactionError::Pipe(PipeError::Interrupted));
+                }
+            }
+
+            {
+                let mut inner = self.inner.lock();
+                if inner.len > 0 && !inner.read_inflight {
+                    if let Some(count) = inner.begin_read_transaction(dst) {
+                        drop(inner);
+                        let outcome = consume(&dst[..count]);
+                        let mut inner = self.inner.lock();
+                        match outcome {
+                            Ok(consumed) => {
+                                let actual = consumed.min(count);
+                                inner.finish_read_transaction(actual, actual > 0);
+                                self.readable_len.store(inner.len, Ordering::Release);
+                                let data_left = inner.len > 0 && !inner.read_inflight;
+                                drop(inner);
+                                if actual > 0 {
+                                    self.notify_wait_key();
+                                    let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
+                                    if data_left && self.read_wait.wake_one_after_seqcst().is_some()
+                                    {
+                                        woke = true;
+                                    }
+                                    if woke {
+                                        kernel_core::wait_kick::flush_wake_kicks();
+                                    }
+                                } else if data_left && self.read_wait.wake_one().is_some() {
+                                    kernel_core::wait_kick::flush_wake_kicks();
+                                }
+                                return Ok(actual);
+                            }
+                            Err(error) => {
+                                inner.finish_read_transaction(0, false);
+                                drop(inner);
+                                if self.read_wait.wake_one().is_some() {
+                                    kernel_core::wait_kick::flush_wake_kicks();
+                                }
+                                return Err(PipeReadTransactionError::Commit(error));
+                            }
+                        }
+                    }
+                } else if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
+                    return Ok(0);
+                } else if flags.nonblock && !inner.read_inflight {
+                    return Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock));
+                }
+            }
+
+            let mut capacity = self
+                .read_wait
+                .prepare_current_wait_capacity()
+                .map_err(|_| PipeReadTransactionError::Pipe(PipeError::NoMemory))?;
+            let arm = {
+                let mut inner = self.inner.lock();
+                if inner.len > 0 && !inner.read_inflight {
+                    let Some(count) = inner.begin_read_transaction(dst) else {
+                        continue;
+                    };
+                    drop(inner);
+                    drop(capacity);
+                    let outcome = consume(&dst[..count]);
+                    let mut inner = self.inner.lock();
+                    match outcome {
+                        Ok(consumed) => {
+                            let actual = consumed.min(count);
+                            inner.finish_read_transaction(actual, actual > 0);
+                            self.readable_len.store(inner.len, Ordering::Release);
+                            let data_left = inner.len > 0 && !inner.read_inflight;
+                            drop(inner);
+                            if actual > 0 {
+                                self.notify_wait_key();
+                                let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
+                                if data_left && self.read_wait.wake_one_after_seqcst().is_some() {
+                                    woke = true;
+                                }
+                                if woke {
+                                    kernel_core::wait_kick::flush_wake_kicks();
+                                }
+                            } else if data_left && self.read_wait.wake_one().is_some() {
+                                kernel_core::wait_kick::flush_wake_kicks();
+                            }
+                            return Ok(actual);
+                        }
+                        Err(error) => {
+                            inner.finish_read_transaction(0, false);
+                            drop(inner);
+                            if self.read_wait.wake_one().is_some() {
+                                kernel_core::wait_kick::flush_wake_kicks();
+                            }
+                            return Err(PipeReadTransactionError::Commit(error));
+                        }
+                    }
+                }
+                if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
+                    return Ok(0);
+                }
+                if flags.nonblock && !inner.read_inflight {
+                    return Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock));
+                }
+                self.read_wait
+                    .try_prepare_to_wait_with_capacity(&mut capacity)
+            };
+            drop(capacity);
+
+            match arm {
+                PrepareToWaitCapacityOutcome::Prepared(true) => {
+                    self.read_wait.finish_wait();
+                    waited = true;
+                }
+                PrepareToWaitCapacityOutcome::RetryCapacity => continue,
+                PrepareToWaitCapacityOutcome::Prepared(false) => {
+                    if current_pid().is_none() {
+                        return Err(PipeReadTransactionError::Pipe(PipeError::NoCurrentProcess));
+                    }
+                    if self.read_wait.is_closed() {
+                        return Err(PipeReadTransactionError::Pipe(PipeError::Closed));
+                    }
+                    if let Some(pid) = current_pid() {
+                        if wait_should_abort(pid)
+                            || kernel_core::signal::has_deliverable_signal(pid)
+                        {
+                            if waited {
+                                self.pass_on_read_wake();
+                            }
+                            return Err(PipeReadTransactionError::Pipe(PipeError::Interrupted));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-atomic partial stream write for `splice(2)` / `tee(2)`:
+    /// writes `1..=min(src.len(), space)` bytes immediately whenever the pipe
+    /// has any free space, avoiding `PIPE_BUF` all-or-nothing stalls or false
+    /// `EAGAIN` when `0 < free_space < src.len() <= PIPE_BUF`.
+    pub fn write_partial(&self, src: &[u8], flags: PipeFlags) -> Result<usize, PipeError> {
+        if src.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(pid) = current_pid() {
+                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                    return Err(PipeError::Interrupted);
+                }
+            }
+            {
+                let mut inner = self.inner.lock();
+                if self.readers.load(Ordering::Acquire) == 0 {
+                    return Err(PipeError::BrokenPipe);
+                }
+                if inner.space() > 0 {
+                    let written = inner.write(src);
+                    self.readable_len.store(inner.len, Ordering::Release);
+                    drop(inner);
+                    self.notify_wait_key();
+                    if self.read_wait.wake_one_after_seqcst().is_some() {
+                        kernel_core::wait_kick::flush_wake_kicks();
+                    }
+                    return Ok(written);
+                }
+                if flags.nonblock {
+                    return Err(PipeError::WouldBlock);
+                }
+            }
+
+            let mut capacity = self
+                .write_wait
+                .prepare_current_wait_capacity()
+                .map_err(|_| PipeError::NoMemory)?;
+            let arm = {
+                let mut inner = self.inner.lock();
+                if self.readers.load(Ordering::Acquire) == 0 {
+                    return Err(PipeError::BrokenPipe);
+                }
+                if inner.space() > 0 {
+                    let written = inner.write(src);
+                    self.readable_len.store(inner.len, Ordering::Release);
+                    drop(inner);
+                    drop(capacity);
+                    self.notify_wait_key();
+                    if self.read_wait.wake_one_after_seqcst().is_some() {
+                        kernel_core::wait_kick::flush_wake_kicks();
+                    }
+                    return Ok(written);
+                }
+                if flags.nonblock {
+                    return Err(PipeError::WouldBlock);
+                }
+                self.write_wait
+                    .try_prepare_to_wait_with_capacity(&mut capacity)
+            };
+            drop(capacity);
+
+            match arm {
+                PrepareToWaitCapacityOutcome::Prepared(true) => self.write_wait.finish_wait(),
+                PrepareToWaitCapacityOutcome::RetryCapacity => continue,
+                PrepareToWaitCapacityOutcome::Prepared(false) => {
+                    if current_pid().is_none() {
+                        return Err(PipeError::NoCurrentProcess);
+                    }
+                    if self.write_wait.is_closed() {
+                        return Err(PipeError::Closed);
+                    }
+                    if let Some(pid) = current_pid() {
+                        if wait_should_abort(pid)
+                            || kernel_core::signal::has_deliverable_signal(pid)
+                        {
+                            return Err(PipeError::Interrupted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 向管道写入数据
     ///
     /// # Arguments
@@ -1886,6 +2137,38 @@ impl PipeHandle {
         self.pipe.write(src, flags)
     }
 
+    /// Non-atomic partial write with an optional per-call `SPLICE_F_NONBLOCK` override.
+    pub fn write_partial_with_nonblock(
+        &self,
+        src: &[u8],
+        force_nonblock: bool,
+    ) -> Result<usize, PipeError> {
+        if self.end_type != PipeEndType::Write {
+            return Err(PipeError::InvalidOperation);
+        }
+        let mut flags = self.io_flags();
+        flags.nonblock |= force_nonblock;
+        self.pipe.write_partial(src, flags)
+    }
+
+    /// Transactional partial-commit read with an optional per-call `SPLICE_F_NONBLOCK` override.
+    pub fn read_with_partial_commit_nonblock<E, F>(
+        &self,
+        dst: &mut [u8],
+        force_nonblock: bool,
+        consume: F,
+    ) -> Result<usize, PipeReadTransactionError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<usize, E>,
+    {
+        if self.end_type != PipeEndType::Read {
+            return Err(PipeReadTransactionError::Pipe(PipeError::InvalidOperation));
+        }
+        let mut flags = self.io_flags();
+        flags.nonblock |= force_nonblock;
+        self.pipe.read_with_partial_commit(dst, flags, consume)
+    }
+
     /// 设置非阻塞模式
     pub fn set_nonblock(&self, nonblock: bool) {
         if nonblock {
@@ -2081,6 +2364,36 @@ impl FileOps for PipeHandle {
     fn pipe_peek(&self, dst: &mut [u8], force_nonblock: bool) -> Result<usize, SyscallError> {
         self.peek_with_nonblock(dst, force_nonblock)
             .map_err(crate::pipe_error_to_syscall)
+    }
+
+    fn pipe_write_partial_opt_nonblock(
+        &self,
+        src: &[u8],
+        force_nonblock: bool,
+    ) -> Result<usize, SyscallError> {
+        self.write_partial_with_nonblock(src, force_nonblock)
+            .map_err(crate::pipe_error_to_syscall)
+    }
+
+    fn pipe_read_with_partial_commit_opt_nonblock(
+        &self,
+        buf: &mut [u8],
+        force_nonblock: bool,
+        consume: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        match self.read_with_partial_commit_nonblock(buf, force_nonblock, consume) {
+            Ok(n) => Ok(n),
+            Err(PipeReadTransactionError::Pipe(pe)) => Err(crate::pipe_error_to_syscall(pe)),
+            Err(PipeReadTransactionError::Commit(se)) => Err(se),
+        }
+    }
+
+    fn pipe_available_write_space(&self) -> usize {
+        if self.end_type == PipeEndType::Write {
+            self.pipe.available_write_space()
+        } else {
+            0
+        }
     }
 
     /// U.S2-SLICE-3: pipe fds are cap-BEARING — expose the CapId allocated at

@@ -610,14 +610,22 @@ fn epoll_pwait_common(
     let res = epoll_wait_core(pid, &ep, events, maxevents, timeout_ns);
 
     if let Some(old) = old_mask {
-        let mut p = proc_arc.lock();
-        if matches!(res, Err(SyscallError::EINTR))
-            && crate::signal::has_deliverable_signal_locked(&p)
-        {
-            p.poll_restore_blocked = Some(old);
-            crate::process::bump_syscall_slow_event_seq();
-        } else {
-            p.blocked = old;
+        let retarget = {
+            let mut p = proc_arc.lock();
+            if matches!(res, Err(SyscallError::EINTR))
+                && crate::signal::has_deliverable_signal_locked(&p)
+            {
+                p.poll_restore_blocked = Some(old);
+                crate::process::bump_syscall_slow_event_seq();
+                None
+            } else {
+                p.blocked = old;
+                (p.thread_group.members() > 1 && p.recalc_shared_signals(false))
+                    .then(|| Arc::clone(&p.thread_group))
+            }
+        };
+        if let Some(group) = retarget {
+            crate::process::retarget_shared_signals(pid, &group);
         }
     }
 
