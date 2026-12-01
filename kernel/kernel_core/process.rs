@@ -3698,6 +3698,7 @@ impl ThreadGroup {
     /// G7: queue a process-directed signal for the whole group.
     pub(crate) fn queue_shared(&self, bit: u64) {
         self.shared_pending.fetch_or(bit, Ordering::AcqRel);
+        bump_syscall_slow_event_seq();
     }
 
     /// G7: drop `mask` from the group set.
@@ -3732,6 +3733,7 @@ impl ThreadGroup {
             }
         }
         self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
+        bump_syscall_slow_event_seq();
         Ok(())
     }
 
@@ -3784,6 +3786,9 @@ impl ThreadGroup {
         let mut q = self.shared_rt_sigqueue.lock();
         src.drain_mask_into(mask, &mut q);
         self.shared_pending.fetch_or(mask, Ordering::AcqRel);
+        if mask != 0 {
+            bump_syscall_slow_event_seq();
+        }
     }
 
     /// Tasks of this group currently in PROCESS_TABLE.
@@ -3825,6 +3830,7 @@ impl ThreadGroup {
         self.live
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .expect("GAP-5 G8: live member count overflow");
+        bump_syscall_slow_event_seq();
     }
 
     /// Drop a member removed from PROCESS_TABLE; returns the remaining count.
@@ -3835,6 +3841,7 @@ impl ThreadGroup {
             previous >= 1,
             "GAP-5 G1: thread group member count underflow"
         );
+        bump_syscall_slow_event_seq();
         previous - 1
     }
 
@@ -10032,6 +10039,7 @@ pub fn publish_exec_handoff(
             return Err((handoff, HandoffRefusal::LeaderGone));
         }
         leader.exec_handoff = Some(handoff);
+        bump_syscall_slow_event_seq();
         // lint-fetch-add: allow (at most one pending handoff per group)
         EXEC_HANDOFFS_PENDING.fetch_add(1, Ordering::AcqRel);
         ready_for_exec_handoff_locked(&mut leader, now_tick)
@@ -10203,6 +10211,194 @@ pub(crate) fn syscall_safe_point_locked(proc: &mut Process, frame_bound: bool) -
     }
 }
 
+/// Monotonic global invalidation sequence for lock-free syscall entry/exit fast
+/// paths. Bumped (`SeqCst`) on every event that can make a running task need
+/// the slow syscall entry or return path (signal delivery/posting, `pending_kill`,
+/// `exec_handoff`, `exec_in_progress`, thread-group membership change, seccomp/
+/// pledge filter install, credentials mutation, `SignalTable` mutation, `rseq`
+/// registration, `poll_restore_blocked` stash, or process termination).
+///
+/// Unmodified during normal syscalls so its cache line stays Shared in every
+/// CPU's L1 cache (~1 ns read).
+#[repr(align(64))]
+struct SyscallSlowEventSeq(AtomicU64);
+
+static SYSCALL_SLOW_EVENT_SEQ: SyscallSlowEventSeq = SyscallSlowEventSeq(AtomicU64::new(1));
+
+/// Advance the global syscall slow-event epoch (`SeqCst`).
+#[inline]
+pub fn bump_syscall_slow_event_seq() {
+    // Monotonic invalidation sequence for lock-free syscall fast paths, never an identity. lint-fetch-add: allow
+    SYSCALL_SLOW_EVENT_SEQ.0.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Read the current global syscall slow-event epoch (`SeqCst`).
+#[inline]
+pub fn syscall_slow_event_seq() -> u64 {
+    SYSCALL_SLOW_EVENT_SEQ.0.load(Ordering::SeqCst)
+}
+
+/// Explicit allowlist of hot syscalls that CANNOT self-mutate `rseq_addr`,
+/// `poll_restore_blocked`, `blocked` signal mask, `sigactions`, `exec_handoff`,
+/// `exec_in_progress`, or `thread_group` membership. Any asynchronous or
+/// synchronous signal (e.g. `SIGPIPE` on broken pipe/socket) still bumps
+/// `SYSCALL_SLOW_EVENT_SEQ`, automatically forcing the slow return tail.
+#[inline]
+pub fn syscall_clean_tail_eligible(syscall_num: u64) -> bool {
+    matches!(
+        syscall_num,
+        0 | 1       // read, write
+        | 2 | 3     // open, close
+        | 4 | 5 | 6 // stat, fstat, lstat
+        | 7 | 8     // poll, lseek
+        | 9 | 10 | 11 | 12 // mmap, mprotect, munmap, brk
+        | 17 | 18   // pread64, pwrite64
+        | 19 | 20   // readv, writev
+        | 21 | 22 | 23 // access, pipe, select
+        | 25 | 28   // mremap, madvise
+        | 32 | 33   // dup, dup2
+        | 39        // getpid
+        | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 // sockets
+        | 72        // fcntl
+        | 96        // gettimeofday
+        | 102 | 104 | 107 | 108 | 110 | 111 | 121 | 124 // uid/gid/ppid/pgrp/pgid/sid
+        | 186       // gettid
+        | 202       // futex
+        | 213 | 232 | 233 // epoll_create, epoll_wait, epoll_ctl
+        | 228 | 229 // clock_gettime, clock_getres
+        | 257 | 262 // openat, newfstatat
+        | 284 | 288 | 290 | 291 | 292 | 293 // eventfd, accept4, eventfd2, epoll_create1, dup3, pipe2
+        | 318 // getrandom
+    )
+}
+
+/// 64-byte cache-line-aligned per-CPU seqlock cache for clean single-threaded
+/// tasks (no seccomp/pledge filters, no custom signal handlers, no pending
+/// signals/kill/rseq/exec_handoff/poll_restore_blocked).
+///
+/// Writers run ONLY on the owning CPU under `interrupts::without_interrupts`
+/// (on a cache miss), so two writers can never race. Readers perform a lock-free
+/// seqlock snapshot with zero `cli`, zero `lock` RMWs, and zero writes, and
+/// validate both `pid == cached_pid` and `event_seq == SYSCALL_SLOW_EVENT_SEQ`.
+#[repr(align(64))]
+struct SyscallEntryCacheSlot {
+    seq: AtomicU64,
+    event_seq: AtomicU64,
+    pid: AtomicU64,
+    tgid: AtomicU64,
+    ns_tgid: AtomicU64,
+    ns_tid: AtomicU64,
+    uid_gid: AtomicU64,
+    euid_egid: AtomicU64,
+}
+
+const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 64);
+
+impl SyscallEntryCacheSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            event_seq: AtomicU64::new(0),
+            pid: AtomicU64::new(u64::MAX),
+            tgid: AtomicU64::new(0),
+            ns_tgid: AtomicU64::new(0),
+            ns_tid: AtomicU64::new(0),
+            uid_gid: AtomicU64::new(0),
+            euid_egid: AtomicU64::new(0),
+        }
+    }
+}
+
+static SYSCALL_ENTRY_CACHE: [SyscallEntryCacheSlot; cpu_local::MAX_CPUS] =
+    [const { SyscallEntryCacheSlot::new() }; cpu_local::MAX_CPUS];
+
+#[cfg(target_os = "none")]
+#[inline]
+fn try_read_syscall_entry_cache(pid: ProcessId, syscall_num: u64) -> Option<SyscallEntryState> {
+    let cpu = cpu_local::current_cpu_id();
+    let slot = SYSCALL_ENTRY_CACHE.get(cpu)?;
+    let current_event_seq = syscall_slow_event_seq();
+    let s1 = slot.seq.load(Ordering::Acquire);
+    if (s1 & 1) != 0 {
+        return None;
+    }
+    let cached_event_seq = slot.event_seq.load(Ordering::Relaxed);
+    let cached_pid = slot.pid.load(Ordering::Relaxed);
+    if cached_event_seq != current_event_seq || cached_pid != pid as u64 {
+        return None;
+    }
+    let cached_tgid = slot.tgid.load(Ordering::Relaxed);
+    let cached_ns_tgid = slot.ns_tgid.load(Ordering::Relaxed);
+    let cached_ns_tid = slot.ns_tid.load(Ordering::Relaxed);
+    let uid_gid = slot.uid_gid.load(Ordering::Relaxed);
+    let euid_egid = slot.euid_egid.load(Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::Acquire);
+    if slot.seq.load(Ordering::Relaxed) != s1 {
+        return None;
+    }
+    let fast_ns_id = if syscall_num == 39 {
+        if cached_ns_tgid == 0 {
+            return None;
+        }
+        Some(Ok(cached_ns_tgid as usize))
+    } else if syscall_num == 186 {
+        if cached_ns_tid == 0 {
+            return None;
+        }
+        Some(Ok(cached_ns_tid as usize))
+    } else {
+        None
+    };
+    Some(SyscallEntryState::Ready {
+        proc_arc: None,
+        exec_handoff: false,
+        verdict: SeccompVerdict::allow(),
+        tgid: cached_tgid as ProcessId,
+        creds: Some(CredentialIds {
+            uid: uid_gid as u32,
+            gid: (uid_gid >> 32) as u32,
+            euid: euid_egid as u32,
+            egid: (euid_egid >> 32) as u32,
+        }),
+        fast_ns_id,
+        fast_clean_tail: syscall_clean_tail_eligible(syscall_num),
+        entry_event_seq: current_event_seq,
+    })
+}
+
+#[cfg(target_os = "none")]
+#[inline]
+fn populate_syscall_entry_cache(
+    event_seq: u64,
+    pid: ProcessId,
+    tgid: ProcessId,
+    ns_tgid: usize,
+    ns_tid: usize,
+    creds: CredentialIds,
+) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu = cpu_local::current_cpu_id();
+        if let Some(slot) = SYSCALL_ENTRY_CACHE.get(cpu) {
+            let s = slot.seq.load(Ordering::Relaxed);
+            slot.seq.store(s.wrapping_add(1), Ordering::Release);
+            slot.event_seq.store(event_seq, Ordering::Relaxed);
+            slot.pid.store(pid as u64, Ordering::Relaxed);
+            slot.tgid.store(tgid as u64, Ordering::Relaxed);
+            slot.ns_tgid.store(ns_tgid as u64, Ordering::Relaxed);
+            slot.ns_tid.store(ns_tid as u64, Ordering::Relaxed);
+            slot.uid_gid.store(
+                (creds.uid as u64) | ((creds.gid as u64) << 32),
+                Ordering::Relaxed,
+            );
+            slot.euid_egid.store(
+                (creds.euid as u64) | ((creds.egid as u64) << 32),
+                Ordering::Relaxed,
+            );
+            slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        }
+    });
+}
+
 /// Issue #109 §4.1: Consolidated syscall-entry snapshot captured under one
 /// `PROCESS_TABLE` + `PCB` lock instead of 4 separate lock acquisitions
 /// (`syscall_entry_safe_point` + `evaluate_seccomp` + `current_credentials` +
@@ -10224,11 +10420,14 @@ pub enum SyscallEntryState {
         /// Pre-resolved namespace ID for `sys_getpid` (39) or `sys_gettid` (186):
         /// `Some(Ok(id))` or `Some(Err(()))` (EFAULT on missing ns translation).
         fast_ns_id: Option<Result<usize, ()>>,
-        /// True for single-threaded pure read-only `getpid`/`gettid` syscalls
-        /// when entry already verified no pending kill, no exec handoff, no
-        /// deliverable signal, no rseq, and no deferred poll sigmask restore —
-        /// allowing `finish_syscall_tail` to skip the redundant second PCB lock.
+        /// True for clean single-threaded allowlisted syscalls when entry
+        /// verified no pending kill, no exec handoff, no deliverable signal,
+        /// no rseq, and no deferred poll sigmask restore — allowing
+        /// `finish_syscall_tail` to skip the second PCB lock whenever
+        /// `SYSCALL_SLOW_EVENT_SEQ` remains equal to `entry_event_seq`.
         fast_clean_tail: bool,
+        /// Global `SYSCALL_SLOW_EVENT_SEQ` snapshot paired with `fast_clean_tail`.
+        entry_event_seq: u64,
     },
 }
 
@@ -10245,6 +10444,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 creds,
                 fast_ns_id,
                 fast_clean_tail,
+                entry_event_seq,
             } => f
                 .debug_struct("Ready")
                 .field("exec_handoff", exec_handoff)
@@ -10253,6 +10453,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 .field("creds", creds)
                 .field("fast_ns_id", fast_ns_id)
                 .field("fast_clean_tail", fast_clean_tail)
+                .field("entry_event_seq", entry_event_seq)
                 .finish(),
         }
     }
@@ -10261,7 +10462,9 @@ impl core::fmt::Debug for SyscallEntryState {
 /// Consolidated syscall-entry path: consumes any posted fatal exit, snapshots
 /// the syscall-frame binding when needed, runs the atomic-gated seccomp/pledge
 /// evaluation, snapshots `(tgid, credentials)` for LSM, and resolves read-only
-/// `getpid`/`gettid` namespace IDs — all under a single `get_process` + `PCB` lock.
+/// `getpid`/`gettid` namespace IDs — using the lock-free per-CPU seqlock cache
+/// for clean single-threaded tasks and borrowing under one `PROCESS_TABLE` +
+/// `PCB` lock on cache miss.
 pub fn syscall_entry_prepare(
     pid: ProcessId,
     syscall_num: u64,
@@ -10269,130 +10472,132 @@ pub fn syscall_entry_prepare(
     binding: Option<(u64, u64)>,
     want_snapshot: bool,
 ) -> SyscallEntryState {
-    let is_fast_id_syscall = matches!(syscall_num, 39 | 186);
-    if is_fast_id_syscall {
-        // Borrow `&ProcessArc` directly under `PROCESS_TABLE.read()` without
-        // atomic `Arc::clone` / `Arc::drop` for the common single-threaded clean
-        // `getpid`/`gettid` fast path. Lock order: `PROCESS_TABLE` -> `Process`.
-        let table = PROCESS_TABLE.read();
-        let Some(Some(proc_ref)) = table.get(pid) else {
-            return SyscallEntryState::MissingProcess;
-        };
-        let mut proc = proc_ref.lock();
-        let decision = syscall_safe_point_locked(&mut proc, binding.is_some());
-        if let SyscallSafePoint::Exit(exit_code) = decision {
-            return SyscallEntryState::Exit(exit_code);
+    #[cfg(target_os = "none")]
+    if !want_snapshot && !matches!(syscall_num, 15 | 59 | 517) {
+        if let Some(hit) = try_read_syscall_entry_cache(pid, syscall_num) {
+            return hit;
         }
-        let multi_member = proc.thread_group.members() > 1;
-        if want_snapshot || proc.exec_handoff.is_some() || multi_member {
-            let (frame_ptr, owner) = binding.unwrap_or((0, 0));
-            proc.saved_frame_ptr = frame_ptr;
-            proc.saved_frame_owner = owner;
+    }
+
+    // Borrow `&ProcessArc` directly under `PROCESS_TABLE.read()` without atomic
+    // `Arc::clone` / `Arc::drop` when the entry/exit clean fast path applies.
+    // Lock order: `PROCESS_TABLE` -> `Process`.
+    let table = PROCESS_TABLE.read();
+    let Some(Some(proc_ref)) = table.get(pid) else {
+        return SyscallEntryState::MissingProcess;
+    };
+    let mut proc = proc_ref.lock();
+    // Snapshot `SYSCALL_SLOW_EVENT_SEQ` under `proc.lock()` BEFORE inspecting
+    // any task state so any concurrent writer (signal, kill, exec_handoff,
+    // credentials, seccomp) that races after we release `proc.lock()` is
+    // guaranteed to advance `SYSCALL_SLOW_EVENT_SEQ` strictly after `entry_seq`.
+    let entry_event_seq = syscall_slow_event_seq();
+    let decision = syscall_safe_point_locked(&mut proc, binding.is_some());
+    if let SyscallSafePoint::Exit(exit_code) = decision {
+        return SyscallEntryState::Exit(exit_code);
+    }
+    let multi_member = proc.thread_group.members() > 1;
+    let has_custom_handler = proc.sigactions.has_custom_handler();
+    if want_snapshot
+        || matches!(syscall_num, 15 | 59 | 517)
+        || proc.in_signal_handler
+        || proc.exec_handoff.is_some()
+        || multi_member
+        || has_custom_handler
+    {
+        let (frame_ptr, owner) = binding.unwrap_or((0, 0));
+        proc.saved_frame_ptr = frame_ptr;
+        proc.saved_frame_owner = owner;
+    }
+    let exec_handoff = matches!(decision, SyscallSafePoint::ExecHandoff);
+    let verdict = if exec_handoff {
+        SeccompVerdict::allow()
+    } else {
+        evaluate_seccomp_locked(&proc, syscall_num, args)
+    };
+    let tgid = proc.tgid;
+    let creds = proc.credentials.try_read().map(|c| CredentialIds {
+        uid: c.uid,
+        gid: c.gid,
+        euid: c.euid,
+        egid: c.egid,
+    });
+    let ns_tid_opt = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain);
+    let ns_tgid_opt = if proc.tgid != proc.pid {
+        (proc.ns_tgid != 0).then_some(proc.ns_tgid)
+    } else {
+        ns_tid_opt
+    };
+    let fast_ns_id = if syscall_num == 39 {
+        Some(ns_tgid_opt.ok_or(()))
+    } else if syscall_num == 186 {
+        Some(ns_tid_opt.ok_or(()))
+    } else {
+        None
+    };
+
+    let no_pending_signals =
+        proc.pending_signals.bits() == 0 && proc.thread_group.shared_pending() == 0;
+    let entry_clean = !multi_member
+        && !exec_handoff
+        && !proc.exec_in_progress
+        && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        && proc.rseq_addr == 0
+        && proc.poll_restore_blocked.is_none()
+        && !proc.pending_kill.load(Ordering::SeqCst)
+        && (no_pending_signals || !crate::signal::has_deliverable_signal_locked(&proc));
+
+    #[cfg(target_os = "none")]
+    let cache_payload = if entry_clean
+        && no_pending_signals
+        && !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
+        && !has_custom_handler
+        && !proc.in_signal_handler
+    {
+        match (creds, ns_tgid_opt, ns_tid_opt) {
+            (Some(c), Some(ntgid), Some(ntid)) if ntgid != 0 && ntid != 0 => Some((c, ntgid, ntid)),
+            _ => None,
         }
-        let exec_handoff = matches!(decision, SyscallSafePoint::ExecHandoff);
-        let verdict = if exec_handoff {
-            SeccompVerdict::allow()
-        } else {
-            evaluate_seccomp_locked(&proc, syscall_num, args)
-        };
-        let tgid = proc.tgid;
-        let creds = proc.credentials.try_read().map(|c| CredentialIds {
-            uid: c.uid,
-            gid: c.gid,
-            euid: c.euid,
-            egid: c.egid,
-        });
-        let fast_ns_id = if syscall_num == 39 {
-            if proc.tgid != proc.pid {
-                if proc.ns_tgid == 0 {
-                    Some(Err(()))
-                } else {
-                    Some(Ok(proc.ns_tgid))
-                }
-            } else {
-                Some(crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).ok_or(()))
-            }
-        } else {
-            Some(crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).ok_or(()))
-        };
-        let fast_clean_tail = !multi_member
-            && !exec_handoff
-            && !proc.exec_in_progress
-            && proc.rseq_addr == 0
-            && proc.poll_restore_blocked.is_none()
-            && !proc.pending_kill.load(Ordering::Acquire)
-            && !crate::signal::has_deliverable_signal_locked(&proc);
-        if fast_clean_tail {
-            return SyscallEntryState::Ready {
-                proc_arc: None,
-                exec_handoff: false,
-                verdict,
-                tgid,
-                creds,
-                fast_ns_id,
-                fast_clean_tail: true,
-            };
-        }
-        let retarget = (multi_member && proc.recalc_shared_signals(false))
-            .then(|| Arc::clone(&proc.thread_group));
-        let proc_arc = Arc::clone(proc_ref);
+    } else {
+        None
+    };
+
+    let fast_clean_tail = entry_clean && syscall_clean_tail_eligible(syscall_num);
+    if fast_clean_tail {
         drop(proc);
         drop(table);
-        if let Some(group) = retarget {
-            retarget_shared_signals(pid, &group);
+        #[cfg(target_os = "none")]
+        if let Some((c, ntgid, ntid)) = cache_payload {
+            populate_syscall_entry_cache(entry_event_seq, pid, tgid, ntgid, ntid, c);
         }
         return SyscallEntryState::Ready {
-            proc_arc: Some(proc_arc),
-            exec_handoff,
+            proc_arc: None,
+            exec_handoff: false,
             verdict,
             tgid,
             creds,
             fast_ns_id,
-            fast_clean_tail: false,
+            fast_clean_tail: true,
+            entry_event_seq,
         };
     }
 
-    let Some(proc_arc) = get_process(pid) else {
-        return SyscallEntryState::MissingProcess;
-    };
-    let (state, retarget) = {
-        let mut proc = proc_arc.lock();
-        let decision = syscall_safe_point_locked(&mut proc, binding.is_some());
-        if let SyscallSafePoint::Exit(exit_code) = decision {
-            return SyscallEntryState::Exit(exit_code);
-        }
-        let multi_member = proc.thread_group.members() > 1;
-        if want_snapshot || proc.exec_handoff.is_some() || multi_member {
-            let (frame_ptr, owner) = binding.unwrap_or((0, 0));
-            proc.saved_frame_ptr = frame_ptr;
-            proc.saved_frame_owner = owner;
-        }
-        // GAP-5 G7 (review D3): a handler entered from an interrupt raised the
-        // mask without a recalculation (that path cannot take PROCESS_TABLE). Hand
-        // group signals it can no longer take to another member before this call
-        // can block.
-        let retarget = (multi_member && proc.recalc_shared_signals(false))
-            .then(|| Arc::clone(&proc.thread_group));
-
-        let exec_handoff = matches!(decision, SyscallSafePoint::ExecHandoff);
-        let verdict = if exec_handoff {
-            SeccompVerdict::allow()
-        } else {
-            evaluate_seccomp_locked(&proc, syscall_num, args)
-        };
-        let tgid = proc.tgid;
-        let creds = proc.credentials.try_read().map(|c| CredentialIds {
-            uid: c.uid,
-            gid: c.gid,
-            euid: c.euid,
-            egid: c.egid,
-        });
-        ((exec_handoff, verdict, tgid, creds, None), retarget)
-    };
+    // GAP-5 G7 (review D3): a handler entered from an interrupt raised the
+    // mask without a recalculation (that path cannot take PROCESS_TABLE). Hand
+    // group signals it can no longer take to another member before this call
+    // can block.
+    let retarget =
+        (multi_member && proc.recalc_shared_signals(false)).then(|| Arc::clone(&proc.thread_group));
+    let proc_arc = Arc::clone(proc_ref);
+    drop(proc);
+    drop(table);
     if let Some(group) = retarget {
         retarget_shared_signals(pid, &group);
     }
-    let (exec_handoff, verdict, tgid, creds, fast_ns_id) = state;
+    #[cfg(target_os = "none")]
+    if let Some((c, ntgid, ntid)) = cache_payload {
+        populate_syscall_entry_cache(entry_event_seq, pid, tgid, ntgid, ntid, c);
+    }
     SyscallEntryState::Ready {
         proc_arc: Some(proc_arc),
         exec_handoff,
@@ -10401,6 +10606,7 @@ pub fn syscall_entry_prepare(
         creds,
         fast_ns_id,
         fast_clean_tail: false,
+        entry_event_seq,
     }
 }
 
@@ -10575,6 +10781,7 @@ pub(crate) fn request_process_exit_locked(
     // guard, so it cannot observe the post-publication normalization half-done.
     proc.pending_exit_code.store(exit_code, Ordering::Relaxed);
     proc.pending_kill.store(true, Ordering::Release);
+    bump_syscall_slow_event_seq();
 
     let transitioned = needs_ready || (proc.state == ProcessState::Ready && was_stopped);
     if transitioned {
@@ -11107,6 +11314,7 @@ impl SharedCredentials {
     fn publish_mutation(&self) {
         // lint-fetch-add: allow - generation counter, wrapping is safe
         self.generation.fetch_add(1, Ordering::Release);
+        bump_syscall_slow_event_seq();
     }
 
     /// Add one reader unit unless a writer has claimed admission.
@@ -11259,6 +11467,7 @@ impl SharedCredentials {
         self.authorization_state.store(0, Ordering::Release);
         *self.credentials.write() = Credentials::with_ids(65534, 65534, 65534, 65534);
         self.generation.store(0, Ordering::Release);
+        bump_syscall_slow_event_seq();
     }
 }
 
@@ -12594,6 +12803,7 @@ impl Process {
             ANY_SECCOMP_OR_PLEDGE_ACTIVE.store(true, Ordering::Release);
         }
         self.has_seccomp_or_pledge.store(active, Ordering::Release);
+        bump_syscall_slow_event_seq();
     }
 }
 
@@ -14542,6 +14752,9 @@ fn defer_irq_terminate(pid: ProcessId, exit_code: i32) -> bool {
             DEFERRED_IRQ_KILL_CODES[i].store(exit_code, Ordering::Relaxed);
             DEFERRED_IRQ_KILL_PIDS[i].store(pid as u64, Ordering::Release);
             DEFERRED_IRQ_KILL_PENDING.store(true, Ordering::Release);
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_IRQ_TERMINATES,
+            );
             return true;
         }
     }
@@ -14991,6 +15204,9 @@ pub fn drain_deferred_irq_terminates() {
     }
     if still_running {
         DEFERRED_IRQ_KILL_PENDING.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_IRQ_TERMINATES,
+        );
     }
 }
 
@@ -15149,6 +15365,7 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
 /// main-path LSM rollback) use `cleanup_unscheduled_process()` instead, which avoids
 /// cross-subsystem detach on never-joined cgroup/cpuset/IPC subsystems.
 pub fn terminate_process(pid: ProcessId, exit_code: i32) {
+    bump_syscall_slow_event_seq();
     let mut teardown_completed = false;
     if let Some(process) = get_process(pid) {
         let children_to_reparent: AdmittedVec<ProcessId>;
@@ -16281,6 +16498,9 @@ fn mark_thread_autoreap(pid: ProcessId) {
     };
     word.fetch_or(1u64 << (pid % 64), Ordering::AcqRel);
     THREAD_AUTOREAP_PENDING.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(
+        crate::scheduler_hook::DEFERRED_BIT_THREAD_AUTOREAP,
+    );
 }
 
 /// Whether `pid` is an exited non-leader thread waiting for
@@ -16382,6 +16602,9 @@ pub fn drain_thread_autoreap() {
     }
     if deferred {
         THREAD_AUTOREAP_PENDING.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_THREAD_AUTOREAP,
+        );
     }
 }
 

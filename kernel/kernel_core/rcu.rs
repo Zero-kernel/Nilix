@@ -1027,6 +1027,8 @@ fn call_rcu_class(
     OLDEST_QUEUED_EPOCH.store(callbacks.oldest_queued_epoch(), Ordering::Release);
     CALLBACK_COUNT.fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (bounded statistics counter)
     permit.armed = false;
+    drop(callbacks);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_RCU_OR_KSTACK);
 }
 
 /// Poll for and run any callbacks whose grace period has completed.
@@ -1074,7 +1076,16 @@ pub fn poll() -> usize {
         return 0;
     }
     let budget = callback_drain_budget();
-    drain_callbacks(completed_epoch, budget)
+    let drained = drain_callbacks(completed_epoch, budget);
+    if (CALLBACK_COUNT.load(Ordering::Acquire) > 0
+        && COMPLETED_EPOCH.load(Ordering::Acquire) >= OLDEST_QUEUED_EPOCH.load(Ordering::Acquire))
+        || crate::kstack_flush::needs_epilogue()
+    {
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_RCU_OR_KSTACK,
+        );
+    }
+    drained
 }
 
 /// Get the current global RCU epoch (for debugging).

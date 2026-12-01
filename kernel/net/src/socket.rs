@@ -3900,6 +3900,13 @@ impl SocketTable {
         self.port_uncharge_drain_finish(enqueued);
     }
 
+    /// Lock-free fast check whether any deferred per-cgroup port uncharge is queued.
+    #[inline]
+    pub fn has_pending_port_uncharges(&self) -> bool {
+        self.port_uncharge_seq.load(Ordering::Acquire)
+            != self.port_uncharge_drained.load(Ordering::Acquire)
+    }
+
     /// The sequence of stored events, if any was stored since the last
     /// drain's read. It must be read before the tiers are emptied: an event
     /// stored while the drain runs then leaves the two sequences unequal, and

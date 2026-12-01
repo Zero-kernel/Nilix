@@ -586,6 +586,7 @@ pub(super) fn sys_epoll_pwait(
             && crate::signal::has_deliverable_signal_locked(&p)
         {
             p.poll_restore_blocked = Some(old);
+            crate::process::bump_syscall_slow_event_seq();
         } else {
             p.blocked = old;
         }

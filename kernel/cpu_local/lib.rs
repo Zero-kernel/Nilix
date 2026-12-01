@@ -179,6 +179,15 @@ pub fn set_x2apic_active(active: bool) {
 /// Marker for "no FPU owner" in per-CPU lazy FPU tracking
 pub const NO_FPU_OWNER: usize = usize::MAX;
 
+/// Coalesced per-CPU pending reschedule/housekeeping flags stored on the same
+/// cache line as `PerCpuData::need_resched` so syscall return skips the indirect
+/// scheduler callback with a single cache-line read when clean.
+pub const SCHED_FLAG_IRQ_RESCHED: u8 = 1 << 0;
+pub const SCHED_FLAG_AFFINITY_MIGRATE: u8 = 1 << 1;
+pub const SCHED_FLAG_TICK_DEBT: u8 = 1 << 2;
+pub const SCHED_FLAG_PENDING_PREV: u8 = 1 << 3;
+pub const SCHED_FLAG_WAKE_KICK: u8 = 1 << 4;
+
 /// LAPIC ID to CPU index mapping table.
 ///
 /// Index = CPU logical index, Value = hardware LAPIC ID.
@@ -833,8 +842,11 @@ pub struct PerCpuData {
     pub fpu_owner: AtomicUsize,
     /// Set by scheduler/interrupts to trigger a reschedule
     pub need_resched: AtomicBool,
+    /// Coalesced per-CPU pending reschedule/housekeeping flags (same cache line
+    /// as `need_resched`) so syscall return skips `RESCHED_CB` when zero.
+    pub sched_pending_flags: AtomicU8,
     /// Padding for alignment
-    _pad: [u8; 3],
+    _pad: [u8; 2],
     /// Currently running task (raw pointer to avoid scheduler dependency)
     pub current_task: AtomicPtr<()>,
     /// Top of the privilege 0 kernel stack
@@ -880,7 +892,8 @@ impl PerCpuData {
             soft_progress_active: AtomicBool::new(false),
             fpu_owner: AtomicUsize::new(NO_FPU_OWNER),
             need_resched: AtomicBool::new(false),
-            _pad: [0; 3],
+            sched_pending_flags: AtomicU8::new(0),
+            _pad: [0; 2],
             current_task: AtomicPtr::new(null_mut()),
             kernel_stack_top: AtomicUsize::new(0),
             irq_stack_top: AtomicUsize::new(0),
@@ -1000,6 +1013,18 @@ impl PerCpuData {
     #[inline]
     pub fn clear_need_resched(&self) -> bool {
         self.need_resched.swap(false, Ordering::AcqRel)
+    }
+
+    /// Mark one coalesced per-CPU pending reschedule/housekeeping bit.
+    #[inline]
+    pub fn set_sched_pending_flag(&self, bit: u8) {
+        self.sched_pending_flags.fetch_or(bit, Ordering::SeqCst);
+    }
+
+    /// Clear one coalesced per-CPU pending reschedule/housekeeping bit.
+    #[inline]
+    pub fn clear_sched_pending_flag(&self, bit: u8) {
+        self.sched_pending_flags.fetch_and(!bit, Ordering::SeqCst);
     }
 
     /// Get the current task pointer.
@@ -1491,6 +1516,22 @@ pub fn lapic_id_for_cpu(cpu_id: usize) -> Option<u32> {
 /// This is the primary per-CPU data structure used by the kernel.
 /// Access it via `current_cpu()` or `PER_CPU_DATA.with()`.
 pub static PER_CPU_DATA: CpuLocal<PerCpuData> = CpuLocal::new(PerCpuData::new);
+
+/// Set one coalesced per-CPU pending reschedule/housekeeping bit on `cpu_id`.
+#[inline]
+pub fn set_cpu_sched_pending_flag(cpu_id: usize, bit: u8) {
+    if let Some(cpu) = PER_CPU_DATA.get_cpu(cpu_id) {
+        cpu.set_sched_pending_flag(bit);
+    }
+}
+
+/// Clear one coalesced per-CPU pending reschedule/housekeeping bit on `cpu_id`.
+#[inline]
+pub fn clear_cpu_sched_pending_flag(cpu_id: usize, bit: u8) {
+    if let Some(cpu) = PER_CPU_DATA.get_cpu(cpu_id) {
+        cpu.clear_sched_pending_flag(bit);
+    }
+}
 
 /// Access the current CPU's `PerCpuData`.
 ///

@@ -646,6 +646,7 @@ impl PendingSignals {
     #[inline]
     pub fn set(&mut self, signal: Signal) {
         self.bits |= signal.bit();
+        crate::process::bump_syscall_slow_event_seq();
     }
 
     /// Clear a pending signal
@@ -693,6 +694,9 @@ impl PendingSignals {
     #[inline]
     pub(crate) fn replace_bits(&mut self, bits: u64) {
         self.bits = bits;
+        if bits != 0 {
+            crate::process::bump_syscall_slow_event_seq();
+        }
     }
 }
 
@@ -812,6 +816,11 @@ pub struct SignalTable {
     /// short-circuit untouched default tables without relying on `generation`
     /// never wrapping around.
     mutated: core::sync::atomic::AtomicBool,
+    /// True iff at least one entry currently holds a custom user handler
+    /// (`SigAction::is_handler()`), allowing single-threaded tasks with only
+    /// `SIG_DFL`/`SIG_IGN` to skip syscall-frame snapshotting even after
+    /// another process sets the global `ANY_HANDLER_INSTALLED` latch.
+    has_custom_handler: core::sync::atomic::AtomicBool,
 }
 
 impl SignalTable {
@@ -820,6 +829,7 @@ impl SignalTable {
             actions: Mutex::new([SigAction::default_action(); NSIG]),
             generation: AtomicU64::new(0),
             mutated: core::sync::atomic::AtomicBool::new(false),
+            has_custom_handler: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -858,6 +868,13 @@ impl SignalTable {
     pub fn replace(&self, index: usize, action: SigAction) -> SigAction {
         let mut actions = self.lock();
         let old = core::mem::replace(&mut actions[index], action);
+        if action.is_handler() {
+            self.has_custom_handler.store(true, Ordering::Release);
+        } else if old.is_handler() {
+            let any = actions.iter().any(SigAction::is_handler);
+            self.has_custom_handler.store(any, Ordering::Release);
+        }
+        drop(actions);
         self.note_mutation();
         old
     }
@@ -871,6 +888,8 @@ impl SignalTable {
             return false;
         }
         actions[index] = SigAction::default_action();
+        let any = actions.iter().any(SigAction::is_handler);
+        self.has_custom_handler.store(any, Ordering::Release);
         drop(actions);
         self.note_mutation();
         true
@@ -888,13 +907,17 @@ impl SignalTable {
             return;
         }
         let snapshot = *source.lock();
+        let any = snapshot.iter().any(SigAction::is_handler);
         *self.lock() = snapshot;
+        self.has_custom_handler.store(any, Ordering::Release);
         self.note_mutation();
     }
 
     /// Overwrite this table with a previously captured snapshot.
     pub fn store_all(&self, snapshot: &[SigAction; NSIG]) {
+        let any = snapshot.iter().any(SigAction::is_handler);
         *self.lock() = *snapshot;
+        self.has_custom_handler.store(any, Ordering::Release);
         self.note_mutation();
     }
 
@@ -906,8 +929,22 @@ impl SignalTable {
             return;
         }
         *self.lock() = [SigAction::default_action(); NSIG];
+        self.has_custom_handler.store(false, Ordering::Release);
         self.generation.store(0, Ordering::Release);
         self.mutated.store(false, Ordering::Release);
+    }
+
+    /// Return whether this task's signal table currently has any custom user handler.
+    #[inline]
+    pub fn has_custom_handler(&self) -> bool {
+        self.has_custom_handler.load(Ordering::Acquire)
+    }
+
+    /// Clear `has_custom_handler` after `reset_sigactions_for_exec` resets all
+    /// caught dispositions back to `SIG_DFL`.
+    #[inline]
+    pub fn clear_custom_handler(&self) {
+        self.has_custom_handler.store(false, Ordering::Release);
     }
 
     #[inline]
@@ -916,6 +953,7 @@ impl SignalTable {
         self.mutated.store(true, Ordering::Release);
         // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
         self.generation.fetch_add(1, Ordering::Release);
+        crate::process::bump_syscall_slow_event_seq();
     }
 
     #[inline]

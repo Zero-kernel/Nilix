@@ -217,6 +217,7 @@ impl<const CPUS: usize> WaitKicks<CPUS> {
         if self.halted[queue].0.load(Ordering::SeqCst) {
             self.pending[this].0.fetch_or(bit(queue), Ordering::SeqCst);
         }
+        cpu_local::set_cpu_sched_pending_flag(this, cpu_local::SCHED_FLAG_WAKE_KICK);
     }
 
     /// Publications for `cpu`'s queue so far.
@@ -352,6 +353,7 @@ impl<const CPUS: usize> WaitKicks<CPUS> {
         if this >= CPUS {
             return 0;
         }
+        cpu_local::clear_cpu_sched_pending_flag(this, cpu_local::SCHED_FLAG_WAKE_KICK);
         if self.published[this].0.load(Ordering::Relaxed) != 0 {
             self.published[this].0.swap(0, Ordering::AcqRel);
         }
@@ -367,8 +369,12 @@ impl<const CPUS: usize> WaitKicks<CPUS> {
         if this >= CPUS {
             return 0;
         }
+        cpu_local::clear_cpu_sched_pending_flag(this, cpu_local::SCHED_FLAG_WAKE_KICK);
         let mask = self.published[this].0.swap(0, Ordering::AcqRel);
-        self.pending[this].0.fetch_and(!mask, Ordering::AcqRel);
+        let prev_pending = self.pending[this].0.fetch_and(!mask, Ordering::AcqRel);
+        if (prev_pending & !mask) != 0 {
+            cpu_local::set_cpu_sched_pending_flag(this, cpu_local::SCHED_FLAG_WAKE_KICK);
+        }
         mask
     }
 

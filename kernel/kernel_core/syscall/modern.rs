@@ -298,6 +298,7 @@ pub(super) fn sys_rseq(rseq_ptr: u64, rseq_len: u32, flags: i32, sig: u32) -> Sy
     proc.rseq_sig = sig;
     proc.rseq_last_cpu = cur_cpu;
     ANY_RSEQ_REGISTERED.store(true, Ordering::Release);
+    crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 

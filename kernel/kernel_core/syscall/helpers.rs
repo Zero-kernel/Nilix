@@ -226,6 +226,7 @@ pub(super) fn stdin_finish_wait() -> bool {
 pub fn wake_stdin_waiters() {
     crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
     STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
 }
 
 /// R149-1 FIX: Drain deferred stdin wakeups in safe (non-IRQ) process context.
@@ -252,6 +253,9 @@ pub fn drain_deferred_stdin_wakes() {
     // using non-blocking try_lock semantics (re-arm flag if contended).
     if !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin) {
         STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
     }
 
     // R173: Use try_lock instead of blocking lock to avoid IRQ deadlock
@@ -260,6 +264,9 @@ pub fn drain_deferred_stdin_wakes() {
         None => {
             // Contended - re-set flag and defer to next reschedule
             STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+            );
             return;
         }
     };
@@ -285,6 +292,9 @@ pub fn drain_deferred_stdin_wakes() {
                 // PROCESS_TABLE contended - re-queue this PID and defer
                 waiters.push_front(pid);
                 STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+                crate::scheduler_hook::notify_deferred_work(
+                    crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+                );
                 return;
             }
         }

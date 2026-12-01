@@ -696,6 +696,7 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
         let mut p = proc_arc.lock();
         if crate::signal::has_deliverable_signal_locked(&p) {
             p.poll_restore_blocked = Some(old_mask);
+            crate::process::bump_syscall_slow_event_seq();
             None
         } else {
             p.blocked = old_mask & !crate::signal::uncatchable_mask();

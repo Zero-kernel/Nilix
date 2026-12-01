@@ -757,6 +757,7 @@ pub(super) fn sys_ppoll(
             // signal delivers under it at the dispatcher tail; stash the original
             // for maybe_deliver_signal / poll_restore_sigmask_tail to restore.
             p.poll_restore_blocked = Some(old);
+            crate::process::bump_syscall_slow_event_seq();
         } else {
             p.blocked = old;
         }
@@ -1065,6 +1066,7 @@ pub(super) fn sys_pselect6(
         if matches!(r, Err(SyscallError::EINTR)) && crate::signal::has_deliverable_signal_locked(&p)
         {
             p.poll_restore_blocked = Some(old);
+            crate::process::bump_syscall_slow_event_seq();
         } else {
             p.blocked = old;
         }

@@ -821,6 +821,9 @@ pub fn check_timerfd_tick_irq(now_mono: Option<u64>) {
         let now = now_mono.unwrap_or_else(crate::time::monotonic_ns);
         if now >= next_exp {
             TIMERFD_DEFERRED.store(true, Ordering::Release);
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_TIMERFDS,
+            );
             crate::request_resched_from_irq();
         }
     }
