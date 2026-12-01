@@ -384,6 +384,17 @@ pub fn run_fileops_cap_id_self_test() {
     assert_eq!(sgdet.cap_id(), None);
     sgdet.set_cap_id(sg_cid);
     assert_eq!(sgdet.cap_id(), Some(sg_cid));
+
+    let pf_cid = cap::CapId::from_parts(13, 48);
+    let pffile = PidFdFile::new(pf_cid, u64::MAX, 1);
+    let pfdesc: &dyn FileOps = &pffile;
+    assert_eq!(pfdesc.cap_id(), Some(pf_cid));
+    let pfdet = pfdesc
+        .try_clone_detached_for_transfer()
+        .expect("self-test pidfd detached clone");
+    assert_eq!(pfdet.cap_id(), None);
+    pfdet.set_cap_id(pf_cid);
+    assert_eq!(pfdet.cap_id(), Some(pf_cid));
     assert!(
         cloned.cap_id() == Some(cid),
         "U.S3-A2/A3: a dup/fork copy must reference the SAME CapId; the \
@@ -1440,6 +1451,10 @@ pub struct ExecReadResult {
 /// 参数: (path, max_bytes) -> `ExecReadResult` 或错误
 pub type VfsReadFileCallback = fn(&str, usize) -> Result<ExecReadResult, SyscallError>;
 
+/// Wave 3: VFS read-whole-file-for-execat callback (`dirfd`, `path`, `follow`, `empty_path`, `max_bytes`).
+pub type VfsReadFileAtCallback =
+    fn(i32, &str, bool, bool, usize) -> Result<ExecReadResult, SyscallError>;
+
 /// VFS lseek 回调类型
 ///
 /// 由 vfs 模块注册，处理文件 seek 操作
@@ -1806,6 +1821,7 @@ pub(super) static VFS_OPEN_WITH_RESOLVE_CALLBACK: spin::Once<VfsOpenWithResolveC
     spin::Once::new();
 pub(super) static VFS_STAT_CALLBACK: spin::Once<VfsStatCallback> = spin::Once::new();
 pub(super) static VFS_READ_FILE_CALLBACK: spin::Once<VfsReadFileCallback> = spin::Once::new();
+pub(super) static VFS_READ_FILE_AT_CALLBACK: spin::Once<VfsReadFileAtCallback> = spin::Once::new();
 pub(super) static VFS_CREATE_CALLBACK: spin::Once<VfsCreateCallback> = spin::Once::new();
 pub(super) static VFS_UNLINK_CALLBACK: spin::Once<VfsUnlinkCallback> = spin::Once::new();
 pub(super) static VFS_RENAME_CALLBACK: spin::Once<VfsRenameCallback> = spin::Once::new();
@@ -1825,6 +1841,10 @@ pub(super) fn get_vfs_stat_callback() -> Option<VfsStatCallback> {
 #[inline]
 pub(super) fn get_vfs_read_file_callback() -> Option<VfsReadFileCallback> {
     VFS_READ_FILE_CALLBACK.get().copied()
+}
+
+pub(super) fn get_vfs_read_file_at_callback() -> Option<VfsReadFileAtCallback> {
+    VFS_READ_FILE_AT_CALLBACK.get().copied()
 }
 
 #[inline]
@@ -1916,6 +1936,11 @@ pub fn register_vfs_stat_callback(cb: VfsStatCallback) {
 /// M0-4: 注册 VFS read-whole-file-for-exec 回调
 pub fn register_vfs_read_file_callback(cb: VfsReadFileCallback) {
     VFS_READ_FILE_CALLBACK.call_once(|| cb);
+}
+
+/// Wave 3: 注册 VFS read-whole-file-for-execat 回调 (`execveat(322)`)
+pub fn register_vfs_read_file_at_callback(cb: VfsReadFileAtCallback) {
+    VFS_READ_FILE_AT_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS lseek 回调

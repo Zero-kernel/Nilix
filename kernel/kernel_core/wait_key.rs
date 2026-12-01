@@ -59,6 +59,8 @@ pub enum WaitKey {
     TimerFd(u64),
     /// N4.3: `signalfd(2)` instance (keyed by `SignalFdInstance::id`).
     SignalFd(u64),
+    /// Wave 3: `pidfd_open(2)` process exit readiness (keyed by target global `tgid`).
+    PidFd(u64),
     /// BSD `flock(2)` inode contention wait key (keyed by hashed `(fs_id, ino)`).
     Flock(u64),
     /// Physical console / stdin input readiness.
@@ -80,6 +82,7 @@ impl WaitKey {
             Self::EventFd(id) => (8, id),
             Self::TimerFd(id) => (9, id),
             Self::SignalFd(id) => (10, id),
+            Self::PidFd(id) => (12, id),
             Self::Flock(id) => (11, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),

@@ -248,6 +248,7 @@ pub use syscall::{
     register_vfs_open_with_resolve_callback,
     register_vfs_pread_callback,
     register_vfs_pwrite_callback,
+    register_vfs_read_file_at_callback,
     register_vfs_read_file_callback,
     register_vfs_readdir_callback,
     register_vfs_rename_callback,

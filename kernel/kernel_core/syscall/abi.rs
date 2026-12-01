@@ -295,6 +295,7 @@ pub(super) const MSG_TRUNC: u32 = 0x20;
 pub(super) const MSG_DONTWAIT: u32 = 0x40;
 pub(super) const MSG_EOR: u32 = 0x80;
 pub(super) const MSG_NOSIGNAL: u32 = 0x4000;
+pub(super) const MSG_WAITFORONE: u32 = 0x1_0000;
 pub(super) const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 /// Control message types (`SOL_SOCKET` ancillary data, Linux x86_64 ABI)
@@ -378,6 +379,20 @@ const _: [(); 24] = [(); core::mem::offset_of!(MsgHdr, msg_iovlen)];
 const _: [(); 32] = [(); core::mem::offset_of!(MsgHdr, msg_control)];
 const _: [(); 40] = [(); core::mem::offset_of!(MsgHdr, msg_controllen)];
 const _: [(); 48] = [(); core::mem::offset_of!(MsgHdr, msg_flags)];
+
+/// struct mmsghdr (Linux x86_64 ABI compatible, 64 bytes, explicit padding)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MMsgHdr {
+    pub(super) msg_hdr: MsgHdr,
+    pub(super) msg_len: u32,
+    pub(super) _pad: u32,
+}
+
+const _: [(); 64] = [(); core::mem::size_of::<MMsgHdr>()];
+const _: [(); 8] = [(); core::mem::align_of::<MMsgHdr>()];
+const _: [(); 0] = [(); core::mem::offset_of!(MMsgHdr, msg_hdr)];
+const _: [(); 56] = [(); core::mem::offset_of!(MMsgHdr, msg_len)];
 
 /// struct sockaddr_in (Linux x86_64 ABI compatible)
 ///
@@ -1692,6 +1707,156 @@ impl Drop for SignalFdFile {
         if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
             if sfd.decrement_refcount() == 0 {
                 crate::event_fd::close_signalfd(self.signalfd_id);
+            }
+        }
+    }
+}
+
+/// Wave 3: File descriptor wrapper for `pidfd_open(2)` instances.
+pub struct PidFdFile {
+    cap_id: core::sync::atomic::AtomicU64,
+    pub pidfd_id: u64,
+    pub target_tgid: crate::process::ProcessId,
+}
+
+impl Clone for PidFdFile {
+    fn clone(&self) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(
+                self.cap_id.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            pidfd_id: self.pidfd_id,
+            target_tgid: self.target_tgid,
+        }
+    }
+}
+
+impl PidFdFile {
+    pub fn new(cap_id: cap::CapId, pidfd_id: u64, target_tgid: crate::process::ProcessId) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
+            pidfd_id,
+            target_tgid,
+        }
+    }
+
+    pub fn new_detached(pidfd_id: u64, target_tgid: crate::process::ProcessId) -> Self {
+        Self {
+            cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
+            pidfd_id,
+            target_tgid,
+        }
+    }
+
+    #[inline]
+    pub fn cap_id_val(&self) -> cap::CapId {
+        cap::CapId(self.cap_id.load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl crate::process::FileOps for PidFdFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let nb = crate::event_fd::get_pidfd(self.pidfd_id)
+            .map(|p| p.is_nonblock())
+            .unwrap_or(false);
+        Ok(crate::event_fd::nonblock_to_o_flags(nb))
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let pfd = crate::event_fd::get_pidfd(self.pidfd_id).ok_or(SyscallError::EBADF)?;
+        pfd.set_nonblock((flags & 0o4000) != 0);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(pfd) = crate::event_fd::get_pidfd(self.pidfd_id) {
+            pfd.increment_refcount();
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
+        if let Some(pfd) = crate::event_fd::get_pidfd(self.pidfd_id) {
+            pfd.increment_refcount();
+        }
+        Ok(prepared.finalize(PidFdFile::new_detached(self.pidfd_id, self.target_tgid)))
+    }
+
+    fn cap_id(&self) -> Option<cap::CapId> {
+        let raw = self.cap_id.load(core::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(cap::CapId(raw))
+    }
+
+    fn set_cap_id(&self, id: cap::CapId) {
+        let _ = self.cap_id.compare_exchange(
+            0,
+            id.raw(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "PidFdFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        crate::poll::PollArm::PidFd {
+            cap_id: self.cap_id_val(),
+            pidfd_id: self.pidfd_id,
+            target_tgid: self.target_tgid,
+        }
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.pidfd_id,
+            nlink: 1,
+            mode: 0o0600,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
+}
+
+impl Drop for PidFdFile {
+    fn drop(&mut self) {
+        if let Some(pfd) = crate::event_fd::get_pidfd(self.pidfd_id) {
+            if pfd.decrement_refcount() == 0 {
+                crate::event_fd::close_pidfd(self.pidfd_id);
             }
         }
     }

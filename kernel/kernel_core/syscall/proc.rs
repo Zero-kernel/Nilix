@@ -129,6 +129,21 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
         }
     }
 
+    // P2-2 FIX: Linux sched_fork rejects fork() by a SCHED_DEADLINE task without
+    // SCHED_RESET_ON_FORK with EAGAIN.
+    {
+        let parent_arc = match entry_proc {
+            Some(arc) => Some(arc.clone()),
+            None => current_pid().and_then(get_process),
+        };
+        if let Some(parent_arc) = parent_arc {
+            let p = parent_arc.lock();
+            if p.sched_policy == 6 && !p.sched_reset_on_fork {
+                return Err(SyscallError::EAGAIN);
+            }
+        }
+    }
+
     // 调用真正的 fork 实现（包含 COW 支持），复用 syscall 入口已持有的父进程 Arc
     let fork_res = match entry_proc {
         Some(parent_arc) => crate::fork::sys_fork_with_parent(parent_arc.clone()),
@@ -601,6 +616,15 @@ pub(super) fn sys_clone(
             flags & !supported_flags
         );
         return Err(SyscallError::EINVAL);
+    }
+
+    // P2-2 FIX: Linux sched_fork rejects clone() by a SCHED_DEADLINE task without
+    // SCHED_RESET_ON_FORK with EAGAIN.
+    {
+        let p = parent_arc.lock();
+        if p.sched_policy == 6 && !p.sched_reset_on_fork {
+            return Err(SyscallError::EAGAIN);
+        }
     }
 
     // GAP-5 slice 3: a shared fd table must come with the shared capability
@@ -1684,6 +1708,7 @@ pub(super) fn sys_clone(
             return Err(SyscallError::EBUSY);
         }
         let mut child = child_arc.lock();
+        child.inherit_sched_from(&parent);
         child.seccomp_state = parent_seccomp_state;
         child.pledge_state = parent_pledge_state;
         child.spec_ctrl_flags.store(

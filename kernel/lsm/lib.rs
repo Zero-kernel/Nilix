@@ -320,6 +320,8 @@ pub mod cpuset_op {
 pub mod ptrace_op {
     /// Read another task's state (`PTRACE_MODE_READ`), as `get_robust_list` does.
     pub const READ: u32 = 0x01;
+    /// Attach/inspect another task (`PTRACE_MODE_ATTACH`), as `pidfd_getfd` / `ptrace` do.
+    pub const ATTACH: u32 = 0x02;
 }
 
 // ============================================================================
@@ -432,10 +434,10 @@ pub struct PartiallyWiredHook {
 /// requires its handler to call the hook.
 pub const PARTIALLY_WIRED_HOOKS: &[PartiallyWiredHook] = &[PartiallyWiredHook {
     hook: "hook_ptrace",
-    wired: &[274],
-    absent: &[101, 310, 311, 312, 438],
-    reason: "get_robust_list (274) checks cross-group reads; no ptrace/process_vm_readv/\
-             process_vm_writev/kcmp/pidfd_getfd arm",
+    wired: &[274, 438],
+    absent: &[101, 310, 311, 312],
+    reason: "get_robust_list (274) and pidfd_getfd (438) check cross-group ptrace access; \
+             no ptrace/process_vm_readv/process_vm_writev/kcmp arm",
 }];
 
 // ============================================================================

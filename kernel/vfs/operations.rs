@@ -1628,6 +1628,162 @@ impl Vfs {
         })
     }
 
+    /// Wave 3: `execveat(322)` VFS reader supporting `dirfd`, `AT_EMPTY_PATH`
+    /// (including anonymous `memfd_create` descriptors), and `AT_SYMLINK_NOFOLLOW`.
+    pub fn read_file_for_exec_at_image(
+        &self,
+        dirfd: i32,
+        name: &str,
+        follow: bool,
+        empty_path: bool,
+        max: usize,
+    ) -> Result<kernel_core::syscall::ExecReadResult, SyscallError> {
+        const AT_FDCWD: i32 = -100;
+        if follow && !empty_path && (dirfd == AT_FDCWD || name.starts_with('/')) {
+            return self.read_file_for_exec_image(name, max);
+        }
+
+        let context = OperationContext::current().map_err(fs_error_to_syscall)?;
+        let final_link = if follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+
+        // P1-1 & P1-2 FIX: When `AT_EMPTY_PATH` is requested with an empty pathname
+        // on an explicit `dirfd`, inspect the descriptor directly so:
+        //  - Non-VFS descriptors (pipe/socket/eventfd/pidfd) return `EACCES` (not `ENOTDIR`),
+        //  - Unmounted anonymous files (`memfd_create`, where `pinned_mount().is_none()`)
+        //    execute directly from `base_handle.inode()` instead of failing `ENOTDIR`.
+        let (target_inode, canonical_path, file_handle): (
+            Arc<dyn Inode>,
+            Option<String>,
+            Option<Arc<dyn kernel_core::fs_context::FsExecFileHandle>>,
+        ) = if name.is_empty() && empty_path && dirfd != AT_FDCWD {
+            let handle = match Self::fd_file_handle(&context, dirfd) {
+                Ok(h) => h,
+                Err(FsError::NotDir) => return Err(SyscallError::EACCES),
+                Err(e) => return Err(fs_error_to_syscall(e)),
+            };
+            if handle.pinned_mount().is_none() {
+                (Arc::clone(&handle.inode), None, None)
+            } else {
+                let (resolved, exec_handle) = self
+                    .observe(&context, |view| {
+                        let resolved = handle.resolved_path(view)?;
+                        let exec_handle =
+                            crate::path::ExecFileHandle::try_new(resolved.clone(), None)?;
+                        self.register_exec_handle(&exec_handle)?;
+                        Ok((resolved, exec_handle))
+                    })
+                    .map_err(fs_error_to_syscall)?;
+                (
+                    resolved.inode,
+                    None,
+                    Some(exec_handle as Arc<dyn kernel_core::fs_context::FsExecFileHandle>),
+                )
+            }
+        } else {
+            let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)
+                .map_err(fs_error_to_syscall)?;
+            let (resolved, canonical, exec_handle) = self
+                .observe(&context, |view| {
+                    let base_resolved = match base_handle.as_ref() {
+                        Some(h) => Some(h.resolved_path(view)?),
+                        None => None,
+                    };
+                    if name.is_empty() && empty_path {
+                        let resolved = Self::resolve_target_in_view(
+                            &context,
+                            view,
+                            dirfd,
+                            base_handle.as_ref(),
+                            name,
+                            final_link,
+                            empty_path,
+                        )?;
+                        let handle = crate::path::ExecFileHandle::try_new(resolved.clone(), None)?;
+                        self.register_exec_handle(&handle)?;
+                        return Ok((resolved, None, handle));
+                    }
+                    let (resolved, canonical, binding) = path::resolve_at_with_canonical_path(
+                        &context,
+                        view,
+                        base_resolved.as_ref(),
+                        name,
+                        ResolveFlags::empty(),
+                        final_link,
+                    )?;
+                    let handle = match binding {
+                        path::ExecBinding::ReusedHandle(existing) => existing,
+                        path::ExecBinding::NewLocation(location) => {
+                            let handle =
+                                crate::path::ExecFileHandle::try_new(resolved.clone(), location)?;
+                            self.register_exec_handle(&handle)?;
+                            handle
+                        }
+                    };
+                    Ok((resolved, canonical, handle))
+                })
+                .map_err(fs_error_to_syscall)?;
+            (
+                resolved.inode,
+                canonical,
+                Some(exec_handle as Arc<dyn kernel_core::fs_context::FsExecFileHandle>),
+            )
+        };
+
+        let stat = target_inode.stat().map_err(fs_error_to_syscall)?;
+        // P1-2 FIX: Linux execveat(2) returns ELOOP for both `AT_SYMLINK_NOFOLLOW`
+        // on a symlink AND `AT_EMPTY_PATH` on an `O_PATH | O_NOFOLLOW` symlink fd.
+        if stat.mode.is_symlink() {
+            return Err(SyscallError::ELOOP);
+        }
+        if stat.mode.is_dir() {
+            return Err(SyscallError::EISDIR);
+        }
+        if !stat.mode.is_file()
+            || (stat.mode.perm & 0o111) == 0
+            || !context.permits(&stat, true, false, true)
+        {
+            return Err(SyscallError::EACCES);
+        }
+        lsm::hook_file_open(
+            &context.subject,
+            stat.ino,
+            LsmOpenFlags(0),
+            &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), hash_path(name)),
+        )
+        .map_err(|_| SyscallError::EACCES)?;
+        let mode_raw = stat.mode.to_raw();
+        let setid = kernel_core::ExecSetid {
+            setuid: (mode_raw & 0o4000 != 0).then_some(stat.uid),
+            setgid: (mode_raw & 0o2000 != 0).then_some(stat.gid),
+        };
+        let mut image = kernel_core::ExecImage::new();
+        let mut offset = 0u64;
+        let mut bytes = [0u8; 4096];
+        loop {
+            let count = target_inode
+                .read_at(offset, &mut bytes)
+                .map_err(fs_error_to_syscall)?;
+            if count > bytes.len() {
+                return Err(SyscallError::EIO);
+            }
+            if count == 0 {
+                break;
+            }
+            image.try_append(&bytes[..count], max)?;
+            offset += count as u64;
+        }
+        image.set_setid(setid);
+        Ok(kernel_core::syscall::ExecReadResult {
+            image,
+            canonical_path,
+            file_handle,
+        })
+    }
+
     pub fn read_file_for_exec_trusted(
         &self,
         name: &str,

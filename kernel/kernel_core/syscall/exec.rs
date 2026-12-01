@@ -1636,6 +1636,23 @@ pub(super) fn exec_read_file(path: &str) -> Result<ExecReadResult, SyscallError>
     cb(path, MAX_EXEC_IMAGE_SIZE)
 }
 
+/// Wave 3: read an executable file relative to `dirfd` (`execveat(322)`).
+pub(super) fn exec_read_file_at(
+    dirfd: i32,
+    path: &str,
+    follow: bool,
+    empty_path: bool,
+) -> Result<ExecReadResult, SyscallError> {
+    if path.is_empty() && !empty_path {
+        return Err(SyscallError::ENOENT);
+    }
+    if path.len() > MAX_EXEC_PATH_LEN {
+        return Err(SyscallError::EINVAL);
+    }
+    let cb = get_vfs_read_file_at_callback().ok_or(SyscallError::ENOSYS)?;
+    cb(dirfd, path, follow, empty_path, MAX_EXEC_IMAGE_SIZE)
+}
+
 /// Strip leading spaces/tabs.
 pub(super) fn strip_leading_blanks(s: &[u8]) -> &[u8] {
     let mut i = 0;
@@ -1970,10 +1987,169 @@ pub(super) fn sys_execve(
     )
 }
 
+/// `execveat(dirfd, pathname, argv, envp, flags)` (Linux x86_64 syscall 322).
+///
+/// Executes a program relative to `dirfd` (supporting `AT_EMPTY_PATH` to execute
+/// directly from an open regular file / memfd descriptor and `AT_SYMLINK_NOFOLLOW`).
+pub(super) fn sys_execveat(
+    dirfd: i32,
+    pathname: *const u8,
+    argv: *const *const u8,
+    envp: *const *const u8,
+    flags: i32,
+) -> SyscallResult {
+    const AT_SYMLINK_NOFOLLOW: u32 = 0x0100;
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    const AT_EXECVEAT_VALID: u32 = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
+
+    let raw_flags = flags as u32;
+    if (raw_flags & !AT_EXECVEAT_VALID) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let follow = (raw_flags & AT_SYMLINK_NOFOLLOW) == 0;
+    let empty_path = (raw_flags & AT_EMPTY_PATH) != 0;
+
+    use crate::process::{current_pid, get_process};
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    if pathname.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    validate_user_ptr(pathname, 1)?;
+    let peak = acquire_exec_peak_blocking(pid)?;
+
+    let path_bytes = copy_user_cstring(pathname)?;
+    let orig_path = utf8_path(&path_bytes)?;
+    if orig_path.is_empty() && !empty_path {
+        return Err(SyscallError::ENOENT);
+    }
+    if orig_path.len() > MAX_EXEC_PATH_LEN {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let mut arg_env_bytes = 0usize;
+    let argv_vec = copy_user_str_array_budgeted(argv, &mut arg_env_bytes)?;
+    let envp_vec = copy_user_str_array_budgeted(envp, &mut arg_env_bytes)?;
+
+    let execfn: Vec<u8> = if !path_bytes.is_empty() {
+        path_bytes
+    } else {
+        let mut s = alloc::string::String::new();
+        s.try_reserve(24).map_err(|_| SyscallError::ENOMEM)?;
+        let _ = core::fmt::write(&mut s, format_args!("/dev/fd/{}", dirfd));
+        s.into_bytes()
+    };
+
+    // First hop resolves via `exec_read_file_at(dirfd, orig_path, follow, empty_path)`.
+    // Any subsequent `#!` interpreter hops resolve via standard `exec_read_file`
+    // (Linux semantics: shebang interpreter paths are never relative to `dirfd`).
+    // P1-3 FIX: For relative `orig_path` with `dirfd != AT_FDCWD`, if hop 0 is a `#!`
+    // script, pass the resolved canonical path (never the raw CWD-relative name) to
+    // the interpreter to prevent CWD confused-deputy execution.
+    const AT_FDCWD: i32 = -100;
+    let is_dirfd_relative =
+        dirfd != AT_FDCWD && !orig_path.is_empty() && !orig_path.starts_with('/');
+    let dirfd_cloexec = if orig_path.is_empty() {
+        process.lock().is_fd_cloexec(dirfd)
+    } else {
+        false
+    };
+
+    let ExecReadResult {
+        image: first_image,
+        canonical_path: first_canonical,
+        file_handle: first_file_handle,
+    } = exec_read_file_at(dirfd, &orig_path, follow, empty_path)?;
+    let (elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle) = {
+        let first_prefix = first_image.prefix_slice(MAX_SHEBANG_LINE);
+        if first_prefix.starts_with(b"\x7FELF") || !first_prefix.starts_with(b"#!") {
+            (first_image, argv_vec, first_canonical, first_file_handle)
+        } else {
+            // Linux execveat(2): executing a `#!` script via AT_EMPTY_PATH on an
+            // O_CLOEXEC fd fails with ENOENT because the interpreter cannot open it.
+            if orig_path.is_empty() && dirfd_cloexec {
+                return Err(SyscallError::ENOENT);
+            }
+            let (interp, optarg) = parse_shebang_line(first_prefix)?;
+            let interp_path = utf8_path(&interp)?;
+            if interp_path.is_empty() || interp_path.len() > MAX_EXEC_PATH_LEN {
+                return Err(SyscallError::EINVAL);
+            }
+            let script_arg_bytes: Vec<u8> = if orig_path.is_empty() {
+                let mut s = alloc::string::String::new();
+                s.try_reserve(24).map_err(|_| SyscallError::ENOMEM)?;
+                let _ = core::fmt::write(&mut s, format_args!("/dev/fd/{}", dirfd));
+                s.into_bytes()
+            } else if is_dirfd_relative {
+                // Fail closed if canonical path cannot be rendered (never fall back to CWD).
+                let canon = first_canonical
+                    .filter(|p| !p.is_empty())
+                    .ok_or(SyscallError::ENOENT)?;
+                canon.into_bytes()
+            } else {
+                let mut v = Vec::new();
+                v.try_reserve(orig_path.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                v.extend_from_slice(orig_path.as_bytes());
+                v
+            };
+            drop(first_image);
+            drop(first_file_handle);
+            let next_argv =
+                reconstruct_argv(&interp, optarg.as_deref(), &script_arg_bytes, &argv_vec)?;
+            // Remaining shebang hops (starting at depth 1) resolve via standard `exec_read_file`.
+            resolve_exec_chain_at_depth(interp_path, next_argv, 1, exec_read_file)?
+        }
+    };
+
+    check_combined_arg_env_budget(&cur_argv, &envp_vec)?;
+    let prepared_exe_path = match (leaf_canonical_path.as_deref(), leaf_file_handle) {
+        (Some(abs_path), handle) if !abs_path.is_empty() || handle.is_some() => Some(
+            crate::process::PreparedExePath::try_new(abs_path, handle)
+                .map_err(|_| SyscallError::ENOMEM)?,
+        ),
+        (None, Some(handle)) => Some(
+            crate::process::PreparedExePath::try_new("", Some(handle))
+                .map_err(|_| SyscallError::ENOMEM)?,
+        ),
+        _ => None,
+    };
+    drop(leaf_canonical_path);
+
+    exec_from_bytes(
+        process,
+        elf_bytes,
+        cur_argv,
+        envp_vec,
+        execfn,
+        prepared_exe_path,
+        ExecEntry::Caller(peak),
+    )
+}
+
 #[allow(clippy::type_complexity)]
 pub(super) fn resolve_exec_chain<F: FnMut(&str) -> Result<ExecReadResult, SyscallError>>(
     orig_path: alloc::string::String,
     orig_argv: Vec<Vec<u8>>,
+    read: F,
+) -> Result<
+    (
+        crate::elf_loader::ExecImage,
+        Vec<Vec<u8>>,
+        Option<alloc::string::String>,
+        Option<alloc::sync::Arc<dyn crate::fs_context::FsExecFileHandle>>,
+    ),
+    SyscallError,
+> {
+    resolve_exec_chain_at_depth(orig_path, orig_argv, 0, read)
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallError>>(
+    orig_path: alloc::string::String,
+    orig_argv: Vec<Vec<u8>>,
+    initial_depth: usize,
     mut read: F,
 ) -> Result<
     (
@@ -1986,7 +2162,7 @@ pub(super) fn resolve_exec_chain<F: FnMut(&str) -> Result<ExecReadResult, Syscal
 > {
     let mut cur_path = orig_path;
     let mut cur_argv = orig_argv;
-    let mut depth: usize = 0;
+    let mut depth: usize = initial_depth;
     let (elf_bytes, leaf_canonical_path, leaf_file_handle) = loop {
         let ExecReadResult {
             image: bytes,

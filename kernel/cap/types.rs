@@ -436,6 +436,9 @@ pub enum CapObject {
     /// N4.3: signalfd instance identity (plain data, NO Arc).
     SignalFd(u64),
 
+    /// Wave 3: pidfd instance identity (plain data, NO Arc).
+    PidFd(u64),
+
     /// Anonymous pipe end (U.S2-SLICE-3: plain data, NO Arc — see [`Pipe`]).
     Pipe(Pipe),
 
@@ -481,6 +484,7 @@ impl CapObject {
                 | CapObject::EventFd(_)
                 | CapObject::TimerFd(_)
                 | CapObject::SignalFd(_)
+                | CapObject::PidFd(_)
                 | CapObject::Pipe(_)
                 | CapObject::RegularFile(_)
         )
@@ -500,6 +504,7 @@ impl fmt::Debug for CapObject {
             CapObject::EventFd(id) => write!(f, "EventFd(id={})", id),
             CapObject::TimerFd(id) => write!(f, "TimerFd(id={})", id),
             CapObject::SignalFd(id) => write!(f, "SignalFd(id={})", id),
+            CapObject::PidFd(id) => write!(f, "PidFd(id={})", id),
             CapObject::Pipe(p) => write!(f, "Pipe(id={}, {:?})", p.pipe_id, p.end_type),
             CapObject::RegularFile(rf) => {
                 write!(f, "RegularFile(ino={}, fs={})", rf.inode_id, rf.fs_id)

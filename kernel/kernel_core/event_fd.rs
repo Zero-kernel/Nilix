@@ -1239,6 +1239,155 @@ pub const fn nonblock_to_o_flags(nonblock: bool) -> u32 {
 }
 
 // ============================================================================
+// 4. PidFd Engine (Wave 3: pidfd_open / pidfd_send_signal / pidfd_getfd)
+// ============================================================================
+
+/// `pidfd_open(2)` flags (Linux x86-64 ABI).
+pub const PIDFD_NONBLOCK: u32 = O_NONBLOCK_FLAG;
+pub const PIDFD_VALID_FLAGS: u32 = PIDFD_NONBLOCK;
+pub const PIDFD_MAX_INSTANCES: usize = 256;
+
+/// Core kernel object for one `pidfd_open(2)` open file description.
+///
+/// Binds to `(target_tgid, target_generation)` so PID recycling after reap can
+/// never alias a stale `pidfd` onto a newly spawned process.
+pub struct PidFdInstance {
+    pub id: u64,
+    pub target_tgid: crate::process::ProcessId,
+    pub target_generation: u64,
+    nonblock: AtomicBool,
+    refcount: AtomicUsize,
+    _arc_charge: HeapCharge,
+}
+
+impl PidFdInstance {
+    fn try_new_arc(
+        id: u64,
+        target_tgid: crate::process::ProcessId,
+        target_generation: u64,
+        nonblock: bool,
+    ) -> Result<Arc<Self>, SyscallError> {
+        let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let reservation =
+            try_reserve_heap(HeapClass::SocketObject, bytes).map_err(|_| SyscallError::ENOMEM)?;
+        let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+        Arc::try_new(Self {
+            id,
+            target_tgid,
+            target_generation,
+            nonblock: AtomicBool::new(nonblock),
+            refcount: AtomicUsize::new(1),
+            _arc_charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    #[inline]
+    pub fn is_nonblock(&self) -> bool {
+        self.nonblock.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_nonblock(&self, nb: bool) {
+        self.nonblock.store(nb, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn increment_refcount(&self) {
+        // Bounded by open FD count; never an identity. lint-fetch-add: allow
+        self.refcount.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn decrement_refcount(&self) -> usize {
+        self.refcount
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1)
+    }
+
+    /// Linux `pidfd_poll` semantics:
+    /// - Live thread group (`live() > 0` and matching generation): not ready.
+    /// - Thread group exited (zombie, matching generation): `POLLIN | POLLRDNORM`.
+    /// - Target already reaped (absent or generation changed): `POLLIN | POLLRDNORM | POLLHUP`.
+    pub fn poll_readiness(&self) -> PollStatus {
+        let Some(proc_arc) = get_process(self.target_tgid) else {
+            return PollStatus {
+                readable: true,
+                writable: false,
+                hup: true,
+                err: false,
+                rdhup: false,
+            };
+        };
+        let (same_gen, exited) = {
+            let p = proc_arc.lock();
+            if p.generation != self.target_generation || p.pid != p.tgid {
+                (false, true)
+            } else {
+                let done = p.thread_group.live() == 0
+                    || p.state == crate::process::ProcessState::Terminated;
+                (true, done)
+            }
+        };
+        if !same_gen {
+            PollStatus {
+                readable: true,
+                writable: false,
+                hup: true,
+                err: false,
+                rdhup: false,
+            }
+        } else if exited {
+            PollStatus {
+                readable: true,
+                writable: false,
+                hup: false,
+                err: false,
+                rdhup: false,
+            }
+        } else {
+            PollStatus::default()
+        }
+    }
+}
+
+static PIDFD_TABLE: RwLock<AdmittedMap<u64, Arc<PidFdInstance>>> =
+    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static NEXT_PIDFD_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn get_pidfd(id: u64) -> Option<Arc<PidFdInstance>> {
+    PIDFD_TABLE.read().get(&id).cloned()
+}
+
+pub fn create_pidfd(
+    target_tgid: crate::process::ProcessId,
+    target_generation: u64,
+    nonblock: bool,
+) -> Result<Arc<PidFdInstance>, SyscallError> {
+    let id = NEXT_PIDFD_ID
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+        .map_err(|_| SyscallError::EMFILE)?;
+    let pfd = PidFdInstance::try_new_arc(id, target_tgid, target_generation, nonblock)?;
+    let mut table = PIDFD_TABLE.write();
+    if table.len() >= PIDFD_MAX_INSTANCES {
+        drop(table);
+        drop(pfd);
+        return Err(SyscallError::EMFILE);
+    }
+    if table.try_insert(id, pfd.clone()).is_err() {
+        drop(table);
+        drop(pfd);
+        return Err(SyscallError::ENOMEM);
+    }
+    Ok(pfd)
+}
+
+pub fn close_pidfd(id: u64) {
+    let removed = { PIDFD_TABLE.write().remove(&id) };
+    drop(removed);
+}
+
+// ============================================================================
 // Hosted Unit Tests (N4.3)
 // ============================================================================
 
@@ -1446,5 +1595,27 @@ mod tests {
 
         close_timerfd(tfd.id);
         close_timerfd(tfd2.id);
+    }
+
+    #[test]
+    fn wave3_pidfd_lifecycle_and_generation_readiness() {
+        mm::publish_heap_budgets();
+
+        // PidFd referencing a non-existent/reaped PID reports POLLIN | POLLHUP.
+        let pfd = create_pidfd(999_999, 42, true).expect("pidfd");
+        assert!(pfd.is_nonblock());
+        pfd.set_nonblock(false);
+        assert!(!pfd.is_nonblock());
+
+        let st = pfd.poll_readiness();
+        assert!(st.readable);
+        assert!(st.hup);
+        assert!(!st.writable);
+
+        pfd.increment_refcount();
+        assert_eq!(pfd.decrement_refcount(), 1);
+        assert_eq!(pfd.decrement_refcount(), 0);
+        close_pidfd(pfd.id);
+        assert!(get_pidfd(pfd.id).is_none());
     }
 }

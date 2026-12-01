@@ -1466,7 +1466,17 @@ pub fn default_action(signal: Signal) -> SignalAction {
 pub fn send_signal(pid: ProcessId, signal: Signal) -> Result<SignalAction, SignalError> {
     // GAP-5 slice 4 G7: kill() is process-directed; a thread group picks the
     // member that will take it. Single-task processes are unaffected.
-    send_process_signal(pid, signal, true, None, false)
+    send_process_signal(pid, signal, true, None, false, None)
+}
+
+/// Wave 3 (P1-4 FIX): process-directed signal bound to a pinned `ThreadGroup`
+/// (eliminating PID-recycling TOCTOU for `pidfd_send_signal`).
+pub fn send_signal_to_group(
+    pid: ProcessId,
+    signal: Signal,
+    expected_group: &Arc<process::ThreadGroup>,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal(pid, signal, true, None, false, Some(expected_group))
 }
 
 /// N2.6a: process-directed `rt_sigqueueinfo(2)` with explicit `SigInfo` payload.
@@ -1476,7 +1486,18 @@ pub fn send_signal_queueinfo(
     signal: Signal,
     info: SigInfo,
 ) -> Result<SignalAction, SignalError> {
-    send_process_signal(pid, signal, true, Some(info), true)
+    send_process_signal(pid, signal, true, Some(info), true, None)
+}
+
+/// Wave 3 (P1-4 FIX): process-directed `pidfd_send_signal` with explicit `SigInfo`
+/// bound to a pinned `ThreadGroup`.
+pub fn send_signal_queueinfo_to_group(
+    pid: ProcessId,
+    signal: Signal,
+    info: SigInfo,
+    expected_group: &Arc<process::ThreadGroup>,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal(pid, signal, true, Some(info), true, Some(expected_group))
 }
 
 /// GAP-5 G7 (review D3): the member is chosen without its lock, so it can
@@ -1488,6 +1509,7 @@ fn send_process_signal(
     enforce_permissions: bool,
     info: Option<SigInfo>,
     fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
 ) -> Result<SignalAction, SignalError> {
     const ATTEMPTS: usize = 4;
     let mut last = Err(SignalError::NoSuchProcess);
@@ -1500,6 +1522,7 @@ fn send_process_signal(
             SignalScope::Process,
             info,
             fail_on_queue_full,
+            expected_group,
         );
         if last != Err(SignalError::NoSuchProcess) || target == pid {
             return last;
@@ -1512,7 +1535,7 @@ fn send_process_signal(
 /// `tid`, with the same POSIX permission checks as `send_signal`. Fatal and
 /// job-control defaults still act on the whole group.
 pub fn send_signal_thread(tid: ProcessId, signal: Signal) -> Result<SignalAction, SignalError> {
-    send_signal_inner(tid, signal, true, SignalScope::Thread, None, false)
+    send_signal_inner(tid, signal, true, SignalScope::Thread, None, false, None)
 }
 
 /// N2.6a: thread-directed `rt_tgsigqueueinfo(2)` with explicit `SigInfo` payload.
@@ -1522,7 +1545,15 @@ pub fn send_signal_tgsigqueueinfo(
     signal: Signal,
     info: SigInfo,
 ) -> Result<SignalAction, SignalError> {
-    send_signal_inner(tid, signal, true, SignalScope::Thread, Some(info), true)
+    send_signal_inner(
+        tid,
+        signal,
+        true,
+        SignalScope::Thread,
+        Some(info),
+        true,
+        None,
+    )
 }
 
 /// R115-2 FIX: Kernel-authoritative signal delivery — bypasses POSIX permission checks.
@@ -1534,7 +1565,7 @@ pub fn send_signal_tgsigqueueinfo(
 ///
 /// MUST NOT be exposed to user-facing syscalls.
 pub fn send_signal_kernel(pid: ProcessId, signal: Signal) -> Result<SignalAction, SignalError> {
-    send_process_signal(pid, signal, false, None, false)
+    send_process_signal(pid, signal, false, None, false, None)
 }
 
 /// N2.6b: Kernel-authoritative process-directed signal with explicit `SigInfo`
@@ -1544,7 +1575,7 @@ pub fn send_signal_kernel_with_info(
     signal: Signal,
     info: SigInfo,
 ) -> Result<SignalAction, SignalError> {
-    send_process_signal(pid, signal, false, Some(info), false)
+    send_process_signal(pid, signal, false, Some(info), false, None)
 }
 
 /// N2.6b: Kernel-authoritative thread-directed signal with explicit `SigInfo`
@@ -1554,7 +1585,15 @@ pub fn send_signal_kernel_thread_with_info(
     signal: Signal,
     info: SigInfo,
 ) -> Result<SignalAction, SignalError> {
-    send_signal_inner(tid, signal, false, SignalScope::Thread, Some(info), false)
+    send_signal_inner(
+        tid,
+        signal,
+        false,
+        SignalScope::Thread,
+        Some(info),
+        false,
+        None,
+    )
 }
 
 /// GAP-5 G7: where a generated signal is queued.
@@ -1712,6 +1751,7 @@ fn send_signal_inner(
     scope: SignalScope,
     explicit_info: Option<SigInfo>,
     fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
 ) -> Result<SignalAction, SignalError> {
     // 注意：我们需要调用调度器的 resume_stopped，它在 sched crate 中
     // 由于循环依赖的限制，我们通过回调机制实现
@@ -1720,6 +1760,11 @@ fn send_signal_inner(
     // This prevents TOCTOU where PID is reused between permission check and signal delivery.
     // Previously, we fetched the process twice: once for permission check, once for signal.
     let process_arc = process::get_process(pid).ok_or(SignalError::NoSuchProcess)?;
+    if let Some(exp_group) = expected_group {
+        if !Arc::ptr_eq(&process_arc.lock().thread_group, exp_group) {
+            return Err(SignalError::NoSuchProcess);
+        }
+    }
 
     // Synthesize `SigInfo` when the caller did not supply an explicit one (e.g.
     // `kill`, `tkill`, `tgkill`, or kernel-originated signal).
@@ -1836,6 +1881,11 @@ fn send_signal_inner(
         // stale or malformed callers without consulting PROCESS_TABLE again.
         if proc.pid != pid {
             return Err(SignalError::NoSuchProcess);
+        }
+        if let Some(exp_group) = expected_group {
+            if !Arc::ptr_eq(&proc.thread_group, exp_group) {
+                return Err(SignalError::NoSuchProcess);
+            }
         }
         target_generation = proc.generation;
 
