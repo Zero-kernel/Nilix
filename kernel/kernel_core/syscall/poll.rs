@@ -367,6 +367,23 @@ fn collect_poll_wait_keys(
     n
 }
 
+/// Deferred writability preflight executed in `poll_wait_loop` ONLY before
+/// blocking (skipped completely on immediate-ready and non-blocking returns,
+/// where the write-back `copy_to_user` validates writability via hardware TLB).
+#[derive(Clone, Copy)]
+pub(super) enum PollWritePreflight {
+    Poll {
+        fds: u64,
+        bytes: usize,
+    },
+    Select {
+        readfds: *mut u8,
+        writefds: *mut u8,
+        exceptfds: *mut u8,
+        bytes: usize,
+    },
+}
+
 /// N4.2 Event-driven shared wait loop for `poll`/`ppoll`/`select`/`pselect6`.
 ///
 /// Subscribes a fixed `.bss` [`crate::wait_key::PollWaitGuard`] to all watched
@@ -382,7 +399,7 @@ pub(super) fn poll_wait_loop(
     entries: &mut [PollEntry],
     timeout_ms: Option<u64>,
     select_mode: bool,
-    preflight_writable: Option<(u64, usize)>,
+    preflight_writable: Option<PollWritePreflight>,
 ) -> Result<usize, SyscallError> {
     // Fast path for non-blocking poll (timeout == 0): skip waiter registration
     // and skip `get_ticks()` / page-table preflight (`poll_writeback_revents`
@@ -415,10 +432,28 @@ pub(super) fn poll_wait_loop(
         return Ok(n0);
     }
     // Preflight writability BEFORE blocking so a read-only/unmapped user
-    // pollfd array surfaces EFAULT immediately instead of sleeping forever.
-    if let Some((fds, bytes)) = preflight_writable {
-        if bytes > 0 {
-            verify_user_memory(fds as *const u8, bytes, true)?;
+    // pollfd/fd_set buffer surfaces EFAULT immediately instead of sleeping forever.
+    if let Some(preflight) = preflight_writable {
+        match preflight {
+            PollWritePreflight::Poll { fds, bytes } => {
+                if bytes > 0 {
+                    verify_user_memory(fds as *const u8, bytes, true)?;
+                }
+            }
+            PollWritePreflight::Select {
+                readfds,
+                writefds,
+                exceptfds,
+                bytes,
+            } => {
+                if bytes > 0 {
+                    for ptr in [readfds, writefds, exceptfds] {
+                        if !ptr.is_null() {
+                            verify_user_memory(ptr as *const u8, bytes, true)?;
+                        }
+                    }
+                }
+            }
         }
     }
     if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
@@ -646,6 +681,7 @@ pub(super) fn poll_restore_sigmask_tail(pid: ProcessId) {
         let mut p = proc_arc.lock();
         if let Some(old) = p.poll_restore_blocked.take() {
             p.blocked = old & !crate::signal::uncatchable_mask();
+            crate::process::bump_syscall_slow_event_seq();
         }
     }
 }
@@ -746,7 +782,8 @@ pub(super) fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> Result<usize, Sysca
 
     let mut entries = poll_copyin_pollfds(fds, nfds, bytes)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let preflight = (nfds > 0 && nfds <= SMALL_POLL_INLINE).then_some((fds, bytes));
+    let preflight =
+        (nfds > 0 && nfds <= SMALL_POLL_INLINE).then_some(PollWritePreflight::Poll { fds, bytes });
     let r = poll_wait_loop(pid, &mut entries, timeout_ms, false, preflight);
     match r {
         Ok(n) => {
@@ -810,6 +847,7 @@ pub(super) fn sys_ppoll(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
+            crate::process::bump_syscall_slow_event_seq();
             let retarget = p
                 .recalc_shared_signals(true)
                 .then(|| Arc::clone(&p.thread_group));
@@ -828,7 +866,8 @@ pub(super) fn sys_ppoll(
     } else {
         0
     };
-    let preflight = (nfds > 0 && nfds <= SMALL_POLL_INLINE).then_some((fds, bytes));
+    let preflight =
+        (nfds > 0 && nfds <= SMALL_POLL_INLINE).then_some(PollWritePreflight::Poll { fds, bytes });
     let r = poll_wait_loop(pid, &mut entries, timeout_ms, false, preflight);
 
     // Restore-or-stash the original mask, BEFORE any write-back.
@@ -840,6 +879,7 @@ pub(super) fn sys_ppoll(
             crate::process::bump_syscall_slow_event_seq();
         } else {
             p.blocked = old;
+            crate::process::bump_syscall_slow_event_seq();
         }
     }
 
@@ -904,7 +944,6 @@ pub(super) fn select_copyin_sets(
             return Ok(true);
         }
         validate_user_ptr(ptr as *const u8, bytes)?;
-        verify_user_memory(ptr as *const u8, bytes, true)?;
         // lint-repr-c-copy: allow (fd_set u64[words] copy; user→kernel)
         let db = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, bytes) };
         copy_from_user(db, ptr as *const u8)?;
@@ -918,35 +957,86 @@ pub(super) fn select_copyin_sets(
 }
 
 /// Build one PollEntry per fd in `[0, nb)` that has any bit set across the three
-/// input sets (events = union of requested directions).
+/// input sets (events = union of requested directions). Uses stack-inline
+/// `SmallPollEntries` (zero heap allocation for `<= SMALL_POLL_INLINE` active FDs)
+/// and word-level `trailing_zeros()` scanning instead of bit-by-bit loops.
 pub(super) fn select_build_entries(
     words: usize,
     rset: &[u64],
     wset: &[u64],
     eset: &[u64],
     nb: usize,
-) -> Result<AdmittedVec<PollEntry>, SyscallError> {
-    // Count only active bits before reserving so `select(1024, ...)` with a
-    // handful of watched descriptors charges only the exact entries needed.
+) -> Result<SmallPollEntries, SyscallError> {
     let mut active = 0usize;
     for w in 0..words {
         active += (rset[w] | wset[w] | eset[w]).count_ones() as usize;
     }
     let active = core::cmp::min(active, nb);
+    if active <= SMALL_POLL_INLINE {
+        let mut buf = core::array::from_fn(|_| PollEntry {
+            fd: -1,
+            events: 0,
+            revents: 0,
+            kind: FdKind::Skip,
+        });
+        let mut len = 0usize;
+        for w in 0..words {
+            let rw = rset[w];
+            let ww = wset[w];
+            let ew = eset[w];
+            let mut combined = rw | ww | ew;
+            while combined != 0 {
+                let bit = combined.trailing_zeros() as usize;
+                combined &= combined - 1;
+                let fd = (w << 6) + bit;
+                if fd >= nb {
+                    break;
+                }
+                let mask = 1u64 << bit;
+                let mut events = 0i16;
+                if (rw & mask) != 0 {
+                    events |= crate::poll::POLLIN;
+                }
+                if (ww & mask) != 0 {
+                    events |= crate::poll::POLLOUT;
+                }
+                if (ew & mask) != 0 {
+                    events |= crate::poll::POLLPRI;
+                }
+                buf[len] = PollEntry {
+                    fd: fd as i32,
+                    events,
+                    revents: 0,
+                    kind: FdKind::Skip,
+                };
+                len += 1;
+            }
+        }
+        return Ok(SmallPollEntries::Inline { buf, len });
+    }
+
     let mut entries = try_admitted_vec(mm::HeapClass::BlockingIo, active)?;
-    for fd in 0..nb {
-        let r = crate::poll::fd_set_test(&rset[..words], fd);
-        let w = crate::poll::fd_set_test(&wset[..words], fd);
-        let x = crate::poll::fd_set_test(&eset[..words], fd);
-        if r || w || x {
+    for w in 0..words {
+        let rw = rset[w];
+        let ww = wset[w];
+        let ew = eset[w];
+        let mut combined = rw | ww | ew;
+        while combined != 0 {
+            let bit = combined.trailing_zeros() as usize;
+            combined &= combined - 1;
+            let fd = (w << 6) + bit;
+            if fd >= nb {
+                break;
+            }
+            let mask = 1u64 << bit;
             let mut events = 0i16;
-            if r {
+            if (rw & mask) != 0 {
                 events |= crate::poll::POLLIN;
             }
-            if w {
+            if (ww & mask) != 0 {
                 events |= crate::poll::POLLOUT;
             }
-            if x {
+            if (ew & mask) != 0 {
                 events |= crate::poll::POLLPRI;
             }
             entries.push(PollEntry {
@@ -957,7 +1047,7 @@ pub(super) fn select_build_entries(
             });
         }
     }
-    Ok(entries)
+    Ok(SmallPollEntries::Heap(entries))
 }
 
 /// Build + copy out the three result fd_sets from the scanned entries. A bit is
@@ -1052,7 +1142,13 @@ pub(super) fn sys_select(
     } else {
         0
     };
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true, None);
+    let select_preflight = (words > 0).then_some(PollWritePreflight::Select {
+        readfds,
+        writefds,
+        exceptfds,
+        bytes: words * 8,
+    });
+    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true, select_preflight);
 
     // Remaining-time write-back on EVERY return path (raw-Linux; ignore fault).
     if !tv.is_null() {
@@ -1126,6 +1222,7 @@ pub(super) fn sys_pselect6(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
+            crate::process::bump_syscall_slow_event_seq();
             let retarget = p
                 .recalc_shared_signals(true)
                 .then(|| Arc::clone(&p.thread_group));
@@ -1144,7 +1241,13 @@ pub(super) fn sys_pselect6(
     } else {
         0
     };
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true, None);
+    let select_preflight = (words > 0).then_some(PollWritePreflight::Select {
+        readfds,
+        writefds,
+        exceptfds,
+        bytes: words * 8,
+    });
+    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true, select_preflight);
 
     // Restore-or-stash the original mask (see sys_ppoll).
     if let Some((proc_arc, old)) = mask_state {
@@ -1155,6 +1258,7 @@ pub(super) fn sys_pselect6(
             crate::process::bump_syscall_slow_event_seq();
         } else {
             p.blocked = old;
+            crate::process::bump_syscall_slow_event_seq();
         }
     }
 

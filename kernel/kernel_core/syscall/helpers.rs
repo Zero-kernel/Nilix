@@ -1772,31 +1772,102 @@ pub(super) fn get_fd_close_callback() -> Option<FdCloseCallback> {
     FD_CLOSE_CALLBACK.get().copied()
 }
 
+/// Copy a NUL-terminated user path onto a 256-byte uninitialized stack buffer
+/// (zero heap allocation for 99.9% of paths), falling back to heap
+/// `copy_user_cstring` for paths >= 256 bytes, validate UTF-8, and invoke `f`.
+#[inline]
+pub(super) fn with_user_path_str<R>(
+    path: *const u8,
+    f: impl FnOnce(&str) -> Result<R, SyscallError>,
+) -> Result<R, SyscallError> {
+    if path.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut stack_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    match crate::usercopy::copy_user_cstring_into_uninit(path, &mut stack_buf)
+        .map_err(|_| SyscallError::EFAULT)?
+    {
+        Some(bytes) => {
+            let s = core::str::from_utf8(bytes).map_err(|_| SyscallError::EINVAL)?;
+            f(s)
+        }
+        None => {
+            let heap_bytes =
+                crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
+            let s = core::str::from_utf8(&heap_bytes).map_err(|_| SyscallError::EINVAL)?;
+            f(s)
+        }
+    }
+}
+
+/// Lock-free boot-time-once VFS callbacks (eliminates global spinlock bounce
+/// across CPUs on every stat/lstat/readlink/unlink/rename/readdir/openat2).
+pub(super) static VFS_OPEN_WITH_RESOLVE_CALLBACK: spin::Once<VfsOpenWithResolveCallback> =
+    spin::Once::new();
+pub(super) static VFS_STAT_CALLBACK: spin::Once<VfsStatCallback> = spin::Once::new();
+pub(super) static VFS_READ_FILE_CALLBACK: spin::Once<VfsReadFileCallback> = spin::Once::new();
+pub(super) static VFS_CREATE_CALLBACK: spin::Once<VfsCreateCallback> = spin::Once::new();
+pub(super) static VFS_UNLINK_CALLBACK: spin::Once<VfsUnlinkCallback> = spin::Once::new();
+pub(super) static VFS_RENAME_CALLBACK: spin::Once<VfsRenameCallback> = spin::Once::new();
+pub(super) static VFS_READDIR_CALLBACK: spin::Once<VfsReaddirCallback> = spin::Once::new();
+pub(super) static VFS_TRUNCATE_CALLBACK: spin::Once<VfsTruncateCallback> = spin::Once::new();
+pub(super) static VFS_SHUTDOWN_SYNC_CALLBACK: spin::Once<fn()> = spin::Once::new();
+pub(super) static VFS_SYMLINK_CALLBACK: spin::Once<VfsSymlinkCallback> = spin::Once::new();
+pub(super) static VFS_READLINK_CALLBACK: spin::Once<VfsReadlinkCallback> = spin::Once::new();
+pub(super) static VFS_STAT_NOFOLLOW_CALLBACK: spin::Once<VfsStatNofollowCallback> =
+    spin::Once::new();
+
+#[inline]
+pub(super) fn get_vfs_stat_callback() -> Option<VfsStatCallback> {
+    VFS_STAT_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_read_file_callback() -> Option<VfsReadFileCallback> {
+    VFS_READ_FILE_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_create_callback() -> Option<VfsCreateCallback> {
+    VFS_CREATE_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_unlink_callback() -> Option<VfsUnlinkCallback> {
+    VFS_UNLINK_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_rename_callback() -> Option<VfsRenameCallback> {
+    VFS_RENAME_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_readdir_callback() -> Option<VfsReaddirCallback> {
+    VFS_READDIR_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_truncate_callback() -> Option<VfsTruncateCallback> {
+    VFS_TRUNCATE_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_symlink_callback() -> Option<VfsSymlinkCallback> {
+    VFS_SYMLINK_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_readlink_callback() -> Option<VfsReadlinkCallback> {
+    VFS_READLINK_CALLBACK.get().copied()
+}
+
+#[inline]
+pub(super) fn get_vfs_stat_nofollow_callback() -> Option<VfsStatNofollowCallback> {
+    VFS_STAT_NOFOLLOW_CALLBACK.get().copied()
+}
+
 lazy_static::lazy_static! {
-    /// VFS 带 resolve 标志的打开文件回调 (openat2)
-    pub(super) static ref VFS_OPEN_WITH_RESOLVE_CALLBACK: spin::Mutex<Option<VfsOpenWithResolveCallback>> = spin::Mutex::new(None);
-    /// VFS stat 回调
-    pub(super) static ref VFS_STAT_CALLBACK: spin::Mutex<Option<VfsStatCallback>> = spin::Mutex::new(None);
-    /// M0-4: VFS read-whole-file-for-exec 回调
-    pub(super) static ref VFS_READ_FILE_CALLBACK: spin::Mutex<Option<VfsReadFileCallback>> = spin::Mutex::new(None);
-    /// VFS 创建回调
-    pub(super) static ref VFS_CREATE_CALLBACK: spin::Mutex<Option<VfsCreateCallback>> = spin::Mutex::new(None);
-    /// VFS 删除回调
-    pub(super) static ref VFS_UNLINK_CALLBACK: spin::Mutex<Option<VfsUnlinkCallback>> = spin::Mutex::new(None);
-    /// VFS 重命名回调 (M0-6 slice 2)
-    pub(super) static ref VFS_RENAME_CALLBACK: spin::Mutex<Option<VfsRenameCallback>> = spin::Mutex::new(None);
-    /// VFS 读取目录回调
-    pub(super) static ref VFS_READDIR_CALLBACK: spin::Mutex<Option<VfsReaddirCallback>> = spin::Mutex::new(None);
-    /// VFS 截断回调
-    pub(super) static ref VFS_TRUNCATE_CALLBACK: spin::Mutex<Option<VfsTruncateCallback>> = spin::Mutex::new(None);
-    /// Shutdown sync callback invoked when PID 1 exits cleanly
-    pub(super) static ref VFS_SHUTDOWN_SYNC_CALLBACK: spin::Mutex<Option<fn()>> = spin::Mutex::new(None);
-    /// VFS symlink creation callback (M0-6 SLICE 3)
-    pub(super) static ref VFS_SYMLINK_CALLBACK: spin::Mutex<Option<VfsSymlinkCallback>> = spin::Mutex::new(None);
-    /// VFS readlink callback (M0-6 SLICE 3)
-    pub(super) static ref VFS_READLINK_CALLBACK: spin::Mutex<Option<VfsReadlinkCallback>> = spin::Mutex::new(None);
-    /// VFS lstat (no-follow) callback (M0-6 SLICE 3)
-    pub(super) static ref VFS_STAT_NOFOLLOW_CALLBACK: spin::Mutex<Option<VfsStatNofollowCallback>> = spin::Mutex::new(None);
     /// R74-2 FIX: Mount namespace materialization callback
     pub(super) static ref MOUNT_NS_MATERIALIZE_CALLBACK: spin::Mutex<Option<MountNsMaterializeCallback>> = spin::Mutex::new(None);
     pub(super) static ref MOUNT_NS_MATERIALIZE_ROLLBACK_CALLBACK: spin::Mutex<Option<MountNsMaterializeRollbackCallback>> = spin::Mutex::new(None);
@@ -1834,17 +1905,17 @@ pub fn register_vfs_open_callback(cb: VfsOpenCallback) {
 
 /// 注册 VFS 带 resolve 标志的打开文件回调 (openat2)
 pub fn register_vfs_open_with_resolve_callback(cb: VfsOpenWithResolveCallback) {
-    *VFS_OPEN_WITH_RESOLVE_CALLBACK.lock() = Some(cb);
+    VFS_OPEN_WITH_RESOLVE_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS stat 回调
 pub fn register_vfs_stat_callback(cb: VfsStatCallback) {
-    *VFS_STAT_CALLBACK.lock() = Some(cb);
+    VFS_STAT_CALLBACK.call_once(|| cb);
 }
 
 /// M0-4: 注册 VFS read-whole-file-for-exec 回调
 pub fn register_vfs_read_file_callback(cb: VfsReadFileCallback) {
-    *VFS_READ_FILE_CALLBACK.lock() = Some(cb);
+    VFS_READ_FILE_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS lseek 回调
@@ -1854,27 +1925,27 @@ pub fn register_vfs_lseek_callback(cb: VfsLseekCallback) {
 
 /// 注册 VFS 创建回调
 pub fn register_vfs_create_callback(cb: VfsCreateCallback) {
-    *VFS_CREATE_CALLBACK.lock() = Some(cb);
+    VFS_CREATE_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS 删除回调
 pub fn register_vfs_unlink_callback(cb: VfsUnlinkCallback) {
-    *VFS_UNLINK_CALLBACK.lock() = Some(cb);
+    VFS_UNLINK_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS 重命名回调 (M0-6 slice 2)
 pub fn register_vfs_rename_callback(cb: VfsRenameCallback) {
-    *VFS_RENAME_CALLBACK.lock() = Some(cb);
+    VFS_RENAME_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS 读取目录回调
 pub fn register_vfs_readdir_callback(cb: VfsReaddirCallback) {
-    *VFS_READDIR_CALLBACK.lock() = Some(cb);
+    VFS_READDIR_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS 截断回调
 pub fn register_vfs_truncate_callback(cb: VfsTruncateCallback) {
-    *VFS_TRUNCATE_CALLBACK.lock() = Some(cb);
+    VFS_TRUNCATE_CALLBACK.call_once(|| cb);
 }
 
 /// ST-K4: register fsync/fdatasync, sync and sync_file_range.
@@ -1892,14 +1963,12 @@ pub fn register_vfs_durability_callbacks(
 
 /// Register the VFS shutdown sync hook invoked before PID 1 emits `CI-EXIT`.
 pub fn register_vfs_shutdown_sync_callback(cb: fn()) {
-    *VFS_SHUTDOWN_SYNC_CALLBACK.lock() = Some(cb);
+    VFS_SHUTDOWN_SYNC_CALLBACK.call_once(|| cb);
 }
 
 /// Best-effort flush of all mounted filesystems before PID 1 exits.
-/// Copies the callback out of the registry lock before performing device I/O.
 pub fn invoke_vfs_shutdown_sync() {
-    let cb = *VFS_SHUTDOWN_SYNC_CALLBACK.lock();
-    if let Some(sync_fn) = cb {
+    if let Some(&sync_fn) = VFS_SHUTDOWN_SYNC_CALLBACK.get() {
         sync_fn();
     }
 }
@@ -1926,17 +1995,17 @@ pub fn register_vfs_fallocate_callback(cb: fn(i32, i32, u64, u64) -> Result<(), 
 
 /// 注册 VFS symlink 创建回调 (M0-6 SLICE 3)
 pub fn register_vfs_symlink_callback(cb: VfsSymlinkCallback) {
-    *VFS_SYMLINK_CALLBACK.lock() = Some(cb);
+    VFS_SYMLINK_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS readlink 回调 (M0-6 SLICE 3)
 pub fn register_vfs_readlink_callback(cb: VfsReadlinkCallback) {
-    *VFS_READLINK_CALLBACK.lock() = Some(cb);
+    VFS_READLINK_CALLBACK.call_once(|| cb);
 }
 
 /// 注册 VFS lstat (no-follow) 回调 (M0-6 SLICE 3)
 pub fn register_vfs_stat_nofollow_callback(cb: VfsStatNofollowCallback) {
-    *VFS_STAT_NOFOLLOW_CALLBACK.lock() = Some(cb);
+    VFS_STAT_NOFOLLOW_CALLBACK.call_once(|| cb);
 }
 
 /// R74-2 FIX: Register mount namespace materialization callback.

@@ -24,16 +24,45 @@ pub(super) fn validate_rlimit_change(
 }
 
 /// getrlimit(resource, *rlimit) — read the current task's limit.
-pub(super) fn sys_getrlimit(resource: u32, rlim_ptr: *mut u8) -> SyscallResult {
+pub(super) fn sys_getrlimit(
+    resource: u32,
+    rlim_ptr: *mut u8,
+    entry_proc: Option<&ProcessArc>,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if resource as usize >= crate::process::RLIMIT_NLIMITS {
         return Err(SyscallError::EINVAL);
     }
     if rlim_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let p = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let rl = { p.lock().rlimits[resource as usize] };
+    let rl = if resource as usize == crate::process::RLIMIT_NOFILE {
+        if let Some(cache) = fast_cache {
+            if cache.rlim_nofile_cur != u32::MAX && cache.rlim_nofile_max != u32::MAX {
+                Some(crate::process::RLimit {
+                    rlim_cur: cache.rlim_nofile_cur as u64,
+                    rlim_max: cache.rlim_nofile_max as u64,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let rl = match rl {
+        Some(cached) => cached,
+        None => match entry_proc {
+            Some(p) => p.lock().rlimits[resource as usize],
+            None => {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, |p| p.lock().rlimits[resource as usize])
+                    .ok_or(SyscallError::ESRCH)?
+            }
+        },
+    };
     let mut buf = [0u8; 16];
     buf[0..8].copy_from_slice(&rl.rlim_cur.to_le_bytes());
     buf[8..16].copy_from_slice(&rl.rlim_max.to_le_bytes());
@@ -42,8 +71,19 @@ pub(super) fn sys_getrlimit(resource: u32, rlim_ptr: *mut u8) -> SyscallResult {
 }
 
 /// setrlimit(resource, *rlimit) — self-only; routes through prlimit64.
-pub(super) fn sys_setrlimit(resource: u32, rlim_ptr: *const u8) -> SyscallResult {
-    sys_prlimit64(0, resource, rlim_ptr, core::ptr::null_mut())
+pub(super) fn sys_setrlimit(
+    resource: u32,
+    rlim_ptr: *const u8,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    sys_prlimit64(
+        0,
+        resource,
+        rlim_ptr,
+        core::ptr::null_mut(),
+        entry_proc,
+        None,
+    )
 }
 
 /// prlimit64(pid, resource, *new, *old) — the modern interface musl/glibc route
@@ -53,12 +93,37 @@ pub(super) fn sys_prlimit64(
     resource: u32,
     new_ptr: *const u8,
     old_ptr: *mut u8,
+    entry_proc: Option<&ProcessArc>,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
 ) -> SyscallResult {
     if resource as usize >= crate::process::RLIMIT_NLIMITS {
         return Err(SyscallError::EINVAL);
     }
-    let self_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let self_proc = get_process(self_pid).ok_or(SyscallError::ESRCH)?;
+
+    // Zero-lock fast path for read-only self `prlimit64(0, RLIMIT_NOFILE, NULL, old_ptr)`.
+    if pid == 0 && new_ptr.is_null() && resource as usize == crate::process::RLIMIT_NOFILE {
+        if let Some(cache) = fast_cache {
+            if cache.rlim_nofile_cur != u32::MAX && cache.rlim_nofile_max != u32::MAX {
+                if !old_ptr.is_null() {
+                    let mut buf = [0u8; 16];
+                    buf[0..8].copy_from_slice(&(cache.rlim_nofile_cur as u64).to_le_bytes());
+                    buf[8..16].copy_from_slice(&(cache.rlim_nofile_max as u64).to_le_bytes());
+                    copy_to_user(old_ptr, &buf)?;
+                }
+                return Ok(0);
+            }
+        }
+    }
+
+    let fallback;
+    let self_proc = match entry_proc {
+        Some(arc) => arc,
+        None => {
+            let self_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            fallback = get_process(self_pid).ok_or(SyscallError::ESRCH)?;
+            &fallback
+        }
+    };
 
     // SELF-ONLY: accept pid==0 (self) or pid == the caller's NAMESPACE-visible pid
     // (what getpid() returns — Codex Fix: raw current_pid() would wrongly EPERM a
@@ -74,31 +139,42 @@ pub(super) fn sys_prlimit64(
         }
     }
 
-    // Pre-validate the OLD-out destination up front: a genuine mapped+writable
-    // preflight (validate_user_ptr_mut is bounds-only; verify_user_memory(.., true)
-    // is the real check, mirroring sys_pipe/sys_clone) so the install runs only
-    // after the destination is known-writable. This minimizes the Linux-like
-    // post-install copy-out EFAULT window (it cannot fully eliminate it — Linux has
-    // the same install-then-copyout window — but it is now a real preflight).
+    // Read-only fast path (`new_ptr.is_null()`): no state mutation occurs, so
+    // skip the redundant `verify_user_memory` page-table walk and
+    // `current_is_host_root()` lock acquisition; `copy_to_user` handles faults
+    // directly via the hardware exception table.
+    if new_ptr.is_null() {
+        let old = self_proc.lock().rlimits[resource as usize];
+        if !old_ptr.is_null() {
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(&old.rlim_cur.to_le_bytes());
+            buf[8..16].copy_from_slice(&old.rlim_max.to_le_bytes());
+            copy_to_user(old_ptr, &buf)?;
+        }
+        return Ok(0);
+    }
+
+    // Pre-validate the OLD-out destination up front when mutating: a genuine
+    // mapped+writable preflight (validate_user_ptr_mut is bounds-only;
+    // verify_user_memory(.., true) is the real check, mirroring sys_pipe/sys_clone)
+    // so the install runs only after the destination is known-writable.
     if !old_ptr.is_null() {
         validate_user_ptr_mut(old_ptr, 16)?;
         verify_user_memory(old_ptr as *const u8, 16, true)?;
     }
 
     // Read NEW before the lock (copy_from_user can fault — BEFORE any mutation).
-    let nv = if !new_ptr.is_null() {
+    let nv = {
         let mut b = [0u8; 16];
         copy_from_user(&mut b, new_ptr)?;
         let mut cur = [0u8; 8];
         cur.copy_from_slice(&b[0..8]);
         let mut max = [0u8; 8];
         max.copy_from_slice(&b[8..16]);
-        Some(crate::process::RLimit {
+        crate::process::RLimit {
             rlim_cur: u64::from_le_bytes(cur),
             rlim_max: u64::from_le_bytes(max),
-        })
-    } else {
-        None
+        }
     };
 
     // Codex Fix: snapshot privilege BEFORE the PCB lock — current_is_host_root()
@@ -109,10 +185,9 @@ pub(super) fn sys_prlimit64(
     let old = {
         let mut proc = self_proc.lock();
         let old = proc.rlimits[idx];
-        if let Some(n) = nv {
-            let stored = validate_rlimit_change(old, n, is_root)?;
-            proc.rlimits[idx] = stored;
-        }
+        let stored = validate_rlimit_change(old, nv, is_root)?;
+        proc.rlimits[idx] = stored;
+        crate::process::bump_syscall_slow_event_seq();
         old
     };
 
@@ -394,30 +469,28 @@ pub(super) fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) 
 
     // R141-4 FIX: Resolve target PID through namespace translation.
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let target_pid = if pid == 0 {
-        caller_pid
+    let mut affinity = if pid == 0 {
+        // Self query: always permitted, single lock via `with_process_ref` (zero Arc clone).
+        crate::process::with_process_ref(caller_pid, |proc_arc| proc_arc.lock().allowed_cpus)
+            .ok_or(SyscallError::ESRCH)?
     } else {
         let caller_ns = {
             let proc_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
             let proc = proc_arc.lock();
             crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
         };
-        if let Some(ns) = caller_ns {
+        let target_pid = if let Some(ns) = caller_ns {
             crate::pid_namespace::resolve_pid_in_namespace(&ns, pid as ProcessId)
                 .ok_or(SyscallError::ESRCH)?
         } else {
             pid as ProcessId
-        }
+        };
+        // Permission check (permissive - just verify process exists + namespace visibility)
+        can_get_affinity(target_pid)?;
+        let proc_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
+        let allowed = proc_arc.lock().allowed_cpus;
+        allowed
     };
-
-    // Permission check (permissive - just verify process exists + namespace visibility)
-    can_get_affinity(target_pid)?;
-
-    // Get the affinity mask from PCB
-    let proc_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
-    let proc = proc_arc.lock();
-    let mut affinity = proc.allowed_cpus;
-    drop(proc);
 
     // Normalize the mask to the system's usable CPUs
     let usable = usable_cpu_mask();
@@ -471,9 +544,10 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
         c => c,
     };
 
-    // R163-I1 FIX: Removed redundant validate_user_ptr_mut — verify_user_memory
-    // already calls validate_user_ptr internally.
-    verify_user_memory(buf as *const u8, count, true)?;
+    // Validate user pointer bounds; fault-tolerant `copy_to_user` catches
+    // unmapped/read-only pages via the hardware exception table without a
+    // redundant 4-level software page-table walk.
+    validate_user_ptr_mut(buf, count)?;
 
     // R40-1 FIX: 使用 CSPRNG (ChaCha20) 生成随机数据
     //
@@ -482,10 +556,11 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
     // - 由 RDRAND/RDSEED 播种
     // - 定期重新播种
     // - 提供密码学安全的随机数
-    // R180-10 defense in depth: getrandom shares the 1 MiB syscall staging
-    // contract, so concurrent requests must participate in aggregate admission.
-    let mut tmp = try_admitted_zeroed_io_buffer(count)?;
-    match rng::fill_random(&mut tmp) {
+    // R180-10 defense in depth: `IoScratchBuffer` uses a zero-heap 4 KiB stack
+    // buffer for common <=4 KiB requests and falls back to the admitted heap
+    // buffer for larger requests up to MAX_RW_SIZE.
+    let mut tmp = IoScratchBuffer::try_zeroed(count)?;
+    match rng::fill_random(tmp.as_mut_slice()) {
         Ok(()) => {}
         // R140-6 FIX: FIPS state failed/corrupted — deny all crypto.
         Err(rng::RngError::FipsBlocked) => return Err(SyscallError::EPERM),
@@ -496,14 +571,14 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
             }
             // 尝试初始化 CSPRNG
             rng::init_global().map_err(|_| SyscallError::EAGAIN)?;
-            rng::fill_random(&mut tmp).map_err(|_| SyscallError::EIO)?
+            rng::fill_random(tmp.as_mut_slice()).map_err(|_| SyscallError::EIO)?
         }
         Err(_) if flags & GRND_NONBLOCK != 0 => return Err(SyscallError::EAGAIN),
         Err(_) => return Err(SyscallError::EIO),
     }
 
     // 复制到用户空间
-    copy_to_user(buf, &tmp)?;
+    copy_to_user(buf, tmp.as_slice())?;
 
     Ok(count)
 }
@@ -795,7 +870,11 @@ fn thread_group_cpu_ticks(tgid: ProcessId) -> u64 {
 }
 
 /// `getrusage(who, usage)` (Linux x86_64 syscall 98).
-pub(super) fn sys_getrusage(who: i32, usage_ptr: *mut u8) -> SyscallResult {
+pub(super) fn sys_getrusage(
+    who: i32,
+    usage_ptr: *mut u8,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     if !matches!(who, RUSAGE_SELF | RUSAGE_CHILDREN | RUSAGE_THREAD) {
         return Err(SyscallError::EINVAL);
     }
@@ -803,18 +882,41 @@ pub(super) fn sys_getrusage(who: i32, usage_ptr: *mut u8) -> SyscallResult {
         return Err(SyscallError::EFAULT);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let (tgid, self_ticks, maxrss_kb) = {
-        let p = proc_arc.lock();
-        let charged_bytes = crate::process::compute_cgroup_charged_bytes(&p);
-        (p.tgid, p.cpu_time, (charged_bytes / 1024) as i64)
+    let (tgid, self_ticks, maxrss_kb, single_member) = match entry_proc {
+        Some(proc_arc) => {
+            let p = proc_arc.lock();
+            let charged_bytes = crate::process::compute_cgroup_charged_bytes(&p);
+            (
+                p.tgid,
+                p.cpu_time,
+                (charged_bytes / 1024) as i64,
+                p.thread_group.members() <= 1,
+            )
+        }
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, |proc_arc| {
+                let p = proc_arc.lock();
+                let charged_bytes = crate::process::compute_cgroup_charged_bytes(&p);
+                (
+                    p.tgid,
+                    p.cpu_time,
+                    (charged_bytes / 1024) as i64,
+                    p.thread_group.members() <= 1,
+                )
+            })
+            .ok_or(SyscallError::ESRCH)?
+        }
     };
 
     let mut rusage = Rusage::default();
     match who {
         RUSAGE_SELF => {
-            let total_ticks = thread_group_cpu_ticks(tgid);
+            let total_ticks = if single_member {
+                self_ticks
+            } else {
+                thread_group_cpu_ticks(tgid)
+            };
             let (sec, usec) = ticks_to_timeval(total_ticks);
             rusage.ru_utime_sec = sec;
             rusage.ru_utime_usec = usec;
@@ -838,14 +940,14 @@ pub(super) fn sys_getrusage(who: i32, usage_ptr: *mut u8) -> SyscallResult {
 }
 
 /// Build a `SysInfo` snapshot (respecting cgroup memory virtualization as in `/proc/meminfo`).
-fn build_sysinfo() -> SysInfo {
+fn build_sysinfo(cached_cgroup_id: Option<crate::cgroup::CgroupId>) -> SysInfo {
     let uptime_secs = (crate::time::get_ticks() / 1000) as i64;
-    let proc_stats = crate::process::get_process_stats();
-    let procs = proc_stats.total.min(u16::MAX as usize) as u16;
+    let procs = crate::process::live_process_count().min(u16::MAX as usize) as u16;
 
     // R140-8 parity: if the caller is inside a non-root cgroup with a finite
     // memory.max limit, expose cgroup-scoped RAM totals rather than host RAM.
-    if let Some(cgroup_id) = crate::process::current_cgroup_id() {
+    let cgroup_id_opt = cached_cgroup_id.or_else(crate::process::current_cgroup_id);
+    if let Some(cgroup_id) = cgroup_id_opt {
         if cgroup_id != 0 {
             if let Some(cgroup) = crate::cgroup::lookup_cgroup(cgroup_id) {
                 let limits = cgroup.limits();
@@ -876,11 +978,10 @@ fn build_sysinfo() -> SysInfo {
         }
     }
 
-    let mem_stats = mm::memory::FrameAllocator::new().stats();
-    let cache_stats = mm::page_cache::PAGE_CACHE.stats();
-    let totalram = (mem_stats.total_physical_pages as u64).saturating_mul(4096);
-    let freeram = (mem_stats.free_physical_pages as u64).saturating_mul(4096);
-    let bufferram = cache_stats.nr_pages.saturating_mul(4096);
+    let (free_pages, total_pages) = mm::buddy_allocator::free_and_total_pages().unwrap_or((0, 0));
+    let totalram = (total_pages as u64).saturating_mul(4096);
+    let freeram = (free_pages as u64).saturating_mul(4096);
+    let bufferram = mm::page_cache::PAGE_CACHE.nr_pages().saturating_mul(4096);
 
     SysInfo {
         uptime: uptime_secs,
@@ -902,11 +1003,14 @@ fn build_sysinfo() -> SysInfo {
 }
 
 /// `sysinfo(info)` (Linux x86_64 syscall 99).
-pub(super) fn sys_sysinfo(info_ptr: *mut u8) -> SyscallResult {
+pub(super) fn sys_sysinfo(
+    info_ptr: *mut u8,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if info_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let info = build_sysinfo();
+    let info = build_sysinfo(fast_cache.map(|c| c.cgroup_id));
     let bytes = info.to_le_bytes();
     crate::usercopy::copy_to_user_safe(info_ptr, &bytes).map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
@@ -920,9 +1024,16 @@ pub(super) fn sys_times(buf_ptr: *mut u8) -> SyscallResult {
     let now_ticks = crate::time::get_ticks();
     if !buf_ptr.is_null() {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-        let tgid = proc_arc.lock().tgid;
-        let group_ticks = thread_group_cpu_ticks(tgid);
+        let (tgid, self_ticks, single_member) = crate::process::with_process_ref(pid, |proc_arc| {
+            let p = proc_arc.lock();
+            (p.tgid, p.cpu_time, p.thread_group.members() <= 1)
+        })
+        .ok_or(SyscallError::ESRCH)?;
+        let group_ticks = if single_member {
+            self_ticks
+        } else {
+            thread_group_cpu_ticks(tgid)
+        };
         let tms = Tms {
             tms_utime: group_ticks as i64,
             tms_stime: 0,
@@ -1065,9 +1176,31 @@ fn process_matches_priority_target(
 /// `getpriority(which, who)` (Linux x86_64 syscall 140).
 ///
 /// Returns `20 - nice` (`1..=40`) of the highest-priority (lowest nice) matching process.
-pub(super) fn sys_getpriority(which: i32, who: u32) -> SyscallResult {
+pub(super) fn sys_getpriority(
+    which: i32,
+    who: u32,
+    entry_proc: Option<&ProcessArc>,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if !matches!(which, PRIO_PROCESS | PRIO_PGRP | PRIO_USER) {
         return Err(SyscallError::EINVAL);
+    }
+    // O(1) self fast path for `getpriority(PRIO_PROCESS, 0)`: `process_matches_priority_target`
+    // only ever matches `proc.pid == caller_pid` (always visible in caller's own PID ns),
+    // avoiding the global `PROCESS_TABLE` scan and locking every PCB on the system.
+    if which == PRIO_PROCESS && who == 0 {
+        if let Some(cache) = fast_cache {
+            return Ok(nice_to_getpriority(clamp_nice(cache.nice as i32)));
+        }
+        let nice = match entry_proc {
+            Some(p) => p.lock().nice,
+            None => {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, |p| p.lock().nice)
+                    .ok_or(SyscallError::ESRCH)?
+            }
+        };
+        return Ok(nice_to_getpriority(clamp_nice(nice)));
     }
     let ctx = capture_priority_caller_context()?;
     let target = resolve_priority_target(&ctx, which, who)?;
@@ -1153,6 +1286,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
         p.base_dynamic_priority = sched_prio;
         p.recompute_effective_priority();
     }
+    crate::process::bump_syscall_slow_event_seq();
 
     Ok(0)
 }
@@ -2057,18 +2191,21 @@ mod n2_7_sysinfo_rusage_priority_tests {
     #[test]
     fn n2_7_invalid_selectors_and_null_pointers_rejected() {
         assert_eq!(
-            sys_getrusage(42, 0x1000 as *mut u8),
+            sys_getrusage(42, 0x1000 as *mut u8, None),
             Err(SyscallError::EINVAL)
         );
         assert_eq!(
-            sys_getrusage(RUSAGE_SELF, core::ptr::null_mut()),
+            sys_getrusage(RUSAGE_SELF, core::ptr::null_mut(), None),
             Err(SyscallError::EFAULT)
         );
         assert_eq!(
-            sys_sysinfo(core::ptr::null_mut()),
+            sys_sysinfo(core::ptr::null_mut(), None),
             Err(SyscallError::EFAULT)
         );
-        assert_eq!(sys_getpriority(99, 0), Err(SyscallError::EINVAL));
+        assert_eq!(
+            sys_getpriority(99, 0, None, None),
+            Err(SyscallError::EINVAL)
+        );
         assert_eq!(sys_setpriority(99, 0, 0), Err(SyscallError::EINVAL));
     }
 }

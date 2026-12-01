@@ -282,6 +282,13 @@ pub trait Inode: Send + Sync {
     /// Get file metadata
     fn stat(&self) -> Result<Stat, FsError>;
 
+    /// Returns `true` iff `self.stat()` is pure in-memory leaf locking (never
+    /// acquires `PROCESS_TABLE`, any `Process` lock, or blocking I/O locks),
+    /// enabling the zero-allocation `FileOps::try_stat_fast()` path in `sys_fstat`.
+    fn stat_is_leaf_safe(&self) -> bool {
+        false
+    }
+
     /// Lightweight DAC metadata (`perm`, `uid`, `gid`) for path traversal.
     #[inline]
     fn dac_meta(&self) -> Result<DacMeta, FsError> {
@@ -1755,6 +1762,18 @@ impl FileOps for FileHandle {
             lsm::hook_file_permission(&task, vfs_stat.ino, 0).map_err(|_| SyscallError::EACCES)?;
         }
         Ok(vfs_stat)
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        if !self.inode.stat_is_leaf_safe() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        Some(
+            self.inode
+                .stat()
+                .map_err(SyscallError::from)
+                .and_then(VfsStat::try_from),
+        )
     }
 
     fn mmap_backing(

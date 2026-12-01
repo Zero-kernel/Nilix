@@ -414,11 +414,18 @@ pub(super) fn sys_futex(
         request,
         LinuxFutexOp::Requeue { compare: true, .. } | LinuxFutexOp::CmpRequeuePi { .. }
     );
-    let needs_entry_value = matches!(
-        request,
-        LinuxFutexOp::Wait { .. } | LinuxFutexOp::WaitRequeuePi { .. }
-    );
-    verify_user_memory(uaddr as *const u8, core::mem::size_of::<u32>(), writes_word)?;
+    let mut current_value = 0u32;
+    if writes_word {
+        verify_user_memory(uaddr as *const u8, core::mem::size_of::<u32>(), true)?;
+    } else {
+        // Hardware TLB + SMAP exception-table probe via 4-byte `copy_from_user`
+        // validates readability (catching unmapped/kernel pointers as EFAULT)
+        // AND loads `current_value` in a single ~3-cycle access without a
+        // 4-level software page-table walk.
+        let mut value_bytes = [0u8; 4];
+        copy_from_user(&mut value_bytes, uaddr as *const u8)?;
+        current_value = u32::from_ne_bytes(value_bytes);
+    }
 
     // R190-1 FIX: MAC-mediate the futex operation (raw Linux op word) after
     // argument validation and before any word read, wait or wake. Unreadable
@@ -429,20 +436,6 @@ pub(super) fn sys_futex(
         lsm::hook_ipc_futex(&lsm_ctx, uaddr, linux_op).map_err(lsm_error_to_syscall)?;
     }
 
-    // 获取回调函数（无锁原子读取）
-    let futex_fn = get_futex_callback().ok_or(SyscallError::ENOSYS)?;
-
-    // 对于 WAIT/WAIT_BITSET/WAIT_REQUEUE_PI/CMP_REQUEUE(_PI)，需要先读取当前值。
-    // The read also faults the word's page in; the IPC side re-reads it
-    // without faulting while it holds the bucket lock.
-    let current_value = if needs_entry_value || compares_word {
-        // 读取 futex 字（安全：已验证用户内存）
-        let mut value_bytes = [0u8; 4];
-        copy_from_user(&mut value_bytes, uaddr as *const u8)?;
-        u32::from_ne_bytes(value_bytes)
-    } else {
-        0 // WAKE/WAKE_OP/REQUEUE 不需要当前值；PI 锁在桶锁下读取
-    };
     // CMP_REQUEUE's fast mismatch path; the IPC side repeats the comparison
     // under the bucket lock that serializes it with queueing waiters.
     if compares_word && current_value != val3 {
@@ -458,14 +451,7 @@ pub(super) fn sys_futex(
         _ => None,
     };
     let timeout_ns = if let Some(timeout_kind) = timeout_kind {
-        // 验证 timespec 结构可读
-        verify_user_memory(
-            timeout_ptr as *const u8,
-            core::mem::size_of::<TimeSpec>(),
-            false,
-        )?;
-
-        // 读取 timespec
+        // 读取 timespec（copy_from_user 通过异常表处理无效指针，无需重复页表遍历）
         let mut ts_bytes = [0u8; 16]; // sizeof(TimeSpec) = 16
         copy_from_user(&mut ts_bytes, timeout_ptr as *const u8)?;
 
@@ -506,6 +492,15 @@ pub(super) fn sys_futex(
     } else {
         None
     };
+
+    // Fast EAGAIN on FUTEX_WAIT / FUTEX_WAIT_BITSET value mismatch (after
+    // pointer, LSM, and timespec validation): avoids entering IPC/FUTEX_TABLE.
+    if matches!(request, LinuxFutexOp::Wait { .. }) && current_value != val {
+        return Err(SyscallError::EAGAIN);
+    }
+
+    // 获取回调函数（无锁原子读取）
+    let futex_fn = get_futex_callback().ok_or(SyscallError::ENOSYS)?;
 
     let call = match request {
         LinuxFutexOp::Wait { bitset, .. } => FutexRequest::Wait {

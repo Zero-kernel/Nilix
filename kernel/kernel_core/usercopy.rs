@@ -169,6 +169,23 @@ __zero_os_usercopy_put_u32:
 .Lex_put_u32_fixup: .long .Lput_u32_fixup - .Lex_put_u32_fixup
     .popsection
 
+    // One 64-bit store to user memory (fast path for 8-byte copy_to_user).
+    .global __zero_os_usercopy_put_u64
+__zero_os_usercopy_put_u64:
+.Lput_u64_access:
+    mov qword ptr [rdi], rsi
+    xor eax, eax
+    ret
+.Lput_u64_fixup:
+    mov eax, 1
+    ret
+
+    .pushsection .ex_table,"a"
+    .balign 8
+.Lex_put_u64_fault: .long .Lput_u64_access - .Lex_put_u64_fault
+.Lex_put_u64_fixup: .long .Lput_u64_fixup - .Lex_put_u64_fixup
+    .popsection
+
     // RF187-U34: fault-tolerant atomic compare-and-exchange of one aligned
     // user u32.  Arguments are (addr=rdi, expected=rsi, desired=rdx).  The
     // low 32 bits of the return value contain the value observed by cmpxchg;
@@ -245,8 +262,11 @@ extern "C" {
     #[allow(dead_code)]
     fn __zero_os_usercopy_put_u8(dst: *mut u8, val: u8) -> u32;
 
-    /// Store one aligned user u32. Returns 0 on success and 1 on fault.
+    /// Store one user u32. Returns 0 on success and 1 on fault.
     fn __zero_os_usercopy_put_u32(dst: *mut u32, val: u32) -> u32;
+
+    /// Store one user u64. Returns 0 on success and 1 on fault.
+    fn __zero_os_usercopy_put_u64(dst: *mut u64, val: u64) -> u32;
 
     /// Issue #109 §4.2: Hardware-accelerated bulk copy between kernel and user memory.
     /// Returns 0 on complete copy, or remaining uncopied byte count (> 0) on fault.
@@ -463,9 +483,14 @@ impl UserAccessGuard {
                 x86_64::instructions::interrupts::disable();
             }
             let cpu_id = current_cpu_id();
-            // Only execute STAC when this is the outermost guard (depth 0→1)
-            // V-5 fix: Use per-CPU depth counter
-            let prev_depth = with_smap_depth(cpu_id, |d| d.fetch_add(1, Ordering::Relaxed)); // lint-fetch-add: allow (per-CPU depth counter); R161-I5: Relaxed suffices (per-CPU, IRQ-disabled)
+            // Only execute STAC when this is the outermost guard (depth 0→1).
+            // V-5 + Phase 4: IRQs are disabled and `cpu_id` is strictly per-CPU,
+            // so load+store avoids a ~20-cycle bus-locked `LOCK XADD` on every usercopy.
+            let prev_depth = with_smap_depth(cpu_id, |d| {
+                let prev = d.load(Ordering::Relaxed);
+                d.store(prev + 1, Ordering::Relaxed);
+                prev
+            });
             if prev_depth == 0 {
                 // Set AC flag to allow supervisor access to user pages
                 unsafe {
@@ -510,7 +535,11 @@ impl UserAccessGuard {
                 }
                 return None;
             }
-            let prev_depth = with_smap_depth(cpu_id, |d| d.fetch_add(1, Ordering::Relaxed)); // lint-fetch-add: allow (per-CPU depth counter); R161-I5: Relaxed suffices (per-CPU, IRQ-disabled)
+            let prev_depth = with_smap_depth(cpu_id, |d| {
+                let prev = d.load(Ordering::Relaxed);
+                d.store(prev + 1, Ordering::Relaxed);
+                prev
+            });
             if prev_depth == 0 {
                 unsafe {
                     core::arch::asm!("stac", options(nostack, nomem));
@@ -599,7 +628,8 @@ impl Drop for UserAccessGuard {
             let prev_depth = with_smap_depth(current_cpu, |d| {
                 let cur_depth = d.load(Ordering::Relaxed);
                 assert!(cur_depth > 0, "SMAP guard depth underflow");
-                d.fetch_sub(1, Ordering::Relaxed)
+                d.store(cur_depth - 1, Ordering::Relaxed);
+                cur_depth
             });
             if prev_depth == 1 {
                 // Clear AC flag to restore SMAP protection
@@ -1193,6 +1223,29 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         return Err(());
     }
 
+    // Fast paths for 4-byte and 8-byte copies: avoid `rep movsb` microcode
+    // startup overhead (~20-30 cycles) with a single fault-guarded `mov`.
+    if len == 4 {
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, src_base, 4, false);
+        let mut val = 0u32;
+        if unsafe { __zero_os_usercopy_get_u32(&mut val, src as *const u32) } != 0 {
+            return Err(());
+        }
+        dst.copy_from_slice(&val.to_ne_bytes());
+        return Ok(());
+    }
+    if len == 8 {
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, src_base, 8, false);
+        let mut val = 0u64;
+        if unsafe { __zero_os_usercopy_get_u64(&mut val, src as *const u64) } != 0 {
+            return Err(());
+        }
+        dst.copy_from_slice(&val.to_ne_bytes());
+        return Ok(());
+    }
+
     let dst_ptr = dst.as_mut_ptr();
 
     // R65-10 FIX: Copy in chunks to allow interrupt servicing.
@@ -1262,6 +1315,29 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
         return Err(());
     }
 
+    // Fast paths for 4-byte and 8-byte copies: avoid `rep movsb` microcode
+    // startup overhead (~20-30 cycles) with a single fault-guarded `mov`.
+    if len == 4 {
+        let val = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, dst_base, 4, false);
+        if unsafe { __zero_os_usercopy_put_u32(dst as *mut u32, val) } != 0 {
+            return Err(());
+        }
+        return Ok(());
+    }
+    if len == 8 {
+        let val = u64::from_ne_bytes([
+            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+        ]);
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, dst_base, 8, false);
+        if unsafe { __zero_os_usercopy_put_u64(dst as *mut u64, val) } != 0 {
+            return Err(());
+        }
+        return Ok(());
+    }
+
     let src_ptr = src.as_ptr();
 
     // R65-10 FIX: Copy in chunks to allow interrupt servicing.
@@ -1297,6 +1373,49 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
         // state before interrupts are re-enabled.  Migration is now safe.
     }
 
+    Ok(())
+}
+
+/// Write three `u32` values to three user pointers under a single SMAP/IRQ
+/// guard (used by `getresuid`/`getresgid` to avoid 3× `cli`/`stac`/`clac`/`sti`).
+/// Updates the per-CPU usercopy range before each store so `#PF` fault
+/// attribution stays exact for non-contiguous destination pointers.
+pub fn copy_to_user_u32_triple(
+    p1: *mut u32,
+    v1: u32,
+    p2: *mut u32,
+    v2: u32,
+    p3: *mut u32,
+    v3: u32,
+) -> Result<(), ()> {
+    let a1 = p1 as usize;
+    let a2 = p2 as usize;
+    let a3 = p3 as usize;
+    if !validate_user_range(a1, 4) || !validate_user_range(a2, 4) || !validate_user_range(a3, 4) {
+        return Err(());
+    }
+    let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+    let cpu = smap_guard.cpu_id;
+    let _guard = UserCopyGuard::new_on_cpu(cpu, a1, 4, false);
+    if unsafe { __zero_os_usercopy_put_u32(a1 as *mut u32, v1) } != 0 {
+        return Err(());
+    }
+    with_usercopy_state(cpu, |s| {
+        s.start.store(a2, Ordering::Relaxed);
+        s.end.store(a2.saturating_add(4), Ordering::Relaxed);
+    });
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    if unsafe { __zero_os_usercopy_put_u32(a2 as *mut u32, v2) } != 0 {
+        return Err(());
+    }
+    with_usercopy_state(cpu, |s| {
+        s.start.store(a3, Ordering::Relaxed);
+        s.end.store(a3.saturating_add(4), Ordering::Relaxed);
+    });
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    if unsafe { __zero_os_usercopy_put_u32(a3 as *mut u32, v3) } != 0 {
+        return Err(());
+    }
     Ok(())
 }
 

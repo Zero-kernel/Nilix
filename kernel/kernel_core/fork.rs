@@ -811,7 +811,7 @@ fn fork_prepare_child_state(
         // R39-4 FIX: 克隆 close-on-exec 标记集合
         // R162-14 FIX: BTreeSet::clone() is infallible but bounded by MAX_FD=256
         // (~12KB worst case). Accepted risk documented.
-        for &fd in parent_files.cloexec_fds.iter() {
+        for fd in parent_files.cloexec_fds.iter() {
             if child_files.cloexec_fds.insert_reserved(fd).is_err() {
                 panic!("fork CLOEXEC snapshot exceeded prepared capacity");
             }
@@ -1356,6 +1356,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
         let mut table = PROCESS_TABLE.lock();
         if let Some(slot) = table.get_mut(child_pid) {
             if let Some(process) = slot.take() {
+                crate::process::note_process_table_remove_locked();
                 let mut proc = process.lock();
                 // GAP-5 slice 3: take the table contents under its own lock.
                 let extracted_fds = core::mem::replace(

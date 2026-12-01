@@ -2246,6 +2246,9 @@ pub(super) enum RwFdLookup {
     Console(crate::process::ConsoleFile),
     Socket(ResolvedSocketFd),
     Direct(crate::poll::OwnedDirectRw),
+    EventFd { id: u64, rights: cap::CapRights },
+    TimerFd { id: u64, rights: cap::CapRights },
+    SignalFd { id: u64, rights: cap::CapRights },
     Other { is_event_timer_signal: bool },
 }
 
@@ -2367,6 +2370,42 @@ pub(super) fn classify_rw_fd_unified(
                 ns_euid,
                 ns_egid,
                 non_root_user_ns,
+            }))
+        } else if let Some(efd_file) = any.downcast_ref::<EventFdFile>() {
+            let efd_id = efd_file.eventfd_id;
+            let entry = proc
+                .capability_lookup(efd_file.cap_id_val())
+                .map_err(|_| SyscallError::EBADF)?;
+            if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_id) {
+                return Err(SyscallError::EBADF);
+            }
+            Ok(ClassifyOutcome::Immediate(RwFdLookup::EventFd {
+                id: efd_id,
+                rights: entry.rights,
+            }))
+        } else if let Some(tfd_file) = any.downcast_ref::<TimerFdFile>() {
+            let tfd_id = tfd_file.timerfd_id;
+            let entry = proc
+                .capability_lookup(tfd_file.cap_id_val())
+                .map_err(|_| SyscallError::EBADF)?;
+            if !matches!(entry.object, cap::CapObject::TimerFd(id) if id == tfd_id) {
+                return Err(SyscallError::EBADF);
+            }
+            Ok(ClassifyOutcome::Immediate(RwFdLookup::TimerFd {
+                id: tfd_id,
+                rights: entry.rights,
+            }))
+        } else if let Some(sfd_file) = any.downcast_ref::<SignalFdFile>() {
+            let sfd_id = sfd_file.signalfd_id;
+            let entry = proc
+                .capability_lookup(sfd_file.cap_id_val())
+                .map_err(|_| SyscallError::EBADF)?;
+            if !matches!(entry.object, cap::CapObject::SignalFd(id) if id == sfd_id) {
+                return Err(SyscallError::EBADF);
+            }
+            Ok(ClassifyOutcome::Immediate(RwFdLookup::SignalFd {
+                id: sfd_id,
+                rights: entry.rights,
             }))
         } else if let Some(direct) = fd_obj.direct_rw_arm() {
             Ok(ClassifyOutcome::Immediate(RwFdLookup::Direct(direct)))
@@ -3565,13 +3604,169 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
     recv_socket_into_iovecs(fd, &iov_array, total_cap, flag_bits, name_out, Some(msg))
 }
 
-/// sys_getsockname - Get local address bound to a socket (syscall 51).
-pub(super) fn sys_getsockname(fd: i32, addr: *mut SockAddrIn, addrlen: *mut u32) -> SyscallResult {
-    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_getsockname(cap_id, unix_id, addr as *mut u8, addrlen);
+/// Single-lock resolution of a socket descriptor for metadata syscalls
+/// (`getsockname`, `getpeername`, `setsockopt`, `getsockopt`).
+///
+/// Replaces the previous 3–4 separate `PROCESS_TABLE.read()` + `Process.lock()`
+/// passes (`try_unix_handle_from_fd` -> `socket_handle_from_fd` -> `resolve_socket`
+/// -> `lsm_current_process_ctx`) with ONE `Process` lock acquisition.
+enum ResolvedSocketMeta {
+    Inet {
+        cap_id: cap::CapId,
+        socket: net::SocketArc,
+        lsm_ctx: Option<lsm::ProcessCtx>,
+    },
+    Unix {
+        cap_id: cap::CapId,
+        socket: Arc<crate::unix_socket::UnixSocketState>,
+        lsm_ctx: Option<lsm::ProcessCtx>,
+    },
+}
+
+fn resolve_socket_meta_fd(
+    fd: i32,
+    entry_proc: Option<&ProcessArc>,
+    need_lsm_ctx: bool,
+) -> Result<ResolvedSocketMeta, SyscallError> {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
     }
-    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
-    let (_entry, socket) = resolve_socket(cap_id, socket_id)?;
+
+    enum RawMeta {
+        Inet {
+            cap_id: cap::CapId,
+            socket_id: u64,
+            caller_ns_id: cap::NamespaceId,
+            lsm_ctx: Option<lsm::ProcessCtx>,
+        },
+        Unix {
+            cap_id: cap::CapId,
+            unix_id: u64,
+            cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
+            caller_ns_id: cap::NamespaceId,
+            lsm_ctx: Option<lsm::ProcessCtx>,
+        },
+    }
+
+    let want_lsm = need_lsm_ctx && !lsm::is_permissive_noop();
+    let resolve_locked = |process: &ProcessArc| -> Result<RawMeta, SyscallError> {
+        let proc = process.lock();
+        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        let any = fd_obj.as_any();
+        if let Some(unix_file) = any.downcast_ref::<UnixSocketFile>() {
+            let cap_id = unix_file.cap_id_val();
+            let unix_id = unix_file.unix_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let caller_ns_id = proc.net_ns.id();
+            let cached_sock = unix_file.cached_sock_upgrade();
+            let lsm_ctx = if want_lsm {
+                Some(lsm_process_ctx_from(&proc)?)
+            } else {
+                None
+            };
+            Ok(RawMeta::Unix {
+                cap_id,
+                unix_id,
+                cached_sock,
+                caller_ns_id,
+                lsm_ctx,
+            })
+        } else if let Some(sock_file) = any.downcast_ref::<SocketFile>() {
+            let cap_id = sock_file.cap_id_val();
+            let socket_id = sock_file.socket_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let caller_ns_id = proc.net_ns.id();
+            let lsm_ctx = if want_lsm {
+                Some(lsm_process_ctx_from(&proc)?)
+            } else {
+                None
+            };
+            Ok(RawMeta::Inet {
+                cap_id,
+                socket_id,
+                caller_ns_id,
+                lsm_ctx,
+            })
+        } else {
+            Err(SyscallError::ENOTSOCK)
+        }
+    };
+
+    let raw = match entry_proc {
+        Some(p) => resolve_locked(p)?,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, resolve_locked).ok_or(SyscallError::ESRCH)??
+        }
+    };
+
+    match raw {
+        RawMeta::Inet {
+            cap_id,
+            socket_id,
+            caller_ns_id,
+            lsm_ctx,
+        } => {
+            let socket = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            Ok(ResolvedSocketMeta::Inet {
+                cap_id,
+                socket,
+                lsm_ctx,
+            })
+        }
+        RawMeta::Unix {
+            cap_id,
+            unix_id,
+            cached_sock,
+            caller_ns_id,
+            lsm_ctx,
+        } => {
+            let socket = match cached_sock {
+                Some(s) => s,
+                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+            };
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            Ok(ResolvedSocketMeta::Unix {
+                cap_id,
+                socket,
+                lsm_ctx,
+            })
+        }
+    }
+}
+
+/// sys_getsockname - Get local address bound to a socket (syscall 51).
+pub(super) fn sys_getsockname(
+    fd: i32,
+    addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
+        ResolvedSocketMeta::Unix { socket, .. } => {
+            return sys_unix_getsockname_resolved(socket, addr as *mut u8, addrlen);
+        }
+        ResolvedSocketMeta::Inet { socket, .. } => socket,
+    };
 
     if addr.is_null() || addrlen.is_null() {
         return Err(SyscallError::EFAULT);
@@ -3593,12 +3788,18 @@ pub(super) fn sys_getsockname(fd: i32, addr: *mut SockAddrIn, addrlen: *mut u32)
 }
 
 /// sys_getpeername - Get remote peer address of a connected socket (syscall 52).
-pub(super) fn sys_getpeername(fd: i32, addr: *mut SockAddrIn, addrlen: *mut u32) -> SyscallResult {
-    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_getpeername(cap_id, unix_id, addr as *mut u8, addrlen);
-    }
-    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
-    let (_entry, socket) = resolve_socket(cap_id, socket_id)?;
+pub(super) fn sys_getpeername(
+    fd: i32,
+    addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
+        ResolvedSocketMeta::Unix { socket, .. } => {
+            return sys_unix_getpeername_resolved(socket, addr as *mut u8, addrlen);
+        }
+        ResolvedSocketMeta::Inet { socket, .. } => socket,
+    };
 
     if addr.is_null() || addrlen.is_null() {
         return Err(SyscallError::EFAULT);
@@ -3654,18 +3855,37 @@ pub(super) fn sys_setsockopt(
     optname: i32,
     optval: *const u8,
     optlen: u32,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_setsockopt(cap_id, unix_id, level, optname, optval, optlen);
-    }
-    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
-    let (_entry, socket) = resolve_socket(cap_id, socket_id)?;
+    let (cap_id, socket, lsm_ctx) = match resolve_socket_meta_fd(fd, entry_proc, true)? {
+        ResolvedSocketMeta::Unix {
+            cap_id,
+            socket,
+            lsm_ctx,
+        } => {
+            return sys_unix_setsockopt_resolved(
+                cap_id, socket, lsm_ctx, level, optname, optval, optlen,
+            );
+        }
+        ResolvedSocketMeta::Inet {
+            cap_id,
+            socket,
+            lsm_ctx,
+        } => (cap_id, socket, lsm_ctx),
+    };
 
-    // Mandatory LSM mediation for every setsockopt call.
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-    let mut net_ctx = net::socket_table().ctx_from_socket(&socket);
-    net_ctx.cap = Some(cap_id);
-    lsm::hook_net_setsockopt(&proc_ctx, &net_ctx, level, optname).map_err(lsm_error_to_syscall)?;
+    // Mandatory LSM mediation for every setsockopt call (skipped only when LSM
+    // is in permissive no-op mode).
+    if !lsm::is_permissive_noop() {
+        let proc_ctx = match lsm_ctx {
+            Some(ctx) => ctx,
+            None => lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?,
+        };
+        let mut net_ctx = net::socket_table().ctx_from_socket(&socket);
+        net_ctx.cap = Some(cap_id);
+        lsm::hook_net_setsockopt(&proc_ctx, &net_ctx, level, optname)
+            .map_err(lsm_error_to_syscall)?;
+    }
 
     if (optlen as i32) < 0 {
         return Err(SyscallError::EINVAL);
@@ -3820,12 +4040,14 @@ pub(super) fn sys_getsockopt(
     optname: i32,
     optval: *mut u8,
     optlen: *mut u32,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    if let Some((cap_id, unix_id, _nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_getsockopt(cap_id, unix_id, level, optname, optval, optlen);
-    }
-    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
-    let (_entry, socket) = resolve_socket(cap_id, socket_id)?;
+    let socket = match resolve_socket_meta_fd(fd, entry_proc, false)? {
+        ResolvedSocketMeta::Unix { socket, .. } => {
+            return sys_unix_getsockopt_resolved(socket, level, optname, optval, optlen);
+        }
+        ResolvedSocketMeta::Inet { socket, .. } => socket,
+    };
 
     if optval.is_null() || optlen.is_null() {
         return Err(SyscallError::EFAULT);

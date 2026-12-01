@@ -994,6 +994,31 @@ pub(super) fn sys_read(
             );
         }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
+        RwFdLookup::EventFd { id, rights } => {
+            if !rights.contains(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            let efd = crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?;
+            let n = efd.read_with_commit(count, &mut |bytes| copy_to_user(buf, bytes))?;
+            return Ok(n.min(count));
+        }
+        RwFdLookup::TimerFd { id, rights } => {
+            if !rights.contains(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            let tfd = crate::event_fd::get_timerfd(id).ok_or(SyscallError::EBADF)?;
+            let n = tfd.read_with_commit(count, &mut |bytes| copy_to_user(buf, bytes))?;
+            return Ok(n.min(count));
+        }
+        RwFdLookup::SignalFd { id, rights } => {
+            if !rights.contains(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            let sfd = crate::event_fd::get_signalfd(id).ok_or(SyscallError::EBADF)?;
+            let n = sfd
+                .read_with_commit_proc(count, entry_proc, &mut |bytes| copy_to_user(buf, bytes))?;
+            return Ok(n.min(count));
+        }
         RwFdLookup::Other { .. } => (None, None),
     };
 
@@ -1159,6 +1184,21 @@ pub(super) fn sys_write(
             return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
         }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
+        RwFdLookup::EventFd { id, rights } => {
+            if !rights.contains(cap::CapRights::WRITE) {
+                return Err(SyscallError::EACCES);
+            }
+            if count < 8 {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut val_bytes = [0u8; 8];
+            copy_from_user(&mut val_bytes, buf)?;
+            let efd = crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?;
+            return efd.write(&val_bytes);
+        }
+        RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } => {
+            return Err(SyscallError::EINVAL);
+        }
         RwFdLookup::Other { .. } => (None, None),
     };
 
@@ -1503,7 +1543,11 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
             // AF_UNIX send instead of splitting per iovec segment.
             return sys_unix_writev(cap_id, sock.id, nonblock, &iov_array);
         }
-        RwFdLookup::Socket(_) | RwFdLookup::Other { .. } => {}
+        RwFdLookup::Socket(_)
+        | RwFdLookup::EventFd { .. }
+        | RwFdLookup::TimerFd { .. }
+        | RwFdLookup::SignalFd { .. }
+        | RwFdLookup::Other { .. } => {}
     }
 
     // 逐个写入每个缓冲区
@@ -1830,7 +1874,10 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
             return recv_socket_into_iovecs(fd, &iov_array, read_cap, 0, None, None);
         }
         RwFdLookup::Direct(direct) => Some(direct),
-        RwFdLookup::Other { .. } => None,
+        RwFdLookup::EventFd { .. }
+        | RwFdLookup::TimerFd { .. }
+        | RwFdLookup::SignalFd { .. }
+        | RwFdLookup::Other { .. } => None,
     };
 
     const POSIX_READV_CHUNK_TRIGGER: usize = 64 * 1024;
@@ -2354,30 +2401,23 @@ where
 ///
 /// # Security (Z-3 fix)
 /// 使用 fault-tolerant copy_user_cstring 复制用户路径，防止 TOCTOU 和内核 panic
-pub(super) fn sys_stat(path: *const u8, statbuf: *mut VfsStat) -> SyscallResult {
-    use crate::usercopy::copy_user_cstring;
-
-    // 验证路径指针
-    if path.is_null() {
+pub(super) fn sys_stat(
+    path: *const u8,
+    statbuf: *mut VfsStat,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
+    // 验证路径指针与 statbuf 指针
+    if path.is_null() || statbuf.is_null() {
         return Err(SyscallError::EFAULT);
     }
 
-    // 验证 statbuf 指针
-    if statbuf.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-
-    // 安全复制路径字符串 (Z-3 fix: fault-tolerant usercopy)
-    let path_str = {
-        let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-        if path_bytes.is_empty() {
+    // Zero-heap stack path copy (256B fast path, heap fallback for long paths)
+    with_user_path_str(path, |path_str| {
+        if path_str.is_empty() {
             return Err(SyscallError::EINVAL);
         }
-        try_str_to_string(core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?)?
-    };
-
-    // R96-5 FIX: Delegate to internal helper to avoid TOCTOU in fstatat
-    sys_stat_internal(&path_str, statbuf)
+        sys_stat_internal_ns(path_str, statbuf, fast_cache.map(|c| c.is_root_user_ns))
+    })
 }
 
 /// R113-1 FIX: Copy VfsStat to userspace via a zeroed byte buffer so that
@@ -2390,13 +2430,37 @@ pub(super) fn copy_vfs_stat_to_user(
     user_dst: *mut VfsStat,
     stat: &VfsStat,
 ) -> Result<(), SyscallError> {
-    let process =
-        get_process(current_pid().ok_or(SyscallError::ESRCH)?).ok_or(SyscallError::ESRCH)?;
-    let namespace = process.lock().user_ns.clone();
-    let mut mapped = *stat;
-    mapped.uid = namespace.map_uid_to_ns(stat.uid).unwrap_or(65534);
-    mapped.gid = namespace.map_gid_to_ns(stat.gid).unwrap_or(65534);
-    let stat = &mapped;
+    copy_vfs_stat_to_user_fast(user_dst, stat, None)
+}
+
+#[inline]
+pub(super) fn copy_vfs_stat_to_user_fast(
+    user_dst: *mut VfsStat,
+    stat: &VfsStat,
+    is_root_user_ns: Option<bool>,
+) -> Result<(), SyscallError> {
+    let mapped_storage;
+    let stat = if is_root_user_ns == Some(true) {
+        // Root user namespace is the identity UID/GID mapping: skip
+        // `PROCESS_TABLE.read()` + `Process.lock()` + `Arc::clone(&user_ns)`.
+        stat
+    } else {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let (uid, gid) = crate::process::with_process_ref(pid, |process| {
+            let ns = &process.lock().user_ns;
+            if ns.is_root() {
+                (stat.uid, stat.gid)
+            } else {
+                (
+                    ns.map_uid_to_ns(stat.uid).unwrap_or(65534),
+                    ns.map_gid_to_ns(stat.gid).unwrap_or(65534),
+                )
+            }
+        })
+        .ok_or(SyscallError::ESRCH)?;
+        mapped_storage = VfsStat { uid, gid, ..*stat };
+        &mapped_storage
+    };
     let mut buf = [0u8; mem::size_of::<VfsStat>()];
 
     macro_rules! put {
@@ -2436,17 +2500,22 @@ pub(super) fn copy_vfs_stat_to_user(
 /// This eliminates TOCTOU window in sys_fstatat where the path could be modified
 /// between checking the first byte and calling sys_stat.
 pub(super) fn sys_stat_internal(path_str: &str, statbuf: *mut VfsStat) -> SyscallResult {
-    // 获取 VFS stat 回调
-    let stat_fn = {
-        let callback = VFS_STAT_CALLBACK.lock();
-        *callback.as_ref().ok_or(SyscallError::ENOSYS)?
-    };
+    sys_stat_internal_ns(path_str, statbuf, None)
+}
+
+pub(super) fn sys_stat_internal_ns(
+    path_str: &str,
+    statbuf: *mut VfsStat,
+    is_root_user_ns: Option<bool>,
+) -> SyscallResult {
+    // 获取 VFS stat 回调（无锁原子读取）
+    let stat_fn = get_vfs_stat_callback().ok_or(SyscallError::ENOSYS)?;
 
     // 调用 VFS stat
     let stat = stat_fn(path_str)?;
 
     // R113-1 FIX: Copy via zeroed buffer to avoid padding info leak
-    copy_vfs_stat_to_user(statbuf, &stat)?;
+    copy_vfs_stat_to_user_fast(statbuf, &stat, is_root_user_ns)?;
 
     Ok(0)
 }
@@ -2470,45 +2539,74 @@ pub(super) fn sys_stat_internal(path_str: &str, statbuf: *mut VfsStat) -> Syscal
 /// 此修复解决了 R41-1 安全漏洞：之前的实现返回虚假的 S_IFREG|0644
 /// 给所有 fd>2，导致类型混淆和安全策略绕过。现在正确返回文件
 /// 类型（普通文件、FIFO 等），使安全检查能够正确判断 fd 类型。
-pub(super) fn sys_fstat(fd: i32, statbuf: *mut VfsStat) -> SyscallResult {
+pub(super) fn sys_fstat(
+    fd: i32,
+    statbuf: *mut VfsStat,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     // 验证 statbuf 指针
     if statbuf.is_null() {
         return Err(SyscallError::EFAULT);
     }
 
     validate_user_ptr(statbuf as *const u8, mem::size_of::<VfsStat>())?;
-    verify_user_memory(statbuf as *const u8, mem::size_of::<VfsStat>(), true)?;
 
     // 负数 fd 无效
     if fd < 0 {
         return Err(SyscallError::EBADF);
     }
 
-    // 获取 stat 数据
-    let stat = {
-        // R41-1 FIX: 查询 fd 对象获取真实元数据
-        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-        // R131-4 FIX: Release process lock before calling VFS stat() callback.
-        // Holding the process lock across inode.stat() creates a lock ordering
-        // inversion risk: process lock → procfs → PROCESS_TABLE (reverse of
-        // normal signal delivery path: PROCESS_TABLE → process lock).
-        // Same clone_box() pattern as R130-2 sys_lseek fix.
-        let fd_obj = {
+    enum FstatStep {
+        Done(Result<VfsStat, SyscallError>),
+        Slow(crate::process::FileDescriptor),
+    }
+
+    // R41-1 + R131-4 FIX: Leaf-safe descriptors (RamFsInode under permissive LSM,
+    // pipes, sockets, console, eventfd/timerfd/signalfd/epoll) compute metadata
+    // inline without Box/Arc allocation. Any descriptor that may touch procfs,
+    // blocking VFS locks, or enforcing LSM falls back to cloning out and calling
+    // `stat()` strictly outside the Process lock.
+    let (step, is_root_user_ns) = match entry_proc {
+        Some(process) => {
             let proc = process.lock();
-            let cloned = proc
-                .get_fd(fd)
-                .ok_or(SyscallError::EBADF)?
-                .try_clone_box()
-                .map_err(|_| SyscallError::ENOMEM)?;
-            cloned
-        };
-        // Process lock released here — safe for VFS/procfs operations
-        fd_obj.stat()?
+            let is_root = proc.user_ns.is_root();
+            let fd_ref = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            let step = if let Some(res) = fd_ref.try_stat_fast() {
+                FstatStep::Done(res)
+            } else {
+                FstatStep::Slow(fd_ref.try_clone_box().map_err(|_| SyscallError::ENOMEM)?)
+            };
+            (step, is_root)
+        }
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(
+                pid,
+                |process| -> Result<(FstatStep, bool), SyscallError> {
+                    let proc = process.lock();
+                    let is_root = proc.user_ns.is_root();
+                    let fd_ref = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+                    let step = if let Some(res) = fd_ref.try_stat_fast() {
+                        FstatStep::Done(res)
+                    } else {
+                        FstatStep::Slow(fd_ref.try_clone_box().map_err(|_| SyscallError::ENOMEM)?)
+                    };
+                    Ok((step, is_root))
+                },
+            )
+            .ok_or(SyscallError::ESRCH)??
+        }
     };
 
-    // R113-1 FIX: Copy via zeroed buffer to avoid padding info leak
-    copy_vfs_stat_to_user(statbuf, &stat)?;
+    let stat = match step {
+        FstatStep::Done(res) => res?,
+        FstatStep::Slow(fd_obj) => fd_obj.stat()?,
+    };
+
+    // R113-1 FIX: Copy via zeroed buffer to avoid padding info leak.
+    // Pure read-only syscall: hardware exception table in `copy_to_user` handles
+    // unmapped/read-only user pointers directly without a redundant page walk.
+    copy_vfs_stat_to_user_fast(statbuf, &stat, Some(is_root_user_ns))?;
 
     Ok(0)
 }
@@ -2925,54 +3023,32 @@ pub(super) fn sys_pivot_root(new_root: *const u8, put_old: *const u8) -> Syscall
 }
 
 pub(super) fn sys_change_directory(path: *const u8, root: bool) -> SyscallResult {
-    if path.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-    let bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path = core::str::from_utf8(&bytes).map_err(|_| SyscallError::EINVAL)?;
-    (crate::fs_context::callbacks()?.change_directory)(path, root)?;
-    Ok(0)
+    with_user_path_str(path, |path_str| {
+        (crate::fs_context::callbacks()?.change_directory)(path_str, root)?;
+        Ok(0)
+    })
 }
 
 /// sys_mkdir - 创建目录
 pub(super) fn sys_mkdir(path: *const u8, mode: u32) -> SyscallResult {
-    if path.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
-
-    // R172-X-F4: the syscall-layer path-hash LSM prehook is REMOVED. VFS Manager::create
-    // fires hook_file_mkdir ONCE with the REVALIDATED parent inode (manager.rs:1136, under
-    // the create lock) — a coherent inode-keyed MAC object the syscall layer (no lookup /
-    // lock / inode context) could only approximate with a path-hash, yielding an incoherent
-    // double-keyed decision + a double audit-emit on denial. A denial now surfaces as the
-    // VFS error (FsError::PermDenied -> EACCES), matching create/open post-R105-1.
-    let create_fn = VFS_CREATE_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
-    create_fn(path_str, mode & 0o7777, true)?;
-    Ok(0)
+    with_user_path_str(path, |path_str| {
+        // R172-X-F4: VFS Manager::create fires hook_file_mkdir ONCE with the
+        // REVALIDATED parent inode under the create lock.
+        let create_fn = get_vfs_create_callback().ok_or(SyscallError::ENOSYS)?;
+        create_fn(path_str, mode & 0o7777, true)?;
+        Ok(0)
+    })
 }
 
 /// sys_rmdir - 删除空目录
 pub(super) fn sys_rmdir(path: *const u8) -> SyscallResult {
-    if path.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
-
-    // R172-X-F4-FOLLOWON: the POSIX dir-vs-file gate is NO LONGER a separate syscall-layer
-    // stat(path) (which raced the actual removal — a file<->dir swap between the stat and the
-    // unlink could make rmdir remove a file). It is folded into the VFS unlink contract via
-    // `must_be_dir = Some(true)`, enforced against the FINAL revalidated inode ATOMICALLY with
-    // the removal (manager.rs -> fs.unlink). ENOTDIR is preserved via FsError::NotDir. The MAC
-    // gate (hook_file_rmdir) still fires ONCE in Manager::unlink with the revalidated parent
-    // inode (R172-X-F4).
-    let unlink_fn = VFS_UNLINK_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
-    unlink_fn(path_str, Some(true))?;
-    Ok(0)
+    with_user_path_str(path, |path_str| {
+        // R172-X-F4-FOLLOWON: POSIX dir-vs-file gate is enforced atomically
+        // inside VFS unlink via `must_be_dir = Some(true)`.
+        let unlink_fn = get_vfs_unlink_callback().ok_or(SyscallError::ENOSYS)?;
+        unlink_fn(path_str, Some(true))?;
+        Ok(0)
+    })
 }
 
 /// sys_link - 创建硬链接
@@ -3050,18 +3126,14 @@ pub(super) fn sys_symlink(target: *const u8, linkpath: *const u8) -> SyscallResu
         crate::usercopy::copy_user_cstring(linkpath).map_err(|_| SyscallError::EFAULT)?;
     let linkpath_str = core::str::from_utf8(&linkpath_bytes).map_err(|_| SyscallError::EINVAL)?;
 
-    // 2. Call VFS symlink callback
-    let symlink_fn = VFS_SYMLINK_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
+    // 2. Call VFS symlink callback (lock-free atomic load)
+    let symlink_fn = get_vfs_symlink_callback().ok_or(SyscallError::ENOSYS)?;
     symlink_fn(linkpath_str, target_str)?;
 
     Ok(0)
 }
 
 /// sys_readlink - read value of symbolic link
-///
-/// # M0-6 SLICE 3 - DEFERRED per plan
-///
-/// Blocked on same issues as sys_symlink (see above).
 pub(super) fn sys_readlink(path: *const u8, buf: *mut u8, bufsiz: usize) -> SyscallResult {
     // M0-6 SLICE 3: Read symbolic link target
     if path.is_null() || buf.is_null() {
@@ -3074,15 +3146,10 @@ pub(super) fn sys_readlink(path: *const u8, buf: *mut u8, bufsiz: usize) -> Sysc
         return Err(SyscallError::EINVAL);
     }
 
-    // 1. Copy path from userspace (SMAP-safe)
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
+    let readlink_fn = get_vfs_readlink_callback().ok_or(SyscallError::ENOSYS)?;
+    let target = with_user_path_str(path, |path_str| readlink_fn(path_str))?;
 
-    // 2. Call VFS readlink callback to get target
-    let readlink_fn = VFS_READLINK_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
-    let target = readlink_fn(path_str)?;
-
-    // 3. Copy to userspace (truncate if needed, NO null terminator per POSIX)
+    // Copy to userspace (truncate if needed, NO null terminator per POSIX)
     let copy_len = target.len().min(bufsiz);
     if copy_len > 0 {
         let target_bytes = target.as_bytes();
@@ -3095,22 +3162,11 @@ pub(super) fn sys_readlink(path: *const u8, buf: *mut u8, bufsiz: usize) -> Sysc
 
 /// sys_unlink - 删除文件
 pub(super) fn sys_unlink(path: *const u8) -> SyscallResult {
-    if path.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
-
-    // R172-X-F4-FOLLOWON: the "不允许删除目录 (应使用rmdir)" gate is NO LONGER a separate
-    // syscall-layer stat(path) (which raced the actual removal — a file<->dir swap between the
-    // stat and the unlink could make unlink remove a directory). It is folded into the VFS
-    // unlink contract via `must_be_dir = Some(false)`, enforced against the FINAL revalidated
-    // inode ATOMICALLY with the removal. EISDIR is preserved via FsError::IsDir. The MAC gate
-    // (hook_file_unlink) still fires ONCE in Manager::unlink (R172-X-F4).
-    let unlink_fn = VFS_UNLINK_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
-    unlink_fn(path_str, Some(false))?;
-    Ok(0)
+    let unlink_fn = get_vfs_unlink_callback().ok_or(SyscallError::ENOSYS)?;
+    with_user_path_str(path, |path_str| {
+        unlink_fn(path_str, Some(false))?;
+        Ok(0)
+    })
 }
 
 // ===== M0-6 slice 2: rename(82) / renameat(264) / renameat2(316) =====
@@ -3146,7 +3202,7 @@ pub(super) fn copy_rename_paths(
 /// double-keyed the decision (incoherent vs the VFS ino key) and double-emitted the audit
 /// record on denial; a denial now surfaces as the VFS error (EACCES).
 pub(super) fn do_rename_str(old_str: &str, new_str: &str, noreplace: bool) -> SyscallResult {
-    let rename_fn = VFS_RENAME_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
+    let rename_fn = get_vfs_rename_callback().ok_or(SyscallError::ENOSYS)?;
     rename_fn(old_str, new_str, noreplace)?;
     Ok(0)
 }
@@ -3204,13 +3260,10 @@ pub(super) fn sys_access(path: *const u8, mode: i32) -> SyscallResult {
     if mode & !7 != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if path.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
-    (crate::fs_context::callbacks()?.access)(path_str, mode)?;
-    Ok(0)
+    with_user_path_str(path, |path_str| {
+        (crate::fs_context::callbacks()?.access)(path_str, mode)?;
+        Ok(0)
+    })
 }
 
 /// sys_lstat - 获取符号链接状态
@@ -3218,62 +3271,54 @@ pub(super) fn sys_access(path: *const u8, mode: i32) -> SyscallResult {
 /// M0-6 SLICE 3: lstat now stats the LINK itself (no-follow), not its target.
 /// Falls back to sys_stat only if the no-follow callback is unregistered (e.g.
 /// pre-VFS-init), preserving prior behavior.
-pub(super) fn sys_lstat(path: *const u8, statbuf: *mut VfsStat) -> SyscallResult {
-    use crate::usercopy::copy_user_cstring;
-
+pub(super) fn sys_lstat(
+    path: *const u8,
+    statbuf: *mut VfsStat,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if path.is_null() || statbuf.is_null() {
         return Err(SyscallError::EFAULT);
     }
 
-    let path_str = {
-        let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-        if path_bytes.is_empty() {
+    with_user_path_str(path, |path_str| {
+        if path_str.is_empty() {
             return Err(SyscallError::EINVAL);
         }
-        try_str_to_string(core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?)?
-    };
-
-    sys_lstat_internal(&path_str, statbuf)
+        sys_lstat_internal_ns(path_str, statbuf, fast_cache.map(|c| c.is_root_user_ns))
+    })
 }
 
 /// Shared lstat core: no-follow stat with fall-back to follow-stat if the
 /// no-follow callback is not registered.
 pub(super) fn sys_lstat_internal(path_str: &str, statbuf: *mut VfsStat) -> SyscallResult {
-    let nofollow = *VFS_STAT_NOFOLLOW_CALLBACK.lock();
-    match nofollow {
+    sys_lstat_internal_ns(path_str, statbuf, None)
+}
+
+pub(super) fn sys_lstat_internal_ns(
+    path_str: &str,
+    statbuf: *mut VfsStat,
+    is_root_user_ns: Option<bool>,
+) -> SyscallResult {
+    match get_vfs_stat_nofollow_callback() {
         Some(cb) => {
             let stat = cb(path_str)?;
             // R113-1 padding-safe copy (same as sys_stat_internal).
-            copy_vfs_stat_to_user(statbuf, &stat)?;
+            copy_vfs_stat_to_user_fast(statbuf, &stat, is_root_user_ns)?;
             Ok(0)
         }
         // No-follow unavailable (pre-init): fall back to follow-stat.
-        None => sys_stat_internal(path_str, statbuf),
+        None => sys_stat_internal_ns(path_str, statbuf, is_root_user_ns),
     }
 }
 
 /// sys_fstatat - 相对路径stat
-///
-/// 当前仅支持AT_FDCWD或绝对路径。
-///
-/// # R154-8 FIX: AT_SYMLINK_NOFOLLOW documentation
-/// The `flags` parameter (including AT_SYMLINK_NOFOLLOW = 0x100) is currently
-/// ignored because the VFS does not implement symbolic links. When symlink
-/// support is added, this function must inspect `flags` and branch on
-/// AT_SYMLINK_NOFOLLOW to lstat() the link itself rather than its target.
-///
-/// # R96-5 FIX: TOCTOU Protection
-/// Copies the entire path once and uses the kernel copy for both the
-/// check and the actual operation, eliminating the window where an
-/// attacker could modify the path between check and use.
 pub(super) fn sys_fstatat(
     dirfd: i32,
     path: *const u8,
     statbuf: *mut VfsStat,
     flags: i32,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
 ) -> SyscallResult {
-    use crate::usercopy::copy_user_cstring;
-
     if path.is_null() || statbuf.is_null() {
         return Err(SyscallError::EFAULT);
     }
@@ -3285,22 +3330,19 @@ pub(super) fn sys_fstatat(
         return Err(SyscallError::EINVAL);
     }
 
-    let path_str = {
-        let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-        if path_bytes.is_empty() && (flags & AT_EMPTY_PATH == 0) {
+    let ext = get_vfs_extended_callbacks()?;
+    let (stat, _) = with_user_path_str(path, |path_str| {
+        if path_str.is_empty() && (flags & AT_EMPTY_PATH == 0) {
             return Err(SyscallError::ENOENT);
         }
-        try_str_to_string(core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?)?
-    };
-
-    let ext = get_vfs_extended_callbacks()?;
-    let (stat, _) = (ext.stat_at)(
-        dirfd,
-        &path_str,
-        flags & AT_SYMLINK_NOFOLLOW == 0,
-        flags & AT_EMPTY_PATH != 0,
-    )?;
-    copy_vfs_stat_to_user(statbuf, &stat)?;
+        (ext.stat_at)(
+            dirfd,
+            path_str,
+            flags & AT_SYMLINK_NOFOLLOW == 0,
+            flags & AT_EMPTY_PATH != 0,
+        )
+    })?;
+    copy_vfs_stat_to_user_fast(statbuf, &stat, fast_cache.map(|c| c.is_root_user_ns))?;
     Ok(0)
 }
 
@@ -3356,8 +3398,6 @@ pub(super) fn sys_statx(
     _mask: u32,
     statxbuf: *mut u8,
 ) -> SyscallResult {
-    use crate::usercopy::copy_user_cstring;
-
     const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
     const AT_NO_AUTOMOUNT: i32 = 0x800;
     const AT_EMPTY_PATH: i32 = 0x1000;
@@ -3371,18 +3411,18 @@ pub(super) fn sys_statx(
     if flags & !ALLOWED_FLAGS != 0 {
         return Err(SyscallError::EINVAL);
     }
-    let path_bytes = copy_user_cstring(pathname).map_err(|_| SyscallError::EFAULT)?;
-    if path_bytes.is_empty() && (flags & AT_EMPTY_PATH == 0) {
-        return Err(SyscallError::ENOENT);
-    }
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
     let ext = get_vfs_extended_callbacks()?;
-    let (stat, mnt_id) = (ext.stat_at)(
-        dirfd,
-        path_str,
-        flags & AT_SYMLINK_NOFOLLOW == 0,
-        flags & AT_EMPTY_PATH != 0,
-    )?;
+    let (stat, mnt_id) = with_user_path_str(pathname, |path_str| {
+        if path_str.is_empty() && (flags & AT_EMPTY_PATH == 0) {
+            return Err(SyscallError::ENOENT);
+        }
+        (ext.stat_at)(
+            dirfd,
+            path_str,
+            flags & AT_SYMLINK_NOFOLLOW == 0,
+            flags & AT_EMPTY_PATH != 0,
+        )
+    })?;
     let wire = serialize_statx(&stat, mnt_id);
     crate::usercopy::copy_to_user_safe(statxbuf, &wire).map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
@@ -3717,8 +3757,8 @@ pub(super) fn sys_ftruncate(fd: i32, length: i64) -> SyscallResult {
         return Err(SyscallError::EINVAL);
     }
 
-    // 通过回调执行截断
-    let truncate_fn = VFS_TRUNCATE_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
+    // 通过回调执行截断（无锁原子读取）
+    let truncate_fn = get_vfs_truncate_callback().ok_or(SyscallError::ENOSYS)?;
     truncate_fn(fd, length as u64)?;
     Ok(0)
 }
@@ -5043,7 +5083,12 @@ mod getdents_cookie_tests {
     }
 }
 
-pub(super) fn sys_getdents64(fd: i32, dirp: *mut u8, count: usize) -> SyscallResult {
+pub(super) fn sys_getdents64(
+    fd: i32,
+    dirp: *mut u8,
+    count: usize,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if fd < 0 {
         return Err(SyscallError::EBADF);
     }
@@ -5055,24 +5100,18 @@ pub(super) fn sys_getdents64(fd: i32, dirp: *mut u8, count: usize) -> SyscallRes
     // even with large user buffers. Uses the residual-derived MAX_RW_SIZE (R180-10).
     let budget = count.min(MAX_RW_SIZE);
 
-    // J2-10: per-cgroup VFS dir-enumeration budget (vfs_dir.max). Resolve the
-    // cgroup id FIRST (current_cgroup_id releases the Process lock before we
-    // charge — INV-2: cgroup charges never run under the Process lock). The RAII
-    // guard charges at construction and uncharges on Ok and every early `?` Err
-    // return through Drop, covering the lifetime of both the `entries` Vec and the
-    // per-entry serialization buffers below. (The kernel is built panic=abort, so
-    // Drop does not run on panic — but a panic halts the kernel, making the
-    // transient charge moot.) When the
-    // tenant's budget is tight it grants a SMALLER amount → a graceful getdents64
-    // short read (the next call resumes from the advanced offset); it never fails
-    // the syscall or returns a false EOD. Root id==0 is exempt (full budget).
-    let vfs_cg = crate::process::current_cgroup_id().unwrap_or(0);
+    // J2-10: per-cgroup VFS dir-enumeration budget (vfs_dir.max). Reuse cached
+    // cgroup_id from `SyscallEntryFastCache` when available (zero PCB locks).
+    let vfs_cg = match fast_cache {
+        Some(cache) => cache.cgroup_id,
+        None => crate::process::current_cgroup_id().unwrap_or(0),
+    };
     let vfs_guard = crate::cgroup::VfsDirBudgetGuard::charge(vfs_cg, budget);
     let budget = vfs_guard.granted();
 
     // The VFS callback keeps the shared directory offset locked and uncommitted
     // until `copy_dirents_to_user` succeeds.
-    let readdir_fn = VFS_READDIR_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
+    let readdir_fn = get_vfs_readdir_callback().ok_or(SyscallError::ENOSYS)?;
     readdir_fn(fd, budget, dirp, copy_dirents_to_user)
 }
 
@@ -5237,10 +5276,8 @@ pub(super) fn sys_readlinkat(
     if bufsiz == 0 {
         return Err(SyscallError::EINVAL);
     }
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
     let ext = get_vfs_extended_callbacks()?;
-    let target = (ext.readlink_at)(dirfd, path_str)?;
+    let target = with_user_path_str(path, |path_str| (ext.readlink_at)(dirfd, path_str))?;
     let copy_len = target.len().min(bufsiz);
     if copy_len > 0 {
         crate::usercopy::copy_to_user_safe(buf, &target.as_bytes()[..copy_len])
@@ -5261,14 +5298,11 @@ pub(super) fn sys_faccessat2(dirfd: i32, path: *const u8, mode: i32, flags: i32)
     if mode & !7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if path.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
     let ext = get_vfs_extended_callbacks()?;
-    (ext.access_at)(dirfd, path_str, mode, flags)?;
-    Ok(0)
+    with_user_path_str(path, |path_str| {
+        (ext.access_at)(dirfd, path_str, mode, flags)?;
+        Ok(0)
+    })
 }
 
 /// Parse one Linux `struct timespec` (16 bytes) for `utimensat(2)`.
