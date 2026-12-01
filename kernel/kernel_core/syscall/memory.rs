@@ -6387,8 +6387,14 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             //
             // R147-1 FIX: Record the in-flight charge under the process lock so
             // compute_cgroup_charged_bytes() includes it during cgroup migration.
+            enum PathAPlan {
+                Skip,
+                LazyDone,
+                Eager(Option<crate::process::FileMmapRegion>),
+            }
+
             // Read cgroup_id fresh (not from Phase 0) in case migration occurred.
-            let region_file: Option<crate::process::FileMmapRegion> = {
+            let path_a_plan: PathAPlan = {
                 let proc = process.lock();
                 let cgroup_id = proc.cgroup_id;
                 if cgroup::try_charge_memory(cgroup_id, region_len as u64).is_err() {
@@ -6401,83 +6407,102 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     cgroup::uncharge_memory(cgroup_id, region_len as u64);
                     return Err(SyscallError::EAGAIN);
                 }
-                // R162-3 FIX: Accumulate instead of overwrite to prevent concurrent
-                // mprotect operations from clobbering each other's pending charge.
-                mm.mprotect_pending_bytes =
-                    mm.mprotect_pending_bytes.saturating_add(region_len as u64);
-                // R149-6 FIX: Set transient flag so concurrent munmap sees
-                // the in-flight mprotect and returns EBUSY.
-                // R164-2 FIX: Check if PENDING_MPROTECT is already set by a
-                // concurrent mprotect on the same region. Without this, two
-                // CLONE_VM threads can both charge cgroup and proceed to PT
-                // ops, then one's rollback clears the flag, causing the
-                // other's commit check to fail — leaking frames.
-                let is_file_entry = if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
-                    if entry.is_pending_mprotect() {
-                        mm.mprotect_pending_bytes =
-                            mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
-                        drop(mm);
-                        let cgroup_id = proc.cgroup_id;
-                        drop(proc);
-                        cgroup::uncharge_memory(cgroup_id, region_len as u64);
-                        return Err(SyscallError::EBUSY);
-                    }
-                    // next-phase #11 (symmetric with R168 Path B / IM-12): the
-                    // MmState lock was FREE between Phase-0 classification and this
-                    // claim, so a concurrent op on a CLONE_VM sibling may have
-                    // (a) demoted this region away from PROT_NONE, (b) marked it
-                    // transient — a racing munmap's PENDING_UNMAP or mmap's
-                    // PENDING_MAP — or (c) split/resized it so the live length no
-                    // longer matches the stale Phase-0 `region_len`. Committing
-                    // Path A with that stale length would rewrite a wrong-length
-                    // entry (overlapping a neighbour) AND over-charge the cgroup.
-                    // Re-validate the live entry against the snapshot exactly as
-                    // Path B does; on any mismatch roll back THIS region's charge
-                    // and skip it (POSIX mprotect permits partial application).
-                    // After we set PENDING_MPROTECT, concurrent split/munmap both
-                    // bail on has_transient() for the entire Step 2 window, so
-                    // `region_len` is guaranteed to remain the live length through
-                    // the Step 3 commit below.
-                    if !entry.is_prot_none() || entry.has_transient() || entry.len() != region_len {
-                        mm.mprotect_pending_bytes =
-                            mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
-                        drop(mm);
-                        drop(proc);
-                        cgroup::uncharge_memory(cgroup_id, region_len as u64);
-                        continue;
-                    }
-                    entry.set_pending_mprotect();
-                    entry.is_file()
-                } else {
-                    // Region vanished between Phase 0 classification and here;
-                    // roll back the charge and fail.
-                    // R162-3 FIX: Decrement instead of zeroing to preserve
-                    // other concurrent mprotect operations' pending charges.
-                    mm.mprotect_pending_bytes =
-                        mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
+                let Some(entry_copy) = mm.mmap_regions.get(&region_base).copied() else {
                     drop(mm);
                     drop(proc);
                     cgroup::uncharge_memory(cgroup_id, region_len as u64);
                     return Err(SyscallError::EFAULT);
                 };
-                if is_file_entry {
-                    match mm.file_regions.get(&region_base).cloned() {
-                        Some(fr) => Some(fr),
-                        None => {
-                            if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
-                                entry.clear_pending_mprotect();
-                            }
-                            mm.mprotect_pending_bytes =
-                                mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
-                            drop(mm);
-                            drop(proc);
-                            cgroup::uncharge_memory(cgroup_id, region_len as u64);
-                            return Err(SyscallError::EFAULT);
+                if entry_copy.is_pending_mprotect() {
+                    drop(mm);
+                    let cgroup_id = proc.cgroup_id;
+                    drop(proc);
+                    cgroup::uncharge_memory(cgroup_id, region_len as u64);
+                    return Err(SyscallError::EBUSY);
+                }
+                // next-phase #11 (symmetric with R168 Path B / IM-12): re-validate
+                // the live entry against the Phase-0 snapshot before mutating state.
+                if !entry_copy.is_prot_none()
+                    || entry_copy.has_transient()
+                    || entry_copy.len() != region_len
+                {
+                    drop(mm);
+                    drop(proc);
+                    cgroup::uncharge_memory(cgroup_id, region_len as u64);
+                    PathAPlan::Skip
+                } else if !entry_copy.is_file()
+                    && !entry_copy.is_shared()
+                    && !entry_copy.is_mlocked()
+                    && (mm.mlockall_flags & (MCL_FUTURE as u32)) == 0
+                    && {
+                        #[cfg(feature = "syscall_test")]
+                        {
+                            region_len / 0x1000 < POPULATE_REPORT_PAGES
+                        }
+                        #[cfg(not(feature = "syscall_test"))]
+                        {
+                            true
                         }
                     }
+                    && admit_lazy_anon_overcommit(region_len / 0x1000)
+                {
+                    // Phase 2: Private anonymous PROT_NONE -> real upgrade (e.g.
+                    // musl pthread_create's 128 KiB guard+stack mprotect) defers
+                    // physical allocation and PTE installation to demand paging,
+                    // matching sys_mmap's LAZY_ANON | UNFAULTED contract while
+                    // keeping identical upfront cgroup::try_charge_memory accounting.
+                    if mm
+                        .reserve_shared_fault_pt(Some((region_base, region_len)))
+                        .is_err()
+                    {
+                        drop(mm);
+                        drop(proc);
+                        cgroup::uncharge_memory(cgroup_id, region_len as u64);
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    let preserved = entry_copy.committed_flags_excluding_prot();
+                    let lazy_entry = MmapEntry::from_len_flags(
+                        region_len,
+                        preserved
+                            | new_prot_flags
+                            | MMAP_REGION_FLAG_LAZY_ANON
+                            | MMAP_REGION_FLAG_UNFAULTED,
+                    );
+                    debug_validate_mmap_entry(lazy_entry);
+                    if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
+                        *slot = lazy_entry;
+                    }
+                    mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(region_len as u64);
+                    PathAPlan::LazyDone
                 } else {
-                    None
+                    // Eager path (file-backed, shared, mlocked, MCL_FUTURE, or
+                    // overcommit-capped): arm PENDING_MPROTECT + mprotect_pending_bytes
+                    // across Step 2's lock-dropped population window (R149-6 / R162-3 / R164-2).
+                    let file_opt = if entry_copy.is_file() {
+                        match mm.file_regions.get(&region_base).cloned() {
+                            Some(fr) => Some(fr),
+                            None => {
+                                drop(mm);
+                                drop(proc);
+                                cgroup::uncharge_memory(cgroup_id, region_len as u64);
+                                return Err(SyscallError::EFAULT);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    mm.mprotect_pending_bytes =
+                        mm.mprotect_pending_bytes.saturating_add(region_len as u64);
+                    if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
+                        slot.set_pending_mprotect();
+                    }
+                    PathAPlan::Eager(file_opt)
                 }
+            };
+
+            let region_file = match path_a_plan {
+                PathAPlan::Skip | PathAPlan::LazyDone => continue,
+                PathAPlan::Eager(fr) => fr,
             };
 
             // Step 2: Allocate zeroed/file-backed frames + map pages.
@@ -6897,12 +6922,56 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
     }
 
-    // Reserve rollback storage before claiming metadata or touching a PTE.
-    let page_count = len_aligned / 0x1000;
-    let mut previous_pte_flags: Vec<(Page, PageTableFlags)> = Vec::new();
-    previous_pte_flags
-        .try_reserve_exact(page_count)
-        .map_err(|_| SyscallError::ENOMEM)?;
+    // Stack-inline rollback storage for small mprotect ranges (<= 8 pages) so
+    // hot single-page mprotect toggles incur zero heap allocation; larger ranges
+    // spill to a pre-reserved Vec before claiming VMA metadata or touching PTEs.
+    const SMALL_PTE_ROLLBACK_INLINE: usize = 8;
+    enum SmallPteRollback {
+        Inline {
+            buf: [core::mem::MaybeUninit<(Page, PageTableFlags)>; SMALL_PTE_ROLLBACK_INLINE],
+            len: usize,
+        },
+        Heap(Vec<(Page, PageTableFlags)>),
+    }
+    impl SmallPteRollback {
+        fn try_with_capacity(cap: usize) -> Result<Self, SyscallError> {
+            if cap <= SMALL_PTE_ROLLBACK_INLINE {
+                Ok(Self::Inline {
+                    buf: [const { core::mem::MaybeUninit::uninit() }; SMALL_PTE_ROLLBACK_INLINE],
+                    len: 0,
+                })
+            } else {
+                let mut v = Vec::new();
+                v.try_reserve_exact(cap).map_err(|_| SyscallError::ENOMEM)?;
+                Ok(Self::Heap(v))
+            }
+        }
+        #[inline]
+        fn push(&mut self, item: (Page, PageTableFlags)) {
+            match self {
+                Self::Inline { buf, len } => {
+                    buf[*len].write(item);
+                    *len += 1;
+                }
+                Self::Heap(v) => v.push(item),
+            }
+        }
+        #[inline]
+        fn as_slice(&self) -> &[(Page, PageTableFlags)] {
+            match self {
+                Self::Inline { buf, len } => {
+                    // lint-repr-c-copy: allow (typed slice view over initialized MaybeUninit<(Page, PageTableFlags)> prefix, not byte serialization)
+                    unsafe {
+                        core::slice::from_raw_parts(
+                            buf.as_ptr().cast::<(Page, PageTableFlags)>(),
+                            *len,
+                        )
+                    }
+                }
+                Self::Heap(v) => v.as_slice(),
+            }
+        }
+    }
 
     let mut pte_reservation = {
         let mut mm = mm_arc.lock();
@@ -6910,6 +6979,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             return Err(SyscallError::EAGAIN);
         }
         let mut coverage = addr;
+        let mut all_unfaulted = true;
         for (&region_base, entry) in mm.mmap_regions.range(addr..end) {
             if entry.has_transient() {
                 return Err(SyscallError::EBUSY);
@@ -6917,10 +6987,23 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             if region_base > coverage {
                 return Err(SyscallError::ENOMEM);
             }
+            if !entry.is_unfaulted() {
+                all_unfaulted = false;
+            }
             coverage = coverage.max(region_base.saturating_add(entry.len()));
         }
         if coverage < end {
             return Err(SyscallError::ENOMEM);
+        }
+        // Phase 2 fast path: when every covered VMA is still UNFAULTED (zero
+        // PTEs have ever been installed, e.g. right after lazy PROT_NONE -> RW
+        // upgrade or fresh lazy mmap), update VMA protection bits in-place with
+        // zero PT_LOCK, zero heap allocation, and zero TLB shootdown.
+        if all_unfaulted {
+            for (_, entry) in mm.mmap_regions.range_mut(addr..end) {
+                entry.rewrite_prot_bits(new_prot_flags);
+            }
+            return Ok(0);
         }
         for (_, entry) in mm.mmap_regions.range_mut(addr..end) {
             entry.set_pending_mprotect();
@@ -6933,10 +7016,15 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
     };
 
-    // N3.6: Bound each PT_LOCK (IF=0) hold in mprotect Path B to 2 MiB (512 pages)
+    // Reserve rollback storage before touching a PTE.
+    let page_count = len_aligned / 0x1000;
+    let mut previous_pte_flags = SmallPteRollback::try_with_capacity(page_count)?;
+
+    // N3.6: Bound each PT_LOCK (IF=0) hold in mprotect Path C to 2 MiB (512 pages)
     // and cond_resched() between chunks while `MprotectPteReservation` pins the VMA.
     const MPROTECT_HOLD_CHUNK_BYTES: usize = 512 * 0x1000; // 2 MiB
     let mut chunk_off = 0usize;
+    let mut touched_any_pte = false;
     while chunk_off < len_aligned {
         let chunk_end = (chunk_off + MPROTECT_HOLD_CHUNK_BYTES).min(len_aligned);
         let chunk_res: Result<(), SyscallError> = unsafe {
@@ -6953,12 +7041,15 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         // Restore every page already touched before releasing the
                         // VMA claim. Capacity was reserved up front, so rollback
                         // itself cannot allocate or fail for lack of bookkeeping.
-                        for &(rollback_page, rollback_flags) in previous_pte_flags.iter().rev() {
+                        for &(rollback_page, rollback_flags) in
+                            previous_pte_flags.as_slice().iter().rev()
+                        {
                             let _ = manager.update_flags(rollback_page, rollback_flags);
                         }
                         mm::flush_current_as_range(VirtAddr::new(addr as u64), chunk_end);
                         return Err(SyscallError::EFAULT);
                     }
+                    touched_any_pte = true;
                 }
                 Ok(())
             })
@@ -6970,8 +7061,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
     }
 
-    // 刷新 TLB
-    mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+    // 刷新 TLB（仅在至少修改了一个存在页表项时才刷新）
+    if touched_any_pte {
+        mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+    }
 
     // R145-2 FIX: Update mmap_regions protection display bits to match the
     // new PTE flags.  Path A/B already handled PROT_NONE transitions above;

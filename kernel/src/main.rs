@@ -830,10 +830,20 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // switching in syscall entry/exit and enter_usermode() IRETQ paths.
         // All pre-requisite bugs (R118-2, R118-4, R118-5, R118-7) are fixed.
         //
-        // KPTI is enabled unconditionally: all pre-Whiskey Lake Intel CPUs are
-        // vulnerable to Meltdown. A future refinement could check CPUID for
-        // IA32_ARCH_CAPABILITIES.RDCL_NO and skip enablement on safe CPUs.
-        security::kaslr::enable_kpti();
+        // R118-3 / Phase 2: Linux-aligned Meltdown mitigation gate.
+        //
+        // Enable KPTI on every CPU that does NOT explicitly advertise
+        // IA32_ARCH_CAPABILITIES.RDCL_NO == 1 (fail-closed: always enabled on
+        // qemu64, pre-Whiskey Lake Intel CPUs, and unknown CPUs; APs also
+        // verify RDCL_NO in spectre::init_cpu() when KPTI is skipped).
+        if !security::spectre::is_meltdown_immune() {
+            security::kaslr::enable_kpti();
+            klog_always!("      ✓ KPTI enabled (dual page-table roots active)");
+        } else {
+            klog_always!(
+                "      ✓ KPTI skipped (CPU advertises IA32_ARCH_CAPABILITIES.RDCL_NO — Meltdown-immune)"
+            );
+        }
 
         klog_always!("      ✓ SYSCALL MSR configured");
         klog_always!("      ✓ Syscall frame callback registered");
