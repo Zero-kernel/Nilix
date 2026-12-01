@@ -36,18 +36,18 @@ fn resolve_epoll_fd_with_proc(
             return Err(SyscallError::EINVAL);
         };
         let cap_id = ep_file.cap_id_val();
-        let entry = proc
-            .capability_lookup(cap_id)
-            .map_err(cap_error_to_syscall)?;
-        if !entry.rights.contains(required_rights) {
-            return Err(SyscallError::EACCES);
-        }
-        match entry.object {
-            cap::CapObject::Epoll(id) if id == ep_file.epoll_id => {
-                Ok((id, ep_file.upgrade_cached()))
+        let expected_id = ep_file.epoll_id;
+        proc.capability_with_entry(cap_id, |entry| {
+            if !entry.rights.contains(required_rights) {
+                return Err(SyscallError::EACCES);
             }
-            _ => Err(SyscallError::EBADF),
-        }
+            match entry.object {
+                cap::CapObject::Epoll(id) if id == expected_id => Ok(()),
+                _ => Err(SyscallError::EBADF),
+            }
+        })
+        .map_err(cap_error_to_syscall)??;
+        Ok((expected_id, ep_file.upgrade_cached()))
     };
     let (epoll_id, cached) = match entry_proc {
         Some(p) => lookup(p)?,

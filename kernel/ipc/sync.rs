@@ -889,10 +889,24 @@ impl WaitQueue {
         // Dekker fast path: if no waiter is queued AND no waiter is currently
         // arming after the caller's condition publish, skip CLI/STI and lock.
         core::sync::atomic::fence(Ordering::SeqCst);
+        self.wake_one_after_seqcst()
+    }
+
+    /// Variant of [`Self::wake_one`] when the caller has ALREADY executed a
+    /// `SeqCst` operation (e.g., `notify_wait_key`'s `SeqCst` epoch bump)
+    /// strictly after publishing the shared wake condition. Preserves exact
+    /// Dekker ordering without a redundant back-to-back `mfence`.
+    #[inline]
+    pub fn wake_one_after_seqcst(&self) -> Option<ProcessId> {
         if self.queued_len.load(Ordering::Acquire) == 0 && self.arming.load(Ordering::Acquire) == 0
         {
             return None;
         }
+        self.wake_one_locked()
+    }
+
+    #[inline(never)]
+    fn wake_one_locked(&self) -> Option<ProcessId> {
         interrupts::without_interrupts(|| {
             let mut waiters = self.waiters.lock();
             while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
@@ -922,10 +936,22 @@ impl WaitQueue {
     /// 返回被唤醒的进程数量
     pub fn wake_all(&self) -> usize {
         core::sync::atomic::fence(Ordering::SeqCst);
+        self.wake_all_after_seqcst()
+    }
+
+    /// Variant of [`Self::wake_all`] when the caller has ALREADY executed a
+    /// `SeqCst` operation strictly after publishing the shared wake condition.
+    #[inline]
+    pub fn wake_all_after_seqcst(&self) -> usize {
         if self.queued_len.load(Ordering::Acquire) == 0 && self.arming.load(Ordering::Acquire) == 0
         {
             return 0;
         }
+        self.wake_all_locked()
+    }
+
+    #[inline(never)]
+    fn wake_all_locked(&self) -> usize {
         interrupts::without_interrupts(|| {
             let mut waiters = self.waiters.lock();
             let mut woken = 0usize;

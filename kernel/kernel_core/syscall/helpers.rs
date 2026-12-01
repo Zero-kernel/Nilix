@@ -1377,6 +1377,7 @@ pub struct VfsOpenProcessSnapshot {
     pub fs: crate::fs_context::FsContextState,
     pub umask: u16,
     pub snapshot_seq: u64,
+    pub cwd_omitted: bool,
 }
 
 pub type VfsOpenCallback = fn(

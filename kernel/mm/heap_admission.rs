@@ -722,7 +722,7 @@ pub fn current_owner_key() -> usize {
 /// global, class, owner, or UID limit so bounded kernel caches (e.g. recycled
 /// PCB pools and recycled pipe buffer pools) can release retained charges before
 /// an allocation fails with `ENOMEM`.
-const MAX_HEAP_CACHE_RECLAIM_CBS: usize = 4;
+const MAX_HEAP_CACHE_RECLAIM_CBS: usize = 8;
 static HEAP_CACHE_RECLAIM_CBS: [AtomicUsize; MAX_HEAP_CACHE_RECLAIM_CBS] =
     [const { AtomicUsize::new(0) }; MAX_HEAP_CACHE_RECLAIM_CBS];
 static HEAP_OWNER_CACHE_DRAIN_CBS: [AtomicUsize; MAX_HEAP_CACHE_RECLAIM_CBS] =

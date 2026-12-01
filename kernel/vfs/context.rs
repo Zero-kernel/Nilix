@@ -22,6 +22,9 @@ pub(crate) struct OperationContext {
     /// `Process.lock()` so `revalidate()` proves invariance in one L1 load
     /// when no filesystem/namespace/credential mutation occurred.
     snapshot_seq: u64,
+    /// True when `fs.cwd` was intentionally omitted for an absolute-path open
+    /// after verifying `cwd.is_some()` under the snapshot lock.
+    cwd_omitted: bool,
 }
 
 impl OperationContext {
@@ -52,6 +55,7 @@ impl OperationContext {
             fs,
             umask,
             snapshot_seq,
+            cwd_omitted,
         } = snapshot;
         let authorization = existing.derive();
         Self::finish_from_parts(
@@ -64,6 +68,7 @@ impl OperationContext {
             fs,
             umask,
             snapshot_seq,
+            cwd_omitted,
         )
     }
 
@@ -78,6 +83,7 @@ impl OperationContext {
         fs: FsContextState,
         umask: u16,
         snapshot_seq: u64,
+        cwd_omitted: bool,
     ) -> Result<Self, FsError> {
         let (uid, gid, groups, subject) = {
             let creds = authorization.read();
@@ -130,7 +136,7 @@ impl OperationContext {
                 (uid, gid, groups, subject)
             }
         };
-        if fs.root.is_none() || fs.cwd.is_none() {
+        if fs.root.is_none() || (!cwd_omitted && fs.cwd.is_none()) {
             return Err(FsError::PermDenied);
         }
         Ok(Self {
@@ -145,6 +151,7 @@ impl OperationContext {
             groups,
             subject,
             snapshot_seq,
+            cwd_omitted,
         })
     }
 
@@ -222,6 +229,7 @@ impl OperationContext {
             fs,
             umask,
             snapshot_seq,
+            false,
         )
     }
 
@@ -240,6 +248,7 @@ impl OperationContext {
             groups: AdmittedVec::new(HeapClass::Vfs),
             subject: lsm::ProcessCtx::new(0, 0, 0, 0, 0, 0),
             snapshot_seq: 0,
+            cwd_omitted: false,
         }
     }
 
@@ -249,6 +258,27 @@ impl OperationContext {
             self.gid,
             &self.groups,
             stat,
+            read,
+            write,
+            execute,
+        )
+    }
+
+    #[inline]
+    pub fn permits_dac(
+        &self,
+        dac: &crate::traits::DacMeta,
+        read: bool,
+        write: bool,
+        execute: bool,
+    ) -> bool {
+        super::manager::permission_bits_allow_dac(
+            self.uid,
+            self.gid,
+            &self.groups,
+            dac.perm,
+            dac.uid,
+            dac.gid,
             read,
             write,
             execute,
@@ -274,6 +304,11 @@ impl OperationContext {
                 return Ok(());
             }
             let proc = process.lock();
+            let fs_ok = if self.cwd_omitted {
+                proc.fs.matches_root(&self.fs)
+            } else {
+                proc.fs.matches(&self.fs)
+            };
             if !self
                 .authorization
                 .as_ref()
@@ -281,7 +316,7 @@ impl OperationContext {
                 .unwrap_or(false)
                 || !Arc::ptr_eq(&proc.mount_ns, &self.namespace)
                 || !Arc::ptr_eq(&proc.user_ns, &self.user_namespace)
-                || !proc.fs.matches(&self.fs)
+                || !fs_ok
             {
                 return Err(FsError::PermDenied);
             }

@@ -935,6 +935,11 @@ pub struct RamFsInode {
     /// N3.2c: Fast-path gate; stays `false` until a shared mapping loads a page.
     has_cached_pages: AtomicBool,
     meta: RwLock<Meta>,
+    /// Lock-free atomic mirrors of `meta.mode.perm` and `(meta.uid, meta.gid)`
+    /// updated under `self.meta.write()` in `setattr()` for zero-lock directory
+    /// traversal DAC checks (`dac_meta()`).
+    dac_perm: core::sync::atomic::AtomicU16,
+    dac_uid_gid: AtomicU64,
     kind: NodeKind,
     /// RF178-16 FIX: A removed directory may remain alive through an open file
     /// description, but it is no longer a valid topology parent.
@@ -1125,6 +1130,8 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
+            dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             kind: NodeKind::Dir {
                 state: RwLock::new(DirectoryState {
                     entries: FallibleOrderedMap::new(),
@@ -1162,6 +1169,8 @@ impl RamFsInode {
             cache_id,
             has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
+            dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             kind: NodeKind::File {
                 state: RwLock::new(FileState {
                     data: Vec::new(),
@@ -1205,6 +1214,8 @@ impl RamFsInode {
             cache_id,
             has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
+            dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             kind: NodeKind::File {
                 state: RwLock::new(FileState {
                     data: Vec::new(),
@@ -1245,6 +1256,8 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
+            dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             kind: NodeKind::Fifo {
                 channel,
                 _heap_charge: charge,
@@ -1279,6 +1292,8 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
+            dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             kind: NodeKind::Socket {
                 _heap_charge: charge,
             },
@@ -1330,6 +1345,8 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
+            dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             kind: NodeKind::Symlink {
                 state: RwLock::new(SymlinkState {
                     target: target_owned,
@@ -1751,6 +1768,17 @@ impl Inode for RamFsInode {
         })
     }
 
+    #[inline]
+    fn dac_meta(&self) -> Result<crate::traits::DacMeta, FsError> {
+        let ug = self.dac_uid_gid.load(Ordering::Acquire);
+        let perm = self.dac_perm.load(Ordering::Acquire);
+        Ok(crate::traits::DacMeta {
+            perm,
+            uid: (ug >> 32) as u32,
+            gid: ug as u32,
+        })
+    }
+
     fn open(
         self: Arc<Self>,
         flags: OpenFlags,
@@ -2111,6 +2139,11 @@ impl Inode for RamFsInode {
         if attr.clear_setid && !meta.mode.is_dir() {
             meta.mode.perm &= !0o6000;
         }
+        self.dac_perm.store(meta.mode.perm, Ordering::Release);
+        self.dac_uid_gid.store(
+            ((meta.uid as u64) << 32) | (meta.gid as u64),
+            Ordering::Release,
+        );
         if let Some(atime) = attr.atime {
             meta.atime = atime;
         }

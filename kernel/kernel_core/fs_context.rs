@@ -145,6 +145,35 @@ impl FsContextHandle {
         (shared.state.clone(), shared.umask)
     }
 
+    /// Coherent snapshot for `open()`: when `!need_cwd` (absolute pathname),
+    /// verifies `cwd.is_some()` without cloning `cwd`'s `Arc`, returning
+    /// `(state, umask, cwd_omitted)`.
+    pub fn snapshot_for_open(&self, need_cwd: bool) -> (FsContextState, u16, bool) {
+        let shared = self.inner.lock();
+        if !need_cwd && shared.state.cwd.is_some() {
+            let state = FsContextState {
+                root: shared.state.root.clone(),
+                cwd: None,
+                generation: shared.state.generation,
+            };
+            (state, shared.umask, true)
+        } else {
+            (shared.state.clone(), shared.umask, false)
+        }
+    }
+
+    /// Compare only `generation` and `root` when `cwd` was omitted for an
+    /// absolute-path snapshot.
+    pub fn matches_root(&self, previous: &FsContextState) -> bool {
+        let shared = self.inner.lock();
+        let same_root = match (&shared.state.root, &previous.root) {
+            (Some(l), Some(r)) => Arc::ptr_eq(l, r),
+            (None, None) => true,
+            _ => false,
+        };
+        shared.state.generation == previous.generation && same_root && shared.state.cwd.is_some()
+    }
+
     pub fn state(&self) -> FsContextState {
         self.inner.lock().state.clone()
     }

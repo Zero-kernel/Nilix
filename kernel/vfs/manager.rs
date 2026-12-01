@@ -160,17 +160,41 @@ pub(crate) fn permission_bits_allow(
     need_write: bool,
     need_exec: bool,
 ) -> bool {
+    permission_bits_allow_dac(
+        euid,
+        egid,
+        supplementary,
+        stat.mode.perm,
+        stat.uid,
+        stat.gid,
+        need_read,
+        need_write,
+        need_exec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn permission_bits_allow_dac(
+    euid: u32,
+    egid: u32,
+    supplementary: &[u32],
+    perm: u16,
+    uid: u32,
+    gid: u32,
+    need_read: bool,
+    need_write: bool,
+    need_exec: bool,
+) -> bool {
     // Host root (host-mapped euid == 0) bypasses all permission checks.
     if euid == 0 {
         return true;
     }
 
-    let perm = stat.mode.perm;
-
     // Determine which permission bits to check based on uid/gid (supplementary groups too).
-    let check_bits = if euid == stat.uid {
+    let check_bits = if euid == uid {
         (perm >> 6) & 0o7 // Owner: high bits (0o700)
-    } else if egid == stat.gid || supplementary.iter().any(|&g| g == stat.gid) {
+    } else if egid == gid || supplementary.iter().any(|&g| g == gid) {
         (perm >> 3) & 0o7 // Group (primary or supplementary): middle bits (0o070)
     } else {
         perm & 0o7 // Others: low bits (0o007)

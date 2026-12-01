@@ -453,6 +453,19 @@ impl CapTable {
         })
     }
 
+    /// Zero-clone in-place capability inspection under the table lock.
+    #[inline]
+    pub fn with_entry<R, F>(&self, cap_id: CapId, f: F) -> Result<R, CapError>
+    where
+        F: FnOnce(&CapEntry) -> R,
+    {
+        interrupts::without_interrupts(|| {
+            let inner = self.inner.lock();
+            let entry = inner.lookup(cap_id)?;
+            Ok(f(entry))
+        })
+    }
+
     /// Look up a capability by its ID.
     ///
     /// # Arguments

@@ -236,6 +236,16 @@ pub trait FileSystem: Send + Sync {
     }
 }
 
+/// Lightweight DAC permission metadata (`perm`, `uid`, `gid`) used during
+/// directory traversal without acquiring full `stat()` locks or building a
+/// 128-byte `Stat` struct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DacMeta {
+    pub perm: u16,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// Inode trait
 ///
 /// Represents an in-memory inode. Each filesystem creates its own inode type
@@ -249,6 +259,17 @@ pub trait Inode: Send + Sync {
 
     /// Get file metadata
     fn stat(&self) -> Result<Stat, FsError>;
+
+    /// Lightweight DAC metadata (`perm`, `uid`, `gid`) for path traversal.
+    #[inline]
+    fn dac_meta(&self) -> Result<DacMeta, FsError> {
+        let s = self.stat()?;
+        Ok(DacMeta {
+            perm: s.mode.perm,
+            uid: s.uid,
+            gid: s.gid,
+        })
+    }
 
     /// Open the inode, returning a file operations handle
     ///
@@ -477,6 +498,214 @@ unsafe impl Sync for SharedFileOffset {}
 unsafe impl Send for WeakSharedFileOffset {}
 unsafe impl Sync for WeakSharedFileOffset {}
 
+// ============================================================================
+// Bounded per-CPU SharedFileOffsetInner recycle pool (Round 7)
+// ============================================================================
+
+const SHARED_OFFSET_POOL_CAP: usize = 8;
+const SHARED_OFFSET_POOL_GLOBAL_CAP: usize = 32;
+
+struct RecycledSharedOffset {
+    ptr: NonNull<SharedFileOffsetInner>,
+}
+
+// SAFETY: `ptr` uniquely owns an unshared `SharedFileOffsetInner` whose
+// strong/weak refcounts have both dropped to zero and whose `charge` is Send.
+unsafe impl Send for RecycledSharedOffset {}
+
+impl RecycledSharedOffset {
+    #[inline]
+    fn owner_key(&self) -> usize {
+        unsafe { self.ptr.as_ref().charge.assume_init_ref().owner_key() }
+    }
+
+    #[inline]
+    fn into_raw(self) -> NonNull<SharedFileOffsetInner> {
+        let ptr = self.ptr;
+        core::mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for RecycledSharedOffset {
+    fn drop(&mut self) {
+        unsafe {
+            let charge = self.ptr.as_ref().charge.as_ptr().read();
+            dealloc(
+                self.ptr.as_ptr().cast::<u8>(),
+                Layout::new::<SharedFileOffsetInner>(),
+            );
+            drop(charge);
+        }
+    }
+}
+
+#[repr(align(64))]
+struct PerCpuSharedOffsetPool {
+    count: AtomicUsize,
+    entries: spin::Mutex<[Option<RecycledSharedOffset>; SHARED_OFFSET_POOL_CAP]>,
+}
+
+impl PerCpuSharedOffsetPool {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            entries: spin::Mutex::new([const { None }; SHARED_OFFSET_POOL_CAP]),
+        }
+    }
+}
+
+static SHARED_OFFSET_POOLS: [PerCpuSharedOffsetPool; kernel_core::MAX_CPUS] =
+    [const { PerCpuSharedOffsetPool::new() }; kernel_core::MAX_CPUS];
+static SHARED_OFFSET_POOL_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static SHARED_OFFSET_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+#[inline]
+fn shared_offset_pool_cpu_idx() -> usize {
+    #[cfg(target_os = "none")]
+    {
+        kernel_core::current_cpu_id().min(kernel_core::MAX_CPUS - 1)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+fn drain_all_recycled_shared_offsets() -> usize {
+    if SHARED_OFFSET_POOL_TOTAL.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    for slot in &SHARED_OFFSET_POOLS {
+        if slot.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut drained: [Option<RecycledSharedOffset>; SHARED_OFFSET_POOL_CAP] =
+            [const { None }; SHARED_OFFSET_POOL_CAP];
+        let mut local_count = 0usize;
+        if let Some(mut entries) = slot.entries.try_lock() {
+            for entry in entries.iter_mut() {
+                if let Some(item) = entry.take() {
+                    drained[local_count] = Some(item);
+                    local_count += 1;
+                }
+            }
+            if local_count != 0 {
+                slot.count.fetch_sub(local_count, Ordering::AcqRel);
+                SHARED_OFFSET_POOL_TOTAL.fetch_sub(local_count, Ordering::AcqRel);
+            }
+        }
+        for item in drained.iter_mut().take(local_count) {
+            drop(item.take());
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
+fn drain_recycled_shared_offsets_for_owner(owner_key: usize) -> usize {
+    if owner_key == 0 || SHARED_OFFSET_POOL_TOTAL.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    for slot in &SHARED_OFFSET_POOLS {
+        if slot.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut drained: [Option<RecycledSharedOffset>; SHARED_OFFSET_POOL_CAP] =
+            [const { None }; SHARED_OFFSET_POOL_CAP];
+        let mut local_count = 0usize;
+        {
+            let mut entries = slot.entries.lock();
+            for entry in entries.iter_mut() {
+                let matches = entry.as_ref().is_some_and(|o| o.owner_key() == owner_key);
+                if matches {
+                    if let Some(item) = entry.take() {
+                        drained[local_count] = Some(item);
+                        local_count += 1;
+                    }
+                }
+            }
+            if local_count != 0 {
+                slot.count.fetch_sub(local_count, Ordering::AcqRel);
+                SHARED_OFFSET_POOL_TOTAL.fetch_sub(local_count, Ordering::AcqRel);
+            }
+        }
+        for item in drained.iter_mut().take(local_count) {
+            drop(item.take());
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
+fn try_pop_recycled_shared_offset(owner_key: usize) -> Option<NonNull<SharedFileOffsetInner>> {
+    if owner_key == 0 || SHARED_OFFSET_POOL_TOTAL.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let slot = &SHARED_OFFSET_POOLS[shared_offset_pool_cpu_idx()];
+    if slot.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut entries = slot.entries.try_lock()?;
+    for entry in entries.iter_mut() {
+        let matches = entry.as_ref().is_some_and(|o| o.owner_key() == owner_key);
+        if matches {
+            if let Some(item) = entry.take() {
+                slot.count.fetch_sub(1, Ordering::AcqRel);
+                SHARED_OFFSET_POOL_TOTAL.fetch_sub(1, Ordering::AcqRel);
+                return Some(item.into_raw());
+            }
+        }
+    }
+    None
+}
+
+fn try_push_recycled_shared_offset(ptr: NonNull<SharedFileOffsetInner>) {
+    let recycled = RecycledSharedOffset { ptr };
+    let owner_key = recycled.owner_key();
+    if owner_key == 0 || mm::heap_admission::current_owner_key() != owner_key {
+        drop(recycled);
+        return;
+    }
+    let mut cur = SHARED_OFFSET_POOL_TOTAL.load(Ordering::Acquire);
+    loop {
+        if cur >= SHARED_OFFSET_POOL_GLOBAL_CAP {
+            drop(recycled);
+            return;
+        }
+        match SHARED_OFFSET_POOL_TOTAL.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    SHARED_OFFSET_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_cache_reclaim_callback(drain_all_recycled_shared_offsets);
+        mm::heap_admission::register_owner_cache_drain_callback(
+            drain_recycled_shared_offsets_for_owner,
+        );
+    });
+    let slot = &SHARED_OFFSET_POOLS[shared_offset_pool_cpu_idx()];
+    if let Some(mut entries) = slot.entries.try_lock() {
+        for entry in entries.iter_mut() {
+            if entry.is_none() {
+                *entry = Some(recycled);
+                // lint-fetch-add: allow (bounded per-CPU shared offset pool count <= SHARED_OFFSET_POOL_CAP)
+                slot.count.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+    }
+    SHARED_OFFSET_POOL_TOTAL.fetch_sub(1, Ordering::AcqRel);
+    drop(recycled);
+}
+
 impl SharedFileOffset {
     fn status(&self) -> &AtomicU32 {
         // SAFETY: this strong owner keeps the complete allocation live for the
@@ -485,6 +714,18 @@ impl SharedFileOffset {
     }
 
     fn try_new() -> Result<Self, FsError> {
+        let owner_key = mm::heap_admission::current_owner_key();
+        if let Some(mut ptr) = try_pop_recycled_shared_offset(owner_key) {
+            // SAFETY: uniquely owned recycled allocation with live `charge`.
+            unsafe {
+                let inner = ptr.as_mut();
+                inner.strong.store(1, Ordering::Relaxed);
+                inner.weak.store(1, Ordering::Relaxed);
+                core::ptr::write(&mut inner.value, ManuallyDrop::new(spin::Mutex::new(0)));
+                inner.status.store(0, Ordering::Relaxed);
+            }
+            return Ok(Self { ptr });
+        }
         let bytes = allocation_charge_bytes(
             core::mem::size_of::<SharedFileOffsetInner>(),
             core::mem::align_of::<SharedFileOffsetInner>(),
@@ -652,14 +893,7 @@ fn release_shared_offset_weak(ptr: NonNull<SharedFileOffsetInner>) {
         return;
     }
     fence(Ordering::Acquire);
-    unsafe {
-        let charge = ptr.as_ref().charge.as_ptr().read();
-        dealloc(
-            ptr.as_ptr().cast::<u8>(),
-            Layout::new::<SharedFileOffsetInner>(),
-        );
-        drop(charge);
-    }
+    try_push_recycled_shared_offset(ptr);
 }
 
 /// Fully allocated open-file-description storage.

@@ -348,6 +348,7 @@ impl Vfs {
         if covered.is_none() {
             view.root = Some(id);
         }
+        view.recompute_covered_bloom();
         Ok(())
     }
 
@@ -427,9 +428,12 @@ impl Vfs {
                     Ok(()) | Err(FsError::NotSupported) => {}
                     Err(error) => return Err(error),
                 }
-                view.mounts
+                let removed = view
+                    .mounts
                     .remove(&target.mount.id)
-                    .ok_or(FsError::NotFound)?
+                    .ok_or(FsError::NotFound)?;
+                view.recompute_covered_bloom();
+                removed
             };
         drop(removed);
         Ok(())
