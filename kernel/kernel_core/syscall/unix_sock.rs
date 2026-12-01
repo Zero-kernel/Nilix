@@ -412,7 +412,7 @@ fn maybe_deliver_sigpipe(flags: u32) {
 }
 
 #[inline]
-fn resolve_unix_timeout(
+pub(super) fn resolve_unix_timeout(
     sock: &UnixSocketState,
     nonblock: bool,
     flags: u32,

@@ -17661,10 +17661,15 @@ impl Ext2Inode {
     /// past each block before it leaves the bitmap. A crash therefore leaves a
     /// shorter, consistent file, and a retry finishes the job.
     fn truncate_mutation(&self, new_size: u64) -> Result<(), FsError> {
-        self.truncate_mutation_inner(new_size, false)
+        self.truncate_mutation_inner(new_size, false, false)
     }
 
-    fn truncate_mutation_inner(&self, new_size: u64, reclaim: bool) -> Result<(), FsError> {
+    fn truncate_mutation_inner(
+        &self,
+        new_size: u64,
+        reclaim: bool,
+        grow_only: bool,
+    ) -> Result<(), FsError> {
         if !reclaim && !self.is_file_inner() {
             return Err(FsError::IsDir);
         }
@@ -17677,6 +17682,9 @@ impl Ext2Inode {
         let _inode_guard = self.write_lock.lock();
         let mut raw_guard = self.raw.write();
         let prev_logical = self.size.load(Ordering::Acquire);
+        if grow_only && new_size <= prev_logical {
+            return Ok(());
+        }
         let mut flushed_tx = false;
         if !reclaim && !self.dirty.read().is_empty() {
             if raw_guard.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
@@ -19514,6 +19522,86 @@ impl Inode for Ext2Inode {
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {
         self.truncate_mutation(len)
+    }
+
+    fn fallocate(&self, mode: i32, offset: u64, len: u64) -> Result<(), FsError> {
+        const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+        const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+        const FALLOC_FL_ZERO_RANGE: i32 = 0x10;
+        const FALLOC_FL_SUPPORTED: i32 =
+            FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE;
+
+        if (mode & !FALLOC_FL_SUPPORTED) != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let keep_size = (mode & FALLOC_FL_KEEP_SIZE) != 0;
+        let punch_hole = (mode & FALLOC_FL_PUNCH_HOLE) != 0;
+        let zero_range = (mode & FALLOC_FL_ZERO_RANGE) != 0;
+        if punch_hole && (!keep_size || zero_range) {
+            return Err(FsError::NotSupported);
+        }
+        if !self.is_file_inner() {
+            return Err(FsError::IsDir);
+        }
+        let end = offset.checked_add(len).ok_or(FsError::Invalid)?;
+
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        fs.ensure_io_healthy()?;
+        if fs.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        if fs.journal.lock().is_none() {
+            return Err(FsError::ReadOnly);
+        }
+        {
+            let raw_guard = self.raw.read();
+            if raw_guard.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
+                return Err(FsError::PermDenied);
+            }
+            if raw_guard.flags & EXT2_UNSUPPORTED_WRITE_LAYOUT_FL != 0 {
+                return Err(FsError::NotSupported);
+            }
+            let journal_inum = fs.superblock.read().journal_inum;
+            if self.ino == journal_inum {
+                return Err(FsError::PermDenied);
+            }
+            fs.check_tree_size(&raw_guard, end)?;
+        }
+
+        // Grow-only extension serialized under `self.write_lock` (never truncates
+        // downward and never overwrites concurrent writers' bytes).
+        if !keep_size && end > 0 {
+            self.truncate_mutation_inner(end, false, true)?;
+        }
+
+        if punch_hole || zero_range {
+            let cur_size = self.size.load(Ordering::Acquire);
+            let zero_end = end.min(cur_size);
+            let zeros = [0u8; 4096];
+            let mut pos = offset;
+            let mut since_yield: u64 = 0;
+            while pos < zero_end {
+                if let Some(pid) = kernel_core::current_pid() {
+                    if kernel_core::process::wait_should_abort(pid)
+                        || kernel_core::signal::has_deliverable_signal(pid)
+                    {
+                        return Err(FsError::Interrupted);
+                    }
+                }
+                let chunk = ((zero_end - pos) as usize).min(zeros.len());
+                let written = self.write_at(pos, &zeros[..chunk])?;
+                if written == 0 {
+                    break;
+                }
+                pos = pos.saturating_add(written as u64);
+                since_yield += written as u64;
+                if since_yield >= 65536 {
+                    since_yield = 0;
+                    kernel_core::reschedule_if_needed();
+                }
+            }
+        }
+        Ok(())
     }
 
     fn setattr(

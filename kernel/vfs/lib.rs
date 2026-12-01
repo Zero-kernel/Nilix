@@ -87,6 +87,7 @@ pub mod cgroupfs;
 mod context;
 pub mod devfs;
 pub mod ext2;
+pub mod flock;
 mod identity;
 pub mod initramfs;
 pub mod manager;

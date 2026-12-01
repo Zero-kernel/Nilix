@@ -2152,6 +2152,78 @@ impl Inode for RamFsInode {
         }
     }
 
+    fn fallocate(&self, mode: i32, offset: u64, len: u64) -> Result<(), FsError> {
+        const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+        const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+        const FALLOC_FL_ZERO_RANGE: i32 = 0x10;
+        const FALLOC_FL_SUPPORTED: i32 =
+            FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE;
+
+        if (mode & !FALLOC_FL_SUPPORTED) != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let keep_size = (mode & FALLOC_FL_KEEP_SIZE) != 0;
+        let punch_hole = (mode & FALLOC_FL_PUNCH_HOLE) != 0;
+        let zero_range = (mode & FALLOC_FL_ZERO_RANGE) != 0;
+        if punch_hole && (!keep_size || zero_range) {
+            return Err(FsError::NotSupported);
+        }
+
+        match &self.kind {
+            NodeKind::File { state } => {
+                let end_u64 = offset.checked_add(len).ok_or(FsError::Invalid)?;
+                let mut state = state.write();
+                let old_len = state.data.len();
+
+                // Enforce memfd write/future-write/grow seals atomically under
+                // the inode write lock, even when KEEP_SIZE or offset >= old_len.
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let seals = seal_lock.lock().seals;
+                    if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                    if !keep_size && end_u64 > old_len as u64 && (seals & F_SEAL_GROW) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+
+                let mut mutated = false;
+                if !keep_size && end_u64 > old_len as u64 {
+                    let new_len = usize::try_from(end_u64).map_err(|_| FsError::NoSpace)?;
+                    if new_len > MAX_FILE_SIZE {
+                        return Err(FsError::NoSpace);
+                    }
+                    state.resize_data(new_len)?;
+                    mutated = true;
+                }
+
+                if punch_hole || zero_range {
+                    let cur_len = state.data.len();
+                    let start = usize::try_from(offset).unwrap_or(cur_len).min(cur_len);
+                    let end = usize::try_from(end_u64).unwrap_or(cur_len).min(cur_len);
+                    if start < end {
+                        state.claim_for_write()?;
+                        state.data[start..end].fill(0);
+                        self.zero_page_cache_range(start, end);
+                        mutated = true;
+                    }
+                }
+
+                if mutated {
+                    let mut meta = self.meta.write();
+                    meta.size = state.data.len() as u64;
+                    let now = TimeSpec::now();
+                    meta.mtime = now;
+                    meta.ctime = now;
+                }
+                Ok(())
+            }
+            NodeKind::Dir { .. } => Err(FsError::IsDir),
+            NodeKind::Fifo { .. } => Err(FsError::Pipe),
+            NodeKind::Symlink { .. } | NodeKind::Socket { .. } => Err(FsError::NotSupported),
+        }
+    }
+
     fn setattr(&self, attr: &SetAttr, _context: &MutationContext<'_>) -> Result<(), FsError> {
         let mut meta = self.meta.write();
         if let Some(mode) = attr.mode {

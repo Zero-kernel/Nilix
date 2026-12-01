@@ -3992,3 +3992,403 @@ pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
         Err(e) => Err(socket_error_to_syscall(e)),
     }
 }
+
+/// Resolve a pinned `FileDescriptor` into a `ResolvedSocketFd` if it is an
+/// `AF_INET` or `AF_UNIX` socket, verifying capability rights, net_ns, LSM ctx,
+/// and UNIX credentials directly against the pinned descriptor (eliminating any
+/// FD-number TOCTOU under concurrent `CLONE_FILES` replacement).
+pub(super) fn resolve_pinned_socket_from_desc(
+    desc: &crate::process::FileDescriptor,
+    need_unix_cred: bool,
+) -> Result<Option<ResolvedSocketFd>, SyscallError> {
+    enum RawPinnedSocket {
+        Inet {
+            cap_id: cap::CapId,
+            socket_id: u64,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+        },
+        Unix {
+            cap_id: cap::CapId,
+            unix_id: u64,
+            cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+            cred: crate::unix_socket::UnixPeerCred,
+            ns_euid: u32,
+            ns_egid: u32,
+            non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+        },
+    }
+
+    let any = desc.as_any();
+    let is_inet = any.downcast_ref::<SocketFile>();
+    let is_unix = any.downcast_ref::<UnixSocketFile>();
+    if is_inet.is_none() && is_unix.is_none() {
+        return Ok(None);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let raw =
+        crate::process::with_process_ref(pid, |process| -> Result<RawPinnedSocket, SyscallError> {
+            let proc = process.lock();
+            if let Some(sock_file) = is_inet {
+                let cap_id = sock_file.cap_id_val();
+                let socket_id = sock_file.socket_id;
+                let entry = proc
+                    .capability_lookup(cap_id)
+                    .map_err(cap_error_to_syscall)?;
+                match &entry.object {
+                    cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
+                    _ => return Err(SyscallError::ENOTSOCK),
+                }
+                let caller_ns_id = proc.net_ns.id();
+                let ctx = lsm_process_ctx_from(&proc)?;
+                Ok(RawPinnedSocket::Inet {
+                    cap_id,
+                    socket_id,
+                    entry,
+                    caller_ns_id,
+                    ctx,
+                })
+            } else {
+                let unix_file = is_unix.expect("checked above");
+                let cap_id = unix_file.cap_id_val();
+                let unix_id = unix_file.unix_id;
+                let entry = proc
+                    .capability_lookup(cap_id)
+                    .map_err(cap_error_to_syscall)?;
+                match &entry.object {
+                    cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
+                    _ => return Err(SyscallError::ENOTSOCK),
+                }
+                let caller_ns_id = proc.net_ns.id();
+                let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+                let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
+                let ns_euid = creds.euid;
+                let ns_egid = creds.egid;
+                drop(creds);
+                let cached_sock = unix_file.cached_sock_upgrade();
+                let (cred, non_root_user_ns) = if !need_unix_cred {
+                    (crate::unix_socket::UnixPeerCred::default(), None)
+                } else if proc.user_ns.is_root() {
+                    (
+                        crate::unix_socket::UnixPeerCred {
+                            host_tgid: proc.tgid,
+                            host_uid: Some(ns_euid),
+                            host_gid: Some(ns_egid),
+                        },
+                        None,
+                    )
+                } else {
+                    (
+                        crate::unix_socket::UnixPeerCred {
+                            host_tgid: proc.tgid,
+                            host_uid: None,
+                            host_gid: None,
+                        },
+                        Some(proc.user_ns.clone()),
+                    )
+                };
+                Ok(RawPinnedSocket::Unix {
+                    cap_id,
+                    unix_id,
+                    cached_sock,
+                    entry,
+                    caller_ns_id,
+                    ctx,
+                    cred,
+                    ns_euid,
+                    ns_egid,
+                    non_root_user_ns,
+                })
+            }
+        })
+        .ok_or(SyscallError::ESRCH)??;
+
+    match raw {
+        RawPinnedSocket::Inet {
+            cap_id,
+            socket_id,
+            entry,
+            caller_ns_id,
+            ctx,
+        } => {
+            let socket = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            let nonblock = (socket.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            Ok(Some(ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            }))
+        }
+        RawPinnedSocket::Unix {
+            cap_id,
+            unix_id,
+            cached_sock,
+            entry,
+            caller_ns_id,
+            ctx,
+            mut cred,
+            ns_euid,
+            ns_egid,
+            non_root_user_ns,
+        } => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+            };
+            if sock.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            if let Some(user_ns) = non_root_user_ns {
+                cred.host_uid = user_ns.map_uid_from_ns(ns_euid);
+                cred.host_gid = user_ns.map_gid_from_ns(ns_egid);
+            }
+            Ok(Some(ResolvedSocketFd::Unix {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred,
+            }))
+        }
+    }
+}
+
+impl ResolvedSocketFd {
+    /// Send a kernel-resident byte slice over this pinned socket, delivering
+    /// `SIGPIPE` on `EPIPE` uniformly for both `AF_INET` TCP and `AF_UNIX`.
+    pub(super) fn send_kernel_slice(
+        &self,
+        data: &[u8],
+        nonblock_override: bool,
+    ) -> Result<usize, SyscallError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            } => {
+                if !entry.rights.allows(cap::CapRights::WRITE) {
+                    return Err(SyscallError::EACCES);
+                }
+                let is_tcp = socket.ty == net::SocketType::Stream
+                    && socket.proto == net::SocketProtocol::Tcp;
+                if !is_tcp {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                let res = send_tcp_payload(
+                    socket,
+                    ctx,
+                    *cap_id,
+                    data,
+                    *nonblock || nonblock_override,
+                    flags,
+                );
+                if matches!(res, Err(SyscallError::EPIPE)) {
+                    if let Some(pid) = current_pid() {
+                        let _ =
+                            crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+                    }
+                }
+                res
+            }
+            ResolvedSocketFd::Unix {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred,
+            } => {
+                if !entry.rights.allows(cap::CapRights::WRITE) {
+                    return Err(SyscallError::EACCES);
+                }
+                let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
+                lsm::hook_net_send(ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                let timeout = unix_sock::resolve_unix_timeout(
+                    sock,
+                    *nonblock || nonblock_override,
+                    flags,
+                    true,
+                );
+                if sock.ty == crate::unix_socket::UnixSockType::Stream {
+                    match crate::unix_socket::send_unix_stream_direct(
+                        sock,
+                        data.len(),
+                        *cred,
+                        timeout,
+                        |off, dst| {
+                            let end = off.checked_add(dst.len()).ok_or(SyscallError::EIO)?;
+                            let src = data.get(off..end).ok_or(SyscallError::EIO)?;
+                            dst.copy_from_slice(src);
+                            Ok(())
+                        },
+                    ) {
+                        Ok(Some(n)) => return Ok(n),
+                        Ok(None) => {}
+                        Err(e) => {
+                            if matches!(e, SyscallError::EPIPE) {
+                                if let Some(pid) = current_pid() {
+                                    let _ = crate::signal::send_signal_kernel(
+                                        pid,
+                                        crate::signal::Signal::SIGPIPE,
+                                    );
+                                }
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                let mut admitted =
+                    mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, data.len())
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                admitted.as_mut_slice().copy_from_slice(data);
+                let res = crate::unix_socket::send_unix_message(
+                    sock,
+                    None,
+                    admitted,
+                    mm::AdmittedVec::new(mm::HeapClass::SocketPayload),
+                    *cred,
+                    timeout,
+                );
+                if matches!(res, Err(SyscallError::EPIPE)) {
+                    if let Some(pid) = current_pid() {
+                        let _ =
+                            crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+                    }
+                }
+                res
+            }
+        }
+    }
+
+    /// Transactionally receive up to `buf.len()` bytes from this pinned socket
+    /// and deliver them to non-blocking `on_data(&[u8]) -> Result<consumed, SyscallError>`.
+    ///
+    /// - For TCP: copies into `buf` and **drops `sock.tcp.lock()`** before
+    ///   invoking `on_data`, draining ONLY `consumed` bytes (0 on `Err`).
+    /// - For AF_UNIX: stages under `begin_unix_recv` (no spinlock held), requires
+    ///   full atomic consumption (`consumed == data.len()`) on `Ok`, or rolls
+    ///   back with 0 bytes consumed on `Err`.
+    ///
+    /// Callers MUST ensure `on_data` is strictly non-blocking and does NOT
+    /// deliver signals (`SIGPIPE` must be delivered by the caller AFTER this
+    /// method returns).
+    pub(super) fn recv_kernel_slice_with_commit<F>(
+        &self,
+        buf: &mut [u8],
+        nonblock_override: bool,
+        mut on_data: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnMut(&[u8]) -> Result<usize, SyscallError>,
+    {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            } => {
+                if !entry.rights.allows(cap::CapRights::READ) {
+                    return Err(SyscallError::EACCES);
+                }
+                let is_tcp = socket.ty == net::SocketType::Stream
+                    && socket.proto == net::SocketProtocol::Tcp;
+                if !is_tcp {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                let (timeout, has_rcvtimeo) =
+                    resolve_recv_timeout(socket, *nonblock || nonblock_override, flags);
+                net::socket_table()
+                    .tcp_recv_with_unlocked_partial_commit(
+                        socket,
+                        ctx,
+                        *cap_id,
+                        buf,
+                        timeout,
+                        |data| {
+                            if data.is_empty() {
+                                return Ok(0);
+                            }
+                            on_data(data)
+                        },
+                    )
+                    .map_err(|error| match error {
+                        net::RecvTransactionError::Socket(net::SocketError::Timeout)
+                            if has_rcvtimeo =>
+                        {
+                            SyscallError::EAGAIN
+                        }
+                        net::RecvTransactionError::Socket(e) => socket_error_to_syscall(e),
+                        net::RecvTransactionError::Commit(e) => e,
+                    })
+            }
+            ResolvedSocketFd::Unix {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred: _,
+            } => {
+                if !entry.rights.allows(cap::CapRights::READ) {
+                    return Err(SyscallError::EACCES);
+                }
+                let max_len = buf.len();
+                let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
+                lsm::hook_net_recv(ctx, &lsm_ctx, max_len).map_err(lsm_error_to_syscall)?;
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                let timeout = unix_sock::resolve_unix_timeout(
+                    sock,
+                    *nonblock || nonblock_override,
+                    flags,
+                    false,
+                );
+                let staged = crate::unix_socket::begin_unix_recv(sock, max_len, false, timeout)?;
+                let data = staged.chunk().data.as_slice();
+                let n = data.len();
+                if n > 0 {
+                    match on_data(data) {
+                        Ok(consumed) if consumed == n => {}
+                        Ok(_) => {
+                            crate::unix_socket::rollback_unix_recv(sock, staged);
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        Err(e) => {
+                            crate::unix_socket::rollback_unix_recv(sock, staged);
+                            return Err(e);
+                        }
+                    }
+                }
+                crate::unix_socket::commit_unix_recv(sock, staged);
+                Ok(n)
+            }
+        }
+    }
+}

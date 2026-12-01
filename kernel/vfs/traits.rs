@@ -11,7 +11,7 @@ use core::any::Any;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::Deref;
 use core::ptr::NonNull;
-use core::sync::atomic::{fence, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kernel_core::process::{mutable_file_status_bits, FILE_STATUS_MUTABLE};
 use kernel_core::{FileDescriptor, FileOps, PreparedFileDescriptor, SyscallError, VfsStat};
 use mm::{allocation_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
@@ -395,6 +395,16 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotSupported)
     }
 
+    /// Linux `fallocate(2)` inode-level serialized allocation / hole-punch / zero-range.
+    ///
+    /// Implementations must serialize size checks against concurrent writers so
+    /// `fallocate` never shrinks a file, and enforce read-only/seal checks even
+    /// when `FALLOC_FL_KEEP_SIZE` or `offset >= current_size` produces a no-op.
+    fn fallocate(&self, mode: i32, offset: u64, len: u64) -> Result<(), FsError> {
+        let _ = (mode, offset, len);
+        Err(FsError::NotSupported)
+    }
+
     /// N2.3: Mutate inode attributes (mode, uid, gid, atime, mtime).
     fn setattr(&self, attr: &SetAttr, context: &MutationContext<'_>) -> Result<(), FsError> {
         let _ = (attr, context);
@@ -509,6 +519,10 @@ struct SharedFileOffsetInner {
     value: ManuallyDrop<spin::Mutex<u64>>,
     /// Mutable status belongs to the same open description as the offset.
     status: AtomicU32,
+    /// Lazily allocated monotonic BSD `flock(2)` owner ID (`0` = never locked).
+    /// Released automatically when the last strong reference to this open file
+    /// description drops, with zero ABA against the recycle pool.
+    flock_owner_id: AtomicU64,
     /// Initialized before publication and moved out only by the last weak
     /// owner, immediately before the backing allocation is deallocated.
     charge: MaybeUninit<HeapCharge>,
@@ -761,6 +775,7 @@ impl SharedFileOffset {
                 inner.weak.store(1, Ordering::Relaxed);
                 core::ptr::write(&mut inner.value, ManuallyDrop::new(spin::Mutex::new(0)));
                 inner.status.store(0, Ordering::Relaxed);
+                inner.flock_owner_id.store(0, Ordering::Relaxed);
             }
             return Ok(Self { ptr });
         }
@@ -775,6 +790,7 @@ impl SharedFileOffset {
             weak: AtomicUsize::new(1),
             value: ManuallyDrop::new(spin::Mutex::new(0)),
             status: AtomicU32::new(0),
+            flock_owner_id: AtomicU64::new(0),
             charge: MaybeUninit::uninit(),
         })
         .map_err(|_| FsError::NoMem)?;
@@ -814,6 +830,27 @@ impl SharedFileOffset {
         let implicit = usize::from(inner.strong.load(Ordering::Acquire) != 0);
         inner.weak.load(Ordering::Acquire).saturating_sub(implicit)
     }
+
+    /// Read the BSD `flock(2)` owner ID without allocating one (`0` if never locked).
+    #[inline]
+    pub fn flock_owner_id(&self) -> u64 {
+        unsafe { self.ptr.as_ref().flock_owner_id.load(Ordering::Acquire) }
+    }
+
+    /// Lazily assign and return the unique BSD `flock(2)` owner ID for this
+    /// open file description (shared across all `dup*`/`fork`/`clone` copies).
+    pub fn get_or_init_flock_owner_id(&self) -> Result<u64, SyscallError> {
+        let slot = unsafe { &self.ptr.as_ref().flock_owner_id };
+        let existing = slot.load(Ordering::Acquire);
+        if existing != 0 {
+            return Ok(existing);
+        }
+        let fresh = crate::flock::alloc_owner_id()?;
+        match slot.compare_exchange(0, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(fresh),
+            Err(winner) => Ok(winner),
+        }
+    }
 }
 
 impl Clone for SharedFileOffset {
@@ -847,6 +884,12 @@ impl Drop for SharedFileOffset {
             return;
         }
         fence(Ordering::Acquire);
+        if inner.flock_owner_id.load(Ordering::Acquire) != 0 {
+            let owner_id = inner.flock_owner_id.swap(0, Ordering::AcqRel);
+            if owner_id != 0 {
+                crate::flock::release_owner(owner_id);
+            }
+        }
         unsafe {
             ManuallyDrop::drop(&mut self.ptr.as_mut().value);
         }

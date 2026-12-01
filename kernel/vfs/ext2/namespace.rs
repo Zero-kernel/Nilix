@@ -1573,7 +1573,7 @@ impl Ext2Fs {
                 && raw.blocks_lo == 0
                 && (raw.size_lo as usize) < size_of_val(&raw.block);
             if !inline && (raw.size_lo != 0 || raw.blocks_lo != 0) {
-                child.truncate_mutation_inner(0, true)?;
+                child.truncate_mutation_inner(0, true, false)?;
             }
             let _write = child.write_lock.lock();
             let mut raw = child.raw.write();
