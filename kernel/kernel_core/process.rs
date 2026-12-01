@@ -13080,6 +13080,21 @@ pub fn try_get_process(pid: ProcessId) -> Option<Option<ProcessArc>> {
     Some(table.get(pid).and_then(|slot| slot.clone()))
 }
 
+/// Non-blocking `PROCESS_TABLE.try_read()` lookup that borrows `&ProcessArc`
+/// directly without cloning/dropping the `Arc` (eliminating global refcount
+/// atomic bounces on every `#PF` demand fault).
+///
+/// Returns `None` if `PROCESS_TABLE` is write-contended, `Some(None)` if `pid`
+/// is absent, or `Some(Some(result))` after invoking `f`.
+#[inline]
+pub fn try_with_process_ref<R>(
+    pid: ProcessId,
+    f: impl FnOnce(&ProcessArc) -> R,
+) -> Option<Option<R>> {
+    let table = PROCESS_TABLE.try_read()?;
+    Some(table.get(pid).and_then(|slot| slot.as_ref()).map(f))
+}
+
 /// R171-G5-1 runtime probe: verify `try_get_process` never blocks when
 /// `PROCESS_TABLE` is held (as on a timer IRQ interrupting a table writer on
 /// the same CPU) and distinguishes contended (`None`) from absent (`Some(None)`).

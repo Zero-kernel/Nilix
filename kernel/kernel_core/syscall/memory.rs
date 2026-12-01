@@ -5469,7 +5469,7 @@ pub(super) fn sys_munmap(
     const UNMAP_INLINE_CAP: usize = crate::populate::POPULATE_CHUNK_PAGES;
     const MUNMAP_HOLD_CHUNK_BYTES: usize = 512 * 0x1000; // 2 MiB
     struct UnmappedFrameBuf {
-        inline: [x86_64::structures::paging::PhysFrame; UNMAP_INLINE_CAP],
+        inline: [core::mem::MaybeUninit<x86_64::structures::paging::PhysFrame>; UNMAP_INLINE_CAP],
         inline_len: usize,
         overflow: alloc::vec::Vec<x86_64::structures::paging::PhysFrame>,
     }
@@ -5502,12 +5502,11 @@ pub(super) fn sys_munmap(
                 > {
                     use alloc::vec::Vec;
                     use x86_64::structures::paging::PhysFrame;
-                    use x86_64::PhysAddr;
 
                     let mut frame_alloc = FrameAllocator::new();
                     let pages = chunk_len / 0x1000;
                     let mut unmapped = UnmappedFrameBuf {
-                        inline: [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP],
+                        inline: [core::mem::MaybeUninit::uninit(); UNMAP_INLINE_CAP],
                         inline_len: 0,
                         overflow: Vec::new(),
                     };
@@ -5524,7 +5523,7 @@ pub(super) fn sys_munmap(
                             removed_leaf = true;
                             chunk_leaf_count += 1;
                             if unmapped.inline_len < UNMAP_INLINE_CAP {
-                                unmapped.inline[unmapped.inline_len] = frame;
+                                unmapped.inline[unmapped.inline_len].write(frame);
                                 unmapped.inline_len += 1;
                             } else if unmapped.overflow.try_reserve(1).is_ok() {
                                 unmapped.overflow.push(frame);
@@ -5605,28 +5604,45 @@ pub(super) fn sys_munmap(
         // OUTSIDE PT_LOCK (with interrupts enabled), strictly after the cross-CPU
         // TLB shootdown completed above.
         {
+            use core::mem::MaybeUninit;
             use x86_64::structures::paging::PhysFrame;
-            use x86_64::PhysAddr;
 
-            let mut free_batch =
-                [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
+            // SAFETY: elements `0..unmapped_frames.inline_len` were initialized via `.write(frame)`.
+            // lint-repr-c-copy: allow (internal PhysFrame slice, never exposed to userspace)
+            let inline_slice = unsafe {
+                core::slice::from_raw_parts(
+                    unmapped_frames.inline.as_ptr() as *const PhysFrame,
+                    unmapped_frames.inline_len,
+                )
+            };
+            let mut free_batch = [MaybeUninit::<PhysFrame>::uninit(); UNMAP_INLINE_CAP];
             let mut free_len = 0usize;
-            for &frame in unmapped_frames.inline[..unmapped_frames.inline_len]
-                .iter()
-                .chain(unmapped_frames.overflow.iter())
-            {
+            for &frame in inline_slice.iter().chain(unmapped_frames.overflow.iter()) {
                 let phys_addr = frame.start_address().as_u64() as usize;
                 if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                    free_batch[free_len] = frame;
+                    free_batch[free_len].write(frame);
                     free_len += 1;
                     if free_len == UNMAP_INLINE_CAP {
-                        mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                        // SAFETY: all `UNMAP_INLINE_CAP` entries were written above.
+                        // lint-repr-c-copy: allow (internal PhysFrame slice, never exposed to userspace)
+                        let batch = unsafe {
+                            core::slice::from_raw_parts(
+                                free_batch.as_ptr() as *const PhysFrame,
+                                UNMAP_INLINE_CAP,
+                            )
+                        };
+                        mm::buddy_allocator::free_physical_pages_batch(batch);
                         free_len = 0;
                     }
                 }
             }
             if free_len > 0 {
-                mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+                // SAFETY: elements `0..free_len` were written above.
+                // lint-repr-c-copy: allow (internal PhysFrame slice, never exposed to userspace)
+                let batch = unsafe {
+                    core::slice::from_raw_parts(free_batch.as_ptr() as *const PhysFrame, free_len)
+                };
+                mm::buddy_allocator::free_physical_pages_batch(batch);
             }
         }
 
@@ -5647,10 +5663,11 @@ pub(super) fn sys_munmap(
     impl Drop for TableFrameReclaim {
         fn drop(&mut self) {
             if !self.drained && !self.frames.is_empty() {
-                let mut fa = mm::memory::FrameAllocator::new();
-                for f in self.frames.drain(..) {
-                    fa.deallocate_frame(f);
-                }
+                // SAFETY: `prune_empty_tables_in_range_no_flush` only detaches
+                // tables proven 100% zero by `table_empty()`, and the cross-CPU
+                // TLB shootdown already completed before Phase 3.
+                unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&self.frames) };
+                self.frames.clear();
             }
         }
     }
@@ -5732,9 +5749,15 @@ pub(super) fn sys_munmap(
     // buddy-free-and-charged or live-and-uncharged. The free runs lock-free (buddy
     // internal lock only) — zero new lock-ordering edge.
     {
-        let mut fa = FrameAllocator::new();
-        for f in reclaim.frames.drain(..) {
-            fa.deallocate_frame(f);
+        if !reclaim.frames.is_empty() {
+            // SAFETY: every frame in `reclaim.frames` was verified 100% zero by
+            // `table_empty()` in `prune_empty_tables_in_range_no_flush`, unlinked
+            // from its parent PDE/PDPTE, flushed across all participating CPUs,
+            // and removed from the per-AS PT ledger above. Returning them via
+            // `free_prezeroed_pages_batch` skips redundant 4 KiB scrubbing and
+            // seeds this CPU's pre-zeroed PCP magazine directly.
+            unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&reclaim.frames) };
+            reclaim.frames.clear();
         }
         reclaim.drained = true;
     };

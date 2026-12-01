@@ -5,14 +5,14 @@
       "cpus": 4,
       "mem": "512M",
       "metrics": {
-        "ctx_switch_pipe_ns": 6400,
-        "epoll_pipe_ns": 11200,
-        "mmap_alloc_ops_sec": 78000,
-        "page_fault_anon_ns": 2208,
-        "syscall_getpid_ns": 2371,
-        "tcp_loopback_mbps": 2800,
-        "unix_stream_mbps": 5800,
-        "vfs_open_close_ops_sec": 58000
+        "ctx_switch_pipe_ns": 5900,
+        "epoll_pipe_ns": 10800,
+        "mmap_alloc_ops_sec": 86000,
+        "page_fault_anon_ns": 2200,
+        "syscall_getpid_ns": 2200,
+        "tcp_loopback_mbps": 5800,
+        "unix_stream_mbps": 6500,
+        "vfs_open_close_ops_sec": 60000
       }
     }
   },

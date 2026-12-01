@@ -549,14 +549,20 @@ pub(super) fn sys_read(
         coverage::trace_pc(1000); // sys_read entry
     }
 
-    let console = lookup_console_file_with(fd, entry_proc)?;
+    // Single-lock FD classification (Console vs Socket vs File/Pipe/EventFd)
+    let fd_kind = classify_rw_fd_unified(fd, count, entry_proc)?;
 
     // X-2 安全修复：限制大小并提前验证
     let count = match count {
         0 => {
             // Linux: read(fd, buf, 0) on eventfd/timerfd/signalfd returns EINVAL
             // (minimum buffer size is 8B / 128B).
-            if fd_is_event_timer_signal(fd, entry_proc) {
+            if matches!(
+                fd_kind,
+                RwFdLookup::Other {
+                    is_event_timer_signal: true
+                }
+            ) {
                 return Err(SyscallError::EINVAL);
             }
             return Ok(0);
@@ -567,6 +573,22 @@ pub(super) fn sys_read(
 
     // 预先验证用户缓冲区，避免在分配后发现指针无效
     validate_user_ptr_mut(buf, count)?;
+
+    let console = match fd_kind {
+        RwFdLookup::Console(c) => Some(c),
+        RwFdLookup::Socket(resolved) => {
+            // POSIX: read() on a socket fd is equivalent to recv(fd, buf, count, 0).
+            return sys_recvfrom_resolved(
+                resolved,
+                buf,
+                count,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+        }
+        RwFdLookup::Other { .. } => None,
+    };
 
     // stdin (fd 0): 从键盘缓冲区读取字符
     // R23-5 fix: 阻塞模式 - 如果没有输入则等待
@@ -645,23 +667,6 @@ pub(super) fn sys_read(
         coverage::trace_pc(1003); // sys_read fd callback path
     }
 
-    // POSIX: read() on a socket fd is equivalent to recv(fd, buf, count, 0).
-    // Resolve socket FD + cap + net_ns + LSM ctx in ONE Process lock.
-    match resolve_socket_fd_unified(fd, entry_proc)? {
-        SocketFdLookup::Resolved(resolved) => {
-            return sys_recvfrom_resolved(
-                resolved,
-                buf,
-                count,
-                0,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
-        }
-        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
-        SocketFdLookup::NotSocket => {}
-    }
-
     // 获取回调函数指针（无锁原子读取）
     let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
 
@@ -720,14 +725,20 @@ pub(super) fn sys_write(
         coverage::trace_pc(1010); // sys_write entry
     }
 
-    let console = lookup_console_file_with(fd, entry_proc)?;
+    // Single-lock FD classification (Console vs Socket vs File/Pipe/EventFd)
+    let fd_kind = classify_rw_fd_unified(fd, count, entry_proc)?;
 
     // X-2 安全修复：限制大小并提前验证
     let count = match count {
         0 => {
-            // Linux: read(fd, buf, 0) on eventfd/timerfd/signalfd returns EINVAL
+            // Linux: write(fd, buf, 0) on eventfd/timerfd/signalfd returns EINVAL
             // (minimum buffer size is 8B / 128B).
-            if fd_is_event_timer_signal(fd, entry_proc) {
+            if matches!(
+                fd_kind,
+                RwFdLookup::Other {
+                    is_event_timer_signal: true
+                }
+            ) {
                 return Err(SyscallError::EINVAL);
             }
             return Ok(0);
@@ -739,18 +750,14 @@ pub(super) fn sys_write(
     // 预先验证用户缓冲区，避免在分配后发现指针无效
     validate_user_ptr(buf, count)?;
 
-    // POSIX: write() on a socket fd is equivalent to send(fd, buf, count, 0).
-    // Route sockets BEFORE allocating `IoScratchBuffer` (mirroring `sys_read`),
-    // resolving socket FD + cap + net_ns + LSM ctx in ONE Process lock.
-    if console.is_none() {
-        match resolve_socket_fd_unified(fd, entry_proc)? {
-            SocketFdLookup::Resolved(resolved) => {
-                return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
-            }
-            SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
-            SocketFdLookup::NotSocket => {}
+    let console = match fd_kind {
+        RwFdLookup::Console(c) => Some(c),
+        RwFdLookup::Socket(resolved) => {
+            // POSIX: write() on a socket fd is equivalent to send(fd, buf, count, 0).
+            return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
         }
-    }
+        RwFdLookup::Other { .. } => None,
+    };
 
     // N3.7: For large standard userspace writes (64 KiB < count <= 512 KiB,
     // e.g. GNU coreutils 256 KiB IO_BUFSIZE), stream in 32 KiB chunks with
@@ -1522,7 +1529,13 @@ pub(super) fn sys_open_internal(
 
     // 调用 VFS 打开文件 — VFS enforces LSM hooks with real inode context
     // RUNG 2: VFS failure auto-rollback via Drop (fd_reservation + PreparedFileHandle)
-    let prepared = open_fn(path_str, open_flags, mode, &credential_authorization)?;
+    let prepared = open_fn(
+        path_str,
+        open_flags,
+        mode,
+        &credential_authorization,
+        Some(&process),
+    )?;
     publish_prepared_open(
         &process,
         open_flags,

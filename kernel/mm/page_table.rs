@@ -1162,6 +1162,17 @@ where
     }))
 }
 
+/// Outcome of [`PageTableManager::map_single_user_page_existing_pt_no_flush`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleMapExistingError {
+    /// One or more intermediate page-table levels (PDPT/PD/PT) do not exist yet.
+    NeedTables,
+    /// A present leaf PTE already exists at this virtual page.
+    PageAlreadyMapped,
+    /// Virtual address, flags, or parent table entry is invalid or kernel-owned.
+    Invalid,
+}
+
 impl PageTableManager {
     /// 创建新的页表管理器
     ///
@@ -1845,6 +1856,279 @@ impl PageTableManager {
         }
 
         Ok(())
+    }
+
+    /// Fast single-pass 4-level walk mapping ONE user 4 KiB page into an
+    /// already-existing leaf PT without allocating intermediate tables or
+    /// issuing `invlpg` (non-present PTEs are never cached in TLB).
+    ///
+    /// Designed for the 511/512 common case of demand anonymous `#PF`.
+    #[inline]
+    pub fn map_single_user_page_existing_pt_no_flush(
+        &mut self,
+        page: Page<Size4KiB>,
+        frame: PhysFrame<Size4KiB>,
+        flags: PageTableFlags,
+    ) -> Result<(), SingleMapExistingError> {
+        if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || flags.contains(PageTableFlags::HUGE_PAGE)
+        {
+            return Err(SingleMapExistingError::Invalid);
+        }
+        let virt_u = page.start_address().as_u64();
+        if virt_u >= USER_HALF_END {
+            return Err(SingleMapExistingError::Invalid);
+        }
+        self.assert_domain_allows_mutation(page);
+
+        let phys_offset_u = self.mapper.phys_offset().as_u64();
+        let addr = VirtAddr::new(virt_u);
+        let p4 = usize::from(addr.p4_index());
+        let p3 = usize::from(addr.p3_index());
+        let p2 = usize::from(addr.p2_index());
+        let p1 = usize::from(addr.p1_index());
+
+        let parent_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+        let pml4 = self.mapper.level_4_table_mut();
+        let pml4e = &mut pml4[p4];
+        if pml4e.is_unused() {
+            return Err(SingleMapExistingError::NeedTables);
+        }
+        let f4 = pml4e.flags();
+        if !f4.contains(PageTableFlags::PRESENT) {
+            return Err(SingleMapExistingError::PageAlreadyMapped);
+        }
+        if !f4.contains(PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pml4e.addr().as_u64())
+        {
+            return Err(SingleMapExistingError::Invalid);
+        }
+        if !f4.contains(parent_flags) {
+            pml4e.set_addr(pml4e.addr(), f4 | parent_flags);
+        }
+
+        // SAFETY: caller holds AS PT_LOCK; parent presence/address validated above.
+        let pdpt =
+            unsafe { &mut *(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *mut PageTable) };
+        let pdpte = &mut pdpt[p3];
+        if pdpte.is_unused() {
+            return Err(SingleMapExistingError::NeedTables);
+        }
+        let f3 = pdpte.flags();
+        if !f3.contains(PageTableFlags::PRESENT) || f3.contains(PageTableFlags::HUGE_PAGE) {
+            return Err(SingleMapExistingError::PageAlreadyMapped);
+        }
+        if !f3.contains(PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return Err(SingleMapExistingError::Invalid);
+        }
+        if !f3.contains(parent_flags) {
+            pdpte.set_addr(pdpte.addr(), f3 | parent_flags);
+        }
+
+        // SAFETY: caller holds AS PT_LOCK; parent presence/address validated above.
+        let pd =
+            unsafe { &mut *(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *mut PageTable) };
+        let pde = &mut pd[p2];
+        if pde.is_unused() {
+            return Err(SingleMapExistingError::NeedTables);
+        }
+        let f2 = pde.flags();
+        if !f2.contains(PageTableFlags::PRESENT) || f2.contains(PageTableFlags::HUGE_PAGE) {
+            return Err(SingleMapExistingError::PageAlreadyMapped);
+        }
+        if !f2.contains(PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pde.addr().as_u64())
+        {
+            return Err(SingleMapExistingError::Invalid);
+        }
+        if !f2.contains(parent_flags) {
+            pde.set_addr(pde.addr(), f2 | parent_flags);
+        }
+
+        // SAFETY: caller holds AS PT_LOCK; parent presence/address validated above.
+        let pt =
+            unsafe { &mut *(phys_offset_u.wrapping_add(pde.addr().as_u64()) as *mut PageTable) };
+        let pte = &mut pt[p1];
+        if !pte.is_unused() {
+            return Err(SingleMapExistingError::PageAlreadyMapped);
+        }
+        pte.set_addr(frame.start_address(), flags);
+        Ok(())
+    }
+
+    /// Map ONE user 4 KiB page using caller-supplied **pre-zeroed** intermediate
+    /// table frames (from `try_alloc_zeroed_order0_nonblocking()`) without
+    /// re-zeroing those frames or taking the global buddy lock.
+    ///
+    /// # Safety
+    /// Every `Some(frame)` in `table_pool` MUST be an exclusively owned, 100%
+    /// zero-filled 4 KiB physical frame.
+    ///
+    /// On success, records each linked table frame in `used_out` (consuming it
+    /// from `table_pool`) and returns the number of table frames linked (`0..=3`).
+    /// On failure, no intermediate table frame is left linked (atomic pre-check).
+    pub unsafe fn map_single_user_page_with_prezeroed_tables_no_flush(
+        &mut self,
+        page: Page<Size4KiB>,
+        frame: PhysFrame<Size4KiB>,
+        flags: PageTableFlags,
+        table_pool: &mut [Option<PhysFrame<Size4KiB>>; 3],
+        used_out: &mut [Option<PhysFrame<Size4KiB>>; 3],
+    ) -> Result<usize, MapError> {
+        if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || flags.contains(PageTableFlags::HUGE_PAGE)
+        {
+            return Err(MapError::InvalidRange);
+        }
+        let virt_u = page.start_address().as_u64();
+        if virt_u >= USER_HALF_END {
+            return Err(MapError::KernelOwned);
+        }
+        self.assert_domain_allows_mutation(page);
+
+        let phys_offset_u = self.mapper.phys_offset().as_u64();
+        let addr = VirtAddr::new(virt_u);
+        let p4 = usize::from(addr.p4_index());
+        let p3 = usize::from(addr.p3_index());
+        let p2 = usize::from(addr.p2_index());
+        let p1 = usize::from(addr.p1_index());
+
+        let parent_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+        let pml4 = self.mapper.level_4_table_mut();
+
+        // Pre-validate existing parents and exact missing table count BEFORE
+        // linking any table frame, so failure never leaves a partial table linked.
+        let missing = {
+            let pml4e = &pml4[p4];
+            if pml4e.is_unused() {
+                3usize
+            } else {
+                let f4 = pml4e.flags();
+                if !f4.contains(PageTableFlags::PRESENT) {
+                    return Err(MapError::PageAlreadyMapped);
+                }
+                if !f4.contains(PageTableFlags::USER_ACCESSIBLE) {
+                    return Err(MapError::KernelOwned);
+                }
+                if !page_table_frame_address_valid(pml4e.addr().as_u64()) {
+                    return Err(MapError::InvalidRange);
+                }
+                let pdpt =
+                    &*(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *const PageTable);
+                let pdpte = &pdpt[p3];
+                if pdpte.is_unused() {
+                    2usize
+                } else {
+                    let f3 = pdpte.flags();
+                    if !f3.contains(PageTableFlags::PRESENT)
+                        || f3.contains(PageTableFlags::HUGE_PAGE)
+                    {
+                        return Err(MapError::PageAlreadyMapped);
+                    }
+                    if !f3.contains(PageTableFlags::USER_ACCESSIBLE) {
+                        return Err(MapError::KernelOwned);
+                    }
+                    if !page_table_frame_address_valid(pdpte.addr().as_u64()) {
+                        return Err(MapError::InvalidRange);
+                    }
+                    let pd =
+                        &*(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *const PageTable);
+                    let pde = &pd[p2];
+                    if pde.is_unused() {
+                        1usize
+                    } else {
+                        let f2 = pde.flags();
+                        if !f2.contains(PageTableFlags::PRESENT)
+                            || f2.contains(PageTableFlags::HUGE_PAGE)
+                        {
+                            return Err(MapError::PageAlreadyMapped);
+                        }
+                        if !f2.contains(PageTableFlags::USER_ACCESSIBLE) {
+                            return Err(MapError::KernelOwned);
+                        }
+                        if !page_table_frame_address_valid(pde.addr().as_u64()) {
+                            return Err(MapError::InvalidRange);
+                        }
+                        let pt =
+                            &*(phys_offset_u.wrapping_add(pde.addr().as_u64()) as *const PageTable);
+                        if !pt[p1].is_unused() {
+                            return Err(MapError::PageAlreadyMapped);
+                        }
+                        0usize
+                    }
+                }
+            }
+        };
+
+        let avail = table_pool.iter().filter(|f| f.is_some()).count();
+        if missing > avail {
+            return Err(MapError::FrameAllocationFailed);
+        }
+
+        let mut used = 0usize;
+        let mut take_table = || -> PhysFrame<Size4KiB> {
+            for slot in table_pool.iter_mut() {
+                if let Some(f) = slot.take() {
+                    debug_assert!({
+                        let ptr =
+                            phys_offset_u.wrapping_add(f.start_address().as_u64()) as *const u64;
+                        (0..512).all(|i| *ptr.add(i) == 0)
+                    });
+                    used_out[used] = Some(f);
+                    used += 1;
+                    return f;
+                }
+            }
+            unreachable!("pre-validated table_pool count")
+        };
+
+        let pml4e = &mut pml4[p4];
+        let pdpt = if pml4e.is_unused() {
+            let f = take_table();
+            pml4e.set_frame(f, parent_flags);
+            &mut *(phys_offset_u.wrapping_add(f.start_address().as_u64()) as *mut PageTable)
+        } else {
+            let ef = pml4e.flags();
+            if !ef.contains(parent_flags) {
+                pml4e.set_addr(pml4e.addr(), ef | parent_flags);
+            }
+            &mut *(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *mut PageTable)
+        };
+
+        let pdpte = &mut pdpt[p3];
+        let pd = if pdpte.is_unused() {
+            let f = take_table();
+            pdpte.set_frame(f, parent_flags);
+            &mut *(phys_offset_u.wrapping_add(f.start_address().as_u64()) as *mut PageTable)
+        } else {
+            let ef = pdpte.flags();
+            if !ef.contains(parent_flags) {
+                pdpte.set_addr(pdpte.addr(), ef | parent_flags);
+            }
+            &mut *(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *mut PageTable)
+        };
+
+        let pde = &mut pd[p2];
+        let pt = if pde.is_unused() {
+            let f = take_table();
+            pde.set_frame(f, parent_flags);
+            &mut *(phys_offset_u.wrapping_add(f.start_address().as_u64()) as *mut PageTable)
+        } else {
+            let ef = pde.flags();
+            if !ef.contains(parent_flags) {
+                pde.set_addr(pde.addr(), ef | parent_flags);
+            }
+            &mut *(phys_offset_u.wrapping_add(pde.addr().as_u64()) as *mut PageTable)
+        };
+
+        pt[p1].set_addr(frame.start_address(), flags);
+        Ok(used)
     }
 
     /// Map a contiguous range of fresh lower-half user 4 KiB pages to `frames`

@@ -1952,7 +1952,7 @@ where
     }
 
     const STACK_RECV_CHUNK: usize = 4096;
-    let mut stack_buf = [0u8; STACK_RECV_CHUNK];
+    let mut stack_raw = core::mem::MaybeUninit::<[u8; STACK_RECV_CHUNK]>::uninit();
     let mut guard = FastRxGuard { sock, armed: false };
 
     // Fast combined acquire + first peek under ONE `sock.inner.lock()`.
@@ -1985,7 +1985,11 @@ where
                 if let Some(ref ring) = inner.stream_ring {
                     if ring.len > 0 {
                         let take = max_len.min(ring.len).min(STACK_RECV_CHUNK);
-                        let copied = ring.peek_into(&mut stack_buf[..take]);
+                        // SAFETY: `peek_into` initializes all `copied` bytes returned.
+                        let dst = unsafe {
+                            core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, take)
+                        };
+                        let copied = ring.peek_into(dst);
                         ReadStep::Copied(copied)
                     } else {
                         let shut_rd = (inner.shut_flags & SHUT_RD_BIT) != 0;
@@ -2021,7 +2025,10 @@ where
                 crate::cond_resched();
             }
             ReadStep::Copied(n) => {
-                if let Err(err) = commit_fn(&stack_buf[..n]) {
+                // SAFETY: `ring.peek_into` wrote exactly `n` initialized bytes above.
+                let slice =
+                    unsafe { core::slice::from_raw_parts(stack_raw.as_ptr() as *const u8, n) };
+                if let Err(err) = commit_fn(slice) {
                     drop(guard);
                     sock.rx_wait.wake_one();
                     return Err(err);
@@ -2044,7 +2051,6 @@ where
                     (pid, cached)
                 };
                 guard.armed = false;
-                sock.tx_wait.wake_all();
                 if let Some(pid) = peer_id {
                     let peer = match cached_peer {
                         Some(arc) => Some(arc),

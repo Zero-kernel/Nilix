@@ -1331,6 +1331,7 @@ pub type VfsOpenCallback = fn(
     u32,
     u32,
     &crate::process::CredentialAuthorization,
+    Option<&crate::process::ProcessArc>,
 ) -> Result<PreparedVfsOpen, SyscallError>;
 
 /// VFS 打开文件回调类型（带 resolve 标志，用于 openat2）

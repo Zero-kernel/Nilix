@@ -874,12 +874,12 @@ impl Pipe {
     {
         let mut waited = false;
         loop {
-            if let Some(pid) = current_pid() {
-                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
-                    if waited {
+            if waited {
+                if let Some(pid) = current_pid() {
+                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
                         self.pass_on_read_wake();
+                        return Err(PipeReadTransactionError::Pipe(PipeError::Interrupted));
                     }
-                    return Err(PipeReadTransactionError::Pipe(PipeError::Interrupted));
                 }
             }
 
@@ -897,11 +897,14 @@ impl Pipe {
                             inner.finish_read_transaction(count, true);
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             drop(inner);
-                            self.write_wait.wake_all();
+                            let mut woke = self.write_wait.wake_all() > 0;
                             self.notify_wait_key();
                             // Another reader may have slept on the reservation.
-                            if data_left {
-                                self.read_wait.wake_one();
+                            if data_left && self.read_wait.wake_one().is_some() {
+                                woke = true;
+                            }
+                            if woke {
+                                kernel_core::wait_kick::flush_wake_kicks();
                             }
                             return Ok(count);
                         }
@@ -912,7 +915,9 @@ impl Pipe {
                             // have observed the temporary reservation and
                             // gone to sleep.
                             drop(inner);
-                            self.read_wait.wake_one();
+                            if self.read_wait.wake_one().is_some() {
+                                kernel_core::wait_kick::flush_wake_kicks();
+                            }
                             return Err(PipeReadTransactionError::Commit(error));
                         }
                     }
@@ -922,6 +927,14 @@ impl Pipe {
                 }
                 if flags.nonblock {
                     return Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock));
+                }
+            }
+
+            if !waited {
+                if let Some(pid) = current_pid() {
+                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                        return Err(PipeReadTransactionError::Pipe(PipeError::Interrupted));
+                    }
                 }
             }
 
@@ -943,18 +956,23 @@ impl Pipe {
                             inner.finish_read_transaction(count, true);
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             drop(inner);
-                            self.write_wait.wake_all();
+                            let mut woke = self.write_wait.wake_all() > 0;
                             self.notify_wait_key();
                             // Another reader may have slept on the reservation.
-                            if data_left {
-                                self.read_wait.wake_one();
+                            if data_left && self.read_wait.wake_one().is_some() {
+                                woke = true;
+                            }
+                            if woke {
+                                kernel_core::wait_kick::flush_wake_kicks();
                             }
                             return Ok(count);
                         }
                         Err(error) => {
                             inner.finish_read_transaction(count, false);
                             drop(inner);
-                            self.read_wait.wake_one();
+                            if self.read_wait.wake_one().is_some() {
+                                kernel_core::wait_kick::flush_wake_kicks();
+                            }
                             return Err(PipeReadTransactionError::Commit(error));
                         }
                     }
@@ -1141,10 +1159,13 @@ impl Pipe {
     fn write_atomic(&self, src: &[u8], flags: PipeFlags) -> Result<usize, PipeError> {
         debug_assert!(src.len() <= PIPE_BUF);
 
+        let mut waited = false;
         loop {
-            if let Some(pid) = current_pid() {
-                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
-                    return Err(PipeError::Interrupted);
+            if waited {
+                if let Some(pid) = current_pid() {
+                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                        return Err(PipeError::Interrupted);
+                    }
                 }
             }
 
@@ -1157,12 +1178,23 @@ impl Pipe {
                     let count = inner.write(src);
                     debug_assert_eq!(count, src.len());
                     drop(inner);
-                    self.read_wait.wake_one();
+                    let woke = self.read_wait.wake_one().is_some();
                     self.notify_wait_key();
+                    if woke {
+                        kernel_core::wait_kick::flush_wake_kicks();
+                    }
                     return Ok(count);
                 }
                 if flags.nonblock {
                     return Err(PipeError::WouldBlock);
+                }
+            }
+
+            if !waited {
+                if let Some(pid) = current_pid() {
+                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                        return Err(PipeError::Interrupted);
+                    }
                 }
             }
 
@@ -1179,8 +1211,11 @@ impl Pipe {
                     let count = inner.write(src);
                     debug_assert_eq!(count, src.len());
                     drop(inner);
-                    self.read_wait.wake_one();
+                    let woke = self.read_wait.wake_one().is_some();
                     self.notify_wait_key();
+                    if woke {
+                        kernel_core::wait_kick::flush_wake_kicks();
+                    }
                     return Ok(count);
                 }
                 if flags.nonblock {
@@ -1192,7 +1227,10 @@ impl Pipe {
             drop(capacity);
 
             match arm {
-                PrepareToWaitCapacityOutcome::Prepared(true) => self.write_wait.finish_wait(),
+                PrepareToWaitCapacityOutcome::Prepared(true) => {
+                    self.write_wait.finish_wait();
+                    waited = true;
+                }
                 PrepareToWaitCapacityOutcome::RetryCapacity => continue,
                 PrepareToWaitCapacityOutcome::Prepared(false) => {
                     if current_pid().is_none() {

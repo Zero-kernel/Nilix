@@ -669,21 +669,25 @@ impl Vfs {
             }
             Ok(stat)
         };
-        let plan = self.observe(&context, |view| {
+        let table = self.ensure_namespace_table(&context.namespace)?;
+        let plan = {
+            let _topology = topology::read();
+            let view = table.view.read();
+            context.revalidate()?;
             let base = match base_handle {
-                Some(h) => Some(h.resolved_path(view)?),
+                Some(h) => Some(h.resolved_path(&view)?),
                 None => None,
             };
             path::resolve_at(
                 &context,
-                view,
+                &view,
                 base.as_ref(),
                 name,
                 resolve,
                 final_link,
                 flags.is_create(),
-            )
-        })?;
+            )?
+        };
         let mut authorized_mode = None;
         match &plan {
             Resolution::Found(path) => {
@@ -704,8 +708,37 @@ impl Vfs {
                     .map_err(|_| FsError::PermDenied)?;
             }
         }
-        let table = self.ensure_namespace_table(&context.namespace)?;
-        let (resolved, created) = {
+        let (resolved, created) = if let Resolution::Found(expected) = &plan {
+            // Existing-file open performs zero topology mutation: revalidate
+            // under a shared `topology::read()` lock instead of serializing
+            // all CPUs behind `topology::write()`.
+            let _topology = topology::read();
+            let view = table.view.read();
+            context.revalidate()?;
+            let base = match base_handle {
+                Some(h) => Some(h.resolved_path(&view)?),
+                None => None,
+            };
+            let current = path::resolve_at(
+                &context,
+                &view,
+                base.as_ref(),
+                name,
+                resolve,
+                final_link,
+                false,
+            )?;
+            match current {
+                Resolution::Found(current) if expected.same(&current) => {
+                    let stat = check_file(&current)?;
+                    if Some(stat.mode.to_raw()) != authorized_mode {
+                        return Err(FsError::Again);
+                    }
+                    (current, false)
+                }
+                _ => return Err(FsError::Again),
+            }
+        } else {
             let topology = topology::write();
             let mutation = topology.context(&context);
             let view = table.view.read();
@@ -724,15 +757,6 @@ impl Vfs {
                 flags.is_create(),
             )?;
             match (&plan, current) {
-                (Resolution::Found(expected), Resolution::Found(current))
-                    if expected.same(&current) =>
-                {
-                    let stat = check_file(&current)?;
-                    if Some(stat.mode.to_raw()) != authorized_mode {
-                        return Err(FsError::Again);
-                    }
-                    (current, false)
-                }
                 (
                     Resolution::Missing {
                         parent: expected,
