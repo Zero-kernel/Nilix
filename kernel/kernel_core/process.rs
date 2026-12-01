@@ -11197,23 +11197,7 @@ pub fn syscall_clean_tail_eligible_with_args(syscall_num: u64, args: &[u64; 6]) 
 fn syscall_needs_extended_entry_cache(syscall_num: u64) -> bool {
     matches!(
         syscall_num,
-        4 | 5
-            | 6
-            | 13
-            | 14
-            | 97
-            | 99
-            | 110
-            | 111
-            | 118
-            | 120
-            | 121
-            | 127
-            | 131
-            | 140
-            | 217
-            | 262
-            | 302
+        4 | 6 | 13 | 14 | 97 | 99 | 110 | 111 | 118 | 120 | 121 | 127 | 131 | 140 | 217 | 262 | 302
     )
 }
 
@@ -11384,7 +11368,10 @@ fn try_read_syscall_entry_cache(
         None
     };
 
+    // Seqlock reader closing barrier: prevents preceding Relaxed payload loads
+    // from sinking past the closing `seq` validation load in LLVM or hardware.
     core::sync::atomic::fence(Ordering::Acquire);
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
     if slot.seq.load(Ordering::Relaxed) != s1 {
         return None;
     }
@@ -11434,7 +11421,11 @@ fn populate_syscall_entry_cache(
         let cpu = cpu_local::current_cpu_id();
         if let Some(slot) = SYSCALL_ENTRY_CACHE.get(cpu) {
             let s = slot.seq.load(Ordering::Relaxed);
-            slot.seq.store(s.wrapping_add(1), Ordering::Release);
+            // Seqlock writer entry: publish odd version BEFORE any payload store
+            // with an explicit Release fence so LLVM cannot hoist subsequent
+            // Relaxed payload stores ahead of the odd-seq publication.
+            slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Release);
             slot.event_seq.store(event_seq, Ordering::Relaxed);
             slot.pid.store(pid as u64, Ordering::Relaxed);
             slot.tgid.store(tgid as u64, Ordering::Relaxed);

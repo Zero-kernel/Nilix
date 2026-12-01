@@ -577,8 +577,11 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
         Err(_) => return Err(SyscallError::EIO),
     }
 
-    // 复制到用户空间
-    copy_to_user(buf, tmp.as_slice())?;
+    // 复制到用户空间并在返回前清除内核栈上的 CSPRNG 残余字节
+    let copy_res = copy_to_user(buf, tmp.as_slice());
+    tmp.as_mut_slice().fill(0);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    copy_res?;
 
     Ok(count)
 }

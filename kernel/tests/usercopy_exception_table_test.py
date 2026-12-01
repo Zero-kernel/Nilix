@@ -18,6 +18,7 @@ EXPECTED = {
     "get_u64": bytes.fromhex("488b06"),
     "put_u8": bytes.fromhex("408837"),
     "put_u32": bytes.fromhex("8937"),
+    "put_u64": bytes.fromhex("488937"),
     "cmpxchg_u32": bytes.fromhex("f00fb117"),
     "copy_bytes": bytes.fromhex("f3a4"),
 }

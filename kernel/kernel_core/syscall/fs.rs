@@ -961,17 +961,20 @@ pub(super) fn sys_read(
     // X-2 安全修复：限制大小并提前验证
     let count = match count {
         0 => {
-            // Linux: read(fd, buf, 0) on eventfd/timerfd/signalfd returns EINVAL
+            // Linux: read(fd, buf, 0) on eventfd/timerfd/signalfd enforces
+            // capability validity + READ rights first, then returns EINVAL
             // (minimum buffer size is 8B / 128B).
-            if matches!(
-                fd_kind,
-                RwFdLookup::Other {
-                    is_event_timer_signal: true
+            match fd_kind {
+                RwFdLookup::EventFd { rights, .. }
+                | RwFdLookup::TimerFd { rights, .. }
+                | RwFdLookup::SignalFd { rights, .. } => {
+                    if !rights.contains(cap::CapRights::READ) {
+                        return Err(SyscallError::EACCES);
+                    }
+                    return Err(SyscallError::EINVAL);
                 }
-            ) {
-                return Err(SyscallError::EINVAL);
+                _ => return Ok(0),
             }
-            return Ok(0);
         }
         c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
         c => c,
@@ -1158,17 +1161,21 @@ pub(super) fn sys_write(
     // X-2 安全修复：限制大小并提前验证
     let count = match count {
         0 => {
-            // Linux: write(fd, buf, 0) on eventfd/timerfd/signalfd returns EINVAL
-            // (minimum buffer size is 8B / 128B).
-            if matches!(
-                fd_kind,
-                RwFdLookup::Other {
-                    is_event_timer_signal: true
+            // Linux: write(fd, buf, 0) on eventfd/timerfd/signalfd enforces
+            // capability validity + WRITE rights first, then returns EINVAL
+            // (minimum buffer size is 8B; timerfd/signalfd are not writable).
+            match fd_kind {
+                RwFdLookup::EventFd { rights, .. } => {
+                    if !rights.contains(cap::CapRights::WRITE) {
+                        return Err(SyscallError::EACCES);
+                    }
+                    return Err(SyscallError::EINVAL);
                 }
-            ) {
-                return Err(SyscallError::EINVAL);
+                RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } => {
+                    return Err(SyscallError::EINVAL);
+                }
+                _ => return Ok(0),
             }
-            return Ok(0);
         }
         c if c > MAX_RW_SIZE => return Err(SyscallError::E2BIG),
         c => c,

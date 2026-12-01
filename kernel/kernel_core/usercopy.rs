@@ -1394,6 +1394,15 @@ pub fn copy_to_user_u32_triple(
     if !validate_user_range(a1, 4) || !validate_user_range(a2, 4) || !validate_user_range(a3, 4) {
         return Err(());
     }
+    // On no-SMAP builds (e.g. `--features kcov`), `UserAccessGuard` does not
+    // disable interrupts, so a task could migrate CPUs between stores; fall back
+    // to three independent guarded copies to keep per-CPU `USER_COPY_STATE` exact.
+    if !smap_enabled_cached() {
+        copy_to_user_safe(p1 as *mut u8, &v1.to_ne_bytes())?;
+        copy_to_user_safe(p2 as *mut u8, &v2.to_ne_bytes())?;
+        copy_to_user_safe(p3 as *mut u8, &v3.to_ne_bytes())?;
+        return Ok(());
+    }
     let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
     let cpu = smap_guard.cpu_id;
     let _guard = UserCopyGuard::new_on_cpu(cpu, a1, 4, false);

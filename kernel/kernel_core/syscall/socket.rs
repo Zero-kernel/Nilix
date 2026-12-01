@@ -2295,11 +2295,53 @@ pub(super) fn classify_rw_fd_unified(
         if let Some(&console) = any.downcast_ref::<crate::process::ConsoleFile>() {
             return Ok(ClassifyOutcome::Immediate(RwFdLookup::Console(console)));
         }
-        if count == 0 || count > MAX_RW_SIZE {
-            let is_ets = count == 0
-                && (any.is::<EventFdFile>() || any.is::<TimerFdFile>() || any.is::<SignalFdFile>());
+        if count > MAX_RW_SIZE {
             return Ok(ClassifyOutcome::Immediate(RwFdLookup::Other {
-                is_event_timer_signal: is_ets,
+                is_event_timer_signal: false,
+            }));
+        }
+        if let Some(efd_file) = any.downcast_ref::<EventFdFile>() {
+            let efd_id = efd_file.eventfd_id;
+            let entry = proc
+                .capability_lookup(efd_file.cap_id_val())
+                .map_err(|_| SyscallError::EBADF)?;
+            if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_id) {
+                return Err(SyscallError::EBADF);
+            }
+            return Ok(ClassifyOutcome::Immediate(RwFdLookup::EventFd {
+                id: efd_id,
+                rights: entry.rights,
+            }));
+        }
+        if let Some(tfd_file) = any.downcast_ref::<TimerFdFile>() {
+            let tfd_id = tfd_file.timerfd_id;
+            let entry = proc
+                .capability_lookup(tfd_file.cap_id_val())
+                .map_err(|_| SyscallError::EBADF)?;
+            if !matches!(entry.object, cap::CapObject::TimerFd(id) if id == tfd_id) {
+                return Err(SyscallError::EBADF);
+            }
+            return Ok(ClassifyOutcome::Immediate(RwFdLookup::TimerFd {
+                id: tfd_id,
+                rights: entry.rights,
+            }));
+        }
+        if let Some(sfd_file) = any.downcast_ref::<SignalFdFile>() {
+            let sfd_id = sfd_file.signalfd_id;
+            let entry = proc
+                .capability_lookup(sfd_file.cap_id_val())
+                .map_err(|_| SyscallError::EBADF)?;
+            if !matches!(entry.object, cap::CapObject::SignalFd(id) if id == sfd_id) {
+                return Err(SyscallError::EBADF);
+            }
+            return Ok(ClassifyOutcome::Immediate(RwFdLookup::SignalFd {
+                id: sfd_id,
+                rights: entry.rights,
+            }));
+        }
+        if count == 0 {
+            return Ok(ClassifyOutcome::Immediate(RwFdLookup::Other {
+                is_event_timer_signal: false,
             }));
         }
         if let Some(sock_file) = any.downcast_ref::<SocketFile>() {
@@ -2370,42 +2412,6 @@ pub(super) fn classify_rw_fd_unified(
                 ns_euid,
                 ns_egid,
                 non_root_user_ns,
-            }))
-        } else if let Some(efd_file) = any.downcast_ref::<EventFdFile>() {
-            let efd_id = efd_file.eventfd_id;
-            let entry = proc
-                .capability_lookup(efd_file.cap_id_val())
-                .map_err(|_| SyscallError::EBADF)?;
-            if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_id) {
-                return Err(SyscallError::EBADF);
-            }
-            Ok(ClassifyOutcome::Immediate(RwFdLookup::EventFd {
-                id: efd_id,
-                rights: entry.rights,
-            }))
-        } else if let Some(tfd_file) = any.downcast_ref::<TimerFdFile>() {
-            let tfd_id = tfd_file.timerfd_id;
-            let entry = proc
-                .capability_lookup(tfd_file.cap_id_val())
-                .map_err(|_| SyscallError::EBADF)?;
-            if !matches!(entry.object, cap::CapObject::TimerFd(id) if id == tfd_id) {
-                return Err(SyscallError::EBADF);
-            }
-            Ok(ClassifyOutcome::Immediate(RwFdLookup::TimerFd {
-                id: tfd_id,
-                rights: entry.rights,
-            }))
-        } else if let Some(sfd_file) = any.downcast_ref::<SignalFdFile>() {
-            let sfd_id = sfd_file.signalfd_id;
-            let entry = proc
-                .capability_lookup(sfd_file.cap_id_val())
-                .map_err(|_| SyscallError::EBADF)?;
-            if !matches!(entry.object, cap::CapObject::SignalFd(id) if id == sfd_id) {
-                return Err(SyscallError::EBADF);
-            }
-            Ok(ClassifyOutcome::Immediate(RwFdLookup::SignalFd {
-                id: sfd_id,
-                rights: entry.rights,
             }))
         } else if let Some(direct) = fd_obj.direct_rw_arm() {
             Ok(ClassifyOutcome::Immediate(RwFdLookup::Direct(direct)))

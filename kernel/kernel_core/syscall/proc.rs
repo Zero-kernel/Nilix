@@ -4001,6 +4001,11 @@ pub(super) fn sys_getppid(
 
         // Try to translate parent's global PID to namespace-local PID
         if let Some(ns) = owning_ns {
+            if ns.is_root() {
+                #[cfg(feature = "kcov")]
+                coverage::trace_pc(1124); // sys_getppid root namespace path
+                return Ok(parent_global_pid);
+            }
             // Look up parent's PID in our namespace
             if let Some(ns_ppid) = ns.lookup_ns_pid(parent_global_pid) {
                 #[cfg(feature = "kcov")]
@@ -5137,6 +5142,7 @@ fn translate_id_for_caller(
     owning_ns: &Option<crate::pid_namespace::PidNamespaceArc>,
 ) -> ProcessId {
     match owning_ns {
+        Some(ns) if ns.is_root() => global_id,
         Some(ns) => ns.lookup_ns_pid(global_id).unwrap_or(0),
         None => global_id,
     }
