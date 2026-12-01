@@ -775,7 +775,16 @@ impl FutexDeferredWakes {
     }
 }
 
+/// Exact count of buckets currently resident in `FUTEX_TABLE`. Updated under
+/// `FUTEX_TABLE.lock()` with `SeqCst` so `lookup_bucket()` can return `None`
+/// on an empty table without taking the global mutex while staying sequentially
+/// consistent with userspace futex-word stores/loads.
+static FUTEX_TABLE_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 fn lookup_bucket(key: FutexKey) -> Option<FutexBucketRef> {
+    if FUTEX_TABLE_LEN.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
     let table = FUTEX_TABLE.lock();
     table.get(&key).cloned()
 }
@@ -4330,6 +4339,7 @@ fn unlink_first_dead_space_bucket() -> Option<FutexQueueRef> {
             (bucket.queue.clone(), bucket.waiters.take_empty_capacity())
         };
         let removed = table.remove_retaining_capacity(&key);
+        FUTEX_TABLE_LEN.store(table.len(), Ordering::SeqCst);
         let retired = table.take_empty_capacity();
         (queue, removed, retired, retired_records)
     };
@@ -4505,12 +4515,15 @@ fn publish_futex_bucket_candidate(
         .expect("futex bucket candidate consumed once");
     FUTEX_EVER_PUBLISHED.store(true, Ordering::Release);
     match table.insert_unique_reserved(key, owner) {
-        Ok(()) => FutexBucketPublish::Ready(
-            table
-                .get(&key)
-                .expect("RF180-47 published futex bucket missing")
-                .clone(),
-        ),
+        Ok(()) => {
+            FUTEX_TABLE_LEN.store(table.len(), Ordering::SeqCst);
+            FutexBucketPublish::Ready(
+                table
+                    .get(&key)
+                    .expect("RF180-47 published futex bucket missing")
+                    .clone(),
+            )
+        }
         Err((_key, owner)) => {
             *candidate = Some(owner);
             FutexBucketPublish::RetryCapacity
@@ -4608,6 +4621,7 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
                     b.unlinked = true; // tombstone published atomically with the removal below
                     drop(b);
                     removed = table.remove_retaining_capacity(&key);
+                    FUTEX_TABLE_LEN.store(table.len(), Ordering::SeqCst);
                     retired = table.take_empty_capacity();
                 }
             }
@@ -4668,12 +4682,16 @@ pub fn futex_drop_space(space: usize) -> usize {
                 }
             };
             match unlinked {
-                Some((retired_records, retired_pi)) => (
-                    table.remove_retaining_capacity(&key),
-                    table.take_empty_capacity(),
-                    retired_records,
-                    retired_pi,
-                ),
+                Some((retired_records, retired_pi)) => {
+                    let removed = table.remove_retaining_capacity(&key);
+                    FUTEX_TABLE_LEN.store(table.len(), Ordering::SeqCst);
+                    (
+                        removed,
+                        table.take_empty_capacity(),
+                        retired_records,
+                        retired_pi,
+                    )
+                }
                 None => {
                     left += 1;
                     (None, None, None, None)
@@ -5083,6 +5101,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
                 }
                 if table.iter().all(Option::is_none) {
                     table.clear_retaining_capacity();
+                    FUTEX_TABLE_LEN.store(0, Ordering::SeqCst);
                     table.take_empty_capacity()
                 } else {
                     None

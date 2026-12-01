@@ -383,10 +383,38 @@ pub(super) fn sys_memfd_create(name: *const u8, flags: u32) -> SyscallResult {
 /// # Returns
 ///
 /// Number of bytes read or errno
+/// Single-lock FD classifier for `pread64`/`pwrite64`: rejects `ConsoleFile`
+/// with `ESPIPE`, returns an inline `OwnedDirectRw` when supported, or falls
+/// back to the registered VFS callback.
+enum PositionedFd {
+    Direct(crate::poll::OwnedDirectRw),
+    Fallback,
+}
+
+#[inline]
+fn classify_positioned_fd(fd: i32) -> Result<PositionedFd, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    crate::process::with_process_ref(pid, |process| {
+        let proc = process.lock();
+        let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        if descriptor
+            .as_any()
+            .downcast_ref::<crate::process::ConsoleFile>()
+            .is_some()
+        {
+            return Err(SyscallError::ESPIPE);
+        }
+        if let Some(direct) = descriptor.direct_rw_arm() {
+            Ok(PositionedFd::Direct(direct))
+        } else {
+            Ok(PositionedFd::Fallback)
+        }
+    })
+    .ok_or(SyscallError::ESRCH)?
+}
+
 pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> SyscallResult {
-    if lookup_console_file(fd)?.is_some() {
-        return Err(SyscallError::ESPIPE);
-    }
+    let target = classify_positioned_fd(fd)?;
 
     // Validate offset (must be non-negative)
     if offset < 0 {
@@ -403,22 +431,23 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
     // Validate user buffer early
     validate_user_ptr_mut(buf, count)?;
 
-    // Get the VFS pread callback
-    let pread_fn = VFS_PREAD_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
+    // R180-10 FIX: stack-inline <= 4 KiB (zero heap), admitted heap otherwise.
+    let mut tmp = IoScratchBuffer::try_zeroed(count)?;
 
-    // R180-10 FIX: admission lives through positioned I/O and copyout.
-    let mut tmp = try_admitted_zeroed_io_buffer(count)?;
-
-    // Call VFS positioned read (does not mutate fd offset)
-    let bytes_read = pread_fn(fd, &mut tmp, offset as u64)?;
-    // R188-U02-1 FIX: a filesystem callback is an internal trust boundary.
-    // Clamp its reported count before slicing/copying so a buggy or malicious
-    // implementation cannot turn a bounded read into an out-of-bounds panic.
+    // Call positioned read (does not mutate fd offset)
+    let bytes_read = match target {
+        PositionedFd::Direct(direct) => direct.pread(offset as u64, tmp.as_mut_slice())?,
+        PositionedFd::Fallback => {
+            let pread_fn = get_vfs_pread_callback().ok_or(SyscallError::ENOSYS)?;
+            pread_fn(fd, tmp.as_mut_slice(), offset as u64)?
+        }
+    };
+    // R188-U02-1 FIX: clamp reported count before slicing/copying.
     let bytes_read = bytes_read.min(tmp.len());
 
     // Copy result to user space
     if bytes_read > 0 {
-        copy_to_user(buf, &tmp[..bytes_read])?;
+        copy_to_user(buf, &tmp.as_slice()[..bytes_read])?;
     }
 
     Ok(bytes_read)
@@ -440,9 +469,7 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
 ///
 /// Number of bytes written or errno
 pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -> SyscallResult {
-    if lookup_console_file(fd)?.is_some() {
-        return Err(SyscallError::ESPIPE);
-    }
+    let target = classify_positioned_fd(fd)?;
 
     // Validate offset (must be non-negative)
     if offset < 0 {
@@ -459,15 +486,18 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     // Validate user buffer early
     validate_user_ptr(buf, count)?;
 
-    // Get the VFS pwrite callback
-    let pwrite_fn = VFS_PWRITE_CALLBACK.lock().ok_or(SyscallError::ENOSYS)?;
+    // R180-10 FIX: stack-inline <= 4 KiB (zero heap), admitted heap otherwise.
+    let mut tmp = IoScratchBuffer::try_zeroed(count)?;
+    copy_from_user(tmp.as_mut_slice(), buf)?;
 
-    // R180-10 FIX: admission lives through copyin and the positioned write.
-    let mut tmp = try_admitted_zeroed_io_buffer(count)?;
-    copy_from_user(&mut tmp, buf)?;
-
-    // Call VFS positioned write (does not mutate fd offset)
-    pwrite_fn(fd, &tmp, offset as u64)
+    // Call positioned write (does not mutate fd offset)
+    match target {
+        PositionedFd::Direct(direct) => direct.pwrite(offset as u64, tmp.as_slice()),
+        PositionedFd::Fallback => {
+            let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
+            pwrite_fn(fd, tmp.as_slice(), offset as u64)
+        }
+    }
 }
 
 /// sys_read - 从文件描述符读取数据
@@ -856,29 +886,57 @@ const _: [(); 16] = [(); core::mem::size_of::<Iovec>()];
 /// writev 最大 iovec 数量
 pub(super) const IOV_MAX: usize = 1024;
 
+/// Maximum iovec count kept inline on the kernel stack (128 bytes) without
+/// allocating an admitted `BlockingIo` heap vector.
+const SMALL_IOVEC_INLINE: usize = 8;
+
+/// Stack-or-heap `Iovec` array returned by [`copy_iovec_array_from_user`].
+pub(super) enum SmallIovecVec {
+    Inline {
+        buf: [core::mem::MaybeUninit<Iovec>; SMALL_IOVEC_INLINE],
+        len: usize,
+    },
+    Heap(AdmittedVec<Iovec>),
+}
+
+impl core::ops::Deref for SmallIovecVec {
+    type Target = [Iovec];
+
+    #[inline]
+    fn deref(&self) -> &[Iovec] {
+        match self {
+            Self::Inline { buf, len } => {
+                // SAFETY: `copy_iovec_array_from_user` initializes `buf[..*len]`.
+                // lint-repr-c-copy: allow (typed &[Iovec] view over initialized MaybeUninit<Iovec> prefix, not byte serialization)
+                unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<Iovec>(), *len) }
+            }
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 /// Copy and validate a user-supplied `iovec[]` array into kernel memory.
 ///
-/// Shared by `sys_writev` and `sys_readv` so the scatter/gather I/O ABI has a
-/// SINGLE hardened validation path (a divergent copy in each would be a latent
-/// audit gap). Returns an empty `Vec` for `iovcnt == 0`.
+/// Shared by `sys_writev`, `sys_readv`, `sendmsg`, and `recvmsg` so the
+/// scatter/gather I/O ABI has a SINGLE hardened validation path.
 ///
 /// Preserves the writev security history:
 /// - R97-1: `checked_mul`/`checked_add` guard the array-size and per-entry
 ///   offset arithmetic against integer overflow.
-/// - R24-11 / P1-6: each entry is copied with the fault-tolerant
-///   `copy_from_user_safe` (its own per-chunk SMAP window — NO outer
-///   `UserAccessGuard`, which would widen the inter-chunk interrupt-restore
-///   window). A concurrent user unmap degrades to `EFAULT`, never a kernel fault.
-/// - R158-9: fallible `try_reserve_exact` (bounded by `IOV_MAX`, but policy
-///   forbids the infallible `Vec` allocation).
+/// - R24-11 / P1-6: copied with fault-tolerant `copy_from_user_safe` (its own
+///   SMAP window). A concurrent user unmap degrades to `EFAULT`.
+/// - R158-9: fallible admitted allocation when `iovcnt > SMALL_IOVEC_INLINE`.
 pub(super) fn copy_iovec_array_from_user(
     iov: *const Iovec,
     iovcnt: usize,
-) -> Result<AdmittedVec<Iovec>, SyscallError> {
+) -> Result<SmallIovecVec, SyscallError> {
     use crate::usercopy::copy_from_user_safe;
 
     if iovcnt == 0 {
-        return try_admitted_vec(mm::HeapClass::BlockingIo, 0);
+        return Ok(SmallIovecVec::Inline {
+            buf: [const { core::mem::MaybeUninit::uninit() }; SMALL_IOVEC_INLINE],
+            len: 0,
+        });
     }
     if iovcnt > IOV_MAX {
         return Err(SyscallError::EINVAL);
@@ -891,6 +949,21 @@ pub(super) fn copy_iovec_array_from_user(
         .checked_mul(mem::size_of::<Iovec>())
         .ok_or(SyscallError::EFAULT)?;
     validate_user_ptr(iov as *const u8, iov_size)?;
+
+    if iovcnt <= SMALL_IOVEC_INLINE {
+        let mut raw = [0u8; SMALL_IOVEC_INLINE * mem::size_of::<Iovec>()];
+        if copy_from_user_safe(&mut raw[..iov_size], iov as *const u8).is_err() {
+            return Err(SyscallError::EFAULT);
+        }
+        let mut buf = [const { core::mem::MaybeUninit::uninit() }; SMALL_IOVEC_INLINE];
+        for i in 0..iovcnt {
+            let off = i * mem::size_of::<Iovec>();
+            // SAFETY: `Iovec` is `#[repr(C)]` and every byte pattern is valid.
+            let entry = unsafe { core::ptr::read_unaligned(raw.as_ptr().add(off) as *const Iovec) };
+            buf[i].write(entry);
+        }
+        return Ok(SmallIovecVec::Inline { buf, len: iovcnt });
+    }
 
     // R180-10 FIX: readv/writev keep this descriptor array alive across the
     // underlying operation, which may block. Return its reservation with it.
@@ -915,7 +988,7 @@ pub(super) fn copy_iovec_array_from_user(
         iov_array.push(iov_entry);
     }
 
-    Ok(iov_array)
+    Ok(SmallIovecVec::Heap(iov_array))
 }
 
 /// sys_writev - 分散写入多个缓冲区
@@ -934,21 +1007,127 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
         return Ok(0);
     }
 
-    // TD-SERIAL-1: musl writes every stdio line as `writev({text}, {"\n"})`.
-    // Through `sys_write` each iovec was its own console write, so another
-    // writer's output could land between a line and its newline; a console
-    // `writev` is one session instead.
-    if iov_array.iter().any(|entry| entry.iov_len != 0) {
-        if let Some(console) = lookup_console_file(fd)? {
-            return sys_writev_console(console, &iov_array);
+    let mut total_req: usize = 0;
+    let mut any_nonempty = false;
+    for entry in iov_array.iter() {
+        if entry.iov_len != 0 {
+            any_nonempty = true;
+            total_req = total_req.saturating_add(entry.iov_len);
         }
     }
+    if !any_nonempty {
+        return Ok(0);
+    }
 
-    // N4.1: Preserve packet boundaries on AF_UNIX SOCK_DGRAM / SOCK_SEQPACKET
-    // (and coalesce cleanly on SOCK_STREAM) by gathering all iovecs into one
-    // AF_UNIX send instead of splitting per iovec segment.
-    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_writev(cap_id, unix_id, nonblock, &iov_array);
+    // Single-lock FD classification (Console vs Direct file/pipe vs Socket/Other).
+    let fd_kind = classify_rw_fd_unified(fd, total_req.min(MAX_RW_SIZE), None, true)?;
+    match fd_kind {
+        RwFdLookup::Console(console) => return sys_writev_console(console, &iov_array),
+        RwFdLookup::Direct(direct) => {
+            // Fast path: gather <= 4 KiB multi-segment writes into ONE stack
+            // scratch buffer and ONE `direct.write()` call (zero heap alloc,
+            // single inode/metadata update).
+            if total_req <= SMALL_IO_STACK_BUF {
+                for entry in iov_array.iter() {
+                    if entry.iov_len != 0 {
+                        validate_user_ptr(entry.iov_base, entry.iov_len)?;
+                    }
+                }
+                let mut tmp = IoScratchBuffer::try_zeroed(total_req)?;
+                let mut off = 0usize;
+                for entry in iov_array.iter() {
+                    if entry.iov_len == 0 {
+                        continue;
+                    }
+                    let end = off + entry.iov_len;
+                    copy_from_user(&mut tmp.as_mut_slice()[off..end], entry.iov_base)?;
+                    off = end;
+                }
+                let written = direct.write(tmp.as_slice())?;
+                return Ok(written.min(total_req));
+            }
+
+            // Large multi-segment direct write: reuse the already-resolved
+            // `direct` handle across segments without re-locking `Process`.
+            const WRITEV_CHUNK_BYTES: usize = 32 * 1024;
+            let mut total_written: usize = 0;
+            for entry in iov_array.iter() {
+                if entry.iov_len == 0 {
+                    continue;
+                }
+                if entry.iov_len > MAX_RW_SIZE {
+                    if total_written > 0 {
+                        return Ok(total_written);
+                    }
+                    return Err(SyscallError::E2BIG);
+                }
+                if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
+                    if total_written > 0 {
+                        return Ok(total_written);
+                    }
+                    return Err(e);
+                }
+                let mut seg_done = 0usize;
+                let mut short_write = false;
+                while seg_done < entry.iov_len {
+                    let chunk = (entry.iov_len - seg_done).min(WRITEV_CHUNK_BYTES);
+                    let ptr = unsafe { entry.iov_base.add(seg_done) };
+                    let mut tmp = match IoScratchBuffer::try_zeroed(chunk) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            if total_written > 0 {
+                                return Ok(total_written);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = copy_from_user(tmp.as_mut_slice(), ptr) {
+                        if total_written > 0 {
+                            return Ok(total_written);
+                        }
+                        return Err(e);
+                    }
+                    match direct.write(tmp.as_slice()) {
+                        Ok(w) => {
+                            let w = w.min(chunk);
+                            total_written = total_written
+                                .checked_add(w)
+                                .ok_or(SyscallError::EOVERFLOW)?;
+                            seg_done += w;
+                            if w < chunk {
+                                short_write = true;
+                                break;
+                            }
+                            if total_written >= 65536 {
+                                crate::scheduler_hook::cond_resched();
+                            }
+                        }
+                        Err(e) => {
+                            if total_written > 0 {
+                                return Ok(total_written);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                if short_write {
+                    break;
+                }
+            }
+            return Ok(total_written);
+        }
+        RwFdLookup::Socket(ResolvedSocketFd::Unix {
+            cap_id,
+            sock,
+            nonblock,
+            ..
+        }) => {
+            // N4.1: Preserve packet boundaries on AF_UNIX SOCK_DGRAM / SOCK_SEQPACKET
+            // (and coalesce cleanly on SOCK_STREAM) by gathering all iovecs into one
+            // AF_UNIX send instead of splitting per iovec segment.
+            return sys_unix_writev(cap_id, sock.id, nonblock, &iov_array);
+        }
+        RwFdLookup::Socket(_) | RwFdLookup::Other { .. } => {}
     }
 
     // 逐个写入每个缓冲区
@@ -968,12 +1147,6 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
                     .ok_or(SyscallError::EOVERFLOW)?;
 
                 // R177-2 FIX: Stop on short write (written < iov_len).
-                // When sys_write accepts only part of a buffer (e.g., non-blocking socket/pipe
-                // with limited send buffer space), continuing to the next iovec creates a data
-                // gap. POSIX writev semantics: return partial count on short write, letting
-                // the caller retry with adjusted iovecs. This is correct for regular files
-                // (writes are always complete), and fixes the correctness edge for partial-
-                // accepting fds.
                 if written < entry.iov_len {
                     break;
                 }
@@ -1232,57 +1405,58 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
     let read_cap = core::cmp::min(total_len, MAX_RW_SIZE);
     validate_iovecs_writable(&iov_array, read_cap)?;
 
-    let console = lookup_console_file_with(fd, None)?;
-
-    if let Some(console) = console {
-        if !console.readable {
-            return Err(SyscallError::EBADF);
-        }
-        if !crate::process::console_input_allowed() {
-            return Err(SyscallError::EPERM);
-        }
-        let mut tmp = try_admitted_zeroed_io_buffer(read_cap)?;
-        loop {
-            match crate::tty::console_read_with_commit(&mut tmp, |bytes| {
-                copy_slice_to_iovecs(&iov_array, bytes).map(|_| ())
-            })? {
-                crate::tty::ConsoleReadOutcome::Ready(bytes_read) => return Ok(bytes_read),
-                crate::tty::ConsoleReadOutcome::WouldBlock => {}
+    let fd_kind = classify_rw_fd_unified(fd, read_cap, None, false)?;
+    let direct_rw = match fd_kind {
+        RwFdLookup::Console(console) => {
+            if !console.readable {
+                return Err(SyscallError::EBADF);
             }
-            match stdin_prepare_to_wait() {
-                StdinWaitPrepare::Enqueued => {}
-                StdinWaitPrepare::NoProcess => return Ok(0),
-                StdinWaitPrepare::RegistryFull => {
-                    yield_with_deferred_work();
-                    continue;
+            if !crate::process::console_input_allowed() {
+                return Err(SyscallError::EPERM);
+            }
+            let mut tmp = try_admitted_zeroed_io_buffer(read_cap)?;
+            loop {
+                match crate::tty::console_read_with_commit(&mut tmp, |bytes| {
+                    copy_slice_to_iovecs(&iov_array, bytes).map(|_| ())
+                })? {
+                    crate::tty::ConsoleReadOutcome::Ready(bytes_read) => return Ok(bytes_read),
+                    crate::tty::ConsoleReadOutcome::WouldBlock => {}
+                }
+                match stdin_prepare_to_wait() {
+                    StdinWaitPrepare::Enqueued => {}
+                    StdinWaitPrepare::NoProcess => return Ok(0),
+                    StdinWaitPrepare::RegistryFull => {
+                        yield_with_deferred_work();
+                        continue;
+                    }
+                }
+                struct StdinPreparedWaitGuard;
+                impl Drop for StdinPreparedWaitGuard {
+                    fn drop(&mut self) {
+                        stdin_cancel_wait();
+                    }
+                }
+                let _wait_guard = StdinPreparedWaitGuard;
+
+                match crate::tty::console_read_with_commit(&mut tmp, |bytes| {
+                    copy_slice_to_iovecs(&iov_array, bytes).map(|_| ())
+                })? {
+                    crate::tty::ConsoleReadOutcome::Ready(bytes_read) => return Ok(bytes_read),
+                    crate::tty::ConsoleReadOutcome::WouldBlock => {}
+                }
+                if stdin_finish_wait() {
+                    return Err(SyscallError::EINTR);
                 }
             }
-            struct StdinPreparedWaitGuard;
-            impl Drop for StdinPreparedWaitGuard {
-                fn drop(&mut self) {
-                    stdin_cancel_wait();
-                }
-            }
-            let _wait_guard = StdinPreparedWaitGuard;
-
-            match crate::tty::console_read_with_commit(&mut tmp, |bytes| {
-                copy_slice_to_iovecs(&iov_array, bytes).map(|_| ())
-            })? {
-                crate::tty::ConsoleReadOutcome::Ready(bytes_read) => return Ok(bytes_read),
-                crate::tty::ConsoleReadOutcome::WouldBlock => {}
-            }
-            if stdin_finish_wait() {
-                return Err(SyscallError::EINTR);
-            }
         }
-    }
+        RwFdLookup::Socket(_) => {
+            // Socket descriptors scatter via the shared transactional socket recv path.
+            return recv_socket_into_iovecs(fd, &iov_array, read_cap, 0, None, None);
+        }
+        RwFdLookup::Direct(direct) => Some(direct),
+        RwFdLookup::Other { .. } => None,
+    };
 
-    // Socket descriptors scatter via the shared transactional socket recv path.
-    if fd_is_socket(fd, None) {
-        return recv_socket_into_iovecs(fd, &iov_array, read_cap, 0, None, None);
-    }
-
-    let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
     const POSIX_READV_CHUNK_TRIGGER: usize = 64 * 1024;
     const POSIX_READV_CHUNK_BYTES: usize = 32 * 1024;
     const POSIX_READV_CHUNK_MAX_REQUEST: usize = 512 * 1024;
@@ -1293,12 +1467,19 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
             read_cap
         };
     let mut tmp = IoScratchBuffer::try_zeroed(effective_cap)?;
-    let bytes_read = read_fn(
-        fd,
-        tmp.as_mut_slice(),
-        &mut |bytes| copy_slice_to_iovecs(&iov_array, bytes).map(|_| ()),
-        None,
-    )?;
+    let bytes_read = if let Some(direct) = direct_rw {
+        direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| {
+            copy_slice_to_iovecs(&iov_array, bytes).map(|_| ())
+        })?
+    } else {
+        let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
+        read_fn(
+            fd,
+            tmp.as_mut_slice(),
+            &mut |bytes| copy_slice_to_iovecs(&iov_array, bytes).map(|_| ()),
+            None,
+        )?
+    };
 
     Ok(bytes_read.min(effective_cap))
 }
@@ -1969,47 +2150,49 @@ pub(super) fn sys_fstat(fd: i32, statbuf: *mut VfsStat) -> SyscallResult {
 /// # Returns
 /// 成功返回新的偏移位置，失败返回错误码
 pub(super) fn sys_lseek(fd: i32, offset: i64, whence: i32) -> SyscallResult {
-    // 标准流不支持 seek
-    if lookup_console_file(fd)?.is_some() {
-        return Err(SyscallError::ESPIPE);
+    enum SeekStep {
+        Done(Result<u64, SyscallError>),
+        Slow(crate::process::FileDescriptor),
     }
 
-    // 验证 whence 参数
-    if whence < 0 || whence > 2 {
-        return Err(SyscallError::EINVAL);
-    }
-
-    // 获取当前进程
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    // R130-2 FIX: Extract file descriptor and release process lock before
-    // calling VFS callback. Holding the process lock across the VFS callback
-    // creates a lock ordering inversion risk (process lock -> procfs ->
-    // PROCESS_TABLE vs. signal delivery PROCESS_TABLE -> process lock).
-    // Follows the same pattern as vfs_readdir_callback and vfs_truncate_callback.
-    let file_ops = {
+    // Single-lock lookup: ConsoleFile returns ESPIPE immediately, SEEK_SET /
+    // SEEK_CUR on seekable FileHandle update the leaf offset lock in place with
+    // zero Box/Arc allocation, and SEEK_END / other descriptors clone out and
+    // release Process lock before calling VFS (preserving R130-2 lock order).
+    let step = crate::process::with_process_ref(pid, |process| -> Result<SeekStep, SyscallError> {
         let proc = process.lock();
-        let cloned = proc
-            .get_fd(fd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        cloned
-    };
-    // Process lock released here — safe for VFS operations
+        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        if fd_obj
+            .as_any()
+            .downcast_ref::<crate::process::ConsoleFile>()
+            .is_some()
+        {
+            return Ok(SeekStep::Done(Err(SyscallError::ESPIPE)));
+        }
+        if whence < 0 || whence > 2 {
+            return Ok(SeekStep::Done(Err(SyscallError::EINVAL)));
+        }
+        if let Some(res) = fd_obj.try_seek_fast(offset, whence) {
+            return Ok(SeekStep::Done(res));
+        }
+        let cloned = fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+        Ok(SeekStep::Slow(cloned))
+    })
+    .ok_or(SyscallError::ESRCH)??;
 
-    // 获取 lseek 回调函数
-    let lseek_fn = {
-        let callback = VFS_LSEEK_CALLBACK.lock();
-        *callback.as_ref().ok_or(SyscallError::EINVAL)?
-    };
-
-    // 通过回调执行 seek 操作
-    // 回调函数会尝试将 file_ops 向下转型到 FileHandle 并执行 seek
-    match lseek_fn(file_ops.as_any(), offset, whence) {
-        Ok(new_offset) => Ok(new_offset as usize),
-        Err(e) => Err(e),
+    match step {
+        SeekStep::Done(Ok(new_offset)) => Ok(new_offset as usize),
+        SeekStep::Done(Err(e)) => Err(e),
+        SeekStep::Slow(file_ops) => {
+            // Process lock released here — safe for VFS operations (R130-2)
+            let lseek_fn = get_vfs_lseek_callback().ok_or(SyscallError::EINVAL)?;
+            match lseek_fn(file_ops.as_any(), offset, whence) {
+                Ok(new_offset) => Ok(new_offset as usize),
+                Err(e) => Err(e),
+            }
+        }
     }
 }
 
@@ -2983,34 +3166,31 @@ pub(super) fn sys_dup(oldfd: i32) -> SyscallResult {
     }
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let mut proc = proc_arc.lock();
+    let res = crate::process::with_process_ref(pid, |proc_arc| {
+        let mut proc = proc_arc.lock();
 
-    let cloned = proc
-        .get_fd(oldfd)
-        .ok_or(SyscallError::EBADF)?
-        .try_clone_box()
-        .map_err(|_| SyscallError::ENOMEM)?;
-    let newfd = match proc.allocate_fd_with_cloexec(cloned, false) {
-        Ok(fd) => fd,
-        Err(rejected) => {
-            // A descriptor destructor may acquire socket/waiter locks.
-            drop(proc);
-            drop(rejected);
-            return Err(SyscallError::EMFILE);
+        let cloned = proc
+            .get_fd(oldfd)
+            .ok_or(SyscallError::EBADF)?
+            .try_clone_box()
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let newfd = match proc.allocate_fd_with_cloexec(cloned, false) {
+            Ok(fd) => fd,
+            Err(rejected) => {
+                // A descriptor destructor may acquire socket/waiter locks.
+                drop(proc);
+                drop(rejected);
+                return Err(SyscallError::EMFILE);
+            }
+        };
+        // U.S3-A3 FIX: bump CapEntry refcount under the already-held Process lock.
+        if let Some(cid) = proc.get_fd(newfd).and_then(|d| d.cap_id()) {
+            proc.capability_increment_refcount(cid);
         }
-    };
-    // U.S3-A3 FIX: the new fd shares oldfd's CapId, so bump the CapEntry
-    // refcount HERE, under the already-held Process lock, AFTER the install
-    // succeeded — never inside clone_box (U.S3-A2 self-deadlock). Failure
-    // (InvalidCapId) means a CLONE_THREAD sibling sharing this cap_table
-    // revoked the cap between clone and install; the dup then carries a
-    // documented dead handle (ops fail, close is a no-op decrement) — same
-    // accepted race class as clone_box's dead-socket note above.
-    if let Some(cid) = proc.get_fd(newfd).and_then(|d| d.cap_id()) {
-        proc.capability_increment_refcount(cid);
-    }
-    Ok(newfd as usize)
+        Ok(newfd as usize)
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    res
 }
 
 /// sys_dup2 - 复制文件描述符到指定位置
@@ -3020,29 +3200,24 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
     }
 
     // R141-3 FIX: Reject newfd >= MAX_FD to prevent unbounded fd_table growth.
-    // allocate_fd() enforces MAX_FD for sys_dup/sys_open, but dup2 accepts an
-    // arbitrary newfd — without this gate a user can dup2(fd, 1_000_000) and
-    // grow the per-process BTreeMap in kernel heap without limit (local OOM DoS).
     if newfd >= crate::process::MAX_FD {
         return Err(SyscallError::EBADF);
     }
 
-    if oldfd == newfd {
-        // 验证oldfd有效
-        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-        let proc = proc_arc.lock();
-        proc.get_fd(oldfd).ok_or(SyscallError::EBADF)?;
-        return Ok(newfd as usize);
-    }
-
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    if oldfd == newfd {
+        return crate::process::with_process_ref(pid, |proc_arc| {
+            let proc = proc_arc.lock();
+            proc.get_fd(oldfd).ok_or(SyscallError::EBADF)?;
+            Ok(newfd as usize)
+        })
+        .ok_or(SyscallError::ESRCH)?;
+    }
 
     // R155-3 FIX: Extract old fd under lock, drop OUTSIDE to prevent
     // lock inversion (Process → SocketFile::drop → waiters → Process).
     let epoll_active = crate::epoll::has_active_instances();
-    let (old_fd_entry, detach_info) = {
+    let (old_fd_entry, detach_info) = crate::process::with_process_ref(pid, |proc_arc| {
         let mut proc = proc_arc.lock();
         if newfd >= proc.effective_fd_limit() {
             return Err(SyscallError::EBADF);
@@ -3052,11 +3227,6 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
             .ok_or(SyscallError::EBADF)?
             .try_clone_box()
             .map_err(|_| SyscallError::ENOMEM)?;
-        // J2-7: net-aware, fail-closed FD accounting (replaces remove_fd+insert):
-        // empty newfd → charge +1 (EMFILE on over-budget, table untouched);
-        // occupied newfd → net 0, reuses the replaced entry's charge.
-        // (replace_fd_charged also pays back the DISPLACED entry's cap
-        // refcount — U.S3-B.)
         let displaced = match proc.replace_fd_charged_with_cloexec(newfd, cloned, false) {
             Ok(displaced) => displaced,
             Err(rejected) => {
@@ -3065,9 +3235,6 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
                 return Err(SyscallError::EMFILE);
             }
         };
-        // U.S3-A3 FIX: bump the shared CapEntry refcount for the installed
-        // copy, under the held Process lock (see sys_dup for the failure-race
-        // note).
         if let Some(cid) = proc.get_fd(newfd).and_then(|d| d.cap_id()) {
             proc.capability_increment_refcount(cid);
         }
@@ -3081,8 +3248,9 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
         } else {
             None
         };
-        (displaced, detach)
-    };
+        Ok((displaced, detach))
+    })
+    .ok_or(SyscallError::ESRCH)??;
     if let Some((tgid, wk, write_end)) = detach_info {
         crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
     }
@@ -3115,12 +3283,11 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
     }
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     // R155-3 FIX: Extract old fd under lock, drop OUTSIDE to prevent
     // lock inversion (Process → SocketFile::drop → waiters → Process).
     let epoll_active = crate::epoll::has_active_instances();
-    let (old_fd_entry, detach_info) = {
+    let (old_fd_entry, detach_info) = crate::process::with_process_ref(pid, |proc_arc| {
         let mut proc = proc_arc.lock();
         if newfd >= proc.effective_fd_limit() {
             return Err(SyscallError::EBADF);
@@ -3130,9 +3297,6 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
             .ok_or(SyscallError::EBADF)?
             .try_clone_box()
             .map_err(|_| SyscallError::ENOMEM)?;
-        // J2-7: net-aware, fail-closed FD accounting (replaces remove_fd+insert).
-        // replace_fd_charged clears CLOEXEC on newfd; re-set it below if requested.
-        // (It also pays back the DISPLACED entry's cap refcount — U.S3-B.)
         let removed =
             match proc.replace_fd_charged_with_cloexec(newfd, cloned, flags & O_CLOEXEC != 0) {
                 Ok(removed) => removed,
@@ -3143,9 +3307,6 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
                 }
             };
 
-        // U.S3-A3 FIX: bump the shared CapEntry refcount for the installed
-        // copy, under the held Process lock (see sys_dup for the failure-race
-        // note).
         if let Some(cid) = proc.get_fd(newfd).and_then(|d| d.cap_id()) {
             proc.capability_increment_refcount(cid);
         }
@@ -3160,8 +3321,9 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
         } else {
             None
         };
-        (removed, detach)
-    };
+        Ok((removed, detach))
+    })
+    .ok_or(SyscallError::ESRCH)??;
     if let Some((tgid, wk, write_end)) = detach_info {
         crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
     }
@@ -3185,9 +3347,10 @@ pub(super) fn sys_ftruncate(fd: i32, length: i64) -> SyscallResult {
     Ok(0)
 }
 
-/// ST-K4: copy the callbacks out so no registry lock is held across device I/O.
+/// ST-K4: lock-free load of durability callbacks (registered once at boot).
+#[inline]
 pub(super) fn durability_callbacks() -> Result<VfsDurabilityCallbacks, SyscallError> {
-    VFS_DURABILITY_CALLBACKS.lock().ok_or(SyscallError::ENOSYS)
+    get_vfs_durability_callbacks().ok_or(SyscallError::ENOSYS)
 }
 
 /// fsync(2): returns 0 only after a device barrier the device can stand behind.

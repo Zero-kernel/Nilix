@@ -1590,16 +1590,18 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
 /// pinned, then release the PCB lock before any device work. `not_a_file` is the
 /// errno for a descriptor that is not a VFS file.
 fn durability_handle(fd: i32, not_a_file: SyscallError) -> Result<FileHandle, SyscallError> {
-    let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
-    let process = context.process.as_ref().ok_or(SyscallError::ESRCH)?;
-    let proc = process.lock();
-    let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-    let file = handle
-        .as_any()
-        .downcast_ref::<FileHandle>()
-        .ok_or(not_a_file)?
-        .clone();
-    Ok(file)
+    let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
+    kernel_core::process::with_process_ref(pid, |process| {
+        let proc = process.lock();
+        let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        let file = handle
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .ok_or(not_a_file)?
+            .clone();
+        Ok(file)
+    })
+    .ok_or(SyscallError::ESRCH)?
 }
 
 /// A failed or unsupported barrier is an I/O failure to the caller, never ENOSYS.
@@ -1729,30 +1731,31 @@ pub fn run_positioned_io_gate_self_test() {
 /// VFS positioned read callback for pread64 (R173-07 proper fix).
 /// Reads from fd at offset without changing the fd's current offset.
 fn vfs_pread_callback(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, SyscallError> {
-    use kernel_core::{current_pid, get_process};
-
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
 
     // Clone inode Arc under the process lock, drop before I/O (same R132-2/R41-3
     // pattern as vfs_truncate: procfs callbacks may touch PROCESS_TABLE, so
     // holding Process lock across inode.read_at() risks lock inversion).
-    let file = {
-        let proc = proc_arc.lock();
-        let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+    let file = kernel_core::process::with_process_ref(
+        pid,
+        |proc_arc| -> Result<FileHandle, SyscallError> {
+            let proc = proc_arc.lock();
+            let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
 
-        // Downcast to FileHandle
-        let file_handle = handle
-            .as_any()
-            .downcast_ref::<FileHandle>()
-            .ok_or(SyscallError::ESPIPE)?;
+            // Downcast to FileHandle
+            let file_handle = handle
+                .as_any()
+                .downcast_ref::<FileHandle>()
+                .ok_or(SyscallError::ESPIPE)?;
 
-        // RF180-L1: reject pipes/sockets/character devices before read_at can
-        // dequeue input. Console FileHandles are deliberately non-seekable.
-        positioned_io_gate(file_handle.flags().is_readable(), file_handle.seekable)?;
+            // RF180-L1: reject pipes/sockets/character devices before read_at can
+            // dequeue input. Console FileHandles are deliberately non-seekable.
+            positioned_io_gate(file_handle.flags().is_readable(), file_handle.seekable)?;
 
-        file_handle.clone()
-    };
+            Ok(file_handle.clone())
+        },
+    )
+    .ok_or(SyscallError::ESRCH)??;
     // Process lock released before positioned read
 
     let count = file
@@ -1769,28 +1772,29 @@ fn vfs_pread_callback(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, Sys
 ///
 /// Writes to fd at offset without changing the fd's current offset.
 fn vfs_pwrite_callback(fd: i32, data: &[u8], offset: u64) -> Result<usize, SyscallError> {
-    use kernel_core::{current_pid, get_process};
-
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
 
     // Clone the shared description under Process, release the lock before I/O.
-    let file = {
-        let proc = proc_arc.lock();
-        let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+    let file = kernel_core::process::with_process_ref(
+        pid,
+        |proc_arc| -> Result<FileHandle, SyscallError> {
+            let proc = proc_arc.lock();
+            let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
 
-        // Downcast to FileHandle
-        let file_handle = handle
-            .as_any()
-            .downcast_ref::<FileHandle>()
-            .ok_or(SyscallError::ESPIPE)?;
+            // Downcast to FileHandle
+            let file_handle = handle
+                .as_any()
+                .downcast_ref::<FileHandle>()
+                .ok_or(SyscallError::ESPIPE)?;
 
-        // Keep positioned-write semantics congruent: non-seekable endpoints
-        // reject before any externally visible device write.
-        positioned_io_gate(file_handle.flags().is_writable(), file_handle.seekable)?;
+            // Keep positioned-write semantics congruent: non-seekable endpoints
+            // reject before any externally visible device write.
+            positioned_io_gate(file_handle.flags().is_writable(), file_handle.seekable)?;
 
-        file_handle.clone()
-    };
+            Ok(file_handle.clone())
+        },
+    )
+    .ok_or(SyscallError::ESRCH)??;
     // Process lock released before positioned write
 
     let count = file.pwrite(offset, data).map_err(fs_error_to_syscall)?;

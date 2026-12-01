@@ -291,6 +291,10 @@ impl FileState {
     /// In-place writes must adopt existing boot capacity as well. All fallible
     /// preparation is complete before the caller changes any file bytes.
     fn claim_for_write(&mut self) -> Result<(), FsError> {
+        let cur = mm::heap_admission::current_owner_key();
+        if cur == 0 || cur == self.heap_charge.owner_key() {
+            return Ok(());
+        }
         let transfer = heap_no_space(
             self.heap_charge
                 .prepare_owner_transfer(self.heap_charge.growth_owner()),
