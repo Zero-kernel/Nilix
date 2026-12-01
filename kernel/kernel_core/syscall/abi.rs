@@ -15,11 +15,23 @@ pub(super) const SECCOMP_MODE_DISABLED: usize = 0;
 pub(super) const SECCOMP_MODE_STRICT: usize = 1;
 pub(super) const SECCOMP_MODE_FILTER: usize = 2;
 
-/// prctl option codes for seccomp operations
+/// prctl option codes (Linux x86_64 ABI)
+pub(super) const PR_SET_NAME: i32 = 15;
+pub(super) const PR_GET_NAME: i32 = 16;
 pub(super) const PR_GET_SECCOMP: i32 = 21;
 pub(super) const PR_SET_SECCOMP: i32 = 22;
 pub(super) const PR_SET_NO_NEW_PRIVS: i32 = 38;
 pub(super) const PR_GET_NO_NEW_PRIVS: i32 = 39;
+
+/// Per-I/O flags for preadv2(2) / pwritev2(2) (uapi/linux/fs.h)
+pub(super) const RWF_HIPRI: u32 = 0x0000_0001;
+pub(super) const RWF_DSYNC: u32 = 0x0000_0002;
+pub(super) const RWF_SYNC: u32 = 0x0000_0004;
+pub(super) const RWF_NOWAIT: u32 = 0x0000_0008;
+pub(super) const RWF_APPEND: u32 = 0x0000_0010;
+pub(super) const RWF_NOAPPEND: u32 = 0x0000_0020;
+pub(super) const RWF_SUPPORTED: u32 =
+    RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
 
 /// User-space BPF instruction opcodes (simplified encoding)
 /// These define the wire format for filters passed from userspace

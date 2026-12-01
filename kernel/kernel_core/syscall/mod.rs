@@ -793,6 +793,26 @@ pub fn syscall_dispatcher(
             Sc::Pwrite64 => {
                 sys_pwrite64(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3 as i64)
             }
+            Sc::Preadv => sys_preadv(arg0 as i32, arg1 as *const Iovec, arg2 as usize, arg3, arg4),
+            Sc::Pwritev => {
+                sys_pwritev(arg0 as i32, arg1 as *const Iovec, arg2 as usize, arg3, arg4)
+            }
+            Sc::Preadv2 => sys_preadv2(
+                arg0 as i32,
+                arg1 as *const Iovec,
+                arg2 as usize,
+                arg3,
+                arg4,
+                arg5 as u32,
+            ),
+            Sc::Pwritev2 => sys_pwritev2(
+                arg0 as i32,
+                arg1 as *const Iovec,
+                arg2 as usize,
+                arg3,
+                arg4,
+                arg5 as u32,
+            ),
             Sc::Open => sys_open(
                 arg0 as *const u8,
                 arg1 as i32,

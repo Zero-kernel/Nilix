@@ -449,6 +449,8 @@ define_syscall_table! {
         (291, SYS_EPOLL_CREATE1,      EpollCreate1,      "epoll_create1",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (292, SYS_DUP3,               Dup3,              "dup3",               strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (293, SYS_PIPE2,              Pipe2,             "pipe2",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (295, SYS_PREADV,             Preadv,            "preadv",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (296, SYS_PWRITEV,            Pwritev,           "pwritev",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (297, SYS_RT_TGSIGQUEUEINFO,  RtTgsigqueueinfo,  "rt_tgsigqueueinfo",  strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (302, SYS_PRLIMIT64,          Prlimit64,         "prlimit64",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_RLIMIT),        reason: ""),
         (308, SYS_SETNS,              Setns,             "setns",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -459,6 +461,8 @@ define_syscall_table! {
         // N4.4: modern Linux primitives (memfd_create, membarrier, rseq, clone3)
         (319, SYS_MEMFD_CREATE,       MemfdCreate,       "memfd_create",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (324, SYS_MEMBARRIER,         Membarrier,        "membarrier",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (327, SYS_PREADV2,            Preadv2,           "preadv2",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (328, SYS_PWRITEV2,           Pwritev2,          "pwritev2",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (332, SYS_STATX,              Statx,             "statx",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (334, SYS_RSEQ,               Rseq,              "rseq",               strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (435, SYS_CLONE3,             Clone3,            "clone3",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),

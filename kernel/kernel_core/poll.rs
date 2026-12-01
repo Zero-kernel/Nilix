@@ -229,7 +229,8 @@ enum OwnedDirectRwInner {
         ) -> Result<usize, crate::syscall::SyscallError>,
         write: unsafe fn(*const u8, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
         pread: unsafe fn(*const u8, u64, &mut [u8]) -> Result<usize, crate::syscall::SyscallError>,
-        pwrite: unsafe fn(*const u8, u64, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        pwrite:
+            unsafe fn(*const u8, u64, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
         drop_in_place: unsafe fn(*mut u8),
     },
 }
@@ -312,9 +313,10 @@ impl OwnedDirectRw {
             raw: *const u8,
             offset: u64,
             data: &[u8],
+            rwf_flags: u32,
         ) -> Result<usize, crate::syscall::SyscallError> {
             let this = &*(raw as *const T);
-            this.pwrite(offset, data)
+            this.pwrite_flags(offset, data, rwf_flags)
         }
         unsafe fn drop_trampoline<T>(raw: *mut u8) {
             core::ptr::drop_in_place(raw as *mut T);
@@ -391,13 +393,23 @@ impl OwnedDirectRw {
 
     #[inline]
     pub fn pwrite(&self, offset: u64, data: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
+        self.pwrite_flags(offset, data, 0)
+    }
+
+    #[inline]
+    pub fn pwrite_flags(
+        &self,
+        offset: u64,
+        data: &[u8],
+        rwf_flags: u32,
+    ) -> Result<usize, crate::syscall::SyscallError> {
         match &self.inner {
             OwnedDirectRwInner::Raw { .. } => Err(crate::syscall::SyscallError::ESPIPE),
             OwnedDirectRwInner::Inline {
                 buf: storage,
                 pwrite,
                 ..
-            } => unsafe { pwrite(storage.as_ptr().cast::<u8>(), offset, data) },
+            } => unsafe { pwrite(storage.as_ptr().cast::<u8>(), offset, data, rwf_flags) },
         }
     }
 }
@@ -418,6 +430,19 @@ pub trait DirectRwInline {
 
     fn pwrite(&self, _offset: u64, _data: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
         Err(crate::syscall::SyscallError::ESPIPE)
+    }
+
+    fn pwrite_flags(
+        &self,
+        offset: u64,
+        data: &[u8],
+        rwf_flags: u32,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        if rwf_flags == 0 {
+            self.pwrite(offset, data)
+        } else {
+            Err(crate::syscall::SyscallError::EOPNOTSUPP)
+        }
     }
 }
 

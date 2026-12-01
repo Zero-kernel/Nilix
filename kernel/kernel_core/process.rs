@@ -10662,8 +10662,8 @@ pub fn syscall_clean_tail_eligible(syscall_num: u64) -> bool {
         | 228 | 229 | 230 // clock_gettime, clock_getres, clock_nanosleep
         | 257 | 260 | 262 | 263 | 264 | 265 | 266 | 267 | 268 | 269 // *at metadata ops
         | 270 | 271 // pselect6, ppoll (sigmask stash bumps SYSCALL_SLOW_EVENT_SEQ)
-        | 280 | 282 | 283 | 284 | 286 | 287 | 288 | 289 | 290 | 291 | 292 | 293 // utimensat, signalfd*, timerfd*, eventfd*, accept4, epoll_create1, dup3, pipe2
-        | 302 | 309 | 316 | 318 | 319 | 324 | 332 // prlimit64, getcpu, renameat2, getrandom, memfd_create, membarrier, statx
+        | 280 | 282 | 283 | 284 | 286 | 287 | 288 | 289 | 290 | 291 | 292 | 293 | 295 | 296 // utimensat, signalfd*, timerfd*, eventfd*, accept4, epoll_create1, dup3, pipe2, preadv, pwritev
+        | 302 | 309 | 316 | 318 | 319 | 324 | 327 | 328 | 332 // prlimit64, getcpu, renameat2, getrandom, memfd_create, membarrier, preadv2, pwritev2, statx
     )
 }
 

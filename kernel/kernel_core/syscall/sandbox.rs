@@ -495,13 +495,13 @@ pub(super) fn sys_prctl(
     // SET_SECCOMP, …). Evaluate up front, before any state change; deny -> EPERM.
     // R131-1 FIX pattern: build the ctx from the locked proc and drop it before
     // calling the hook to avoid Process-mutex re-entrancy.
-    {
+    if !lsm::is_permissive_noop() {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-        let ctx = {
+        let ctx = crate::process::with_process_ref(pid, |proc_arc| -> Result<_, SyscallError> {
             let proc = proc_arc.lock();
-            lsm_process_ctx_from(&proc)?
-        };
+            Ok(lsm_process_ctx_from(&proc)?)
+        })
+        .ok_or(SyscallError::ESRCH)??;
         if lsm::hook_task_prctl(&ctx, option, arg2).is_err() {
             return Err(SyscallError::EPERM);
         }
@@ -551,6 +551,56 @@ pub(super) fn sys_prctl(
         lsm::syscall_test::PR_SYSCALL_TEST_LSM_MARK => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             lsm::syscall_test::mark(arg2, pid).map_err(|()| SyscallError::EINVAL)?;
+            Ok(0)
+        }
+        PR_SET_NAME => {
+            // Linux TASK_COMM_LEN = 16 (max 15 bytes + NUL terminator; longer
+            // names are silently truncated at 15 bytes).
+            const TASK_COMM_MAX: usize = 15;
+            let mut raw = [0u8; TASK_COMM_MAX];
+            let len = match crate::usercopy::copy_user_cstring_into(arg2 as *const u8, &mut raw) {
+                Ok(Some(n)) => n,
+                Ok(None) => TASK_COMM_MAX,
+                Err(()) => return Err(SyscallError::EFAULT),
+            };
+            let new_name = match core::str::from_utf8(&raw[..len]) {
+                Ok(s) => try_str_to_string(s)?,
+                Err(_) => {
+                    // Preserve ASCII prefix and replace invalid UTF-8 bytes without
+                    // infallible allocation.
+                    let mut s = alloc::string::String::new();
+                    s.try_reserve(len).map_err(|_| SyscallError::ENOMEM)?;
+                    for &b in &raw[..len] {
+                        s.push(if b.is_ascii() { b as char } else { '?' });
+                    }
+                    s
+                }
+            };
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, |proc_arc| {
+                let mut proc = proc_arc.lock();
+                proc.name = new_name;
+            })
+            .ok_or(SyscallError::ESRCH)?;
+            Ok(0)
+        }
+        PR_GET_NAME => {
+            // Linux TASK_COMM_LEN = 16: copy current thread name (<= 15 bytes)
+            // plus trailing NUL padding into the caller's 16-byte buffer.
+            const TASK_COMM_LEN: usize = 16;
+            let dst = arg2 as *mut u8;
+            validate_user_ptr_mut(dst, TASK_COMM_LEN)?;
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let comm = crate::process::with_process_ref(pid, |proc_arc| {
+                let proc = proc_arc.lock();
+                let mut buf = [0u8; TASK_COMM_LEN];
+                let bytes = proc.name.as_bytes();
+                let n = bytes.len().min(TASK_COMM_LEN - 1);
+                buf[..n].copy_from_slice(&bytes[..n]);
+                buf
+            })
+            .ok_or(SyscallError::ESRCH)?;
+            crate::usercopy::copy_to_user_safe(dst, &comm).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
         PR_SET_NO_NEW_PRIVS => {
