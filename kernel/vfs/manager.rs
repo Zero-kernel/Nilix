@@ -225,7 +225,7 @@ pub struct Vfs {
 }
 
 #[path = "operations.rs"]
-mod operations;
+pub(crate) mod operations;
 
 #[cfg(feature = "namespace_probe")]
 #[path = "resource_probe.rs"]
@@ -1622,7 +1622,7 @@ fn vfs_fsync_callback(fd: i32) -> Result<(), SyscallError> {
 fn vfs_sync_callback() -> Result<(), SyscallError> {
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
     let filesystems = VFS
-        .visible_filesystems(&context.namespace)
+        .visible_filesystems(context.mount_namespace())
         .map_err(durability_error)?;
     let mut failed = false;
     for filesystem in filesystems.iter() {

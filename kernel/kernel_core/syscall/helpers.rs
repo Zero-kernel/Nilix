@@ -1371,9 +1371,16 @@ impl PreparedVfsOpen {
 pub struct VfsOpenProcessSnapshot {
     pub pid: crate::process::ProcessId,
     pub tgid: crate::process::ProcessId,
-    pub process: crate::process::ProcessArc,
-    pub mount_ns: alloc::sync::Arc<crate::mount_namespace::MountNamespace>,
-    pub user_ns: alloc::sync::Arc<crate::user_namespace::UserNamespace>,
+    /// `None` when the caller omits the owned `ProcessArc` (e.g., `AT_FDCWD`
+    /// open where `revalidate()` only resolves by `pid` on rare `snapshot_seq`
+    /// mismatch).
+    pub process: Option<crate::process::ProcessArc>,
+    /// `None` denotes `ROOT_MNT_NAMESPACE` (avoids bouncing the global root
+    /// mount namespace `Arc` refcount on every `open()`).
+    pub mount_ns: Option<alloc::sync::Arc<crate::mount_namespace::MountNamespace>>,
+    /// `None` denotes `ROOT_USER_NAMESPACE` (avoids bouncing the global root
+    /// user namespace `Arc` refcount on every `open()`).
+    pub user_ns: Option<alloc::sync::Arc<crate::user_namespace::UserNamespace>>,
     pub fs: crate::fs_context::FsContextState,
     pub umask: u16,
     pub snapshot_seq: u64,
