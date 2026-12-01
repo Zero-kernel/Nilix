@@ -1087,18 +1087,25 @@ pub(super) fn sys_unix_sendto_resolved(
     const UNIX_STREAM_STACK_BUF: usize = 4096;
     if sock.ty == UnixSockType::Stream && explicit_target.is_none() && len <= UNIX_STREAM_STACK_BUF
     {
-        let mut stack_buf = [0u8; UNIX_STREAM_STACK_BUF];
-        if len > 0 {
+        let mut stack_raw = core::mem::MaybeUninit::<[u8; UNIX_STREAM_STACK_BUF]>::uninit();
+        let data_slice: &[u8] = if len > 0 {
             validate_user_ptr(buf, len)?;
-            copy_from_user(&mut stack_buf[..len], buf)?;
-        }
-        match unix_socket::send_unix_stream_fast(&sock, &stack_buf[..len], cred, timeout) {
+            // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
+            // lint-repr-c-copy: allow (u8 byte staging buffer written by copy_from_user, no struct padding)
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, len) };
+            copy_from_user(dst, buf)?;
+            dst
+        } else {
+            &[]
+        };
+        match unix_socket::send_unix_stream_fast(&sock, data_slice, cred, timeout) {
             Ok(Some(n)) => return Ok(n),
             Ok(None) => {
                 // Fallback (e.g., peer has SO_PASSCRED or pending rx_queue msgs):
-                // reuse stack_buf directly without copying from user a second time.
+                // reuse stack buffer directly without copying from user a second time.
                 let data = if len > 0 {
-                    AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &stack_buf[..len])
+                    AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, data_slice)
                         .map_err(|_| SyscallError::ENOMEM)?
                 } else {
                     AdmittedVec::new(HeapClass::SocketPayload)

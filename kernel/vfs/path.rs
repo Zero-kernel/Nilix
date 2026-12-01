@@ -873,43 +873,54 @@ fn resolve_at_inner(
         return Err(FsError::CrossDev);
     }
     let root = handle_path(&context.fs.root, view)?;
-    let start_dir = match base {
-        Some(dir) => {
-            let canonical = view.canonical(dir)?;
-            if !canonical.inode.is_dir() {
-                return Err(FsError::NotDir);
-            }
-            canonical
-        }
-        None => {
-            let cwd = handle_path(&context.fs.cwd, view)?;
-            if (!input.starts_with('/') || flags.beneath() || flags.in_root())
-                && !is_beneath(&cwd, &root, view, false)?
-            {
-                return Err(FsError::PermDenied);
-            }
-            cwd
-        }
-    };
-    let boundary = if flags.beneath() || flags.in_root() {
-        start_dir.clone()
+    let needs_start_dir =
+        base.is_some() || !input.starts_with('/') || flags.beneath() || flags.in_root();
+    let (boundary, mut current) = if !needs_start_dir {
+        // Absolute path without RESOLVE_BENEATH/RESOLVE_IN_ROOT: starts at
+        // process root directly without touching `cwd` mount/inode Arcs.
+        (root.clone(), root.clone())
     } else {
-        root.clone()
-    };
-    let initial = if input.starts_with('/') {
-        boundary.clone()
-    } else {
-        start_dir
+        let start_dir = match base {
+            Some(dir) => {
+                let canonical = view.canonical(dir)?;
+                if !canonical.inode.is_dir() {
+                    return Err(FsError::NotDir);
+                }
+                canonical
+            }
+            None => {
+                let cwd = handle_path(&context.fs.cwd, view)?;
+                if (!input.starts_with('/') || flags.beneath() || flags.in_root())
+                    && !is_beneath(&cwd, &root, view, false)?
+                {
+                    return Err(FsError::PermDenied);
+                }
+                cwd
+            }
+        };
+        let boundary = if flags.beneath() || flags.in_root() {
+            start_dir.clone()
+        } else {
+            root.clone()
+        };
+        let initial = if input.starts_with('/') {
+            boundary.clone()
+        } else {
+            start_dir
+        };
+        (boundary, initial)
     };
     // A stored cwd/root is already an exact mount/inode capability. A later
     // overmount must not retarget it; only a name lookup enters a mount edge.
-    let mut current = initial;
-    let mut pending = crate::types::try_dirent_name(input)?;
+    // Borrow `input` directly with zero heap allocation; allocate an owned
+    // buffer only if a symlink expansion actually occurs.
+    let mut pending_owned: Option<String> = None;
     let mut cursor = 0;
     let mut symlinks = 0;
     let mut last_step: Option<(ResolvedPath, ExecEntryName)> = None;
     let mut carried_exec: Option<(Arc<ExecFileHandle>, String)> = None;
     loop {
+        let pending: &str = pending_owned.as_deref().unwrap_or(input);
         while pending.as_bytes().get(cursor) == Some(&b'/') {
             cursor += 1;
         }
@@ -1142,7 +1153,7 @@ fn resolve_at_inner(
             }
             last_step = None;
             carried_exec = None;
-            pending = expanded;
+            pending_owned = Some(expanded);
             cursor = 0;
         } else {
             if want_canonical {

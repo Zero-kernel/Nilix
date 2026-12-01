@@ -2870,6 +2870,85 @@ fn deliver_loopback_chain_direct(
     }
 }
 
+/// Read-only egress/ingress firewall policy check for direct IPv4 TCP loopback
+/// delivery (`SocketTable::tcp_send_loopback_fast`). Returns `true` iff the
+/// per-namespace firewall explicitly allows loopback TCP traffic for this 4-tuple
+/// (with read-only conntrack state); any non-Allow decision falls back to the
+/// full `transmit_loopback` path so Drop/Reject/logging/RST semantics remain exact.
+pub(crate) fn loopback_tcp_direct_policy_check(
+    net_ns_id: u64,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+) -> bool {
+    #[cfg(feature = "conntrack")]
+    let ct_decision = egress_ct_decision(
+        net_ns_id,
+        Ipv4Proto::Tcp,
+        src_ip,
+        dst_ip,
+        Some(src_port),
+        Some(dst_port),
+        PreparedEgressClass::DeferredOutbound,
+    );
+    #[cfg(not(feature = "conntrack"))]
+    let ct_decision: Option<crate::conntrack::CtDecision> = None;
+
+    let fw_pkt = FirewallPacket {
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        proto: Ipv4Proto::Tcp,
+        src_port: Some(src_port),
+        dst_port: Some(dst_port),
+        ct_state: ct_decision,
+        is_loopback: true,
+    };
+    let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
+        return false;
+    };
+    matches!(fw_table.evaluate(&fw_pkt).action, FirewallAction::Accept)
+}
+
+/// Commit conntrack and RX packet accounting after a direct IPv4 TCP loopback
+/// payload transfer has succeeded.
+pub(crate) fn loopback_tcp_direct_commit(
+    net_ns_id: u64,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload_len: usize,
+    now_ms: u64,
+) {
+    #[cfg(feature = "conntrack")]
+    {
+        let _ = crate::conntrack::ct_egress_tcp(
+            net_ns_id,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            crate::tcp::TCP_FLAG_PSH | crate::tcp::TCP_FLAG_ACK,
+            payload_len,
+            now_ms,
+            || Ok::<(), ()>(()),
+        );
+    }
+    #[cfg(not(feature = "conntrack"))]
+    let _ = (
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        payload_len,
+        now_ms,
+    );
+    rx_ingress_net_stats().inc_rx_packets();
+}
+
 /// N2.8: Loopback (`NextHop::Local`) transmit leg.
 ///
 /// Evaluates the per-namespace egress firewall (`is_loopback = true`), commits

@@ -36,34 +36,51 @@ impl OperationContext {
         process: ProcessArc,
         existing: Option<&CredentialAuthorization>,
     ) -> Result<Self, FsError> {
-        let (credentials, namespace, user_namespace, fs, umask, tgid) = {
-            let proc = process.lock();
-            (
-                proc.shared_credentials(),
-                proc.mount_ns.clone(),
-                proc.user_ns.clone(),
-                proc.fs.state(),
-                proc.fs.umask(),
-                proc.tgid,
-            )
-        };
-        let authorization = match existing {
-            // An existing reader span remains valid behind a pending writer.
-            Some(existing) => existing.derive(),
-            None => credentials
-                .try_begin_authorization()
-                .ok_or(FsError::PermDenied)?,
-        };
-        {
-            let proc = process.lock();
-            if !proc.credentials_match_authorization(&authorization)
-                || !Arc::ptr_eq(&proc.mount_ns, &namespace)
-                || !Arc::ptr_eq(&proc.user_ns, &user_namespace)
-                || !proc.fs.matches(&fs)
-            {
-                return Err(FsError::PermDenied);
-            }
-        }
+        let (authorization, namespace, user_namespace, fs, umask, tgid) =
+            if let Some(existing) = existing {
+                // Fast path (syscall open/openat): caller already holds a live
+                // `CredentialAuthorization` span, so derive and validate it
+                // inside ONE `Process` lock instead of locking twice.
+                let authorization = existing.derive();
+                let proc = process.lock();
+                if !proc.credentials_match_authorization(&authorization) {
+                    return Err(FsError::PermDenied);
+                }
+                (
+                    authorization,
+                    proc.mount_ns.clone(),
+                    proc.user_ns.clone(),
+                    proc.fs.state(),
+                    proc.fs.umask(),
+                    proc.tgid,
+                )
+            } else {
+                let (credentials, namespace, user_namespace, fs, umask, tgid) = {
+                    let proc = process.lock();
+                    (
+                        proc.shared_credentials(),
+                        proc.mount_ns.clone(),
+                        proc.user_ns.clone(),
+                        proc.fs.state(),
+                        proc.fs.umask(),
+                        proc.tgid,
+                    )
+                };
+                let authorization = credentials
+                    .try_begin_authorization()
+                    .ok_or(FsError::PermDenied)?;
+                {
+                    let proc = process.lock();
+                    if !proc.credentials_match_authorization(&authorization)
+                        || !Arc::ptr_eq(&proc.mount_ns, &namespace)
+                        || !Arc::ptr_eq(&proc.user_ns, &user_namespace)
+                        || !proc.fs.matches(&fs)
+                    {
+                        return Err(FsError::PermDenied);
+                    }
+                }
+                (authorization, namespace, user_namespace, fs, umask, tgid)
+            };
         let (uid, gid, groups, subject) = {
             let creds = authorization.read();
             let map_uid = |value| {

@@ -330,6 +330,20 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         // Queue address as unique identifier
         let queue_addr = queue as *const _ as usize;
 
+        // Dekker waiter guard: increment `queue.waiters` with `SeqCst` BEFORE
+        // registering and checking `try_consume_wakeup()`, and decrement on any
+        // return path so `wake_one`/`wake_all` can safely skip `SOCKET_WAITERS`
+        // when zero waiters are active or arming on this queue.
+        struct QueueWaiterGuard<'a>(&'a net::WaitQueue);
+        impl Drop for QueueWaiterGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.dec_waiters();
+            }
+        }
+        queue.inc_waiters();
+        let _queue_waiter_guard = QueueWaiterGuard(queue);
+
         // Phase 1: Add to wait queue and mark blocked (with interrupts disabled)
         // R152-2 FIX: Consume wake token *after* registering the waiter,
         // while interrupts are disabled and SOCKET_WAITERS is locked.
@@ -540,30 +554,36 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
     }
 
     fn wake_one(&self, queue: &net::WaitQueue) {
-        let queue_addr = queue as *const _ as usize;
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            SOCKET_WAITERS.lock().wake_one(queue_addr);
-        });
+        if queue.has_waiters() {
+            let queue_addr = queue as *const _ as usize;
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                SOCKET_WAITERS.lock().wake_one(queue_addr);
+            });
+            if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq()
+            {
+                crate::wait_kick::flush_wake_kicks();
+            }
+        }
         let sid = queue.socket_id();
         if sid != 0 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid));
-        }
-        if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq() {
-            crate::wait_kick::flush_wake_kicks();
         }
     }
 
     fn wake_all(&self, queue: &net::WaitQueue) {
-        let queue_addr = queue as *const _ as usize;
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            SOCKET_WAITERS.lock().wake_all(queue_addr);
-        });
+        if queue.has_waiters() {
+            let queue_addr = queue as *const _ as usize;
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                SOCKET_WAITERS.lock().wake_all(queue_addr);
+            });
+            if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq()
+            {
+                crate::wait_kick::flush_wake_kicks();
+            }
+        }
         let sid = queue.socket_id();
         if sid != 0 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid));
-        }
-        if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq() {
-            crate::wait_kick::flush_wake_kicks();
         }
     }
 
@@ -2193,6 +2213,175 @@ pub(super) enum SocketFdLookup {
     Resolved(ResolvedSocketFd),
 }
 
+pub(super) enum RwFdLookup {
+    Console(crate::process::ConsoleFile),
+    Socket(ResolvedSocketFd),
+    Other { is_event_timer_signal: bool },
+}
+
+/// Single-lock FD classifier for `sys_read`/`sys_write`: distinguishes console,
+/// AF_INET/AF_UNIX sockets (including cap, net_ns, LSM ctx, and UNIX creds),
+/// event/timer/signal FDs, and generic file/pipe FDs in ONE `Process` lock.
+pub(super) fn classify_rw_fd_unified(
+    fd: i32,
+    count: usize,
+    entry_proc: Option<&ProcessArc>,
+) -> Result<RwFdLookup, SyscallError> {
+    let owned_proc;
+    let process = match entry_proc {
+        Some(p) => p,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            owned_proc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &owned_proc
+        }
+    };
+
+    enum RawRwKind {
+        Inet {
+            cap_id: cap::CapId,
+            socket_id: u64,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+        },
+        Unix {
+            cap_id: cap::CapId,
+            unix_id: u64,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+            host_tgid: crate::process::ProcessId,
+            ns_euid: u32,
+            ns_egid: u32,
+            user_ns: Arc<crate::user_namespace::UserNamespace>,
+        },
+    }
+
+    let raw = {
+        let proc = process.lock();
+        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        let any = fd_obj.as_any();
+        if let Some(&console) = any.downcast_ref::<crate::process::ConsoleFile>() {
+            return Ok(RwFdLookup::Console(console));
+        }
+        if count == 0 || count > MAX_RW_SIZE {
+            let is_ets = count == 0
+                && (any.is::<EventFdFile>() || any.is::<TimerFdFile>() || any.is::<SignalFdFile>());
+            return Ok(RwFdLookup::Other {
+                is_event_timer_signal: is_ets,
+            });
+        }
+        if let Some(sock_file) = any.downcast_ref::<SocketFile>() {
+            let cap_id = sock_file.cap_id_val();
+            let socket_id = sock_file.socket_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let caller_ns_id = proc.net_ns.id();
+            let ctx = lsm_process_ctx_from(&proc)?;
+            RawRwKind::Inet {
+                cap_id,
+                socket_id,
+                entry,
+                caller_ns_id,
+                ctx,
+            }
+        } else if let Some(unix_file) = any.downcast_ref::<UnixSocketFile>() {
+            let cap_id = unix_file.cap_id_val();
+            let unix_id = unix_file.unix_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let caller_ns_id = proc.net_ns.id();
+            let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+            let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
+            let ns_euid = creds.euid;
+            let ns_egid = creds.egid;
+            drop(creds);
+            RawRwKind::Unix {
+                cap_id,
+                unix_id,
+                entry,
+                caller_ns_id,
+                ctx,
+                host_tgid: proc.tgid,
+                ns_euid,
+                ns_egid,
+                user_ns: proc.user_ns.clone(),
+            }
+        } else {
+            return Ok(RwFdLookup::Other {
+                is_event_timer_signal: false,
+            });
+        }
+    };
+
+    match raw {
+        RawRwKind::Inet {
+            cap_id,
+            socket_id,
+            entry,
+            caller_ns_id,
+            ctx,
+        } => {
+            let socket = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            let nonblock = (socket.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            Ok(RwFdLookup::Socket(ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            }))
+        }
+        RawRwKind::Unix {
+            cap_id,
+            unix_id,
+            entry,
+            caller_ns_id,
+            ctx,
+            host_tgid,
+            ns_euid,
+            ns_egid,
+            user_ns,
+        } => {
+            let sock = crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?;
+            if sock.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            let host_uid = user_ns.map_uid_from_ns(ns_euid);
+            let host_gid = user_ns.map_gid_from_ns(ns_egid);
+            Ok(RwFdLookup::Socket(ResolvedSocketFd::Unix {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred: crate::unix_socket::UnixPeerCred {
+                    host_tgid,
+                    host_uid,
+                    host_gid,
+                },
+            }))
+        }
+    }
+}
+
 pub(super) fn resolve_socket_fd_unified(
     fd: i32,
     entry_proc: Option<&ProcessArc>,
@@ -2483,16 +2672,13 @@ pub(super) fn sys_sendto_resolved(
         validate_user_ptr(buf, len)?;
         const TCP_SEND_STACK_BUF: usize = 4096;
         if len <= TCP_SEND_STACK_BUF {
-            let mut stack_buf = [0u8; TCP_SEND_STACK_BUF];
-            copy_from_user(&mut stack_buf[..len], buf)?;
-            return send_tcp_payload(
-                &socket,
-                &ctx,
-                cap_id,
-                &stack_buf[..len],
-                nonblock,
-                flag_bits,
-            );
+            let mut stack_raw = core::mem::MaybeUninit::<[u8; TCP_SEND_STACK_BUF]>::uninit();
+            // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
+            // lint-repr-c-copy: allow (u8 byte staging buffer written by copy_from_user, no struct padding)
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, len) };
+            copy_from_user(dst, buf)?;
+            return send_tcp_payload(&socket, &ctx, cap_id, dst, nonblock, flag_bits);
         }
         // R180-11: syscall copy staging competes with retained socket payloads
         // in the same aggregate class. Its owner releases only after the net
@@ -2626,7 +2812,41 @@ pub(super) fn send_tcp_payload(
         .filter(|&ns| ns > 0)
         .map(|ns| crate::time::monotonic_ns().saturating_add(ns));
 
+    let is_loopback = local_ip.is_some_and(|ip| ip.is_loopback()) && remote_ip.is_loopback();
     loop {
+        if is_loopback && !data.is_empty() {
+            match net::socket_table().tcp_send_loopback_fast(socket, ctx, cap_id, data) {
+                Ok(Some(bytes_sent)) => return Ok(bytes_sent),
+                Ok(None) => {}
+                Err(net::SocketError::WouldBlock) => {
+                    if send_timeout == Some(0) {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    let remaining = match deadline_ns {
+                        Some(dl) => {
+                            let now = crate::time::monotonic_ns();
+                            if now >= dl {
+                                return Err(SyscallError::EAGAIN);
+                            }
+                            Some(dl - now)
+                        }
+                        None => None,
+                    };
+                    match socket.wait_tcp_writable(remaining) {
+                        Ok(()) => continue,
+                        Err(net::SocketError::WouldBlock) => {
+                            return Err(if has_sndtimeo {
+                                SyscallError::EAGAIN
+                            } else {
+                                SyscallError::EAGAIN
+                            });
+                        }
+                        Err(e) => return Err(socket_error_to_syscall(e)),
+                    }
+                }
+                Err(e) => return Err(socket_error_to_syscall(e)),
+            }
+        }
         match net::socket_table().tcp_send(socket, ctx, cap_id, data) {
             Ok((bytes_sent, segments)) => {
                 // R162-10 FIX: Ignore transmit failures — data is already committed

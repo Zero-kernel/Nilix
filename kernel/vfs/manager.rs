@@ -376,8 +376,17 @@ fn vfs_open_callback(
     flags: u32,
     mode: u32,
     authorization: &kernel_core::process::CredentialAuthorization,
+    entry_proc: Option<&kernel_core::process::ProcessArc>,
 ) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
-    prepare_syscall_open(path, flags, mode, ResolveFlags::empty(), authorization)
+    prepare_syscall_open_at_with_proc(
+        -100,
+        path,
+        flags,
+        mode,
+        ResolveFlags::empty(),
+        authorization,
+        entry_proc,
+    )
 }
 
 /// VFS open with resolve flags callback (openat2 support)
@@ -461,6 +470,18 @@ fn prepare_syscall_open_at(
     resolve_flags: ResolveFlags,
     authorization: &kernel_core::process::CredentialAuthorization,
 ) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
+    prepare_syscall_open_at_with_proc(dirfd, path, flags, mode, resolve_flags, authorization, None)
+}
+
+fn prepare_syscall_open_at_with_proc(
+    dirfd: i32,
+    path: &str,
+    flags: u32,
+    mode: u32,
+    resolve_flags: ResolveFlags,
+    authorization: &kernel_core::process::CredentialAuthorization,
+    entry_proc: Option<&kernel_core::process::ProcessArc>,
+) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
     let open_flags = OpenFlags::from_bits(flags);
     let perm = (mode & 0o7777) as u16;
     #[cfg(feature = "open_fault_probe")]
@@ -470,6 +491,20 @@ fn prepare_syscall_open_at(
     #[cfg(not(feature = "open_fault_probe"))]
     let prepare = PreparedFileHandle::try_new;
 
+    let op_ctx = match entry_proc {
+        Some(proc_arc) => {
+            let pid = kernel_core::current_pid().ok_or(SyscallError::EACCES)?;
+            crate::context::OperationContext::from_process(
+                pid,
+                proc_arc.clone(),
+                Some(authorization),
+            )
+            .map_err(fs_error_to_syscall)?
+        }
+        None => crate::context::OperationContext::current_using(Some(authorization))
+            .map_err(fs_error_to_syscall)?,
+    };
+
     let descriptor = VFS
         .open_at_with_resolve_using(
             dirfd,
@@ -478,8 +513,7 @@ fn prepare_syscall_open_at(
             perm,
             resolve_flags,
             prepare,
-            crate::context::OperationContext::current_using(Some(authorization))
-                .map_err(fs_error_to_syscall)?,
+            op_ctx,
         )
         .map_err(fs_error_to_syscall)?;
     #[cfg(feature = "open_fault_probe")]

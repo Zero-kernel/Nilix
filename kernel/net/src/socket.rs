@@ -674,6 +674,11 @@ pub struct WaitQueue {
     /// for standalone/AF_UNIX/epoll queues). When non-zero, `KernelSocketWaitHooks`
     /// forwards wakes to `wait_key::notify_wait_key(WaitKey::InetSocket(id))`.
     socket_id: AtomicU64,
+    /// Dekker-ordered active waiter count for lock-free empty-queue wake skip.
+    /// Incremented (`SeqCst`) by `SocketWaitHooks::wait` before `try_consume_wakeup`
+    /// and decremented on wait exit; wakers bump `wakeup_count` (`SeqCst`) before
+    /// reading `waiters` (`SeqCst`) so no wakeup can be lost.
+    waiters: AtomicUsize,
 }
 
 impl WaitQueue {
@@ -683,6 +688,7 @@ impl WaitQueue {
             closed: AtomicBool::new(false),
             wakeup_count: AtomicU64::new(0),
             socket_id: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
         }
     }
 
@@ -697,7 +703,27 @@ impl WaitQueue {
             closed: AtomicBool::new(false),
             wakeup_count: AtomicU64::new(0),
             socket_id: AtomicU64::new(socket_id),
+            waiters: AtomicUsize::new(0),
         }
+    }
+
+    /// Increment active waiter count with `SeqCst` ordering (Dekker partner of
+    /// `wake_one`/`wake_all`). Must be paired with [`Self::dec_waiters`].
+    #[inline]
+    pub fn inc_waiters(&self) {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Decrement active waiter count on wait exit.
+    #[inline]
+    pub fn dec_waiters(&self) {
+        self.waiters.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Check whether any waiter is currently active/arming on this queue.
+    #[inline]
+    pub fn has_waiters(&self) -> bool {
+        self.waiters.load(Ordering::SeqCst) != 0
     }
 
     /// Associate this wait queue with an AF_INET `socket_id` for unified
@@ -733,7 +759,7 @@ impl WaitQueue {
     /// *after* waiter registration to avoid missed-wakeup races.
     pub fn try_consume_wakeup(&self) -> bool {
         self.wakeup_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 (current > 0).then(|| current - 1)
             })
             .is_ok()
@@ -783,7 +809,7 @@ impl WaitQueue {
     /// Wakes the first blocked waiter (FIFO order). If no waiters are blocked,
     /// increments the wakeup counter so the next wait() sees it.
     pub fn wake_one(&self) {
-        self.wakeup_count.fetch_add(1, Ordering::Release);
+        self.wakeup_count.fetch_add(1, Ordering::SeqCst);
         if let Some(hooks) = socket_wait_hooks() {
             hooks.wake_one(self);
         }
@@ -794,7 +820,7 @@ impl WaitQueue {
     /// Wakes all blocked waiters. If no waiters are blocked, increments the
     /// wakeup counter.
     pub fn wake_all(&self) {
-        self.wakeup_count.fetch_add(1, Ordering::Release);
+        self.wakeup_count.fetch_add(1, Ordering::SeqCst);
         if let Some(hooks) = socket_wait_hooks() {
             hooks.wake_all(self);
         }
@@ -7701,6 +7727,168 @@ impl SocketTable {
         Ok((offset, segments))
     }
 
+    /// Direct zero-segment IPv4 TCP loopback fast path for established streams.
+    ///
+    /// Enforces identical capability/LSM (`hook_net_send`), per-namespace
+    /// firewall (`is_loopback = true`), conntrack, J2-6 per-namespace RX memory
+    /// quota, RFC 7323 window scaling, and sequence-number invariants, while
+    /// transferring payload bytes directly into the peer TCB's `recv_buffer`
+    /// without allocating a transient `WirePacket`, duplicating into
+    /// `send_buffer`, computing a loopback checksum, or round-tripping an ACK
+    /// segment.
+    ///
+    /// Returns:
+    /// - `Ok(Some(n))` on direct delivery of `n` bytes;
+    /// - `Err(SocketError::WouldBlock)` when the peer receive window is full;
+    /// - `Ok(None)` when any non-trivial condition requires the full wire
+    ///   loopback `tcp_send` + `transmit_tcp_segment_opts` path.
+    pub fn tcp_send_loopback_fast(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+    ) -> Result<Option<usize>, SocketError> {
+        if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
+            return Err(SocketError::InvalidType);
+        }
+        if sock.is_closed() {
+            return Err(SocketError::Closed);
+        }
+        if payload.len() > TCP_MAX_SEND_SIZE {
+            return Err(SocketError::MessageTooLarge);
+        }
+        if payload.is_empty() {
+            return Ok(None);
+        }
+
+        let meta = sock.meta_snapshot();
+        let (local_ip, local_port, remote_ip, remote_port) = match (
+            meta.local_ip.map(Ipv4Addr),
+            meta.local_port,
+            meta.remote_ip.map(Ipv4Addr),
+            meta.remote_port,
+        ) {
+            (Some(li), Some(lp), Some(ri), Some(rp)) => (li, lp, ri, rp),
+            _ => return Ok(None),
+        };
+        if !local_ip.is_loopback() || !remote_ip.is_loopback() {
+            return Ok(None);
+        }
+
+        // Read-only firewall check before LSM/TCB mutations; any Drop/Reject
+        // falls back to the full loopback path for exact policy/RST handling.
+        if !crate::stack::loopback_tcp_direct_policy_check(
+            sock.net_ns_id.0,
+            local_ip,
+            remote_ip,
+            local_port,
+            remote_port,
+        ) {
+            return Ok(None);
+        }
+
+        let Some(peer) =
+            self.lookup_tcp_conn(sock.net_ns_id, remote_ip, remote_port, local_ip, local_port)
+        else {
+            return Ok(None);
+        };
+        // Avoid self-deadlock on TCP simultaneous self-connect; fall back.
+        if peer.id == sock.id || peer.is_closed() {
+            return Ok(None);
+        }
+
+        // LSM policy check (identical to `tcp_send`).
+        let mut ctx = self.ctx_from_socket(sock);
+        ctx.local = ipv4_to_u64(local_ip.0);
+        ctx.local_port = local_port;
+        ctx.remote = ipv4_to_u64(remote_ip.0);
+        ctx.remote_port = remote_port;
+        ctx.cap = Some(cap_id);
+        hook_net_send(current, &ctx, payload.len())?;
+
+        let now_ms = self.time_wait_now();
+
+        // Canonical ascending `SocketId` lock order prevents AB-BA deadlock
+        // between concurrent bidirectional loopback writers.
+        let (mut g_first, mut g_second) = if sock.id < peer.id {
+            (sock.tcp.lock(), peer.tcp.lock())
+        } else {
+            (peer.tcp.lock(), sock.tcp.lock())
+        };
+        let (sender_opt, peer_opt) = if sock.id < peer.id {
+            (g_first.as_mut(), g_second.as_mut())
+        } else {
+            (g_second.as_mut(), g_first.as_mut())
+        };
+
+        let (Some(sender_state), Some(peer_state)) = (sender_opt, peer_opt) else {
+            return Ok(None);
+        };
+        let sender_tcb = &mut sender_state.control;
+        let peer_tcb = &mut peer_state.control;
+
+        // Require clean in-order established streams on both ends with no
+        // queued retransmits, OOO segments, or half-close FINs.
+        if !sender_tcb.state.can_send()
+            || !matches!(peer_tcb.state, TcpState::Established | TcpState::CloseWait)
+            || !sender_tcb.send_buffer.is_empty()
+            || sender_tcb.send_buffer_bytes != 0
+            || sender_tcb.fin_sent
+            || peer_tcb.fin_received
+            || !peer_tcb.ooo_queue.is_empty()
+            || peer_tcb.rcv_nxt != sender_tcb.snd_nxt
+        {
+            return Ok(None);
+        }
+
+        let peer_consumed = (peer_tcb.recv_buffer.len() as u32).saturating_add(peer_tcb.ooo_bytes);
+        let peer_wnd_avail = (peer_tcb.rcv_wnd.saturating_sub(peer_consumed) as usize)
+            .min(TCP_MAX_RECV_BUFFER_BYTES.saturating_sub(peer_tcb.recv_buffer.len()));
+        if peer_wnd_avail == 0 {
+            sender_tcb.snd_wnd = 0;
+            return Err(SocketError::WouldBlock);
+        }
+
+        let to_send = payload.len().min(peer_wnd_avail);
+        self.try_charge_ns_recv_gate(peer.net_ns_id, peer_tcb, to_send)?;
+        if peer_tcb
+            .recv_buffer
+            .try_extend_from_slice(&payload[..to_send])
+            .is_err()
+        {
+            return Err(SocketError::NoMemory);
+        }
+        self.reconcile_ns_recv(peer.net_ns_id, peer_tcb);
+
+        sender_tcb.snd_nxt = sender_tcb.snd_nxt.wrapping_add(to_send as u32);
+        sender_tcb.snd_una = sender_tcb.snd_nxt;
+        sender_tcb.last_activity = now_ms;
+        peer_tcb.rcv_nxt = peer_tcb.rcv_nxt.wrapping_add(to_send as u32);
+        peer_tcb.last_activity = now_ms;
+
+        let new_peer_adv = Self::current_adv_window(peer_tcb);
+        sender_tcb.snd_wnd = decode_window(new_peer_adv, sender_tcb.effective_snd_wscale());
+
+        let peer_data_waiters = peer_state.data_waiters.clone();
+        drop(g_second);
+        drop(g_first);
+
+        sock.tx_bytes.fetch_add(to_send as u64, Ordering::Relaxed);
+        peer.rx_bytes.fetch_add(to_send as u64, Ordering::Relaxed);
+        crate::stack::loopback_tcp_direct_commit(
+            sock.net_ns_id.0,
+            local_ip,
+            remote_ip,
+            local_port,
+            remote_port,
+            to_send,
+            now_ms,
+        );
+        peer_data_waiters.wake_all();
+        Ok(Some(to_send))
+    }
+
     /// Shutdown TCP connection (half-close).
     ///
     /// Implements graceful shutdown per RFC 793. SHUT_RD is a no-op (we continue
@@ -7940,15 +8128,15 @@ impl SocketTable {
                         continue;
                     }
 
-                    // Fast path for <= 4 KiB reads: copy into a stack buffer to
-                    // avoid per-read heap allocation and global admission-ledger
-                    // contention on hot TCP stream receives.
+                    // Fast path for <= 4 KiB reads: commit directly from the
+                    // contiguous `AdmittedByteQueue` slice while `sock.tcp` is
+                    // already held (zero stack zero-init, zero intermediate copy,
+                    // zero heap allocation; `recv_buffer` is drained only if
+                    // `commit` succeeds so transactional EFAULT semantics hold).
                     const TCP_RECV_STACK_BUF: usize = 4096;
                     if actual <= TCP_RECV_STACK_BUF {
-                        let mut stack_buf = [0u8; TCP_RECV_STACK_BUF];
-                        stack_buf[..actual]
-                            .copy_from_slice(&tcp_state.control.recv_buffer.as_slice()[..actual]);
-                        commit(&stack_buf[..actual]).map_err(RecvTransactionError::Commit)?;
+                        commit(&tcp_state.control.recv_buffer.as_slice()[..actual])
+                            .map_err(RecvTransactionError::Commit)?;
                     } else {
                         // R180-11 FIX: the transactional read snapshot is admitted
                         // for its complete allocator capacity and remains charged
@@ -7993,7 +8181,7 @@ impl SocketTable {
                         TcpState::Established | TcpState::CloseWait
                     ) && ((prev_adv == 0 && new_adv > 0)
                         || (prev_avail < half_wnd && new_avail >= half_wnd));
-                    let win_ack = if need_win_update {
+                    let (direct_loopback_wake, win_ack) = if need_win_update {
                         let meta = sock.meta_snapshot();
                         if let (Some(li), Some(lp), Some(ri), Some(rp)) = (
                             meta.local_ip.map(Ipv4Addr),
@@ -8001,29 +8189,58 @@ impl SocketTable {
                             meta.remote_ip.map(Ipv4Addr),
                             meta.remote_port,
                         ) {
-                            crate::tcp::try_build_tcp_segment(
-                                li,
-                                ri,
-                                lp,
-                                rp,
-                                tcp_state.control.snd_nxt,
-                                tcp_state.control.rcv_nxt,
-                                TCP_FLAG_ACK,
-                                new_adv,
-                                &[],
-                            )
-                            .ok()
-                            .map(|seg| (li, ri, seg, sock.ip_ttl()))
+                            if li.is_loopback() && ri.is_loopback() {
+                                (Some((li, lp, ri, rp, new_adv)), None)
+                            } else {
+                                (
+                                    None,
+                                    crate::tcp::try_build_tcp_segment(
+                                        li,
+                                        ri,
+                                        lp,
+                                        rp,
+                                        tcp_state.control.snd_nxt,
+                                        tcp_state.control.rcv_nxt,
+                                        TCP_FLAG_ACK,
+                                        new_adv,
+                                        &[],
+                                    )
+                                    .ok()
+                                    .map(|seg| (li, ri, seg, sock.ip_ttl())),
+                                )
+                            }
                         } else {
-                            None
+                            (None, None)
                         }
                     } else {
-                        None
+                        (None, None)
                     };
 
                     drop(guard);
                     drop(_operation);
                     sock.rx_bytes.fetch_add(actual as u64, Ordering::Relaxed);
+                    if let Some((li, lp, ri, rp, adv)) = direct_loopback_wake {
+                        if let Some(peer) = self.lookup_tcp_conn(sock.net_ns_id, ri, rp, li, lp) {
+                            let peer_waiters = {
+                                let mut pg = peer.tcp.lock();
+                                pg.as_mut().and_then(|ps| {
+                                    if matches!(
+                                        ps.control.state,
+                                        TcpState::Established | TcpState::CloseWait
+                                    ) {
+                                        ps.control.snd_wnd =
+                                            decode_window(adv, ps.control.effective_snd_wscale());
+                                        Some(ps.state_waiters.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
+                            if let Some(waiters) = peer_waiters {
+                                waiters.wake_all();
+                            }
+                        }
+                    }
                     if let Some((li, ri, ack_seg, ttl)) = win_ack {
                         let _ = crate::stack::transmit_tcp_segment_opts(
                             Some(li),
