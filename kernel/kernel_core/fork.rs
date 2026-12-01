@@ -894,13 +894,10 @@ fn fork_prepare_child_state(
     child.time_slice = parent.time_slice;
     child.cpu_time = 0;
 
-    // E.4 Priority Inheritance: 继承基础动态优先级
-    //
-    // 子进程继承父进程的 base_dynamic_priority（未应用 PI 的优先级基线）。
-    // 但不继承 pi_boosts（父进程持有的 futex 相关），子进程从空开始。
-    // waiting_on_futex 也不继承（子进程未阻塞在任何 futex 上）。
-    child.base_dynamic_priority = parent.base_dynamic_priority;
-    // pi_boosts 和 waiting_on_futex 在 Process::new() 中已初始化为空
+    // E.4 Priority Inheritance + Wave 3: inherit scheduling policy, nice,
+    // RT/deadline params (honoring SCHED_RESET_ON_FORK), and base priority.
+    // pi_boosts and waiting_on_futex remain empty for the child.
+    child.inherit_sched_from(parent);
 
     // R39-3 FIX: 继承父进程的凭证（fork 创建独立副本）
     //

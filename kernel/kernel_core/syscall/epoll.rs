@@ -205,6 +205,23 @@ fn classify_epoll_target(
                 _ => Err(SyscallError::EBADF),
             }
         }
+        crate::poll::PollArm::PidFd {
+            cap_id,
+            pidfd_id,
+            target_tgid,
+        } => {
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match entry.object {
+                cap::CapObject::PidFd(id) if id == pidfd_id => Ok((
+                    owner_tgid,
+                    WaitKey::PidFd(target_tgid as u64),
+                    EpollTarget::PidFd { pidfd_id },
+                )),
+                _ => Err(SyscallError::EBADF),
+            }
+        }
     }
 }
 

@@ -1684,6 +1684,7 @@ pub(super) fn sys_clone(
             return Err(SyscallError::EBUSY);
         }
         let mut child = child_arc.lock();
+        child.inherit_sched_from(&parent);
         child.seccomp_state = parent_seccomp_state;
         child.pledge_state = parent_pledge_state;
         child.spec_ctrl_flags.store(

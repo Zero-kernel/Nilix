@@ -4503,6 +4503,23 @@ pub struct Process {
     /// 动态优先级（用于调度）
     pub dynamic_priority: Priority,
 
+    /// Linux scheduling policy (`SCHED_OTHER=0`, `SCHED_FIFO=1`, `SCHED_RR=2`,
+    /// `SCHED_BATCH=3`, `SCHED_IDLE=5`, `SCHED_DEADLINE=6`).
+    pub sched_policy: u32,
+
+    /// Real-time static priority (`1..=99` for `SCHED_FIFO`/`SCHED_RR`, `0` otherwise).
+    pub sched_rt_priority: u32,
+
+    /// `SCHED_RESET_ON_FORK` flag: child resets to `SCHED_OTHER` / non-negative nice on fork/clone.
+    pub sched_reset_on_fork: bool,
+
+    /// Extended `sched_attr` deadline / util-clamp parameters.
+    pub sched_runtime: u64,
+    pub sched_deadline: u64,
+    pub sched_period: u64,
+    pub sched_util_min: u32,
+    pub sched_util_max: u32,
+
     /// E.4 Priority Inheritance: 未应用 PI 的动态优先级基线
     ///
     /// When priority inheritance is active, `dynamic_priority` becomes the effective
@@ -5589,6 +5606,14 @@ impl Process {
                 credentials: _,
                 fs: _,
                 nice: _,
+                sched_policy: _,
+                sched_rt_priority: _,
+                sched_reset_on_fork: _,
+                sched_runtime: _,
+                sched_deadline: _,
+                sched_period: _,
+                sched_util_min: _,
+                sched_util_max: _,
                 oom_score_adj: _,
                 fs_base: _,
                 gs_base: _,
@@ -5727,6 +5752,14 @@ impl Process {
         addr_of_mut!((*dst).fs).write(fs);
         // OOM killer 支持 - 默认中立设置
         addr_of_mut!((*dst).nice).write(0);
+        addr_of_mut!((*dst).sched_policy).write(0);
+        addr_of_mut!((*dst).sched_rt_priority).write(0);
+        addr_of_mut!((*dst).sched_reset_on_fork).write(false);
+        addr_of_mut!((*dst).sched_runtime).write(0);
+        addr_of_mut!((*dst).sched_deadline).write(0);
+        addr_of_mut!((*dst).sched_period).write(0);
+        addr_of_mut!((*dst).sched_util_min).write(0);
+        addr_of_mut!((*dst).sched_util_max).write(1024);
         addr_of_mut!((*dst).oom_score_adj).write(0);
         // TLS 支持
         addr_of_mut!((*dst).fs_base).write(0);
@@ -5984,6 +6017,11 @@ impl Process {
     /// R39-4 FIX: 设置或清除指定 fd 的 FD_CLOEXEC 标记
     pub fn set_fd_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), ()> {
         self.files.lock().set_fd_cloexec(fd, cloexec)
+    }
+
+    /// Query whether `FD_CLOEXEC` is currently set on `fd`.
+    pub fn is_fd_cloexec(&self, fd: i32) -> bool {
+        self.files.lock().cloexec_fds.contains(&fd)
     }
 
     /// `close_range(2)` `CLOSE_RANGE_UNSHARE`: if this task shares its `FilesTable`
@@ -6556,6 +6594,36 @@ impl Process {
     pub fn reset_wait_ticks(&mut self) {
         self.wait_ticks = 0;
         self.wait_age_tick = crate::get_ticks();
+    }
+
+    /// Wave 3: Inherit POSIX/Linux scheduling policy, nice value, RT/deadline
+    /// parameters, and honor `SCHED_RESET_ON_FORK` for child processes/threads.
+    pub fn inherit_sched_from(&mut self, parent: &Process) {
+        self.sched_reset_on_fork = false;
+        self.sched_util_min = parent.sched_util_min;
+        self.sched_util_max = parent.sched_util_max;
+        if parent.sched_reset_on_fork {
+            self.sched_policy = 0; // SCHED_OTHER
+            self.sched_rt_priority = 0;
+            self.sched_runtime = 0;
+            self.sched_deadline = 0;
+            self.sched_period = 0;
+            self.nice = parent.nice.max(0);
+            let prio = (120 + self.nice).clamp(100, 139) as Priority;
+            self.priority = prio;
+            self.base_dynamic_priority = prio;
+            self.dynamic_priority = prio;
+        } else {
+            self.sched_policy = parent.sched_policy;
+            self.sched_rt_priority = parent.sched_rt_priority;
+            self.sched_runtime = parent.sched_runtime;
+            self.sched_deadline = parent.sched_deadline;
+            self.sched_period = parent.sched_period;
+            self.nice = parent.nice;
+            self.priority = parent.priority;
+            self.base_dynamic_priority = parent.base_dynamic_priority;
+            self.dynamic_priority = parent.base_dynamic_priority;
+        }
     }
 
     /// R65-19 FIX: 增加等待时间（调度器tick时调用）
@@ -8360,6 +8428,14 @@ fn try_pop_recycled_pcb_for_fork(
                 credentials: _,
                 fs: _,
                 nice: _,
+                sched_policy: _,
+                sched_rt_priority: _,
+                sched_reset_on_fork: _,
+                sched_runtime: _,
+                sched_deadline: _,
+                sched_period: _,
+                sched_util_min: _,
+                sched_util_max: _,
                 oom_score_adj: _,
                 fs_base: _,
                 gs_base: _,
@@ -8472,6 +8548,14 @@ fn try_pop_recycled_pcb_for_fork(
         proc.cpuset_id = 0;
         proc.created_at = time::current_timestamp_ms();
         proc.nice = 0;
+        proc.sched_policy = 0;
+        proc.sched_rt_priority = 0;
+        proc.sched_reset_on_fork = false;
+        proc.sched_runtime = 0;
+        proc.sched_deadline = 0;
+        proc.sched_period = 0;
+        proc.sched_util_min = 0;
+        proc.sched_util_max = 1024;
         proc.oom_score_adj = 0;
         proc.fs_base = 0;
         proc.gs_base = 0;
@@ -11157,7 +11241,7 @@ pub fn syscall_clean_tail_eligible(syscall_num: u64) -> bool {
         | 96 | 97 | 98 | 99 | 100 // gettimeofday, getrlimit, getrusage, sysinfo, times
         | 102 | 104 | 107 | 108 | 110 | 111 | 115 | 118 | 120 | 121 | 124 | 125 // uid/gid/groups/resuid/resgid/ppid/pgrp/pgid/sid/capget
         | 127 | 131 // rt_sigpending, sigaltstack
-        | 137 | 138 | 140 | 141 // statfs, fstatfs, getpriority, setpriority
+        | 137 | 138 | 140 | 141 | 142 | 143 | 144 | 145 | 146 | 147 | 148 // statfs, fstatfs, priority, sched_*
         | 149 | 150 | 151 | 152 // mlock, munlock, mlockall, munlockall
         | 186       // gettid
         | 201 | 202 | 204 // time, futex, sched_getaffinity
@@ -11166,8 +11250,8 @@ pub fn syscall_clean_tail_eligible(syscall_num: u64) -> bool {
         | 257 | 260 | 262 | 263 | 264 | 265 | 266 | 267 | 268 | 269 // *at metadata ops
         | 270 | 271 // pselect6, ppoll (sigmask stash bumps SYSCALL_SLOW_EVENT_SEQ)
         | 275 | 276 | 278 | 280 | 282 | 283 | 284 | 285 | 286 | 287 | 288 | 289 | 290 | 291 | 292 | 293 | 295 | 296 // splice, tee, vmsplice, utimensat, signalfd*, timerfd*, eventfd*, fallocate, accept4, epoll_create1, dup3, pipe2, preadv, pwritev
-        | 302 | 309 | 316 | 318 | 319 | 324 | 326 | 327 | 328 | 332 // prlimit64, getcpu, renameat2, getrandom, memfd_create, membarrier, copy_file_range, preadv2, pwritev2, statx
-        | 436 | 439 | 441 // close_range, faccessat2, epoll_pwait2
+        | 299 | 302 | 307 | 309 | 314 | 315 | 316 | 318 | 319 | 324 | 326 | 327 | 328 | 332 // recvmmsg, prlimit64, sendmmsg, getcpu, sched_setattr, sched_getattr, renameat2, getrandom, memfd_create, membarrier, copy_file_range, preadv2, pwritev2, statx
+        | 434 | 436 | 438 | 439 | 441 // pidfd_open, close_range, pidfd_getfd, faccessat2, epoll_pwait2
     )
 }
 
@@ -11549,7 +11633,7 @@ pub fn syscall_entry_prepare(
     want_snapshot: bool,
 ) -> SyscallEntryState {
     #[cfg(target_os = "none")]
-    if !want_snapshot && !matches!(syscall_num, 15 | 59 | 517) {
+    if !want_snapshot && !matches!(syscall_num, 15 | 59 | 322 | 517) {
         if let Some(hit) = try_read_syscall_entry_cache(pid, syscall_num, args) {
             return hit;
         }
@@ -11575,7 +11659,7 @@ pub fn syscall_entry_prepare(
     let multi_member = proc.thread_group.members() > 1;
     let has_custom_handler = proc.sigactions.has_custom_handler();
     if want_snapshot
-        || matches!(syscall_num, 15 | 59 | 517)
+        || matches!(syscall_num, 15 | 59 | 322 | 517)
         || proc.in_signal_handler
         || proc.exec_handoff.is_some()
         || multi_member
@@ -16946,6 +17030,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // last live member exits, under the group id (an init is always a group
         // leader), never when the first of several threads does.
         if last_live {
+            // Wake any poll/select/epoll waiters watching a pidfd for this thread group.
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));
             // N2.6b: Reclaim all interval timers and POSIX timers owned by this process.
             crate::time::cleanup_all_timers_for_process(tgid);
             // N2.5: Clear unreported stop/continue events and release console ctty

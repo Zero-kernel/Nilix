@@ -973,6 +973,7 @@ pub(super) fn sys_read(
                     }
                     return Err(SyscallError::EINVAL);
                 }
+                RwFdLookup::PidFd => return Err(SyscallError::EINVAL),
                 _ => return Ok(0),
             }
         }
@@ -1022,6 +1023,7 @@ pub(super) fn sys_read(
                 .read_with_commit_proc(count, entry_proc, &mut |bytes| copy_to_user(buf, bytes))?;
             return Ok(n.min(count));
         }
+        RwFdLookup::PidFd => return Err(SyscallError::EINVAL),
         RwFdLookup::Other { .. } => (None, None),
     };
 
@@ -1171,7 +1173,7 @@ pub(super) fn sys_write(
                     }
                     return Err(SyscallError::EINVAL);
                 }
-                RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } => {
+                RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } | RwFdLookup::PidFd => {
                     return Err(SyscallError::EINVAL);
                 }
                 _ => return Ok(0),
@@ -1203,7 +1205,7 @@ pub(super) fn sys_write(
             let efd = crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?;
             return efd.write(&val_bytes);
         }
-        RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } => {
+        RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } | RwFdLookup::PidFd => {
             return Err(SyscallError::EINVAL);
         }
         RwFdLookup::Other { .. } => (None, None),
@@ -1554,6 +1556,7 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
         | RwFdLookup::EventFd { .. }
         | RwFdLookup::TimerFd { .. }
         | RwFdLookup::SignalFd { .. }
+        | RwFdLookup::PidFd
         | RwFdLookup::Other { .. } => {}
     }
 
@@ -1706,7 +1709,10 @@ fn fd_is_event_timer_signal(fd: i32, entry_proc: Option<&ProcessArc>) -> bool {
     proc.get_fd(fd)
         .map(|obj| {
             let a = obj.as_any();
-            a.is::<EventFdFile>() || a.is::<TimerFdFile>() || a.is::<SignalFdFile>()
+            a.is::<EventFdFile>()
+                || a.is::<TimerFdFile>()
+                || a.is::<SignalFdFile>()
+                || a.is::<PidFdFile>()
         })
         .unwrap_or(false)
 }
@@ -1885,6 +1891,7 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
         | RwFdLookup::TimerFd { .. }
         | RwFdLookup::SignalFd { .. }
         | RwFdLookup::Other { .. } => None,
+        RwFdLookup::PidFd => return Err(SyscallError::EINVAL),
     };
 
     const POSIX_READV_CHUNK_TRIGGER: usize = 64 * 1024;

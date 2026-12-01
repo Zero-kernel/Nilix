@@ -2249,6 +2249,7 @@ pub(super) enum RwFdLookup {
     EventFd { id: u64, rights: cap::CapRights },
     TimerFd { id: u64, rights: cap::CapRights },
     SignalFd { id: u64, rights: cap::CapRights },
+    PidFd,
     Other { is_event_timer_signal: bool },
 }
 
@@ -2338,6 +2339,16 @@ pub(super) fn classify_rw_fd_unified(
                 id: sfd_id,
                 rights: entry.rights,
             }));
+        }
+        if let Some(pfd_file) = any.downcast_ref::<PidFdFile>() {
+            let pfd_id = pfd_file.pidfd_id;
+            let entry = proc
+                .capability_lookup(pfd_file.cap_id_val())
+                .map_err(|_| SyscallError::EBADF)?;
+            if !matches!(entry.object, cap::CapObject::PidFd(id) if id == pfd_id) {
+                return Err(SyscallError::EBADF);
+            }
+            return Ok(ClassifyOutcome::Immediate(RwFdLookup::PidFd));
         }
         if count == 0 {
             return Ok(ClassifyOutcome::Immediate(RwFdLookup::Other {
@@ -3608,6 +3619,231 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
     };
 
     recv_socket_into_iovecs(fd, &iov_array, total_cap, flag_bits, name_out, Some(msg))
+}
+
+/// Maximum number of messages processed in a single `sendmmsg`/`recvmmsg` call
+/// (matches Linux `UIO_MAXIOV`).
+const MMSG_MAX_VLEN: usize = 1024;
+
+/// Validate that `fd` refers to an open socket (either `AF_UNIX` or `AF_INET`/`AF_INET6`)
+/// and return whether `O_NONBLOCK` is set on the file description.
+fn validate_socket_fd_for_mmsg(fd: i32) -> Result<bool, SyscallError> {
+    if let Some((_cap_id, _unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
+        return Ok(nonblock);
+    }
+    let (_cap_id, _socket_id, nonblock) = socket_handle_from_fd(fd)?;
+    Ok(nonblock)
+}
+
+/// `sendmmsg(sockfd, msgvec, vlen, flags)` (Linux x86_64 syscall 307).
+///
+/// Sends up to `min(vlen, 1024)` messages via `sys_sendmsg`, storing each
+/// message's transmitted byte count into `msgvec[i].msg_len`. If an error
+/// occurs after at least one message has been sent, returns the number of
+/// messages already transmitted (Linux semantics).
+pub(super) fn sys_sendmmsg(fd: i32, msgvec: *mut MMsgHdr, vlen: u32, flags: u32) -> SyscallResult {
+    if (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let _ = validate_socket_fd_for_mmsg(fd)?;
+    let count = (vlen as usize).min(MMSG_MAX_VLEN);
+    if count == 0 {
+        return Ok(0);
+    }
+    if msgvec.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+
+    let base_addr = msgvec as usize;
+    let stride = core::mem::size_of::<MMsgHdr>();
+    let mut datagrams: usize = 0;
+
+    for i in 0..count {
+        let elem_addr = base_addr
+            .checked_add(i.checked_mul(stride).ok_or(SyscallError::EFAULT)?)
+            .ok_or(SyscallError::EFAULT)?;
+        let hdr_ptr = elem_addr as *const MsgHdr;
+        let len_ptr = elem_addr
+            .checked_add(core::mem::offset_of!(MMsgHdr, msg_len))
+            .ok_or(SyscallError::EFAULT)? as *mut u8;
+
+        match sys_sendmsg(fd, hdr_ptr, flags as i32) {
+            Ok(sent) => {
+                let len_u32 = sent.min(u32::MAX as usize) as u32;
+                if crate::usercopy::copy_to_user_safe(len_ptr, &len_u32.to_ne_bytes()).is_err() {
+                    if datagrams > 0 {
+                        return Ok(datagrams);
+                    }
+                    return Err(SyscallError::EFAULT);
+                }
+                datagrams += 1;
+            }
+            Err(err) => {
+                if datagrams > 0 {
+                    return Ok(datagrams);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(datagrams)
+}
+
+/// `recvmmsg(sockfd, msgvec, vlen, flags, timeout)` (Linux x86_64 syscall 299).
+///
+/// Receives up to `min(vlen, 1024)` messages via `sys_recvmsg`, supporting
+/// `MSG_WAITFORONE` (switches to non-blocking after the first datagram) and an
+/// optional relative `struct timespec` timeout updated with remaining time.
+pub(super) fn sys_recvmmsg(
+    fd: i32,
+    msgvec: *mut MMsgHdr,
+    vlen: u32,
+    flags: u32,
+    timeout: *mut u8,
+) -> SyscallResult {
+    let supported_flags = MSG_DONTWAIT | MSG_WAITFORONE | MSG_PEEK | MSG_TRUNC | MSG_CMSG_CLOEXEC;
+    if (flags & !supported_flags) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let wait_for_one = (flags & MSG_WAITFORONE) != 0;
+    let mut per_msg_flags = flags & !MSG_WAITFORONE;
+
+    let deadline_ns: Option<u64> = if !timeout.is_null() {
+        let mut raw = [0u8; 16];
+        crate::usercopy::copy_from_user_safe(&mut raw, timeout as *const u8)
+            .map_err(|_| SyscallError::EFAULT)?;
+        let tv_sec = i64::from_ne_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let tv_nsec = i64::from_ne_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+        if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+            return Err(SyscallError::EINVAL);
+        }
+        let timeout_ns = (tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(tv_nsec as u64);
+        Some(crate::time::monotonic_ns().saturating_add(timeout_ns))
+    } else {
+        None
+    };
+
+    let is_nonblock = validate_socket_fd_for_mmsg(fd)?;
+    if is_nonblock {
+        per_msg_flags |= MSG_DONTWAIT;
+    }
+    let count = (vlen as usize).min(MMSG_MAX_VLEN);
+    if count == 0 {
+        return Ok(0);
+    }
+    if msgvec.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let base_addr = msgvec as usize;
+    let stride = core::mem::size_of::<MMsgHdr>();
+    let mut datagrams: usize = 0;
+
+    for i in 0..count {
+        let elem_addr = base_addr
+            .checked_add(i.checked_mul(stride).ok_or(SyscallError::EFAULT)?)
+            .ok_or(SyscallError::EFAULT)?;
+        let hdr_ptr = elem_addr as *mut MsgHdr;
+        let len_ptr = elem_addr
+            .checked_add(core::mem::offset_of!(MMsgHdr, msg_len))
+            .ok_or(SyscallError::EFAULT)? as *mut u8;
+
+        let recv_res = if let Some(deadline) = deadline_ns {
+            if (per_msg_flags & MSG_DONTWAIT) != 0 {
+                sys_recvmsg(fd, hdr_ptr, per_msg_flags as i32)
+            } else {
+                // Bounded timed receive loop: try non-blocking first, then wait
+                // via the event-driven poll hub until `deadline`.
+                loop {
+                    match sys_recvmsg(fd, hdr_ptr, (per_msg_flags | MSG_DONTWAIT) as i32) {
+                        Ok(n) => break Ok(n),
+                        Err(SyscallError::EAGAIN) => {
+                            let now = crate::time::monotonic_ns();
+                            if now >= deadline {
+                                break Err(SyscallError::ETIMEDOUT);
+                            }
+                            let rem_ns = deadline - now;
+                            let rem_ms = rem_ns.div_ceil(1_000_000);
+                            let mut entry = [PollEntry {
+                                fd,
+                                events: crate::poll::POLLIN,
+                                revents: 0,
+                                kind: FdKind::Nval,
+                            }];
+                            match poll_wait_loop(pid, &mut entry, Some(rem_ms), false, None) {
+                                Ok(0) => {
+                                    // Poll timeout expired — re-check monotonic deadline.
+                                    if crate::time::monotonic_ns() >= deadline {
+                                        break Err(SyscallError::ETIMEDOUT);
+                                    }
+                                }
+                                Ok(_) => {
+                                    // Socket is readable/error/hup — retry recvmsg.
+                                }
+                                Err(e) => break Err(e),
+                            }
+                        }
+                        Err(e) => break Err(e),
+                    }
+                }
+            }
+        } else {
+            sys_recvmsg(fd, hdr_ptr, per_msg_flags as i32)
+        };
+
+        match recv_res {
+            Ok(recvd) => {
+                let len_u32 = recvd.min(u32::MAX as usize) as u32;
+                if crate::usercopy::copy_to_user_safe(len_ptr, &len_u32.to_ne_bytes()).is_err() {
+                    if datagrams > 0 {
+                        break;
+                    }
+                    return Err(SyscallError::EFAULT);
+                }
+                datagrams += 1;
+                if wait_for_one {
+                    per_msg_flags |= MSG_DONTWAIT;
+                }
+                if let Some(deadline) = deadline_ns {
+                    if crate::time::monotonic_ns() >= deadline {
+                        break;
+                    }
+                }
+            }
+            Err(SyscallError::ETIMEDOUT) => {
+                // Timed out: update remaining timeout to {0, 0} and return datagrams
+                // received so far (0 if none, matching Linux recvmmsg(2)).
+                break;
+            }
+            Err(err) => {
+                if datagrams > 0 {
+                    break;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    if let Some(deadline) = deadline_ns {
+        let now = crate::time::monotonic_ns();
+        let rem_ns = deadline.saturating_sub(now);
+        let tv_sec = (rem_ns / 1_000_000_000) as i64;
+        let tv_nsec = (rem_ns % 1_000_000_000) as i64;
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
+        out[8..16].copy_from_slice(&tv_nsec.to_ne_bytes());
+        let _ = crate::usercopy::copy_to_user_safe(timeout, &out);
+    }
+
+    Ok(datagrams)
 }
 
 /// Single-lock resolution of a socket descriptor for metadata syscalls

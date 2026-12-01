@@ -276,6 +276,25 @@ pub(super) fn kill_common(
     // not pin the namespace Arc on the abandoned syscall stack.
     drop(owning_ns);
 
+    kill_global_target(target_global_pid, pid, sig, mode, explicit_info)
+}
+
+/// Shared authorization and delivery for a resolved global target PID
+/// (used by `kill`/`tkill`/`tgkill`/`rt_*sigqueueinfo` and `pidfd_send_signal`).
+pub(super) fn kill_global_target(
+    target_global_pid: ProcessId,
+    log_pid: ProcessId,
+    sig: i32,
+    mode: KillTarget,
+    explicit_info: Option<crate::signal::SigInfo>,
+) -> SyscallResult {
+    use crate::signal::{
+        send_signal, send_signal_queueinfo, send_signal_tgsigqueueinfo, send_signal_thread,
+        signal_name, Signal,
+    };
+
+    let self_global_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+
     // 【安全修复 Z-9】POSIX 权限检查（防御深度）
     // send_signal 也会进行相同检查，这里提前拒绝以提供更清晰的错误
 
@@ -402,7 +421,7 @@ pub(super) fn kill_common(
     kprintln!(
         "sys_kill: sent {} to PID {} (action: {:?})",
         signal_name(signal),
-        pid,
+        log_pid,
         _action
     );
 

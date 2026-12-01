@@ -666,6 +666,16 @@ fn vfs_read_file_callback(
     VFS.read_file_for_exec_image(path, max)
 }
 
+fn vfs_read_file_at_callback(
+    dirfd: i32,
+    path: &str,
+    follow: bool,
+    empty_path: bool,
+    max: usize,
+) -> Result<kernel_core::syscall::ExecReadResult, SyscallError> {
+    VFS.read_file_for_exec_at_image(dirfd, path, follow, empty_path, max)
+}
+
 /// M0-4: self-test for the exec-read VFS leg (`read_file_for_exec`) — the new VFS
 /// code the pure kernel_core helper tests cannot reach. Explicit boot authority
 /// stages a file on the initialized root RAMFS and exercises the incremental
@@ -924,6 +934,7 @@ pub fn register_syscall_callbacks() {
     kernel_core::register_vfs_open_with_resolve_callback(vfs_open_with_resolve_callback);
     kernel_core::register_vfs_stat_callback(vfs_stat_callback);
     kernel_core::register_vfs_read_file_callback(vfs_read_file_callback); // M0-4
+    kernel_core::register_vfs_read_file_at_callback(vfs_read_file_at_callback); // Wave 3 (execveat)
     kernel_core::register_vfs_lseek_callback(vfs_lseek_callback);
     kernel_core::register_vfs_create_callback(vfs_create_callback);
     kernel_core::register_vfs_unlink_callback(vfs_unlink_callback);

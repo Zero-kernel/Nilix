@@ -114,7 +114,7 @@ use time::*;
 use unix_sock::*;
 
 pub use abi::{
-    run_linux_wire_abi_self_test, EventFdFile, SignalFdFile, TimerFdFile,
+    run_linux_wire_abi_self_test, EventFdFile, PidFdFile, SignalFdFile, TimerFdFile,
     LINUX_DIRENT64_NAME_OFFSET,
 };
 pub(crate) use abi::{SocketFile, UnixSocketFile};
@@ -137,9 +137,9 @@ pub use helpers::{
     register_vfs_durability_callbacks, register_vfs_extended_callbacks,
     register_vfs_fallocate_callback, register_vfs_flock_callback, register_vfs_lseek_callback,
     register_vfs_open_callback, register_vfs_open_with_resolve_callback,
-    register_vfs_pread_callback, register_vfs_pwrite_callback, register_vfs_read_file_callback,
-    register_vfs_readdir_callback, register_vfs_readlink_callback, register_vfs_rename_callback,
-    register_vfs_shutdown_sync_callback, register_vfs_stat_callback,
+    register_vfs_pread_callback, register_vfs_pwrite_callback, register_vfs_read_file_at_callback,
+    register_vfs_read_file_callback, register_vfs_readdir_callback, register_vfs_readlink_callback,
+    register_vfs_rename_callback, register_vfs_shutdown_sync_callback, register_vfs_stat_callback,
     register_vfs_stat_nofollow_callback, register_vfs_symlink_callback,
     register_vfs_truncate_callback, register_vfs_unlink_callback,
     run_authorized_cap_grant_audit_self_test, run_fd_publication_transaction_self_test,
@@ -154,9 +154,9 @@ pub use helpers::{
     SetFrameBindingCallback, SetFrameOwnerCallback, StagePendingTlsBasesCallback, SyscallFrame,
     VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks, VfsLseekCallback, VfsOpenCallback,
     VfsOpenProcessSnapshot, VfsOpenWithResolveCallback, VfsPreadCallback, VfsPwriteCallback,
-    VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat,
-    VfsStatCallback, VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback,
-    VfsUnlinkCallback, VfsUtimeSpec,
+    VfsReadFileAtCallback, VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback,
+    VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs, VfsStatNofollowCallback,
+    VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback, VfsUtimeSpec,
 };
 pub(crate) use helpers::{stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES};
 #[cfg(feature = "syscall_test")]
@@ -1097,6 +1097,19 @@ pub fn syscall_dispatcher(
                 fast_cache.as_ref(),
             ),
             Sc::Setpriority => sys_setpriority(arg0 as i32, arg1 as u32, arg2 as i32),
+            Sc::SchedSetparam => sys_sched_setparam(arg0 as i32, arg1 as *const i32),
+            Sc::SchedGetparam => sys_sched_getparam(arg0 as i32, arg1 as *mut i32),
+            Sc::SchedSetscheduler => {
+                sys_sched_setscheduler(arg0 as i32, arg1 as i32, arg2 as *const i32)
+            }
+            Sc::SchedGetscheduler => sys_sched_getscheduler(arg0 as i32),
+            Sc::SchedGetPriorityMax => sys_sched_get_priority_max(arg0 as i32),
+            Sc::SchedGetPriorityMin => sys_sched_get_priority_min(arg0 as i32),
+            Sc::SchedRrGetInterval => sys_sched_rr_get_interval(arg0 as i32, arg1 as *mut u8),
+            Sc::SchedSetattr => sys_sched_setattr(arg0 as i32, arg1 as *mut u8, arg2 as u32),
+            Sc::SchedGetattr => {
+                sys_sched_getattr(arg0 as i32, arg1 as *mut u8, arg2 as u32, arg3 as u32)
+            }
             Sc::Getcpu => sys_getcpu(arg0 as *mut u32, arg1 as *mut u32, arg2 as usize),
 
             // 其他
@@ -1141,6 +1154,16 @@ pub fn syscall_dispatcher(
             ),
             Sc::Sendmsg => sys_sendmsg(arg0 as i32, arg1 as *const MsgHdr, arg2 as i32),
             Sc::Recvmsg => sys_recvmsg(arg0 as i32, arg1 as *mut MsgHdr, arg2 as i32),
+            Sc::Sendmmsg => {
+                sys_sendmmsg(arg0 as i32, arg1 as *mut MMsgHdr, arg2 as u32, arg3 as u32)
+            }
+            Sc::Recvmmsg => sys_recvmmsg(
+                arg0 as i32,
+                arg1 as *mut MMsgHdr,
+                arg2 as u32,
+                arg3 as u32,
+                arg4 as *mut u8,
+            ),
             Sc::Shutdown => sys_shutdown(arg0 as i32, arg1 as i32),
             Sc::Bind => sys_bind(arg0 as i32, arg1 as *const SockAddrIn, arg2 as u32),
             Sc::Listen => sys_listen(arg0 as i32, arg1 as i32),
@@ -1298,6 +1321,19 @@ pub fn syscall_dispatcher(
             Sc::Signalfd4 => {
                 sys_signalfd4(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3 as u32)
             }
+            // Wave 3: pidfd_open, pidfd_send_signal, pidfd_getfd, execveat
+            Sc::PidfdOpen => sys_pidfd_open(arg0 as i32, arg1 as u32),
+            Sc::PidfdSendSignal => {
+                sys_pidfd_send_signal(arg0 as i32, arg1 as i32, arg2 as *const u8, arg3 as u32)
+            }
+            Sc::PidfdGetfd => sys_pidfd_getfd(arg0 as i32, arg1 as i32, arg2 as u32),
+            Sc::Execveat => sys_execveat(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as *const *const u8,
+                arg3 as *const *const u8,
+                arg4 as i32,
+            ),
             // N4.4: memfd_create, membarrier, rseq, clone3 (Linux x86_64 ABI)
             Sc::MemfdCreate => sys_memfd_create(arg0 as *const u8, arg1 as u32),
             Sc::Membarrier => sys_membarrier(arg0 as i32, arg1 as u32, arg2 as i32),
@@ -1768,6 +1804,10 @@ mod r190_11_dispatch_parity_tests {
             include_str!("time.rs"),
             include_str!("cgroups.rs"),
             include_str!("sys.rs"),
+            include_str!("event_fd.rs"),
+            include_str!("epoll.rs"),
+            include_str!("modern.rs"),
+            include_str!("unix_sock.rs"),
         ];
         let sig_priv = alloc::format!("\nfn {}(", handler);
         let sig_pub_super = alloc::format!("\npub(super) fn {}(", handler);
@@ -1907,7 +1947,7 @@ mod r190_11_dispatch_parity_tests {
         // fails here instead of silently lifting its fence (the census pins the
         // same family from the source text).
         let pinned: &[(&str, &[u64], &[u64])] =
-            &[("hook_ptrace", &[274], &[101, 310, 311, 312, 438])];
+            &[("hook_ptrace", &[274, 438], &[101, 310, 311, 312])];
         assert_eq!(
             lsm::PARTIALLY_WIRED_HOOKS.len(),
             pinned.len(),

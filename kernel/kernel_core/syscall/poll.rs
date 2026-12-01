@@ -63,6 +63,11 @@ pub(super) enum FdKind {
     SignalFd {
         signalfd_id: u64,
     },
+    /// Wave 3: A live pidfd (cap validated under the Process lock).
+    PidFd {
+        pidfd_id: u64,
+        target_tgid: ProcessId,
+    },
     /// A socket fd whose capability no longer validates → report IN|ERR|HUP.
     SocketStale,
     /// Linux DEFAULT_POLLMASK (regular files, ns fds, unknown): always ready.
@@ -87,6 +92,7 @@ impl FdKind {
             Self::EventFd { eventfd_id } => Some(WaitKey::EventFd(*eventfd_id)),
             Self::TimerFd { timerfd_id } => Some(WaitKey::TimerFd(*timerfd_id)),
             Self::SignalFd { signalfd_id } => Some(WaitKey::SignalFd(*signalfd_id)),
+            Self::PidFd { target_tgid, .. } => Some(WaitKey::PidFd(*target_tgid as u64)),
             Self::SocketStale | Self::AlwaysReady | Self::Nval | Self::Skip => None,
         }
     }
@@ -94,10 +100,10 @@ impl FdKind {
 
 /// One polled fd + its resolved readiness for the current scan tick.
 pub(super) struct PollEntry {
-    fd: i32,
-    events: i16,
-    revents: i16,
-    kind: FdKind,
+    pub(super) fd: i32,
+    pub(super) events: i16,
+    pub(super) revents: i16,
+    pub(super) kind: FdKind,
 }
 
 pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
@@ -200,6 +206,20 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
                     cap::CapObject::SignalFd(id) if id == signalfd_id => {
                         FdKind::SignalFd { signalfd_id }
                     }
+                    _ => FdKind::SocketStale,
+                },
+                Err(_) => FdKind::SocketStale,
+            },
+            crate::poll::PollArm::PidFd {
+                cap_id,
+                pidfd_id,
+                target_tgid,
+            } => match p.capability_lookup(cap_id) {
+                Ok(entry) => match entry.object {
+                    cap::CapObject::PidFd(id) if id == pidfd_id => FdKind::PidFd {
+                        pidfd_id,
+                        target_tgid,
+                    },
                     _ => FdKind::SocketStale,
                 },
                 Err(_) => FdKind::SocketStale,
@@ -323,6 +343,10 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
         FdKind::SignalFd { signalfd_id } => match crate::event_fd::get_signalfd(*signalfd_id) {
             None => POLLIN | POLLERR | POLLHUP,
             Some(sfd) => status_to_bits(&sfd.poll_readiness()),
+        },
+        FdKind::PidFd { pidfd_id, .. } => match crate::event_fd::get_pidfd(*pidfd_id) {
+            None => POLLIN | POLLERR | POLLHUP,
+            Some(pfd) => status_to_bits(&pfd.poll_readiness()),
         },
         FdKind::SocketStale => POLLIN | POLLERR | POLLHUP,
         FdKind::AlwaysReady => POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM,

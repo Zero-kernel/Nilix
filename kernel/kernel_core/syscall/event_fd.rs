@@ -320,3 +320,336 @@ pub(super) fn sys_signalfd4(
     debug_assert_eq!(cap_id, audited);
     Ok(new_fd as usize)
 }
+
+// ============================================================================
+// Wave 3: pidfd_open(434), pidfd_send_signal(424), pidfd_getfd(438)
+// ============================================================================
+
+/// Resolve and capability-verify a `PidFdInstance` from `pidfd`.
+///
+/// Linux contract: invalid FD -> `EBADF`; valid FD that is not a pidfd -> `EINVAL`.
+fn resolve_pidfd(pidfd: i32) -> Result<Arc<event_fd::PidFdInstance>, SyscallError> {
+    if pidfd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let pidfd_id = {
+        let proc = process.lock();
+        let fd_obj = proc.get_fd(pidfd).ok_or(SyscallError::EBADF)?;
+        let Some(pfd_file) = fd_obj.as_any().downcast_ref::<PidFdFile>() else {
+            return Err(SyscallError::EINVAL);
+        };
+        let entry = proc
+            .capability_lookup(pfd_file.cap_id_val())
+            .map_err(|_| SyscallError::EBADF)?;
+        match entry.object {
+            cap::CapObject::PidFd(id) if id == pfd_file.pidfd_id => id,
+            _ => return Err(SyscallError::EBADF),
+        }
+    };
+    event_fd::get_pidfd(pidfd_id).ok_or(SyscallError::EBADF)
+}
+
+/// `pidfd_open(pid, flags)` (Linux x86_64 syscall 434).
+///
+/// Opens a race-free file descriptor bound to thread-group leader `(tgid, generation)`
+/// with `O_CLOEXEC` unconditionally set (per Linux ABI).
+pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
+    if (flags & !event_fd::PIDFD_VALID_FLAGS) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if pid <= 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let nonblock = (flags & event_fd::PIDFD_NONBLOCK) != 0;
+
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let caller_process = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
+    let (owning_ns, cap_authority, credentials) = {
+        let proc = caller_process.lock();
+        (
+            crate::pid_namespace::owning_namespace(&proc.pid_ns_chain),
+            proc.capability_table_authority(),
+            proc.shared_credentials(),
+        )
+    };
+
+    let target_global_pid = match &owning_ns {
+        Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pid as ProcessId)
+            .ok_or(SyscallError::ESRCH)?,
+        None => pid as ProcessId,
+    };
+    drop(owning_ns);
+
+    let (target_tgid, target_generation) = {
+        let target_arc = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
+        let t = target_arc.lock();
+        if t.state == crate::process::ProcessState::Terminated {
+            return Err(SyscallError::ESRCH);
+        }
+        // Linux pidfd_open(2): target must be a thread-group leader.
+        if t.pid != t.tgid {
+            return Err(SyscallError::EINVAL);
+        }
+        (t.tgid, t.generation)
+    };
+
+    // RF180-37: preflight FileDescriptor, O_CLOEXEC FD slot, and capability BEFORE
+    // creating the kernel PidFdInstance.
+    let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let fd_reservation = FdPublicationReservation::try_new(caller_process.clone(), true)?;
+    let authorization = credentials.begin_authorization();
+    let capability = {
+        let proc = caller_process.lock();
+        prepare_cap_allocation_authorized(&proc, &cap_authority, authorization)?
+    };
+
+    let pfd = event_fd::create_pidfd(target_tgid, target_generation, nonblock)?;
+
+    let cap_id = capability.cap_id();
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::PidFd(pfd.id),
+        cap::CapRights::READ | cap::CapRights::WRITE,
+        cap::CapFlags::empty(),
+    );
+    let grant = capability.install(cap_entry);
+    let desc = descriptor.finalize(PidFdFile::new(cap_id, pfd.id, target_tgid));
+    let fd = match fd_reservation.install(desc) {
+        Ok(fd) => fd,
+        Err(_) => panic!("RF180-37: prepared pidfd FD publication invariant failed"),
+    };
+    let audited = grant.audit();
+    debug_assert_eq!(cap_id, audited);
+    Ok(fd as usize)
+}
+
+/// `pidfd_send_signal(pidfd, sig, info, flags)` (Linux x86_64 syscall 424).
+///
+/// Delivers `sig` (with optional `siginfo_t`) to the process referenced by
+/// `pidfd`, immune to PID recycling via generation verification, and reusing
+/// the full `kill_global_target` DAC/init/anti-spoofing/LSM path.
+pub(super) fn sys_pidfd_send_signal(
+    pidfd: i32,
+    sig: i32,
+    uinfo: *const u8,
+    flags: u32,
+) -> SyscallResult {
+    if flags != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if sig != 0 {
+        let _ = crate::signal::Signal::from_raw(sig)?;
+    }
+
+    let explicit_info = if !uinfo.is_null() {
+        let mut raw = [0u8; 128];
+        copy_from_user(&mut raw, uinfo)?;
+        Some(crate::signal::SigInfo::from_wire_bytes(sig, &raw))
+    } else {
+        None
+    };
+
+    let pfd = resolve_pidfd(pidfd)?;
+    let target_tgid = pfd.target_tgid;
+    let target_gen = pfd.target_generation;
+    drop(pfd);
+
+    // Verify generation and live state before delegating to kill_global_target.
+    {
+        let target_arc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
+        let t = target_arc.lock();
+        if t.generation != target_gen
+            || t.pid != t.tgid
+            || t.thread_group.live() == 0
+            || t.state == crate::process::ProcessState::Terminated
+        {
+            return Err(SyscallError::ESRCH);
+        }
+    }
+
+    kill_global_target(
+        target_tgid,
+        target_tgid,
+        sig,
+        KillTarget::Process,
+        explicit_info,
+    )
+}
+
+/// `pidfd_getfd(pidfd, targetfd, flags)` (Linux x86_64 syscall 438).
+///
+/// Duplicates file descriptor `targetfd` from the process identified by `pidfd`
+/// into the caller's FD table (with `O_CLOEXEC` always set). Enforces Linux
+/// `PTRACE_MODE_ATTACH_REALCREDS` DAC + mandatory `lsm::hook_ptrace(..., ATTACH)`
+/// and `lsm::hook_task_cap_modify(..., DELEGATE)`.
+pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallResult {
+    if flags != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if targetfd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+
+    let pfd = resolve_pidfd(pidfd)?;
+    let target_tgid = pfd.target_tgid;
+    let target_gen = pfd.target_generation;
+    drop(pfd);
+
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let caller_process = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
+
+    // Snapshot caller identity & authority BEFORE locking target (never hold
+    // two PCB locks simultaneously).
+    let (caller_group, caller_user_ns, caller_ruid, caller_rgid, cap_authority, credentials) = {
+        let proc = caller_process.lock();
+        let creds = proc.shared_credentials();
+        let (ruid, rgid) = {
+            let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
+            (
+                proc.user_ns.map_uid_from_ns(c.uid),
+                proc.user_ns.map_gid_from_ns(c.gid),
+            )
+        };
+        (
+            Arc::clone(&proc.thread_group),
+            proc.user_ns.clone(),
+            ruid,
+            rgid,
+            proc.capability_table_authority(),
+            creds,
+        )
+    };
+    let privileged = current_has_cap_rights(cap::CapRights::ADMIN) || crate::current_is_host_root();
+
+    let target_arc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
+
+    // Phase 1: Snapshot target state + credentials for PTRACE_MODE_ATTACH_REALCREDS + LSM.
+    let (same_group, target_ctx, dac_allowed) = {
+        let t = target_arc.lock();
+        if t.generation != target_gen
+            || t.pid != t.tgid
+            || t.thread_group.live() == 0
+            || t.state == crate::process::ProcessState::Terminated
+        {
+            return Err(SyscallError::ESRCH);
+        }
+        let same_group = Arc::ptr_eq(&t.thread_group, &caller_group);
+        let target_ctx = lsm_process_ctx_from(&t)?;
+        let dac_ok = if same_group || privileged {
+            true
+        } else {
+            let ns_ok = Arc::ptr_eq(&caller_user_ns, &t.user_ns)
+                || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &t.user_ns);
+            if !ns_ok {
+                false
+            } else {
+                let t_creds = t.shared_credentials();
+                let tc = t_creds.try_read().ok_or(SyscallError::EAGAIN)?;
+                let tu = t.user_ns.map_uid_from_ns(tc.uid);
+                let teu = t.user_ns.map_uid_from_ns(tc.euid);
+                let tsu = t.user_ns.map_uid_from_ns(tc.suid);
+                let tg = t.user_ns.map_gid_from_ns(tc.gid);
+                let teg = t.user_ns.map_gid_from_ns(tc.egid);
+                let tsg = t.user_ns.map_gid_from_ns(tc.sgid);
+                caller_ruid.is_some()
+                    && caller_rgid.is_some()
+                    && caller_ruid == tu
+                    && caller_ruid == teu
+                    && caller_ruid == tsu
+                    && caller_rgid == tg
+                    && caller_rgid == teg
+                    && caller_rgid == tsg
+            }
+        };
+        (same_group, target_ctx, dac_ok)
+    };
+
+    if !dac_allowed {
+        return Err(SyscallError::EPERM);
+    }
+
+    // Mandatory LSM mediation (R191-3 / PTRACE_MODE_ATTACH): always outside PCB locks.
+    let tracer_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+    if !same_group {
+        lsm::hook_ptrace(&tracer_ctx, &target_ctx, lsm::ptrace_op::ATTACH)
+            .map_err(lsm_error_to_syscall)?;
+    }
+
+    // Phase 2: Clone a detached FileDescriptor + optional CapEntry from target.
+    let (detached, cap_entry_opt, delegate_cid) = {
+        let t = target_arc.lock();
+        if t.generation != target_gen
+            || t.pid != t.tgid
+            || t.thread_group.live() == 0
+            || t.state == crate::process::ProcessState::Terminated
+        {
+            return Err(SyscallError::ESRCH);
+        }
+        let fd_obj = t.get_fd(targetfd).ok_or(SyscallError::EBADF)?;
+        let (cap_entry_opt, delegate_cid) = match fd_obj.cap_id() {
+            Some(cid) => {
+                let entry = t.capability_lookup(cid).map_err(cap_error_to_syscall)?;
+                (
+                    Some(cap::CapEntry::with_flags(
+                        entry.object.clone(),
+                        entry.rights,
+                        entry.flags,
+                    )),
+                    Some(cid),
+                )
+            }
+            None => (None, None),
+        };
+        let detached = fd_obj
+            .try_clone_detached_for_transfer()
+            .map_err(|_| SyscallError::ENOMEM)?;
+        (detached, cap_entry_opt, delegate_cid)
+    };
+
+    // Mandatory LSM capability delegation hook outside all PCB locks.
+    if let Some(cid) = delegate_cid {
+        if let Err(e) = lsm::hook_task_cap_modify(&tracer_ctx, cid, lsm::cap_op::DELEGATE) {
+            drop(detached);
+            return Err(lsm_error_to_syscall(e));
+        }
+    }
+
+    // Phase 3: Preflight caller's O_CLOEXEC FD slot + optional capability reservation.
+    let fd_res = match FdPublicationReservation::try_new(caller_process.clone(), true) {
+        Ok(r) => r,
+        Err(e) => {
+            drop(detached);
+            return Err(e);
+        }
+    };
+    let cap_res = if cap_entry_opt.is_some() {
+        let auth = credentials.begin_authorization();
+        let proc = caller_process.lock();
+        match prepare_cap_allocation_authorized(&proc, &cap_authority, auth) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                drop(proc);
+                drop(fd_res);
+                drop(detached);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
+    // Infallible commit point.
+    if let (Some(cap_entry), Some(cap_res)) = (cap_entry_opt, cap_res) {
+        let new_cap_id = cap_res.cap_id();
+        let grant = cap_res.install(cap_entry);
+        detached.set_cap_id(new_cap_id);
+        let _ = grant.audit();
+    }
+    let new_fd = match fd_res.install(detached) {
+        Ok(fd) => fd,
+        Err(_) => panic!("RF180-37: prepared pidfd_getfd FD publication invariant failed"),
+    };
+    Ok(new_fd as usize)
+}

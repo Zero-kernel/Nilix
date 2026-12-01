@@ -137,6 +137,9 @@ pub enum EpollTarget {
     SignalFd {
         signalfd_id: u64,
     },
+    PidFd {
+        pidfd_id: u64,
+    },
 }
 
 impl EpollTarget {
@@ -272,6 +275,10 @@ pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
                 Some(sfd) => poll_status_to_epoll_bits(&sfd.poll_readiness()),
             }
         }
+        EpollTarget::PidFd { pidfd_id } => match crate::event_fd::get_pidfd(*pidfd_id) {
+            None => EPOLLIN | EPOLLERR | EPOLLHUP,
+            Some(pfd) => poll_status_to_epoll_bits(&pfd.poll_readiness()),
+        },
     }
 }
 

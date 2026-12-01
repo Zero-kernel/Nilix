@@ -495,6 +495,12 @@ pub enum PollArm {
         cap_id: cap::CapId,
         signalfd_id: u64,
     },
+    /// Wave 3: A pidfd; resolved to `Arc<PidFdInstance>` fresh in the probe pass.
+    PidFd {
+        cap_id: cap::CapId,
+        pidfd_id: u64,
+        target_tgid: crate::process::ProcessId,
+    },
 }
 
 impl PollArm {
@@ -517,6 +523,7 @@ impl PollArm {
             Self::EventFd { eventfd_id, .. } => Some(WaitKey::EventFd(*eventfd_id)),
             Self::TimerFd { timerfd_id, .. } => Some(WaitKey::TimerFd(*timerfd_id)),
             Self::SignalFd { signalfd_id, .. } => Some(WaitKey::SignalFd(*signalfd_id)),
+            Self::PidFd { target_tgid, .. } => Some(WaitKey::PidFd(*target_tgid as u64)),
         }
     }
 
