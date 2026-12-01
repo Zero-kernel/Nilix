@@ -57,6 +57,16 @@ compile_error!("retpoline is unsupported: no verified compiler transformation an
 /// the selected profile has explicitly opted in.
 static MITIGATIONS_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Cached hardware IBPB availability published by BSP `spectre::init()`.
+static CACHED_IBPB_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Cached context-switch IBPB decision (`ibpb_supported && !(enhanced_ibrs && ibrs_enabled)`).
+///
+/// Eliminates per-switch `CPUID(7, 0)` VM-exits on every CPU (including `qemu64`)
+/// and matches Linux's `IBPB: conditional` policy on eIBRS CPUs while keeping
+/// unconditional per-switch IBPB on legacy CPUs and explicit IBPB on `execve`.
+static CACHED_SWITCH_IBPB_ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// P0-B / RF178-23 FIX: BSP-published Spectre floor used for AP admission.
 ///
 /// `init_cpu` must not apply a *stricter absolute* gate than the BSP actually
@@ -69,23 +79,27 @@ struct BspSpectreFloor {
     ibrs_supported: bool,
     ibrs_enabled: bool,
     enhanced_ibrs: bool,
+    ibpb_supported: bool,
     stibp_supported: bool,
     stibp_enabled: bool,
     ssbd_supported: bool,
     ssbd_enabled: bool,
+    ssb_no: bool,
 }
 
 static BSP_SPECTRE_FLOOR: Once<BspSpectreFloor> = Once::new();
 
-fn publish_bsp_spectre_floor(status: &MitigationStatus) {
+fn publish_bsp_spectre_floor(status: &MitigationStatus, ssb_no: bool) {
     let _ = BSP_SPECTRE_FLOOR.call_once(|| BspSpectreFloor {
         ibrs_supported: status.ibrs_supported,
         ibrs_enabled: status.ibrs_enabled,
         enhanced_ibrs: status.enhanced_ibrs,
+        ibpb_supported: status.ibpb_supported,
         stibp_supported: status.stibp_supported,
         stibp_enabled: status.stibp_enabled,
         ssbd_supported: status.ssbd_supported,
         ssbd_enabled: status.ssbd_enabled,
+        ssb_no,
     });
 }
 
@@ -94,7 +108,7 @@ fn bsp_spectre_floor() -> Option<BspSpectreFloor> {
 }
 
 /// True iff `ap` is at least as strong as the BSP floor (support + enablement).
-fn meets_bsp_spectre_floor(ap: &MitigationStatus) -> bool {
+fn meets_bsp_spectre_floor(ap: &MitigationStatus, ap_ssb_no: bool) -> bool {
     let Some(floor) = bsp_spectre_floor() else {
         // Policy is on but BSP never published a floor — fail closed (wiring bug).
         return false;
@@ -107,10 +121,16 @@ fn meets_bsp_spectre_floor(ap: &MitigationStatus) -> bool {
     if floor.enhanced_ibrs && !ap.enhanced_ibrs {
         return false;
     }
+    if floor.ibpb_supported && !ap.ibpb_supported {
+        return false;
+    }
     if floor.stibp_supported && !ap.stibp_supported {
         return false;
     }
     if floor.ssbd_supported && !ap.ssbd_supported {
+        return false;
+    }
+    if floor.ssb_no && !ap_ssb_no {
         return false;
     }
 
@@ -268,7 +288,12 @@ const ARCH_CAP_MDS_NO: u64 = 1 << 5; // Not susceptible to MDS
 
 /// Detect CPU support for Spectre/Meltdown mitigations.
 pub fn detect() -> MitigationStatus {
-    let (_, _, _, edx) = cpuid_7_0();
+    let max_leaf = cpuid_max_basic_leaf();
+    let (_, _, _, edx) = if max_leaf >= 7 {
+        cpuid_7_0()
+    } else {
+        (0, 0, 0, 0)
+    };
 
     // IBRS/IBPB support (bit 26)
     let ibrs_ibpb = (edx & (1 << 26)) != 0;
@@ -306,6 +331,57 @@ pub fn detect() -> MitigationStatus {
         swapgs_mitigated: true,
         rsb_stuffing_enabled: policy_enabled(),
     }
+}
+
+/// Pure Linux-aligned policy: enable global STIBP on boot only when STIBP is
+/// supported and persistent hardware eIBRS is NOT active.
+///
+/// Matches Linux's default conditional STIBP policy on eIBRS CPUs (avoiding
+/// global cross-SMT branch throttling when hardware eIBRS is active), while
+/// preserving global STIBP on legacy CPUs and keeping `enable_stibp()`
+/// available for explicit opt-in.
+#[inline]
+pub const fn should_enable_global_stibp(stibp_supported: bool, eibrs_active: bool) -> bool {
+    stibp_supported && !eibrs_active
+}
+
+/// Pure Linux-aligned policy: enable global SSBD on boot only when SSBD is
+/// supported, the CPU does not advertise hardware `SSB_NO` immunity, and
+/// persistent hardware eIBRS is NOT active.
+///
+/// Matches Linux's default `spec_store_bypass: prctl` policy on modern eIBRS
+/// CPUs (avoiding the 20-35% CPU-wide store-to-load forwarding penalty of
+/// global `SPEC_CTRL_SSBD`), while retaining global SSBD on legacy vulnerable
+/// CPUs and keeping `enable_ssbd()` available for explicit opt-in.
+#[inline]
+pub const fn should_enable_global_ssbd(
+    ssbd_supported: bool,
+    eibrs_active: bool,
+    ssb_no: bool,
+) -> bool {
+    ssbd_supported && !ssb_no && !eibrs_active
+}
+
+/// Pure Linux-aligned policy: issue unconditional IBPB on every address-space
+/// context switch only when IBPB is supported and persistent hardware eIBRS is
+/// NOT active (matching Linux's `IBPB: conditional` on eIBRS CPUs while
+/// preserving unconditional switch IBPB on legacy CPUs and explicit
+/// `exec_barrier()` IBPB on `execve`).
+#[inline]
+pub const fn should_issue_switch_ibpb(ibpb_supported: bool, eibrs_active: bool) -> bool {
+    ibpb_supported && !eibrs_active
+}
+
+/// Returns `true` iff the current CPU advertises `IA32_ARCH_CAPABILITIES.SSB_NO == 1`.
+fn cpu_has_ssb_no() -> bool {
+    if cpuid_max_basic_leaf() < 7 {
+        return false;
+    }
+    let (_, _, _, edx) = cpuid_7_0();
+    if (edx & (1 << 29)) == 0 {
+        return false;
+    }
+    read_arch_capabilities().is_some_and(|cap| (cap & ARCH_CAP_SSB_NO) != 0)
 }
 
 /// Observe enablement on the current CPU. Capability discovery alone reports
@@ -436,6 +512,7 @@ pub struct VulnerabilityInfo {
 /// during their initialization sequence.
 pub fn init() -> Result<MitigationStatus, SpectreError> {
     let mut status = detect();
+    let ssb_no = cpu_has_ssb_no();
 
     // Enable IBRS (Indirect Branch Restricted Speculation)
     if status.ibrs_supported {
@@ -444,8 +521,12 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
         }
     }
 
+    // Evaluate Linux-aligned eIBRS policy AFTER attempting `enable_ibrs()` so
+    // an unexpected MSR failure fails closed to legacy STIBP/SSBD/IBPB.
+    let eibrs_active = status.enhanced_ibrs && status.ibrs_enabled;
+
     // Enable STIBP (Single Thread Indirect Branch Predictors)
-    if status.stibp_supported {
+    if should_enable_global_stibp(status.stibp_supported, eibrs_active) {
         if enable_stibp().is_ok() {
             status.stibp_enabled = true;
         }
@@ -457,16 +538,24 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
     }
 
     // Enable SSBD (Speculative Store Bypass Disable)
-    if status.ssbd_supported {
+    if should_enable_global_ssbd(status.ssbd_supported, eibrs_active, ssb_no) {
         if enable_ssbd().is_ok() {
             status.ssbd_enabled = true;
         }
     }
 
+    // Publish cached IBPB/switch-IBPB flags before releasing the BSP floor so
+    // hot context-switch barriers avoid per-switch CPUID VM-exits.
+    CACHED_IBPB_SUPPORTED.store(status.ibpb_supported, Ordering::Release);
+    CACHED_SWITCH_IBPB_ENABLED.store(
+        should_issue_switch_ibpb(status.ibpb_supported, eibrs_active),
+        Ordering::Release,
+    );
+
     // P0-B VT-1 FIX: publish the *actual* BSP floor before any Ok/Err return so
     // AP admission can compare against what this boot established — including
     // soft-fail (RetpolineRequired) boots that still continue on the BSP.
-    publish_bsp_spectre_floor(&status);
+    publish_bsp_spectre_floor(&status, ssb_no);
 
     // Check if we have adequate protection
     if !status.hardened() {
@@ -514,14 +603,17 @@ pub fn init_cpu() -> bool {
         return true;
     }
     let mut status = detect();
+    let ssb_no = cpu_has_ssb_no();
 
     // Enable IBRS if supported on this CPU
     if status.ibrs_supported {
         status.ibrs_enabled = enable_ibrs().is_ok();
     }
 
-    // Enable STIBP if supported on this CPU
-    if status.stibp_supported {
+    let eibrs_active = status.enhanced_ibrs && status.ibrs_enabled;
+
+    // Enable STIBP per the same Linux-aligned policy used on the BSP
+    if should_enable_global_stibp(status.stibp_supported, eibrs_active) {
         status.stibp_enabled = enable_stibp().is_ok();
     }
 
@@ -530,8 +622,8 @@ pub fn init_cpu() -> bool {
         let _ = issue_ibpb();
     }
 
-    // Enable SSBD if supported on this CPU
-    if status.ssbd_supported {
+    // Enable SSBD per the same Linux-aligned policy used on the BSP
+    if should_enable_global_ssbd(status.ssbd_supported, eibrs_active, ssb_no) {
         status.ssbd_enabled = enable_ssbd().is_ok();
     }
 
@@ -539,7 +631,7 @@ pub fn init_cpu() -> bool {
     // not a second absolute RetpolineRequired gate that the BSP itself soft-
     // failed past. Homogeneous soft-fail (qemu64, no IBRS, no retpoline codegen)
     // admits; a weaker heterogeneous AP is still rejected fail-closed.
-    meets_bsp_spectre_floor(&status)
+    meets_bsp_spectre_floor(&status, ssb_no)
 }
 
 /// Enable IBRS by setting IA32_SPEC_CTRL.IBRS.
@@ -617,14 +709,23 @@ pub fn enable_ssbd() -> Result<(), SpectreError> {
     Ok(())
 }
 
+/// Fast cached IBPB support check (zero CPUID after `spectre::init()`).
+#[inline]
+fn ibpb_supported_fast() -> bool {
+    if BSP_SPECTRE_FLOOR.get().is_some() {
+        CACHED_IBPB_SUPPORTED.load(Ordering::Acquire)
+    } else {
+        detect().ibpb_supported
+    }
+}
+
 /// Issue an Indirect Branch Predictor Barrier.
 ///
 /// Clears all indirect branch predictors, preventing cross-context
 /// speculation attacks. Should be called on context switches to
 /// untrusted code.
 pub fn issue_ibpb() -> Result<(), SpectreError> {
-    let status = detect();
-    if !status.ibpb_supported {
+    if !ibpb_supported_fast() {
         return Err(SpectreError::Unsupported("IBPB not supported"));
     }
 
@@ -752,19 +853,18 @@ pub(crate) unsafe fn fill_rsb_if_needed() {
 /// R178-27 FIX: Issue IBPB on context switch between address spaces.
 ///
 /// Called by the scheduler before switching to a different trust domain (process).
-/// Flushes indirect branch predictor state to prevent Spectre-v2 cross-process
-/// attacks. Only issues IBPB if the CPU supports it; silently no-ops otherwise.
-///
-/// # Safety
-///
-/// Safe to call from any context. Uses non-blocking MSR write. Scheduler ensures
-/// this is only called when switching between different address spaces (same-process
-/// threads skip the barrier).
+/// Uses the boot-cached `CACHED_SWITCH_IBPB_ENABLED` flag (zero per-switch
+/// `CPUID`/`RDMSR`), matching Linux's `IBPB: conditional` on eIBRS CPUs while
+/// issuing `IA32_PRED_CMD.IBPB` on legacy CPUs where hardware eIBRS is inactive.
 #[inline]
 pub fn issue_ibpb_on_switch() {
-    let status = detect();
-    if status.ibpb_supported {
-        let _ = issue_ibpb();
+    if !CACHED_SWITCH_IBPB_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(target_os = "none")]
+    unsafe {
+        let mut msr = Msr::new(IA32_PRED_CMD);
+        msr.write(PRED_CMD_IBPB);
     }
 }
 
@@ -779,6 +879,21 @@ pub fn context_switch_barrier(address_space_changed: bool) {
     }
     // SAFETY: scheduler callers invoke this before changing RSP, and exec calls
     // it on the current task's valid kernel stack after address-space commit.
+    unsafe { rsb_fill_on_context_switch() };
+}
+
+/// RF178-38 FIX: Execve trust-domain replacement barrier.
+///
+/// Always issues IBPB when hardware supports it (zero per-call `CPUID` via the
+/// boot-cached flag) plus RSB stuffing, even on eIBRS CPUs where routine
+/// scheduler context switches elide unconditional IBPB.
+pub fn exec_barrier() {
+    if !policy_enabled() {
+        return;
+    }
+    try_ibpb();
+    // SAFETY: invoked on the current task's valid kernel stack after exec
+    // address-space commit.
     unsafe { rsb_fill_on_context_switch() };
 }
 
@@ -909,5 +1024,24 @@ mod status_tests {
             ARCH_CAP_BIT,
             Some(ARCH_CAP_RDCL_NO)
         ));
+    }
+
+    #[test]
+    fn linux_aligned_spectre_policy_matches_eibrs_and_legacy_modes() {
+        // Active eIBRS: skip global STIBP, global SSBD, and unconditional switch IBPB
+        assert!(!should_enable_global_stibp(true, true));
+        assert!(!should_enable_global_ssbd(true, true, false));
+        assert!(!should_enable_global_ssbd(true, true, true));
+        assert!(!should_issue_switch_ibpb(true, true));
+
+        // Legacy CPU (eIBRS inactive) or failed eIBRS enablement: fail-closed
+        // to full STIBP + SSBD (unless SSB_NO) + switch IBPB when supported.
+        assert!(should_enable_global_stibp(true, false));
+        assert!(!should_enable_global_stibp(false, false));
+        assert!(should_enable_global_ssbd(true, false, false));
+        assert!(!should_enable_global_ssbd(true, false, true)); // hardware SSB_NO
+        assert!(!should_enable_global_ssbd(false, false, false));
+        assert!(should_issue_switch_ibpb(true, false));
+        assert!(!should_issue_switch_ibpb(false, false));
     }
 }

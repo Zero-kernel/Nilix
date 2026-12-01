@@ -1572,7 +1572,7 @@ pub(super) fn exec_from_bytes(
     // RF178-38 FIX: exec replaces the current task's trust domain without a
     // scheduler context switch, so explicitly flush predictor and RSB state
     // after the new image is committed and the old address space is gone.
-    security::spectre::context_switch_barrier(true);
+    security::spectre::exec_barrier();
 
     Ok(0)
 }

@@ -1257,6 +1257,7 @@ pub fn syscall_dispatcher(
 /// exit hook, the return safe point, signal delivery and rescheduling.
 /// `dispatched` is false for a call skipped for a handed-over exec: its enter
 /// hook did not run, and the exec audits itself (as `execve`).
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn finish_syscall(
     syscall_num: u64,
@@ -1288,6 +1289,7 @@ fn finish_syscall(
 }
 
 /// Audit record and LSM exit hook for a dispatched call.
+#[inline]
 fn audit_syscall_exit(
     syscall_num: u64,
     args: &[u64; 6],
@@ -1302,21 +1304,30 @@ fn audit_syscall_exit(
         Ok(_) => (AuditOutcome::Success, 0),
         Err(e) => (AuditOutcome::Error, e.as_i64() as i32),
     };
-    let zero_arg = matches!(
+    if audit::should_audit_syscall(
         syscall_num,
-        24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186
-    );
-    let _ = audit::emit_syscall_fast(
-        syscall_num,
-        args,
-        zero_arg,
-        outcome,
+        args[0],
+        args[1],
+        lsm_ctx.pid as u64,
+        lsm_ctx.tgid as u64,
         errno,
-        lsm_ctx.pid as u32,
-        lsm_ctx.euid,
-        lsm_ctx.egid,
-        timestamp,
-    );
+    ) {
+        let zero_arg = matches!(
+            syscall_num,
+            24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186
+        );
+        let _ = audit::emit_syscall_fast(
+            syscall_num,
+            args,
+            zero_arg,
+            outcome,
+            errno,
+            lsm_ctx.pid as u32,
+            lsm_ctx.euid,
+            lsm_ctx.egid,
+            timestamp,
+        );
+    }
 
     // LSM hook: notify security policy of syscall exit
     if !lsm::is_permissive_noop() {

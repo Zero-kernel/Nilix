@@ -62,7 +62,7 @@ extern crate drivers;
 extern crate klog;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts;
 
@@ -2307,13 +2307,125 @@ fn ensure_hmac_key_authorized() -> Result<(), AuditError> {
 // Global Audit Log
 // ============================================================================
 
+/// Syscall-exit audit filtering mode.
+///
+/// Matches Linux `auditsc`/CIS/STIG best practices:
+/// - `SecurityRelevant` (default): audits every security-relevant syscall
+///   (exec/process creation, credentials/capabilities/sandbox/audit control,
+///   mutating `prctl`, DAC ownership/mode changes, mount/namespace/system admin,
+///   cross-subject signals) AND every `EPERM`/`EACCES` denial on ANY syscall,
+///   while omitting routine read-only/data-plane traffic (`getpid`, `read`,
+///   `clock_gettime`, etc.) that would otherwise flood and evict forensic
+///   records from the bounded 256-entry `AuditRing`.
+/// - `All`: records every dispatched syscall (one-way sticky once `audit::init`
+///   has completed, honoring `R35-AUDIT-1` no-downgrade semantics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SyscallAuditMode {
+    SecurityRelevant = 0,
+    All = 1,
+}
+
 /// Global audit state
 static AUDIT_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static AUDIT_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Coalesced `AUDIT_ENABLED && AUDIT_INITIALIZED` fast-path latch so syscall exit
 /// checks audit readiness in a single Acquire load.
 static AUDIT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SYSCALL_AUDIT_MODE: AtomicU8 = AtomicU8::new(SyscallAuditMode::SecurityRelevant as u8);
 static AUDIT_TOTAL_EMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// Return the active syscall-exit audit filtering mode.
+#[inline]
+pub fn syscall_audit_mode() -> SyscallAuditMode {
+    if SYSCALL_AUDIT_MODE.load(Ordering::Acquire) == SyscallAuditMode::All as u8 {
+        SyscallAuditMode::All
+    } else {
+        SyscallAuditMode::SecurityRelevant
+    }
+}
+
+/// Configure syscall-exit audit filtering mode.
+///
+/// Upgrading `SecurityRelevant -> All` is always permitted; downgrading
+/// `All -> SecurityRelevant` after `audit::init()` is rejected with
+/// `AuditError::AccessDenied` (matching `R35-AUDIT-1` no-downgrade semantics).
+pub fn set_syscall_audit_mode(mode: SyscallAuditMode) -> Result<(), AuditError> {
+    match mode {
+        SyscallAuditMode::All => {
+            SYSCALL_AUDIT_MODE.store(SyscallAuditMode::All as u8, Ordering::Release);
+            Ok(())
+        }
+        SyscallAuditMode::SecurityRelevant => {
+            if AUDIT_INITIALIZED.load(Ordering::Acquire) {
+                match SYSCALL_AUDIT_MODE.compare_exchange(
+                    SyscallAuditMode::SecurityRelevant as u8,
+                    SyscallAuditMode::SecurityRelevant as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(AuditError::AccessDenied),
+                }
+            } else {
+                SYSCALL_AUDIT_MODE
+                    .store(SyscallAuditMode::SecurityRelevant as u8, Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Pure Linux/CIS-aligned predicate identifying security-relevant syscalls.
+///
+/// Always returns `true` for any `EPERM` (`-1`) or `EACCES` (`-13`) denial,
+/// all privilege/credential/sandbox/DAC/mount/namespace/admin/exec/process-creation
+/// syscalls, mutating `prctl` operations, and cross-subject signal delivery.
+#[inline]
+pub const fn is_security_relevant_syscall(
+    syscall_nr: u64,
+    arg0: u64,
+    arg1: u64,
+    pid: u64,
+    tgid: u64,
+    errno: i32,
+) -> bool {
+    // Any permission or access denial on ANY syscall is always security-relevant.
+    if errno == -1 || errno == -13 {
+        return true;
+    }
+    match syscall_nr {
+        // Process creation, image execution, tracing
+        56 | 57 | 58 | 59 | 101 | 322 | 435 | 517 => true,
+        // Credentials, capabilities, sandboxing, audit export
+        105 | 106 | 113 | 114 | 116 | 117 | 119 | 122 | 123 | 126 | 317 | 508 | 516 | 518 => true,
+        // Mutating prctl (read-only PR_GET_* queries do not alter security state)
+        157 => !matches!(arg0, 2 | 3 | 7 | 16 | 21 | 23 | 30 | 37 | 39),
+        // DAC mode/ownership mutations, mounts, namespaces, kernel/system administration
+        90 | 91 | 92 | 93 | 94 | 155 | 161 | 165 | 166 | 169 | 170 | 171 | 175 | 176 | 260
+        | 268 | 272 | 308 | 313 | 321 | 433 => true,
+        // Cross-process / group / broadcast signals (exclude benign self-signal)
+        62 => arg0 != tgid,
+        200 => arg0 != pid,
+        234 => arg0 != tgid || arg1 != pid,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff a dispatched syscall exit should emit an `AuditKind::Syscall`
+/// record under the active [`SyscallAuditMode`].
+#[inline]
+pub fn should_audit_syscall(
+    syscall_nr: u64,
+    arg0: u64,
+    arg1: u64,
+    pid: u64,
+    tgid: u64,
+    errno: i32,
+) -> bool {
+    syscall_audit_mode() == SyscallAuditMode::All
+        || is_security_relevant_syscall(syscall_nr, arg0, arg1, pid, tgid, errno)
+}
 
 /// R148-I8 FIX: Registered timestamp callback for auto-filling audit event
 /// timestamps when callers pass 0.  Set via `register_timestamp_callback()` once
@@ -5084,5 +5196,35 @@ mod tests {
             assert_eq!(count, EVENTS_PER_PRODUCER as u64);
         }
         assert!(verify_chain_hmac(&all_events, &key));
+    }
+
+    #[test]
+    fn test_security_relevant_syscall_filter_policy() {
+        // Routine read-only / data-plane syscalls on success are filtered out
+        // so they cannot flood/evict forensic records from the 256-entry ring.
+        assert!(!is_security_relevant_syscall(39, 0, 0, 10, 10, 0)); // getpid
+        assert!(!is_security_relevant_syscall(0, 3, 0, 10, 10, 0)); // read
+        assert!(!is_security_relevant_syscall(1, 3, 0, 10, 10, 0)); // write
+        assert!(!is_security_relevant_syscall(228, 1, 0, 10, 10, 0)); // clock_gettime
+        assert!(!is_security_relevant_syscall(157, 16, 0, 10, 10, 0)); // prctl(PR_GET_NAME)
+        assert!(!is_security_relevant_syscall(62, 10, 10, 10, 10, 0)); // self kill
+        assert!(!is_security_relevant_syscall(234, 10, 10, 10, 10, 0)); // self tgkill
+
+        // ANY syscall failing with EPERM (-1) or EACCES (-13) is ALWAYS audited.
+        assert!(is_security_relevant_syscall(0, 3, 0, 10, 10, -1));
+        assert!(is_security_relevant_syscall(2, 0, 0, 10, 10, -13));
+
+        // Security-relevant operations are ALWAYS audited on success or failure.
+        assert!(is_security_relevant_syscall(59, 0, 0, 10, 10, 0)); // execve
+        assert!(is_security_relevant_syscall(105, 0, 0, 10, 10, 0)); // setuid
+        assert!(is_security_relevant_syscall(317, 0, 0, 10, 10, 0)); // seccomp
+        assert!(is_security_relevant_syscall(157, 15, 0, 10, 10, 0)); // prctl(PR_SET_NAME)
+        assert!(is_security_relevant_syscall(157, 38, 1, 10, 10, 0)); // prctl(PR_SET_NO_NEW_PRIVS)
+        assert!(is_security_relevant_syscall(90, 0, 0, 10, 10, 0)); // chmod
+        assert!(is_security_relevant_syscall(165, 0, 0, 10, 10, 0)); // mount
+        assert!(is_security_relevant_syscall(272, 0, 0, 10, 10, 0)); // unshare
+        assert!(is_security_relevant_syscall(62, 11, 9, 10, 10, 0)); // cross-process kill
+        assert!(is_security_relevant_syscall(62, 0, 9, 10, 10, 0)); // process-group kill
+        assert!(is_security_relevant_syscall(234, 10, 12, 10, 10, 0)); // sibling tgkill
     }
 }
