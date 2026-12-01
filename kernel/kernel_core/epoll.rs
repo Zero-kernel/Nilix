@@ -501,10 +501,57 @@ impl EpollInstance {
             wait_key: WaitKey,
             target: EpollTarget,
             events: u32,
+            data: u64,
             oneshot_disabled: bool,
             et_armed: bool,
             et_delivered_epoch: u64,
             last_ready_bits: u32,
+        }
+
+        #[derive(Clone, Copy)]
+        struct ProbeResult {
+            idx: usize,
+            watch_id: u64,
+            pre_epoch: u64,
+            masked: u32,
+        }
+
+        #[derive(Clone, Copy)]
+        struct RollbackEntry {
+            watch_id: u64,
+            mod_gen: u64,
+            prev_oneshot_disabled: bool,
+            prev_et_armed: bool,
+            prev_et_epoch: u64,
+            prev_last_ready: u32,
+        }
+
+        const EPOLL_STACK_WATCHES: usize = 16;
+
+        enum SnapBuf {
+            Stack {
+                items: [Option<SnapItem>; EPOLL_STACK_WATCHES],
+                len: usize,
+            },
+            Heap(AdmittedVec<SnapItem>),
+        }
+
+        impl SnapBuf {
+            #[inline]
+            fn len(&self) -> usize {
+                match self {
+                    Self::Stack { len, .. } => *len,
+                    Self::Heap(v) => v.len(),
+                }
+            }
+
+            #[inline]
+            fn get(&self, idx: usize) -> &SnapItem {
+                match self {
+                    Self::Stack { items, .. } => items[idx].as_ref().expect("valid stack snap"),
+                    Self::Heap(v) => &v.as_slice()[idx],
+                }
+            }
         }
 
         let (snaps, start_cursor) = {
@@ -516,45 +563,96 @@ impl EpollInstance {
             if n == 0 {
                 return Ok(0);
             }
-            let mut snaps = AdmittedVec::<SnapItem>::new(HeapClass::BlockingIo);
-            snaps
-                .try_reserve_exact(n)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            for w in inner.watches.as_slice() {
-                snaps
-                    .try_push(SnapItem {
+            let cursor = inner.rr_cursor % n;
+            let snaps = if n <= EPOLL_STACK_WATCHES {
+                let mut items: [Option<SnapItem>; EPOLL_STACK_WATCHES] =
+                    [const { None }; EPOLL_STACK_WATCHES];
+                for (i, w) in inner.watches.as_slice().iter().enumerate() {
+                    items[i] = Some(SnapItem {
                         watch_id: w.watch_id,
                         wait_key: w.wait_key,
                         target: w.target.clone(),
                         events: w.events,
+                        data: w.data,
                         oneshot_disabled: w.oneshot_disabled,
                         et_armed: w.et_armed,
                         et_delivered_epoch: w.et_delivered_epoch,
                         last_ready_bits: w.last_ready_bits,
-                    })
+                    });
+                }
+                SnapBuf::Stack { items, len: n }
+            } else {
+                let mut snaps = AdmittedVec::<SnapItem>::new(HeapClass::BlockingIo);
+                snaps
+                    .try_reserve_exact(n)
                     .map_err(|_| SyscallError::ENOMEM)?;
-            }
-            let cursor = inner.rr_cursor % n;
+                for w in inner.watches.as_slice() {
+                    snaps
+                        .try_push(SnapItem {
+                            watch_id: w.watch_id,
+                            wait_key: w.wait_key,
+                            target: w.target.clone(),
+                            events: w.events,
+                            data: w.data,
+                            oneshot_disabled: w.oneshot_disabled,
+                            et_armed: w.et_armed,
+                            et_delivered_epoch: w.et_delivered_epoch,
+                            last_ready_bits: w.last_ready_bits,
+                        })
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                SnapBuf::Heap(snaps)
+            };
             (snaps, cursor)
         };
 
         // Lock-free probe pass starting at round-robin cursor.
-        struct ProbeResult {
-            idx: usize,
-            watch_id: u64,
-            pre_epoch: u64,
-            masked: u32,
-        }
-
         let total = snaps.len();
-        let mut probed = AdmittedVec::<ProbeResult>::new(HeapClass::BlockingIo);
-        probed
-            .try_reserve_exact(total)
-            .map_err(|_| SyscallError::ENOMEM)?;
+
+        // Single-watch level-triggered fast path: no `EPOLLET` edge state, no
+        // `EPOLLONESHOT` disarm/rollback, and `rr_cursor` is trivially 0 for a
+        // single watch. Skip the second `self.inner.lock()` completely.
+        if total == 1 {
+            let s = snaps.get(0);
+            if !s.oneshot_disabled
+                && (s.events & (EPOLLET | EPOLLONESHOT)) == 0
+                && s.last_ready_bits == 0
+            {
+                let computed = probe_epoll_target(&s.target, EPOLL_MAX_DEPTH);
+                let masked = mask_epoll_events(s.events, computed);
+                let data = s.data;
+                drop(snaps);
+                if masked == 0 {
+                    return Ok(0);
+                }
+                out[0] = ReadyEpollEvent {
+                    events: masked,
+                    data,
+                };
+                commit_fn(&out[..1])?;
+                return Ok(1);
+            }
+        }
+        let zero_probe = ProbeResult {
+            idx: 0,
+            watch_id: 0,
+            pre_epoch: 0,
+            masked: 0,
+        };
+        let mut stack_probed = [zero_probe; EPOLL_STACK_WATCHES];
+        let mut stack_probed_len = 0usize;
+        let mut heap_probed: Option<AdmittedVec<ProbeResult>> = if total > EPOLL_STACK_WATCHES {
+            let mut v = AdmittedVec::<ProbeResult>::new(HeapClass::BlockingIo);
+            v.try_reserve_exact(total)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            Some(v)
+        } else {
+            None
+        };
 
         for step in 0..total {
             let idx = (start_cursor + step) % total;
-            let s = &snaps.as_slice()[idx];
+            let s = snaps.get(idx);
             if s.oneshot_disabled {
                 continue;
             }
@@ -568,12 +666,18 @@ impl EpollInstance {
 
             if masked == 0 {
                 if s.last_ready_bits != 0 {
-                    let _ = probed.try_push(ProbeResult {
+                    let res = ProbeResult {
                         idx,
                         watch_id: s.watch_id,
                         pre_epoch,
                         masked: 0,
-                    });
+                    };
+                    if let Some(ref mut v) = heap_probed {
+                        let _ = v.try_push(res);
+                    } else {
+                        stack_probed[stack_probed_len] = res;
+                        stack_probed_len += 1;
+                    }
                 }
                 continue;
             }
@@ -588,37 +692,52 @@ impl EpollInstance {
                 }
             }
 
-            let _ = probed.try_push(ProbeResult {
+            let res = ProbeResult {
                 idx,
                 watch_id: s.watch_id,
                 pre_epoch,
                 masked,
-            });
+            };
+            if let Some(ref mut v) = heap_probed {
+                let _ = v.try_push(res);
+            } else {
+                stack_probed[stack_probed_len] = res;
+                stack_probed_len += 1;
+            }
         }
 
         // Drop cloned probe handles BEFORE acquiring inner lock or running usercopy.
         drop(snaps);
 
-        if probed.is_empty() {
+        let probed_slice: &[ProbeResult] = match heap_probed.as_ref() {
+            Some(v) => v.as_slice(),
+            None => &stack_probed[..stack_probed_len],
+        };
+
+        if probed_slice.is_empty() {
             return Ok(0);
         }
 
         // Phase 2: Atomically claim ready events under ONE short inner lock so
         // concurrent `epoll_wait` threads can never double-deliver `EPOLLONESHOT`
         // or the same `EPOLLET` edge. Save prior state for rollback on `EFAULT`.
-        struct RollbackEntry {
-            watch_id: u64,
-            mod_gen: u64,
-            prev_oneshot_disabled: bool,
-            prev_et_armed: bool,
-            prev_et_epoch: u64,
-            prev_last_ready: u32,
-        }
-
-        let mut rollbacks = AdmittedVec::<RollbackEntry>::new(HeapClass::BlockingIo);
-        rollbacks
-            .try_reserve_exact(cap)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        let zero_rb = RollbackEntry {
+            watch_id: 0,
+            mod_gen: 0,
+            prev_oneshot_disabled: false,
+            prev_et_armed: false,
+            prev_et_epoch: 0,
+            prev_last_ready: 0,
+        };
+        let mut stack_rb = [zero_rb; EPOLL_STACK_WATCHES];
+        let mut stack_rb_len = 0usize;
+        let mut heap_rb: Option<AdmittedVec<RollbackEntry>> = if cap > EPOLL_STACK_WATCHES {
+            let mut v = AdmittedVec::<RollbackEntry>::new(HeapClass::BlockingIo);
+            v.try_reserve_exact(cap).map_err(|_| SyscallError::ENOMEM)?;
+            Some(v)
+        } else {
+            None
+        };
 
         let mut delivered_count = 0usize;
         let mut next_cursor = start_cursor;
@@ -628,7 +747,7 @@ impl EpollInstance {
             if inner.closed {
                 return Err(SyscallError::EBADF);
             }
-            for p in probed.as_slice() {
+            for p in probed_slice {
                 let Some(w) = inner
                     .watches
                     .as_mut_slice()
@@ -668,14 +787,20 @@ impl EpollInstance {
                     }
                 }
 
-                let _ = rollbacks.try_push(RollbackEntry {
+                let rb = RollbackEntry {
                     watch_id: w.watch_id,
                     mod_gen: w.mod_gen,
                     prev_oneshot_disabled: w.oneshot_disabled,
                     prev_et_armed: w.et_armed,
                     prev_et_epoch: w.et_delivered_epoch,
                     prev_last_ready: w.last_ready_bits,
-                });
+                };
+                if let Some(ref mut v) = heap_rb {
+                    let _ = v.try_push(rb);
+                } else {
+                    stack_rb[stack_rb_len] = rb;
+                    stack_rb_len += 1;
+                }
 
                 if (w.events & EPOLLONESHOT) != 0 {
                     w.oneshot_disabled = true;
@@ -707,11 +832,15 @@ impl EpollInstance {
         // On error (e.g., EFAULT), roll back claimed ET/ONESHOT state unless
         // a concurrent `EPOLL_CTL_MOD` already re-armed the watch.
         if let Err(err) = commit_fn(&out[..delivered_count]) {
+            let rb_slice: &[RollbackEntry] = match heap_rb.as_ref() {
+                Some(v) => v.as_slice(),
+                None => &stack_rb[..stack_rb_len],
+            };
             let mut restored_any = false;
             {
                 let mut inner = self.inner.lock();
                 if !inner.closed {
-                    for rb in rollbacks.as_slice() {
+                    for rb in rb_slice {
                         if let Some(w) = inner
                             .watches
                             .as_mut_slice()

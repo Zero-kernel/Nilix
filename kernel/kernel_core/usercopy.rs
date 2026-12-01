@@ -1382,6 +1382,65 @@ pub const MAX_CSTRING_LEN: usize = 4096;
 /// - Unmapped user memory (returns EFAULT instead of kernel panic)
 /// - TOCTOU attacks where memory is unmapped during copy
 /// - Overly long strings (bounded by MAX_CSTRING_LEN)
+/// Fast stack-buffered copy of a short NUL-terminated C string from userspace.
+///
+/// Copies bytes into `dst` with the exact same chunked SMAP/fault-guard safety
+/// as [`copy_user_cstring`], without allocating on the heap:
+/// - `Ok(Some(len))`: NUL terminator found within `dst.len()` bytes; `&dst[..len]`
+///   contains the string without the NUL terminator.
+/// - `Ok(None)`: string is longer than `dst.len()`; caller should fall back to
+///   [`copy_user_cstring`].
+/// - `Err(())`: invalid user pointer or page fault.
+pub fn copy_user_cstring_into(src: *const u8, dst: &mut [u8]) -> Result<Option<usize>, ()> {
+    if src.is_null() {
+        return Err(());
+    }
+    let start_addr = src as usize;
+    if start_addr < MMAP_MIN_ADDR || start_addr >= USER_SPACE_TOP {
+        return Err(());
+    }
+    let max_scan = dst.len().min(MAX_CSTRING_LEN);
+    let mut offset = 0usize;
+    while offset < max_scan {
+        let chunk_end = (offset + USERCOPY_STR_CHUNK_SIZE).min(max_scan);
+        let chunk_start = match start_addr.checked_add(offset) {
+            Some(addr) if addr < USER_SPACE_TOP => addr,
+            _ => return Err(()),
+        };
+        let chunk_len = chunk_end - offset;
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, chunk_start, chunk_len, false);
+        for i in offset..chunk_end {
+            let byte_addr = match start_addr.checked_add(i) {
+                Some(addr) if addr < USER_SPACE_TOP => addr,
+                _ => return Err(()),
+            };
+            let mut byte = 0u8;
+            unsafe { copy_byte_from_user(&mut byte as *mut u8, byte_addr as *const u8) }?;
+            if byte == 0 {
+                return Ok(Some(i));
+            }
+            dst[i] = byte;
+        }
+        offset = chunk_end;
+    }
+    // Check if the NUL terminator sits immediately at `max_scan` (string length == dst.len()).
+    if max_scan < MAX_CSTRING_LEN {
+        let nul_addr = match start_addr.checked_add(max_scan) {
+            Some(addr) if addr < USER_SPACE_TOP => addr,
+            _ => return Err(()),
+        };
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, nul_addr, 1, false);
+        let mut byte = 0u8;
+        unsafe { copy_byte_from_user(&mut byte as *mut u8, nul_addr as *const u8) }?;
+        if byte == 0 {
+            return Ok(Some(max_scan));
+        }
+    }
+    Ok(None)
+}
+
 pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
     use alloc::vec::Vec;
 

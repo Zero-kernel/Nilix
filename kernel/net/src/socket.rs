@@ -72,10 +72,10 @@ use crate::tcp::{
     CongestionAction, PendingHandshakeCommit, SackBlock, TcpConnKey, TcpControlBlock, TcpHeader,
     TcpOptionKind, TcpOptions, TcpSegment, TcpState, TCP_DEFAULT_WINDOW, TCP_ETHERNET_MSS,
     TCP_FIN_TIMEOUT_MS, TCP_FIN_WAIT_2_TIMEOUT_MS, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH,
-    TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MAX_ACCEPT_BACKLOG, TCP_MAX_ACTIVE_CONNECTIONS,
-    TCP_MAX_FIN_RETRIES, TCP_MAX_RECV_BUFFER_BYTES, TCP_MAX_RETRIES, TCP_MAX_RTO_MS,
-    TCP_MAX_SEND_BUFFER_BYTES, TCP_MAX_SEND_SIZE, TCP_MAX_SYN_BACKLOG, TCP_MAX_WINDOW_SCALE,
-    TCP_PROTO, TCP_SYN_TIMEOUT_MS, TCP_TIME_WAIT_MS,
+    TCP_FLAG_RST, TCP_FLAG_SYN, TCP_LOOPBACK_MSS, TCP_MAX_ACCEPT_BACKLOG,
+    TCP_MAX_ACTIVE_CONNECTIONS, TCP_MAX_FIN_RETRIES, TCP_MAX_RECV_BUFFER_BYTES, TCP_MAX_RETRIES,
+    TCP_MAX_RTO_MS, TCP_MAX_SEND_BUFFER_BYTES, TCP_MAX_SEND_SIZE, TCP_MAX_SYN_BACKLOG,
+    TCP_MAX_WINDOW_SCALE, TCP_PROTO, TCP_SYN_TIMEOUT_MS, TCP_TIME_WAIT_MS,
 };
 use crate::udp::{
     build_udp_datagram, UdpError, EPHEMERAL_PORT_END, EPHEMERAL_PORT_START, UDP_PROTO,
@@ -2434,9 +2434,27 @@ impl SocketState {
     }
 
     /// Wake TCP state waiters (called when state transitions occur).
+    /// Wake TCP state waiters (called on connect/close/ACK send-window progress).
     pub fn wake_tcp_waiters(&self) {
         if let Some(waiters) = self.tcp_waiters() {
             waiters.wake_all();
+        }
+    }
+
+    /// Wait for TCP send window / send buffer space to open on a blocking send.
+    ///
+    /// Returns `Ok(())` when writable or closed/error (caller re-checks via `tcp_send`),
+    /// `Err(WouldBlock)` on timeout/nonblock, or `Err(Interrupted)` on pending signal.
+    pub fn wait_tcp_writable(&self, timeout_ns: Option<u64>) -> Result<(), SocketError> {
+        let Some(waiters) = self.tcp_waiters() else {
+            return Err(SocketError::InvalidState);
+        };
+        match waiters.wait_with_timeout(timeout_ns) {
+            WaitOutcome::Woken => Ok(()),
+            WaitOutcome::TimedOut => Err(SocketError::WouldBlock),
+            WaitOutcome::Interrupted => Err(SocketError::Interrupted),
+            WaitOutcome::Closed => Err(SocketError::Closed),
+            WaitOutcome::NoProcess => Err(SocketError::WouldBlock),
         }
     }
 
@@ -7504,6 +7522,19 @@ impl SocketTable {
         // This prevents bursting with a stale (potentially large) cwnd after idle periods
         crate::tcp::validate_cwnd_after_idle(&mut tcp_state.control, now_ms);
 
+        // Loopback (`127.0.0.0/8`) uses a larger 16 KiB MSS (matching Linux's
+        // large `lo` MTU) so 4-16 KiB local stream writes transmit as a single
+        // segment with a commensurately sized initial congestion window, while
+        // external interfaces strictly preserve `TCP_ETHERNET_MSS` (1460 B).
+        let is_loopback = local_ip.is_loopback() && remote_ip.is_loopback();
+        if is_loopback && tcp_state.control.snd_mss < TCP_LOOPBACK_MSS {
+            tcp_state.control.snd_mss = TCP_LOOPBACK_MSS;
+            let lb_iw = initial_cwnd(TCP_LOOPBACK_MSS);
+            if tcp_state.control.cwnd < lb_iw {
+                tcp_state.control.cwnd = lb_iw;
+            }
+        }
+
         // N4.6 FIX: POSIX SOCK_STREAM partial-write semantics.
         // Respect peer-advertised send window, cwnd, and per-socket send buffer
         // cap (R115-3): admit up to min(window_avail, buf_avail) bytes and return
@@ -7537,7 +7568,11 @@ impl SocketTable {
         let advertised_wnd = Self::current_adv_window(&tcp_state.control);
 
         // TCP segmentation: split payload into MSS-sized chunks
-        let mss = TCP_ETHERNET_MSS as usize;
+        let mss = if is_loopback {
+            TCP_LOOPBACK_MSS as usize
+        } else {
+            TCP_ETHERNET_MSS as usize
+        };
         // R163-10 FIX: Start with Vec::new() instead of Vec::with_capacity so
         // the segments list itself has no infallible reservation. Each slot is
         // reserved fallibly inside the loop via try_reserve(1) before push.
@@ -7831,6 +7866,7 @@ impl SocketTable {
     /// Transactional TCP receive. The shared receive operation is serialized;
     /// bytes are staged without draining, copied out under the TCP lock, and
     /// removed/accounted only after the caller reports copyout success.
+    #[inline(never)]
     pub fn tcp_recv_with_commit<E, F>(
         &self,
         sock: &SocketArc,
@@ -7904,23 +7940,37 @@ impl SocketTable {
                         continue;
                     }
 
-                    // R180-11 FIX: the transactional read snapshot is admitted
-                    // for its complete allocator capacity and remains charged
-                    // across user copyout/commit.
-                    let data = AdmittedVec::try_copy_from_slice(
-                        HeapClass::SocketPayload,
-                        &tcp_state.control.recv_buffer.as_slice()[..actual],
-                    )
-                    .map_err(|_| RecvTransactionError::Socket(SocketError::NoMemory))?;
+                    // Fast path for <= 4 KiB reads: copy into a stack buffer to
+                    // avoid per-read heap allocation and global admission-ledger
+                    // contention on hot TCP stream receives.
+                    const TCP_RECV_STACK_BUF: usize = 4096;
+                    if actual <= TCP_RECV_STACK_BUF {
+                        let mut stack_buf = [0u8; TCP_RECV_STACK_BUF];
+                        stack_buf[..actual]
+                            .copy_from_slice(&tcp_state.control.recv_buffer.as_slice()[..actual]);
+                        commit(&stack_buf[..actual]).map_err(RecvTransactionError::Commit)?;
+                    } else {
+                        // R180-11 FIX: the transactional read snapshot is admitted
+                        // for its complete allocator capacity and remains charged
+                        // across user copyout/commit.
+                        let data = AdmittedVec::try_copy_from_slice(
+                            HeapClass::SocketPayload,
+                            &tcp_state.control.recv_buffer.as_slice()[..actual],
+                        )
+                        .map_err(|_| RecvTransactionError::Socket(SocketError::NoMemory))?;
 
-                    commit(data.as_slice()).map_err(RecvTransactionError::Commit)?;
-
-                    // Lock-held length preflight above makes this commit
-                    // allocation-free and infallible.
-                    for _ in 0..actual {
-                        let removed = tcp_state.control.recv_buffer.pop_front();
-                        debug_assert!(removed.is_some());
+                        commit(data.as_slice()).map_err(RecvTransactionError::Commit)?;
                     }
+
+                    // Capture pre-drain advertised window for RFC 1122 Clark's
+                    // Algorithm window-update ACK detection.
+                    let prev_consumed = (tcp_state.control.recv_buffer.len() as u32)
+                        .saturating_add(tcp_state.control.ooo_bytes);
+                    let prev_avail = tcp_state.control.rcv_wnd.saturating_sub(prev_consumed);
+                    let prev_adv = Self::current_adv_window(&tcp_state.control);
+
+                    // Single O(N) prefix drain instead of byte-by-byte O(N^2) pop_front.
+                    tcp_state.control.recv_buffer.drain_prefix(actual);
                     tcp_state.control.ooo_drain_contiguous();
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                     if tcp_state.control.state == TcpState::TimeWait
@@ -7928,8 +7978,61 @@ impl SocketTable {
                     {
                         tcp_state.control.time_wait_start = self.time_wait_now();
                     }
+
+                    // RFC 1122 §4.2.3.3 window-update ACK: notify the peer
+                    // immediately when a zero window reopens or available window
+                    // crosses back above half of `rcv_wnd` so blocking senders
+                    // never stall waiting for a 200 ms RTO/zero-window probe.
+                    let new_consumed = (tcp_state.control.recv_buffer.len() as u32)
+                        .saturating_add(tcp_state.control.ooo_bytes);
+                    let new_avail = tcp_state.control.rcv_wnd.saturating_sub(new_consumed);
+                    let new_adv = Self::current_adv_window(&tcp_state.control);
+                    let half_wnd = tcp_state.control.rcv_wnd / 2;
+                    let need_win_update = matches!(
+                        tcp_state.control.state,
+                        TcpState::Established | TcpState::CloseWait
+                    ) && ((prev_adv == 0 && new_adv > 0)
+                        || (prev_avail < half_wnd && new_avail >= half_wnd));
+                    let win_ack = if need_win_update {
+                        let meta = sock.meta_snapshot();
+                        if let (Some(li), Some(lp), Some(ri), Some(rp)) = (
+                            meta.local_ip.map(Ipv4Addr),
+                            meta.local_port,
+                            meta.remote_ip.map(Ipv4Addr),
+                            meta.remote_port,
+                        ) {
+                            crate::tcp::try_build_tcp_segment(
+                                li,
+                                ri,
+                                lp,
+                                rp,
+                                tcp_state.control.snd_nxt,
+                                tcp_state.control.rcv_nxt,
+                                TCP_FLAG_ACK,
+                                new_adv,
+                                &[],
+                            )
+                            .ok()
+                            .map(|seg| (li, ri, seg, sock.ip_ttl()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     drop(guard);
+                    drop(_operation);
                     sock.rx_bytes.fetch_add(actual as u64, Ordering::Relaxed);
+                    if let Some((li, ri, ack_seg, ttl)) = win_ack {
+                        let _ = crate::stack::transmit_tcp_segment_opts(
+                            Some(li),
+                            ri,
+                            &ack_seg,
+                            sock.net_ns_id.0,
+                            ttl,
+                        );
+                    }
                     return Ok(actual);
                 }
 

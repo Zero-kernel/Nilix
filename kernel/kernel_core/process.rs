@@ -10208,7 +10208,7 @@ pub enum SyscallEntryState {
     /// and reuses `proc_arc` across syscall dispatch and return tail without
     /// re-acquiring the global `PROCESS_TABLE` lock.
     Ready {
-        proc_arc: ProcessArc,
+        proc_arc: Option<ProcessArc>,
         exec_handoff: bool,
         verdict: SeccompVerdict,
         tgid: ProcessId,
@@ -10216,6 +10216,11 @@ pub enum SyscallEntryState {
         /// Pre-resolved namespace ID for `sys_getpid` (39) or `sys_gettid` (186):
         /// `Some(Ok(id))` or `Some(Err(()))` (EFAULT on missing ns translation).
         fast_ns_id: Option<Result<usize, ()>>,
+        /// True for single-threaded pure read-only `getpid`/`gettid` syscalls
+        /// when entry already verified no pending kill, no exec handoff, no
+        /// deliverable signal, no rseq, and no deferred poll sigmask restore —
+        /// allowing `finish_syscall_tail` to skip the redundant second PCB lock.
+        fast_clean_tail: bool,
     },
 }
 
@@ -10231,6 +10236,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 tgid,
                 creds,
                 fast_ns_id,
+                fast_clean_tail,
             } => f
                 .debug_struct("Ready")
                 .field("exec_handoff", exec_handoff)
@@ -10238,6 +10244,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 .field("tgid", tgid)
                 .field("creds", creds)
                 .field("fast_ns_id", fast_ns_id)
+                .field("fast_clean_tail", fast_clean_tail)
                 .finish(),
         }
     }
@@ -10254,6 +10261,89 @@ pub fn syscall_entry_prepare(
     binding: Option<(u64, u64)>,
     want_snapshot: bool,
 ) -> SyscallEntryState {
+    let is_fast_id_syscall = matches!(syscall_num, 39 | 186);
+    if is_fast_id_syscall {
+        // Borrow `&ProcessArc` directly under `PROCESS_TABLE.read()` without
+        // atomic `Arc::clone` / `Arc::drop` for the common single-threaded clean
+        // `getpid`/`gettid` fast path. Lock order: `PROCESS_TABLE` -> `Process`.
+        let table = PROCESS_TABLE.read();
+        let Some(Some(proc_ref)) = table.get(pid) else {
+            return SyscallEntryState::MissingProcess;
+        };
+        let mut proc = proc_ref.lock();
+        let decision = syscall_safe_point_locked(&mut proc, binding.is_some());
+        if let SyscallSafePoint::Exit(exit_code) = decision {
+            return SyscallEntryState::Exit(exit_code);
+        }
+        let multi_member = proc.thread_group.members() > 1;
+        if want_snapshot || proc.exec_handoff.is_some() || multi_member {
+            let (frame_ptr, owner) = binding.unwrap_or((0, 0));
+            proc.saved_frame_ptr = frame_ptr;
+            proc.saved_frame_owner = owner;
+        }
+        let exec_handoff = matches!(decision, SyscallSafePoint::ExecHandoff);
+        let verdict = if exec_handoff {
+            SeccompVerdict::allow()
+        } else {
+            evaluate_seccomp_locked(&proc, syscall_num, args)
+        };
+        let tgid = proc.tgid;
+        let creds = proc.credentials.try_read().map(|c| CredentialIds {
+            uid: c.uid,
+            gid: c.gid,
+            euid: c.euid,
+            egid: c.egid,
+        });
+        let fast_ns_id = if syscall_num == 39 {
+            if proc.tgid != proc.pid {
+                if proc.ns_tgid == 0 {
+                    Some(Err(()))
+                } else {
+                    Some(Ok(proc.ns_tgid))
+                }
+            } else {
+                Some(crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).ok_or(()))
+            }
+        } else {
+            Some(crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).ok_or(()))
+        };
+        let fast_clean_tail = !multi_member
+            && !exec_handoff
+            && !proc.exec_in_progress
+            && proc.rseq_addr == 0
+            && proc.poll_restore_blocked.is_none()
+            && !proc.pending_kill.load(Ordering::Acquire)
+            && !crate::signal::has_deliverable_signal_locked(&proc);
+        if fast_clean_tail {
+            return SyscallEntryState::Ready {
+                proc_arc: None,
+                exec_handoff: false,
+                verdict,
+                tgid,
+                creds,
+                fast_ns_id,
+                fast_clean_tail: true,
+            };
+        }
+        let retarget = (multi_member && proc.recalc_shared_signals(false))
+            .then(|| Arc::clone(&proc.thread_group));
+        let proc_arc = Arc::clone(proc_ref);
+        drop(proc);
+        drop(table);
+        if let Some(group) = retarget {
+            retarget_shared_signals(pid, &group);
+        }
+        return SyscallEntryState::Ready {
+            proc_arc: Some(proc_arc),
+            exec_handoff,
+            verdict,
+            tgid,
+            creds,
+            fast_ns_id,
+            fast_clean_tail: false,
+        };
+    }
+
     let Some(proc_arc) = get_process(pid) else {
         return SyscallEntryState::MissingProcess;
     };
@@ -10289,38 +10379,20 @@ pub fn syscall_entry_prepare(
             euid: c.euid,
             egid: c.egid,
         });
-        let fast_ns_id = match syscall_num {
-            39 => {
-                if proc.tgid != proc.pid {
-                    if proc.ns_tgid == 0 {
-                        Some(Err(()))
-                    } else {
-                        Some(Ok(proc.ns_tgid))
-                    }
-                } else {
-                    Some(
-                        crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).ok_or(()),
-                    )
-                }
-            }
-            186 => {
-                Some(crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).ok_or(()))
-            }
-            _ => None,
-        };
-        ((exec_handoff, verdict, tgid, creds, fast_ns_id), retarget)
+        ((exec_handoff, verdict, tgid, creds, None), retarget)
     };
     if let Some(group) = retarget {
         retarget_shared_signals(pid, &group);
     }
     let (exec_handoff, verdict, tgid, creds, fast_ns_id) = state;
     SyscallEntryState::Ready {
-        proc_arc,
+        proc_arc: Some(proc_arc),
         exec_handoff,
         verdict,
         tgid,
         creds,
         fast_ns_id,
+        fast_clean_tail: false,
     }
 }
 

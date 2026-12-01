@@ -475,25 +475,48 @@ pub fn is_initialized() -> bool {
     VDSO_FRAMES.is_completed()
 }
 
-/// Check `CPUID.80000007H:EDX[8]` (Invariant TSC).
+/// Check whether TSC runs at a constant, invariant rate suitable for sub-tick
+/// userspace vDSO interpolation.
 ///
-/// Mirrors Linux `arch/x86/kernel/tsc.c`: sub-tick `RDTSC` interpolation in
-/// userspace vDSO is only safe when the CPU guarantees a constant, P-state-
-/// invariant TSC rate (true on KVM `-cpu host` and modern hardware; false on
-/// QEMU TCG `-cpu qemu64`, which falls back cleanly to the periodic HPET
-/// snapshot in `vvar`).
+/// Mirrors Linux `arch/x86/kernel/tsc.c`:
+/// 1. Architectural `CPUID.80000007H:EDX[8]` (Invariant TSC) on bare metal or
+///    KVM `-cpu host` / `+invtsc`.
+/// 2. KVM paravirtualized guest (`CPUID.01H:ECX[31]` Hypervisor Present,
+///    `CPUID.40000000H` signature `"KVMKVMKVM\0\0\0"`, and `CPUID.40000001H:EAX`
+///    bit 3 `KVM_FEATURE_CLOCKSOURCE2`), which exposes a host-synchronized
+///    constant TSC even when QEMU presents `-cpu qemu64`.
+///
+/// QEMU TCG does not advertise either bit and stays on periodic `vvar` updates.
 #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
 #[inline]
 fn invariant_tsc_available() -> bool {
-    // SAFETY: CPUID leaf 0x8000_0000 and 0x8000_0007 are architecturally safe
-    // on all x86-64 CPUs once max extended leaf >= 0x8000_0007 is verified.
+    // SAFETY: CPUID leaves 0x1, 0x4000_0000/0x4000_0001 (gated on HV bit), and
+    // 0x8000_0000/0x8000_0007 (gated on max extended leaf) are architecturally safe.
     unsafe {
         let ext = core::arch::x86_64::__cpuid(0x8000_0000);
-        if ext.eax < 0x8000_0007 {
-            return false;
+        if ext.eax >= 0x8000_0007 {
+            let apm = core::arch::x86_64::__cpuid(0x8000_0007);
+            if (apm.edx & (1 << 8)) != 0 {
+                return true;
+            }
         }
-        let apm = core::arch::x86_64::__cpuid(0x8000_0007);
-        (apm.edx & (1 << 8)) != 0
+        let feat = core::arch::x86_64::__cpuid(0x1);
+        if (feat.ecx & (1 << 31)) != 0 {
+            let hv = core::arch::x86_64::__cpuid(0x4000_0000);
+            // "KVMKVMKVM\0\0\0" in EBX, ECX, EDX
+            const KVM_EBX: u32 = u32::from_le_bytes(*b"KVMK");
+            const KVM_ECX: u32 = u32::from_le_bytes(*b"VMKV");
+            const KVM_EDX: u32 = u32::from_le_bytes(*b"M\0\0\0");
+            if hv.ebx == KVM_EBX && hv.ecx == KVM_ECX && hv.edx == KVM_EDX && hv.eax >= 0x4000_0001
+            {
+                let kvm_feat = core::arch::x86_64::__cpuid(0x4000_0001);
+                // KVM_FEATURE_CLOCKSOURCE2 (bit 3) indicates stable KVM clock/TSC.
+                if (kvm_feat.eax & (1 << 3)) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 

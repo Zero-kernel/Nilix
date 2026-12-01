@@ -646,15 +646,20 @@ pub(super) fn sys_read(
     }
 
     // POSIX: read() on a socket fd is equivalent to recv(fd, buf, count, 0).
-    if fd_is_socket(fd, entry_proc) {
-        return sys_recvfrom(
-            fd,
-            buf,
-            count,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+    // Resolve socket FD + cap + net_ns + LSM ctx in ONE Process lock.
+    match resolve_socket_fd_unified(fd, entry_proc)? {
+        SocketFdLookup::Resolved(resolved) => {
+            return sys_recvfrom_resolved(
+                resolved,
+                buf,
+                count,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+        }
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => {}
     }
 
     // 获取回调函数指针（无锁原子读取）
@@ -734,6 +739,19 @@ pub(super) fn sys_write(
     // 预先验证用户缓冲区，避免在分配后发现指针无效
     validate_user_ptr(buf, count)?;
 
+    // POSIX: write() on a socket fd is equivalent to send(fd, buf, count, 0).
+    // Route sockets BEFORE allocating `IoScratchBuffer` (mirroring `sys_read`),
+    // resolving socket FD + cap + net_ns + LSM ctx in ONE Process lock.
+    if console.is_none() {
+        match resolve_socket_fd_unified(fd, entry_proc)? {
+            SocketFdLookup::Resolved(resolved) => {
+                return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
+            }
+            SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+            SocketFdLookup::NotSocket => {}
+        }
+    }
+
     // N3.7: For large standard userspace writes (64 KiB < count <= 512 KiB,
     // e.g. GNU coreutils 256 KiB IO_BUFSIZE), stream in 32 KiB chunks with
     // cond_resched() between chunks so a single write stays well below the
@@ -741,10 +759,7 @@ pub(super) fn sys_write(
     const POSIX_WRITE_CHUNK_TRIGGER: usize = 64 * 1024;
     const POSIX_WRITE_CHUNK_BYTES: usize = 32 * 1024;
     const POSIX_WRITE_CHUNK_MAX_REQUEST: usize = 512 * 1024;
-    if count > POSIX_WRITE_CHUNK_TRIGGER
-        && count <= POSIX_WRITE_CHUNK_MAX_REQUEST
-        && !fd_is_socket(fd, entry_proc)
-    {
+    if count > POSIX_WRITE_CHUNK_TRIGGER && count <= POSIX_WRITE_CHUNK_MAX_REQUEST {
         let mut total_written = 0usize;
         while total_written < count {
             let chunk = (count - total_written).min(POSIX_WRITE_CHUNK_BYTES);
@@ -801,11 +816,6 @@ pub(super) fn sys_write(
         #[cfg(feature = "kcov")]
         {
             coverage::trace_pc(1013); // sys_write fd callback path
-        }
-        // POSIX: write() on a socket fd is equivalent to send(fd, buf, count, 0).
-        if fd_is_socket(fd, entry_proc) {
-            drop(tmp);
-            return sys_sendto(fd, buf, count, 0, core::ptr::null(), 0);
         }
         // 获取回调函数指针（无锁原子读取）
         let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
@@ -1292,30 +1302,49 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
 ///
 /// # Security (Z-3 fix)
 /// 使用 fault-tolerant copy_user_cstring 复制用户路径，防止 TOCTOU 和内核 panic
-pub(super) fn sys_open(path: *const u8, flags: i32, mode: u32) -> SyscallResult {
+pub(super) fn sys_open(
+    path: *const u8,
+    flags: i32,
+    mode: u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1020); // sys_open entry
     }
 
-    use crate::usercopy::copy_user_cstring;
+    use crate::usercopy::{copy_user_cstring, copy_user_cstring_into};
 
     // 验证路径指针
     if path.is_null() {
         return Err(SyscallError::EFAULT);
     }
 
-    // 安全复制路径字符串 (Z-3 fix: fault-tolerant usercopy)
-    let path_str = {
-        let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-        if path_bytes.is_empty() {
-            return Err(SyscallError::EINVAL);
-        }
-        try_str_to_string(core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?)?
-    };
+    // 安全复制路径字符串 (Z-3 fix: fault-tolerant usercopy，常见短路径走栈快路径避免堆分配)
+    let mut path_stack = [0u8; 256];
+    let heap_path: Option<alloc::string::String>;
+    let path_str: &str =
+        match copy_user_cstring_into(path, &mut path_stack).map_err(|_| SyscallError::EFAULT)? {
+            Some(len) => {
+                if len == 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                core::str::from_utf8(&path_stack[..len]).map_err(|_| SyscallError::EINVAL)?
+            }
+            None => {
+                let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
+                if path_bytes.is_empty() {
+                    return Err(SyscallError::EINVAL);
+                }
+                heap_path = Some(try_str_to_string(
+                    core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?,
+                )?);
+                heap_path.as_deref().unwrap_or("")
+            }
+        };
 
     // R96-5 FIX: Delegate to internal helper to avoid TOCTOU in openat
-    sys_open_internal(&path_str, flags, mode)
+    sys_open_internal(path_str, flags, mode, entry_proc)
 }
 
 /// R180-23/RF180-37: RAII ownership of one FD number plus its hierarchical
@@ -1342,6 +1371,21 @@ impl FdPublicationReservation {
         process.commit_reserved_fd(self.fd, descriptor);
         self.active = false;
         self.fd
+    }
+
+    pub(super) fn try_new_with_guard(
+        process: crate::process::ProcessArc,
+        proc_guard: &mut crate::process::Process,
+        cloexec: bool,
+    ) -> Result<Self, SyscallError> {
+        let fd = proc_guard
+            .reserve_fd_with_cloexec(cloexec)
+            .ok_or(SyscallError::EMFILE)?;
+        Ok(Self {
+            process,
+            fd,
+            active: true,
+        })
     }
 
     pub(super) fn try_new(
@@ -1428,15 +1472,25 @@ impl Drop for FdPublicationReservation {
 ///
 /// This eliminates TOCTOU window in sys_openat where the path could be modified
 /// between checking the first byte and calling sys_open.
-pub(super) fn sys_open_internal(path_str: &str, flags: i32, mode: u32) -> SyscallResult {
+pub(super) fn sys_open_internal(
+    path_str: &str,
+    flags: i32,
+    mode: u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1021); // sys_open_internal entry
     }
 
-    // 获取当前进程
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    // 获取当前进程（复用 syscall_entry_prepare 的 ProcessArc，避免 PROCESS_TABLE 读锁）
+    let process = match entry_proc {
+        Some(arc) => arc.clone(),
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            get_process(pid).ok_or(SyscallError::ESRCH)?
+        }
+    };
 
     // R105-1 FIX: Removed duplicate LSM hook_file_create / hook_file_open from
     // the syscall layer.  The VFS layer (manager.rs open_file / create_file)
@@ -1447,25 +1501,24 @@ pub(super) fn sys_open_internal(path_str: &str, flags: i32, mode: u32) -> Syscal
     //   2. Risk of policy desync if one layer is bypassed.
     let open_flags = flags as u32;
 
-    // RF186-7: keep one credential identity stable across the complete VFS
-    // authorization and side-effect span. The separate operation gate allows
-    // VFS/LSM callbacks to read current credentials without recursively taking
-    // the credential RwLock, while credential writers cannot race create or
-    // truncate and turn a later EAGAIN into a failure-after-side-effect.
-    let credentials = process.lock().shared_credentials();
+    // 获取 VFS 回调（无锁原子读取）
+    let open_fn = get_vfs_open_callback().ok_or(SyscallError::ENOSYS)?;
+
+    // RF186-7 + lock consolidation: acquire shared credentials AND reserve both
+    // the numeric FD slot and files.max credit in ONE Process lock before VFS
+    // may create or truncate an inode. The guard rolls back on every `?` below.
+    let (credentials, fd_reservation) = {
+        let mut proc = process.lock();
+        let credentials = proc.shared_credentials();
+        let fd_reservation = FdPublicationReservation::try_new_with_guard(
+            process.clone(),
+            &mut proc,
+            open_flags & 0x80000 != 0,
+        )?;
+        (credentials, fd_reservation)
+    };
     let credential_authorization = credentials.begin_authorization();
     let cred_gen_before = credentials.generation();
-
-    // 获取 VFS 回调
-    let open_fn = {
-        let callback = VFS_OPEN_CALLBACK.lock();
-        *callback.as_ref().ok_or(SyscallError::ENOSYS)?
-    };
-
-    // Reserve both the numeric slot and files.max credit BEFORE VFS may create
-    // or truncate an inode. The guard rolls back on every `?` below.
-    let fd_reservation =
-        FdPublicationReservation::try_new(process.clone(), open_flags & 0x80000 != 0)?;
 
     // 调用 VFS 打开文件 — VFS enforces LSM hooks with real inode context
     // RUNG 2: VFS failure auto-rollback via Drop (fd_reservation + PreparedFileHandle)
@@ -1496,7 +1549,7 @@ pub(super) fn publish_prepared_open(
     } else {
         credential_generation
     };
-    let cap_authority = process.lock().capability_table_authority();
+    let mut cap_authority_slot = None;
     let (descriptor, prepared_cap) = prepared.finish_after(|descriptor| {
         let stat = descriptor.stat().map_err(|_| SyscallError::EIO)?;
         let proc = process.lock();
@@ -1532,8 +1585,9 @@ pub(super) fn publish_prepared_open(
                 klog::klog_always!("KSA-004-INJECT stage=capability errno=12");
                 return Err(SyscallError::ENOMEM);
             }
+            let cap_authority = cap_authority_slot.insert(proc.capability_table_authority());
             let reservation =
-                prepare_cap_allocation_authorized(&proc, &cap_authority, authorization.derive())?;
+                prepare_cap_allocation_authorized(&proc, cap_authority, authorization.derive())?;
             descriptor.set_cap_id(reservation.cap_id());
             Ok(Some((reservation, entry)))
         } else {
@@ -2596,33 +2650,65 @@ pub(super) fn sys_statx(
 }
 
 /// sys_openat - N2.3: full general dirfd open.
-pub(super) fn sys_openat(dirfd: i32, path: *const u8, flags: i32, mode: u32) -> SyscallResult {
-    use crate::usercopy::copy_user_cstring;
+pub(super) fn sys_openat(
+    dirfd: i32,
+    path: *const u8,
+    flags: i32,
+    mode: u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    use crate::usercopy::{copy_user_cstring, copy_user_cstring_into};
 
     if path.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let path_str = {
-        let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-        if path_bytes.is_empty() {
-            return Err(SyscallError::ENOENT);
-        }
-        try_str_to_string(core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?)?
-    };
+    let mut path_stack = [0u8; 256];
+    let heap_path: Option<alloc::string::String>;
+    let path_str: &str =
+        match copy_user_cstring_into(path, &mut path_stack).map_err(|_| SyscallError::EFAULT)? {
+            Some(len) => {
+                if len == 0 {
+                    return Err(SyscallError::ENOENT);
+                }
+                core::str::from_utf8(&path_stack[..len]).map_err(|_| SyscallError::EINVAL)?
+            }
+            None => {
+                let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
+                if path_bytes.is_empty() {
+                    return Err(SyscallError::ENOENT);
+                }
+                heap_path = Some(try_str_to_string(
+                    core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?,
+                )?);
+                heap_path.as_deref().unwrap_or("")
+            }
+        };
 
     if dirfd == AT_FDCWD || path_str.starts_with('/') {
-        return sys_open_internal(&path_str, flags, mode);
+        return sys_open_internal(path_str, flags, mode, entry_proc);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let process = match entry_proc {
+        Some(arc) => arc.clone(),
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            get_process(pid).ok_or(SyscallError::ESRCH)?
+        }
+    };
     let open_flags = flags as u32;
-    let credentials = process.lock().shared_credentials();
+    let ext = get_vfs_extended_callbacks()?;
+    let (credentials, fd_reservation) = {
+        let mut proc = process.lock();
+        let credentials = proc.shared_credentials();
+        let fd_reservation = FdPublicationReservation::try_new_with_guard(
+            process.clone(),
+            &mut proc,
+            open_flags & 0x80000 != 0,
+        )?;
+        (credentials, fd_reservation)
+    };
     let credential_authorization = credentials.begin_authorization();
     let cred_gen_before = credentials.generation();
-    let ext = get_vfs_extended_callbacks()?;
-    let fd_reservation =
-        FdPublicationReservation::try_new(process.clone(), open_flags & 0x80000 != 0)?;
     let prepared = (ext.open_at)(
         dirfd,
         &path_str,

@@ -120,10 +120,8 @@ pub fn current_epoch(key: WaitKey) -> u64 {
 #[inline]
 pub fn bump_wait_key_epoch_irq(key: WaitKey) -> u64 {
     WAIT_KEY_EPOCHS[key.epoch_slot()]
-        .fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
-            Some(v.wrapping_add(1))
-        })
-        .unwrap_or(0)
+        // Monotonic readiness-transition epoch, never an identity. lint-fetch-add: allow
+        .fetch_add(1, Ordering::Release)
         .wrapping_add(1)
 }
 

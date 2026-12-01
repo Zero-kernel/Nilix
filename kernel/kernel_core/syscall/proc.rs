@@ -103,6 +103,9 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
     // of snapshotting PROCESS_TABLE and locking every foreign PCB.
     #[cfg(debug_assertions)]
     {
+        // On-demand syscall FPU materialization BEFORE acquiring any PCB lock.
+        materialize_current_syscall_fpu();
+
         let parent_pid = current_pid().ok_or(SyscallError::ESRCH)?;
         let parent_arc = match entry_proc {
             Some(arc) => arc.clone(),
@@ -571,6 +574,9 @@ pub(super) fn sys_clone(
         stack as u64,
         tls
     );
+
+    // On-demand syscall FPU materialization BEFORE acquiring any PCB lock.
+    materialize_current_syscall_fpu();
 
     let parent_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let parent_arc = get_process(parent_pid).ok_or(SyscallError::ESRCH)?;
