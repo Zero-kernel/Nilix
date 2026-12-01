@@ -53,7 +53,7 @@ if [[ ! "$TRACE_DEFAULT" =~ ^(full|phased)$ ]]; then
 fi
 QEMU_TRACE_POLICY="$(qemu_trace_policy "$TRACE_DEFAULT")" || exit 2
 CPU_MODEL="${KERNEL_TEST_CPU_MODEL:-qemu64,+smep,+smap,+umip,+rdrand,+rdtscp}"
-if [[ ! "$CPU_MODEL" =~ ^qemu64(,[+-][a-z0-9_.]+)*$ ]]; then
+if [[ ! "$CPU_MODEL" =~ ^qemu64(,[+-][a-z0-9_.]+(-[a-z0-9_.]+)*)*$ ]]; then
     echo "KERNEL-TEST BLOCKED: KERNEL_TEST_CPU_MODEL must be qemu64 followed by ,+feature or ,-feature terms"
     exit 2
 fi

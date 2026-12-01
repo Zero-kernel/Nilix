@@ -459,6 +459,19 @@ perf-baseline: build-busybox
 		--threshold-pct "$(PERF_BASELINE_THRESHOLD)" \
 		--compare-host
 
+perf-baseline-hw: build-busybox
+	@echo "=== Running N4.6 PERF-BASELINE hardware-accelerated gate (PCID/INVPCID + SHA-NI + ERMS/FSRM) ==="
+	bash scripts/conformance/build_busybox.sh target/conformance
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/performance/perf_baseline.py \
+		--esp "$(BUSYBOX_ESP)" \
+		--busybox target/conformance/build/busybox/busybox \
+		--cpus "$(PERF_BASELINE_CPUS)" \
+		--mem "$(PERF_BASELINE_MEM)" \
+		--accel kvm \
+		--hw-features \
+		--threshold-pct "$(PERF_BASELINE_THRESHOLD)" \
+		--compare-host
+
 # Compatibility alias for the deterministic KCOV guest executor build.
 build-fuzz-runner: build-kcov
 
