@@ -18,6 +18,10 @@ pub(crate) struct OperationContext {
     pub gid: u32,
     pub groups: AdmittedVec<u32>,
     pub subject: lsm::ProcessCtx,
+    /// `kernel_core::process::fs_ctx_mutation_seq()` snapshot captured under
+    /// `Process.lock()` so `revalidate()` proves invariance in one L1 load
+    /// when no filesystem/namespace/credential mutation occurred.
+    snapshot_seq: u64,
 }
 
 impl OperationContext {
@@ -31,58 +35,50 @@ impl OperationContext {
         Self::from_process(pid, process, existing)
     }
 
-    pub(crate) fn from_process(
-        pid: kernel_core::ProcessId,
-        process: ProcessArc,
-        existing: Option<&CredentialAuthorization>,
+    /// Build an `OperationContext` from a pre-captured `VfsOpenProcessSnapshot`
+    /// without re-acquiring `Process.lock()`. Any credential/fs/namespace
+    /// mutation between the snapshot and `begin_authorization()` bumps
+    /// `FS_CTX_MUTATION_SEQ`, forcing `revalidate()` onto its full locked check.
+    pub(crate) fn from_snapshot(
+        snapshot: kernel_core::syscall::VfsOpenProcessSnapshot,
+        existing: &CredentialAuthorization,
     ) -> Result<Self, FsError> {
-        let (authorization, namespace, user_namespace, fs, umask, tgid) =
-            if let Some(existing) = existing {
-                // Fast path (syscall open/openat): caller already holds a live
-                // `CredentialAuthorization` span, so derive and validate it
-                // inside ONE `Process` lock instead of locking twice.
-                let authorization = existing.derive();
-                let proc = process.lock();
-                if !proc.credentials_match_authorization(&authorization) {
-                    return Err(FsError::PermDenied);
-                }
-                let (fs, umask) = proc.fs.snapshot();
-                (
-                    authorization,
-                    proc.mount_ns.clone(),
-                    proc.user_ns.clone(),
-                    fs,
-                    umask,
-                    proc.tgid,
-                )
-            } else {
-                let (credentials, namespace, user_namespace, fs, umask, tgid) = {
-                    let proc = process.lock();
-                    let (fs, umask) = proc.fs.snapshot();
-                    (
-                        proc.shared_credentials(),
-                        proc.mount_ns.clone(),
-                        proc.user_ns.clone(),
-                        fs,
-                        umask,
-                        proc.tgid,
-                    )
-                };
-                let authorization = credentials
-                    .try_begin_authorization()
-                    .ok_or(FsError::PermDenied)?;
-                {
-                    let proc = process.lock();
-                    if !proc.credentials_match_authorization(&authorization)
-                        || !Arc::ptr_eq(&proc.mount_ns, &namespace)
-                        || !Arc::ptr_eq(&proc.user_ns, &user_namespace)
-                        || !proc.fs.matches(&fs)
-                    {
-                        return Err(FsError::PermDenied);
-                    }
-                }
-                (authorization, namespace, user_namespace, fs, umask, tgid)
-            };
+        let kernel_core::syscall::VfsOpenProcessSnapshot {
+            pid,
+            tgid,
+            process,
+            mount_ns: namespace,
+            user_ns: user_namespace,
+            fs,
+            umask,
+            snapshot_seq,
+        } = snapshot;
+        let authorization = existing.derive();
+        Self::finish_from_parts(
+            pid,
+            tgid,
+            process,
+            authorization,
+            namespace,
+            user_namespace,
+            fs,
+            umask,
+            snapshot_seq,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_from_parts(
+        pid: kernel_core::ProcessId,
+        tgid: kernel_core::ProcessId,
+        process: ProcessArc,
+        authorization: CredentialAuthorization,
+        namespace: Arc<MountNamespace>,
+        user_namespace: Arc<UserNamespace>,
+        fs: FsContextState,
+        umask: u16,
+        snapshot_seq: u64,
+    ) -> Result<Self, FsError> {
         let (uid, gid, groups, subject) = {
             let creds = authorization.read();
             if user_namespace.is_root() {
@@ -148,7 +144,85 @@ impl OperationContext {
             gid,
             groups,
             subject,
+            snapshot_seq,
         })
+    }
+
+    pub(crate) fn from_process(
+        pid: kernel_core::ProcessId,
+        process: ProcessArc,
+        existing: Option<&CredentialAuthorization>,
+    ) -> Result<Self, FsError> {
+        let (authorization, namespace, user_namespace, fs, umask, tgid, snapshot_seq) =
+            if let Some(existing) = existing {
+                // Fast path (syscall open/openat): caller already holds a live
+                // `CredentialAuthorization` span, so derive and validate it
+                // inside ONE `Process` lock instead of locking twice.
+                let authorization = existing.derive();
+                let proc = process.lock();
+                let seq = kernel_core::process::fs_ctx_mutation_seq();
+                if !proc.credentials_match_authorization(&authorization) {
+                    return Err(FsError::PermDenied);
+                }
+                let (fs, umask) = proc.fs.snapshot();
+                (
+                    authorization,
+                    proc.mount_ns.clone(),
+                    proc.user_ns.clone(),
+                    fs,
+                    umask,
+                    proc.tgid,
+                    seq,
+                )
+            } else {
+                let (credentials, namespace, user_namespace, fs, umask, tgid) = {
+                    let proc = process.lock();
+                    let (fs, umask) = proc.fs.snapshot();
+                    (
+                        proc.shared_credentials(),
+                        proc.mount_ns.clone(),
+                        proc.user_ns.clone(),
+                        fs,
+                        umask,
+                        proc.tgid,
+                    )
+                };
+                let authorization = credentials
+                    .try_begin_authorization()
+                    .ok_or(FsError::PermDenied)?;
+                let seq = {
+                    let proc = process.lock();
+                    let seq = kernel_core::process::fs_ctx_mutation_seq();
+                    if !proc.credentials_match_authorization(&authorization)
+                        || !Arc::ptr_eq(&proc.mount_ns, &namespace)
+                        || !Arc::ptr_eq(&proc.user_ns, &user_namespace)
+                        || !proc.fs.matches(&fs)
+                    {
+                        return Err(FsError::PermDenied);
+                    }
+                    seq
+                };
+                (
+                    authorization,
+                    namespace,
+                    user_namespace,
+                    fs,
+                    umask,
+                    tgid,
+                    seq,
+                )
+            };
+        Self::finish_from_parts(
+            pid,
+            tgid,
+            process,
+            authorization,
+            namespace,
+            user_namespace,
+            fs,
+            umask,
+            snapshot_seq,
+        )
     }
 
     /// Only explicit VFS boot/setup entrypoints use this authority. Process
@@ -165,6 +239,7 @@ impl OperationContext {
             gid: 0,
             groups: AdmittedVec::new(HeapClass::Vfs),
             subject: lsm::ProcessCtx::new(0, 0, 0, 0, 0, 0),
+            snapshot_seq: 0,
         }
     }
 
@@ -193,6 +268,11 @@ impl OperationContext {
 
     pub fn revalidate(&self) -> Result<(), FsError> {
         if let Some(process) = &self.process {
+            if self.snapshot_seq != 0
+                && kernel_core::process::fs_ctx_mutation_seq() == self.snapshot_seq
+            {
+                return Ok(());
+            }
             let proc = process.lock();
             if !self
                 .authorization

@@ -153,10 +153,10 @@ pub use helpers::{
     MountNsMaterializeRollbackCallback, PipeCreateCallback, PreparedVfsOpen,
     SetFrameBindingCallback, SetFrameOwnerCallback, StagePendingTlsBasesCallback, SyscallFrame,
     VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks, VfsLseekCallback, VfsOpenCallback,
-    VfsOpenWithResolveCallback, VfsPreadCallback, VfsPwriteCallback, VfsReadFileCallback,
-    VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat, VfsStatCallback,
-    VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
-    VfsUtimeSpec,
+    VfsOpenProcessSnapshot, VfsOpenWithResolveCallback, VfsPreadCallback, VfsPwriteCallback,
+    VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat,
+    VfsStatCallback, VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback,
+    VfsUnlinkCallback, VfsUtimeSpec,
 };
 pub(crate) use helpers::{stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES};
 #[cfg(feature = "syscall_test")]

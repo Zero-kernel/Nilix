@@ -430,15 +430,36 @@ pub enum FaultChargeError {
 /// so the page-table critical section never reaches a Level-5 lock. Dropping an
 /// armed receipt rolls back every unpublished byte without allocating.
 pub struct FaultMemoryCharge {
-    origin: CgroupArc,
+    /// `None` means the static `&*ROOT_CGROUP` singleton (zero Arc clone/drop).
+    origin: Option<CgroupArc>,
     chain: [Option<CgroupArc>; FAULT_CHARGE_CHAIN_CAPACITY],
     limits: [(Option<u64>, Option<u64>); FAULT_CHARGE_CHAIN_CAPACITY],
     chain_len: usize,
+    /// True when `origin` is `ROOT_CGROUP` and `chain_len == 1` refers directly
+    /// to `&*ROOT_CGROUP` without storing an `Arc` clone in `chain[0]`.
+    root_only_chain: bool,
     charged_bytes: u64,
     armed: bool,
 }
 
 impl FaultMemoryCharge {
+    #[inline]
+    fn origin_node(&self) -> &CgroupNode {
+        match self.origin.as_ref() {
+            Some(arc) => arc,
+            None => &*ROOT_CGROUP,
+        }
+    }
+
+    #[inline]
+    fn chain_node(&self, index: usize) -> Option<&CgroupNode> {
+        if self.root_only_chain {
+            (index == 0).then_some(&*ROOT_CGROUP)
+        } else {
+            self.chain[index].as_deref()
+        }
+    }
+
     pub fn try_new(cgroup_id: CgroupId, initial_bytes: u64) -> Result<Self, FaultChargeError> {
         if initial_bytes == 0 || initial_bytes & 0xfff != 0 {
             return Err(FaultChargeError::Invalid);
@@ -483,10 +504,11 @@ impl FaultMemoryCharge {
         }
 
         let mut receipt = Self {
-            origin,
+            origin: Some(origin),
             chain,
             limits,
             chain_len,
+            root_only_chain: false,
             charged_bytes: 0,
             armed: true,
         };
@@ -504,32 +526,31 @@ impl FaultMemoryCharge {
     /// OOMs on already-admitted mappings.
     pub fn try_new_soft_deferred(cgroup_id: CgroupId) -> Result<Self, FaultChargeError> {
         // Root cgroup fast path: depth == 0, has no parent, and lives in
-        // `ROOT_CGROUP` directly — skip `CGROUP_REGISTRY.try_read()` and its
-        // BTreeMap lookup while preserving exact limits/deleted checks.
+        // `ROOT_CGROUP` directly — skip `CGROUP_REGISTRY.try_read()`,
+        // `limits.try_lock()`, and all `Arc` clones/drops while preserving
+        // exact memory.high and deleted checks.
         if cgroup_id == 0 {
-            let origin = ROOT_CGROUP.clone();
-            if origin.deleted.load(Ordering::Acquire) {
+            let root = &*ROOT_CGROUP;
+            if root.deleted.load(Ordering::Acquire) {
                 return Err(FaultChargeError::NotFound);
             }
-            let mut chain: [Option<CgroupArc>; FAULT_CHARGE_CHAIN_CAPACITY] =
+            let chain: [Option<CgroupArc>; FAULT_CHARGE_CHAIN_CAPACITY] =
                 [const { None }; FAULT_CHARGE_CHAIN_CAPACITY];
             let mut limits = [(None, None); FAULT_CHARGE_CHAIN_CAPACITY];
-            let mut chain_len = 0usize;
-            if origin.controllers.contains(CgroupControllers::MEMORY) {
-                let snapshot = origin
-                    .limits
-                    .try_lock()
-                    .ok_or(FaultChargeError::Contended)?;
-                limits[0] = (None, snapshot.memory_high);
-                drop(snapshot);
-                chain[0] = Some(origin.clone());
-                chain_len = 1;
-            }
+            let (chain_len, root_only_chain) =
+                if root.controllers.contains(CgroupControllers::MEMORY) {
+                    let (_, high) = root.memory_limits_atomic();
+                    limits[0] = (None, high);
+                    (1, true)
+                } else {
+                    (0, false)
+                };
             return Ok(Self {
-                origin,
+                origin: None,
                 chain,
                 limits,
                 chain_len,
+                root_only_chain,
                 charged_bytes: 0,
                 armed: true,
             });
@@ -557,9 +578,8 @@ impl FaultMemoryCharge {
                 if chain_len == FAULT_CHARGE_CHAIN_CAPACITY {
                     return Err(FaultChargeError::Invalid);
                 }
-                let snapshot = node.limits.try_lock().ok_or(FaultChargeError::Contended)?;
-                limits[chain_len] = (None, snapshot.memory_high);
-                drop(snapshot);
+                let (_, high) = node.memory_limits_atomic();
+                limits[chain_len] = (None, high);
                 chain[chain_len] = Some(node.clone());
                 chain_len += 1;
             }
@@ -572,10 +592,11 @@ impl FaultMemoryCharge {
 
         drop(registry);
         Ok(Self {
-            origin,
+            origin: Some(origin),
             chain,
             limits,
             chain_len,
+            root_only_chain: false,
             charged_bytes: 0,
             armed: true,
         })
@@ -597,7 +618,7 @@ impl FaultMemoryCharge {
             .checked_add(bytes)
             .ok_or(FaultChargeError::Overflow)?;
 
-        self.origin
+        self.origin_node()
             .stats
             .mem_pinned
             .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
@@ -607,7 +628,7 @@ impl FaultMemoryCharge {
 
         let mut charged_len = 0usize;
         for index in 0..self.chain_len {
-            let Some(node) = self.chain[index].as_ref() else {
+            let Some(node) = self.chain_node(index) else {
                 self.rollback_delta(bytes, charged_len);
                 return Err(FaultChargeError::Invariant);
             };
@@ -647,7 +668,7 @@ impl FaultMemoryCharge {
             .checked_add(bytes)
             .ok_or(FaultChargeError::Overflow)?;
 
-        self.origin
+        self.origin_node()
             .stats
             .mem_pinned
             .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
@@ -657,7 +678,7 @@ impl FaultMemoryCharge {
 
         let mut charged_len = 0usize;
         for index in 0..self.chain_len {
-            let Some(node) = self.chain[index].as_ref() else {
+            let Some(node) = self.chain_node(index) else {
                 self.rollback_delta(bytes, charged_len);
                 return Err(FaultChargeError::Invariant);
             };
@@ -716,7 +737,7 @@ impl FaultMemoryCharge {
     fn rollback_delta(&self, bytes: u64, charged_len: usize) {
         let mut released_len = 0usize;
         for index in 0..charged_len {
-            let Some(node) = self.chain[index].as_ref() else {
+            let Some(node) = self.chain_node(index) else {
                 self.restore_display(bytes, released_len);
                 return;
             };
@@ -734,7 +755,7 @@ impl FaultMemoryCharge {
             released_len += 1;
         }
         if self
-            .origin
+            .origin_node()
             .stats
             .mem_pinned
             .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
@@ -751,7 +772,7 @@ impl FaultMemoryCharge {
     fn release_bytes(&mut self, bytes: u64) -> Result<(), FaultChargeError> {
         let mut released_len = 0usize;
         for index in 0..self.chain_len {
-            let Some(node) = self.chain[index].as_ref() else {
+            let Some(node) = self.chain_node(index) else {
                 self.restore_display(bytes, released_len);
                 return Err(FaultChargeError::Invariant);
             };
@@ -770,7 +791,7 @@ impl FaultMemoryCharge {
         }
 
         if self
-            .origin
+            .origin_node()
             .stats
             .mem_pinned
             .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
@@ -790,7 +811,7 @@ impl FaultMemoryCharge {
 
     fn restore_display(&self, bytes: u64, released_len: usize) {
         for index in 0..released_len {
-            if let Some(node) = self.chain[index].as_ref() {
+            if let Some(node) = self.chain_node(index) {
                 let result = node.stats.memory_current.fetch_update(
                     Ordering::SeqCst,
                     Ordering::Relaxed,
@@ -1722,6 +1743,12 @@ pub struct CgroupNode {
     /// Resource limits for enabled controllers.
     limits: Mutex<CgroupLimits>,
 
+    /// Lock-free mirrors of `limits.memory_max` / `limits.memory_high`
+    /// (`u64::MAX` encodes `None`), updated under `limits.lock()` so hot-path
+    /// `try_charge_memory` avoids acquiring `limits.lock()`.
+    memory_max_atomic: AtomicU64,
+    memory_high_atomic: AtomicU64,
+
     /// Lock-free statistics.
     stats: CgroupStats,
 
@@ -1781,6 +1808,8 @@ impl CgroupNode {
                 depth: 0,
                 controllers: CgroupControllers::all(),
                 limits: Mutex::new(CgroupLimits::default()),
+                memory_max_atomic: AtomicU64::new(u64::MAX),
+                memory_high_atomic: AtomicU64::new(u64::MAX),
                 stats: CgroupStats::new(),
                 processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 membership_frozen: AtomicBool::new(false),
@@ -2156,6 +2185,8 @@ impl CgroupNode {
                 depth: next_depth,
                 controllers,
                 limits: Mutex::new(CgroupLimits::default()),
+                memory_max_atomic: AtomicU64::new(u64::MAX),
+                memory_high_atomic: AtomicU64::new(u64::MAX),
                 stats: CgroupStats::new(),
                 processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 membership_frozen: AtomicBool::new(false),
@@ -2730,9 +2761,11 @@ impl CgroupNode {
         }
         if let Some(v) = updated.memory_max {
             limits.memory_max = Some(v);
+            self.memory_max_atomic.store(v, Ordering::Release);
         }
         if let Some(v) = updated.memory_high {
             limits.memory_high = Some(v);
+            self.memory_high_atomic.store(v, Ordering::Release);
         }
         if let Some(v) = updated.pids_max {
             limits.pids_max = Some(v);
@@ -2754,6 +2787,17 @@ impl CgroupNode {
         }
 
         Ok(())
+    }
+
+    /// Lock-free read of `(memory_max, memory_high)` (`u64::MAX` encodes `None`).
+    #[inline]
+    fn memory_limits_atomic(&self) -> (Option<u64>, Option<u64>) {
+        let max_raw = self.memory_max_atomic.load(Ordering::Acquire);
+        let high_raw = self.memory_high_atomic.load(Ordering::Acquire);
+        (
+            (max_raw != u64::MAX).then_some(max_raw),
+            (high_raw != u64::MAX).then_some(high_raw),
+        )
     }
 
     /// Returns a snapshot of current statistics.
@@ -3857,34 +3901,38 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
         root.stats
             .pin_origin(&root.stats.mem_pinned, allocation_bytes);
         if root.controllers.contains(CgroupControllers::MEMORY) {
-            let (root_max, root_high) = {
-                let l = root.limits.lock();
-                (l.memory_max, l.memory_high)
-            };
-            match root.stats.memory_current.fetch_update(
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-                |current| {
-                    let new = current.saturating_add(allocation_bytes);
-                    if let Some(max) = root_max {
-                        if new > max {
-                            return None;
+            let (root_max, root_high) = root.memory_limits_atomic();
+            if root_max.is_none() && root_high.is_none() {
+                // Bounded by physical memory; exact paired uncharge. lint-fetch-add: allow
+                root.stats
+                    .memory_current
+                    .fetch_add(allocation_bytes, Ordering::SeqCst);
+            } else {
+                match root.stats.memory_current.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                    |current| {
+                        let new = current.saturating_add(allocation_bytes);
+                        if let Some(max) = root_max {
+                            if new > max {
+                                return None;
+                            }
+                        }
+                        Some(new)
+                    },
+                ) {
+                    Ok(old) => {
+                        if let Some(high) = root_high {
+                            if old.saturating_add(allocation_bytes) > high {
+                                root.stats.record_memory_high();
+                            }
                         }
                     }
-                    Some(new)
-                },
-            ) {
-                Ok(old) => {
-                    if let Some(high) = root_high {
-                        if old.saturating_add(allocation_bytes) > high {
-                            root.stats.record_memory_high();
-                        }
+                    Err(_) => {
+                        root.stats.record_memory_max();
+                        root.stats.unpin_origin_mem(allocation_bytes);
+                        return Err(CgroupError::MemoryLimitExceeded);
                     }
-                }
-                Err(_) => {
-                    root.stats.record_memory_max();
-                    root.stats.unpin_origin_mem(allocation_bytes);
-                    return Err(CgroupError::MemoryLimitExceeded);
                 }
             }
         }
@@ -3908,14 +3956,12 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
                 return Ok(());
             }
             let (node_max, node_high) = if node_mem {
-                let l = node.limits.lock();
-                (l.memory_max, l.memory_high)
+                node.memory_limits_atomic()
             } else {
                 (None, None)
             };
             let (root_max, root_high) = if root_mem {
-                let l = root.limits.lock();
-                (l.memory_max, l.memory_high)
+                root.memory_limits_atomic()
             } else {
                 (None, None)
             };
@@ -4208,6 +4254,19 @@ pub fn uncharge_memory(cgroup_id: CgroupId, bytes: u64) {
 /// memory and rides `memory.current` exactly like the DATA charge.
 pub fn charge_memory_forced(cgroup_id: CgroupId, bytes: u64) {
     if bytes == 0 {
+        return;
+    }
+
+    if cgroup_id == 0 {
+        let root = &*ROOT_CGROUP;
+        root.stats.pin_origin(&root.stats.mem_pinned, bytes);
+        if root.controllers.contains(CgroupControllers::MEMORY) {
+            let _ = root.stats.memory_current.fetch_update(
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+                |current| Some(current.saturating_add(bytes)),
+            );
+        }
         return;
     }
 
@@ -7825,6 +7884,8 @@ mod high1_tests {
             let mut limits = node.limits.lock();
             limits.memory_max = Some(2 * 0x1000);
             limits.memory_high = Some(0x1000);
+            node.memory_max_atomic.store(2 * 0x1000, Ordering::Release);
+            node.memory_high_atomic.store(0x1000, Ordering::Release);
         }
         try_charge_memory(id, 2 * 0x1000).expect("fill up to memory.max");
 

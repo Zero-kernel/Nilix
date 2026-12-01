@@ -29,16 +29,7 @@ fn resolve_epoll_fd_with_proc(
     required_rights: cap::CapRights,
     entry_proc: Option<&ProcessArc>,
 ) -> Result<Arc<EpollInstance>, SyscallError> {
-    let owned_proc;
-    let process = match entry_proc {
-        Some(p) => p,
-        None => {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            owned_proc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            &owned_proc
-        }
-    };
-    let (epoll_id, cached) = {
+    let lookup = |process: &ProcessArc| {
         let proc = process.lock();
         let fd_obj = proc.get_fd(epfd).ok_or(SyscallError::EBADF)?;
         let Some(ep_file) = fd_obj.as_any().downcast_ref::<EpollFile>() else {
@@ -52,8 +43,17 @@ fn resolve_epoll_fd_with_proc(
             return Err(SyscallError::EACCES);
         }
         match entry.object {
-            cap::CapObject::Epoll(id) if id == ep_file.epoll_id => (id, ep_file.upgrade_cached()),
-            _ => return Err(SyscallError::EBADF),
+            cap::CapObject::Epoll(id) if id == ep_file.epoll_id => {
+                Ok((id, ep_file.upgrade_cached()))
+            }
+            _ => Err(SyscallError::EBADF),
+        }
+    };
+    let (epoll_id, cached) = match entry_proc {
+        Some(p) => lookup(p)?,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, lookup).ok_or(SyscallError::ESRCH)??
         }
     };
     if let Some(ep) = cached {
@@ -389,12 +389,23 @@ fn epoll_wait_core(
     validate_user_ptr_mut(events_ptr, total_bytes)?;
 
     // Immediate single-event fast path: avoid zero-initializing a 32-slot
-    // stack array (512 B) and skip `get_ticks()` when an event is ready now.
+    // stack array (512 B), skip `ACTIVE_EPOLL_WAITERS` RMW, and skip `get_ticks()`
+    // when an event is ready now.
     if cap == 1 {
         let mut one = [ReadyEpollEvent::default(); 1];
+        let count = ep.collect_ready_events_with_commit(1, &mut one, |ready| {
+            write_epoll_events_to_user(events_ptr, ready)
+        })?;
+        if count > 0 {
+            return Ok(count);
+        }
+
+        // Nothing ready immediately: arm Dekker waiter count BEFORE `begin_scan()`
+        // and re-scan so concurrent `notify_wait_key` cannot skip our wake.
+        let waiter_guard = crate::wait_key::enter_epoll_wait();
         let mut deadline_ticks: Option<Option<u64>> = None;
         loop {
-            let scan_seq = ep.begin_scan();
+            let scan_seq = ep.begin_scan_armed(&waiter_guard);
             let count = ep.collect_ready_events_with_commit(1, &mut one, |ready| {
                 write_epoll_events_to_user(events_ptr, ready)
             })?;
@@ -461,12 +472,20 @@ fn epoll_wait_core(
         None => &mut stack_ready[..cap],
     };
 
+    let count = ep.collect_ready_events_with_commit(cap, ready_slice, |ready| {
+        write_epoll_events_to_user(events_ptr, ready)
+    })?;
+    if count > 0 {
+        return Ok(count);
+    }
+
+    let waiter_guard = crate::wait_key::enter_epoll_wait();
     let mut deadline_ticks: Option<Option<u64>> = None;
 
     loop {
         // Snapshot monotonic notify_seq BEFORE scanning (read-only, so sibling
         // epoll_wait threads never clobber each other's notifications).
-        let scan_seq = ep.begin_scan();
+        let scan_seq = ep.begin_scan_armed(&waiter_guard);
         let count = ep.collect_ready_events_with_commit(cap, ready_slice, |ready| {
             write_epoll_events_to_user(events_ptr, ready)
         })?;

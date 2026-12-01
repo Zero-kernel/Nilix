@@ -2613,23 +2613,34 @@ unsafe fn handle_private_anon_page_fault_locked(
 
     // Single-PT_LOCK fast path for a fresh 4 KiB VMA's first fault: when a
     // single-page mapping is created and faulted immediately after a prior
-    // munmap pruned its leaf PT, pre-popping 1 pre-zeroed PT frame lets us
-    // link the L1 PT + data leaf in ONE `PT_LOCK` acquisition instead of two.
-    // Multi-page VMAs (e.g., 16 MiB) skip this branch completely so their
-    // 511/512 existing-PT fast path pays zero extra PCP/cgroup work.
+    // munmap pruned its leaf PT (and potentially its empty PD in an isolated
+    // 1 GiB slot), pre-popping up to 2 pre-zeroed table frames lets us link
+    // PD + PT + data leaf in ONE `PT_LOCK` acquisition instead of falling back
+    // through three locks/walks. Any unused table frame returns directly to
+    // this CPU's PCP magazine without re-zeroing. Multi-page VMAs skip this
+    // branch so their 511/512 existing-PT fast path pays zero extra work.
     if was_unfaulted && region_len == SHARED_FAULT_PAGE_SIZE as usize {
         let spare_ledger = mm_state
             .shared_fault_pt_frames
             .capacity()
             .saturating_sub(mm_state.shared_fault_pt_frames.len());
-        if spare_ledger >= 1 {
+        let pre_pop_count = spare_ledger.min(2);
+        if pre_pop_count >= 1 {
             if let Ok(mut charge) = FaultMemoryCharge::try_new_soft_deferred(proc.cgroup_id) {
-                if let Ok(pt_frame) = try_alloc_zeroed_order0_nonblocking() {
-                    let mut table_pool: [Option<PhysFrame<Size4KiB>>; 3] =
-                        [Some(pt_frame), None, None];
+                let mut table_pool: [Option<PhysFrame<Size4KiB>>; 3] = [None; 3];
+                let mut popped = 0usize;
+                for slot in table_pool.iter_mut().take(pre_pop_count) {
+                    if let Ok(frame) = try_alloc_zeroed_order0_nonblocking() {
+                        *slot = Some(frame);
+                        popped += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if popped >= 1 {
                     let mut used_tables: [Option<PhysFrame<Size4KiB>>; 3] = [None; 3];
                     let mapped = try_with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
-                        // SAFETY: `pt_frame` came from `try_alloc_zeroed_order0_nonblocking`.
+                        // SAFETY: every frame in `table_pool` came from `try_alloc_zeroed_order0_nonblocking`.
                         match manager.map_single_user_page_with_prezeroed_tables_no_flush(
                             page,
                             data_frame,
@@ -2641,8 +2652,10 @@ unsafe fn handle_private_anon_page_fault_locked(
                             Err(e) => (Err(e), false),
                         }
                     });
-                    if let Some(unused) = table_pool[0].take() {
-                        let _ = try_return_unused_zeroed_pcp_frame(unused);
+                    for slot in table_pool.iter_mut() {
+                        if let Some(unused) = slot.take() {
+                            let _ = try_return_unused_zeroed_pcp_frame(unused);
+                        }
                     }
                     match mapped {
                         Some(Ok(used_count)) => {
@@ -2668,7 +2681,7 @@ unsafe fn handle_private_anon_page_fault_locked(
                         }
                         Some(Err(MapError::FrameAllocationFailed))
                         | Some(Err(MapError::PageAlreadyMapped)) => {
-                            // Fall through to the general path (e.g., 2..=3 missing
+                            // Fall through to the general path (e.g., 3 missing
                             // upper tables or concurrent sibling mapping).
                         }
                         Some(Err(_)) => {

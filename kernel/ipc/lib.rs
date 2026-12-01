@@ -698,12 +698,10 @@ fn fd_close_callback(
     fd: i32,
     entry_proc: Option<&process::ProcessArc>,
 ) -> Result<(), SyscallError> {
-    let process = resolve_current_process(entry_proc)?;
-
     // R155-3 FIX: Extract the FileDescriptor under lock, then drop OUTSIDE
     // to avoid lock inversion (Process → socket waiters → Process).
     let epoll_active = kernel_core::epoll::has_active_instances();
-    let (removed, detach_info) = {
+    let extract_fd = |process: &process::ProcessArc| -> Result<_, SyscallError> {
         let mut proc = process.lock();
         let removed = proc.remove_fd(fd).ok_or(SyscallError::EBADF)?;
         let detach = if epoll_active {
@@ -725,7 +723,14 @@ fn fd_close_callback(
         } else {
             None
         };
-        (removed, detach)
+        Ok((removed, detach))
+    };
+    let (removed, detach_info) = match entry_proc {
+        Some(process) => extract_fd(process)?,
+        None => {
+            let pid = process::current_pid().ok_or(SyscallError::ESRCH)?;
+            process::with_process_ref(pid, extract_fd).ok_or(SyscallError::ESRCH)??
+        }
     };
     if let Some((tgid, wk, write_end)) = detach_info {
         kernel_core::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);

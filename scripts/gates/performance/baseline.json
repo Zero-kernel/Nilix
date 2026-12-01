@@ -6,13 +6,13 @@
       "mem": "512M",
       "metrics": {
         "ctx_switch_pipe_ns": 5100,
-        "epoll_pipe_ns": 9400,
+        "epoll_pipe_ns": 9000,
         "mmap_alloc_ops_sec": 98000,
         "page_fault_anon_ns": 2200,
-        "syscall_getpid_ns": 2100,
+        "syscall_getpid_ns": 2000,
         "tcp_loopback_mbps": 5800,
         "unix_stream_mbps": 6800,
-        "vfs_open_close_ops_sec": 68000
+        "vfs_open_close_ops_sec": 75000
       }
     },
     "kvm_4vcpu_hw": {
@@ -29,14 +29,14 @@
       ],
       "mem": "512M",
       "metrics": {
-        "ctx_switch_pipe_ns": 2500,
-        "epoll_pipe_ns": 4200,
-        "mmap_alloc_ops_sec": 145000,
+        "ctx_switch_pipe_ns": 2350,
+        "epoll_pipe_ns": 3800,
+        "mmap_alloc_ops_sec": 160000,
         "page_fault_anon_ns": 1800,
-        "syscall_getpid_ns": 800,
+        "syscall_getpid_ns": 740,
         "tcp_loopback_mbps": 10000,
         "unix_stream_mbps": 14500,
-        "vfs_open_close_ops_sec": 112000
+        "vfs_open_close_ops_sec": 138000
       }
     }
   },

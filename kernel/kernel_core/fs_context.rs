@@ -155,7 +155,9 @@ impl FsContextHandle {
 
     /// Install `umask`, returning the previous value.
     pub fn set_umask(&self, umask: u16) -> u16 {
-        core::mem::replace(&mut self.inner.lock().umask, umask)
+        let prev = core::mem::replace(&mut self.inner.lock().umask, umask);
+        crate::process::bump_fs_ctx_mutation_seq();
+        prev
     }
 
     pub fn matches(&self, previous: &FsContextState) -> bool {
@@ -175,12 +177,16 @@ impl FsContextHandle {
         if !shared.state.matches(expected) {
             return Err(replacement);
         }
-        Ok(core::mem::replace(&mut shared.state, replacement))
+        let prev = core::mem::replace(&mut shared.state, replacement);
+        crate::process::bump_fs_ctx_mutation_seq();
+        Ok(prev)
     }
 
     /// Unconditional publication (boot and hosted fixtures).
     pub fn replace(&self, replacement: FsContextState) -> FsContextState {
-        core::mem::replace(&mut self.inner.lock().state, replacement)
+        let prev = core::mem::replace(&mut self.inner.lock().state, replacement);
+        crate::process::bump_fs_ctx_mutation_seq();
+        prev
     }
 
     /// Drop any retained root/cwd inode references and reset `umask` to the
@@ -191,6 +197,7 @@ impl FsContextHandle {
             shared.umask = 0o022;
             core::mem::replace(&mut shared.state, FsContextState::empty())
         };
+        crate::process::bump_fs_ctx_mutation_seq();
         drop(displaced);
     }
 
@@ -206,6 +213,7 @@ impl FsContextHandle {
             shared.umask = umask;
             core::mem::replace(&mut shared.state, state)
         };
+        crate::process::bump_fs_ctx_mutation_seq();
         drop(displaced);
     }
 }

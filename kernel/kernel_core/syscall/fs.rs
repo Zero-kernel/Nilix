@@ -1326,35 +1326,36 @@ pub(super) fn sys_open(
         coverage::trace_pc(1020); // sys_open entry
     }
 
-    use crate::usercopy::{copy_user_cstring, copy_user_cstring_into};
+    use crate::usercopy::{copy_user_cstring, copy_user_cstring_into_uninit};
 
     // 验证路径指针
     if path.is_null() {
         return Err(SyscallError::EFAULT);
     }
 
-    // 安全复制路径字符串 (Z-3 fix: fault-tolerant usercopy，常见短路径走栈快路径避免堆分配)
-    let mut path_stack = [0u8; 256];
+    // 安全复制路径字符串 (Z-3 fix: fault-tolerant usercopy，常见短路径走未清零栈快路径避免 256B memset 与堆分配)
+    let mut path_stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
     let heap_path: Option<alloc::string::String>;
-    let path_str: &str =
-        match copy_user_cstring_into(path, &mut path_stack).map_err(|_| SyscallError::EFAULT)? {
-            Some(len) => {
-                if len == 0 {
-                    return Err(SyscallError::EINVAL);
-                }
-                core::str::from_utf8(&path_stack[..len]).map_err(|_| SyscallError::EINVAL)?
+    let path_str: &str = match copy_user_cstring_into_uninit(path, &mut path_stack)
+        .map_err(|_| SyscallError::EFAULT)?
+    {
+        Some(bytes) => {
+            if bytes.is_empty() {
+                return Err(SyscallError::EINVAL);
             }
-            None => {
-                let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-                if path_bytes.is_empty() {
-                    return Err(SyscallError::EINVAL);
-                }
-                heap_path = Some(try_str_to_string(
-                    core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?,
-                )?);
-                heap_path.as_deref().unwrap_or("")
+            core::str::from_utf8(bytes).map_err(|_| SyscallError::EINVAL)?
+        }
+        None => {
+            let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
+            if path_bytes.is_empty() {
+                return Err(SyscallError::EINVAL);
             }
-        };
+            heap_path = Some(try_str_to_string(
+                core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?,
+            )?);
+            heap_path.as_deref().unwrap_or("")
+        }
+    };
 
     // R96-5 FIX: Delegate to internal helper to avoid TOCTOU in openat
     sys_open_internal(path_str, flags, mode, entry_proc)
@@ -1517,18 +1518,31 @@ pub(super) fn sys_open_internal(
     // 获取 VFS 回调（无锁原子读取）
     let open_fn = get_vfs_open_callback().ok_or(SyscallError::ENOSYS)?;
 
-    // RF186-7 + lock consolidation: acquire shared credentials AND reserve both
-    // the numeric FD slot and files.max credit in ONE Process lock before VFS
-    // may create or truncate an inode. The guard rolls back on every `?` below.
-    let (credentials, fd_reservation) = {
+    // RF186-7 + lock consolidation: acquire shared credentials, reserve both
+    // the numeric FD slot and files.max credit, AND snapshot fs/mount_ns/user_ns
+    // in ONE Process lock so VFS does not re-lock `Process` to build its
+    // `OperationContext`. The guard rolls back on every `?` below.
+    let (credentials, fd_reservation, open_snapshot) = {
         let mut proc = process.lock();
+        let snapshot_seq = crate::process::fs_ctx_mutation_seq();
         let credentials = proc.shared_credentials();
         let fd_reservation = FdPublicationReservation::try_new_with_guard(
             process.clone(),
             &mut proc,
             open_flags & 0x80000 != 0,
         )?;
-        (credentials, fd_reservation)
+        let (fs, umask) = proc.fs.snapshot();
+        let snapshot = VfsOpenProcessSnapshot {
+            pid: proc.pid,
+            tgid: proc.tgid,
+            process: process.clone(),
+            mount_ns: proc.mount_ns.clone(),
+            user_ns: proc.user_ns.clone(),
+            fs,
+            umask,
+            snapshot_seq,
+        };
+        (credentials, fd_reservation, snapshot)
     };
     let credential_authorization = credentials.begin_authorization();
     let cred_gen_before = credentials.generation();
@@ -1540,7 +1554,7 @@ pub(super) fn sys_open_internal(
         open_flags,
         mode,
         &credential_authorization,
-        Some(&process),
+        Some(open_snapshot),
     )?;
     publish_prepared_open(
         &process,
@@ -1608,13 +1622,14 @@ pub(super) fn publish_prepared_open(
                     cap::CapFlags::empty(),
                 );
                 let cap_authority = proc.capability_table_authority();
-                let reservation = prepare_cap_allocation_authorized(
+                let (cap_id, grant) = allocate_cap_authorized_direct(
                     &proc,
                     &cap_authority,
                     authorization.derive(),
+                    entry,
                 )?;
-                descriptor.set_cap_id(reservation.cap_id());
-                Some(reservation.install(entry))
+                descriptor.set_cap_id(cap_id);
+                Some(grant)
             } else {
                 None
             };

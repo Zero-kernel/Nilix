@@ -97,6 +97,7 @@ pub struct OwnedPollProbe {
     write: unsafe fn(*const ()) -> PollStatus,
     clone_owner: unsafe fn(*const ()) -> *const (),
     drop_owner: unsafe fn(*const ()),
+    lockfree: bool,
 }
 
 // Safety: `ptr` points to a thread-safe (`Send + Sync`) kernel object (`Pipe`)
@@ -127,7 +128,41 @@ impl OwnedPollProbe {
             write,
             clone_owner,
             drop_owner,
+            lockfree: false,
         }
+    }
+
+    /// Variant of [`Self::from_raw_owned`] for probes whose `read` and `write`
+    /// callbacks perform only lock-free atomic loads (zero spinlocks, zero
+    /// allocations, zero wakeups). Allows `epoll` single-watch level-triggered
+    /// fast paths to probe readiness in place without cloning/dropping the
+    /// underlying `Arc`.
+    ///
+    /// # Safety
+    ///
+    /// Same safety invariants as [`Self::from_raw_owned`], PLUS `read` and
+    /// `write` MUST NEVER acquire any lock or block.
+    pub unsafe fn from_raw_owned_lockfree(
+        ptr: *const (),
+        read: unsafe fn(*const ()) -> PollStatus,
+        write: unsafe fn(*const ()) -> PollStatus,
+        clone_owner: unsafe fn(*const ()) -> *const (),
+        drop_owner: unsafe fn(*const ()),
+    ) -> Self {
+        debug_assert!(!ptr.is_null());
+        Self {
+            ptr,
+            read,
+            write,
+            clone_owner,
+            drop_owner,
+            lockfree: true,
+        }
+    }
+
+    #[inline]
+    pub fn is_lockfree(&self) -> bool {
+        self.lockfree
     }
 
     #[inline]
@@ -151,6 +186,7 @@ impl Clone for OwnedPollProbe {
             write: self.write,
             clone_owner: self.clone_owner,
             drop_owner: self.drop_owner,
+            lockfree: self.lockfree,
         }
     }
 }
@@ -162,27 +198,46 @@ impl Drop for OwnedPollProbe {
 }
 
 /// Allocation-free, allocator-erased strong owner for single-lock direct
-/// `read`/`write` dispatch on out-of-crate descriptors (e.g., `ipc::PipeHandle`).
+/// `read`/`write` dispatch on out-of-crate descriptors (e.g., `ipc::PipeHandle`,
+/// `vfs::FileHandle`).
 ///
 /// Mirrors [`OwnedPollProbe`]: constructed under ONE `Process` lock inside
 /// `classify_rw_fd_unified`, then invoked and dropped strictly OUTSIDE the
 /// `Process` lock in `sys_read`/`sys_write`, eliminating a redundant second
-/// `Process.lock()` + `files.lock()` acquisition on every pipe I/O.
-pub struct OwnedDirectRw {
-    ptr: *const (),
-    is_write_end: bool,
-    read_commit: unsafe fn(
-        *const (),
-        bool,
-        &mut [u8],
-        &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
-    ) -> Result<usize, crate::syscall::SyscallError>,
-    write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
-    drop_owner: unsafe fn(*const (), bool),
+/// `Process.lock()` + `PROCESS_TABLE.read()` acquisition on every pipe or VFS I/O.
+const INLINE_DIRECT_RW_WORDS: usize = 10; // 80 bytes, align 8
+
+enum OwnedDirectRwInner {
+    Raw {
+        ptr: *const (),
+        is_write_end: bool,
+        read_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [u8],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError>,
+        write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        drop_owner: unsafe fn(*const (), bool),
+    },
+    Inline {
+        buf: [core::mem::MaybeUninit<u64>; INLINE_DIRECT_RW_WORDS],
+        read_commit: unsafe fn(
+            *const u8,
+            &mut [u8],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError>,
+        write: unsafe fn(*const u8, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        drop_in_place: unsafe fn(*mut u8),
+    },
 }
 
-// Safety: `ptr` points to a thread-safe (`Send + Sync`) kernel object (`Pipe`)
-// with atomic refcounting and end-count management handled by `drop_owner`.
+pub struct OwnedDirectRw {
+    inner: OwnedDirectRwInner,
+}
+
+// Safety: both variants store thread-safe (`Send + Sync`) owned kernel handles
+// with explicit type-erased drop functions.
 unsafe impl Send for OwnedDirectRw {}
 unsafe impl Sync for OwnedDirectRw {}
 
@@ -208,11 +263,55 @@ impl OwnedDirectRw {
     ) -> Self {
         debug_assert!(!ptr.is_null());
         Self {
-            ptr,
-            is_write_end,
-            read_commit,
-            write,
-            drop_owner,
+            inner: OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
+                read_commit,
+                write,
+                drop_owner,
+            },
+        }
+    }
+
+    /// Build a zero-heap-allocation stack-inline direct I/O handle with static
+    /// monomorphized callbacks (`size_of::<T>() <= 80`, `align_of::<T>() <= 8`).
+    #[inline]
+    pub fn from_inline_ops<T: DirectRwInline + Send + Sync + 'static>(value: T) -> Self {
+        const {
+            assert!(
+                core::mem::size_of::<T>() <= INLINE_DIRECT_RW_WORDS * core::mem::size_of::<u64>()
+            );
+            assert!(core::mem::align_of::<T>() <= core::mem::align_of::<u64>());
+        }
+        unsafe fn read_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &mut [u8],
+            copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.read_with_commit(buf, copyout)
+        }
+        unsafe fn write_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &[u8],
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.write(buf)
+        }
+        unsafe fn drop_trampoline<T>(raw: *mut u8) {
+            core::ptr::drop_in_place(raw as *mut T);
+        }
+        let mut buf = [core::mem::MaybeUninit::<u64>::uninit(); INLINE_DIRECT_RW_WORDS];
+        unsafe {
+            buf.as_mut_ptr().cast::<T>().write(value);
+        }
+        Self {
+            inner: OwnedDirectRwInner::Inline {
+                buf,
+                read_commit: read_trampoline::<T>,
+                write: write_trampoline::<T>,
+                drop_in_place: drop_trampoline::<T>,
+            },
         }
     }
 
@@ -222,18 +321,63 @@ impl OwnedDirectRw {
         buf: &mut [u8],
         copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
     ) -> Result<usize, crate::syscall::SyscallError> {
-        unsafe { (self.read_commit)(self.ptr, self.is_write_end, buf, copyout) }
+        match &self.inner {
+            OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
+                read_commit,
+                ..
+            } => unsafe { read_commit(*ptr, *is_write_end, buf, copyout) },
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                read_commit,
+                ..
+            } => unsafe { read_commit(storage.as_ptr().cast::<u8>(), buf, copyout) },
+        }
     }
 
     #[inline]
     pub fn write(&self, buf: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
-        unsafe { (self.write)(self.ptr, self.is_write_end, buf) }
+        match &self.inner {
+            OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
+                write,
+                ..
+            } => unsafe { write(*ptr, *is_write_end, buf) },
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                write,
+                ..
+            } => unsafe { write(storage.as_ptr().cast::<u8>(), buf) },
+        }
     }
+}
+
+/// Trait implemented by small inline direct-I/O handles carried by [`OwnedDirectRw`].
+pub trait DirectRwInline {
+    fn read_with_commit(
+        &self,
+        buf: &mut [u8],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError>;
+
+    fn write(&self, buf: &[u8]) -> Result<usize, crate::syscall::SyscallError>;
 }
 
 impl Drop for OwnedDirectRw {
     fn drop(&mut self) {
-        unsafe { (self.drop_owner)(self.ptr, self.is_write_end) };
+        match &mut self.inner {
+            OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
+                drop_owner,
+                ..
+            } => unsafe { drop_owner(*ptr, *is_write_end) },
+            OwnedDirectRwInner::Inline {
+                buf, drop_in_place, ..
+            } => unsafe { drop_in_place(buf.as_mut_ptr().cast::<u8>()) },
+        }
     }
 }
 

@@ -987,15 +987,45 @@ static ACTIVE_POLICY_SLOT: AtomicPtr<PolicySlot> = AtomicPtr::new(core::ptr::nul
 static ACTIVE_HAS_SYSCALL_HOOKS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
+/// Fail-closed fast-path flag indicating whether the active policy is the
+/// built-in `PermissivePolicy` (where every hook is an unconditional `Ok(())`
+/// no-op). Transitions away from `PERMISSIVE` clear this flag BEFORE updating
+/// `ACTIVE_POLICY_SLOT`; transitions to `PERMISSIVE` update `ACTIVE_POLICY_SLOT`
+/// BEFORE setting this flag (both `SeqCst`).
+#[cfg(feature = "lsm")]
+static ACTIVE_IS_PERMISSIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 #[cfg(feature = "lsm")]
 #[inline]
-fn publish_policy_slot(slot_ptr: *mut PolicySlot, has_syscall_hooks: bool) {
+fn publish_policy_slot(slot_ptr: *mut PolicySlot, has_syscall_hooks: bool, is_permissive: bool) {
+    if !is_permissive {
+        ACTIVE_IS_PERMISSIVE.store(false, Ordering::SeqCst);
+    }
     if has_syscall_hooks {
         ACTIVE_HAS_SYSCALL_HOOKS.store(true, Ordering::SeqCst);
         ACTIVE_POLICY_SLOT.store(slot_ptr, Ordering::SeqCst);
     } else {
         ACTIVE_POLICY_SLOT.store(slot_ptr, Ordering::SeqCst);
         ACTIVE_HAS_SYSCALL_HOOKS.store(false, Ordering::SeqCst);
+    }
+    if is_permissive {
+        ACTIVE_IS_PERMISSIVE.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Returns `true` iff the active LSM policy is guaranteed to be the built-in
+/// `PermissivePolicy` no-op (or the `lsm` feature is disabled). Always returns
+/// `false` whenever `SECURE_BASELINE` or any custom policy is installed.
+#[inline]
+pub fn is_permissive_noop() -> bool {
+    #[cfg(feature = "lsm")]
+    {
+        ACTIVE_IS_PERMISSIVE.load(Ordering::Acquire)
+    }
+    #[cfg(not(feature = "lsm"))]
+    {
+        true
     }
 }
 
@@ -1037,7 +1067,7 @@ pub fn set_policy(policy: &'static dyn LsmPolicy) {
     {
         let mut guard = USER_POLICY_SLOT.lock();
         *guard = Some(slot);
-        publish_policy_slot(slot_ptr, has_syscall_hooks);
+        publish_policy_slot(slot_ptr, has_syscall_hooks, false);
     }
 }
 
@@ -2437,7 +2467,7 @@ pub fn init() {
         // This ensures policy() never returns from the null branch after init
         let slot_ptr = &PERMISSIVE_SLOT as *const PolicySlot as *mut PolicySlot;
         let _guard = USER_POLICY_SLOT.lock();
-        publish_policy_slot(slot_ptr, PERMISSIVE.has_syscall_hooks());
+        publish_policy_slot(slot_ptr, PERMISSIVE.has_syscall_hooks(), true);
     }
 }
 

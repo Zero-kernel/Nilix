@@ -4605,7 +4605,7 @@ pub(super) fn sys_mmap(
     // For anonymous non-MAP_FIXED mappings we retain this single `Process` lock
     // straight into Phase 1, avoiding a redundant unlock/re-lock round-trip.
     let mut held_proc = Some(process.lock());
-    {
+    if !lsm::is_permissive_noop() {
         let proc = held_proc.as_ref().expect("held_proc initialized");
         let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
         let ctx = lsm::ProcessCtx::from_fresh_credentials(
@@ -5419,10 +5419,13 @@ pub(super) fn sys_munmap(
         }
 
         // R131-2 FIX: Use lsm_process_ctx_from() instead of ProcessCtx::from_current()
-        // to avoid deadlock.
-        let ctx = lsm_process_ctx_from(&proc)?;
-        if lsm::hook_memory_munmap(&ctx, addr as u64, length_aligned as u64).is_err() {
-            return Err(SyscallError::EPERM);
+        // to avoid deadlock. Skip credential RwLock when the active LSM policy is
+        // the built-in PermissivePolicy no-op.
+        if !lsm::is_permissive_noop() {
+            let ctx = lsm_process_ctx_from(&proc)?;
+            if lsm::hook_memory_munmap(&ctx, addr as u64, length_aligned as u64).is_err() {
+                return Err(SyscallError::EPERM);
+            }
         }
 
         // Fast path for untouched lazy private-anonymous mappings: UNFAULTED is

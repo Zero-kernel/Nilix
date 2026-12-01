@@ -116,12 +116,57 @@ pub fn current_epoch(key: WaitKey) -> u64 {
     WAIT_KEY_EPOCHS[key.epoch_slot()].load(Ordering::Acquire)
 }
 
+/// Count of threads currently armed/blocked inside `epoll_wait` / `epoll_pwait`.
+///
+/// Dekker protocol with `notify_wait_key`:
+/// - Waiter (`epoll_wait_core`): after an initial immediate scan finds 0 events,
+///   increments `ACTIVE_EPOLL_WAITERS` (`SeqCst`), snapshots `scan_seq = ep.begin_scan()`,
+///   re-scans targets, and sleeps via `ep.wait_for_events(scan_seq, wait_ns)`.
+/// - Notifier (`notify_wait_key`): after mutating target readiness, bumps the
+///   hashed `WAIT_KEY_EPOCHS` slot (`SeqCst`) and checks `ACTIVE_EPOLL_WAITERS`
+///   (`SeqCst`). If 0 (and `!poll_active && NESTED_EPOLL_SUBS == 0`), skips
+///   `with_irq_disabled` + `EPOLL_SUBSCRIBERS.read()` + `Weak::upgrade()`.
+static ACTIVE_EPOLL_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// Fail-closed latch set if any direct caller invokes `EpollInstance::begin_scan()`
+/// outside an `EpollWaiterGuard` scope (e.g., unit tests). Never set by
+/// `epoll_wait_core`, which always uses `enter_epoll_wait()` + `begin_scan_armed()`.
+static UNSCOPED_EPOLL_SCAN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Mark that a direct caller invoked `begin_scan()` without an `EpollWaiterGuard`.
+#[inline]
+pub fn note_unscoped_epoll_scan() {
+    UNSCOPED_EPOLL_SCAN.store(true, Ordering::SeqCst);
+}
+
+/// RAII guard registering an active `epoll_wait` / `epoll_pwait` sleeper.
+pub struct EpollWaiterGuard {
+    _private: (),
+}
+
+impl Drop for EpollWaiterGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = ACTIVE_EPOLL_WAITERS.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "ACTIVE_EPOLL_WAITERS underflow");
+    }
+}
+
+/// Register the caller as an active `epoll_wait` waiter (`SeqCst` barrier for
+/// Dekker pairing with `notify_wait_key`).
+#[inline]
+pub fn enter_epoll_wait() -> EpollWaiterGuard {
+    // Bounded by live tasks; paired 1:1 with Drop. lint-fetch-add: allow
+    ACTIVE_EPOLL_WAITERS.fetch_add(1, Ordering::SeqCst);
+    EpollWaiterGuard { _private: () }
+}
+
 /// IRQ-safe epoch bump (100% lock-free, safe from keyboard/serial/timer ISRs).
 #[inline]
 pub fn bump_wait_key_epoch_irq(key: WaitKey) -> u64 {
     WAIT_KEY_EPOCHS[key.epoch_slot()]
         // Monotonic readiness-transition epoch, never an identity. lint-fetch-add: allow
-        .fetch_add(1, Ordering::Release)
+        .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1)
 }
 
@@ -464,10 +509,17 @@ pub fn notify_wait_key(key: WaitKey) {
     }
 
     // Fast path (99%+ of events): no nested epoll subscriptions exist AND no
-    // poll/select waiter is active, and at most 8 epoll instances watch `key`.
-    // Avoids initializing multi-KiB frontier/sub arrays on the stack and skips
-    // both global `EPOLL_TABLE.read()` and depth-1 table lookup.
+    // poll/select waiter is active.
     if NESTED_EPOLL_SUBS.load(Ordering::Acquire) == 0 && !poll_active {
+        // Dekker SeqCst check: `bump_wait_key_epoch_irq` above already ran with
+        // `SeqCst` after the target state mutation. If zero tasks are armed in
+        // `epoll_wait`, no `notify_seq` wake is needed (EPOLLET edge transitions
+        // are already visible via `WAIT_KEY_EPOCHS`).
+        if ACTIVE_EPOLL_WAITERS.load(Ordering::SeqCst) == 0
+            && !UNSCOPED_EPOLL_SCAN.load(Ordering::Acquire)
+        {
+            return;
+        }
         const FAST_SUB_CAP: usize = 8;
         struct FastSub {
             epoll_id: u64,

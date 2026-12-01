@@ -2258,16 +2258,6 @@ pub(super) fn classify_rw_fd_unified(
     entry_proc: Option<&ProcessArc>,
     need_unix_cred: bool,
 ) -> Result<RwFdLookup, SyscallError> {
-    let owned_proc;
-    let process = match entry_proc {
-        Some(p) => p,
-        None => {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            owned_proc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            &owned_proc
-        }
-    };
-
     enum RawRwKind {
         Inet {
             cap_id: cap::CapId,
@@ -2290,19 +2280,24 @@ pub(super) fn classify_rw_fd_unified(
         },
     }
 
-    let raw = {
+    enum ClassifyOutcome {
+        Immediate(RwFdLookup),
+        SocketRaw(RawRwKind),
+    }
+
+    let classify_locked = |process: &ProcessArc| -> Result<ClassifyOutcome, SyscallError> {
         let proc = process.lock();
         let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
         let any = fd_obj.as_any();
         if let Some(&console) = any.downcast_ref::<crate::process::ConsoleFile>() {
-            return Ok(RwFdLookup::Console(console));
+            return Ok(ClassifyOutcome::Immediate(RwFdLookup::Console(console)));
         }
         if count == 0 || count > MAX_RW_SIZE {
             let is_ets = count == 0
                 && (any.is::<EventFdFile>() || any.is::<TimerFdFile>() || any.is::<SignalFdFile>());
-            return Ok(RwFdLookup::Other {
+            return Ok(ClassifyOutcome::Immediate(RwFdLookup::Other {
                 is_event_timer_signal: is_ets,
-            });
+            }));
         }
         if let Some(sock_file) = any.downcast_ref::<SocketFile>() {
             let cap_id = sock_file.cap_id_val();
@@ -2316,13 +2311,13 @@ pub(super) fn classify_rw_fd_unified(
             }
             let caller_ns_id = proc.net_ns.id();
             let ctx = lsm_process_ctx_from(&proc)?;
-            RawRwKind::Inet {
+            Ok(ClassifyOutcome::SocketRaw(RawRwKind::Inet {
                 cap_id,
                 socket_id,
                 entry,
                 caller_ns_id,
                 ctx,
-            }
+            }))
         } else if let Some(unix_file) = any.downcast_ref::<UnixSocketFile>() {
             let cap_id = unix_file.cap_id_val();
             let unix_id = unix_file.unix_id;
@@ -2361,7 +2356,7 @@ pub(super) fn classify_rw_fd_unified(
                     Some(proc.user_ns.clone()),
                 )
             };
-            RawRwKind::Unix {
+            Ok(ClassifyOutcome::SocketRaw(RawRwKind::Unix {
                 cap_id,
                 unix_id,
                 cached_sock,
@@ -2372,14 +2367,25 @@ pub(super) fn classify_rw_fd_unified(
                 ns_euid,
                 ns_egid,
                 non_root_user_ns,
-            }
+            }))
         } else if let Some(direct) = fd_obj.direct_rw_arm() {
-            return Ok(RwFdLookup::Direct(direct));
+            Ok(ClassifyOutcome::Immediate(RwFdLookup::Direct(direct)))
         } else {
-            return Ok(RwFdLookup::Other {
+            Ok(ClassifyOutcome::Immediate(RwFdLookup::Other {
                 is_event_timer_signal: false,
-            });
+            }))
         }
+    };
+
+    let raw = match match entry_proc {
+        Some(p) => classify_locked(p)?,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, classify_locked).ok_or(SyscallError::ESRCH)??
+        }
+    } {
+        ClassifyOutcome::Immediate(lookup) => return Ok(lookup),
+        ClassifyOutcome::SocketRaw(raw) => raw,
     };
 
     match raw {

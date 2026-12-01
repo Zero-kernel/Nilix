@@ -1391,6 +1391,69 @@ pub const MAX_CSTRING_LEN: usize = 4096;
 /// - `Ok(None)`: string is longer than `dst.len()`; caller should fall back to
 ///   [`copy_user_cstring`].
 /// - `Err(())`: invalid user pointer or page fault.
+/// Copy a NUL-terminated userspace C-string into a caller-supplied uninitialized
+/// buffer without pre-zeroing unused tail bytes.
+///
+/// On `Ok(Some(bytes))`, `bytes` is the initialized prefix of `dst` containing
+/// the string bytes without the NUL terminator.
+pub fn copy_user_cstring_into_uninit<'a>(
+    src: *const u8,
+    dst: &'a mut [core::mem::MaybeUninit<u8>],
+) -> Result<Option<&'a [u8]>, ()> {
+    if src.is_null() {
+        return Err(());
+    }
+    let start_addr = src as usize;
+    if start_addr < MMAP_MIN_ADDR || start_addr >= USER_SPACE_TOP {
+        return Err(());
+    }
+    let max_scan = dst.len().min(MAX_CSTRING_LEN);
+    let mut offset = 0usize;
+    while offset < max_scan {
+        let chunk_end = (offset + USERCOPY_STR_CHUNK_SIZE).min(max_scan);
+        let chunk_start = match start_addr.checked_add(offset) {
+            Some(addr) if addr < USER_SPACE_TOP => addr,
+            _ => return Err(()),
+        };
+        let chunk_len = chunk_end - offset;
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, chunk_start, chunk_len, false);
+        for i in offset..chunk_end {
+            let byte_addr = match start_addr.checked_add(i) {
+                Some(addr) if addr < USER_SPACE_TOP => addr,
+                _ => return Err(()),
+            };
+            let mut byte = 0u8;
+            unsafe { copy_byte_from_user(&mut byte as *mut u8, byte_addr as *const u8) }?;
+            if byte == 0 {
+                // SAFETY: Every element in `dst[..i]` was initialized above.
+                // lint-repr-c-copy: allow (initialized u8 byte prefix from copy_byte_from_user)
+                let slice = unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), i) };
+                return Ok(Some(slice));
+            }
+            dst[i].write(byte);
+        }
+        offset = chunk_end;
+    }
+    if max_scan < MAX_CSTRING_LEN {
+        let nul_addr = match start_addr.checked_add(max_scan) {
+            Some(addr) if addr < USER_SPACE_TOP => addr,
+            _ => return Err(()),
+        };
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, nul_addr, 1, false);
+        let mut byte = 0u8;
+        unsafe { copy_byte_from_user(&mut byte as *mut u8, nul_addr as *const u8) }?;
+        if byte == 0 {
+            // SAFETY: Every element in `dst[..max_scan]` was initialized above.
+            // lint-repr-c-copy: allow (initialized u8 byte prefix from copy_byte_from_user)
+            let slice = unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), max_scan) };
+            return Ok(Some(slice));
+        }
+    }
+    Ok(None)
+}
+
 pub fn copy_user_cstring_into(src: *const u8, dst: &mut [u8]) -> Result<Option<usize>, ()> {
     if src.is_null() {
         return Err(());
