@@ -422,11 +422,10 @@ pub fn ensure_vdso_frames() -> Result<(PhysFrame<Size4KiB>, PhysFrame<Size4KiB>)
         let vdso_ptr = phys_to_virt(vdso_frame.start_address()).as_mut_ptr::<[u8; 4096]>();
         build_vdso_elf_page(&mut *vdso_ptr);
 
-        // Seed initial time snapshot before publishing.
+        // Seed initial time snapshot and activate kernel TSC timekeeper before publishing.
         let vvar = &*(vvar_ptr as *const VvarData);
-        let mono = crate::time::monotonic_ns();
+        let (mono, tsc) = crate::time::resync_tsc_from_hpet_and_read();
         let wall = crate::time::wall_clock_offset_ns();
-        let tsc = crate::time::read_tsc();
         let mut flags = 0u64;
         if cpu_local::identity_published_mask() != 0 {
             flags |= VVAR_FLAG_RDTSCP_CPU;
@@ -475,57 +474,6 @@ pub fn is_initialized() -> bool {
     VDSO_FRAMES.is_completed()
 }
 
-/// Check whether TSC runs at a constant, invariant rate suitable for sub-tick
-/// userspace vDSO interpolation.
-///
-/// Mirrors Linux `arch/x86/kernel/tsc.c`:
-/// 1. Architectural `CPUID.80000007H:EDX[8]` (Invariant TSC) on bare metal or
-///    KVM `-cpu host` / `+invtsc`.
-/// 2. KVM paravirtualized guest (`CPUID.01H:ECX[31]` Hypervisor Present,
-///    `CPUID.40000000H` signature `"KVMKVMKVM\0\0\0"`, and `CPUID.40000001H:EAX`
-///    bit 3 `KVM_FEATURE_CLOCKSOURCE2`), which exposes a host-synchronized
-///    constant TSC even when QEMU presents `-cpu qemu64`.
-///
-/// QEMU TCG does not advertise either bit and stays on periodic `vvar` updates.
-#[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
-#[inline]
-fn invariant_tsc_available() -> bool {
-    // SAFETY: CPUID leaves 0x1, 0x4000_0000/0x4000_0001 (gated on HV bit), and
-    // 0x8000_0000/0x8000_0007 (gated on max extended leaf) are architecturally safe.
-    unsafe {
-        let ext = core::arch::x86_64::__cpuid(0x8000_0000);
-        if ext.eax >= 0x8000_0007 {
-            let apm = core::arch::x86_64::__cpuid(0x8000_0007);
-            if (apm.edx & (1 << 8)) != 0 {
-                return true;
-            }
-        }
-        let feat = core::arch::x86_64::__cpuid(0x1);
-        if (feat.ecx & (1 << 31)) != 0 {
-            let hv = core::arch::x86_64::__cpuid(0x4000_0000);
-            // "KVMKVMKVM\0\0\0" in EBX, ECX, EDX
-            const KVM_EBX: u32 = u32::from_le_bytes(*b"KVMK");
-            const KVM_ECX: u32 = u32::from_le_bytes(*b"VMKV");
-            const KVM_EDX: u32 = u32::from_le_bytes(*b"M\0\0\0");
-            if hv.ebx == KVM_EBX && hv.ecx == KVM_ECX && hv.edx == KVM_EDX && hv.eax >= 0x4000_0001
-            {
-                let kvm_feat = core::arch::x86_64::__cpuid(0x4000_0001);
-                // KVM_FEATURE_CLOCKSOURCE2 (bit 3) indicates stable KVM clock/TSC.
-                if (kvm_feat.eax & (1 << 3)) != 0 {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-#[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
-#[inline]
-fn invariant_tsc_available() -> bool {
-    false
-}
-
 /// IRQ-safe, lock-free (`try_lock`) update of the shared `vvar` timekeeping page.
 ///
 /// Called from `time::on_timer_tick()` and `time::set_wall_clock_epoch_secs()`.
@@ -556,7 +504,7 @@ pub fn update_vvar_time(monotonic_ns: u64, wall_offset_ns: u64, tsc_now: u64) {
     }
 
     if !CAL_DONE.load(Ordering::Relaxed) {
-        if !invariant_tsc_available() {
+        if !crate::time::invariant_tsc_available() {
             CAL_DONE.store(true, Ordering::Relaxed);
         } else {
             let start_mono = CAL_START_MONO_NS.load(Ordering::Relaxed);

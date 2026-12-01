@@ -10634,18 +10634,18 @@ pub fn syscall_clean_tail_eligible(syscall_num: u64) -> bool {
         | 19 | 20   // readv, writev
         | 21 | 22 | 23 // access, pipe, select
         | 25 | 28   // mremap, madvise
-        | 32 | 33   // dup, dup2
+        | 32 | 33 | 35 // dup, dup2, nanosleep
         | 39        // getpid
         | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 // sockets
         | 72        // fcntl
         | 96        // gettimeofday
         | 102 | 104 | 107 | 108 | 110 | 111 | 121 | 124 // uid/gid/ppid/pgrp/pgid/sid
         | 186       // gettid
-        | 202       // futex
+        | 201 | 202 // time, futex
         | 213 | 232 | 233 // epoll_create, epoll_wait, epoll_ctl
-        | 228 | 229 // clock_gettime, clock_getres
+        | 228 | 229 | 230 // clock_gettime, clock_getres, clock_nanosleep
         | 257 | 262 // openat, newfstatat
-        | 284 | 288 | 290 | 291 | 292 | 293 // eventfd, accept4, eventfd2, epoll_create1, dup3, pipe2
+        | 280 | 283 | 284 | 286 | 287 | 288 | 290 | 291 | 292 | 293 // utimensat, timerfd*, eventfd*, accept4, epoll_create1, dup3, pipe2
         | 318 // getrandom
     )
 }
