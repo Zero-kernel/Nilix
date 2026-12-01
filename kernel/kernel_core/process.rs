@@ -2269,6 +2269,7 @@ impl MmState {
     ) {
         self.dumpable = !at_secure;
         self.user_ns = Arc::clone(user_ns);
+        bump_fs_ctx_mutation_seq();
     }
 
     /// M2-1 SLICE-4a: record `pt_frames` (the intermediate PT/PD frames a
@@ -5921,6 +5922,44 @@ impl Process {
         ))
     }
 
+    /// Single-lock identity-bound, LSM-mediated capability allocation + install
+    /// for callers whose `CapEntry` is already built and whose remaining
+    /// publication steps (e.g., `set_cap_id` + `commit_reserved_fd`) are
+    /// infallible. Halves `cap_table` `without_interrupts` + lock acquisitions
+    /// while preserving exact LSM and `R35-AUDIT-1` audit invariants.
+    pub fn allocate_capability_authorized_direct(
+        &self,
+        authority: &CapabilityTableAuthority,
+        authorization: CredentialAuthorization,
+        entry: cap::CapEntry,
+    ) -> Result<(cap::CapId, crate::syscall::AuthorizedCapGrant), SyscallError> {
+        if !self.credentials_match_authorization(&authorization)
+            || !Arc::ptr_eq(&self.cap_table, &authority.table)
+        {
+            return Err(SyscallError::EPERM);
+        }
+        let credentials = authorization.read();
+        let proc_ctx = LsmProcessCtx::new(
+            self.pid,
+            self.tgid,
+            credentials.uid,
+            credentials.gid,
+            credentials.euid,
+            credentials.egid,
+        );
+        lsm::hook_task_cap_modify(&proc_ctx, cap::CapId::INVALID, lsm::cap_op::ALLOCATE)
+            .map_err(|_| SyscallError::EPERM)?;
+        let cap_id = authority
+            .table
+            .allocate(entry)
+            .map_err(crate::syscall::cap_error_to_syscall)?;
+        drop(credentials);
+        Ok((
+            cap_id,
+            crate::syscall::AuthorizedCapGrant::new(cap_id, proc_ctx, authorization),
+        ))
+    }
+
     #[inline]
     pub(crate) fn capability_table_is_shared(&self) -> bool {
         Arc::strong_count(&self.cap_table) > 1
@@ -8184,6 +8223,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                 proc.pid_ns_chain = chain;
                 proc.pid_ns_for_children = target_ns;
                 proc.mount_ns = target_mnt_ns.clone();
+                bump_fs_ctx_mutation_seq();
                 proc.mount_ns_for_children = target_mnt_ns;
                 proc.procfs_unpublished = procfs_unpublished;
                 publication_sources
@@ -10238,6 +10278,23 @@ pub fn syscall_slow_event_seq() -> u64 {
     SYSCALL_SLOW_EVENT_SEQ.0.load(Ordering::SeqCst)
 }
 
+/// Monotonic global epoch bumped whenever any task's filesystem context
+/// (`root`/`cwd`/`umask`), `mount_ns`, `user_ns`, or `SharedCredentials` mutates
+/// (or a task terminates). Lets `vfs::OperationContext::revalidate()` prove
+/// invariance in one L1 cache load instead of re-locking `Process` + `proc.fs`.
+static FS_CTX_MUTATION_SEQ: SyscallSlowEventSeq = SyscallSlowEventSeq(AtomicU64::new(1));
+
+#[inline]
+pub fn bump_fs_ctx_mutation_seq() {
+    // Monotonic invalidation sequence for VFS OperationContext revalidation, never an identity. lint-fetch-add: allow
+    FS_CTX_MUTATION_SEQ.0.fetch_add(1, Ordering::SeqCst);
+}
+
+#[inline]
+pub fn fs_ctx_mutation_seq() -> u64 {
+    FS_CTX_MUTATION_SEQ.0.load(Ordering::SeqCst)
+}
+
 /// Explicit allowlist of hot syscalls that CANNOT self-mutate `rseq_addr`,
 /// `poll_restore_blocked`, `blocked` signal mask, `sigactions`, `exec_handoff`,
 /// `exec_in_progress`, or `thread_group` membership. Any asynchronous or
@@ -11315,6 +11372,7 @@ impl SharedCredentials {
         // lint-fetch-add: allow - generation counter, wrapping is safe
         self.generation.fetch_add(1, Ordering::Release);
         bump_syscall_slow_event_seq();
+        bump_fs_ctx_mutation_seq();
     }
 
     /// Add one reader unit unless a writer has claimed admission.
@@ -11468,6 +11526,7 @@ impl SharedCredentials {
         *self.credentials.write() = Credentials::with_ids(65534, 65534, 65534, 65534);
         self.generation.store(0, Ordering::Release);
         bump_syscall_slow_event_seq();
+        bump_fs_ctx_mutation_seq();
     }
 }
 
@@ -13274,6 +13333,16 @@ pub fn sync_kpti_cr3() {
 pub fn get_process(pid: ProcessId) -> Option<ProcessArc> {
     let table = PROCESS_TABLE.read();
     table.get(pid).and_then(|slot| slot.clone())
+}
+
+/// Borrow `&ProcessArc` directly under `PROCESS_TABLE.read()` without atomic
+/// `Arc::clone` / `Arc::drop`. Callers MUST respect the documented lock order
+/// (`PROCESS_TABLE -> Process`) and must never re-acquire `PROCESS_TABLE` inside `f`.
+#[inline]
+pub fn with_process_ref<R>(pid: ProcessId, f: impl FnOnce(&ProcessArc) -> R) -> Option<R> {
+    let table = PROCESS_TABLE.read();
+    let proc_ref = table.get(pid)?.as_ref()?;
+    Some(f(proc_ref))
 }
 
 /// R171-G5-1 FIX: non-blocking `PROCESS_TABLE` lookup for IRQ / timer-tick context.
@@ -15366,6 +15435,7 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
 /// cross-subsystem detach on never-joined cgroup/cpuset/IPC subsystems.
 pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     bump_syscall_slow_event_seq();
+    bump_fs_ctx_mutation_seq();
     let mut teardown_completed = false;
     if let Some(process) = get_process(pid) {
         let children_to_reparent: AdmittedVec<ProcessId>;

@@ -1928,7 +1928,7 @@ impl FileOps for PipeHandle {
         let raw = raw.cast::<()>();
         kernel_core::poll::PollArm::Dyn {
             probe: unsafe {
-                kernel_core::poll::OwnedPollProbe::from_raw_owned(
+                kernel_core::poll::OwnedPollProbe::from_raw_owned_lockfree(
                     raw,
                     pipe_poll_status_read,
                     pipe_poll_status_write,

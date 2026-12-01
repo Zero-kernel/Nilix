@@ -10,6 +10,7 @@ impl Vfs {
     pub const fn new() -> Self {
         Self {
             mount_tables: RwLock::new(mm::AdmittedMap::new(HeapClass::Vfs)),
+            root_mount_table: spin::Once::new(),
             devfs: RwLock::new(None),
             retirement: RwLock::new(None),
             exec_handles: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
@@ -161,7 +162,17 @@ impl Vfs {
         &self,
         ns: &Arc<MountNamespace>,
     ) -> Result<Arc<NamespaceMountTable>, FsError> {
-        if let Some(table) = self.mount_tables.read().get(&ns.id()) {
+        let ns_id = ns.id();
+        let is_root_ns = ns_id == ROOT_MNT_NAMESPACE.id();
+        if is_root_ns {
+            if let Some(table) = self.root_mount_table.get() {
+                return Ok(Arc::clone(table));
+            }
+        }
+        if let Some(table) = self.mount_tables.read().get(&ns_id) {
+            if is_root_ns {
+                let _ = self.root_mount_table.call_once(|| Arc::clone(table));
+            }
             return Ok(table.clone());
         }
         let parent = ns
@@ -170,12 +181,18 @@ impl Vfs {
             .transpose()?;
         let prepared = NamespaceMountTable::try_new(parent.as_deref())?;
         let mut registry = self.mount_tables.write();
-        if let Some(table) = registry.get(&ns.id()) {
+        if let Some(table) = registry.get(&ns_id) {
+            if is_root_ns {
+                let _ = self.root_mount_table.call_once(|| Arc::clone(table));
+            }
             return Ok(table.clone());
         }
         registry
-            .try_insert(ns.id(), prepared.clone())
+            .try_insert(ns_id, prepared.clone())
             .map_err(|_| FsError::NoMem)?;
+        if is_root_ns {
+            let _ = self.root_mount_table.call_once(|| Arc::clone(&prepared));
+        }
         Ok(prepared)
     }
 
@@ -617,6 +634,7 @@ impl Vfs {
             resolve,
             prepare,
             context,
+            lsm::is_permissive_noop(),
             |context, _path, stat| {
                 lsm::hook_file_open(
                     &context.subject,
@@ -672,6 +690,7 @@ impl Vfs {
             resolve,
             prepare,
             context,
+            false,
             authorize,
         )
         .map(|(fd, _)| fd)
@@ -687,6 +706,7 @@ impl Vfs {
         resolve: ResolveFlags,
         prepare: P,
         context: OperationContext,
+        authorize_is_noop: bool,
         mut authorize: H,
     ) -> Result<(FileDescriptor, Option<(u64, u64, u32)>), FsError>
     where
@@ -718,6 +738,43 @@ impl Vfs {
             Ok(stat)
         };
         let table = self.ensure_namespace_table(&context.namespace)?;
+
+        // Single-pass existing-file open fast path: when `authorize` is proven to
+        // be the built-in `PermissivePolicy` no-op and `O_CREAT` is unset, we
+        // can validate `check_file` (leaf inode stat + DAC check) under Pass 1's
+        // `topology::read()` + `table.view.read()` without dropping and
+        // re-acquiring both locks for Pass 2.
+        if authorize_is_noop && !flags.is_create() {
+            let (resolved, stat_summary) = {
+                let _topology = topology::read();
+                let view = table.view.read();
+                context.revalidate()?;
+                let base = match base_handle {
+                    Some(h) => Some(h.resolved_path(&view)?),
+                    None => None,
+                };
+                let (plan, _) = path::resolve_at_tracked(
+                    &context,
+                    &view,
+                    base.as_ref(),
+                    name,
+                    resolve,
+                    final_link,
+                    false,
+                )?;
+                let path = plan.found()?;
+                let stat = check_file(&path)?;
+                let summary = (stat.dev, stat.ino, stat.mode.to_raw());
+                (path, summary)
+            };
+            let prepared = if flags.is_truncate() && flags.is_writable() {
+                prepared.try_bind_path(&resolved, context)?
+            } else {
+                prepared.bind_mount_only_owned(resolved.mount)
+            };
+            let fd = resolved.inode.open(flags, prepared)?;
+            return Ok((fd, Some(stat_summary)));
+        }
         let (plan, static_no_symlink, seq_before) = {
             let _topology = topology::read();
             let seq = topology::sequence();
@@ -878,12 +935,13 @@ impl Vfs {
             }
             authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
         }
-        let prepared = if flags.is_truncate() && flags.is_writable() {
-            prepared.bind_path(&resolved, context)
+        let fd = if flags.is_truncate() && flags.is_writable() {
+            let prepared = prepared.try_bind_path(&resolved, context)?;
+            resolved.inode.open(flags, prepared)?
         } else {
-            prepared.bind_mount_only(&resolved)
+            let prepared = prepared.bind_mount_only_owned(resolved.mount);
+            resolved.inode.open(flags, prepared)?
         };
-        let fd = resolved.inode.clone().open(flags, prepared)?;
         Ok((fd, authorized_stat_summary))
     }
 

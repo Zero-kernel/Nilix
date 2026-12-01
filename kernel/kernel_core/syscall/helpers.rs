@@ -790,7 +790,7 @@ pub(super) const SMALL_IO_STACK_BUF: usize = 256;
 /// Stack-or-heap scratch buffer for `sys_read`/`sys_write`/`sys_writev_console`.
 pub(super) enum IoScratchBuffer {
     Stack {
-        buf: [u8; SMALL_IO_STACK_BUF],
+        buf: core::mem::MaybeUninit<[u8; SMALL_IO_STACK_BUF]>,
         len: usize,
     },
     Heap(AdmittedVec<u8>),
@@ -800,10 +800,13 @@ impl IoScratchBuffer {
     #[inline]
     pub(super) fn try_zeroed(len: usize) -> Result<Self, SyscallError> {
         if len <= SMALL_IO_STACK_BUF {
-            Ok(Self::Stack {
-                buf: [0u8; SMALL_IO_STACK_BUF],
-                len,
-            })
+            let mut buf = core::mem::MaybeUninit::<[u8; SMALL_IO_STACK_BUF]>::uninit();
+            // SAFETY: `len <= SMALL_IO_STACK_BUF`; zero-initialize the exact active
+            // prefix `[..len]` before exposing it via `as_slice` / `as_mut_slice`.
+            unsafe {
+                core::ptr::write_bytes(buf.as_mut_ptr().cast::<u8>(), 0, len);
+            }
+            Ok(Self::Stack { buf, len })
         } else {
             Ok(Self::Heap(try_admitted_zeroed_io_buffer(len)?))
         }
@@ -812,7 +815,11 @@ impl IoScratchBuffer {
     #[inline]
     pub(super) fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Stack { buf, len } => &buf[..*len],
+            Self::Stack { buf, len } => {
+                // SAFETY: `try_zeroed` initialized the exact `[..*len]` prefix.
+                // lint-repr-c-copy: allow (u8 byte slice, zero padding)
+                unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), *len) }
+            }
             Self::Heap(vec) => vec.as_slice(),
         }
     }
@@ -820,7 +827,11 @@ impl IoScratchBuffer {
     #[inline]
     pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
         match self {
-            Self::Stack { buf, len } => &mut buf[..*len],
+            Self::Stack { buf, len } => {
+                // SAFETY: `try_zeroed` initialized the exact `[..*len]` prefix.
+                // lint-repr-c-copy: allow (u8 byte slice, zero padding)
+                unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), *len) }
+            }
             Self::Heap(vec) => vec.as_mut_slice(),
         }
     }
@@ -1355,12 +1366,25 @@ impl PreparedVfsOpen {
     }
 }
 
+/// Single-lock process/fs/namespace snapshot captured in `sys_open_internal`
+/// and passed to VFS so `OperationContext` does not re-acquire `Process.lock()`.
+pub struct VfsOpenProcessSnapshot {
+    pub pid: crate::process::ProcessId,
+    pub tgid: crate::process::ProcessId,
+    pub process: crate::process::ProcessArc,
+    pub mount_ns: alloc::sync::Arc<crate::mount_namespace::MountNamespace>,
+    pub user_ns: alloc::sync::Arc<crate::user_namespace::UserNamespace>,
+    pub fs: crate::fs_context::FsContextState,
+    pub umask: u16,
+    pub snapshot_seq: u64,
+}
+
 pub type VfsOpenCallback = fn(
     &str,
     u32,
     u32,
     &crate::process::CredentialAuthorization,
-    Option<&crate::process::ProcessArc>,
+    Option<VfsOpenProcessSnapshot>,
 ) -> Result<PreparedVfsOpen, SyscallError>;
 
 /// VFS 打开文件回调类型（带 resolve 标志，用于 openat2）
@@ -2432,6 +2456,15 @@ pub(super) fn prepare_cap_allocation_authorized<'a>(
     process.prepare_capability_allocation_authorized(authority, authorization)
 }
 
+pub(super) fn allocate_cap_authorized_direct(
+    process: &crate::process::Process,
+    authority: &crate::process::CapabilityTableAuthority,
+    authorization: crate::process::CredentialAuthorization,
+    entry: cap::CapEntry,
+) -> Result<(cap::CapId, AuthorizedCapGrant), SyscallError> {
+    process.allocate_capability_authorized_direct(authority, authorization, entry)
+}
+
 pub fn prepare_process_cap_allocation_authorized<'a>(
     process: &crate::process::Process,
     authority: &'a crate::process::CapabilityTableAuthority,
@@ -2449,6 +2482,24 @@ pub struct AuthorizedCapGrant {
         KernelCapAllocationAuditEmitter,
         crate::process::CredentialAuthorization,
     >,
+}
+
+impl AuthorizedCapGrant {
+    #[inline]
+    pub(crate) fn new(
+        cap_id: cap::CapId,
+        proc_ctx: lsm::ProcessCtx,
+        authorization: crate::process::CredentialAuthorization,
+    ) -> Self {
+        Self {
+            pending_audit: PendingCapAllocationAudit::new(
+                cap_id,
+                proc_ctx,
+                authorization,
+                KernelCapAllocationAuditEmitter,
+            ),
+        }
+    }
 }
 
 pub(super) trait CapAllocationAuditEmitter {

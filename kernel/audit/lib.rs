@@ -3401,6 +3401,70 @@ pub fn emit_capability_event(
     errno: i32,
     timestamp: u64,
 ) -> Result<(), AuditError> {
+    if outcome == AuditOutcome::Success
+        && matches!(op, AuditCapOperation::Allocate | AuditCapOperation::Revoke)
+    {
+        if !AUDIT_ACTIVE.load(Ordering::Acquire) {
+            return if !AUDIT_ENABLED.load(Ordering::Acquire) {
+                Err(AuditError::Disabled)
+            } else {
+                Err(AuditError::Uninitialized)
+            };
+        }
+        let resolved_ts = if timestamp == 0 {
+            current_audit_timestamp()
+        } else {
+            timestamp
+        };
+        let target = target_pid.unwrap_or(0) as u64;
+        let staged = interrupts::without_interrupts(|| {
+            let c = current_audit_cpu();
+            if c >= MAX_AUDIT_CPUS {
+                return false;
+            }
+            let mut buf = PER_CPU_AUDIT[c].buf.lock();
+            if buf.len < PER_CPU_AUDIT_BATCH {
+                if buf.len == 0 {
+                    PENDING_CPU_MASK.fetch_or(1u64 << c, Ordering::SeqCst);
+                }
+                // Monotonic global ordering sequence, never an identity. lint-fetch-add: allow
+                let accept_seq = AUDIT_ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
+                let tail = (buf.head + buf.len) & PER_CPU_AUDIT_MASK;
+                let dst = buf.events[tail].as_mut_ptr();
+                // SAFETY: `dst` points to a valid uninitialized `PendingAuditEvent` slot
+                // owned exclusively while holding `PER_CPU_AUDIT[c].buf`; every field is
+                // initialized before incrementing `buf.len`.
+                unsafe {
+                    core::ptr::addr_of_mut!((*dst).accept_seq).write(accept_seq);
+                    core::ptr::addr_of_mut!((*dst).timestamp).write(resolved_ts);
+                    core::ptr::addr_of_mut!((*dst).kind).write(AuditKind::Security);
+                    core::ptr::addr_of_mut!((*dst).outcome).write(AuditOutcome::Success);
+                    core::ptr::addr_of_mut!((*dst).subject).write(subject);
+                    core::ptr::addr_of_mut!((*dst).object)
+                        .write(AuditObject::Capability { cap_id });
+                    core::ptr::addr_of_mut!((*dst).args).write([
+                        AuditSecurityClass::Capability as u64,
+                        op as u64,
+                        target,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    core::ptr::addr_of_mut!((*dst).arg_count).write(3);
+                    core::ptr::addr_of_mut!((*dst).errno).write(errno);
+                }
+                buf.len += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if staged {
+            return Ok(());
+        }
+    }
+
     let args = [
         AuditSecurityClass::Capability as u64,
         op as u64,

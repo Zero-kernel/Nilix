@@ -671,7 +671,7 @@ pub struct PreparedFileHandle {
     descriptor: PreparedFileDescriptor<FileHandle>,
     offset: SharedFileOffset,
     owner: Option<FileLifetime>,
-    context: Option<crate::context::OperationContext>,
+    context: Option<alloc::boxed::Box<crate::context::OperationContext>>,
 }
 
 #[derive(Clone)]
@@ -713,18 +713,25 @@ impl PreparedFileHandle {
         self
     }
 
-    pub(crate) fn bind_path(
+    pub(crate) fn try_bind_path(
         mut self,
         path: &crate::path::ResolvedPath,
         context: crate::context::OperationContext,
-    ) -> Self {
+    ) -> Result<Self, FsError> {
+        let boxed = alloc::boxed::Box::try_new(context).map_err(|_| FsError::NoMem)?;
         self.owner = Some(FileLifetime::Mount(path.mount.clone()));
-        self.context = Some(context);
-        self
+        self.context = Some(boxed);
+        Ok(self)
     }
 
     pub(crate) fn bind_mount_only(mut self, path: &crate::path::ResolvedPath) -> Self {
         self.owner = Some(FileLifetime::Mount(path.mount.clone()));
+        self.context = None;
+        self
+    }
+
+    pub(crate) fn bind_mount_only_owned(mut self, mount: Arc<crate::path::Mount>) -> Self {
+        self.owner = Some(FileLifetime::Mount(mount));
         self.context = None;
         self
     }
@@ -788,7 +795,8 @@ pub struct FileHandle {
     pub inode: Arc<dyn Inode>,
     owner: FileLifetime,
     pub(crate) has_pending_context: core::sync::atomic::AtomicBool,
-    pub(crate) pending_context: spin::Mutex<Option<crate::context::OperationContext>>,
+    pub(crate) pending_context:
+        spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>,
     /// Current file offset (shared via Arc for clone to share offset)
     pub offset: SharedFileOffset,
     /// Original immutable access/creation flags. Read current status via flags().
@@ -1098,7 +1106,131 @@ impl FileHandle {
     }
 }
 
+/// Stack-inline direct I/O handle for non-FIFO regular [`FileHandle`] descriptors,
+/// allowing `sys_read`/`sys_write` to execute under ONE `Process.lock()` without
+/// re-entering `PROCESS_TABLE.read()` + `Process.lock()` through `fd_read_callback`.
+struct FileDirectRw {
+    inode: Arc<dyn Inode>,
+    _owner: FileLifetime,
+    offset: SharedFileOffset,
+    flags: OpenFlags,
+    seekable: bool,
+}
+
+impl kernel_core::poll::DirectRwInline for FileDirectRw {
+    fn read_with_commit(
+        &self,
+        buf: &mut [u8],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        if self.inode.is_dir() {
+            return Err(SyscallError::EISDIR);
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_readable() {
+            return Err(SyscallError::EBADF);
+        }
+
+        // R180-L1: exact transactional copyout-before-offset-advance contract
+        // matching `ipc::fd_read_callback`.
+        let mut offset = self.offset.lock();
+        let mut commit_error = None;
+        let mut committed_len = None;
+        let mut committed_next_offset = None;
+        let staging_capacity = buf.len();
+        let mut commit = |bytes: &[u8]| {
+            if committed_len.is_some() {
+                return Err(FsError::Io);
+            }
+            if bytes.len() > staging_capacity {
+                commit_error = Some(SyscallError::EIO);
+                return Err(FsError::Io);
+            }
+            let advance = match u64::try_from(bytes.len()) {
+                Ok(advance) => advance,
+                Err(_) => {
+                    commit_error = Some(SyscallError::EOVERFLOW);
+                    return Err(FsError::Io);
+                }
+            };
+            let next_offset = match offset.checked_add(advance) {
+                Some(next) => next,
+                None => {
+                    commit_error = Some(SyscallError::EOVERFLOW);
+                    return Err(FsError::Io);
+                }
+            };
+            match copyout(bytes) {
+                Ok(()) => {
+                    committed_len = Some(bytes.len());
+                    committed_next_offset = Some(next_offset);
+                    Ok(())
+                }
+                Err(error) => {
+                    commit_error = Some(error);
+                    Err(FsError::Io)
+                }
+            }
+        };
+        let count_result = self.inode.read_at_with_commit(*offset, buf, &mut commit);
+        drop(commit);
+        if let Some(error) = commit_error {
+            return Err(error);
+        }
+        let count = match (count_result, committed_len) {
+            (Ok(0), None) => 0,
+            (Ok(_), Some(committed)) | (Err(_), Some(committed)) => committed.min(buf.len()),
+            (Ok(_), None) => return Err(SyscallError::from(FsError::Io)),
+            (Err(error), None) => return Err(SyscallError::from(error)),
+        };
+        if let Some(next_offset) = committed_next_offset {
+            *offset = next_offset;
+        }
+        Ok(count)
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, SyscallError> {
+        if self.inode.is_dir() {
+            return Err(SyscallError::EISDIR);
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Err(SyscallError::EBADF);
+        }
+        let mut offset = self.offset.lock();
+        let write_pos = if cur_flags.is_append() {
+            self.inode.stat().map_err(SyscallError::from)?.size
+        } else {
+            *offset
+        };
+        let written = self
+            .inode
+            .write_at(write_pos, buf)
+            .map_err(SyscallError::from)?;
+        if self.seekable {
+            *offset = write_pos.saturating_add(written as u64);
+        }
+        Ok(written)
+    }
+}
+
 impl FileOps for FileHandle {
+    fn direct_rw_arm(&self) -> Option<kernel_core::poll::OwnedDirectRw> {
+        if self.fifo_end.is_some() || self.has_pending_context.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(kernel_core::poll::OwnedDirectRw::from_inline_ops(
+            FileDirectRw {
+                inode: Arc::clone(&self.inode),
+                _owner: self.owner.clone(),
+                offset: self.offset.clone(),
+                flags: self.flags,
+                seekable: self.seekable,
+            },
+        ))
+    }
     fn poll_arm(&self) -> kernel_core::poll::PollArm {
         if let Some(ref fifo) = self.fifo_end {
             return fifo.poll_arm();

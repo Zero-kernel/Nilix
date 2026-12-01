@@ -192,6 +192,9 @@ pub(crate) fn permission_bits_allow(
 /// Global VFS registry; namespace identities own tables through their destruction hook.
 pub struct Vfs {
     mount_tables: RwLock<mm::AdmittedMap<NamespaceId, Arc<crate::path::NamespaceMountTable>>>,
+    /// Lock-free cached handle for the immortal root mount namespace (`id == 0`),
+    /// avoiding `mount_tables.read()` + `BTreeMap` lookup on every root-ns open.
+    root_mount_table: spin::Once<Arc<crate::path::NamespaceMountTable>>,
     devfs: RwLock<Option<Arc<DevFs>>>,
     retirement: RwLock<Option<Arc<crate::topology::Retirement<crate::path::Mount>>>>,
     exec_handles: RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
@@ -376,16 +379,16 @@ fn vfs_open_callback(
     flags: u32,
     mode: u32,
     authorization: &kernel_core::process::CredentialAuthorization,
-    entry_proc: Option<&kernel_core::process::ProcessArc>,
+    snapshot: Option<kernel_core::syscall::VfsOpenProcessSnapshot>,
 ) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
-    prepare_syscall_open_at_with_proc(
+    prepare_syscall_open_at_with_snapshot(
         -100,
         path,
         flags,
         mode,
         ResolveFlags::empty(),
         authorization,
-        entry_proc,
+        snapshot,
     )
 }
 
@@ -470,17 +473,25 @@ fn prepare_syscall_open_at(
     resolve_flags: ResolveFlags,
     authorization: &kernel_core::process::CredentialAuthorization,
 ) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
-    prepare_syscall_open_at_with_proc(dirfd, path, flags, mode, resolve_flags, authorization, None)
+    prepare_syscall_open_at_with_snapshot(
+        dirfd,
+        path,
+        flags,
+        mode,
+        resolve_flags,
+        authorization,
+        None,
+    )
 }
 
-fn prepare_syscall_open_at_with_proc(
+fn prepare_syscall_open_at_with_snapshot(
     dirfd: i32,
     path: &str,
     flags: u32,
     mode: u32,
     resolve_flags: ResolveFlags,
     authorization: &kernel_core::process::CredentialAuthorization,
-    entry_proc: Option<&kernel_core::process::ProcessArc>,
+    snapshot: Option<kernel_core::syscall::VfsOpenProcessSnapshot>,
 ) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
     let open_flags = OpenFlags::from_bits(flags);
     let perm = (mode & 0o7777) as u16;
@@ -491,16 +502,9 @@ fn prepare_syscall_open_at_with_proc(
     #[cfg(not(feature = "open_fault_probe"))]
     let prepare = PreparedFileHandle::try_new;
 
-    let op_ctx = match entry_proc {
-        Some(proc_arc) => {
-            let pid = kernel_core::current_pid().ok_or(SyscallError::EACCES)?;
-            crate::context::OperationContext::from_process(
-                pid,
-                proc_arc.clone(),
-                Some(authorization),
-            )
-            .map_err(fs_error_to_syscall)?
-        }
+    let op_ctx = match snapshot {
+        Some(snap) => crate::context::OperationContext::from_snapshot(snap, authorization)
+            .map_err(fs_error_to_syscall)?,
         None => crate::context::OperationContext::current_using(Some(authorization))
             .map_err(fs_error_to_syscall)?,
     };

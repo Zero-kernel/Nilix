@@ -496,13 +496,19 @@ impl EpollInstance {
             return Ok(0);
         }
 
-        // Single-watch level-triggered fast path: check BEFORE allocating or
-        // zero-initializing the 16-slot `SnapBuf` / `ProbeResult` / `RollbackEntry`
-        // stack arrays (~2 KiB). No `EPOLLET` edge state, no `EPOLLONESHOT`
-        // disarm/rollback, and `rr_cursor` is trivially 0 for a single watch.
+        // Single-watch level-triggered fast path: check BEFORE entering the
+        // multi-watch slow path (which reserves ~2 KiB of stack arrays). No
+        // `EPOLLET` edge state, no `EPOLLONESHOT` disarm/rollback, and
+        // `rr_cursor` is trivially 0 for a single watch. For lock-free probes
+        // (e.g., `Pipe`), probe directly in place under `self.inner.lock()`
+        // with zero `Arc::clone`/`Arc::drop`.
         enum FastOrGeneral {
             Empty,
-            SingleLt {
+            SingleLtReady {
+                events: u32,
+                data: u64,
+            },
+            SingleLtProbe {
                 target: EpollTarget,
                 events: u32,
                 data: u64,
@@ -523,10 +529,36 @@ impl EpollInstance {
                     && (w.events & (EPOLLET | EPOLLONESHOT)) == 0
                     && w.last_ready_bits == 0
                 {
-                    FastOrGeneral::SingleLt {
-                        target: w.target.clone(),
-                        events: w.events,
-                        data: w.data,
+                    if let EpollTarget::Dyn { probe, write_end } = &w.target {
+                        if probe.is_lockfree() {
+                            let status = if *write_end {
+                                probe.poll_status_write()
+                            } else {
+                                probe.poll_status_read()
+                            };
+                            let computed = poll_status_to_epoll_bits(&status);
+                            let masked = mask_epoll_events(w.events, computed);
+                            if masked == 0 {
+                                FastOrGeneral::Empty
+                            } else {
+                                FastOrGeneral::SingleLtReady {
+                                    events: masked,
+                                    data: w.data,
+                                }
+                            }
+                        } else {
+                            FastOrGeneral::SingleLtProbe {
+                                target: w.target.clone(),
+                                events: w.events,
+                                data: w.data,
+                            }
+                        }
+                    } else {
+                        FastOrGeneral::SingleLtProbe {
+                            target: w.target.clone(),
+                            events: w.events,
+                            data: w.data,
+                        }
                     }
                 } else {
                     FastOrGeneral::General
@@ -537,7 +569,12 @@ impl EpollInstance {
         };
         match fast_check {
             FastOrGeneral::Empty => return Ok(0),
-            FastOrGeneral::SingleLt {
+            FastOrGeneral::SingleLtReady { events, data } => {
+                out[0] = ReadyEpollEvent { events, data };
+                commit_fn(&out[..1])?;
+                return Ok(1);
+            }
+            FastOrGeneral::SingleLtProbe {
                 target,
                 events,
                 data,
@@ -555,9 +592,20 @@ impl EpollInstance {
                 commit_fn(&out[..1])?;
                 return Ok(1);
             }
-            FastOrGeneral::General => {}
+            FastOrGeneral::General => self.collect_ready_events_slow(cap, out, commit_fn),
         }
+    }
 
+    #[inline(never)]
+    fn collect_ready_events_slow<F>(
+        &self,
+        cap: usize,
+        out: &mut [ReadyEpollEvent],
+        commit_fn: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnOnce(&[ReadyEpollEvent]) -> Result<(), SyscallError>,
+    {
         struct SnapItem {
             watch_id: u64,
             wait_key: WaitKey,
@@ -939,8 +987,18 @@ impl EpollInstance {
 
     /// Snapshot the monotonic notification sequence strictly BEFORE scanning
     /// readiness (read-only, never clobbers sibling `epoll_wait` threads).
+    /// Direct callers without an [`crate::wait_key::EpollWaiterGuard`] arm the
+    /// fail-closed unscoped latch so `notify_wait_key` always advances `notify_seq`.
     #[inline]
     pub fn begin_scan(&self) -> u64 {
+        crate::wait_key::note_unscoped_epoll_scan();
+        self.notify_seq.load(Ordering::SeqCst)
+    }
+
+    /// Snapshot `notify_seq` while the caller holds an active
+    /// [`crate::wait_key::EpollWaiterGuard`].
+    #[inline]
+    pub fn begin_scan_armed(&self, _guard: &crate::wait_key::EpollWaiterGuard) -> u64 {
         self.notify_seq.load(Ordering::SeqCst)
     }
 

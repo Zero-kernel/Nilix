@@ -196,6 +196,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         }
         if let Some(ref new_ns) = prepared_mount_ns {
             proc.mount_ns = new_ns.clone();
+            crate::process::bump_fs_ctx_mutation_seq();
             proc.mount_ns_for_children = new_ns.clone();
         }
         Ok(())
