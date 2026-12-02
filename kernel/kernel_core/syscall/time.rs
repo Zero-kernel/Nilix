@@ -58,12 +58,21 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
         // safe point this loop never reached). Break to EINTR so the task unwinds to that safe
         // point (kill honored there; handler delivered on syscall return).
         if let Some(pid) = current_pid() {
-            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+            if wait_should_abort(pid) {
                 interrupted = true;
                 break;
             }
-            if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                continue;
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::None => {}
+                super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    interrupted = true;
+                    break;
+                }
+            }
+            if crate::signal::has_deliverable_signal(pid) {
+                interrupted = true;
+                break;
             }
         }
         // Allow other processes to run
@@ -306,12 +315,21 @@ pub(super) fn sys_clock_nanosleep(
     let mut interrupted = false;
     while crate::time::monotonic_ns() < deadline_mono {
         if let Some(pid) = current_pid() {
-            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+            if wait_should_abort(pid) {
                 interrupted = true;
                 break;
             }
-            if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                continue;
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::None => {}
+                super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    interrupted = true;
+                    break;
+                }
+            }
+            if crate::signal::has_deliverable_signal(pid) {
+                interrupted = true;
+                break;
             }
         }
         crate::reschedule_if_needed();

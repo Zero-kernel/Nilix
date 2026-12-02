@@ -1035,8 +1035,9 @@ pub enum PtraceTrapOutcome {
 
 /// Tracee-side safe-point stop core: publishes a waitable ptrace stop AFTER
 /// verifying the tracee's Ring-3 `SyscallFrame` is saved on its own kernel
-/// stack, drops all `Arc<Process>` references, wakes the tracer, and parks in
-/// `wait_for_ptrace_resume` (returning `Some(exit_code)` if killed).
+/// stack, drops all `Arc<Process>` references, wakes the tracer, parks in
+/// `wait_for_ptrace_resume`, and commits any tracer-edited TLS bases on this
+/// CPU before returning (returning `Some(exit_code)` if killed).
 fn park_tracee_in_ptrace_stop(
     pid: ProcessId,
     sig: u8,
@@ -1078,41 +1079,305 @@ fn park_tracee_in_ptrace_stop(
     };
     // All `Arc<Process>` handles are dropped before parking.
     notify_tracer_of_ptrace_event(tracer_pid, pid);
-    crate::process::wait_for_ptrace_resume(pid, generation)
+    let fatal = crate::process::wait_for_ptrace_resume(pid, generation);
+    if fatal.is_none() {
+        // Apply any `fs_base`/`gs_base` edits performed via `PTRACE_SETREGS` on
+        // this CPU even when the tracer resumed us before `switch_context` ran.
+        if let Some(proc_arc) = get_process(pid) {
+            let (fs_base, gs_base) = {
+                let proc = proc_arc.lock();
+                (proc.fs_base, proc.gs_base)
+            };
+            stage_pending_tls_bases(fs_base, gs_base);
+        }
+    }
+    fatal
 }
 
-/// Acknowledge a pending per-thread `PTRACE_ATTACH` or `PTRACE_INTERRUPT` stop
-/// from an interruptible syscall wait loop (`rt_sigsuspend`, `rt_sigtimedwait`,
-/// `nanosleep`, `clock_nanosleep`, `poll`, `epoll_wait`, `wait4`, etc.).
-///
-/// Returns `true` when a ptrace stop was taken; callers then re-check
-/// `wait_should_abort` / `has_deliverable_signal` and resume waiting if the
-/// tracer continued without injecting a deliverable signal or kill.
-pub(crate) fn maybe_handle_ptrace_stop_in_wait(pid: ProcessId) -> bool {
-    if crate::process::active_ptrace_count() == 0 {
-        return false;
-    }
-    let (req_sig, req_ev) = {
+/// Result of attempting to commit and park a pending `ptrace_request_stop_sig`.
+enum PendingStopPark {
+    /// No pending stop request or frame/state was not committable (request left intact).
+    NotCommitted,
+    /// Stop was atomically published, parked, and resumed (`Some(code)` if killed).
+    Committed(Option<i32>),
+}
+
+/// Atomically verify the live syscall frame, mark the tracee ptrace-stopped,
+/// and consume `ptrace_request_stop_sig` ONLY when the stop is committed.
+/// Leaves `ptrace_request_stop_sig` untouched if the frame is unavailable.
+fn park_pending_ptrace_request_stop(
+    pid: ProcessId,
+    publish_ret_val: Option<i64>,
+) -> PendingStopPark {
+    let (tracer_pid, generation) = {
         let Some(proc_arc) = get_process(pid) else {
-            return false;
+            return PendingStopPark::NotCommitted;
         };
         let mut proc = proc_arc.lock();
-        if proc.tracer_pid.is_none() || proc.ptrace_request_stop_sig == 0 {
-            return false;
-        }
-        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        let Some(tpid) = proc.tracer_pid else {
+            return PendingStopPark::NotCommitted;
+        };
+        if proc.ptrace_request_stop_sig == 0
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
             || proc
                 .pending_kill
                 .load(core::sync::atomic::Ordering::Acquire)
         {
-            return false;
+            return PendingStopPark::NotCommitted;
         }
-        let sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
-        let ev = core::mem::take(&mut proc.ptrace_stop_event_code);
-        (sig, ev)
+        let (frame_ptr, owner) = current_syscall_frame_binding();
+        if is_valid_frame_binding(frame_ptr, owner, pid) {
+            proc.saved_frame_ptr = frame_ptr;
+            proc.saved_frame_owner = owner;
+        }
+        let Some(fp) = tracee_saved_frame_mut(&proc) else {
+            return PendingStopPark::NotCommitted;
+        };
+        if !crate::process::try_mark_ptrace_stopped_locked(&mut proc) {
+            return PendingStopPark::NotCommitted;
+        }
+        if let Some(rv) = publish_ret_val {
+            // SAFETY: tracee's own live syscall frame under PCB lock.
+            unsafe {
+                (*fp).rax = rv as u64;
+            }
+        }
+        let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
+        let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+        proc.ptrace_irq_rip_rflags = None;
+        proc.ptrace_stop_sig = req_sig;
+        proc.ptrace_stop_event_code = req_ev;
+        proc.ptrace_stop_pending = true;
+        (tpid, proc.generation)
     };
-    let _ = park_tracee_in_ptrace_stop(pid, req_sig, req_ev, None);
-    true
+    notify_tracer_of_ptrace_event(tracer_pid, pid);
+    let fatal = crate::process::wait_for_ptrace_resume(pid, generation);
+    if fatal.is_none() {
+        if let Some(proc_arc) = get_process(pid) {
+            let (fs_base, gs_base) = {
+                let proc = proc_arc.lock();
+                (proc.fs_base, proc.gs_base)
+            };
+            stage_pending_tls_bases(fs_base, gs_base);
+        }
+    }
+    PendingStopPark::Committed(fatal)
+}
+
+/// Decision returned to interruptible syscall wait loops after checking for
+/// pending ptrace attach/interrupt requests or ptrace signal-delivery stops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitPtraceAction {
+    /// No ptrace stop occurred; continue normal wait logic.
+    None,
+    /// Handled a ptrace stop in place (resumed with no deliverable signal or
+    /// after completing a job-control stop); continue waiting without spurious `EINTR`.
+    ContinueWait,
+    /// Unwind the wait with `EINTR` to `finish_syscall` (e.g., `PTRACE_INTERRUPT`
+    /// under `PTRACE_SYSCALL`, a fatal kill, or a tracer-approved caught handler).
+    AbortToSyscallExit,
+}
+
+/// Acknowledge a pending per-thread `PTRACE_ATTACH`, `PTRACE_INTERRUPT`, or
+/// unblocked ptrace signal-delivery stop (including external `SIGSTOP` and
+/// `SIG_IGN` signals) from an interruptible syscall wait loop (`rt_sigsuspend`,
+/// `rt_sigtimedwait`, `nanosleep`, `clock_nanosleep`, `poll`, `epoll_wait`,
+/// `wait4`, etc.) while preserving exact resume and syscall-restart semantics.
+pub(crate) fn maybe_handle_ptrace_stop_in_wait(pid: ProcessId) -> WaitPtraceAction {
+    if crate::process::active_ptrace_count() == 0 {
+        return WaitPtraceAction::None;
+    }
+
+    enum WaitProbe {
+        None,
+        InterruptUnderSyscall,
+        PendingRequest,
+        PendingSignal(Signal, crate::signal::SigInfo),
+    }
+
+    let probe = {
+        let Some(proc_arc) = get_process(pid) else {
+            return WaitPtraceAction::None;
+        };
+        let mut proc = proc_arc.lock();
+        if proc.tracer_pid.is_none()
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return WaitPtraceAction::None;
+        }
+        if proc.ptrace_request_stop_sig != 0 {
+            if proc.ptrace_stop_event_code == PTRACE_EVENT_STOP && proc.ptrace_syscall_stop {
+                // Linux `PTRACE_INTERRUPT` under `PTRACE_SYSCALL`: unwind the
+                // blocked syscall so the tracer observes the syscall-exit stop
+                // with `-EINTR` and transparent syscall restart on resume.
+                proc.ptrace_interrupt_restart = true;
+                WaitProbe::InterruptUnderSyscall
+            } else {
+                WaitProbe::PendingRequest
+            }
+        } else if proc.wait_pending_bits() != 0 {
+            let actions = *proc.sigactions.lock();
+            let selected = crate::signal::select_for_delivery(
+                proc.wait_pending_bits(),
+                proc.blocked,
+                proc.in_signal_handler,
+                &actions,
+                crate::signal::DeliveryMode::AnyUnblocked,
+            )
+            .filter(|&s| s != Signal::SIGKILL);
+            if let Some(sig) = selected {
+                if proc.claim_pending(sig) {
+                    let si = proc.peek_own_siginfo(sig);
+                    proc.consume_own_pending(sig);
+                    WaitProbe::PendingSignal(sig, si)
+                } else {
+                    WaitProbe::None
+                }
+            } else {
+                WaitProbe::None
+            }
+        } else {
+            WaitProbe::None
+        }
+    };
+
+    match probe {
+        WaitProbe::None => WaitPtraceAction::None,
+        WaitProbe::InterruptUnderSyscall => WaitPtraceAction::AbortToSyscallExit,
+        WaitProbe::PendingRequest => match park_pending_ptrace_request_stop(pid, None) {
+            PendingStopPark::NotCommitted => WaitPtraceAction::None,
+            PendingStopPark::Committed(Some(_fatal)) => WaitPtraceAction::AbortToSyscallExit,
+            PendingStopPark::Committed(None) => finish_wait_after_ptrace_resume(pid),
+        },
+        WaitProbe::PendingSignal(sig, si) => match deliver_ptrace_signal_stop(pid, sig, si) {
+            PtraceSignalDecision::Fatal(_) => WaitPtraceAction::AbortToSyscallExit,
+            PtraceSignalDecision::Suppress => WaitPtraceAction::ContinueWait,
+            PtraceSignalDecision::Deliver(_) => finish_wait_after_ptrace_resume(pid),
+        },
+    }
+}
+
+/// Complete any tracer-approved signal disposition after an in-wait ptrace stop
+/// resumes: fatal signals abort the wait, job-control stops park in-place and
+/// resume waiting after `SIGCONT`, ignored signals resume waiting with zero
+/// spurious `EINTR`, and caught handlers unwind with `EINTR` for delivery.
+fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
+    enum PostWait {
+        ContinueWait,
+        AbortToSyscallExit,
+        JobStop(u64),
+    }
+
+    let (post, fatal_post) = {
+        let Some(proc_arc) = get_process(pid) else {
+            return WaitPtraceAction::ContinueWait;
+        };
+        let mut proc = proc_arc.lock();
+        if proc
+            .pending_kill
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return WaitPtraceAction::AbortToSyscallExit;
+        }
+        let Some(deliver_sig) = proc.ptrace_injected_sig else {
+            return WaitPtraceAction::ContinueWait;
+        };
+        if (proc.blocked & !crate::signal::uncatchable_mask()) & deliver_sig.bit() != 0 {
+            let si = proc
+                .ptrace_injected_siginfo
+                .unwrap_or_else(|| crate::signal::SigInfo::default_for(deliver_sig));
+            if proc.requeue_ptrace_blocked_signal(deliver_sig, si) {
+                proc.ptrace_injected_sig = None;
+                proc.ptrace_injected_siginfo = None;
+            }
+            return WaitPtraceAction::ContinueWait;
+        }
+        let actions = *proc.sigactions.lock();
+        match crate::signal::resolve_disposition(&actions, deliver_sig) {
+            crate::signal::Disposition::Default(crate::signal::SignalAction::Terminate) => {
+                proc.ptrace_injected_sig = None;
+                proc.ptrace_injected_siginfo = None;
+                proc.group_fatal = true;
+                proc.term_sig = deliver_sig.as_u8();
+                let fp = crate::process::request_process_exit_locked(
+                    &mut proc,
+                    crate::signal::signal_exit_code(deliver_sig),
+                    crate::get_ticks(),
+                );
+                (PostWait::AbortToSyscallExit, fp)
+            }
+            crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
+                proc.ptrace_injected_sig = None;
+                proc.ptrace_injected_siginfo = None;
+                if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
+                    proc.thread_group.record_stop_event(deliver_sig.as_u8());
+                }
+                (
+                    PostWait::JobStop(proc.generation),
+                    crate::process::FatalExitPost::None,
+                )
+            }
+            crate::signal::Disposition::Ignored
+            | crate::signal::Disposition::Default(
+                crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
+            ) => {
+                proc.ptrace_injected_sig = None;
+                proc.ptrace_injected_siginfo = None;
+                (PostWait::ContinueWait, crate::process::FatalExitPost::None)
+            }
+            crate::signal::Disposition::Handler { .. } if !proc.in_signal_handler => (
+                PostWait::AbortToSyscallExit,
+                crate::process::FatalExitPost::None,
+            ),
+            crate::signal::Disposition::Handler { .. } => {
+                (PostWait::ContinueWait, crate::process::FatalExitPost::None)
+            }
+        }
+    };
+    let _ = crate::process::finish_process_exit_request(fatal_post);
+    match post {
+        PostWait::ContinueWait => WaitPtraceAction::ContinueWait,
+        PostWait::AbortToSyscallExit => WaitPtraceAction::AbortToSyscallExit,
+        PostWait::JobStop(gen) => {
+            let _ = crate::process::propagate_group_job_control(pid, false);
+            crate::process::notify_parent_of_job_control_event(pid, true);
+            crate::process::wait_for_job_control_resume(pid, gen);
+            WaitPtraceAction::ContinueWait
+        }
+    }
+}
+
+/// Rewind user RIP by 2 bytes (`syscall`) and restore `orig_rax` when
+/// `PTRACE_INTERRUPT` unwound an interruptible wait under `PTRACE_SYSCALL`
+/// and neither the tracer nor a delivered signal handler altered execution.
+pub(crate) fn maybe_commit_ptrace_interrupt_restart(pid: ProcessId, ret_val: &mut i64) {
+    let Some(proc_arc) = get_process(pid) else {
+        return;
+    };
+    let mut proc = proc_arc.lock();
+    if !core::mem::take(&mut proc.ptrace_interrupt_restart) {
+        return;
+    }
+    if proc.in_signal_handler
+        || proc
+            .pending_kill
+            .load(core::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    if let Some(fp) = tracee_saved_frame_mut(&proc) {
+        // SAFETY: tracee's own live syscall frame under PCB lock.
+        unsafe {
+            let rip = (*fp).rcx;
+            if rip >= 2 && crate::signal_frame::is_canonical_user_addr(rip - 2) {
+                (*fp).rcx = rip - 2;
+                *ret_val = proc.ptrace_orig_rax as i64;
+            }
+        }
+    }
 }
 
 /// Syscall-entry ptrace hook: records `orig_rax`, delivers any pending
@@ -1128,7 +1393,7 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
     if crate::process::active_ptrace_count() == 0 {
         return PtraceSyscallEntryOutcome::Continue;
     }
-    let (pending_sig, pending_event, syscall_sig, euid) = {
+    {
         let Some(proc_arc) = get_process(pid) else {
             return PtraceSyscallEntryOutcome::Continue;
         };
@@ -1137,33 +1402,39 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
             return PtraceSyscallEntryOutcome::Continue;
         }
         proc.ptrace_orig_rax = syscall_num;
-        let euid = proc
-            .shared_credentials()
-            .try_read()
-            .map(|c| c.euid)
-            .unwrap_or(0);
-        let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
-        let req_ev = if req_sig != 0 {
-            core::mem::take(&mut proc.ptrace_stop_event_code)
-        } else {
-            0
+        proc.ptrace_interrupt_restart = false;
+    }
+
+    let mut stopped = false;
+    match park_pending_ptrace_request_stop(pid, None) {
+        PendingStopPark::NotCommitted => {}
+        PendingStopPark::Committed(Some(code)) => return PtraceSyscallEntryOutcome::Fatal(code),
+        PendingStopPark::Committed(None) => stopped = true,
+    }
+
+    // Re-read the debugger's restart mode and options AFTER any preceding stop
+    // so switching from `PTRACE_SYSCALL` to `PTRACE_CONT` takes effect immediately.
+    let (syscall_sig, euid) = {
+        let Some(proc_arc) = get_process(pid) else {
+            return PtraceSyscallEntryOutcome::Continue;
         };
-        let sc_sig = if proc.ptrace_syscall_stop {
-            if (proc.ptrace_options as u64 & PTRACE_O_TRACESYSGOOD) != 0 {
+        let proc = proc_arc.lock();
+        if proc.tracer_pid.is_none() || !proc.ptrace_syscall_stop {
+            (0u8, 0u32)
+        } else {
+            let euid = proc
+                .shared_credentials()
+                .try_read()
+                .map(|c| c.euid)
+                .unwrap_or(0);
+            let sc_sig = if (proc.ptrace_options as u64 & PTRACE_O_TRACESYSGOOD) != 0 {
                 Signal::SIGTRAP.as_u8() | 0x80
             } else {
                 Signal::SIGTRAP.as_u8()
-            }
-        } else {
-            0
-        };
-        (req_sig, req_ev, sc_sig, euid)
-    };
-    if pending_sig != 0 {
-        if let Some(code) = park_tracee_in_ptrace_stop(pid, pending_sig, pending_event, None) {
-            return PtraceSyscallEntryOutcome::Fatal(code);
+            };
+            (sc_sig, euid)
         }
-    }
+    };
     if syscall_sig != 0 {
         // Linux x86-64 ABI (`entry_64.S`): expose `rax = -ENOSYS` at syscall-entry
         // stop while `orig_rax` holds the syscall number, so setting `orig_rax = -1`
@@ -1180,8 +1451,9 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
         if let Some(code) = park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
             return PtraceSyscallEntryOutcome::Fatal(code);
         }
+        stopped = true;
     }
-    if pending_sig != 0 || syscall_sig != 0 {
+    if stopped {
         if let Some(proc_arc) = get_process(pid) {
             let proc = proc_arc.lock();
             if let Some(fp) = tracee_saved_frame_mut(&proc) {
@@ -1213,67 +1485,100 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
 /// and, if `PTRACE_SYSCALL` is active, delivers the syscall-exit stop with
 /// `ret_val` visible/modifiable through `PTRACE_GETREGS`/`PTRACE_SETREGS`.
 ///
+/// Re-checks `ptrace_syscall_stop` and `ptrace_options` AFTER any event stop
+/// so switching to `PTRACE_CONT` at `PTRACE_EVENT_EXEC` never parks a second time.
+///
 /// Returns `Some(fatal_exit_code)` if a fatal signal arrived while parked so
 /// callers can unwind/drop any `Arc<Process>` references before terminating.
 pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) -> Option<i32> {
     if crate::process::active_ptrace_count() == 0 {
         return None;
     }
-    let (pending_sig, pending_event, syscall_sig, euid) = {
+
+    // If `PTRACE_INTERRUPT` unwound a blocked wait under `PTRACE_SYSCALL`, report
+    // the syscall-exit stop FIRST (Linux ptrace(2)) and cancel transparent restart
+    // if the tracer modifies `RAX` or `RIP`.
+    let interrupt_syscall_first = {
+        let Some(proc_arc) = get_process(pid) else {
+            return None;
+        };
+        let proc = proc_arc.lock();
+        if proc.tracer_pid.is_none() {
+            return None;
+        }
+        proc.ptrace_interrupt_restart && proc.ptrace_syscall_stop
+    };
+
+    if !interrupt_syscall_first {
+        match park_pending_ptrace_request_stop(pid, Some(*ret_val)) {
+            PendingStopPark::NotCommitted => {}
+            PendingStopPark::Committed(Some(code)) => return Some(code),
+            PendingStopPark::Committed(None) => {
+                if let Some(proc_arc) = get_process(pid) {
+                    let proc = proc_arc.lock();
+                    if let Some(fp) = tracee_saved_frame_mut(&proc) {
+                        // SAFETY: preserve any `rax` edit from the event stop.
+                        *ret_val = unsafe { (*fp).rax as i64 };
+                    }
+                }
+            }
+        }
+    }
+
+    // Re-read the debugger's restart mode and options AFTER any preceding stop.
+    let (syscall_sig, euid, pre_stop_rip) = {
         let Some(proc_arc) = get_process(pid) else {
             return None;
         };
         let mut proc = proc_arc.lock();
-        if proc.tracer_pid.is_none() {
-            return None;
-        }
-        let euid = proc
-            .shared_credentials()
-            .try_read()
-            .map(|c| c.euid)
-            .unwrap_or(0);
-        let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
-        let req_ev = if req_sig != 0 {
-            core::mem::take(&mut proc.ptrace_stop_event_code)
+        if proc.tracer_pid.is_none() || !proc.ptrace_syscall_stop {
+            (0u8, 0u32, 0u64)
         } else {
-            0
-        };
-        let sc_sig = if proc.ptrace_syscall_stop {
-            if (proc.ptrace_options as u64 & PTRACE_O_TRACESYSGOOD) != 0 {
-                Signal::SIGTRAP.as_u8() | 0x80
-            } else {
-                Signal::SIGTRAP.as_u8()
+            let (frame_ptr, owner) = current_syscall_frame_binding();
+            if is_valid_frame_binding(frame_ptr, owner, pid) {
+                proc.saved_frame_ptr = frame_ptr;
+                proc.saved_frame_owner = owner;
             }
-        } else {
-            0
-        };
-        if req_sig != 0 || sc_sig != 0 {
-            if let Some(fp) = tracee_saved_frame_mut(&proc) {
+            let pre_rip = if let Some(fp) = tracee_saved_frame_mut(&proc) {
                 // SAFETY: tracee's own live syscall frame under PCB lock.
                 unsafe {
                     (*fp).rax = *ret_val as u64;
+                    (*fp).rcx
                 }
-            }
+            } else {
+                0
+            };
+            let euid = proc
+                .shared_credentials()
+                .try_read()
+                .map(|c| c.euid)
+                .unwrap_or(0);
+            let sc_sig = if (proc.ptrace_options as u64 & PTRACE_O_TRACESYSGOOD) != 0 {
+                Signal::SIGTRAP.as_u8() | 0x80
+            } else {
+                Signal::SIGTRAP.as_u8()
+            };
+            (sc_sig, euid, pre_rip)
         }
-        (req_sig, req_ev, sc_sig, euid)
     };
-    if pending_sig != 0 {
-        if let Some(code) = park_tracee_in_ptrace_stop(pid, pending_sig, pending_event, None) {
-            return Some(code);
-        }
-    }
+
     if syscall_sig != 0 {
+        let pre_ret = *ret_val;
         let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), pid, euid);
         if let Some(code) = park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
             return Some(code);
         }
-    }
-    if pending_sig != 0 || syscall_sig != 0 {
         if let Some(proc_arc) = get_process(pid) {
-            let proc = proc_arc.lock();
+            let mut proc = proc_arc.lock();
             if let Some(fp) = tracee_saved_frame_mut(&proc) {
-                // SAFETY: reload return value in case tracer updated `rax` via SETREGS.
-                *ret_val = unsafe { (*fp).rax as i64 };
+                // SAFETY: reload return value and RIP to detect tracer edits.
+                let (post_rax, post_rip) = unsafe { ((*fp).rax as i64, (*fp).rcx) };
+                *ret_val = post_rax;
+                if proc.ptrace_interrupt_restart
+                    && (post_rax != pre_ret || post_rip != pre_stop_rip)
+                {
+                    proc.ptrace_interrupt_restart = false;
+                }
             }
         }
     }
@@ -1524,14 +1829,15 @@ fn finish_ring3_injected_signal(
             // preserved `siginfo` until unblocked rather than executing now.
             if (proc.blocked & !crate::signal::uncatchable_mask()) & deliver_sig.bit() != 0 {
                 // Requeue any blocked debugger substitution into the tracee's
-                // pending state so `rt_sigpending`/`rt_sigtimedwait` observe it
-                // and subsequent stops do not clobber it.
+                // pending state (retaining it in `ptrace_injected_sig` only if
+                // `rt_sigqueue` is currently at capacity).
                 let si = proc
                     .ptrace_injected_siginfo
-                    .take()
                     .unwrap_or_else(|| crate::signal::SigInfo::default_for(deliver_sig));
-                proc.ptrace_injected_sig = None;
-                proc.requeue_ptrace_blocked_signal(deliver_sig, si);
+                if proc.requeue_ptrace_blocked_signal(deliver_sig, si) {
+                    proc.ptrace_injected_sig = None;
+                    proc.ptrace_injected_siginfo = None;
+                }
                 PostAction::None
             } else {
                 let actions = *proc.sigactions.lock();
@@ -1540,6 +1846,7 @@ fn finish_ring3_injected_signal(
                         proc.ptrace_injected_sig = None;
                         proc.ptrace_injected_siginfo = None;
                         proc.group_fatal = true;
+                        proc.term_sig = deliver_sig.as_u8();
                         proc.saved_frame_ptr = prev_frame_ptr;
                         proc.saved_frame_owner = prev_frame_owner;
                         proc.ptrace_irq_rip_rflags = None;
@@ -2385,21 +2692,13 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 // so `rt_sigpending`/`rt_sigtimedwait` observe it and later
                 // `PTRACE_CONT(0)` stops never drop it.
                 let mut fatal = crate::process::FatalExitPost::None;
-                if let Some(prev_sig) = t.ptrace_injected_sig.take() {
-                    let prev_si = t
-                        .ptrace_injected_siginfo
-                        .take()
-                        .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
-                    if (t.blocked & !crate::signal::uncatchable_mask()) & prev_sig.bit() != 0 {
-                        t.requeue_ptrace_blocked_signal(prev_sig, prev_si);
-                    }
-                } else {
-                    t.ptrace_injected_siginfo = None;
-                }
                 if let Some(sig) = deliver_sig {
                     if sig == Signal::SIGKILL {
                         // SIGKILL is process-wide (group-fatal).
+                        t.ptrace_injected_sig = None;
+                        t.ptrace_injected_siginfo = None;
                         t.group_fatal = true;
+                        t.term_sig = Signal::SIGKILL.as_u8();
                         fatal = crate::process::request_process_exit_locked(
                             &mut t,
                             128 + 9,
@@ -2425,14 +2724,54 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                                 addr: 0,
                             }
                         };
-                        if (t.blocked & !crate::signal::uncatchable_mask()) & sig.bit() != 0 {
-                            t.requeue_ptrace_blocked_signal(sig, injected_si);
+                        let new_is_blocked =
+                            (t.blocked & !crate::signal::uncatchable_mask()) & sig.bit() != 0;
+                        if new_is_blocked {
+                            if !t.requeue_ptrace_blocked_signal(sig, injected_si) {
+                                // `rt_sigqueue` is full: preserve any earlier deferred
+                                // instance if possible and retain this blocked instance
+                                // in `ptrace_injected_sig` until a queue slot opens.
+                                if let Some(prev_sig) = t.ptrace_injected_sig.take() {
+                                    let prev_si =
+                                        t.ptrace_injected_siginfo.take().unwrap_or_else(|| {
+                                            crate::signal::SigInfo::default_for(prev_sig)
+                                        });
+                                    let _ = t.requeue_ptrace_blocked_signal(prev_sig, prev_si);
+                                }
+                                t.ptrace_injected_sig = Some(sig);
+                                t.ptrace_injected_siginfo = Some(injected_si);
+                            }
                         } else {
+                            // Preserve any previously deferred approved signal (e.g.
+                            // deferred while `in_signal_handler` was set) before
+                            // installing the newly approved unblocked signal.
+                            if let Some(prev_sig) = t.ptrace_injected_sig.take() {
+                                let prev_si =
+                                    t.ptrace_injected_siginfo.take().unwrap_or_else(|| {
+                                        crate::signal::SigInfo::default_for(prev_sig)
+                                    });
+                                let _ = t.requeue_ptrace_blocked_signal(prev_sig, prev_si);
+                            }
                             // Track the tracer-approved unblocked instance separately
                             // from `pending_signals`/`RtSigQueue` so extra queued RT
                             // instances are never double-consumed on delivery.
                             t.ptrace_injected_sig = Some(sig);
                             t.ptrace_injected_siginfo = Some(injected_si);
+                        }
+                    }
+                } else if let Some(prev_sig) = t.ptrace_injected_sig {
+                    // Resuming an unrelated stop with `data == 0`: keep any
+                    // previously approved deferred signal (e.g. deferred inside
+                    // another signal handler or retained while `rt_sigqueue` was
+                    // full) intact! If it is currently blocked, opportunistically
+                    // migrate it into `pending_signals`/`rt_sigqueue`.
+                    if (t.blocked & !crate::signal::uncatchable_mask()) & prev_sig.bit() != 0 {
+                        let prev_si = t
+                            .ptrace_injected_siginfo
+                            .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
+                        if t.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
+                            t.ptrace_injected_sig = None;
+                            t.ptrace_injected_siginfo = None;
                         }
                     }
                 }

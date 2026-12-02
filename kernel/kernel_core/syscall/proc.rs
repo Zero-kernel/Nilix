@@ -2457,6 +2457,7 @@ pub(super) struct WaitOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WaitEventKind {
     Exited(i32),
+    Signaled(u8),
     Stopped(u8),
     PtraceEvent { sig: u8, event: u8 },
     Continued,
@@ -2468,6 +2469,7 @@ impl WaitEventKind {
     pub(super) const fn encode_wstatus(self) -> i32 {
         match self {
             Self::Exited(code) => (code & 0xff) << 8,
+            Self::Signaled(sig) => (sig as i32) & 0x7f,
             Self::Stopped(sig) => ((sig as i32) << 8) | 0x7f,
             Self::PtraceEvent { sig, event } => ((event as i32) << 16) | ((sig as i32) << 8) | 0x7f,
             Self::Continued => 0xffff,
@@ -2479,6 +2481,7 @@ impl WaitEventKind {
     pub(super) const fn encode_waitid_code_status(self) -> (i32, i32) {
         match self {
             Self::Exited(code) => (CLD_EXITED, code & 0xff),
+            Self::Signaled(sig) => (CLD_KILLED, sig as i32),
             Self::Stopped(sig) => (CLD_STOPPED, sig as i32),
             Self::PtraceEvent { sig, event } => (CLD_TRAPPED, ((event as i32) << 8) | (sig as i32)),
             Self::Continued => (CLD_CONTINUED, crate::signal::Signal::SIGCONT.as_i32()),
@@ -3224,27 +3227,33 @@ where
         // M0-5 sub-slice 1b: same EINTR cleanup for a deliverable handler signal — restore
         // Ready AND clear the waiting_child marker (the load-bearing cleanup; dropping it
         // strands a confused parent). SEPARATE from the kill gate (kill-first).
-        if crate::signal::has_deliverable_signal(pid) {
-            let mut proc = parent.lock();
-            proc.enter_ready_at(crate::get_ticks());
-            proc.waiting_child = None;
-            return Err(SyscallError::EINTR);
-        }
         if crate::process::active_ptrace_count() > 0 {
-            let has_ptrace_req = parent.lock().ptrace_request_stop_sig != 0;
-            if has_ptrace_req {
+            let needs_ptrace_in_wait = {
+                let proc = parent.lock();
+                proc.tracer_pid.is_some()
+                    && (proc.ptrace_request_stop_sig != 0
+                        || crate::signal::has_ptrace_stop_signal_locked(&proc))
+            };
+            if needs_ptrace_in_wait {
                 {
                     let mut proc = parent.lock();
                     proc.enter_ready_at(crate::get_ticks());
                     proc.waiting_child = None;
                 }
-                if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::None => {}
+                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
                         return Err(SyscallError::EINTR);
                     }
-                    continue;
                 }
             }
+        }
+        if crate::signal::has_deliverable_signal(pid) {
+            let mut proc = parent.lock();
+            proc.enter_ready_at(crate::get_ticks());
+            proc.waiting_child = None;
+            return Err(SyscallError::EINTR);
         }
         // GAP-5 slice 4 G1: reap exited non-leader threads before the scan. A
         // group is reportable only once its last thread is reaped, and on a
@@ -3441,10 +3450,15 @@ where
                 })
             };
             if let Some(rep) = cached_match {
+                let event = if rep.term_sig != 0 {
+                    WaitEventKind::Signaled(rep.term_sig)
+                } else {
+                    WaitEventKind::Exited(rep.exit_code)
+                };
                 let outcome = WaitOutcome {
                     global_pid: rep.global_pid,
                     view_pid: rep.view_pid,
-                    event: WaitEventKind::Exited(rep.exit_code),
+                    event,
                     host_uid: Some(rep.host_uid),
                 };
                 if let Err(e) = publish(&outcome) {
@@ -3774,7 +3788,12 @@ where
                     proc.enter_ready_at(crate::get_ticks());
                     return Ok(Some(outcome));
                 }
-                WaitEventKind::Exited(exit_code) => {
+                WaitEventKind::Exited(_) | WaitEventKind::Signaled(_) => {
+                    let exit_code = match event {
+                        WaitEventKind::Exited(code) => code,
+                        WaitEventKind::Signaled(sig) => 128 + sig as i32,
+                        _ => 0,
+                    };
                     // GAP-5 G8: the group may have gained a thread that waits too; one
                     // waiter claims the zombie. A loser rescans once the winner's reap
                     // has removed the child.
@@ -4206,10 +4225,15 @@ where
             continue;
         }
         if let Some((owner_pid, rep)) = cached_report {
+            let event = if rep.term_sig != 0 {
+                WaitEventKind::Signaled(rep.term_sig)
+            } else {
+                WaitEventKind::Exited(rep.exit_code)
+            };
             let outcome = WaitOutcome {
                 global_pid: rep.global_pid,
                 view_pid: rep.view_pid,
-                event: WaitEventKind::Exited(rep.exit_code),
+                event,
                 host_uid: Some(rep.host_uid),
             };
             if let Err(e) = publish(&outcome) {
@@ -4299,7 +4323,7 @@ where
                     }
                     return Ok(Some(outcome));
                 }
-                WaitEventKind::Exited(_) => {
+                WaitEventKind::Exited(_) | WaitEventKind::Signaled(_) => {
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             crate::process::release_wait_reap(child_pid);
@@ -5666,6 +5690,8 @@ pub(super) const WNOWAIT: i32 = 0x0100_0000;
 
 /// `si_code` for a child that exited normally.
 pub(super) const CLD_EXITED: i32 = 1;
+/// `si_code` for a child killed by a signal (`CLD_KILLED`).
+pub(super) const CLD_KILLED: i32 = 2;
 /// `si_code` for a traced child that hit a ptrace trap/event (`CLD_TRAPPED`).
 pub(super) const CLD_TRAPPED: i32 = 4;
 /// `si_code` for a child that stopped (N2.5 `WUNTRACED`/`WSTOPPED`).

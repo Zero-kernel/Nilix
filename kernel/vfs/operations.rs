@@ -548,6 +548,27 @@ impl Vfs {
         propagation: u32,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<(), FsError> {
+        self.insert_mount_with_optional_fs_state(
+            view,
+            covered,
+            fs,
+            flags,
+            propagation,
+            None,
+            retirement,
+        )
+    }
+
+    fn insert_mount_with_optional_fs_state(
+        &self,
+        view: &mut MountView,
+        covered: Option<&ResolvedPath>,
+        fs: Arc<dyn FileSystem>,
+        flags: u64,
+        propagation: u32,
+        shared_fs_state: Option<Arc<crate::path::FsWriteState>>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<(), FsError> {
         if view.mounts.len() >= crate::mount_namespace::MAX_MOUNTS_PER_NS {
             return Err(FsError::NoMem);
         }
@@ -564,7 +585,12 @@ impl Vfs {
         if !fs.root_inode().is_dir() {
             return Err(FsError::NotDir);
         }
-        let mount = Mount::try_new_with_attrs(fs, covered, flags, propagation, retirement)?;
+        let mount = match shared_fs_state {
+            Some(fs_state) => {
+                Mount::try_new_with_fs_state(fs, covered, flags, propagation, fs_state, retirement)?
+            }
+            None => Mount::try_new_with_attrs(fs, covered, flags, propagation, retirement)?,
+        };
         let id = mount.id;
         view.mounts
             .try_insert(id, mount)
@@ -736,7 +762,7 @@ impl Vfs {
 
         const MS_PROPAGATION_MASK: u64 = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
         const MS_UNSUPPORTED_FLAGS: u64 =
-            MS_MANDLOCK | MS_POSIXACL | MS_I_VERSION | MS_SYNCHRONOUS | MS_DIRSYNC;
+            MS_MANDLOCK | MS_POSIXACL | MS_I_VERSION | MS_SYNCHRONOUS | MS_DIRSYNC | MS_STRICTATIME;
         const MS_PERSISTENT_MASK: u64 = MS_RDONLY
             | MS_NOSUID
             | MS_NODEV
@@ -745,7 +771,6 @@ impl Vfs {
             | MS_NOATIME
             | MS_NODIRATIME
             | MS_RELATIME
-            | MS_STRICTATIME
             | MS_LAZYTIME;
         const MS_SUPPORTED_MASK: u64 = MS_PERSISTENT_MASK
             | MS_REMOUNT
@@ -848,9 +873,10 @@ impl Vfs {
             if current.inode.ino() != current.mount.fs.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
+            let is_bind_remount = (flags & MS_BIND) != 0;
             current
                 .mount
-                .try_set_flags(remount_flags)
+                .try_set_flags(remount_flags, is_bind_remount)
                 .map_err(crate::manager::fs_error_to_syscall)?;
             current.mount.clear_expire_mark();
             return Ok(());
@@ -916,12 +942,13 @@ impl Vfs {
             }
             let bind_flags = current_src.mount.flags() | (flags & MS_PERSISTENT_MASK);
             return self
-                .insert_mount_with_attrs(
+                .insert_mount_with_optional_fs_state(
                     &mut view,
                     Some(&current_dst),
                     current_src.mount.fs.clone(),
                     bind_flags,
                     crate::path::MOUNT_PROP_PRIVATE,
+                    Some(Arc::clone(&current_src.mount.state.fs_state)),
                     &retirement,
                 )
                 .map_err(crate::manager::fs_error_to_syscall);
@@ -6519,6 +6546,7 @@ mod tests {
         const MS_PRIVATE: u64 = 1 << 18;
         const MS_SHARED: u64 = 1 << 20;
         const MS_MANDLOCK: u64 = 64;
+        const MS_STRICTATIME: u64 = 1 << 24;
         const MNT_DETACH: u32 = 2;
         const MNT_EXPIRE: u32 = 4;
 
@@ -6541,6 +6569,18 @@ mod tests {
                 "/m1",
                 Some("tmpfs"),
                 MS_MANDLOCK,
+                None,
+                true,
+                opt_ctx(),
+            ),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                None,
+                "/m1",
+                Some("tmpfs"),
+                MS_STRICTATIME,
                 None,
                 true,
                 opt_ctx(),

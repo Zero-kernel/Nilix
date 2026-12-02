@@ -162,7 +162,7 @@ pub use helpers::{
     VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
     VfsUtimeSpec,
 };
-pub(crate) use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
+pub use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
 pub(crate) use helpers::{stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES};
 #[cfg(feature = "syscall_test")]
 pub use memory::{arm_populate_fault_probe, POPULATE_FAULT_PROBE_PAGES};
@@ -1608,7 +1608,7 @@ fn finish_syscall_tail(
     mut result: SyscallResult,
     mut voluntary_yield: bool,
     restart_nr: Option<u64>,
-    entry_proc: Option<ProcessArc>,
+    mut entry_proc: Option<ProcessArc>,
     fast_clean_tail: bool,
     entry_event_seq: u64,
 ) -> i64 {
@@ -1644,6 +1644,25 @@ fn finish_syscall_tail(
     // syscall entry so normal syscalls never re-acquire `PROCESS_TABLE`.
     let mut rseq_pid: Option<ProcessId> = None;
     if let Some(pid) = current_pid() {
+        // Wave 4 (Linux syscall-exit order): run tracee-side ptrace syscall-exit
+        // stops (`PTRACE_EVENT_EXEC`, `ATTACH`/`INTERRUPT`, `PTRACE_SYSCALL` exit)
+        // BEFORE pending signal delivery so the debugger inspects/edits the
+        // interrupted syscall registers and `ret_val` before any signal handler
+        // frame saves them and redirects RIP/RSP.
+        if crate::process::active_ptrace_count() > 0 {
+            let is_traced = if let Some(ref arc) = entry_proc {
+                arc.lock().tracer_pid.is_some()
+            } else {
+                get_process(pid).is_some_and(|arc| arc.lock().tracer_pid.is_some())
+            };
+            if is_traced {
+                drop(entry_proc.take());
+                if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val) {
+                    increment_counter(TraceCounter::SyscallExit, 1);
+                    terminate_self_and_halt(pid, exit_code);
+                }
+            }
+        }
         if let Some(proc_arc) = entry_proc.or_else(|| get_process(pid)) {
             let (phase1, has_rseq) = {
                 let mut proc = proc_arc.lock();
@@ -1681,6 +1700,14 @@ fn finish_syscall_tail(
                         Ok(val) => *val as i64,
                         Err(err) => err.as_i64(),
                     };
+                    if crate::process::active_ptrace_count() > 0 {
+                        if let Some(exit_code) =
+                            ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val)
+                        {
+                            increment_counter(TraceCounter::SyscallExit, 1);
+                            terminate_self_and_halt(pid, exit_code);
+                        }
+                    }
                     if let Some(handoff_arc) = get_process(pid) {
                         let step = {
                             let handoff_proc = handoff_arc.lock();
@@ -1692,13 +1719,12 @@ fn finish_syscall_tail(
                 other => finish_signal_tail_step(pid, ret_val, restart_nr, proc_arc, other),
             }
         }
-        // Wave 4: Tracee-side safe-point ptrace stops (post-exec SIGTRAP /
-        // PTRACE_EVENT_EXEC, pending ATTACH/INTERRUPT, and PTRACE_SYSCALL exit).
+        // If `PTRACE_INTERRUPT` unwound an interruptible wait under `PTRACE_SYSCALL`
+        // and no signal handler redirected the frame (nor did the tracer alter
+        // `RAX`/`RIP`), rewind `RIP` by 2 bytes (`syscall`) and restore `orig_rax`
+        // so the interrupted syscall transparently restarts on return to Ring 3.
         if crate::process::active_ptrace_count() > 0 {
-            if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val) {
-                increment_counter(TraceCounter::SyscallExit, 1);
-                terminate_self_and_halt(pid, exit_code);
-            }
+            ptrace::maybe_commit_ptrace_interrupt_restart(pid, &mut ret_val);
         }
     } else {
         drop(entry_proc);

@@ -3825,6 +3825,15 @@ impl Scheduler {
         }
 
         if let Some(old) = old.as_mut() {
+            // Preserve a live task-owned syscall frame binding before `switch_context`
+            // clears per-CPU `frame_ptr`, so a single-threaded task that entered an
+            // indefinite wait via the fast cache can still publish a valid user frame
+            // when `PTRACE_ATTACH`/`PTRACE_INTERRUPT` wakes it later.
+            let (fp, owner) = kernel_core::syscall::current_syscall_frame_binding();
+            if kernel_core::syscall::is_valid_frame_binding(fp, owner, old.pid) {
+                old.saved_frame_ptr = fp;
+                old.saved_frame_owner = owner;
+            }
             if matches!(old.state, ProcessState::Running | ProcessState::Ready) {
                 old.enter_ready_at(now_tick);
             }

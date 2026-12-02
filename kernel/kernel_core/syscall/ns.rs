@@ -732,6 +732,32 @@ fn copy_optional_user_cstr<'a>(
     Err(SyscallError::ENAMETOOLONG)
 }
 
+/// Check whether the current task holds mount/umount admin authority in the
+/// initial user namespace: either object capability `CapRights::ADMIN` or
+/// effective Linux `CAP_SYS_ADMIN` (e.g., raised via `capset` after dropping
+/// effective UID).
+fn current_has_mount_admin() -> bool {
+    if current_has_cap_rights(cap::CapRights::ADMIN) {
+        return true;
+    }
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let (is_root_user_ns, creds_arc) = {
+        let proc = proc_arc.lock();
+        (proc.user_ns.is_root(), proc.shared_credentials())
+    };
+    if !is_root_user_ns {
+        return false;
+    }
+    creds_arc
+        .try_read()
+        .is_some_and(|c| c.has_cap(crate::process::CAP_SYS_ADMIN))
+}
+
 /// Linux `mount(2)` (syscall 165): mount a filesystem, bind-mount, remount, move,
 /// or adjust mount propagation flags within the caller's mount namespace.
 pub(super) fn sys_mount(
@@ -744,7 +770,7 @@ pub(super) fn sys_mount(
     if target_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let has_cap_admin = current_has_mount_admin();
     let is_root = crate::current_is_host_root();
     if !is_root && !has_cap_admin {
         return Err(SyscallError::EPERM);
@@ -797,7 +823,7 @@ pub(super) fn sys_umount2(target_ptr: *const u8, flags: u32) -> SyscallResult {
     if target_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let has_cap_admin = current_has_mount_admin();
     let is_root = crate::current_is_host_root();
     if !is_root && !has_cap_admin {
         return Err(SyscallError::EPERM);

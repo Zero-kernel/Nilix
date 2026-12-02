@@ -1375,6 +1375,24 @@ fn signal_is_deliverable(
 /// GAP-5 G7 (review D3): this is the wait-abort check, so group signals count
 /// only for the member chosen for them (`wait_pending_bits`); the others would
 /// return a spurious EINTR for a signal another member takes.
+/// True when a traced thread has at least one unblocked pending signal (including
+/// external `SIGSTOP` and `SIG_IGN` signals) awaiting a ptrace signal-delivery stop.
+#[inline]
+pub(crate) fn has_ptrace_stop_signal_locked(proc: &crate::process::Process) -> bool {
+    if proc.tracer_pid.is_none() {
+        return false;
+    }
+    let actions = proc.sigactions.lock();
+    select_for_delivery(
+        proc.wait_pending_bits(),
+        proc.blocked,
+        proc.in_signal_handler,
+        &actions,
+        DeliveryMode::AnyUnblocked,
+    )
+    .is_some()
+}
+
 pub fn has_deliverable_signal(pid: ProcessId) -> bool {
     let arc = match process::get_process(pid) {
         Some(a) => a,
@@ -1383,12 +1401,23 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
     let proc = arc.lock();
     let actions = proc.sigactions.lock();
     let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
-    signal_is_deliverable(
+    if signal_is_deliverable(
         proc.wait_pending_bits() | ptrace_bit,
         proc.blocked,
         proc.in_signal_handler,
         &actions,
-    )
+    ) {
+        return true;
+    }
+    proc.tracer_pid.is_some()
+        && select_for_delivery(
+            proc.wait_pending_bits(),
+            proc.blocked,
+            proc.in_signal_handler,
+            &actions,
+            DeliveryMode::AnyUnblocked,
+        )
+        .is_some()
 }
 
 /// Check actionable catchable signals through an already-held PCB guard.
@@ -1420,13 +1449,25 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
 ///
 /// See [`has_deliverable_signal`] for the self-locking variant when no guard is held.
 pub fn has_deliverable_signal_locked(proc: &crate::process::Process) -> bool {
+    let actions = proc.sigactions.lock();
     let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
-    signal_is_deliverable(
+    if signal_is_deliverable(
         proc.pending_bits() | ptrace_bit,
         proc.blocked,
         proc.in_signal_handler,
-        &proc.sigactions.lock(),
-    )
+        &actions,
+    ) {
+        return true;
+    }
+    proc.tracer_pid.is_some()
+        && select_for_delivery(
+            proc.pending_bits(),
+            proc.blocked,
+            proc.in_signal_handler,
+            &actions,
+            DeliveryMode::AnyUnblocked,
+        )
+        .is_some()
 }
 
 /// M0-5 sub-slice 1b: should a task ABOUT to publish Blocked bail instead? True if a kill is
@@ -1442,17 +1483,33 @@ pub fn has_deliverable_signal_locked(proc: &crate::process::Process) -> bool {
 /// loop-top check and this commit-time check does not wake a running leader,
 /// so without it the leader could commit `Blocked` and hold up the exec.
 pub fn should_abort_pending_block(proc: &crate::process::Process) -> bool {
-    let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
-    proc.pending_kill
+    if proc
+        .pending_kill
         .load(core::sync::atomic::Ordering::Acquire)
         || proc.exec_handoff.is_some()
         || proc.ptrace_request_stop_sig != 0
-        || signal_is_deliverable(
-            proc.wait_pending_bits() | ptrace_bit,
+    {
+        return true;
+    }
+    let actions = proc.sigactions.lock();
+    let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
+    if signal_is_deliverable(
+        proc.wait_pending_bits() | ptrace_bit,
+        proc.blocked,
+        proc.in_signal_handler,
+        &actions,
+    ) {
+        return true;
+    }
+    proc.tracer_pid.is_some()
+        && select_for_delivery(
+            proc.wait_pending_bits(),
             proc.blocked,
             proc.in_signal_handler,
-            &proc.sigactions.lock(),
+            &actions,
+            DeliveryMode::AnyUnblocked,
         )
+        .is_some()
 }
 
 /// Signal-related errors

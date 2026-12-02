@@ -54,13 +54,93 @@ pub(crate) const MOUNT_PROP_UNBINDABLE: u32 = 1;
 /// serialize lock-free without acquiring `topology::read()` under PCB/mm locks.
 const WRITER_GATE_RDONLY: u64 = 1u64 << 63;
 
+/// Shared filesystem-wide (superblock-level) read-only state and active-writer
+/// counter shared across all bind aliases and namespace clones of the same
+/// mounted filesystem instance.
+///
+/// Ordinary `MS_REMOUNT | MS_RDONLY` operates on `FsWriteState` so an open
+/// writer on any bind alias blocks the remount with `EBUSY` and a read-only
+/// remount blocks subsequent writes across every alias, while `MS_REMOUNT |
+/// MS_BIND` updates only the individual `MountState`.
+pub(crate) struct FsWriteState {
+    /// Bit 63 = filesystem-wide read-only (`WRITER_GATE_RDONLY`);
+    /// bits 0..62 = total active writers across all mounts referencing this FS.
+    pub writer_gate: AtomicU64,
+    _charge: HeapCharge,
+}
+
+impl FsWriteState {
+    pub(crate) fn try_new(readonly: bool) -> Result<Arc<Self>, FsError> {
+        let initial_gate = if readonly { WRITER_GATE_RDONLY } else { 0 };
+        Arc::try_new(Self {
+            writer_gate: AtomicU64::new(initial_gate),
+            _charge: charge_arc::<Self>()?,
+        })
+        .map_err(|_| FsError::NoMem)
+    }
+
+    #[inline]
+    pub(crate) fn is_readonly(&self) -> bool {
+        (self.writer_gate.load(Ordering::Acquire) & WRITER_GATE_RDONLY) != 0
+    }
+
+    #[inline]
+    fn try_inc_writers(&self) -> Result<(), FsError> {
+        self.writer_gate
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if (cur & WRITER_GATE_RDONLY) != 0 {
+                    return None;
+                }
+                let count = cur & !WRITER_GATE_RDONLY;
+                let next = count.checked_add(1)?;
+                if (next & WRITER_GATE_RDONLY) != 0 {
+                    return None;
+                }
+                Some(next)
+            })
+            .map(|_| ())
+            .map_err(|_| FsError::ReadOnly)
+    }
+
+    #[inline]
+    fn dec_writers(&self) {
+        let _ = self
+            .writer_gate
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let rdonly = cur & WRITER_GATE_RDONLY;
+                let count = cur & !WRITER_GATE_RDONLY;
+                Some(rdonly | count.saturating_sub(1))
+            });
+    }
+
+    #[inline]
+    fn try_set_readonly(&self, readonly: bool) -> Result<(), FsError> {
+        if readonly {
+            self.writer_gate
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    if (cur & !WRITER_GATE_RDONLY) != 0 {
+                        None
+                    } else {
+                        Some(WRITER_GATE_RDONLY)
+                    }
+                })
+                .map(|_| ())
+                .map_err(|_| FsError::Busy)
+        } else {
+            self.writer_gate
+                .fetch_and(!WRITER_GATE_RDONLY, Ordering::Release);
+            Ok(())
+        }
+    }
+}
+
 /// Live per-namespace mount policy and busy/writer accounting.
 ///
 /// Shared across `MS_MOVE` and `pivot_root` representations of the same logical
 /// mount within a single namespace (so open FDs and handles always observe live
 /// remount flags and contribute to `active_writers` / busy-umount refcounts),
 /// while freshly instantiated when cloning a mount namespace so child namespaces
-/// cannot mutate a parent namespace's mount flags or pin it against unmount.
+/// cannot mutate a parent namespace's per-mount flags or pin it against unmount.
 pub(crate) struct MountState {
     /// Persistent Linux `MS_*` mount flags (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`,
     /// `MS_NOEXEC`, `MS_NOSYMFOLLOW`, etc.).
@@ -69,15 +149,26 @@ pub(crate) struct MountState {
     pub propagation: AtomicU32,
     /// Two-step `MNT_EXPIRE` probe latch (cleared whenever a non-umount operation uses the mount).
     pub expire_marked: AtomicBool,
-    /// Bit 63 = read-only gate (`WRITER_GATE_RDONLY`); bits 0..62 = number of
-    /// active writable file descriptions and writable `MAP_SHARED` mappings
-    /// pinned to this mount (gates `MS_REMOUNT | MS_RDONLY` lock-free).
+    /// Bit 63 = per-mount read-only gate (`WRITER_GATE_RDONLY`); bits 0..62 = number
+    /// of active writable file descriptions and writable `MAP_SHARED` mappings
+    /// pinned to this mount (gates `MS_REMOUNT | MS_BIND | MS_RDONLY` lock-free).
     pub writer_gate: AtomicU64,
+    /// Superblock-wide read-only and writer gate shared across bind aliases.
+    pub fs_state: Arc<FsWriteState>,
     _charge: HeapCharge,
 }
 
 impl MountState {
     pub(crate) fn try_new(flags: u64, propagation: u32) -> Result<Arc<Self>, FsError> {
+        let fs_state = FsWriteState::try_new((flags & MOUNT_FLAG_RDONLY) != 0)?;
+        Self::try_new_with_fs_state(flags, propagation, fs_state)
+    }
+
+    pub(crate) fn try_new_with_fs_state(
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+    ) -> Result<Arc<Self>, FsError> {
         let initial_gate = if (flags & MOUNT_FLAG_RDONLY) != 0 {
             WRITER_GATE_RDONLY
         } else {
@@ -88,6 +179,7 @@ impl MountState {
             propagation: AtomicU32::new(propagation),
             expire_marked: AtomicBool::new(false),
             writer_gate: AtomicU64::new(initial_gate),
+            fs_state,
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
@@ -131,6 +223,20 @@ impl Mount {
         Self::try_represent_with_attrs(id, fs, covered, flags, propagation, retirement)
     }
 
+    pub(crate) fn try_new_with_fs_state(
+        fs: Arc<dyn FileSystem>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let id = NEXT_MOUNT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| FsError::NoSpace)?;
+        Self::try_represent_with_fs_state(id, fs, covered, flags, propagation, fs_state, retirement)
+    }
+
     /// Preserve the mounted object's ID while replacing its immutable ancestry.
     /// The caller supplies only owners from the replacement graph.
     pub(crate) fn try_represent(
@@ -151,6 +257,19 @@ impl Mount {
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
         let state = MountState::try_new(flags, propagation)?;
+        Self::try_represent_with_state(id, fs, covered, state, retirement)
+    }
+
+    pub(crate) fn try_represent_with_fs_state(
+        id: u64,
+        fs: Arc<dyn FileSystem>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let state = MountState::try_new_with_fs_state(flags, propagation, fs_state)?;
         Self::try_represent_with_state(id, fs, covered, state, retirement)
     }
 
@@ -192,12 +311,38 @@ impl Mount {
     }
 
     #[inline]
-    pub(crate) fn try_set_flags(&self, flags: u64) -> Result<(), FsError> {
-        if (flags & MOUNT_FLAG_RDONLY) != 0 {
-            // Atomically latch WRITER_GATE_RDONLY only when zero active writers
-            // exist. Any concurrent writer admission either wins before this CAS
-            // (causing Busy here) or observes WRITER_GATE_RDONLY (failing with ReadOnly).
-            self.state
+    pub(crate) fn try_set_flags(&self, flags: u64, is_bind_remount: bool) -> Result<(), FsError> {
+        let want_ro = (flags & MOUNT_FLAG_RDONLY) != 0;
+        if is_bind_remount {
+            // Linux `MS_REMOUNT | MS_BIND`: update ONLY this individual mount's
+            // flags and read-only gate without changing superblock-wide state.
+            if want_ro {
+                self.state
+                    .writer_gate
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        if (cur & !WRITER_GATE_RDONLY) != 0 {
+                            None
+                        } else {
+                            Some(WRITER_GATE_RDONLY)
+                        }
+                    })
+                    .map_err(|_| FsError::Busy)?;
+                self.state.flags.store(flags, Ordering::Release);
+            } else {
+                self.state.flags.store(flags, Ordering::Release);
+                self.state
+                    .writer_gate
+                    .fetch_and(!WRITER_GATE_RDONLY, Ordering::Release);
+            }
+            return Ok(());
+        }
+
+        // Ordinary `MS_REMOUNT`: enforce read-only state and active-writer
+        // exclusion across the entire filesystem instance (all bind aliases).
+        if want_ro {
+            self.state.fs_state.try_set_readonly(true)?;
+            if self
+                .state
                 .writer_gate
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     if (cur & !WRITER_GATE_RDONLY) != 0 {
@@ -206,7 +351,11 @@ impl Mount {
                         Some(WRITER_GATE_RDONLY)
                     }
                 })
-                .map_err(|_| FsError::Busy)?;
+                .is_err()
+            {
+                let _ = self.state.fs_state.try_set_readonly(false);
+                return Err(FsError::Busy);
+            }
             self.state.flags.store(flags, Ordering::Release);
             Ok(())
         } else {
@@ -214,6 +363,7 @@ impl Mount {
             self.state
                 .writer_gate
                 .fetch_and(!WRITER_GATE_RDONLY, Ordering::Release);
+            let _ = self.state.fs_state.try_set_readonly(false);
             Ok(())
         }
     }
@@ -221,6 +371,7 @@ impl Mount {
     #[inline]
     pub(crate) fn is_readonly(&self) -> bool {
         (self.state.flags.load(Ordering::Acquire) & MOUNT_FLAG_RDONLY) != 0
+            || self.state.fs_state.is_readonly()
     }
 
     #[inline]
@@ -285,12 +436,24 @@ impl Mount {
                 }
                 Some(next)
             })
-            .map(|_| ())
-            .map_err(|_| FsError::ReadOnly)
+            .map_err(|_| FsError::ReadOnly)?;
+        if let Err(err) = self.state.fs_state.try_inc_writers() {
+            let _ =
+                self.state
+                    .writer_gate
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        let rdonly = cur & WRITER_GATE_RDONLY;
+                        let count = cur & !WRITER_GATE_RDONLY;
+                        Some(rdonly | count.saturating_sub(1))
+                    });
+            return Err(err);
+        }
+        Ok(())
     }
 
     #[inline]
     pub(crate) fn dec_active_writers(&self) {
+        self.state.fs_state.dec_writers();
         let _ = self
             .state
             .writer_gate
@@ -568,12 +731,13 @@ impl NamespaceMountTable {
                         }
                         (Some(_), None) => return Err(FsError::Invalid),
                     };
-                    let cloned = Mount::try_represent_with_attrs(
+                    let cloned = Mount::try_represent_with_fs_state(
                         *id,
                         src_mount.fs.clone(),
                         attachment.as_ref(),
                         src_mount.flags(),
                         src_mount.propagation(),
+                        Arc::clone(&src_mount.state.fs_state),
                         retirement,
                     )?;
                     view.mounts

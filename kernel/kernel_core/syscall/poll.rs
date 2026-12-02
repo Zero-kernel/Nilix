@@ -536,11 +536,18 @@ pub(super) fn poll_wait_loop(
         // EINTR gate BEFORE the expiry check (Linux order): honor a pending kill
         // or a deliverable handler signal — the handler delivers at the
         // syscall-return tail (ppoll/pselect6 leave the temp mask live for it).
-        if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+        if wait_should_abort(pid) {
             return Err(SyscallError::EINTR);
         }
-        if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-            continue;
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::None => {}
+            super::ptrace::WaitPtraceAction::ContinueWait => continue,
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                return Err(SyscallError::EINTR);
+            }
+        }
+        if crate::signal::has_deliverable_signal(pid) {
+            return Err(SyscallError::EINTR);
         }
         let remaining_ns: Option<u64> = match timeout_ms {
             Some(0) => return Ok(0),
@@ -592,8 +599,10 @@ pub(super) fn poll_wait_loop(
                     continue;
                 }
                 net::WaitOutcome::Interrupted => {
-                    if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid)
-                        && !wait_should_abort(pid)
+                    if matches!(
+                        super::ptrace::maybe_handle_ptrace_stop_in_wait(pid),
+                        super::ptrace::WaitPtraceAction::ContinueWait
+                    ) && !wait_should_abort(pid)
                         && !crate::signal::has_deliverable_signal(pid)
                     {
                         continue;

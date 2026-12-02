@@ -790,7 +790,10 @@ pub(super) fn sys_rt_sigpending(
             &fallback
         }
     };
-    let pending = proc_arc.lock().pending_bits();
+    let pending = {
+        let p = proc_arc.lock();
+        p.pending_bits() | p.ptrace_injected_sig.map_or(0, |s| s.bit())
+    };
     copy_to_user(set, &pending.to_ne_bytes())?;
     Ok(0)
 }
@@ -830,11 +833,16 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
     }
 
     loop {
-        if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+        if wait_should_abort(pid) {
             break;
         }
-        if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-            continue;
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::None => {}
+            super::ptrace::WaitPtraceAction::ContinueWait => continue,
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => break,
+        }
+        if crate::signal::has_deliverable_signal(pid) {
+            break;
         }
         crate::reschedule_if_needed();
         debug_assert!(
@@ -976,8 +984,12 @@ pub(super) fn sys_rt_sigtimedwait(
         if wait_should_abort(pid) {
             return Err(SyscallError::EINTR);
         }
-        if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-            continue;
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::None => {}
+            super::ptrace::WaitPtraceAction::ContinueWait => continue,
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                return Err(SyscallError::EINTR);
+            }
         }
 
         match timeout_ms {
@@ -2772,9 +2784,10 @@ fn deliver_exception_signal_on_return_inner(
                     .ptrace_injected_siginfo
                     .unwrap_or_else(|| crate::signal::SigInfo::default_for(approved));
                 if (proc_guard.blocked & !crate::signal::uncatchable_mask()) & approved.bit() != 0 {
-                    proc_guard.ptrace_injected_sig = None;
-                    proc_guard.ptrace_injected_siginfo = None;
-                    proc_guard.requeue_ptrace_blocked_signal(approved, si);
+                    if proc_guard.requeue_ptrace_blocked_signal(approved, si) {
+                        proc_guard.ptrace_injected_sig = None;
+                        proc_guard.ptrace_injected_siginfo = None;
+                    }
                     return ExceptionSignalOutcome::NotDeliverable;
                 }
                 match crate::signal::resolve_disposition(&actions, approved) {
@@ -2788,15 +2801,28 @@ fn deliver_exception_signal_on_return_inner(
                         proc_guard.ptrace_injected_sig = None;
                         proc_guard.ptrace_injected_siginfo = None;
                         proc_guard.group_fatal = true;
+                        proc_guard.term_sig = approved.as_u8();
                         return ExceptionSignalOutcome::Fatal(crate::signal::signal_exit_code(
                             approved,
                         ));
                     }
+                    crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
+                        proc_guard.ptrace_injected_sig = None;
+                        proc_guard.ptrace_injected_siginfo = None;
+                        if crate::process::try_mark_job_control_stopped_locked(&mut proc_guard) {
+                            proc_guard.thread_group.record_stop_event(approved.as_u8());
+                        }
+                        let stop_gen = proc_guard.generation;
+                        drop(proc_guard);
+                        let _ =
+                            crate::process::propagate_group_job_control(pid as ProcessId, false);
+                        crate::process::notify_parent_of_job_control_event(pid as ProcessId, true);
+                        crate::process::wait_for_job_control_resume(pid as ProcessId, stop_gen);
+                        return ExceptionSignalOutcome::NotDeliverable;
+                    }
                     crate::signal::Disposition::Ignored
                     | crate::signal::Disposition::Default(
-                        crate::signal::SignalAction::Ignore
-                        | crate::signal::SignalAction::Continue
-                        | crate::signal::SignalAction::Stop,
+                        crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
                     ) => {
                         proc_guard.ptrace_injected_sig = None;
                         proc_guard.ptrace_injected_siginfo = None;

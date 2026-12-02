@@ -431,11 +431,18 @@ fn epoll_wait_core(
             }
 
             // EINTR gate BEFORE timeout expiry (Linux order).
-            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+            if wait_should_abort(pid) {
                 return Err(SyscallError::EINTR);
             }
-            if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                continue;
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::None => {}
+                super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            if crate::signal::has_deliverable_signal(pid) {
+                return Err(SyscallError::EINTR);
             }
 
             let dl = *deadline_ns.get_or_insert_with(|| {
@@ -472,8 +479,10 @@ fn epoll_wait_core(
                     return Ok(final_count);
                 }
                 net::WaitOutcome::Interrupted => {
-                    if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid)
-                        && !wait_should_abort(pid)
+                    if matches!(
+                        super::ptrace::maybe_handle_ptrace_stop_in_wait(pid),
+                        super::ptrace::WaitPtraceAction::ContinueWait
+                    ) && !wait_should_abort(pid)
                         && !crate::signal::has_deliverable_signal(pid)
                     {
                         continue;
@@ -522,11 +531,18 @@ fn epoll_wait_core(
         }
 
         // EINTR gate BEFORE timeout expiry (Linux order).
-        if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+        if wait_should_abort(pid) {
             return Err(SyscallError::EINTR);
         }
-        if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-            continue;
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::None => {}
+            super::ptrace::WaitPtraceAction::ContinueWait => continue,
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                return Err(SyscallError::EINTR);
+            }
+        }
+        if crate::signal::has_deliverable_signal(pid) {
+            return Err(SyscallError::EINTR);
         }
 
         let dl = *deadline_ns.get_or_insert_with(|| {
@@ -565,8 +581,10 @@ fn epoll_wait_core(
                 return Ok(final_count);
             }
             net::WaitOutcome::Interrupted => {
-                if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid)
-                    && !wait_should_abort(pid)
+                if matches!(
+                    super::ptrace::maybe_handle_ptrace_stop_in_wait(pid),
+                    super::ptrace::WaitPtraceAction::ContinueWait
+                ) && !wait_should_abort(pid)
                     && !crate::signal::has_deliverable_signal(pid)
                 {
                     continue;
