@@ -202,6 +202,7 @@ impl Vfs {
             mount_tables: RwLock::new(mm::AdmittedMap::new(HeapClass::Vfs)),
             root_mount_table: spin::Once::new(),
             devfs: RwLock::new(None),
+            devfs_write_state: RwLock::new(None),
             retirement: RwLock::new(None),
             exec_handles: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
         }
@@ -446,9 +447,17 @@ impl Vfs {
             }
         }
         let devfs = DevFs::new();
-        self.mount_in_namespace(&ns, "/dev", devfs.clone())
-            .expect("boot: devfs mount failed");
+        let devfs_fs_state =
+            crate::path::FsWriteState::try_new(false).expect("boot: devfs fs_state failed");
+        self.mount_in_namespace_with_fs_state(
+            &ns,
+            "/dev",
+            devfs.clone(),
+            Some(devfs_fs_state.clone()),
+        )
+        .expect("boot: devfs mount failed");
         *self.devfs.write() = Some(devfs);
+        *self.devfs_write_state.write() = Some(devfs_fs_state);
         self.mount_in_namespace(
             &ns,
             "/proc",
@@ -494,6 +503,16 @@ impl Vfs {
         name: &str,
         fs: Arc<dyn FileSystem>,
     ) -> Result<(), FsError> {
+        self.mount_in_namespace_with_fs_state(ns, name, fs, None)
+    }
+
+    fn mount_in_namespace_with_fs_state(
+        &self,
+        ns: &Arc<MountNamespace>,
+        name: &str,
+        fs: Arc<dyn FileSystem>,
+        shared_fs_state: Option<Arc<crate::path::FsWriteState>>,
+    ) -> Result<(), FsError> {
         let table = self.ensure_namespace_table(ns)?;
         let retirement = self.retirement()?;
         let topology = topology::write();
@@ -519,7 +538,15 @@ impl Vfs {
             ),
             None => None,
         };
-        self.insert_mount(&mut view, covered.as_ref(), fs, &retirement)
+        self.insert_mount_with_optional_fs_state(
+            &mut view,
+            covered.as_ref(),
+            fs,
+            0,
+            crate::path::MOUNT_PROP_PRIVATE,
+            shared_fs_state,
+            &retirement,
+        )
     }
 
     fn insert_mount(
@@ -573,6 +600,13 @@ impl Vfs {
             return Err(FsError::NoMem);
         }
         if let Some(covered) = covered {
+            if !view
+                .mounts
+                .get(&covered.mount.id)
+                .is_some_and(|m| Arc::ptr_eq(m, &covered.mount))
+            {
+                return Err(FsError::NotFound);
+            }
             if !covered.inode.is_dir() {
                 return Err(FsError::NotDir);
             }
@@ -877,6 +911,13 @@ impl Vfs {
             if !current.same(&covered) {
                 return Err(SyscallError::EAGAIN);
             }
+            if !view
+                .mounts
+                .get(&current.mount.id)
+                .is_some_and(|m| Arc::ptr_eq(m, &current.mount))
+            {
+                return Err(SyscallError::EINVAL);
+            }
             if current.inode.ino() != current.mount.fs.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
@@ -939,6 +980,13 @@ impl Vfs {
             if !current_src.same(&src_resolved) || !current_dst.same(&covered) {
                 return Err(SyscallError::EAGAIN);
             }
+            if !view
+                .mounts
+                .get(&current_src.mount.id)
+                .is_some_and(|m| Arc::ptr_eq(m, &current_src.mount))
+            {
+                return Err(SyscallError::EINVAL);
+            }
             if current_src.inode.ino() != current_src.mount.fs.root_inode().ino() {
                 return Err(SyscallError::EOPNOTSUPP);
             }
@@ -993,6 +1041,13 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)?;
             if !current.same(&covered) {
                 return Err(SyscallError::EAGAIN);
+            }
+            if !view
+                .mounts
+                .get(&current.mount.id)
+                .is_some_and(|m| Arc::ptr_eq(m, &current.mount))
+            {
+                return Err(SyscallError::EINVAL);
             }
             if current.inode.ino() != current.mount.fs.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
@@ -1072,6 +1127,17 @@ impl Vfs {
                 if !current_src.same(&src_resolved) || !current_dst.same(&covered) {
                     return Err(SyscallError::EAGAIN);
                 }
+                if !view
+                    .mounts
+                    .get(&current_src.mount.id)
+                    .is_some_and(|m| Arc::ptr_eq(m, &current_src.mount))
+                    || !view
+                        .mounts
+                        .get(&current_dst.mount.id)
+                        .is_some_and(|m| Arc::ptr_eq(m, &current_dst.mount))
+                {
+                    return Err(SyscallError::EINVAL);
+                }
                 if Some(current_src.mount.id) == view.root
                     || current_src.inode.ino() != current_src.mount.fs.root_inode().ino()
                 {
@@ -1137,6 +1203,7 @@ impl Vfs {
             _ => return Err(SyscallError::EINVAL),
         };
         let mut mount_flags = flags & MS_PERSISTENT_MASK;
+        let mut shared_fs_state: Option<Arc<crate::path::FsWriteState>> = None;
         let fs: Arc<dyn FileSystem> = match fs_name {
             "tmpfs" | "ramfs" => {
                 // Linux `shmem_fill_super` defaults tmpfs root to mode 01777 and
@@ -1186,6 +1253,7 @@ impl Vfs {
                 if non_empty_data.is_some() {
                     return Err(SyscallError::EINVAL);
                 }
+                shared_fs_state = self.devfs_write_state.read().clone();
                 let guard = self.devfs.read();
                 guard.as_ref().cloned().ok_or(SyscallError::ENODEV)?
             }
@@ -1220,12 +1288,13 @@ impl Vfs {
         if !current.same(&covered) {
             return Err(SyscallError::EAGAIN);
         }
-        self.insert_mount_with_attrs(
+        self.insert_mount_with_optional_fs_state(
             &mut view,
             Some(&current),
             fs,
             mount_flags,
             crate::path::MOUNT_PROP_PRIVATE,
+            shared_fs_state,
             &retirement,
         )
         .map_err(crate::manager::fs_error_to_syscall)

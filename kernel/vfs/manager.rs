@@ -220,6 +220,9 @@ pub struct Vfs {
     /// avoiding `mount_tables.read()` + `BTreeMap` lookup on every root-ns open.
     root_mount_table: spin::Once<Arc<crate::path::NamespaceMountTable>>,
     devfs: RwLock<Option<Arc<DevFs>>>,
+    /// Shared superblock-level write gate for the singleton `DevFs` instance
+    /// mounted at `/dev` and any subsequent `devtmpfs`/`devfs` mounts.
+    devfs_write_state: RwLock<Option<Arc<crate::path::FsWriteState>>>,
     retirement: RwLock<Option<Arc<crate::topology::Retirement<crate::path::Mount>>>>,
     exec_handles: RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
 }

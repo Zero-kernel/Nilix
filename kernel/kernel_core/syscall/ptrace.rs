@@ -20,6 +20,7 @@ use crate::signal::{Signal, TRAP_BRKPT, TRAP_TRACE};
 use crate::usercopy::MMAP_MIN_ADDR;
 use alloc::sync::Arc;
 use core::mem::size_of;
+use core::sync::atomic::Ordering;
 use mm::memory::FrameAllocator;
 use mm::page_table::with_user_root_manager;
 use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame};
@@ -2134,11 +2135,14 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         lsm::hook_ptrace(&parent_ctx, &self_ctx, lsm::ptrace_op::ATTACH)
             .map_err(lsm_error_to_syscall)?;
 
-        // Re-verify parent liveness and capabilities before commit (TOCTOU guard)
+        // Re-verify parent liveness and capabilities before commit (TOCTOU guard),
+        // reserve `ptrace_attached_count` while holding the parent's PCB lock so
+        // any concurrent parent exit observes `had_ptrace_attachments = true`,
         // and store the exact privilege granted by this final check.
         let privileged_attach_final = {
-            let parent = parent_arc.lock();
+            let mut parent = parent_arc.lock();
             if parent.generation != parent_gen
+                || parent.teardown_done.load(Ordering::Acquire)
                 || matches!(
                     parent.state,
                     ProcessState::Zombie | ProcessState::Terminated
@@ -2184,35 +2188,78 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             if !dac_ok2 {
                 return Err(SyscallError::EPERM);
             }
+            parent.ptrace_attached_count = parent.ptrace_attached_count.saturating_add(1);
             priv2
         };
 
-        {
+        let attach_ok = {
             let mut p = caller_arc.lock();
             if p.tracer_pid.is_some() || p.ppid != ppid {
-                return Err(SyscallError::EPERM);
+                false
+            } else {
+                p.tracer_pid = Some(ppid);
+                p.tracer_generation = parent_gen;
+                p.ptrace_privileged_attach = privileged_attach_final;
+                p.ptrace_seized = false;
+                p.ptrace_options = 0;
+                p.ptrace_syscall_stop = false;
+                p.ptrace_single_step = false;
+                p.ptrace_request_stop_sig = 0;
+                p.ptrace_stop_event_code = 0;
+                p.ptrace_stopped = false;
+                p.ptrace_stop_pending = false;
+                p.ptrace_stop_sig = 0;
+                p.ptrace_irq_rip_rflags = None;
+                p.ptrace_injected_sig = None;
+                p.ptrace_injected_siginfo = None;
+                inc_active_ptrace_count();
+                true
             }
-            p.tracer_pid = Some(ppid);
-            p.tracer_generation = parent_gen;
-            p.ptrace_privileged_attach = privileged_attach_final;
-            p.ptrace_seized = false;
-            p.ptrace_options = 0;
-            p.ptrace_syscall_stop = false;
-            p.ptrace_single_step = false;
-            p.ptrace_request_stop_sig = 0;
-            p.ptrace_stop_event_code = 0;
-            p.ptrace_stopped = false;
-            p.ptrace_stop_pending = false;
-            p.ptrace_stop_sig = 0;
-            p.ptrace_irq_rip_rflags = None;
-            p.ptrace_injected_sig = None;
-            p.ptrace_injected_siginfo = None;
-            inc_active_ptrace_count();
-        }
-        {
+        };
+        if !attach_ok {
             let mut parent = parent_arc.lock();
-            if parent.generation == parent_gen {
-                parent.ptrace_attached_count = parent.ptrace_attached_count.saturating_add(1);
+            if parent.generation == parent_gen && !parent.teardown_done.load(Ordering::Acquire) {
+                parent.ptrace_attached_count = parent.ptrace_attached_count.saturating_sub(1);
+            }
+            return Err(SyscallError::EPERM);
+        }
+
+        // Post-commit liveness re-check under the parent's PCB lock: totally
+        // ordered against `exit_process` on `parent_arc.lock()`.
+        // - If the parent is still live here, both `ptrace_attached_count >= 1`
+        //   and our `tracer_pid` are already visible before exit can start, so
+        //   future parent exit is guaranteed to detach us.
+        // - If the parent entered teardown between reservation and commit, its
+        //   detach scan may have missed our `tracer_pid`; roll back our own
+        //   attachment if still pointing at that dead parent.
+        let parent_exited = {
+            let parent = parent_arc.lock();
+            parent.generation != parent_gen
+                || parent.teardown_done.load(Ordering::Acquire)
+                || matches!(
+                    parent.state,
+                    ProcessState::Zombie | ProcessState::Terminated
+                )
+        };
+        if parent_exited {
+            let mut p = caller_arc.lock();
+            if p.tracer_pid == Some(ppid) && p.tracer_generation == parent_gen {
+                p.tracer_pid = None;
+                p.tracer_generation = 0;
+                p.ptrace_privileged_attach = false;
+                p.ptrace_seized = false;
+                p.ptrace_options = 0;
+                p.ptrace_syscall_stop = false;
+                p.ptrace_single_step = false;
+                p.ptrace_request_stop_sig = 0;
+                p.ptrace_stop_event_code = 0;
+                p.ptrace_stopped = false;
+                p.ptrace_stop_pending = false;
+                p.ptrace_stop_sig = 0;
+                p.ptrace_irq_rip_rflags = None;
+                p.ptrace_injected_sig = None;
+                p.ptrace_injected_siginfo = None;
+                dec_active_ptrace_count();
             }
         }
         bump_syscall_slow_event_seq();
@@ -2387,21 +2434,29 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         lsm::hook_ptrace(&tracer_ctx, &target_ctx1, lsm::ptrace_op::ATTACH)
             .map_err(lsm_error_to_syscall)?;
 
-        // Re-snapshot caller's FULL coherent credential tuple (uid/gid/caps/user_ns)
-        // and pre-reserve one exit-report slot per outstanding attachment plus this
-        // new attach before Phase-2 commit.
+        // Re-snapshot caller's FULL coherent credential tuple (uid/gid/caps/user_ns),
+        // pre-reserve one exit-report slot per outstanding attachment plus this
+        // new attach, and reserve `ptrace_attached_count` BEFORE Phase-2 commit.
         let (caller_ruid2, caller_rgid2, caller_cap_eff2, caller_cap_perm2, caller_user_ns2) = {
             let mut p = caller_arc.lock();
+            if p.teardown_done.load(Ordering::Acquire)
+                || matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+            {
+                return Err(SyscallError::ESRCH);
+            }
             crate::process::reserve_ptrace_report_slot_locked(&mut p)?;
             let creds_arc = p.shared_credentials();
             let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-            (
+            let snap = (
                 p.user_ns.map_uid_from_ns(creds.uid),
                 p.user_ns.map_gid_from_ns(creds.gid),
                 creds.cap_effective,
                 creds.cap_permitted,
                 Arc::clone(&p.user_ns),
-            )
+            );
+            drop(creds);
+            p.ptrace_attached_count = p.ptrace_attached_count.saturating_add(1);
+            snap
         };
         let has_cap_sys_ptrace2 = (caller_cap_eff2 & CAP_SYS_PTRACE_BIT) != 0 || caller_has_admin;
 
@@ -2410,7 +2465,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             None,
             KickTraceeOnly,
         }
-        let stop_action = {
+        let stop_action_res: Result<AttachStopAction, SyscallError> = (|| {
             let mut t = target_arc.lock();
             let (target_ctx2, snap2, dac2) = capture_auth(
                 &t,
@@ -2467,17 +2522,23 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 if matches!(t.state, ProcessState::Blocked | ProcessState::Stopped) {
                     t.enter_ready_at(crate::get_ticks());
                 }
-                AttachStopAction::KickTraceeOnly
+                Ok(AttachStopAction::KickTraceeOnly)
             } else {
                 t.ptrace_stopped = false;
                 t.ptrace_request_stop_sig = 0;
-                AttachStopAction::None
+                Ok(AttachStopAction::None)
+            }
+        })();
+        let stop_action = match stop_action_res {
+            Ok(action) => action,
+            Err(err) => {
+                let mut caller = caller_arc.lock();
+                if !caller.teardown_done.load(Ordering::Acquire) {
+                    caller.ptrace_attached_count = caller.ptrace_attached_count.saturating_sub(1);
+                }
+                return Err(err);
             }
         };
-        {
-            let mut caller = caller_arc.lock();
-            caller.ptrace_attached_count = caller.ptrace_attached_count.saturating_add(1);
-        }
         bump_syscall_slow_event_seq();
         match stop_action {
             AttachStopAction::None => {}
