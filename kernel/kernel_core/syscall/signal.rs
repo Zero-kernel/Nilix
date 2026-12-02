@@ -933,6 +933,15 @@ pub(super) fn sys_rt_sigtimedwait(
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let start = crate::time::get_ticks();
+    let deadline_tick: Option<u64> = timeout_ms.map(|t| {
+        if t == 0 {
+            0
+        } else {
+            let fresh = start.saturating_add(t);
+            super::ptrace::take_ptrace_restart_deadline(pid, 128)
+                .map_or(fresh, |saved| saved.min(fresh))
+        }
+    });
 
     loop {
         let outcome = {
@@ -1005,13 +1014,16 @@ pub(super) fn sys_rt_sigtimedwait(
             super::ptrace::WaitPtraceAction::None => {}
             super::ptrace::WaitPtraceAction::ContinueWait => continue,
             super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                    super::ptrace::save_ptrace_restart_deadline(pid, 128, dl);
+                }
                 return Err(SyscallError::EINTR);
             }
         }
 
-        match timeout_ms {
+        match deadline_tick {
             Some(0) => return Err(SyscallError::EAGAIN),
-            Some(t) if crate::time::get_ticks().saturating_sub(start) >= t => {
+            Some(dl) if crate::time::get_ticks() >= dl => {
                 return Err(SyscallError::EAGAIN);
             }
             _ => {}
@@ -1386,6 +1398,7 @@ pub(super) fn apply_default_at_safepoint(
                 stop = crate::process::try_mark_job_control_stopped_locked(&mut proc);
                 if stop {
                     proc.thread_group.record_stop_event(sig.as_u8());
+                    crate::process::queue_seized_group_stop_locked(&mut proc, sig.as_u8());
                 }
             }
             SignalAction::Continue | SignalAction::Ignore => {}
@@ -2829,6 +2842,10 @@ fn deliver_exception_signal_on_return_inner(
                         proc_guard.ptrace_injected_siginfo = None;
                         if crate::process::try_mark_job_control_stopped_locked(&mut proc_guard) {
                             proc_guard.thread_group.record_stop_event(approved.as_u8());
+                            crate::process::queue_seized_group_stop_locked(
+                                &mut proc_guard,
+                                approved.as_u8(),
+                            );
                         }
                         let stop_gen = proc_guard.generation;
                         drop(proc_guard);

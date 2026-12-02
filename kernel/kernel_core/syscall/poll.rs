@@ -464,6 +464,15 @@ pub(super) fn poll_wait_loop(
     }
 
     let start = crate::time::get_ticks();
+    let deadline_tick: Option<u64> = timeout_ms.map(|t| {
+        if t == 0 {
+            0
+        } else {
+            let fresh = start.saturating_add(t);
+            super::ptrace::take_ptrace_restart_deadline(pid, 7)
+                .map_or(fresh, |saved| saved.min(fresh))
+        }
+    });
 
     // Initial snapshot + scan before registering a blocking wait slot so
     // already-ready FDs return immediately with zero hub contention.
@@ -543,20 +552,23 @@ pub(super) fn poll_wait_loop(
             super::ptrace::WaitPtraceAction::None => {}
             super::ptrace::WaitPtraceAction::ContinueWait => continue,
             super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                    super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
+                }
                 return Err(SyscallError::EINTR);
             }
         }
         if crate::signal::has_deliverable_signal(pid) {
             return Err(SyscallError::EINTR);
         }
-        let remaining_ns: Option<u64> = match timeout_ms {
+        let remaining_ns: Option<u64> = match deadline_tick {
             Some(0) => return Ok(0),
-            Some(t) => {
-                let elapsed = crate::time::get_ticks().saturating_sub(start);
-                if elapsed >= t {
+            Some(dl) => {
+                let now = crate::time::get_ticks();
+                if now >= dl {
                     return Ok(0);
                 }
-                Some((t - elapsed).saturating_mul(1_000_000))
+                Some((dl - now).saturating_mul(1_000_000))
             }
             None => None,
         };
@@ -591,21 +603,25 @@ pub(super) fn poll_wait_loop(
                     if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
                         return Err(SyscallError::EINTR);
                     }
-                    if let Some(t) = timeout_ms {
-                        if crate::time::get_ticks().saturating_sub(start) >= t {
+                    if let Some(dl) = deadline_tick {
+                        if dl == 0 || crate::time::get_ticks() >= dl {
                             return Ok(0);
                         }
                     }
                     continue;
                 }
                 net::WaitOutcome::Interrupted => {
-                    if matches!(
-                        super::ptrace::maybe_handle_ptrace_stop_in_wait(pid),
-                        super::ptrace::WaitPtraceAction::ContinueWait
-                    ) && !wait_should_abort(pid)
+                    let act = super::ptrace::maybe_handle_ptrace_stop_in_wait(pid);
+                    if matches!(act, super::ptrace::WaitPtraceAction::ContinueWait)
+                        && !wait_should_abort(pid)
                         && !crate::signal::has_deliverable_signal(pid)
                     {
                         continue;
+                    }
+                    if matches!(act, super::ptrace::WaitPtraceAction::AbortToSyscallExit) {
+                        if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                            super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
+                        }
                     }
                     return Err(SyscallError::EINTR);
                 }

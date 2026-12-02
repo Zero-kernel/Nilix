@@ -1171,6 +1171,14 @@ fn park_pending_ptrace_request_stop(
         if !crate::process::try_mark_ptrace_stopped_locked(&mut proc) {
             return PendingStopPark::NotCommitted;
         }
+        if !proc.ptrace_syscall_orig_valid {
+            // Capture the in-flight syscall number from the live frame BEFORE
+            // writing `publish_ret_val` into `rax` (covers first-time attach to
+            // a task that entered a blocking syscall via the fast cache).
+            // SAFETY: tracee's own live syscall frame under PCB lock.
+            proc.ptrace_orig_rax = unsafe { (*fp).rax };
+            proc.ptrace_syscall_orig_valid = true;
+        }
         if let Some(rv) = publish_ret_val {
             // SAFETY: tracee's own live syscall frame under PCB lock.
             unsafe {
@@ -1349,6 +1357,7 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
                 proc.ptrace_injected_siginfo = None;
                 if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
                     proc.thread_group.record_stop_event(deliver_sig.as_u8());
+                    crate::process::queue_seized_group_stop_locked(&mut proc, deliver_sig.as_u8());
                 }
                 (
                     PostWait::JobStop(proc.generation),
@@ -1385,6 +1394,42 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
     }
 }
 
+/// Save the original deadline of a relative timed wait that is unwinding due to
+/// `PTRACE_INTERRUPT` under `PTRACE_SYSCALL` so the transparent restart does not
+/// reset the timeout from scratch.
+pub(crate) fn save_ptrace_restart_deadline(pid: ProcessId, syscall_key: u64, deadline: u64) {
+    let Some(proc_arc) = get_process(pid) else {
+        return;
+    };
+    let mut proc = proc_arc.lock();
+    if !proc.ptrace_interrupt_restart {
+        return;
+    }
+    let was_none = proc.ptrace_restart_deadline.is_none();
+    proc.ptrace_restart_deadline = Some((syscall_key, deadline));
+    if was_none {
+        crate::process::inc_active_ptrace_restart_deadlines();
+    }
+}
+
+/// Consume a preserved `PTRACE_INTERRUPT` restart deadline if one was saved for
+/// `expected_key`. Zero-lock fast path when no task holds a restart deadline.
+#[inline]
+pub(crate) fn take_ptrace_restart_deadline(pid: ProcessId, expected_key: u64) -> Option<u64> {
+    if crate::process::active_ptrace_restart_deadlines() == 0 {
+        return None;
+    }
+    let proc_arc = get_process(pid)?;
+    let mut proc = proc_arc.lock();
+    let saved = proc.ptrace_restart_deadline.take()?;
+    crate::process::dec_active_ptrace_restart_deadlines();
+    if saved.0 == expected_key {
+        Some(saved.1)
+    } else {
+        None
+    }
+}
+
 /// Rewind user RIP by 2 bytes (`syscall`) and restore `orig_rax` when
 /// `PTRACE_INTERRUPT` unwound an interruptible wait under `PTRACE_SYSCALL`
 /// and neither the tracer nor a newly installed signal handler frame on this
@@ -1399,6 +1444,10 @@ pub(crate) fn maybe_commit_ptrace_interrupt_restart(
     };
     let mut proc = proc_arc.lock();
     if !core::mem::take(&mut proc.ptrace_interrupt_restart) {
+        if proc.ptrace_restart_deadline.take().is_some() {
+            crate::process::dec_active_ptrace_restart_deadlines();
+        }
+        proc.ptrace_syscall_orig_valid = false;
         return;
     }
     if installed_handler_frame
@@ -1406,8 +1455,13 @@ pub(crate) fn maybe_commit_ptrace_interrupt_restart(
             .pending_kill
             .load(core::sync::atomic::Ordering::Acquire)
     {
+        if proc.ptrace_restart_deadline.take().is_some() {
+            crate::process::dec_active_ptrace_restart_deadlines();
+        }
+        proc.ptrace_syscall_orig_valid = false;
         return;
     }
+    let mut restarted = false;
     if let Some(fp) = tracee_saved_frame_mut(&proc) {
         // SAFETY: tracee's own live syscall frame under PCB lock.
         unsafe {
@@ -1415,9 +1469,14 @@ pub(crate) fn maybe_commit_ptrace_interrupt_restart(
             if rip >= 2 && crate::signal_frame::is_canonical_user_addr(rip - 2) {
                 (*fp).rcx = rip - 2;
                 *ret_val = proc.ptrace_orig_rax as i64;
+                restarted = true;
             }
         }
     }
+    if !restarted && proc.ptrace_restart_deadline.take().is_some() {
+        crate::process::dec_active_ptrace_restart_deadlines();
+    }
+    proc.ptrace_syscall_orig_valid = false;
 }
 
 /// Syscall-entry ptrace hook: records `orig_rax`, delivers any pending
@@ -1442,6 +1501,7 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
             return PtraceSyscallEntryOutcome::Continue;
         }
         proc.ptrace_orig_rax = syscall_num;
+        proc.ptrace_syscall_orig_valid = true;
         proc.ptrace_interrupt_restart = false;
     }
 
@@ -1632,6 +1692,9 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
                     && (post_rax != pre_ret || post_rip != pre_stop_rip)
                 {
                     proc.ptrace_interrupt_restart = false;
+                    if proc.ptrace_restart_deadline.take().is_some() {
+                        crate::process::dec_active_ptrace_restart_deadlines();
+                    }
                 }
             }
         }
@@ -1782,6 +1845,7 @@ fn park_ring3_interrupt_stop(
         // Linux x86-64 ABI: non-syscall interrupt/exception frames expose
         // `orig_rax = -1` so debuggers do not mistake a trap for a syscall.
         proc.ptrace_orig_rax = u64::MAX;
+        proc.ptrace_syscall_orig_valid = false;
         proc.ptrace_irq_rip_rflags = Some((*rip, *rflags));
         if tracee_saved_frame_mut(&proc).is_none()
             || !crate::process::try_mark_ptrace_stopped_locked(&mut proc)
@@ -1916,6 +1980,10 @@ fn finish_ring3_injected_signal(
                         proc.ptrace_injected_siginfo = None;
                         if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
                             proc.thread_group.record_stop_event(deliver_sig.as_u8());
+                            crate::process::queue_seized_group_stop_locked(
+                                &mut proc,
+                                deliver_sig.as_u8(),
+                            );
                         }
                         PostAction::JobStop
                     }
@@ -2601,6 +2669,10 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         t.ptrace_request_stop_sig = Signal::SIGTRAP.as_u8();
                         t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
                     }
+                    t.ptrace_listening = false;
+                    if t.stopped {
+                        t.ptrace_in_group_stop = true;
+                    }
                     // Wake Blocked AND job-control Stopped tasks so a task parked
                     // in `wait_for_job_control_resume` acknowledges the interrupt
                     // while preserving `t.stopped`.
@@ -2619,20 +2691,65 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         }
 
         PTRACE_LISTEN => {
-            let t = target_arc.lock();
-            if t.tracer_pid != Some(caller_pid)
-                || t.tracer_generation != caller_gen
-                || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
-                || !t.ptrace_stopped
-            {
-                return Err(SyscallError::ESRCH);
+            let needs_kick = {
+                let mut t = target_arc.lock();
+                if t.tracer_pid != Some(caller_pid)
+                    || t.tracer_generation != caller_gen
+                    || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || !t.ptrace_stopped
+                {
+                    return Err(SyscallError::ESRCH);
+                }
+                if !t.ptrace_seized || !t.ptrace_in_group_stop {
+                    return Err(SyscallError::EIO);
+                }
+                t.ptrace_stop_pending = false;
+                t.ptrace_stop_sig = 0;
+                t.ptrace_stop_event_code = 0;
+                t.ptrace_request_stop_sig = 0;
+                t.ptrace_syscall_stop = false;
+                t.ptrace_single_step = false;
+                t.ptrace_in_group_stop = false;
+                t.ptrace_stopped = false;
+                if t.stopped {
+                    // Remain group-stopped inside `wait_for_job_control_resume`
+                    // until `SIGCONT` (or `PTRACE_INTERRUPT`) triggers the next
+                    // `PTRACE_EVENT_STOP`.
+                    t.ptrace_listening = true;
+                    false
+                } else {
+                    // `SIGCONT` already cleared `t.stopped` while we were parked
+                    // in the group-stop: queue the follow-up `PTRACE_EVENT_STOP`
+                    // trap and wake the tracee so the tracer is notified.
+                    let trap = Signal::SIGTRAP.as_u8();
+                    let self_ns_pid =
+                        crate::pid_namespace::pid_in_owning_namespace(&t.pid_ns_chain)
+                            .unwrap_or(t.tgid);
+                    let euid = t
+                        .shared_credentials()
+                        .try_read()
+                        .map(|c| c.euid)
+                        .unwrap_or(0);
+                    t.ptrace_siginfo = make_ptrace_siginfo_with_code(
+                        trap,
+                        ((PTRACE_EVENT_STOP as i32) << 8) | (trap as i32),
+                        self_ns_pid,
+                        euid,
+                    );
+                    t.ptrace_request_stop_sig = trap;
+                    t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
+                    t.ptrace_listening = false;
+                    if matches!(t.state, ProcessState::Blocked | ProcessState::Stopped) {
+                        t.enter_ready_at(crate::get_ticks());
+                    }
+                    true
+                }
+            };
+            if needs_kick {
+                bump_syscall_slow_event_seq();
+                let _ = crate::signal::kernel_kick_published();
             }
-            if !t.ptrace_seized {
-                return Err(SyscallError::EIO);
-            }
-            // Group-stop listening state machine is not yet implemented; fail closed
-            // instead of silently returning success without transitioning state.
-            Err(SyscallError::EOPNOTSUPP)
+            Ok(0)
         }
 
         PTRACE_SETOPTIONS => {
@@ -2908,6 +3025,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_stop_sig = 0;
                 t.ptrace_stop_event_code = 0;
                 t.ptrace_request_stop_sig = 0;
+                t.ptrace_in_group_stop = false;
+                t.ptrace_listening = false;
                 let mut fatal = crate::process::FatalExitPost::None;
                 if deliver_sig == Some(Signal::SIGKILL) {
                     // SIGKILL is process-wide (group-fatal).
@@ -2965,6 +3084,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_stop_sig = 0;
                 t.ptrace_stop_event_code = 0;
                 t.ptrace_request_stop_sig = 0;
+                t.ptrace_in_group_stop = false;
+                t.ptrace_listening = false;
                 t.ptrace_injected_sig = None;
                 t.ptrace_injected_siginfo = None;
                 t.group_fatal = true;

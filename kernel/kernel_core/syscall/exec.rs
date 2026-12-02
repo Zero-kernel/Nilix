@@ -1433,6 +1433,9 @@ pub(super) fn exec_from_bytes(
         // M0-6 poll/select: a live ppoll/pselect6 mask stash cannot survive the
         // address-space replacement (the syscall that set it is being replaced).
         proc.poll_restore_blocked = None;
+        if proc.ptrace_restart_deadline.take().is_some() {
+            crate::process::dec_active_ptrace_restart_deadlines();
+        }
         // N2.6a: POSIX/Linux execve(2) disables any established alternate signal stack.
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
         crate::process::bump_syscall_slow_event_seq();

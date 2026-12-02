@@ -182,6 +182,7 @@ pub use memory::{
 };
 pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
+pub(crate) use ptrace::make_ptrace_siginfo_with_code;
 pub use ptrace::{
     handle_ptrace_breakpoint_trap, handle_ptrace_debug_trap, handle_ptrace_irq_stop,
     PtraceTrapOutcome,
@@ -1664,10 +1665,15 @@ fn finish_syscall_tail(
             }
         }
         let mut installed_handler_frame = false;
+        let mut has_interrupt_restart = false;
         if let Some(proc_arc) = entry_proc.or_else(|| get_process(pid)) {
             let (phase1, has_rseq) = {
                 let mut proc = proc_arc.lock();
                 let has_rseq = proc.rseq_addr != 0;
+                has_interrupt_restart = proc.ptrace_interrupt_restart;
+                if !has_interrupt_restart {
+                    proc.ptrace_syscall_orig_valid = false;
+                }
                 let frame_bound = proc.saved_frame_ptr != 0 && proc.saved_frame_owner == pid as u64;
                 let step = match crate::process::syscall_safe_point_locked(&mut proc, frame_bound) {
                     crate::process::SyscallSafePoint::Exit(exit_code) => {
@@ -1728,8 +1734,9 @@ fn finish_syscall_tail(
         // and no new signal handler frame was installed on this syscall return
         // (nor did the tracer alter `RAX`/`RIP`), rewind `RIP` by 2 bytes (`syscall`)
         // and restore `orig_rax` so the interrupted syscall transparently restarts
-        // on return to Ring 3 — even when invoked from inside an existing handler.
-        if crate::process::active_ptrace_count() > 0 {
+        // on return to Ring 3 — even when invoked from inside an existing handler
+        // or after the last tracer detached during the syscall-exit stop.
+        if has_interrupt_restart {
             ptrace::maybe_commit_ptrace_interrupt_restart(
                 pid,
                 &mut ret_val,

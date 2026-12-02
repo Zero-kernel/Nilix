@@ -49,8 +49,12 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
 
     // R42-3 FIX: Yield CPU during sleep to prevent busy-wait DoS (HLT to next timer tick).
     let start = crate::time::get_ticks();
+    let fresh_deadline = start.saturating_add(total_ms);
+    let deadline_tick = current_pid()
+        .and_then(|pid| super::ptrace::take_ptrace_restart_deadline(pid, 35))
+        .map_or(fresh_deadline, |saved| saved.min(fresh_deadline));
     let mut interrupted = false;
-    while crate::time::get_ticks().saturating_sub(start) < total_ms {
+    while crate::time::get_ticks() < deadline_tick {
         // R172-10 FIX: honor a pending kill + deliverable handler signal EACH iteration. The
         // old loop never checked, so a Running task in nanosleep ignored SIGKILL / OOM-kill /
         // ns-init-death cascade AND any handler signal for the entire sleep window
@@ -66,6 +70,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                 super::ptrace::WaitPtraceAction::None => {}
                 super::ptrace::WaitPtraceAction::ContinueWait => continue,
                 super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    super::ptrace::save_ptrace_restart_deadline(pid, 35, deadline_tick);
                     interrupted = true;
                     break;
                 }
@@ -86,7 +91,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
     // R172-10/20 FIX: report the REMAINING time on EINTR (POSIX), 0 on normal completion.
     if !rem.is_null() {
         let remaining_ms = if interrupted {
-            total_ms.saturating_sub(crate::time::get_ticks().saturating_sub(start))
+            deadline_tick.saturating_sub(crate::time::get_ticks())
         } else {
             0
         };
@@ -309,7 +314,10 @@ pub(super) fn sys_clock_nanosleep(
             crate::time::TimerClock::Monotonic | crate::time::TimerClock::Boottime => req_ns,
         }
     } else {
-        now_mono.saturating_add(req_ns)
+        let fresh = now_mono.saturating_add(req_ns);
+        current_pid()
+            .and_then(|pid| super::ptrace::take_ptrace_restart_deadline(pid, 230))
+            .map_or(fresh, |saved| saved.min(fresh))
     };
 
     let mut interrupted = false;
@@ -323,6 +331,9 @@ pub(super) fn sys_clock_nanosleep(
                 super::ptrace::WaitPtraceAction::None => {}
                 super::ptrace::WaitPtraceAction::ContinueWait => continue,
                 super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    if !abstime {
+                        super::ptrace::save_ptrace_restart_deadline(pid, 230, deadline_mono);
+                    }
                     interrupted = true;
                     break;
                 }
