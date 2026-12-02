@@ -351,7 +351,7 @@ fn peek_tracee_word(
         if root_phys == 0 {
             return Err(SyscallError::EIO);
         }
-        let _mm_guard = proc.mm.lock();
+        let mm_guard = proc.mm.lock();
         // SAFETY: `proc` and `proc.mm` locks pin `root_phys` alive; read-only walk.
         let read_res = unsafe {
             with_user_root_manager(root_phys, |mgr| -> Result<[u8; 8], SyscallError> {
@@ -359,24 +359,48 @@ fn peek_tracee_word(
                 let mut copied = 0usize;
                 while copied < 8 {
                     let cur = addr + copied as u64;
+                    let page_base = (cur & !0xfff) as usize;
                     let page = Page::containing_address(VirtAddr::new(cur));
                     let page_off = (cur & 0xfff) as usize;
                     let chunk = (8 - copied).min(4096 - page_off);
-                    let leaf = mgr
-                        .lookup_present_leaf_mut(page)
-                        .map_err(|_| SyscallError::EIO)?;
-                    let flags = leaf.flags();
-                    if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
-                        return Err(SyscallError::EIO);
+                    match mgr.lookup_present_leaf_mut(page) {
+                        Ok(leaf) => {
+                            let flags = leaf.flags();
+                            if !flags
+                                .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                            {
+                                return Err(SyscallError::EIO);
+                            }
+                            let phys = leaf.frame().start_address() + page_off as u64;
+                            let direct = mm::try_phys_to_virt(phys, chunk as u64)
+                                .ok_or(SyscallError::EIO)?;
+                            // SAFETY: `direct` is bounds-checked within the direct map of a present
+                            // 4 KiB user frame pinned under `MmState` + `AS_PT_LOCK`.
+                            // lint-repr-c-copy: allow (raw byte slice over direct-mapped user page)
+                            let src = core::slice::from_raw_parts(direct.as_ptr::<u8>(), chunk);
+                            out[copied..copied + chunk].copy_from_slice(src);
+                        }
+                        Err(_) => {
+                            // Valid demand-paged private anonymous VMA (`MMAP_REGION_FLAG_LAZY_ANON`,
+                            // non-PROT_NONE, non-transient): untouched pages read as zeroes without
+                            // allocating a physical frame.
+                            let is_lazy_zero =
+                                mm_guard.mmap_regions.iter().any(|(&start, entry)| {
+                                    let len = mmap_region_len(*entry);
+                                    let end = start.saturating_add(len);
+                                    let f = entry.flags();
+                                    page_base >= start
+                                        && page_base < end
+                                        && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                                        && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                                        && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
+                                });
+                            if !is_lazy_zero {
+                                return Err(SyscallError::EIO);
+                            }
+                            out[copied..copied + chunk].fill(0);
+                        }
                     }
-                    let phys = leaf.frame().start_address() + page_off as u64;
-                    let direct =
-                        mm::try_phys_to_virt(phys, chunk as u64).ok_or(SyscallError::EIO)?;
-                    // SAFETY: `direct` is bounds-checked within the direct map of a present
-                    // 4 KiB user frame pinned under `MmState` + `AS_PT_LOCK`.
-                    // lint-repr-c-copy: allow (raw byte slice over direct-mapped user page)
-                    let src = core::slice::from_raw_parts(direct.as_ptr::<u8>(), chunk);
-                    out[copied..copied + chunk].copy_from_slice(src);
                     copied += chunk;
                 }
                 Ok(out)
@@ -436,114 +460,266 @@ fn poke_tracee_word(
             return Err(SyscallError::ESRCH);
         }
         let root_phys = proc.memory_space as u64;
+        let user_root_phys = proc.user_memory_space as u64;
         if root_phys == 0 {
             return Err(SyscallError::EIO);
         }
-        let mm_guard = proc.mm.lock();
-        // SAFETY: `proc` and `proc.mm` locks pin `root_phys` alive; only 4 KiB leaf
-        // PTEs are updated (never PML4 entries).
+        let mut mm_guard = proc.mm.lock();
+        // SAFETY: `proc` and `proc.mm` locks pin `root_phys` alive; `with_user_root_manager_sync`
+        // keeps dual-root KPTI lower-half PML4 entries synchronized if a new table is linked.
         let write_res = unsafe {
-            with_user_root_manager(root_phys, |mgr| -> Result<(), SyscallError> {
-                let mut written = 0usize;
-                let mut frame_alloc = FrameAllocator::new();
-                while written < 8 {
-                    let cur = addr + written as u64;
-                    let page_base = (cur & !0xfff) as usize;
-                    let page = Page::containing_address(VirtAddr::new(cur));
-                    let page_off = (cur & 0xfff) as usize;
-                    let chunk = (8 - written).min(4096 - page_off);
-                    let leaf = mgr
-                        .lookup_present_leaf_mut(page)
-                        .map_err(|_| SyscallError::EIO)?;
-                    let flags = leaf.flags();
-                    if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
-                        return Err(SyscallError::EIO);
-                    }
-                    let mut target_frame = leaf.frame();
+            mm::page_table::with_user_root_manager_sync(
+                root_phys,
+                user_root_phys,
+                |mgr| -> (Result<(), SyscallError>, bool) {
+                    let mut written = 0usize;
+                    let mut pml4_modified = false;
+                    let mut frame_alloc = FrameAllocator::new();
+                    while written < 8 {
+                        let cur = addr + written as u64;
+                        let page_base = (cur & !0xfff) as usize;
+                        let page = Page::containing_address(VirtAddr::new(cur));
+                        let page_off = (cur & 0xfff) as usize;
+                        let chunk = (8 - written).min(4096 - page_off);
+                        let target_frame = match mgr.lookup_present_leaf_mut(page) {
+                            Ok(leaf) => {
+                                let flags = leaf.flags();
+                                if !flags.contains(
+                                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+                                ) {
+                                    return (Err(SyscallError::EIO), pml4_modified);
+                                }
+                                let mut frame_out = leaf.frame();
 
-                    // Break BOTH writable-intent CoW (`cow_flag()`) and fork-shared
-                    // read-only private text CoW (`cow_readonly_flag()` alone).
-                    if flags.contains(cow_flag()) || flags.contains(cow_readonly_flag()) {
-                        let old_frame = target_frame;
-                        let old_phys = old_frame.start_address().as_u64() as usize;
-                        let new_flags = ptrace_cow_broken_flags(flags);
-                        match PAGE_REF_COUNT.claim_unique(old_phys) {
-                            CowUniqueClaim::Claimed => {
-                                if leaf.replace(old_frame, old_frame, new_flags).is_err() {
-                                    let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
-                                    return Err(SyscallError::EIO);
+                                // Break BOTH writable-intent CoW (`cow_flag()`) and fork-shared
+                                // read-only private text CoW (`cow_readonly_flag()` alone).
+                                if flags.contains(cow_flag()) || flags.contains(cow_readonly_flag())
+                                {
+                                    let old_frame = frame_out;
+                                    let old_phys = old_frame.start_address().as_u64() as usize;
+                                    let new_flags = ptrace_cow_broken_flags(flags);
+                                    match PAGE_REF_COUNT.claim_unique(old_phys) {
+                                        CowUniqueClaim::Claimed => {
+                                            if leaf
+                                                .replace(old_frame, old_frame, new_flags)
+                                                .is_err()
+                                            {
+                                                let _ =
+                                                    PAGE_REF_COUNT.restore_unique_claim(old_phys);
+                                                return (Err(SyscallError::EIO), pml4_modified);
+                                            }
+                                            if !PAGE_REF_COUNT.finish_unique_claim(old_phys) {
+                                                let _ = mgr.replace_page(
+                                                    page, old_frame, old_frame, flags,
+                                                );
+                                                let _ =
+                                                    PAGE_REF_COUNT.restore_unique_claim(old_phys);
+                                                return (Err(SyscallError::EIO), pml4_modified);
+                                            }
+                                            need_tlb_flush = true;
+                                        }
+                                        CowUniqueClaim::Shared => {
+                                            let Some(new_frame) = frame_alloc.allocate_frame()
+                                            else {
+                                                return (Err(SyscallError::ENOMEM), pml4_modified);
+                                            };
+                                            let Some(old_v) = mm::try_phys_to_virt(
+                                                old_frame.start_address(),
+                                                4096,
+                                            ) else {
+                                                frame_alloc.deallocate_frame(new_frame);
+                                                return (Err(SyscallError::EIO), pml4_modified);
+                                            };
+                                            let Some(new_v) = mm::try_phys_to_virt(
+                                                new_frame.start_address(),
+                                                4096,
+                                            ) else {
+                                                frame_alloc.deallocate_frame(new_frame);
+                                                return (Err(SyscallError::EIO), pml4_modified);
+                                            };
+                                            // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
+                                            let src_page = core::slice::from_raw_parts(
+                                                old_v.as_ptr::<u8>(),
+                                                4096,
+                                            );
+                                            // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
+                                            let dst_page = core::slice::from_raw_parts_mut(
+                                                new_v.as_mut_ptr::<u8>(),
+                                                4096,
+                                            );
+                                            dst_page.copy_from_slice(src_page);
+                                            core::sync::atomic::compiler_fence(
+                                                core::sync::atomic::Ordering::Release,
+                                            );
+                                            if leaf
+                                                .replace(old_frame, new_frame, new_flags)
+                                                .is_err()
+                                            {
+                                                frame_alloc.deallocate_frame(new_frame);
+                                                return (Err(SyscallError::EIO), pml4_modified);
+                                            }
+                                            // Retain the old frame's refcount until AFTER the cross-CPU
+                                            // TLB shootdown completes outside all locks.
+                                            if deferred_release_len < deferred_release.len() {
+                                                deferred_release[deferred_release_len] =
+                                                    Some((old_phys, old_frame));
+                                                deferred_release_len += 1;
+                                            }
+                                            frame_out = new_frame;
+                                            need_tlb_flush = true;
+                                        }
+                                        CowUniqueClaim::Invalid => {
+                                            return (Err(SyscallError::EIO), pml4_modified);
+                                        }
+                                    }
+                                } else if !flags.contains(PageTableFlags::WRITABLE) {
+                                    // Refuse writing through read-only shared mappings; allow private
+                                    // read-only text pages (Linux FOLL_FORCE breakpoint semantics).
+                                    let is_shared_ro =
+                                        mm_guard.mmap_regions.iter().any(|(&start, entry)| {
+                                            let len = mmap_region_len(*entry);
+                                            let end = start.saturating_add(len);
+                                            page_base >= start
+                                                && page_base < end
+                                                && (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
+                                        });
+                                    if is_shared_ro {
+                                        return (Err(SyscallError::EIO), pml4_modified);
+                                    }
                                 }
-                                if !PAGE_REF_COUNT.finish_unique_claim(old_phys) {
-                                    let _ = mgr.replace_page(page, old_frame, old_frame, flags);
-                                    let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
-                                    return Err(SyscallError::EIO);
-                                }
-                                need_tlb_flush = true;
+                                frame_out
                             }
-                            CowUniqueClaim::Shared => {
-                                let new_frame =
-                                    frame_alloc.allocate_frame().ok_or(SyscallError::ENOMEM)?;
-                                let old_v = mm::try_phys_to_virt(old_frame.start_address(), 4096)
-                                    .ok_or_else(|| {
+                            Err(_) => {
+                                // Materialize a valid demand-paged private anonymous VMA
+                                // (`MMAP_REGION_FLAG_LAZY_ANON`, non-PROT_NONE, non-transient)
+                                // so debuggers can initialize untouched anonymous mappings.
+                                let lazy_vma =
+                                    mm_guard.mmap_regions.iter().find_map(|(&start, &entry)| {
+                                        let len = mmap_region_len(entry);
+                                        let end = start.saturating_add(len);
+                                        let f = entry.flags();
+                                        if page_base >= start
+                                            && page_base < end
+                                            && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                                            && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                                            && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK)
+                                                == 0
+                                        {
+                                            Some((start, len, f))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                let Some((vma_start, vma_len, vma_flags)) = lazy_vma else {
+                                    return (Err(SyscallError::EIO), pml4_modified);
+                                };
+                                let Some(new_frame) = frame_alloc.allocate_frame() else {
+                                    return (Err(SyscallError::ENOMEM), pml4_modified);
+                                };
+                                let Some(new_v) =
+                                    mm::try_phys_to_virt(new_frame.start_address(), 4096)
+                                else {
                                     frame_alloc.deallocate_frame(new_frame);
-                                    SyscallError::EIO
-                                })?;
-                                let new_v = mm::try_phys_to_virt(new_frame.start_address(), 4096)
-                                    .ok_or_else(|| {
-                                    frame_alloc.deallocate_frame(new_frame);
-                                    SyscallError::EIO
-                                })?;
-                                // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
-                                let src_page =
-                                    core::slice::from_raw_parts(old_v.as_ptr::<u8>(), 4096);
-                                // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
-                                let dst_page =
-                                    core::slice::from_raw_parts_mut(new_v.as_mut_ptr::<u8>(), 4096);
-                                dst_page.copy_from_slice(src_page);
-                                core::sync::atomic::compiler_fence(
-                                    core::sync::atomic::Ordering::Release,
-                                );
-                                if leaf.replace(old_frame, new_frame, new_flags).is_err() {
-                                    frame_alloc.deallocate_frame(new_frame);
-                                    return Err(SyscallError::EIO);
+                                    return (Err(SyscallError::EIO), pml4_modified);
+                                };
+                                // lint-repr-c-copy: allow (zero-fill fresh 4 KiB anonymous frame)
+                                core::slice::from_raw_parts_mut(new_v.as_mut_ptr::<u8>(), 4096)
+                                    .fill(0);
+                                let mut pte_flags =
+                                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+                                if (vma_flags & super::memory::MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+                                    pte_flags |= PageTableFlags::WRITABLE;
                                 }
-                                // Retain the old frame's refcount until AFTER the cross-CPU
-                                // TLB shootdown completes outside all locks.
-                                if deferred_release_len < deferred_release.len() {
-                                    deferred_release[deferred_release_len] =
-                                        Some((old_phys, old_frame));
-                                    deferred_release_len += 1;
+                                if (vma_flags & super::memory::MMAP_REGION_FLAG_PROT_EXEC) == 0 {
+                                    pte_flags |= PageTableFlags::NO_EXECUTE;
                                 }
-                                target_frame = new_frame;
-                                need_tlb_flush = true;
+                                let mut table_pool: [Option<PhysFrame>; 3] = [None, None, None];
+                                for slot in table_pool.iter_mut() {
+                                    let Some(tf) = frame_alloc.allocate_frame() else {
+                                        for prev in table_pool.iter_mut().flatten() {
+                                            frame_alloc.deallocate_frame(*prev);
+                                        }
+                                        frame_alloc.deallocate_frame(new_frame);
+                                        return (Err(SyscallError::ENOMEM), pml4_modified);
+                                    };
+                                    if let Some(tv) = mm::try_phys_to_virt(tf.start_address(), 4096)
+                                    {
+                                        // lint-repr-c-copy: allow (zero-fill fresh 4 KiB page-table frame)
+                                        core::slice::from_raw_parts_mut(
+                                            tv.as_mut_ptr::<u8>(),
+                                            4096,
+                                        )
+                                        .fill(0);
+                                    } else {
+                                        frame_alloc.deallocate_frame(tf);
+                                        for prev in table_pool.iter_mut().flatten() {
+                                            frame_alloc.deallocate_frame(*prev);
+                                        }
+                                        frame_alloc.deallocate_frame(new_frame);
+                                        return (Err(SyscallError::EIO), pml4_modified);
+                                    }
+                                    *slot = Some(tf);
+                                }
+                                let mut used_tables: [Option<PhysFrame>; 3] = [None, None, None];
+                                let map_res = mgr
+                                    .map_single_user_page_with_prezeroed_tables_no_flush(
+                                        page,
+                                        new_frame,
+                                        pte_flags,
+                                        &mut table_pool,
+                                        &mut used_tables,
+                                    );
+                                for slot in table_pool.iter_mut() {
+                                    if let Some(unused) = slot.take() {
+                                        frame_alloc.deallocate_frame(unused);
+                                    }
+                                }
+                                match map_res {
+                                    Ok((used_count, pml4_mod)) => {
+                                        pml4_modified |= pml4_mod;
+                                        mm_guard.lazy_anon_resident_bytes =
+                                            mm_guard.lazy_anon_resident_bytes.saturating_add(4096);
+                                        if used_count > 0 {
+                                            mm_guard.record_shared_fault_pt_charge(
+                                                &used_tables,
+                                                (used_count as u64).saturating_mul(4096),
+                                            );
+                                        }
+                                        if (vma_flags & super::memory::MMAP_REGION_FLAG_UNFAULTED)
+                                            != 0
+                                        {
+                                            let cleared = vma_flags
+                                                & !super::memory::MMAP_REGION_FLAG_UNFAULTED;
+                                            let _ = mm_guard.mmap_regions.try_insert(
+                                                vma_start,
+                                                super::memory::MmapEntry::from_len_flags(
+                                                    vma_len, cleared,
+                                                ),
+                                            );
+                                        }
+                                        need_tlb_flush = true;
+                                        new_frame
+                                    }
+                                    Err(_) => {
+                                        frame_alloc.deallocate_frame(new_frame);
+                                        return (Err(SyscallError::EIO), pml4_modified);
+                                    }
+                                }
                             }
-                            CowUniqueClaim::Invalid => return Err(SyscallError::EIO),
-                        }
-                    } else if !flags.contains(PageTableFlags::WRITABLE) {
-                        // Refuse writing through read-only shared mappings; allow private
-                        // read-only text pages (Linux FOLL_FORCE breakpoint semantics).
-                        let is_shared_ro = mm_guard.mmap_regions.iter().any(|(&start, entry)| {
-                            let len = mmap_region_len(*entry);
-                            let end = start.saturating_add(len);
-                            page_base >= start
-                                && page_base < end
-                                && (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
-                        });
-                        if is_shared_ro {
-                            return Err(SyscallError::EIO);
-                        }
-                    }
+                        };
 
-                    let phys = target_frame.start_address() + page_off as u64;
-                    let direct =
-                        mm::try_phys_to_virt(phys, chunk as u64).ok_or(SyscallError::EIO)?;
-                    // lint-repr-c-copy: allow (raw byte slice over direct-mapped user page)
-                    let dst = core::slice::from_raw_parts_mut(direct.as_mut_ptr::<u8>(), chunk);
-                    dst.copy_from_slice(&bytes[written..written + chunk]);
-                    written += chunk;
-                }
-                Ok(())
-            })
+                        let phys = target_frame.start_address() + page_off as u64;
+                        let Some(direct) = mm::try_phys_to_virt(phys, chunk as u64) else {
+                            return (Err(SyscallError::EIO), pml4_modified);
+                        };
+                        // lint-repr-c-copy: allow (raw byte slice over direct-mapped user page)
+                        let dst = core::slice::from_raw_parts_mut(direct.as_mut_ptr::<u8>(), chunk);
+                        dst.copy_from_slice(&bytes[written..written + chunk]);
+                        written += chunk;
+                    }
+                    (Ok(()), pml4_modified)
+                },
+            )
         };
         match write_res {
             Some(res) => res,
@@ -657,9 +833,8 @@ pub(crate) fn deliver_ptrace_signal_stop(
         return PtraceSignalDecision::Fatal(code);
     }
     if let Some(proc_arc) = get_process(pid) {
-        let mut proc = proc_arc.lock();
+        let proc = proc_arc.lock();
         if let Some(deliver_sig) = proc.ptrace_injected_sig {
-            proc.pending_signals.set(deliver_sig);
             return PtraceSignalDecision::Deliver(deliver_sig);
         }
     }
@@ -780,6 +955,17 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
         }
     }
     if syscall_sig != 0 {
+        // Linux x86-64 ABI (`entry_64.S`): expose `rax = -ENOSYS` at syscall-entry
+        // stop while `orig_rax` holds the syscall number, so setting `orig_rax = -1`
+        // skips the syscall and returns `-ENOSYS` unless the debugger sets `rax`.
+        if let Some(proc_arc) = get_process(pid) {
+            let proc = proc_arc.lock();
+            if let Some(fp) = tracee_saved_frame_mut(&proc) {
+                unsafe {
+                    (*fp).rax = SyscallError::ENOSYS.as_i64() as u64;
+                }
+            }
+        }
         let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), pid, euid);
         if let Some(code) = park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
             return PtraceSyscallEntryOutcome::Fatal(code);
@@ -994,9 +1180,11 @@ fn park_ring3_interrupt_stop(
                         proc.consume_own_pending(sig);
                         let si_bytes = siginfo_to_ptrace_bytes(sig, &si);
                         (sig.as_u8(), 0u8, Some(si_bytes))
-                    } else if proc.ptrace_injected_sig.is_some() {
-                        // A tracer-approved signal is already pending (e.g.
-                        // reinjected default action from a prior stop); bind
+                    } else if proc.ptrace_injected_sig.is_some_and(|s| {
+                        (proc.blocked & !crate::signal::uncatchable_mask()) & s.bit() == 0
+                    }) {
+                        // A tracer-approved unblocked signal is already pending
+                        // (e.g. reinjected default action from a prior stop); bind
                         // frame and finish its disposition after releasing locks.
                         let prev_ptr = proc.saved_frame_ptr;
                         let prev_owner = proc.saved_frame_owner;
@@ -1011,6 +1199,19 @@ fn park_ring3_interrupt_stop(
                     } else {
                         return PtraceTrapOutcome::NotHandled;
                     }
+                } else if proc.ptrace_injected_sig.is_some_and(|s| {
+                    (proc.blocked & !crate::signal::uncatchable_mask()) & s.bit() == 0
+                }) {
+                    let prev_ptr = proc.saved_frame_ptr;
+                    let prev_owner = proc.saved_frame_owner;
+                    proc.saved_frame_ptr = frame as *mut SyscallFrame as u64;
+                    proc.saved_frame_owner = pid as u64;
+                    proc.ptrace_irq_rip_rflags = Some((*rip, *rflags));
+                    break 'prep IrqStep::CompleteInjected {
+                        generation: proc.generation,
+                        prev_frame_ptr: prev_ptr,
+                        prev_frame_owner: prev_owner,
+                    };
                 } else {
                     return PtraceTrapOutcome::NotHandled;
                 }
@@ -1119,39 +1320,46 @@ fn finish_ring3_injected_signal(
         };
         let mut proc = proc_arc.lock();
         if let Some(deliver_sig) = proc.ptrace_injected_sig {
-            let actions = *proc.sigactions.lock();
-            match crate::signal::resolve_disposition(&actions, deliver_sig) {
-                crate::signal::Disposition::Default(crate::signal::SignalAction::Terminate) => {
-                    proc.ptrace_injected_sig = None;
-                    proc.ptrace_injected_siginfo = None;
-                    proc.consume_own_pending(deliver_sig);
-                    proc.group_fatal = true;
-                    proc.saved_frame_ptr = prev_frame_ptr;
-                    proc.saved_frame_owner = prev_frame_owner;
-                    proc.ptrace_irq_rip_rflags = None;
-                    PostAction::Fatal(crate::signal::signal_exit_code(deliver_sig))
-                }
-                crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
-                    proc.ptrace_injected_sig = None;
-                    proc.ptrace_injected_siginfo = None;
-                    proc.consume_own_pending(deliver_sig);
-                    if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
-                        proc.thread_group.record_stop_event(deliver_sig.as_u8());
+            // Linux signal-delivery semantics: if the debugger substituted a
+            // signal currently blocked by the tracee's signal mask (and not
+            // uncatchable like SIGKILL/SIGSTOP), keep it pending with its
+            // preserved `siginfo` until unblocked rather than executing now.
+            if (proc.blocked & !crate::signal::uncatchable_mask()) & deliver_sig.bit() != 0 {
+                PostAction::None
+            } else {
+                let actions = *proc.sigactions.lock();
+                match crate::signal::resolve_disposition(&actions, deliver_sig) {
+                    crate::signal::Disposition::Default(crate::signal::SignalAction::Terminate) => {
+                        proc.ptrace_injected_sig = None;
+                        proc.ptrace_injected_siginfo = None;
+                        proc.group_fatal = true;
+                        proc.saved_frame_ptr = prev_frame_ptr;
+                        proc.saved_frame_owner = prev_frame_owner;
+                        proc.ptrace_irq_rip_rflags = None;
+                        PostAction::Fatal(crate::signal::signal_exit_code(deliver_sig))
                     }
-                    PostAction::JobStop
-                }
-                crate::signal::Disposition::Ignored
-                | crate::signal::Disposition::Default(
-                    crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
-                ) => {
-                    proc.ptrace_injected_sig = None;
-                    proc.ptrace_injected_siginfo = None;
-                    proc.consume_own_pending(deliver_sig);
-                    PostAction::None
-                }
-                crate::signal::Disposition::Handler { .. } => {
-                    proc.pending_signals.set(deliver_sig);
-                    PostAction::Handler
+                    crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
+                        proc.ptrace_injected_sig = None;
+                        proc.ptrace_injected_siginfo = None;
+                        if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
+                            proc.thread_group.record_stop_event(deliver_sig.as_u8());
+                        }
+                        PostAction::JobStop
+                    }
+                    crate::signal::Disposition::Ignored
+                    | crate::signal::Disposition::Default(
+                        crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
+                    ) => {
+                        proc.ptrace_injected_sig = None;
+                        proc.ptrace_injected_siginfo = None;
+                        PostAction::None
+                    }
+                    crate::signal::Disposition::Handler { .. } => {
+                        // Keep `ptrace_injected_sig` + `ptrace_injected_siginfo`
+                        // separate from `pending_signals`/`RtSigQueue` so extra
+                        // queued RT instances are never double-consumed.
+                        PostAction::Handler
+                    }
                 }
             }
         } else {
@@ -1166,6 +1374,10 @@ fn finish_ring3_injected_signal(
             if enable_irqs_while_parked {
                 x86_64::instructions::interrupts::enable();
             }
+            // Propagate the job-control stop to sibling threads and wake any
+            // parent waiting in `waitpid(WUNTRACED)` (matching `apply_default_at_safepoint`).
+            let _ = crate::process::propagate_group_job_control(pid, false);
+            crate::process::notify_parent_of_job_control_event(pid, true);
             crate::process::wait_for_job_control_resume(pid, generation);
             #[cfg(target_os = "none")]
             if enable_irqs_while_parked {
@@ -1967,6 +2179,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_injected_siginfo = None;
                 if let Some(sig) = deliver_sig {
                     if sig == Signal::SIGKILL {
+                        // SIGKILL is process-wide (group-fatal).
+                        t.group_fatal = true;
                         fatal = crate::process::request_process_exit_locked(
                             &mut t,
                             128 + 9,
@@ -1985,9 +2199,11 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                                 value: 0,
                             }
                         };
+                        // Track the tracer-approved instance separately from
+                        // `pending_signals`/`RtSigQueue` so extra queued RT
+                        // instances are never double-consumed on delivery.
                         t.ptrace_injected_sig = Some(sig);
                         t.ptrace_injected_siginfo = Some(injected_si);
-                        t.pending_signals.set(sig);
                     }
                 }
                 if is_detach {

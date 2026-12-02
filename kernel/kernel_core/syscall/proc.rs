@@ -1062,7 +1062,7 @@ pub(super) fn sys_clone(
     let child_name = parent_name;
 
     // F.1: Handle CLONE_NEWNS - create new mount namespace
-    let (new_mount_ns, mut new_mount_table_guard, mut new_mount_fs_state, _new_mount_fs_permit) =
+    let (new_mount_ns, mut new_mount_table_guard, mut new_mount_fs_state, new_mount_fs_permit) =
         if flags & CLONE_NEWNS != 0 {
             match crate::mount_namespace::clone_namespace(parent_mount_ns.clone()) {
                 Ok(ns) => {
@@ -1707,6 +1707,10 @@ pub(super) fn sys_clone(
         // the stale pre-install filter stack.
         drop(child);
         drop(displaced_fs_state);
+        // Release the VFS topology read permit immediately after installing the
+        // child's rebound root/cwd handles so CLONE_VM|CLONE_NEWNS|CLONE_VFORK
+        // never parks the parent while holding the topology read lock.
+        drop(new_mount_fs_permit);
         // GAP-5 (review D4): return the displaced tables' charge to the child.
         let freed = displaced_sigactions.map_or(0, crate::process::drop_displaced)
             + displaced_fs.map_or(0, crate::process::drop_displaced);
@@ -2487,9 +2491,10 @@ pub(super) struct WaitOutcome {
     pub(super) global_pid: ProcessId,
     pub(super) view_pid: ProcessId,
     pub(super) event: WaitEventKind,
-    /// Optional real UID captured at exit (used by `waitid` `si_uid` even after
-    /// a non-child tracee is reaped by its natural parent).
-    pub(super) uid: Option<u32>,
+    /// Optional host-mapped KUID captured at exit (translated into the waiting
+    /// caller's user namespace by `sys_waitid` for `si_uid` even after a non-child
+    /// tracee is reaped by its natural parent).
+    pub(super) host_uid: Option<Option<u32>>,
 }
 
 /// Resolve the wake filter before publishing Blocked. A PID selector must
@@ -3149,7 +3154,7 @@ where
                         global_pid: want,
                         view_pid: want,
                         event: WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
-                        uid: Some(child.exit_uid),
+                        host_uid: Some(child.user_ns.map_uid_from_ns(child.exit_uid)),
                     };
                     drop(child);
                     Some((child_proc, outcome))
@@ -3403,7 +3408,7 @@ where
                     global_pid: rep.global_pid,
                     view_pid: rep.view_pid,
                     event: WaitEventKind::Exited(rep.exit_code),
-                    uid: Some(rep.uid),
+                    host_uid: Some(rep.host_uid),
                 };
                 if let Err(e) = publish(&outcome) {
                     let mut proc = parent.lock();
@@ -3411,8 +3416,7 @@ where
                         if let Some(slot) = proc.ptrace_exit_reports.iter_mut().find(|r| {
                             r.claimed
                                 && r.global_pid == rep.global_pid
-                                && r.view_pid == rep.view_pid
-                                && r.exit_code == rep.exit_code
+                                && r.tracee_generation == rep.tracee_generation
                         }) {
                             slot.claimed = false;
                         }
@@ -3426,8 +3430,7 @@ where
                     if let Some(pos) = proc.ptrace_exit_reports.iter().position(|r| {
                         r.claimed
                             && r.global_pid == rep.global_pid
-                            && r.view_pid == rep.view_pid
-                            && r.exit_code == rep.exit_code
+                            && r.tracee_generation == rep.tracee_generation
                     }) {
                         proc.ptrace_exit_reports.remove(pos);
                         crate::process::dec_active_ptrace_count();
@@ -3449,6 +3452,13 @@ where
             );
             if extra.is_empty() && child_list.as_slice().is_empty() {
                 let mut proc = parent.lock();
+                // Recheck `ptrace_exit_reports` under lock before returning ECHILD:
+                // a tracee may have finished enqueuing its exit report and clearing
+                // `ptrace_exit_tracer` between the pre-scan check and `collect_ptrace_tracees`.
+                if !proc.ptrace_exit_reports.is_empty() {
+                    drop(proc);
+                    continue;
+                }
                 proc.enter_ready_at(crate::get_ticks());
                 proc.waiting_child = None;
                 return Err(SyscallError::ECHILD);
@@ -3660,7 +3670,7 @@ where
                 global_pid: child_pid,
                 view_pid: parent_view_pid,
                 event,
-                uid: cached_uid,
+                host_uid: None,
             };
 
             match event {
@@ -3797,6 +3807,10 @@ where
         }
         if !selected_exists {
             let mut proc = parent.lock();
+            if !proc.ptrace_exit_reports.is_empty() {
+                drop(proc);
+                continue;
+            }
             proc.enter_ready_at(crate::get_ticks());
             proc.waiting_child = None;
             return Err(SyscallError::ECHILD);
@@ -4159,7 +4173,7 @@ where
                 global_pid: rep.global_pid,
                 view_pid: rep.view_pid,
                 event: WaitEventKind::Exited(rep.exit_code),
-                uid: Some(rep.uid),
+                host_uid: Some(rep.host_uid),
             };
             if let Err(e) = publish(&outcome) {
                 if !nowait {
@@ -4168,8 +4182,7 @@ where
                         if let Some(slot) = owner.ptrace_exit_reports.iter_mut().find(|r| {
                             r.claimed
                                 && r.global_pid == rep.global_pid
-                                && r.view_pid == rep.view_pid
-                                && r.exit_code == rep.exit_code
+                                && r.tracee_generation == rep.tracee_generation
                         }) {
                             slot.claimed = false;
                         }
@@ -4183,8 +4196,7 @@ where
                     if let Some(pos) = owner.ptrace_exit_reports.iter().position(|r| {
                         r.claimed
                             && r.global_pid == rep.global_pid
-                            && r.view_pid == rep.view_pid
-                            && r.exit_code == rep.exit_code
+                            && r.tracee_generation == rep.tracee_generation
                     }) {
                         owner.ptrace_exit_reports.remove(pos);
                         crate::process::dec_active_ptrace_count();
@@ -4197,12 +4209,12 @@ where
         #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
         selective_wait_tests::group_wait_phase(selective_wait_tests::GroupWaitPhase::Scanned);
 
-        if let Some((child_pid, event, view_pid, ptrace_owner, child_gen, cached_uid)) = found {
+        if let Some((child_pid, event, view_pid, ptrace_owner, _child_gen, _cached_uid)) = found {
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid,
                 event,
-                uid: cached_uid,
+                host_uid: None,
             };
             match event {
                 WaitEventKind::Stopped(sig) => {
@@ -6023,6 +6035,10 @@ pub(super) fn sys_waitid(
         target = WaitTarget::Pgid(global_pgid);
     }
 
+    let caller_user_ns = current_pid()
+        .and_then(get_process)
+        .map(|p| Arc::clone(&p.lock().user_ns));
+
     let write_siginfo = |pid: ProcessId, uid: u32, code: i32, status: i32| {
         copy_to_user(infop, &waitid_encode_siginfo(pid, uid, code, status))
     };
@@ -6033,15 +6049,29 @@ pub(super) fn sys_waitid(
             // Linux accepts a NULL infop and reports only via the return value.
             return Ok(());
         }
-        // try_read (not read): a blocking credential read here would be taken
-        // while the wait path already holds process state, so a contended
-        // writer could deadlock. uid 0 on contention is the fail-soft answer.
-        let uid = outcome.uid.unwrap_or_else(|| {
+        // Translate the child's host-mapped KUID into the waiting caller's user
+        // namespace (overflow UID 65534 if unmapped). Fall back to reading live
+        // credentials via try_read when no cached KUID was provided.
+        let uid = if let Some(host_uid_opt) = outcome.host_uid {
+            match (host_uid_opt, &caller_user_ns) {
+                (Some(kuid), Some(uns)) => uns.map_uid_to_ns(kuid).unwrap_or(65534),
+                (Some(kuid), None) => kuid,
+                (None, _) => 65534,
+            }
+        } else {
             get_process(outcome.global_pid)
-                .map(|p| p.lock().shared_credentials())
-                .and_then(|creds| creds.try_read().map(|c| c.uid))
+                .map(|p| {
+                    let g = p.lock();
+                    let raw = g.shared_credentials().try_read().map(|c| c.uid);
+                    raw.and_then(|u| g.user_ns.map_uid_from_ns(u))
+                })
+                .and_then(|kuid_opt| match (kuid_opt, &caller_user_ns) {
+                    (Some(kuid), Some(uns)) => Some(uns.map_uid_to_ns(kuid).unwrap_or(65534)),
+                    (Some(kuid), None) => Some(kuid),
+                    _ => None,
+                })
                 .unwrap_or(0)
-        });
+        };
         let (si_code, si_status) = outcome.event.encode_waitid_code_status();
         write_siginfo(outcome.view_pid, uid, si_code, si_status)
     };

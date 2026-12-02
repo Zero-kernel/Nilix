@@ -1276,8 +1276,14 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
 /// disposition is SIG_DFL — e.g. a handler-disposition signal was queued, then reset
 /// to default by `rt_sigaction`/`exec` before the safe point drained it. Mirrors
 /// `send_signal_inner`'s send-time default executor.
-pub(super) fn apply_default_at_safepoint(pid: ProcessId, sig: crate::signal::Signal) {
-    use crate::signal::{pending_default_action, signal_exit_code, SignalAction};
+pub(super) fn apply_default_at_safepoint(
+    pid: ProcessId,
+    sig: crate::signal::Signal,
+    from_ptrace_inject: bool,
+) {
+    use crate::signal::{
+        pending_default_action, resolve_disposition, signal_exit_code, SignalAction,
+    };
     let Some(arc) = get_process(pid) else { return };
     let mut stop = false;
     let mut exit_code = None;
@@ -1285,19 +1291,38 @@ pub(super) fn apply_default_at_safepoint(pid: ProcessId, sig: crate::signal::Sig
     {
         let mut proc = arc.lock();
         generation = proc.generation;
-        let Some(action) = pending_default_action(
-            proc.pending_bits(),
-            proc.blocked,
-            &proc.sigactions.lock(),
-            sig,
-        ) else {
-            return;
+        let action = if from_ptrace_inject {
+            if proc.ptrace_injected_sig != Some(sig) {
+                return;
+            }
+            if (proc.blocked & !crate::signal::uncatchable_mask()) & sig.bit() != 0 {
+                return;
+            }
+            let disp = resolve_disposition(&proc.sigactions.lock(), sig);
+            match disp {
+                crate::signal::Disposition::Default(act) => {
+                    proc.ptrace_injected_sig = None;
+                    proc.ptrace_injected_siginfo = None;
+                    act
+                }
+                _ => return,
+            }
+        } else {
+            let Some(act) = pending_default_action(
+                proc.pending_bits(),
+                proc.blocked,
+                &proc.sigactions.lock(),
+                sig,
+            ) else {
+                return;
+            };
+            // GAP-5 G7: consume one instance, own set first, else the group's.
+            if !proc.claim_pending(sig) {
+                return;
+            }
+            proc.consume_own_pending(sig);
+            act
         };
-        // GAP-5 G7: consume one instance, own set first, else the group's.
-        if !proc.claim_pending(sig) {
-            return;
-        }
-        proc.consume_own_pending(sig);
         match action {
             SignalAction::Terminate => {
                 // Self-termination immediately follows after releasing all PCB owners.
@@ -1562,7 +1587,10 @@ pub(super) enum SignalTailStep {
     /// Pending kill discovered after retargeting shared signals.
     PendingKill,
     /// Default signal action must run outside the PCB lock, then restore poll mask.
-    Default(crate::signal::Signal),
+    Default {
+        sig: crate::signal::Signal,
+        from_ptrace_inject: bool,
+    },
     /// Wave 4: Traced thread intercepted an unblocked non-SIGKILL signal before
     /// applying its disposition; park for ptrace signal-delivery-stop.
     PtraceSignalStop {
@@ -1581,6 +1609,7 @@ pub(super) enum SignalTailStep {
         old_blocked: u64,
         uc_sigmask: u64,
         delivered_action: crate::signal::SigAction,
+        from_ptrace_inject: bool,
     },
 }
 
@@ -1638,78 +1667,73 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
     // skip `discard_inert_pending`, `proc.sigactions.lock()`, and the 2 KiB
     // `[SigAction; 64]` stack copy, and restore any ppoll/pselect6 temporary
     // sigmask right under this same held PCB lock.
-    if proc.pending_bits() == 0 {
+    if proc.pending_bits() == 0 && proc.ptrace_injected_sig.is_none() {
         restore_poll_blocked_locked(&mut proc);
         return SignalTailStep::Done;
     }
-    let is_traced = proc.tracer_pid.is_some();
-    if !is_traced {
-        crate::signal::discard_inert_pending(&mut proc);
-    }
-    // GAP-5: one coherent snapshot of the (possibly shared) table for the
-    // whole Phase-1 decision.
-    let actions = *proc.sigactions.lock();
-    let delivery_mode = if is_traced {
-        crate::signal::DeliveryMode::AnyUnblocked
+    // Wave 4: Check any tracer-approved/injected signal FIRST — independently
+    // of `tracer_pid` (so `PTRACE_DETACH(sig)` preserves its siginfo too) and
+    // separately from `pending_signals`/`RtSigQueue` (so additional queued RT
+    // signal instances are never double-consumed). Honor `proc.blocked`.
+    let (sig, injected_siginfo, from_ptrace_inject, actions) = if let Some(approved) = proc
+        .ptrace_injected_sig
+        .filter(|&s| (proc.blocked & !crate::signal::uncatchable_mask()) & s.bit() == 0)
+    {
+        let actions = *proc.sigactions.lock();
+        let si = proc
+            .ptrace_injected_siginfo
+            .unwrap_or_else(|| crate::signal::SigInfo::default_for(approved));
+        (approved, Some(si), true, actions)
     } else {
-        crate::signal::DeliveryMode::AnyActionable
-    };
-    let sig = match crate::signal::select_for_delivery(
-        proc.pending_bits(),
-        proc.blocked,
-        proc.in_signal_handler,
-        &actions,
-        delivery_mode,
-    ) {
-        Some(signal) => signal,
-        None => {
+        let is_traced = proc.tracer_pid.is_some();
+        if !is_traced {
+            crate::signal::discard_inert_pending(&mut proc);
+        }
+        // GAP-5: one coherent snapshot of the (possibly shared) table for the
+        // whole Phase-1 decision.
+        let actions = *proc.sigactions.lock();
+        let delivery_mode = if is_traced {
+            crate::signal::DeliveryMode::AnyUnblocked
+        } else {
+            crate::signal::DeliveryMode::AnyActionable
+        };
+        let sig = match crate::signal::select_for_delivery(
+            proc.pending_bits(),
+            proc.blocked,
+            proc.in_signal_handler,
+            &actions,
+            delivery_mode,
+        ) {
+            Some(signal) => signal,
+            None => {
+                restore_poll_blocked_locked(&mut proc);
+                return SignalTailStep::Done;
+            }
+        };
+        // GAP-5 G7: a group-wide signal moves into this task's own set before
+        // the frame is built and committed, so no other member delivers it too.
+        if !proc.claim_pending(sig) {
             restore_poll_blocked_locked(&mut proc);
             return SignalTailStep::Done;
         }
-    };
-    // GAP-5 G7: a group-wide signal moves into this task's own set before
-    // the frame is built and committed, so no other member delivers it too.
-    if !proc.claim_pending(sig) {
-        restore_poll_blocked_locked(&mut proc);
-        return SignalTailStep::Done;
-    }
-    // Wave 4: For traced threads, stop for ptrace signal-delivery-stop BEFORE
-    // applying the signal's disposition (Handler/Default/Ignored) unless this
-    // exact signal was just approved/injected by the tracer via PTRACE_CONT/etc.
-    let mut injected_siginfo: Option<crate::signal::SigInfo> = None;
-    if is_traced && sig != crate::signal::Signal::SIGKILL {
-        if proc.ptrace_injected_sig == Some(sig) {
-            proc.ptrace_injected_sig = None;
-            injected_siginfo = proc.ptrace_injected_siginfo.take();
-        } else {
+        // Wave 4: For traced threads, stop for ptrace signal-delivery-stop BEFORE
+        // applying the signal's disposition (Handler/Default/Ignored).
+        if is_traced && sig != crate::signal::Signal::SIGKILL {
             let siginfo = proc.peek_own_siginfo(sig);
             proc.consume_own_pending(sig);
             return SignalTailStep::PtraceSignalStop { sig, siginfo };
         }
-    }
+        (sig, None, false, actions)
+    };
     match crate::signal::resolve_disposition(&actions, sig) {
         crate::signal::Disposition::Handler {
             handler,
             flags,
             mask,
         } if !proc.in_signal_handler => {
-            // M0 item 5 (1b-2): if THIS syscall blocked-and-resumed, `switch_context`
-            // zeroed the per-CPU `frame_ptr`, so the mutable accessor used by Phase 2/3
-            // below would fail-closed and DEFER this handler to the next syscall (the
-            // 1b-1 gap). Republish the binding snapshotted at entry — owner-re-validated
-            // by the accessor — so delivery lands at the SAME return as the EINTR wake.
-            // ONE republish (still under this Phase-1 lock) covers BOTH the Phase-2
-            // snapshot and the Phase-3 commit because nothing between here and the commit
-            // reschedules or re-zeroes the slot: `copy_to_user` does not block/switch
-            // (its SMAP windows only briefly re-enable IRQs, and a fault is ex-table
-            // fixed-up to EFAULT), and kernel-mode is not timer-preempted. INVARIANT FOR
-            // FUTURE EDITS: if kernel-mode preemption OR a blocking usercopy path is ever
-            // added, republish again immediately before the Phase-3 commit below.
             if is_valid_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner, pid) {
                 publish_syscall_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner);
             }
-            // R172-P6-F1: recompute the sigaction index from the selected signal (the
-            // former `bit` local was folded into select_lowest_deliverable).
             let delivered_action = actions[(sig.as_u8() - 1) as usize];
             let restorer = delivered_action.restorer;
             let siginfo = injected_siginfo.unwrap_or_else(|| proc.peek_own_siginfo(sig));
@@ -1726,16 +1750,13 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
                 old_blocked: proc.blocked,
                 uc_sigmask,
                 delivered_action,
+                from_ptrace_inject,
             }
         }
         crate::signal::Disposition::Handler { .. } => {
             // Already inside a signal handler: defer nested handler invocation
-            // while keeping the tracer-approved signal/siginfo pending for after
+            // while keeping the tracer-approved signal/siginfo intact for after
             // rt_sigreturn.
-            if let Some(si) = injected_siginfo {
-                proc.ptrace_injected_sig = Some(sig);
-                proc.ptrace_injected_siginfo = Some(si);
-            }
             restore_poll_blocked_locked(&mut proc);
             SignalTailStep::Done
         }
@@ -1744,14 +1765,22 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
             crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
         ) => {
             // Ignored or inert default (after any ptrace signal-delivery stop).
-            proc.consume_own_pending(sig);
+            if from_ptrace_inject {
+                proc.ptrace_injected_sig = None;
+                proc.ptrace_injected_siginfo = None;
+            } else {
+                proc.consume_own_pending(sig);
+            }
             restore_poll_blocked_locked(&mut proc);
             SignalTailStep::Done
         }
         crate::signal::Disposition::Default(_) => {
             // (race: reset to SIG_DFL after queueing.) Re-resolve at delivery and
             // apply the default — NEVER build a frame with a handler of 0.
-            SignalTailStep::Default(sig)
+            SignalTailStep::Default {
+                sig,
+                from_ptrace_inject,
+            }
         }
     }
 }
@@ -1777,6 +1806,7 @@ pub(super) fn finish_signal_tail_step(
         old_blocked,
         uc_sigmask,
         delivered_action,
+        from_ptrace_inject,
     ) = match step {
         SignalTailStep::Done | SignalTailStep::ExecHandoff => return,
         SignalTailStep::Exit(exit_code) => {
@@ -1792,9 +1822,12 @@ pub(super) fn finish_signal_tail_step(
             poll_restore_sigmask_tail(pid);
             return;
         }
-        SignalTailStep::Default(sig) => {
+        SignalTailStep::Default {
+            sig,
+            from_ptrace_inject,
+        } => {
             drop(proc_arc);
-            apply_default_at_safepoint(pid, sig); // may not return
+            apply_default_at_safepoint(pid, sig, from_ptrace_inject); // may not return
             poll_restore_sigmask_tail(pid);
             return;
         }
@@ -1808,7 +1841,7 @@ pub(super) fn finish_signal_tail_step(
                 super::ptrace::PtraceSignalDecision::Fatal(exit_code) => {
                     terminate_self_and_halt(pid, exit_code);
                 }
-                super::ptrace::PtraceSignalDecision::Deliver(deliver_sig) => {
+                super::ptrace::PtraceSignalDecision::Deliver(_deliver_sig) => {
                     // Apply the tracer-selected signal on THIS exact thread
                     // (re-entering Phase 1 with `ptrace_injected_sig` already set).
                     if let Some(re_arc) = get_process(pid) {
@@ -1833,6 +1866,7 @@ pub(super) fn finish_signal_tail_step(
             old_blocked,
             uc_sigmask,
             delivered_action,
+            from_ptrace_inject,
         } => (
             sig,
             siginfo,
@@ -1844,6 +1878,7 @@ pub(super) fn finish_signal_tail_step(
             old_blocked,
             uc_sigmask,
             delivered_action,
+            from_ptrace_inject,
         ),
     };
 
@@ -2014,7 +2049,14 @@ pub(super) fn finish_signal_tail_step(
 
     let retarget = {
         let mut proc = proc_arc.lock();
-        proc.consume_own_pending(sig);
+        if from_ptrace_inject {
+            if proc.ptrace_injected_sig == Some(sig) {
+                proc.ptrace_injected_sig = None;
+                proc.ptrace_injected_siginfo = None;
+            }
+        } else {
+            proc.consume_own_pending(sig);
+        }
         // M0-6 poll/select: if a ppoll/pselect6 left its ORIGINAL mask stashed
         // (temp mask still live so THIS signal became deliverable), that original
         // mask — not the live temp mask (`old_blocked`) — is what rt_sigreturn must
@@ -2154,7 +2196,20 @@ pub fn run_irq_signal_delivery_self_test() {
 /// - `Some((handler_rip, handler_rsp, new_rflags))` if delivery succeeded
 ///   (the caller redirects the interrupted context to the handler entry)
 /// - `None` if delivery was deferred (the caller proceeds with the original return)
-pub fn try_deliver_signal_on_irq_return(
+/// Redirect target and x86-64 ABI argument registers for IRQ/exception-return
+/// signal handler entry (`rdi = signum`, `rsi = &siginfo_t`, `rdx = &ucontext_t`).
+#[derive(Debug, Clone, Copy)]
+pub struct IrqSignalRedirect {
+    pub handler_rip: u64,
+    pub handler_rsp: u64,
+    pub new_rflags: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_deliver_signal_on_irq_return_inner(
     pid: u64,
     mut interrupted_rip: u64,
     interrupted_rsp: u64,
@@ -2175,7 +2230,8 @@ pub fn try_deliver_signal_on_irq_return(
     interrupted_r14: u64,
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
-) -> Option<(u64, u64, u64)> {
+    forced_trap: Option<(crate::signal::Signal, crate::signal::SigInfo)>,
+) -> Option<IrqSignalRedirect> {
     // FIX A: try_get_process instead of blocking get_process.
     let proc_arc = match crate::process::try_get_process(pid as usize) {
         Some(Some(arc)) => arc,
@@ -2197,17 +2253,6 @@ pub fn try_deliver_signal_on_irq_return(
         }
     };
 
-    // R188-U09-2 FIX: snapshot only the state needed for frame construction,
-    // perform the non-faulting stack classification while the PCB/MM lock order
-    // is established, then release the PCB lock before frame assembly and
-    // faultable usercopy.  Holding a spin::Mutex guard over copy_to_user lets a
-    // page fault/SMAP window retain a non-IRQ-safe lock and can deadlock a
-    // nested exception or another CPU's signal/exit path.
-    //
-    // The generation, disposition, blocked mask, and pending bit are checked
-    // again at commit below.  A concurrent state change therefore causes a
-    // fail-closed defer; it can never redirect a stale handler or overwrite a
-    // newer signal mask.
     let (
         sig,
         siginfo,
@@ -2220,9 +2265,8 @@ pub fn try_deliver_signal_on_irq_return(
         stack,
         mm,
         rseq_info,
+        from_ptrace_inject,
     ) = {
-        // RF178-35 FIX: fatal exit dominates handler delivery. This closes the
-        // race after the timer's initial pending-exit transaction.
         if proc_guard
             .pending_kill
             .load(core::sync::atomic::Ordering::Acquire)
@@ -2251,50 +2295,61 @@ pub fn try_deliver_signal_on_irq_return(
             crate::request_resched_from_irq();
             return None;
         };
-        // Wave 4: For traced tasks, never steal a caught signal into its user
-        // handler before `handle_ptrace_irq_stop` lets the debugger observe,
-        // edit, or suppress it. Only deliver a signal explicitly approved via
-        // `ptrace_injected_sig`.
-        let candidate_mask = if proc_guard.tracer_pid.is_some() {
-            match proc_guard.ptrace_injected_sig {
-                Some(approved) => {
-                    proc_guard.pending_bits() & approved.bit() & !crate::signal::uncatchable_mask()
-                }
-                None => return None,
+        let (sig, siginfo, from_ptrace_inject) = if let Some((trap_sig, trap_si)) = forced_trap {
+            // Untraced synchronous Ring-3 trap (`#BP`): dispatch only if a user
+            // handler is installed and the signal is not blocked.
+            if (proc_guard.blocked & !crate::signal::uncatchable_mask()) & trap_sig.bit() != 0 {
+                return None;
             }
+            let idx = (trap_sig.as_u8() - 1) as usize;
+            if !actions[idx].is_handler() {
+                return None;
+            }
+            (trap_sig, trap_si, false)
+        } else if let Some(approved) = proc_guard
+            .ptrace_injected_sig
+            .filter(|&s| (proc_guard.blocked & !crate::signal::uncatchable_mask()) & s.bit() == 0)
+        {
+            // Wave 4: Tracer-approved signal (including after PTRACE_DETACH) is
+            // tracked independently from `pending_signals`/`RtSigQueue` so extra
+            // queued RT instances are never double-consumed.
+            let idx = (approved.as_u8() - 1) as usize;
+            if !actions[idx].is_handler() {
+                return None;
+            }
+            let si = proc_guard
+                .ptrace_injected_siginfo
+                .unwrap_or_else(|| crate::signal::SigInfo::default_for(approved));
+            (approved, si, true)
         } else {
-            proc_guard.pending_bits() & !crate::signal::uncatchable_mask()
-        };
-        let sig = match crate::signal::select_for_delivery(
-            candidate_mask,
-            proc_guard.blocked,
-            proc_guard.in_signal_handler,
-            &actions,
-            crate::signal::DeliveryMode::HandlerOnly,
-        ) {
-            Some(signal) => signal,
-            None => return None,
+            // For traced tasks, never steal an unapproved caught signal into its
+            // user handler before `handle_ptrace_irq_stop` lets the debugger
+            // observe, edit, or suppress it.
+            if proc_guard.tracer_pid.is_some() {
+                return None;
+            }
+            let sig = match crate::signal::select_for_delivery(
+                proc_guard.pending_bits() & !crate::signal::uncatchable_mask(),
+                proc_guard.blocked,
+                proc_guard.in_signal_handler,
+                &actions,
+                crate::signal::DeliveryMode::HandlerOnly,
+            ) {
+                Some(signal) => signal,
+                None => return None,
+            };
+            let idx = (sig.as_u8() - 1) as usize;
+            if !actions[idx].is_handler() {
+                return None;
+            }
+            if !proc_guard.try_claim_pending_irq(sig) {
+                return None;
+            }
+            let si = proc_guard.peek_own_siginfo(sig);
+            (sig, si, false)
         };
         let index = (sig.as_u8() - 1) as usize;
         let sa = actions[index];
-
-        // The IRQ hook is a handler-only fast path.  Default/ignored signals
-        // stay on the normal safe-point path, where their default action or
-        // pending-bit cleanup is applied with the full syscall context.
-        if !sa.is_handler() {
-            return None;
-        }
-        // GAP-5 G7 + N2.6a: IRQ-safe non-blocking claim of a group-wide signal.
-        if !proc_guard.try_claim_pending_irq(sig) {
-            return None;
-        }
-        let siginfo = if proc_guard.ptrace_injected_sig == Some(sig) {
-            proc_guard
-                .ptrace_injected_siginfo
-                .unwrap_or_else(|| proc_guard.peek_own_siginfo(sig))
-        } else {
-            proc_guard.peek_own_siginfo(sig)
-        };
         let altstack = proc_guard.sigaltstack;
         let (target_rsp, skip_red_zone, stack) =
             if let Some(alt) = choose_altstack_target(interrupted_rsp, sa.flags, altstack) {
@@ -2321,6 +2376,7 @@ pub fn try_deliver_signal_on_irq_return(
             stack,
             mm,
             rseq_info,
+            from_ptrace_inject,
         )
     };
     drop(proc_guard);
@@ -2494,6 +2550,13 @@ pub fn try_deliver_signal_on_irq_return(
         crate::request_resched_from_irq();
         return None;
     };
+    let pending_valid = if forced_trap.is_some() {
+        true
+    } else if from_ptrace_inject {
+        proc.ptrace_injected_sig == Some(sig)
+    } else {
+        proc.pending_signals.is_pending(sig) && proc.tracer_pid.is_none()
+    };
     let snapshot_still_valid = proc.pid as u64 == pid
         && proc.generation == generation
         && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
@@ -2502,27 +2565,24 @@ pub fn try_deliver_signal_on_irq_return(
             .load(core::sync::atomic::Ordering::Acquire)
         && !proc.in_signal_handler
         && !proc.exec_in_progress
-        && proc.pending_signals.is_pending(sig)
-        && (proc.tracer_pid.is_none() || proc.ptrace_injected_sig == Some(sig))
+        && pending_valid
         && proc.blocked == old_blocked
         && actions[index] == sa
         && stack_still_matches;
     if !snapshot_still_valid {
         drop(actions);
-        // R188-U09-2 FIX: The usercopy completed against a snapshot that is no
-        // longer authoritative.  Never redirect with stale signal metadata;
-        // leave the pending state untouched and retry at a later IRQ/safe point.
         drop(proc);
         crate::request_resched_from_irq();
         return None;
     }
-    // The mask raised below may block group signals this task was chosen
-    // for; its next syscall return hands them on (`recalc_shared_signals`),
-    // since the IRQ path cannot take PROCESS_TABLE.
-    proc.consume_own_pending(sig);
-    if proc.ptrace_injected_sig == Some(sig) {
+    if forced_trap.is_some() {
+        // Forced synchronous trap signal (e.g. untraced Ring-3 #BP) is not
+        // queued in `pending_signals`.
+    } else if from_ptrace_inject {
         proc.ptrace_injected_sig = None;
         proc.ptrace_injected_siginfo = None;
+    } else {
+        proc.consume_own_pending(sig);
     }
     proc.saved_blocked = old_blocked;
     let mut newmask = old_blocked | sa_mask;
@@ -2543,8 +2603,121 @@ pub fn try_deliver_signal_on_irq_return(
     // The PCB still owns a reference, so this is never the final drop.
     drop(sigactions);
 
-    // Return the redirect target: (handler RIP, frame_base RSP, sanitized RFLAGS).
-    Some((handler, frame_base, new_rflags))
+    Some(IrqSignalRedirect {
+        handler_rip: handler,
+        handler_rsp: frame_base,
+        new_rflags,
+        rdi: sig.as_u8() as u64,
+        rsi: layout.siginfo_va,
+        rdx: layout.uc_va,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_deliver_signal_on_irq_return(
+    pid: u64,
+    interrupted_rip: u64,
+    interrupted_rsp: u64,
+    interrupted_rflags: u64,
+    interrupted_rax: u64,
+    interrupted_rbx: u64,
+    interrupted_rcx: u64,
+    interrupted_rdx: u64,
+    interrupted_rsi: u64,
+    interrupted_rdi: u64,
+    interrupted_rbp: u64,
+    interrupted_r8: u64,
+    interrupted_r9: u64,
+    interrupted_r10: u64,
+    interrupted_r11: u64,
+    interrupted_r12: u64,
+    interrupted_r13: u64,
+    interrupted_r14: u64,
+    interrupted_r15: u64,
+    fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
+) -> Option<IrqSignalRedirect> {
+    try_deliver_signal_on_irq_return_inner(
+        pid,
+        interrupted_rip,
+        interrupted_rsp,
+        interrupted_rflags,
+        interrupted_rax,
+        interrupted_rbx,
+        interrupted_rcx,
+        interrupted_rdx,
+        interrupted_rsi,
+        interrupted_rdi,
+        interrupted_rbp,
+        interrupted_r8,
+        interrupted_r9,
+        interrupted_r10,
+        interrupted_r11,
+        interrupted_r12,
+        interrupted_r13,
+        interrupted_r14,
+        interrupted_r15,
+        fpu_state,
+        None,
+    )
+}
+
+/// Attempt to deliver a forced synchronous Ring-3 `SIGTRAP` (`TRAP_BRKPT`) to
+/// a user handler when an untraced process executes `int3`. Returns `None` if
+/// no unblocked `SIGTRAP` handler is installed (caller terminates with SIGTRAP).
+#[allow(clippy::too_many_arguments)]
+pub fn try_deliver_forced_sigtrap_on_irq_return(
+    pid: u64,
+    interrupted_rip: u64,
+    interrupted_rsp: u64,
+    interrupted_rflags: u64,
+    interrupted_rax: u64,
+    interrupted_rbx: u64,
+    interrupted_rcx: u64,
+    interrupted_rdx: u64,
+    interrupted_rsi: u64,
+    interrupted_rdi: u64,
+    interrupted_rbp: u64,
+    interrupted_r8: u64,
+    interrupted_r9: u64,
+    interrupted_r10: u64,
+    interrupted_r11: u64,
+    interrupted_r12: u64,
+    interrupted_r13: u64,
+    interrupted_r14: u64,
+    interrupted_r15: u64,
+    fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
+) -> Option<IrqSignalRedirect> {
+    let siginfo = crate::signal::SigInfo {
+        signo: crate::signal::Signal::SIGTRAP.as_i32(),
+        errno: 0,
+        code: 1, // TRAP_BRKPT
+        pid: pid as i32,
+        uid: 0,
+        value: interrupted_rip,
+    };
+    try_deliver_signal_on_irq_return_inner(
+        pid,
+        interrupted_rip,
+        interrupted_rsp,
+        interrupted_rflags,
+        interrupted_rax,
+        interrupted_rbx,
+        interrupted_rcx,
+        interrupted_rdx,
+        interrupted_rsi,
+        interrupted_rdi,
+        interrupted_rbp,
+        interrupted_r8,
+        interrupted_r9,
+        interrupted_r10,
+        interrupted_r11,
+        interrupted_r12,
+        interrupted_r13,
+        interrupted_r14,
+        interrupted_r15,
+        fpu_state,
+        Some((crate::signal::Signal::SIGTRAP, siginfo)),
+    )
 }
 
 #[cfg(test)]

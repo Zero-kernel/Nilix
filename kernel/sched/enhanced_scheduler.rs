@@ -887,7 +887,7 @@ fn finish_pending_prev() -> bool {
                 // target, record a level-triggered push obligation so process
                 // context (or an IRQ-return idle handoff if the replacement
                 // loops without syscalls) migrates it promptly without loss.
-                if !proc.stopped {
+                if !proc.is_sched_stopped() {
                     let local_cpu = current_cpu_id();
                     let need_push = match try_effective_allowed_cpus_state_inner(&proc) {
                         EffectiveMaskLookup::Allowed(mask) => {
@@ -1441,7 +1441,7 @@ impl Scheduler {
                         return Err(SelectReject::PcbContended);
                     };
                     if proc.state != ProcessState::Ready
-                        || proc.stopped
+                        || proc.is_sched_stopped()
                         || proc.on_cpu.load(Ordering::Acquire)
                     {
                         return Err(SelectReject::NotRunnable);
@@ -1994,7 +1994,7 @@ impl Scheduler {
                 if proc.pid != pid
                     || proc.generation != generation
                     || proc.state != ProcessState::Ready
-                    || proc.stopped
+                    || proc.is_sched_stopped()
                     || proc.on_cpu.load(Ordering::Acquire)
                     || process::is_pending_irq_kill(pid)
                 {
@@ -2077,7 +2077,7 @@ impl Scheduler {
             if proc.pid != pid
                 || proc.generation != expected_generation
                 || proc.state != ProcessState::Ready
-                || proc.stopped
+                || proc.is_sched_stopped()
                 || proc.on_cpu.load(Ordering::Acquire)
                 || process::is_pending_irq_kill(pid)
             {
@@ -2135,7 +2135,7 @@ impl Scheduler {
             if proc.pid != pid
                 || proc.generation != expected_generation
                 || proc.state != ProcessState::Ready
-                || proc.stopped
+                || proc.is_sched_stopped()
                 || proc.on_cpu.load(Ordering::Acquire)
                 || process::is_pending_irq_kill(pid)
             {
@@ -2244,7 +2244,7 @@ impl Scheduler {
                             continue;
                         };
                         if proc.state != ProcessState::Ready
-                            || proc.stopped
+                            || proc.is_sched_stopped()
                             || proc.on_cpu.load(Ordering::Acquire)
                         {
                             continue;
@@ -2788,7 +2788,7 @@ impl Scheduler {
             let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
             if pcb.state != ProcessState::Ready
                 || pcb.on_cpu.load(Ordering::Acquire) // R172-03: outgoing save not yet durable
-                || pcb.stopped // R98-1 FIX: Also skip job-control stopped processes
+                || pcb.is_sched_stopped() // R98-1 FIX: Also skip job-control/ptrace stopped processes
                 || process::is_pending_irq_kill(pid) // R169-9 FIX: don't steal IRQ-killed tasks
                 || !Self::cpu_allowed(local_cpu, effective_mask)
                 || cgroup::cpu_quota_is_throttled(pcb.cgroup_id, now_ns).is_some()
@@ -2832,7 +2832,7 @@ impl Scheduler {
         let needs_affinity_rearm = match pcb.try_lock() {
             Some(proc) => {
                 proc.state == ProcessState::Ready
-                    && !proc.stopped
+                    && !proc.is_sched_stopped()
                     && !proc.on_cpu.load(Ordering::Acquire)
                     && match try_effective_allowed_cpus_state_inner(&proc) {
                         EffectiveMaskLookup::Allowed(mask) => {
@@ -3015,7 +3015,7 @@ impl Scheduler {
             };
             let eff_prio = proc.dynamic_priority;
             let still_ready = proc.state == ProcessState::Ready
-                && !proc.stopped
+                && !proc.is_sched_stopped()
                 && !proc.on_cpu.load(Ordering::Acquire);
             drop(proc);
 
@@ -3069,7 +3069,7 @@ impl Scheduler {
 
         let (pid, generation, priority, allowed_cpus) = {
             let mut proc = pcb.lock();
-            if proc.state != ProcessState::Ready || proc.stopped {
+            if proc.state != ProcessState::Ready || proc.is_sched_stopped() {
                 return Err(process::SchedulerAddError::InvalidState);
             }
             let allowed_cpus = Self::effective_allowed_cpus(&proc)
@@ -3245,7 +3245,7 @@ impl Scheduler {
     #[inline]
     fn current_task_may_consume_tick(proc: &Process) -> bool {
         proc.on_cpu.load(Ordering::Acquire)
-            && !proc.stopped
+            && !proc.is_sched_stopped()
             && matches!(proc.state, ProcessState::Running | ProcessState::Ready)
     }
 
@@ -3609,7 +3609,7 @@ impl Scheduler {
                     let old_runnable =
                         matches!(old.state, ProcessState::Running | ProcessState::Ready);
                     let old_on_cpu = old.on_cpu.load(Ordering::Acquire);
-                    if old_runnable && !old.stopped && old_on_cpu {
+                    if old_runnable && !old.is_sched_stopped() && old_on_cpu {
                         let need_affinity_idle = match try_effective_allowed_cpus_state_inner(&old)
                         {
                             EffectiveMaskLookup::Contended => {
@@ -3718,7 +3718,7 @@ impl Scheduler {
         let now_tick = kernel_core::get_ticks();
         let now_ns = now_tick.saturating_mul(TICK_NS);
         if next.state != ProcessState::Ready
-            || next.stopped
+            || next.is_sched_stopped()
             || next.on_cpu.load(Ordering::Acquire)
             || process::is_pending_irq_kill(next_pid)
             || !Self::cpu_allowed(local_cpu, effective_mask)

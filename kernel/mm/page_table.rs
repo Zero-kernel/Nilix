@@ -1119,6 +1119,39 @@ where
     })
 }
 
+/// Like [`with_user_root_manager`], additionally syncing `pml4[0..256]` into
+/// `user_root_phys` whenever the closure returns `pml4_modified == true`
+/// (e.g., when `PTRACE_POKEDATA` materializes a demand-paged anonymous page
+/// inside a stopped tracee's address space).
+pub unsafe fn with_user_root_manager_sync<T, F>(
+    root_phys: u64,
+    user_root_phys: u64,
+    f: F,
+) -> Option<T>
+where
+    F: FnOnce(&mut PageTableManager) -> (T, bool),
+{
+    let root = root_phys & PTE_ADDR_MASK;
+    if root == 0 || root != root_phys || is_boot_or_unregistered_root(root) {
+        return None;
+    }
+    let user_root = user_root_phys & PTE_ADDR_MASK;
+    let _pt_guard = lock_as_pt(root);
+    interrupts::without_interrupts(|| {
+        let mapper = OffsetPageTable::new(table_at(root), get_phys_offset());
+        let mut manager = PageTableManager {
+            mapper,
+            domain: PtDomain::UserAddressSpace,
+            root_phys: root,
+        };
+        let (result, pml4_modified) = f(&mut manager);
+        if pml4_modified && user_root != 0 && user_root != root {
+            sync_kpti_user_root(root, Some((root, user_root)));
+        }
+        Some(result)
+    })
+}
+
 /// Variant of [`with_current_manager`] where the closure returns `(T, pml4_modified)`
 /// and `sync_kpti_user_root` is skipped when `pml4_modified == false` (e.g.,
 /// single-page leaf unmap/prune that never writes `pml4[0..256]`).

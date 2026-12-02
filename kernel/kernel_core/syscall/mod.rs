@@ -190,7 +190,7 @@ pub(crate) use signal::reset_sigactions_for_exec;
 pub use signal::{
     default_fxsave_area, run_exec_signal_safepoint_self_test, run_irq_signal_delivery_self_test,
     run_sigframe_stack_locator_self_test, sanitize_fxsave_for_export,
-    try_deliver_signal_on_irq_return,
+    try_deliver_forced_sigtrap_on_irq_return, try_deliver_signal_on_irq_return, IrqSignalRedirect,
 };
 pub use socket::{
     check_socket_timeouts, drain_socket_waiter_cleanup, register_cgroup_port_hooks,
@@ -425,13 +425,67 @@ pub fn syscall_dispatcher(
         let (entry_fp, entry_owner) = current_syscall_frame_binding();
         let binding =
             is_valid_frame_binding(entry_fp, entry_owner, pid).then_some((entry_fp, entry_owner));
-        // Wave 4: Run ptrace syscall-entry stop (and any pending ATTACH/INTERRUPT
-        // stop) BEFORE seccomp, LSM, and dispatch — with zero `Arc<Process>` held —
-        // so tracer edits to `orig_rax` / arguments take full effect across seccomp,
-        // LSM, and dispatch, and fatal kills never strand a PCB reference.
-        if crate::process::active_ptrace_count() > 0 {
+        // M0 item 5 (1b-2): SNAPSHOT the live syscall-frame binding into the PCB so
+        // a blocked-and-resumed return tail can republish it (`switch_context` zeroes
+        // the per-CPU `frame_ptr` on a block, which would otherwise fail-close the
+        // delivery accessor and defer the handler to the NEXT syscall). The exec
+        // front-ends can also block while loading, so capture their binding here.
+        //
+        // Unrelated tasks stay on the lock-free per-CPU syscall entry cache even
+        // while a debugger is attached to another process: `attach`/`traceme`
+        // bumps `SYSCALL_SLOW_EVENT_SEQ` and `syscall_entry_prepare` snapshots the
+        // frame binding and sets `is_traced = true` strictly for traced tasks.
+        let want_snapshot = matches!(syscall_num, 15 | 59 | 322 | 517);
+        let (prepared_verdict, was_traced) = match crate::process::syscall_entry_prepare(
+            pid,
+            syscall_num,
+            &args,
+            binding,
+            want_snapshot,
+        ) {
+            crate::process::SyscallEntryState::Exit(exit_code) => {
+                increment_counter(TraceCounter::SyscallExit, 1);
+                terminate_self_and_halt(pid, exit_code);
+            }
+            crate::process::SyscallEntryState::MissingProcess => {
+                (seccomp::SeccompVerdict::kill(0), false)
+            }
+            crate::process::SyscallEntryState::Ready {
+                proc_arc,
+                exec_handoff: handoff,
+                verdict,
+                tgid,
+                creds,
+                fast_ns_id: ns_id,
+                fast_cache: entry_fast_cache,
+                fast_clean_tail: clean_tail,
+                entry_event_seq: event_seq,
+                is_traced,
+            } => {
+                entry_proc = proc_arc;
+                exec_handoff = handoff;
+                entry_tgid = tgid;
+                entry_creds = creds;
+                fast_ns_id = ns_id;
+                fast_cache = entry_fast_cache;
+                fast_clean_tail = clean_tail;
+                entry_event_seq = event_seq;
+                (verdict, is_traced)
+            }
+        };
+        // Wave 4: For traced tasks only, run ptrace syscall-entry stop (and any
+        // pending ATTACH/INTERRUPT stop) BEFORE seccomp, LSM, and dispatch — with
+        // zero `Arc<Process>` held — and re-prepare if the tracer edited regs.
+        if was_traced {
+            drop(entry_proc.take());
             match ptrace::maybe_ptrace_syscall_entry_stop(pid, syscall_num) {
-                ptrace::PtraceSyscallEntryOutcome::Continue => {}
+                ptrace::PtraceSyscallEntryOutcome::Continue => {
+                    if let Some((fp, owner)) = binding {
+                        publish_syscall_frame_binding(fp, owner);
+                    }
+                    entry_proc = get_process(pid);
+                    prepared_verdict
+                }
                 ptrace::PtraceSyscallEntryOutcome::Reload {
                     syscall_num: new_nr,
                     args: new_args,
@@ -444,6 +498,46 @@ pub fn syscall_dispatcher(
                     arg3 = new_args[3];
                     arg4 = new_args[4];
                     arg5 = new_args[5];
+                    if let Some((fp, owner)) = binding {
+                        publish_syscall_frame_binding(fp, owner);
+                    }
+                    match crate::process::syscall_entry_prepare(
+                        pid,
+                        syscall_num,
+                        &args,
+                        binding,
+                        true,
+                    ) {
+                        crate::process::SyscallEntryState::Exit(exit_code) => {
+                            increment_counter(TraceCounter::SyscallExit, 1);
+                            terminate_self_and_halt(pid, exit_code);
+                        }
+                        crate::process::SyscallEntryState::MissingProcess => {
+                            seccomp::SeccompVerdict::kill(0)
+                        }
+                        crate::process::SyscallEntryState::Ready {
+                            proc_arc,
+                            exec_handoff: handoff,
+                            verdict,
+                            tgid,
+                            creds,
+                            fast_ns_id: ns_id,
+                            fast_cache: entry_fast_cache,
+                            fast_clean_tail: clean_tail,
+                            entry_event_seq: event_seq,
+                            ..
+                        } => {
+                            entry_proc = proc_arc;
+                            exec_handoff = handoff;
+                            entry_tgid = tgid;
+                            entry_creds = creds;
+                            fast_ns_id = ns_id;
+                            fast_cache = entry_fast_cache;
+                            fast_clean_tail = clean_tail;
+                            entry_event_seq = event_seq;
+                            verdict
+                        }
+                    }
                 }
                 ptrace::PtraceSyscallEntryOutcome::Skip(mut ret_val) => {
                     if let Some((fp, owner)) = binding {
@@ -463,59 +557,8 @@ pub fn syscall_dispatcher(
                     terminate_self_and_halt(pid, exit_code);
                 }
             }
-            // Republish the captured syscall-frame binding onto the (possibly
-            // new) CPU after waking from the entry stop so `syscall_entry_prepare`
-            // and the syscall-exit stop always observe the live frame.
-            if let Some((fp, owner)) = binding {
-                publish_syscall_frame_binding(fp, owner);
-            }
-        }
-        // M0 item 5 (1b-2): SNAPSHOT the live syscall-frame binding into the PCB so
-        // a blocked-and-resumed return tail can republish it (`switch_context` zeroes
-        // the per-CPU `frame_ptr` on a block, which would otherwise fail-close the
-        // delivery accessor and defer the handler to the NEXT syscall). The exec
-        // front-ends can also block while loading, so capture their binding here.
-        // The binding is owner==pid here (set_syscall_frame_owner just ran); an
-        // invalid pair is stored as cleared (defensive — the syscall ASM always sets
-        // `frame_ptr` before this dispatcher runs).
-        //
-        // GAP-5 exec step 2: the same PCB lock consumes a posted fatal exit first
-        // (R154-I1: such a thread must not run one more syscall) and reports an exec
-        // handed to this group leader. A member of a multi-member group always
-        // snapshots: a non-leader's exec may run on this frame at syscall return.
-        let want_snapshot =
-            matches!(syscall_num, 15 | 59 | 322 | 517) || crate::process::active_ptrace_count() > 0;
-        match crate::process::syscall_entry_prepare(pid, syscall_num, &args, binding, want_snapshot)
-        {
-            crate::process::SyscallEntryState::Exit(exit_code) => {
-                increment_counter(TraceCounter::SyscallExit, 1);
-                terminate_self_and_halt(pid, exit_code);
-            }
-            crate::process::SyscallEntryState::MissingProcess => {
-                // Fail-closed: matches standalone evaluate_seccomp when PCB is absent.
-                seccomp::SeccompVerdict::kill(0)
-            }
-            crate::process::SyscallEntryState::Ready {
-                proc_arc,
-                exec_handoff: handoff,
-                verdict,
-                tgid,
-                creds,
-                fast_ns_id: ns_id,
-                fast_cache: entry_fast_cache,
-                fast_clean_tail: clean_tail,
-                entry_event_seq: event_seq,
-            } => {
-                entry_proc = proc_arc;
-                exec_handoff = handoff;
-                entry_tgid = tgid;
-                entry_creds = creds;
-                fast_ns_id = ns_id;
-                fast_cache = entry_fast_cache;
-                fast_clean_tail = clean_tail;
-                entry_event_seq = event_seq;
-                verdict
-            }
+        } else {
+            prepared_verdict
         }
     } else {
         seccomp::SeccompVerdict::kill(0)

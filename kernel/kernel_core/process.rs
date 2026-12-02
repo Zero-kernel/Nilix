@@ -6703,6 +6703,21 @@ impl Process {
         self.wait_age_tick = now_tick;
     }
 
+    /// True when the scheduler must exclude this task as stopped.
+    ///
+    /// A task parked in a job-control stop (`self.stopped == true`) is briefly
+    /// allowed to run its kernel `wait_for_job_control_resume` loop when a
+    /// debugger posts `PTRACE_ATTACH` or `PTRACE_INTERRUPT` (`ptrace_request_stop_sig != 0`),
+    /// so it can capture its frame, set `ptrace_stopped = true`, and notify the
+    /// tracer while keeping `self.stopped` intact until `SIGCONT`.
+    #[inline]
+    pub fn is_sched_stopped(&self) -> bool {
+        if self.ptrace_stopped {
+            return true;
+        }
+        self.stopped && self.ptrace_request_stop_sig == 0
+    }
+
     /// R65-19 FIX: 重置等待时间（进程被调度运行时调用）
     #[inline]
     pub fn reset_wait_ticks(&mut self) {
@@ -11701,6 +11716,7 @@ fn try_read_syscall_entry_cache(
         fast_cache,
         fast_clean_tail: syscall_clean_tail_eligible_with_args(syscall_num, args),
         entry_event_seq: current_event_seq,
+        is_traced: false,
     })
 }
 
@@ -11801,6 +11817,9 @@ pub enum SyscallEntryState {
         fast_clean_tail: bool,
         /// Global `SYSCALL_SLOW_EVENT_SEQ` snapshot paired with `fast_clean_tail`.
         entry_event_seq: u64,
+        /// True iff this specific task currently has a ptrace tracer attached,
+        /// keeping unrelated tasks on the lock-free per-CPU entry fast path.
+        is_traced: bool,
     },
 }
 
@@ -11819,6 +11838,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 fast_cache,
                 fast_clean_tail,
                 entry_event_seq,
+                is_traced,
             } => f
                 .debug_struct("Ready")
                 .field("exec_handoff", exec_handoff)
@@ -11829,6 +11849,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 .field("fast_cache", fast_cache)
                 .field("fast_clean_tail", fast_clean_tail)
                 .field("entry_event_seq", entry_event_seq)
+                .field("is_traced", is_traced)
                 .finish(),
         }
     }
@@ -11918,12 +11939,14 @@ pub fn syscall_entry_prepare(
         None
     };
 
-    let no_pending_signals =
-        proc.pending_signals.bits() == 0 && proc.thread_group.shared_pending() == 0;
+    let is_traced = proc.tracer_pid.is_some();
+    let no_pending_signals = proc.pending_signals.bits() == 0
+        && proc.thread_group.shared_pending() == 0
+        && proc.ptrace_injected_sig.is_none();
     let entry_clean = !multi_member
         && !exec_handoff
         && !proc.exec_in_progress
-        && proc.tracer_pid.is_none()
+        && !is_traced
         && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
         && proc.rseq_addr == 0
         && proc.poll_restore_blocked.is_none()
@@ -12039,6 +12062,7 @@ pub fn syscall_entry_prepare(
             fast_cache,
             fast_clean_tail: true,
             entry_event_seq,
+            is_traced: false,
         };
     }
 
@@ -12093,6 +12117,7 @@ pub fn syscall_entry_prepare(
         fast_cache,
         fast_clean_tail: false,
         entry_event_seq,
+        is_traced,
     }
 }
 
@@ -17156,9 +17181,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let detached_tracer: Option<(
             ProcessId,
             u64,
-            bool,
             ProcessId,
             crate::pid_namespace::ExitPidIdentity,
+            Arc<crate::user_namespace::UserNamespace>,
         )>;
         let mut creds_for_exit_uid: Option<Arc<SharedCredentials>> = None;
         let mut captured_exit_uid: Option<u32> = None;
@@ -17197,7 +17222,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             parent_pid = proc.ppid;
             vfork_parent = proc.vfork_parent.take();
             let detached_tracer_pid = proc.tracer_pid.take();
-            let mut tracer_handoff_meta: Option<(ProcessId, u64, bool)> = None;
+            let mut tracer_handoff_meta: Option<(ProcessId, u64)> = None;
             if let Some(tpid) = detached_tracer_pid {
                 let tgen = proc.tracer_generation;
                 proc.tracer_generation = 0;
@@ -17214,17 +17239,14 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_irq_rip_rflags = None;
                 proc.ptrace_injected_sig = None;
                 proc.ptrace_injected_siginfo = None;
-                let is_nonchild = parent_pid != tpid && tgen != 0;
-                if is_nonchild {
-                    // Mark in-flight handoff ONLY until teardown enqueues the
-                    // `PtraceExitReport` into `tracer.ptrace_exit_reports`
-                    // (before `teardown_done` is published).
+                if tgen != 0 {
+                    // Mark in-flight handoff until teardown checks thread-group
+                    // parentage and either enqueues a non-child `PtraceExitReport`
+                    // or releases `ACTIVE_PTRACE_COUNT` before `teardown_done`.
                     proc.ptrace_exit_tracer = Some((tpid, tgen));
+                    tracer_handoff_meta = Some((tpid, tgen));
                 } else {
                     dec_active_ptrace_count();
-                }
-                if tgen != 0 {
-                    tracer_handoff_meta = Some((tpid, tgen, is_nonchild));
                 }
             }
             proc.ptrace_attached_count = 0;
@@ -17276,13 +17298,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     .iter()
                     .map(|member| (member.ns.id().raw(), member.pid)),
             );
-            detached_tracer = tracer_handoff_meta.map(|(tpid, tgen, is_nonchild)| {
+            detached_tracer = tracer_handoff_meta.map(|(tpid, tgen)| {
                 (
                     tpid,
                     tgen,
-                    is_nonchild,
                     proc.thread_group.pgid(),
                     proc.exit_pid_identity,
+                    Arc::clone(&proc.user_ns),
                 )
             });
             // GAP-5 G8: leave the live set exactly once. A leader that exits
@@ -17611,14 +17633,20 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             lsm_uid
         };
 
-        // Balance per-tracer attachment reservation for BOTH natural-parent and
-        // non-child tracees, and publish any non-child `PtraceExitReport`
-        // directly into the tracer's single authoritative pre-reserved queue
-        // BEFORE publishing `teardown_done` (zero reap-time handoff race).
+        // Balance per-tracer attachment reservation for BOTH natural-parent-group
+        // and non-child tracees, and publish a separate `PtraceExitReport` ONLY
+        // when the tracer belongs to a DIFFERENT thread group than the natural
+        // parent (preventing duplicate wait reports when a sibling thread of the
+        // parent traces the child). Store host KUID (`host_uid`) so `waitid` can
+        // translate `si_uid` into the waiting tracer's user namespace.
         let mut notify_nonchild_tracer: Option<ProcessId> = None;
-        if let Some((tpid, tgen, is_nonchild, child_pgid, child_exit_pid_identity)) =
+        if let Some((tpid, tgen, child_pgid, child_exit_pid_identity, tracee_user_ns)) =
             detached_tracer
         {
+            let parent_tgid = get_process(parent_pid)
+                .map(|p| p.lock().tgid)
+                .unwrap_or(parent_pid);
+            let host_uid = tracee_user_ns.map_uid_from_ns(final_exit_uid);
             let mut stored = false;
             if let Some(tracer_arc) = get_process(tpid) {
                 let mut tracer = tracer_arc.lock();
@@ -17629,7 +17657,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     )
                 {
                     tracer.ptrace_attached_count = tracer.ptrace_attached_count.saturating_sub(1);
-                    if is_nonchild {
+                    let is_other_thread_group = tracer.tgid != parent_tgid;
+                    if is_other_thread_group {
                         let tracer_ns =
                             crate::pid_namespace::owning_namespace(&tracer.pid_ns_chain)
                                 .unwrap_or_else(|| {
@@ -17640,10 +17669,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                             .unwrap_or(pid);
                         let report = PtraceExitReport {
                             global_pid: pid,
+                            tracee_generation: generation,
                             view_pid,
                             pgid: child_pgid,
                             exit_code,
-                            uid: final_exit_uid,
+                            host_uid,
                             claimed: false,
                         };
                         if tracer.ptrace_exit_reports.try_push(report).is_ok() {
@@ -17653,7 +17683,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     }
                 }
             }
-            if is_nonchild && !stored {
+            if !stored {
                 dec_active_ptrace_count();
             }
         }
@@ -18224,12 +18254,15 @@ pub(crate) fn notify_tracer_of_ptrace_event(tracer_pid: ProcessId, tracee_pid: P
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PtraceExitReport {
     pub global_pid: ProcessId,
+    /// Strictly monotonic PCB generation uniquely identifying this exited tracee
+    /// across PID reuse so concurrent waiters always settle their exact claim.
+    pub tracee_generation: u64,
     pub view_pid: ProcessId,
     pub pgid: ProcessId,
     pub exit_code: i32,
-    /// Real UID captured at tracee exit so `waitid` reports accurate `si_uid`
-    /// even after the natural parent has reaped `global_pid`.
-    pub uid: u32,
+    /// Host-mapped global KUID captured at tracee exit so `waitid` translates
+    /// `si_uid` into the waiting tracer's user namespace even after reap.
+    pub host_uid: Option<u32>,
     /// Atomically claimed by a consuming waiter before copying status to
     /// userspace (restored on copyout error; untouched by `WNOWAIT`).
     pub claimed: bool,
@@ -18290,6 +18323,9 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 dec_active_ptrace_count();
                 if (opts & PTRACE_O_EXITKILL_BIT) != 0 {
                     proc.ptrace_stopped = false;
+                    // PTRACE_O_EXITKILL terminates the entire tracee thread group
+                    // (matching ordinary SIGKILL group-fatal semantics).
+                    proc.group_fatal = true;
                     // Signal 9 (SIGKILL) fatal exit encoding (128 + 9 = 137).
                     fatal_post =
                         fatal_post.merge(request_process_exit_locked(&mut proc, 128 + 9, now_tick));
