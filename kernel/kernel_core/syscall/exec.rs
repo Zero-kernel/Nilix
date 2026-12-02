@@ -1408,9 +1408,11 @@ pub(super) fn exec_from_bytes(
                 } else {
                     0
                 };
+                let self_ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                    .unwrap_or(proc.tgid);
                 proc.ptrace_siginfo = super::ptrace::make_ptrace_siginfo(
                     crate::signal::Signal::SIGTRAP.as_u8(),
-                    proc.pid,
+                    self_ns_pid,
                     euid,
                 );
             } else {

@@ -1088,12 +1088,16 @@ impl Vfs {
                 {
                     return Err(SyscallError::EBUSY);
                 }
-                // Reject if destination already has a mount covering it.
-                if view.mounts.values().any(|m| {
-                    m.parent_id == current_dst.mount.id
-                        && m.covered_fs_id == current_dst.inode.fs_id()
-                        && m.covered_ino == current_dst.inode.ino()
-                }) {
+                // Reject moving onto the root of a mount (including the
+                // namespace root `/`) or onto a directory already covered by
+                // another mount.
+                if current_dst.inode.ino() == current_dst.mount.fs.root_inode().ino()
+                    || view.mounts.values().any(|m| {
+                        m.parent_id == current_dst.mount.id
+                            && m.covered_fs_id == current_dst.inode.fs_id()
+                            && m.covered_ino == current_dst.inode.ino()
+                    })
+                {
                     return Err(SyscallError::EBUSY);
                 }
                 let replacement = Mount::try_represent_with_state(

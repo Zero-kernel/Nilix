@@ -261,6 +261,27 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
     }
 }
 
+/// Translate a sender's global PID (`sender_global_tgid`) into the tracee's
+/// owning PID namespace, matching Linux `send_signal_locked` (`task_tgid_nr_ns`).
+///
+/// - When tracer and tracee share a PID namespace (root or nested), this returns
+///   the sender's namespace-visible PID.
+/// - When a tracer in an ancestor PID namespace signals a tracee in a child PID
+///   namespace, the sender is not mapped in the child namespace, yielding `0`.
+/// - If `target_pid_ns_chain` is empty (synthetic unit-test PCBs), falls back
+///   to `sender_global_tgid`.
+fn translate_pid_for_tracee_ns(
+    target_pid_ns_chain: &[crate::pid_namespace::PidNamespaceMembership],
+    sender_global_tgid: ProcessId,
+) -> ProcessId {
+    match crate::pid_namespace::owning_namespace(target_pid_ns_chain) {
+        Some(target_ns) => {
+            crate::pid_namespace::pid_in_namespace(&target_ns, sender_global_tgid).unwrap_or(0)
+        }
+        None => sender_global_tgid,
+    }
+}
+
 /// Build a 128-byte Linux `siginfo_t` buffer for a synthetic ptrace stop signal.
 pub(crate) fn make_ptrace_siginfo(sig: u8, sender_pid: ProcessId, sender_uid: u32) -> [u8; 128] {
     let mut buf = [0u8; 128];
@@ -1419,13 +1440,13 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
 
     // Re-read the debugger's restart mode and options AFTER any preceding stop
     // so switching from `PTRACE_SYSCALL` to `PTRACE_CONT` takes effect immediately.
-    let (syscall_sig, euid) = {
+    let (syscall_sig, euid, self_ns_pid) = {
         let Some(proc_arc) = get_process(pid) else {
             return PtraceSyscallEntryOutcome::Continue;
         };
         let proc = proc_arc.lock();
         if proc.tracer_pid.is_none() || !proc.ptrace_syscall_stop {
-            (0u8, 0u32)
+            (0u8, 0u32, 0usize)
         } else {
             let euid = proc
                 .shared_credentials()
@@ -1437,7 +1458,9 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
             } else {
                 Signal::SIGTRAP.as_u8()
             };
-            (sc_sig, euid)
+            let ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                .unwrap_or(proc.tgid);
+            (sc_sig, euid, ns_pid)
         }
     };
     if syscall_sig != 0 {
@@ -1452,7 +1475,7 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
                 }
             }
         }
-        let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), pid, euid);
+        let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), self_ns_pid, euid);
         if let Some(code) = park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
             return PtraceSyscallEntryOutcome::Fatal(code);
         }
@@ -1531,13 +1554,13 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
     }
 
     // Re-read the debugger's restart mode and options AFTER any preceding stop.
-    let (syscall_sig, euid, pre_stop_rip) = {
+    let (syscall_sig, euid, pre_stop_rip, self_ns_pid) = {
         let Some(proc_arc) = get_process(pid) else {
             return None;
         };
         let mut proc = proc_arc.lock();
         if proc.tracer_pid.is_none() || !proc.ptrace_syscall_stop {
-            (0u8, 0u32, 0u64)
+            (0u8, 0u32, 0u64, 0usize)
         } else {
             let (frame_ptr, owner) = current_syscall_frame_binding();
             if is_valid_frame_binding(frame_ptr, owner, pid) {
@@ -1563,13 +1586,15 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
             } else {
                 Signal::SIGTRAP.as_u8()
             };
-            (sc_sig, euid, pre_rip)
+            let ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                .unwrap_or(proc.tgid);
+            (sc_sig, euid, pre_rip, ns_pid)
         }
     };
 
     if syscall_sig != 0 {
         let pre_ret = *ret_val;
-        let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), pid, euid);
+        let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), self_ns_pid, euid);
         if let Some(code) = park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
             return Some(code);
         }
@@ -2399,7 +2424,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             t.ptrace_injected_siginfo = None;
             inc_active_ptrace_count();
             if !is_seize {
-                let si = make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), caller_pid, caller_euid_raw);
+                let sender_ns_pid = translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
+                let si =
+                    make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), sender_ns_pid, caller_euid_raw);
                 t.ptrace_siginfo = si;
                 // Always request a per-thread tracee-side ptrace stop so the
                 // tracee captures its exact current user registers. Wake both
@@ -2457,9 +2484,11 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     false
                 } else {
                     if t.ptrace_request_stop_sig == 0 {
+                        let sender_ns_pid =
+                            translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
                         t.ptrace_siginfo = make_ptrace_siginfo(
                             Signal::SIGTRAP.as_u8(),
-                            caller_pid,
+                            sender_ns_pid,
                             caller_euid_raw,
                         );
                         t.ptrace_request_stop_sig = Signal::SIGTRAP.as_u8();
@@ -2526,7 +2555,16 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 {
                     return Err(SyscallError::ESRCH);
                 }
-                t.ptrace_eventmsg
+                if t.ptrace_stop_event_code == PTRACE_EVENT_EXEC {
+                    crate::pid_namespace::pid_in_namespace(
+                        &caller_pid_ns,
+                        t.ptrace_eventmsg as ProcessId,
+                    )
+                    .map(|p| p as u64)
+                    .unwrap_or(t.ptrace_eventmsg)
+                } else {
+                    t.ptrace_eventmsg
+                }
             };
             copy_to_user(data as *mut u8, &msg.to_le_bytes())?;
             Ok(0)

@@ -45,6 +45,10 @@ pub(crate) const MOUNT_FLAG_NOSUID: u64 = 2;
 pub(crate) const MOUNT_FLAG_NODEV: u64 = 4;
 pub(crate) const MOUNT_FLAG_NOEXEC: u64 = 8;
 pub(crate) const MOUNT_FLAG_NOSYMFOLLOW: u64 = 256;
+pub(crate) const MOUNT_FLAG_NOATIME: u64 = 1024;
+pub(crate) const MOUNT_FLAG_NODIRATIME: u64 = 2048;
+pub(crate) const MOUNT_FLAG_RELATIME: u64 = 1 << 21;
+pub(crate) const MOUNT_FLAG_LAZYTIME: u64 = 1 << 25;
 
 /// Persistent mount propagation mode stored on each `Mount`.
 pub(crate) const MOUNT_PROP_PRIVATE: u32 = 0;
@@ -1240,14 +1244,15 @@ pub(crate) fn render_cwd(context: &OperationContext, view: &MountView) -> Result
 }
 
 /// N2.7: Format active mounts visible under the caller's process root in Linux
-/// `/proc/mounts` format: `<source> <target> <fstype> rw 0 0\n`.
+/// `/proc/mounts` format: `<source> <target> <fstype> <opts> 0 0\n`.
 pub(crate) fn render_mounts(
     context: &OperationContext,
     view: &MountView,
 ) -> Result<mm::AdmittedString, FsError> {
     use core::fmt::Write;
     let root = handle_path(&context.fs.root, view)?;
-    let mut entries: AdmittedVec<(String, &'static str)> = AdmittedVec::new(HeapClass::Procfs);
+    let mut entries: AdmittedVec<(String, &'static str, bool, u64)> =
+        AdmittedVec::new(HeapClass::Procfs);
     entries
         .try_reserve(view.mounts.len())
         .map_err(|_| FsError::NoMem)?;
@@ -1291,7 +1296,12 @@ pub(crate) fn render_mounts(
         }
         if reached_root {
             entries
-                .try_push((rendered, mount.fs.fs_type()))
+                .try_push((
+                    rendered,
+                    mount.fs.fs_type(),
+                    mount.is_readonly(),
+                    mount.flags(),
+                ))
                 .map_err(|_| FsError::NoMem)?;
         }
     }
@@ -1300,9 +1310,41 @@ pub(crate) fn render_mounts(
     entries.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
 
     let mut out = mm::AdmittedString::new(HeapClass::Procfs);
-    for (target, fs_type) in entries.iter() {
-        write!(&mut out, "{} {} {} rw 0 0\n", fs_type, target, fs_type)
-            .map_err(|_| FsError::NoMem)?;
+    for (target, fs_type, readonly, flags) in entries.iter() {
+        write!(
+            &mut out,
+            "{} {} {} {}",
+            fs_type,
+            target,
+            fs_type,
+            if *readonly { "ro" } else { "rw" }
+        )
+        .map_err(|_| FsError::NoMem)?;
+        if (*flags & MOUNT_FLAG_NOSUID) != 0 {
+            write!(&mut out, ",nosuid").map_err(|_| FsError::NoMem)?;
+        }
+        if (*flags & MOUNT_FLAG_NODEV) != 0 {
+            write!(&mut out, ",nodev").map_err(|_| FsError::NoMem)?;
+        }
+        if (*flags & MOUNT_FLAG_NOEXEC) != 0 {
+            write!(&mut out, ",noexec").map_err(|_| FsError::NoMem)?;
+        }
+        if (*flags & MOUNT_FLAG_NOSYMFOLLOW) != 0 {
+            write!(&mut out, ",nosymfollow").map_err(|_| FsError::NoMem)?;
+        }
+        if (*flags & MOUNT_FLAG_NOATIME) != 0 {
+            write!(&mut out, ",noatime").map_err(|_| FsError::NoMem)?;
+        }
+        if (*flags & MOUNT_FLAG_NODIRATIME) != 0 {
+            write!(&mut out, ",nodiratime").map_err(|_| FsError::NoMem)?;
+        }
+        if (*flags & MOUNT_FLAG_RELATIME) != 0 {
+            write!(&mut out, ",relatime").map_err(|_| FsError::NoMem)?;
+        }
+        if (*flags & MOUNT_FLAG_LAZYTIME) != 0 {
+            write!(&mut out, ",lazytime").map_err(|_| FsError::NoMem)?;
+        }
+        write!(&mut out, " 0 0\n").map_err(|_| FsError::NoMem)?;
     }
     Ok(out)
 }
