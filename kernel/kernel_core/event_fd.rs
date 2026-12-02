@@ -1066,7 +1066,7 @@ impl SignalFdInstance {
                     more_matching = (proc.pending_bits_with_ptrace() & mask) != 0;
                 } else if !nonblock {
                     let actions = proc.sigactions.lock();
-                    let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
+                    let ptrace_bit = proc.ptrace_pending_bits();
                     other_deliverable = crate::signal::select_for_delivery(
                         (proc.wait_pending_bits() | ptrace_bit)
                             & !mask

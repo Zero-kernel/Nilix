@@ -4606,6 +4606,10 @@ pub struct Process {
     pub ptrace_injected_sig: Option<crate::signal::Signal>,
     /// Preserved (or `PTRACE_SETSIGINFO`-edited) `SigInfo` paired with `ptrace_injected_sig`.
     pub ptrace_injected_siginfo: Option<crate::signal::SigInfo>,
+    /// Overflow preservation slot for a deferred blocked signal when `rt_sigqueue`
+    /// is at capacity and `ptrace_injected_sig` must temporarily hold an unblocked
+    /// signal restored on `NotCommitted` or implicit tracer-exit detach.
+    pub ptrace_deferred_sig: Option<(crate::signal::Signal, crate::signal::SigInfo)>,
     /// Set when `PTRACE_INTERRUPT` unwinds an interruptible wait under
     /// `PTRACE_SYSCALL` so the syscall-exit stop runs first and transparently
     /// restarts the syscall on resume unless the tracer modifies `RAX`/`RIP`.
@@ -5715,6 +5719,7 @@ impl Process {
                 exit_uid: _,
                 ptrace_injected_sig: _,
                 ptrace_injected_siginfo: _,
+                ptrace_deferred_sig: _,
                 ptrace_interrupt_restart: _,
                 term_sig: _,
                 ptrace_attached_count: _,
@@ -5881,6 +5886,7 @@ impl Process {
         addr_of_mut!((*dst).exit_uid).write(0);
         addr_of_mut!((*dst).ptrace_injected_sig).write(None);
         addr_of_mut!((*dst).ptrace_injected_siginfo).write(None);
+        addr_of_mut!((*dst).ptrace_deferred_sig).write(None);
         addr_of_mut!((*dst).ptrace_interrupt_restart).write(false);
         addr_of_mut!((*dst).term_sig).write(0);
         addr_of_mut!((*dst).ptrace_attached_count).write(0);
@@ -7200,7 +7206,8 @@ impl Process {
             self.group_claimed &= !signal.bit();
         }
         // If a blocked debugger-injected signal was retained in `ptrace_injected_sig`
-        // because `rt_sigqueue` was previously full, opportunistically migrate it now.
+        // or `ptrace_deferred_sig` because `rt_sigqueue` was previously full,
+        // opportunistically migrate it now.
         if let Some(retained_sig) = self.ptrace_injected_sig {
             if (self.blocked & !crate::signal::uncatchable_mask()) & retained_sig.bit() != 0 {
                 let retained_si = self
@@ -7212,16 +7219,74 @@ impl Process {
                 }
             }
         }
+        self.drain_ptrace_deferred_signal();
         info
+    }
+
+    /// Pending signal bitmask for signals retained in ptrace overflow slots
+    /// (`ptrace_injected_sig` and `ptrace_deferred_sig`).
+    #[inline]
+    pub(crate) fn ptrace_pending_bits(&self) -> u64 {
+        self.ptrace_injected_sig.map_or(0, |s| s.bit())
+            | self.ptrace_deferred_sig.map_or(0, |(s, _)| s.bit())
+    }
+
+    /// Opportunistically migrate `ptrace_deferred_sig` into `rt_sigqueue` (or
+    /// into `ptrace_injected_sig` once that slot is free) so it remains visible
+    /// to pending-signal queries and normal delivery.
+    pub(crate) fn drain_ptrace_deferred_signal(&mut self) {
+        if let Some((def_sig, def_si)) = self.ptrace_deferred_sig {
+            if self.requeue_ptrace_blocked_signal(def_sig, def_si) {
+                self.ptrace_deferred_sig = None;
+            } else if self.ptrace_injected_sig.is_none() {
+                self.ptrace_deferred_sig = None;
+                self.ptrace_injected_sig = Some(def_sig);
+                self.ptrace_injected_siginfo = Some(def_si);
+            }
+        }
+    }
+
+    /// Clear `ptrace_injected_sig`/`ptrace_injected_siginfo` after consuming or
+    /// migrating it, and immediately promote any `ptrace_deferred_sig`.
+    #[inline]
+    pub(crate) fn consume_ptrace_injected(&mut self) {
+        self.ptrace_injected_sig = None;
+        self.ptrace_injected_siginfo = None;
+        self.drain_ptrace_deferred_signal();
+    }
+
+    /// Stage `(sig, info)` into `ptrace_injected_sig`/`ptrace_injected_siginfo`
+    /// while preserving any previously deferred blocked signal (spilling it
+    /// into `ptrace_deferred_sig` when `rt_sigqueue` is full so neither signal
+    /// nor its payload can be lost).
+    pub(crate) fn stage_ptrace_restored_signal(
+        &mut self,
+        sig: crate::signal::Signal,
+        info: crate::signal::SigInfo,
+    ) {
+        if let Some(prev_sig) = self.ptrace_injected_sig.take() {
+            let prev_si = self
+                .ptrace_injected_siginfo
+                .take()
+                .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
+            if !self.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
+                if let Some((old_sig, old_si)) = self.ptrace_deferred_sig.take() {
+                    let _ = self.requeue_ptrace_blocked_signal(old_sig, old_si);
+                }
+                self.ptrace_deferred_sig = Some((prev_sig, prev_si));
+            }
+        }
+        self.ptrace_injected_sig = Some(sig);
+        self.ptrace_injected_siginfo = Some(info);
     }
 
     /// N2.6a: atomically dequeue one pending signal matching `mask` (regardless
     /// of whether it is currently blocked) for `rt_sigtimedwait(2)`.
     /// Pending signal bitmask including any blocked/deferred signal retained in
-    /// `ptrace_injected_sig` when `rt_sigqueue` was full.
+    /// `ptrace_injected_sig` or `ptrace_deferred_sig` when `rt_sigqueue` was full.
     #[inline]
     pub(crate) fn pending_bits_with_ptrace(&self) -> u64 {
-        self.pending_bits() | self.ptrace_injected_sig.map_or(0, |s| s.bit())
+        self.pending_bits() | self.ptrace_pending_bits()
     }
 
     pub(crate) fn take_pending_for_sigwait(
@@ -7236,12 +7301,18 @@ impl Process {
                 return Some((sig, info));
             }
             if self.ptrace_injected_sig == Some(sig) {
-                self.ptrace_injected_sig = None;
                 let info = self
                     .ptrace_injected_siginfo
                     .take()
                     .unwrap_or_else(|| crate::signal::SigInfo::default_for(sig));
+                self.consume_ptrace_injected();
                 return Some((sig, info));
+            }
+            if let Some((def_sig, def_si)) = self.ptrace_deferred_sig {
+                if def_sig == sig {
+                    self.ptrace_deferred_sig = None;
+                    return Some((def_sig, def_si));
+                }
             }
         }
         None
@@ -7256,10 +7327,16 @@ impl Process {
         info: crate::signal::SigInfo,
     ) {
         if signal.is_realtime() || !self.rt_sigqueue.has_signal(signal) {
-            if self.rt_sigqueue.push(info).is_err() && self.ptrace_injected_sig.is_none() {
-                self.ptrace_injected_sig = Some(signal);
-                self.ptrace_injected_siginfo = Some(info);
-                return;
+            if self.rt_sigqueue.push(info).is_err() {
+                if self.ptrace_injected_sig.is_none() {
+                    self.ptrace_injected_sig = Some(signal);
+                    self.ptrace_injected_siginfo = Some(info);
+                    return;
+                }
+                if self.ptrace_deferred_sig.is_none() {
+                    self.ptrace_deferred_sig = Some((signal, info));
+                    return;
+                }
             }
         }
         self.pending_signals.set(signal);
@@ -8714,6 +8791,7 @@ fn try_pop_recycled_pcb_for_fork(
                 exit_uid: _,
                 ptrace_injected_sig: _,
                 ptrace_injected_siginfo: _,
+                ptrace_deferred_sig: _,
                 ptrace_interrupt_restart: _,
                 term_sig: _,
                 ptrace_attached_count: _,
@@ -8877,6 +8955,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.exit_uid = 0;
         proc.ptrace_injected_sig = None;
         proc.ptrace_injected_siginfo = None;
+        proc.ptrace_deferred_sig = None;
         proc.ptrace_interrupt_restart = false;
         proc.term_sig = 0;
         proc.ptrace_attached_count = 0;
@@ -12434,7 +12513,8 @@ pub fn syscall_entry_prepare(
     let is_traced = proc.tracer_pid.is_some();
     let no_pending_signals = proc.pending_signals.bits() == 0
         && proc.thread_group.shared_pending() == 0
-        && proc.ptrace_injected_sig.is_none();
+        && proc.ptrace_injected_sig.is_none()
+        && proc.ptrace_deferred_sig.is_none();
     let entry_clean = !multi_member
         && !exec_handoff
         && !proc.exec_in_progress
@@ -17880,6 +17960,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_irq_rip_rflags = None;
                 proc.ptrace_injected_sig = None;
                 proc.ptrace_injected_siginfo = None;
+                proc.ptrace_deferred_sig = None;
                 proc.ptrace_interrupt_restart = false;
                 proc.ptrace_syscall_orig_valid = false;
                 proc.ptrace_in_group_stop = false;
@@ -19187,15 +19268,7 @@ pub(crate) fn restore_signal_stop_on_implicit_detach_locked(
     } else {
         crate::signal::SigInfo::default_for(intercepted_sig)
     };
-    if let Some(prev_sig) = proc.ptrace_injected_sig.take() {
-        let prev_si = proc
-            .ptrace_injected_siginfo
-            .take()
-            .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
-        let _ = proc.requeue_ptrace_blocked_signal(prev_sig, prev_si);
-    }
-    proc.ptrace_injected_sig = Some(intercepted_sig);
-    proc.ptrace_injected_siginfo = Some(restored_si);
+    proc.stage_ptrace_restored_signal(intercepted_sig, restored_si);
 }
 
 /// Detach every live tracee owned by `(tracer_pid, tracer_generation)` on tracer
@@ -19249,6 +19322,7 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 if (opts & PTRACE_O_EXITKILL_BIT) != 0 {
                     proc.ptrace_injected_sig = None;
                     proc.ptrace_injected_siginfo = None;
+                    proc.ptrace_deferred_sig = None;
                     proc.ptrace_interrupt_restart = false;
                     proc.ptrace_disarm_tf = false;
                     if proc.ptrace_restart_deadline.take().is_some() {

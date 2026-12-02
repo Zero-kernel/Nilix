@@ -733,9 +733,11 @@ fn copy_optional_user_cstr<'a>(
 }
 
 /// Check whether the current task holds mount/umount admin authority in the
-/// initial user namespace: either object capability `CapRights::ADMIN` or
-/// effective Linux `CAP_SYS_ADMIN` (e.g., raised via `capset` after dropping
-/// effective UID).
+/// initial user namespace: object capability `CapRights::ADMIN`, host root
+/// (`euid == 0` mapped into the initial user namespace), or effective Linux
+/// `CAP_SYS_ADMIN` in the initial user namespace. Uses `begin_authorization()`
+/// outside the PCB lock so concurrent sibling credential updates that preserve
+/// `CAP_SYS_ADMIN` cannot cause spurious `EPERM`.
 fn current_has_mount_admin() -> bool {
     if current_has_cap_rights(cap::CapRights::ADMIN) {
         return true;
@@ -746,16 +748,16 @@ fn current_has_mount_admin() -> bool {
     let Some(proc_arc) = get_process(pid) else {
         return false;
     };
-    let (is_root_user_ns, creds_arc) = {
+    let (user_ns, creds_arc) = {
         let proc = proc_arc.lock();
-        (proc.user_ns.is_root(), proc.shared_credentials())
+        (Arc::clone(&proc.user_ns), proc.shared_credentials())
     };
-    if !is_root_user_ns {
-        return false;
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    if user_ns.map_uid_from_ns(creds.euid) == Some(0) {
+        return true;
     }
-    creds_arc
-        .try_read()
-        .is_some_and(|c| c.has_cap(crate::process::CAP_SYS_ADMIN))
+    user_ns.is_root() && creds.has_cap(crate::process::CAP_SYS_ADMIN)
 }
 
 /// Linux `mount(2)` (syscall 165): mount a filesystem, bind-mount, remount, move,
@@ -771,8 +773,7 @@ pub(super) fn sys_mount(
         return Err(SyscallError::EFAULT);
     }
     let has_obj_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-    let is_root = crate::current_is_host_root();
-    if !is_root && !has_obj_cap_admin && !current_has_mount_admin() {
+    if !has_obj_cap_admin && !current_has_mount_admin() {
         return Err(SyscallError::EPERM);
     }
 
@@ -842,8 +843,7 @@ pub(super) fn sys_umount2(target_ptr: *const u8, flags: u32) -> SyscallResult {
         return Err(SyscallError::EFAULT);
     }
     let has_obj_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-    let is_root = crate::current_is_host_root();
-    if !is_root && !has_obj_cap_admin && !current_has_mount_admin() {
+    if !has_obj_cap_admin && !current_has_mount_admin() {
         return Err(SyscallError::EPERM);
     }
     let cb = get_vfs_extended_callbacks()?;

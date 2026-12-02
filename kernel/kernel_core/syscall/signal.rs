@@ -792,7 +792,7 @@ pub(super) fn sys_rt_sigpending(
     };
     let pending = {
         let p = proc_arc.lock();
-        p.pending_bits() | p.ptrace_injected_sig.map_or(0, |s| s.bit())
+        p.pending_bits() | p.ptrace_pending_bits()
     };
     copy_to_user(set, &pending.to_ne_bytes())?;
     Ok(0)
@@ -955,7 +955,7 @@ pub(super) fn sys_rt_sigtimedwait(
                 (Some(pair), false)
             } else {
                 let actions = proc.sigactions.lock();
-                let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
+                let ptrace_bit = proc.ptrace_pending_bits();
                 let other_deliverable = crate::signal::select_for_delivery(
                     (proc.wait_pending_bits() | ptrace_bit)
                         & !these
@@ -1334,8 +1334,7 @@ pub(super) fn apply_default_at_safepoint(
             let disp = resolve_disposition(&proc.sigactions.lock(), sig);
             match disp {
                 crate::signal::Disposition::Default(act) => {
-                    proc.ptrace_injected_sig = None;
-                    proc.ptrace_injected_siginfo = None;
+                    proc.consume_ptrace_injected();
                     act
                 }
                 _ => return,
@@ -1704,9 +1703,12 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
     // skip `discard_inert_pending`, `proc.sigactions.lock()`, and the 2 KiB
     // `[SigAction; 64]` stack copy, and restore any ppoll/pselect6 temporary
     // sigmask right under this same held PCB lock.
-    if proc.pending_bits() == 0 && proc.ptrace_injected_sig.is_none() {
+    if proc.pending_bits() == 0 && proc.ptrace_pending_bits() == 0 {
         restore_poll_blocked_locked(&mut proc);
         return SignalTailStep::Done;
+    }
+    if proc.ptrace_injected_sig.is_none() {
+        proc.drain_ptrace_deferred_signal();
     }
     // Wave 4: Check any tracer-approved/injected signal FIRST — independently
     // of `tracer_pid` (so `PTRACE_DETACH(sig)` preserves its siginfo too) and
@@ -1803,8 +1805,7 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
         ) => {
             // Ignored or inert default (after any ptrace signal-delivery stop).
             if from_ptrace_inject {
-                proc.ptrace_injected_sig = None;
-                proc.ptrace_injected_siginfo = None;
+                proc.consume_ptrace_injected();
             } else {
                 proc.consume_own_pending(sig);
             }
@@ -2120,8 +2121,7 @@ pub(super) fn finish_signal_tail_step(
         let mut proc = proc_arc.lock();
         if from_ptrace_inject {
             if proc.ptrace_injected_sig == Some(sig) {
-                proc.ptrace_injected_sig = None;
-                proc.ptrace_injected_siginfo = None;
+                proc.consume_ptrace_injected();
             }
         } else {
             proc.consume_own_pending(sig);
@@ -2649,8 +2649,7 @@ fn try_deliver_signal_on_irq_return_inner(
         // Forced synchronous trap signal (e.g. untraced Ring-3 #BP) is not
         // queued in `pending_signals`.
     } else if from_ptrace_inject {
-        proc.ptrace_injected_sig = None;
-        proc.ptrace_injected_siginfo = None;
+        proc.consume_ptrace_injected();
     } else {
         proc.consume_own_pending(sig);
     }
@@ -2828,8 +2827,7 @@ fn deliver_exception_signal_on_return_inner(
                     .unwrap_or_else(|| crate::signal::SigInfo::default_for(approved));
                 if (proc_guard.blocked & !crate::signal::uncatchable_mask()) & approved.bit() != 0 {
                     if proc_guard.requeue_ptrace_blocked_signal(approved, si) {
-                        proc_guard.ptrace_injected_sig = None;
-                        proc_guard.ptrace_injected_siginfo = None;
+                        proc_guard.consume_ptrace_injected();
                     }
                     return ExceptionSignalOutcome::NotDeliverable;
                 }
@@ -2841,8 +2839,7 @@ fn deliver_exception_signal_on_return_inner(
                         return ExceptionSignalOutcome::NotDeliverable;
                     }
                     crate::signal::Disposition::Default(crate::signal::SignalAction::Terminate) => {
-                        proc_guard.ptrace_injected_sig = None;
-                        proc_guard.ptrace_injected_siginfo = None;
+                        proc_guard.consume_ptrace_injected();
                         proc_guard.group_fatal = true;
                         proc_guard.term_sig = approved.as_u8();
                         return ExceptionSignalOutcome::Fatal(crate::signal::signal_exit_code(
@@ -2850,8 +2847,7 @@ fn deliver_exception_signal_on_return_inner(
                         ));
                     }
                     crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
-                        proc_guard.ptrace_injected_sig = None;
-                        proc_guard.ptrace_injected_siginfo = None;
+                        proc_guard.consume_ptrace_injected();
                         if crate::process::try_mark_job_control_stopped_locked(&mut proc_guard) {
                             proc_guard.thread_group.record_stop_event(approved.as_u8());
                             crate::process::queue_seized_group_stop_locked(
@@ -2871,8 +2867,7 @@ fn deliver_exception_signal_on_return_inner(
                     | crate::signal::Disposition::Default(
                         crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
                     ) => {
-                        proc_guard.ptrace_injected_sig = None;
-                        proc_guard.ptrace_injected_siginfo = None;
+                        proc_guard.consume_ptrace_injected();
                         return ExceptionSignalOutcome::NotDeliverable;
                     }
                 }
@@ -3047,8 +3042,7 @@ fn deliver_exception_signal_on_return_inner(
                 None
             } else {
                 if from_ptrace_inject {
-                    proc.ptrace_injected_sig = None;
-                    proc.ptrace_injected_siginfo = None;
+                    proc.consume_ptrace_injected();
                 }
                 proc.saved_blocked = old_blocked;
                 let mut newmask = old_blocked | sa.mask;

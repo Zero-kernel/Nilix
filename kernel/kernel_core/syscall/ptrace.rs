@@ -1177,15 +1177,7 @@ pub(crate) fn deliver_ptrace_signal_stop(
                         .load(core::sync::atomic::Ordering::Acquire);
                     return PtraceSignalDecision::Fatal(if code != 0 { code } else { 128 + 9 });
                 }
-                if let Some(prev_sig) = proc.ptrace_injected_sig.take() {
-                    let prev_si = proc
-                        .ptrace_injected_siginfo
-                        .take()
-                        .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
-                    let _ = proc.requeue_ptrace_blocked_signal(prev_sig, prev_si);
-                }
-                proc.ptrace_injected_sig = Some(sig);
-                proc.ptrace_injected_siginfo = Some(siginfo);
+                proc.stage_ptrace_restored_signal(sig, siginfo);
             }
             PtraceSignalDecision::Deliver(sig)
         }
@@ -1575,16 +1567,14 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
                 .ptrace_injected_siginfo
                 .unwrap_or_else(|| crate::signal::SigInfo::default_for(deliver_sig));
             if proc.requeue_ptrace_blocked_signal(deliver_sig, si) {
-                proc.ptrace_injected_sig = None;
-                proc.ptrace_injected_siginfo = None;
+                proc.consume_ptrace_injected();
             }
             return WaitPtraceAction::ContinueWait;
         }
         let actions = *proc.sigactions.lock();
         match crate::signal::resolve_disposition(&actions, deliver_sig) {
             crate::signal::Disposition::Default(crate::signal::SignalAction::Terminate) => {
-                proc.ptrace_injected_sig = None;
-                proc.ptrace_injected_siginfo = None;
+                proc.consume_ptrace_injected();
                 proc.group_fatal = true;
                 proc.term_sig = deliver_sig.as_u8();
                 let fp = crate::process::request_process_exit_locked(
@@ -1595,8 +1585,7 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
                 (PostWait::AbortToSyscallExit, fp)
             }
             crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
-                proc.ptrace_injected_sig = None;
-                proc.ptrace_injected_siginfo = None;
+                proc.consume_ptrace_injected();
                 if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
                     proc.thread_group.record_stop_event(deliver_sig.as_u8());
                     crate::process::queue_seized_group_stop_locked(&mut proc, deliver_sig.as_u8());
@@ -1610,8 +1599,7 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
             | crate::signal::Disposition::Default(
                 crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
             ) => {
-                proc.ptrace_injected_sig = None;
-                proc.ptrace_injected_siginfo = None;
+                proc.consume_ptrace_injected();
                 (PostWait::ContinueWait, crate::process::FatalExitPost::None)
             }
             crate::signal::Disposition::Handler { .. } if !proc.in_signal_handler => (
@@ -2264,8 +2252,7 @@ fn park_ring3_interrupt_stop(
             proc.ptrace_irq_rip_rflags = None;
             if let Some((sig, si)) = dequeued_sig {
                 if !proc.requeue_ptrace_blocked_signal(sig, si) {
-                    proc.ptrace_injected_sig = Some(sig);
-                    proc.ptrace_injected_siginfo = Some(si);
+                    proc.stage_ptrace_restored_signal(sig, si);
                 }
             }
             IrqStep::NotHandled
@@ -2381,16 +2368,14 @@ fn finish_ring3_injected_signal(
                     .ptrace_injected_siginfo
                     .unwrap_or_else(|| crate::signal::SigInfo::default_for(deliver_sig));
                 if proc.requeue_ptrace_blocked_signal(deliver_sig, si) {
-                    proc.ptrace_injected_sig = None;
-                    proc.ptrace_injected_siginfo = None;
+                    proc.consume_ptrace_injected();
                 }
                 PostAction::None
             } else {
                 let actions = *proc.sigactions.lock();
                 match crate::signal::resolve_disposition(&actions, deliver_sig) {
                     crate::signal::Disposition::Default(crate::signal::SignalAction::Terminate) => {
-                        proc.ptrace_injected_sig = None;
-                        proc.ptrace_injected_siginfo = None;
+                        proc.consume_ptrace_injected();
                         proc.group_fatal = true;
                         proc.term_sig = deliver_sig.as_u8();
                         proc.saved_frame_ptr = prev_frame_ptr;
@@ -2399,8 +2384,7 @@ fn finish_ring3_injected_signal(
                         PostAction::Fatal(crate::signal::signal_exit_code(deliver_sig))
                     }
                     crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
-                        proc.ptrace_injected_sig = None;
-                        proc.ptrace_injected_siginfo = None;
+                        proc.consume_ptrace_injected();
                         if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
                             proc.thread_group.record_stop_event(deliver_sig.as_u8());
                             crate::process::queue_seized_group_stop_locked(
@@ -2414,8 +2398,7 @@ fn finish_ring3_injected_signal(
                     | crate::signal::Disposition::Default(
                         crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
                     ) => {
-                        proc.ptrace_injected_sig = None;
-                        proc.ptrace_injected_siginfo = None;
+                        proc.consume_ptrace_injected();
                         PostAction::None
                     }
                     crate::signal::Disposition::Handler { .. } => {
@@ -3414,6 +3397,10 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         };
                         let new_is_blocked =
                             (t.blocked & !crate::signal::uncatchable_mask()) & sig.bit() != 0;
+                        t.drain_ptrace_deferred_signal();
+                        if t.ptrace_deferred_sig.is_some() {
+                            return Err(SyscallError::EAGAIN);
+                        }
                         if new_is_blocked {
                             if !t.requeue_ptrace_blocked_signal(sig, injected_si) {
                                 if let Some(prev_sig) = t.ptrace_injected_sig {
@@ -3440,17 +3427,19 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                             t.ptrace_injected_siginfo = Some(injected_si);
                         }
                     }
-                } else if let Some(prev_sig) = t.ptrace_injected_sig {
-                    // Resuming an unrelated stop with `data == 0`: keep any
-                    // previously approved deferred signal intact; if blocked,
-                    // opportunistically migrate it into `pending_signals`/`rt_sigqueue`.
-                    if (t.blocked & !crate::signal::uncatchable_mask()) & prev_sig.bit() != 0 {
-                        let prev_si = t
-                            .ptrace_injected_siginfo
-                            .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
-                        if t.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
-                            t.ptrace_injected_sig = None;
-                            t.ptrace_injected_siginfo = None;
+                } else {
+                    t.drain_ptrace_deferred_signal();
+                    if let Some(prev_sig) = t.ptrace_injected_sig {
+                        // Resuming an unrelated stop with `data == 0`: keep any
+                        // previously approved deferred signal intact; if blocked,
+                        // opportunistically migrate it into `pending_signals`/`rt_sigqueue`.
+                        if (t.blocked & !crate::signal::uncatchable_mask()) & prev_sig.bit() != 0 {
+                            let prev_si = t
+                                .ptrace_injected_siginfo
+                                .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
+                            if t.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
+                                t.consume_ptrace_injected();
+                            }
                         }
                     }
                 }
@@ -3472,6 +3461,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     // SIGKILL is process-wide (group-fatal).
                     t.ptrace_injected_sig = None;
                     t.ptrace_injected_siginfo = None;
+                    t.ptrace_deferred_sig = None;
                     t.group_fatal = true;
                     t.term_sig = Signal::SIGKILL.as_u8();
                     fatal = crate::process::request_process_exit_locked(
@@ -3570,6 +3560,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_siginfo_uid_pending = false;
                 t.ptrace_injected_sig = None;
                 t.ptrace_injected_siginfo = None;
+                t.ptrace_deferred_sig = None;
                 t.group_fatal = true;
                 t.term_sig = Signal::SIGKILL.as_u8();
                 let fatal = crate::process::request_process_exit_locked(
@@ -3999,5 +3990,45 @@ mod wave4_ptrace_tests {
             ptrace_traceme_permits(true, false, false, u64::MAX, 0),
             (false, false)
         );
+
+        // Deferred blocked RT signal in `ptrace_injected_sig` MUST survive when
+        // `rt_sigqueue` is full and an unblocked signal is restored on `NotCommitted`
+        // or implicit tracer exit, then automatically promote back on consume.
+        let rt_fill = Signal::from_raw(35).expect("SIGRTMIN+3");
+        let rt_deferred = Signal::from_raw(36).expect("SIGRTMIN+4");
+        for i in 0..crate::signal::MAX_QUEUED_RT_SIGNALS {
+            let fill_si = crate::signal::SigInfo {
+                signo: rt_fill.as_i32(),
+                errno: 0,
+                code: -1,
+                pid: 10,
+                uid: 0,
+                value: i as u64,
+                addr: 0,
+            };
+            assert!(proc.rt_sigqueue.push(fill_si).is_ok());
+        }
+        let deferred_si = crate::signal::SigInfo {
+            signo: rt_deferred.as_i32(),
+            errno: 0,
+            code: -1,
+            pid: 99,
+            uid: 1000,
+            value: 0x0bad_c0de_cafe_beef,
+            addr: 0,
+        };
+        proc.blocked |= rt_deferred.bit();
+        proc.ptrace_injected_sig = Some(rt_deferred);
+        proc.ptrace_injected_siginfo = Some(deferred_si);
+        proc.stage_ptrace_restored_signal(Signal::SIGTERM, term_si);
+        assert_eq!(proc.ptrace_injected_sig, Some(Signal::SIGTERM));
+        assert_eq!(proc.ptrace_injected_siginfo, Some(term_si));
+        assert_eq!(proc.ptrace_deferred_sig, Some((rt_deferred, deferred_si)));
+        assert_ne!(proc.pending_bits_with_ptrace() & rt_deferred.bit(), 0);
+        // Once SIGTERM is consumed, the deferred RT signal promotes back cleanly.
+        proc.consume_ptrace_injected();
+        assert_eq!(proc.ptrace_deferred_sig, None);
+        assert_eq!(proc.ptrace_injected_sig, Some(rt_deferred));
+        assert_eq!(proc.ptrace_injected_siginfo, Some(deferred_si));
     }
 }

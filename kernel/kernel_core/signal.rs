@@ -1400,7 +1400,7 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
     };
     let proc = arc.lock();
     let actions = proc.sigactions.lock();
-    let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
+    let ptrace_bit = proc.ptrace_pending_bits();
     if signal_is_deliverable(
         proc.wait_pending_bits() | ptrace_bit,
         proc.blocked,
@@ -1450,7 +1450,7 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
 /// See [`has_deliverable_signal`] for the self-locking variant when no guard is held.
 pub fn has_deliverable_signal_locked(proc: &crate::process::Process) -> bool {
     let actions = proc.sigactions.lock();
-    let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
+    let ptrace_bit = proc.ptrace_pending_bits();
     if signal_is_deliverable(
         proc.pending_bits() | ptrace_bit,
         proc.blocked,
@@ -1492,7 +1492,7 @@ pub fn should_abort_pending_block(proc: &crate::process::Process) -> bool {
         return true;
     }
     let actions = proc.sigactions.lock();
-    let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
+    let ptrace_bit = proc.ptrace_pending_bits();
     if signal_is_deliverable(
         proc.wait_pending_bits() | ptrace_bit,
         proc.blocked,
