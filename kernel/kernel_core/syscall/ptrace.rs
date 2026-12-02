@@ -3214,8 +3214,11 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_eventmsg = 0;
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_syscall_stop = false;
-                t.ptrace_single_step = false;
-                t.ptrace_forced_tf = false;
+                // Disarm any kernel-introduced `RFLAGS.TF` in the saved frame
+                // before leaving the stop (e.g. when a pending `PTRACE_INTERRUPT`
+                // re-stopped the tracee right after `PTRACE_SINGLESTEP`), while
+                // preserving pre-existing user/`PTRACE_SETREGS` `TF`.
+                let _ = set_tracee_single_step(&mut t, false);
                 t.ptrace_in_group_stop = false;
                 t.ptrace_in_signal_stop = false;
                 t.ptrace_stopped = false;

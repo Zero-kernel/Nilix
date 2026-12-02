@@ -3680,7 +3680,9 @@ fn generate_status(
         let (state_char, state_name) = match process.state {
             ProcessState::Zombie => ('Z', "zombie"),
             ProcessState::Terminated => ('X', "dead"),
+            ProcessState::Stopped if process.ptrace_stopped => ('t', "tracing stop"),
             ProcessState::Stopped => ('T', "stopped"),
+            _ if process.ptrace_stopped => ('t', "tracing stop"),
             _ if process.stopped => ('T', "stopped"),
             ProcessState::Ready | ProcessState::Running => ('R', "running"),
             ProcessState::Provisioning | ProcessState::Blocked | ProcessState::Sleeping => {
@@ -3749,7 +3751,9 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
         let state_char = match process.state {
             ProcessState::Zombie => 'Z',
             ProcessState::Terminated => 'X',
+            ProcessState::Stopped if process.ptrace_stopped => 't',
             ProcessState::Stopped => 'T',
+            _ if process.ptrace_stopped => 't',
             _ if process.stopped => 'T',
             ProcessState::Ready | ProcessState::Running => 'R',
             ProcessState::Provisioning | ProcessState::Blocked | ProcessState::Sleeping => 'S',
@@ -4538,6 +4542,43 @@ mod thread_listing_tests {
         let thread_status = read_all(&fs.lookup(&thread_dir, "status").expect("status"));
         assert!(thread_status.contains("Threads:\t2\n"), "{thread_status}");
         leader.lock().state = ProcessState::Ready;
+
+        // Tracing stops (`ptrace_stopped`) report lowercase `t (tracing stop)` / `t`,
+        // while ordinary job-control stops retain uppercase `T (stopped)` / `T`.
+        {
+            let mut p = thread.lock();
+            p.state = ProcessState::Stopped;
+            p.stopped = false;
+            p.ptrace_stopped = true;
+        }
+        let traced_status = read_all(&fs.lookup(&thread_dir, "status").expect("status"));
+        let traced_stat = read_all(&fs.lookup(&thread_dir, "stat").expect("stat"));
+        assert!(
+            traced_status.contains("State:\tt (tracing stop)\n"),
+            "ptrace stop must report lowercase t: {traced_status}"
+        );
+        let traced_fields: Vec<&str> = traced_stat.trim_end().split(' ').collect();
+        assert_eq!(traced_fields[2], "t", "stat field 3 for tracing stop");
+
+        {
+            let mut p = thread.lock();
+            p.state = ProcessState::Stopped;
+            p.stopped = true;
+            p.ptrace_stopped = false;
+        }
+        let job_status = read_all(&fs.lookup(&thread_dir, "status").expect("status"));
+        let job_stat = read_all(&fs.lookup(&thread_dir, "stat").expect("stat"));
+        assert!(
+            job_status.contains("State:\tT (stopped)\n"),
+            "job-control stop must retain uppercase T: {job_status}"
+        );
+        let job_fields: Vec<&str> = job_stat.trim_end().split(' ').collect();
+        assert_eq!(job_fields[2], "T", "stat field 3 for job-control stop");
+        {
+            let mut p = thread.lock();
+            p.state = ProcessState::Ready;
+            p.stopped = false;
+        }
 
         process::set_current_pid(None);
         drop((self_link, thread_self, up, tid_dir, via_thread, task_dir));
