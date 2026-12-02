@@ -1384,6 +1384,9 @@ pub(super) fn apply_default_at_safepoint(
         match action {
             SignalAction::Terminate => {
                 // Self-termination immediately follows after releasing all PCB owners.
+                if proc.tracer_pid.is_some() && proc.term_sig == 0 {
+                    proc.term_sig = sig.as_u8();
+                }
                 let _ = crate::process::request_process_exit_locked(
                     &mut proc,
                     signal_exit_code(sig),
@@ -2802,6 +2805,8 @@ fn deliver_exception_signal_on_return_inner(
                 let is_blocked =
                     (proc_guard.blocked & !crate::signal::uncatchable_mask()) & trap_sig.bit() != 0;
                 if is_blocked || !actions[idx].is_handler() || proc_guard.in_signal_handler {
+                    proc_guard.group_fatal = true;
+                    proc_guard.term_sig = trap_sig.as_u8();
                     return ExceptionSignalOutcome::Fatal(crate::signal::signal_exit_code(
                         trap_sig,
                     ));

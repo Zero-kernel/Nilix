@@ -779,12 +779,28 @@ pub(super) fn sys_mount(
     let mut fstype_buf = [0u8; 64];
     let mut data_buf = [0u8; 512];
 
+    const MS_MGC_MSK: u64 = 0xffff_0000;
+    const MS_MGC_VAL: u64 = 0xc0ed_0000;
+    const MS_BIND: u64 = 4096;
+    const MS_MOVE: u64 = 8192;
+    const MS_PROPAGATION_MASK: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+    let effective_flags = if (mountflags & MS_MGC_MSK) == MS_MGC_VAL {
+        mountflags & !MS_MGC_MSK
+    } else {
+        mountflags
+    };
+    // Linux `mount(2)` ignores `data` for bind mounts (including `MS_REMOUNT | MS_BIND`),
+    // moves (`MS_MOVE`), and propagation changes (`MS_PRIVATE`/`MS_UNBINDABLE`/etc.).
+    // Skip decoding/length validation for those modes so valid callers passing an
+    // unused or >512-byte option string are not spuriously rejected.
+    let mode_ignores_data = (effective_flags & (MS_BIND | MS_MOVE | MS_PROPAGATION_MASK)) != 0;
+
     let fstype = if fstype_ptr.is_null() {
         None
     } else {
         copy_optional_user_cstr(fstype_ptr, &mut fstype_buf)?
     };
-    let data = if data_ptr.is_null() {
+    let data = if data_ptr.is_null() || mode_ignores_data {
         None
     } else {
         // Copy mount options faithfully; never silently discard options exceeding

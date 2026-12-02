@@ -2231,6 +2231,9 @@ fn send_signal_inner_with_arc(
                     // GAP-5 slice 4 G2: a fatal default action is process-wide;
                     // this task's teardown ends the rest of its group.
                     proc.group_fatal = true;
+                    if proc.tracer_pid.is_some() && proc.term_sig == 0 {
+                        proc.term_sig = signal.as_u8();
+                    }
                 }
                 SignalAction::Stop => {
                     // R98-1 FIX: Job-control stop is orthogonal to scheduler state.
