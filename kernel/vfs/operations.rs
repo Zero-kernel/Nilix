@@ -1209,11 +1209,11 @@ impl Vfs {
         let mut shared_fs_state: Option<Arc<crate::path::FsWriteState>> = None;
         let fs: Arc<dyn FileSystem> = match fs_name {
             "tmpfs" | "ramfs" => {
-                // Linux `shmem_fill_super` defaults tmpfs root to mode 01777 and
-                // the mounter's filesystem UID/GID unless explicitly overridden.
+                // Linux `shmem_fill_super` / `ramfs_fill_super` default the root
+                // inode owner to the mounter's filesystem UID/GID unless overridden.
                 let mut root_mode: u32 = if fs_name == "tmpfs" { 0o1777 } else { 0o755 };
-                let mut root_uid: u32 = if fs_name == "tmpfs" { context.uid } else { 0 };
-                let mut root_gid: u32 = if fs_name == "tmpfs" { context.gid } else { 0 };
+                let mut root_uid: u32 = context.uid;
+                let mut root_gid: u32 = context.gid;
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         if let Some(val) = tok.strip_prefix("mode=") {

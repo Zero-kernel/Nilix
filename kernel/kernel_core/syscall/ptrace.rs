@@ -1867,8 +1867,10 @@ fn park_ring3_interrupt_stop(
                 if !proc.ptrace_single_step && (*rflags & RFLAGS_TF) == 0 {
                     return PtraceTrapOutcome::NotHandled;
                 }
-                proc.ptrace_single_step = false;
-                *rflags &= !RFLAGS_TF;
+                if proc.ptrace_single_step {
+                    proc.ptrace_single_step = false;
+                    *rflags &= !RFLAGS_TF;
+                }
                 (
                     Signal::SIGTRAP.as_u8(),
                     0u8,
