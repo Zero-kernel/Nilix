@@ -1390,6 +1390,13 @@ impl Vfs {
             if Some(target_mount_id) == view.root {
                 return Err(SyscallError::EBUSY);
             }
+            if !view
+                .mounts
+                .get(&target_mount_id)
+                .is_some_and(|m| Arc::ptr_eq(m, &target.mount))
+            {
+                return Err(SyscallError::EINVAL);
+            }
             // Release local `ResolvedPath` Arc<Mount> clones before checking live
             // user refcount (`Arc::strong_count == 1` under `topology::write()`,
             // with per-CPU `OPEN_PATH_CACHE` already cleared by `topology::write()`).

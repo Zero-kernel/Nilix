@@ -3283,101 +3283,142 @@ where
                 }
             }
         }
-        let (child_list, parent_namespace, events_before_snapshot, parent_generation) = {
+        let (
+            child_list,
+            parent_namespace,
+            events_before_snapshot,
+            parent_generation,
+            has_ptrace_attachments,
+            has_ptrace_reports,
+        ) = {
             let mut proc = parent.lock();
             let parent_gen = proc.generation;
             let events_before = proc.thread_group.child_events();
-            if proc.children.is_empty() && crate::process::active_ptrace_count() == 0 {
+            let attached = proc.ptrace_attached_count > 0;
+            let has_reports = !proc.ptrace_exit_reports.is_empty();
+            if proc.children.is_empty() {
                 if !proc.children_incomplete {
-                    // ST-K3 FIX (W-1 Blocked-leak class): on iteration >= 2 a
-                    // PREVIOUS iteration published Blocked and
-                    // `force_reschedule` can return WITHOUT switching
-                    // (`reschedule_now` bails on drain/finish_pending_prev
-                    // try_lock contention or !preemptible), so this bail-out
-                    // can run with Blocked still live. Restoring is idempotent
-                    // and unconditionally safe on iteration 1.
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.waiting_child = None;
-                    return Err(SyscallError::ECHILD);
-                }
-                // R158-4 Phase 2: children_incomplete is set — do PROCESS_TABLE fallback scan.
-                let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
-                    .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
-                drop(proc);
-                let mut found = Vec::new();
-                // R180-14 FIX: track whether a matching child was seen but skipped
-                // because try_reserve failed. Clearing children_incomplete on an
-                // empty `found` when that happens permanently loses the recovery
-                // path (ECHILD despite live orphans → unreapable zombies / PID pin).
-                let mut reserve_failed = false;
-                // RF180-9 FIX: keep the table locked from the orphan scan through
-                // any `children_incomplete` clear. Reparenting publishes children
-                // under this same lock, so dropping it after the empty proof let a
-                // child arrive before the flag clear and permanently lose the
-                // fallback-scan marker. No PCB is held on entry; the clear below
-                // follows the canonical PROCESS_TABLE -> parent PCB order.
-                let table = crate::process::PROCESS_TABLE.lock();
-                for (idx, slot) in table.iter().enumerate() {
-                    if let Some(proc_arc) = slot {
-                        let p = proc_arc.lock();
-                        if p.ppid == pid && idx != pid {
-                            if found.try_reserve(1).is_ok() {
-                                found.push(idx);
-                            } else {
-                                reserve_failed = true;
-                                // Keep scanning so we know whether any match
-                                // exists even if we cannot snapshot it.
+                    if !attached && !has_reports {
+                        // ST-K3 FIX (W-1 Blocked-leak class): on iteration >= 2 a
+                        // PREVIOUS iteration published Blocked and
+                        // `force_reschedule` can return WITHOUT switching
+                        // (`reschedule_now` bails on drain/finish_pending_prev
+                        // try_lock contention or !preemptible), so this bail-out
+                        // can run with Blocked still live. Restoring is idempotent
+                        // and unconditionally safe on iteration 1.
+                        proc.enter_ready_at(crate::get_ticks());
+                        proc.waiting_child = None;
+                        return Err(SyscallError::ECHILD);
+                    }
+                    let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+                        .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
+                    (
+                        WaitChildList::Many(Vec::new()),
+                        parent_ns,
+                        events_before,
+                        parent_gen,
+                        attached,
+                        has_reports,
+                    )
+                } else {
+                    // R158-4 Phase 2: children_incomplete is set — run PROCESS_TABLE
+                    // fallback orphan scan independently of ptrace activity so
+                    // adopted orphans are never lost when any tracer is active.
+                    let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+                        .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
+                    drop(proc);
+                    let mut found = Vec::new();
+                    // R180-14 FIX: track whether a matching child was seen but skipped
+                    // because try_reserve failed. Clearing children_incomplete on an
+                    // empty `found` when that happens permanently loses the recovery
+                    // path (ECHILD despite live orphans → unreapable zombies / PID pin).
+                    let mut reserve_failed = false;
+                    // RF180-9 FIX: keep the table locked from the orphan scan through
+                    // any `children_incomplete` clear. Reparenting publishes children
+                    // under this same lock, so dropping it after the empty proof let a
+                    // child arrive before the flag clear and permanently lose the
+                    // fallback-scan marker. No PCB is held on entry; the clear below
+                    // follows the canonical PROCESS_TABLE -> parent PCB order.
+                    let table = crate::process::PROCESS_TABLE.lock();
+                    for (idx, slot) in table.iter().enumerate() {
+                        if let Some(proc_arc) = slot {
+                            let p = proc_arc.lock();
+                            if p.ppid == pid && idx != pid {
+                                if found.try_reserve(1).is_ok() {
+                                    found.push(idx);
+                                } else {
+                                    reserve_failed = true;
+                                    // Keep scanning so we know whether any match
+                                    // exists even if we cannot snapshot it.
+                                }
                             }
                         }
                     }
-                }
-                if found.is_empty() {
-                    if reserve_failed {
-                        // Live children may exist; surface ENOMEM and leave the
-                        // incomplete flag set so a later wait rescans.
-                        // ST-K3 FIX (W-1): restore Ready — a prior iteration may
-                        // have left Blocked published (PROCESS_TABLE -> parent
-                        // PCB is the canonical order; the table is held here).
+                    if found.is_empty() {
+                        if reserve_failed {
+                            // Live children may exist; surface ENOMEM and leave the
+                            // incomplete flag set so a later wait rescans.
+                            // ST-K3 FIX (W-1): restore Ready — a prior iteration may
+                            // have left Blocked published (PROCESS_TABLE -> parent
+                            // PCB is the canonical order; the table is held here).
+                            let mut proc = parent.lock();
+                            proc.enter_ready_at(crate::get_ticks());
+                            proc.waiting_child = None;
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        // Complete allocation-free scan proved no orphans. The table
+                        // remains held until this clear commits, closing the lost-clear
+                        // race with concurrent reparenting.
+                        let mut proc = parent.lock();
+                        proc.children_incomplete = false;
+                        let now_attached = proc.ptrace_attached_count > 0;
+                        let now_reports = !proc.ptrace_exit_reports.is_empty();
+                        if !now_attached && !now_reports {
+                            // ST-K3 FIX (W-1): this path MUTATES children_incomplete, so
+                            // leaving Blocked set would strand the task with the rescan
+                            // marker already cleared.
+                            proc.enter_ready_at(crate::get_ticks());
+                            proc.waiting_child = None;
+                            return Err(SyscallError::ECHILD);
+                        }
+                        drop(proc);
+                        drop(table);
+                        (
+                            WaitChildList::Many(Vec::new()),
+                            parent_ns,
+                            events_before,
+                            parent_gen,
+                            now_attached,
+                            now_reports,
+                        )
+                    } else if reserve_failed {
+                        // R180-14 (iteration-2): any reserve failure means the snapshot is
+                        // incomplete. Do NOT publish Blocked on a partial list — that can
+                        // strand the waiter if the only zombies were among the skipped
+                        // matches. Fail closed with ENOMEM; flag stays set for rescan.
+                        // ST-K3 FIX (W-1): same restore — see above.
                         let mut proc = parent.lock();
                         proc.enter_ready_at(crate::get_ticks());
                         proc.waiting_child = None;
                         return Err(SyscallError::ENOMEM);
+                    } else {
+                        drop(table);
+                        (
+                            WaitChildList::Many(found),
+                            parent_ns,
+                            events_before,
+                            parent_gen,
+                            attached,
+                            has_reports,
+                        )
                     }
-                    // Complete allocation-free scan proved no orphans. The table
-                    // remains held until this clear commits, closing the lost-clear
-                    // race with concurrent reparenting.
-                    let mut proc = parent.lock();
-                    proc.children_incomplete = false;
-                    // ST-K3 FIX (W-1): this path MUTATES children_incomplete, so
-                    // leaving Blocked set would strand the task with the rescan
-                    // marker already cleared.
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.waiting_child = None;
-                    return Err(SyscallError::ECHILD);
                 }
-                // R180-14 (iteration-2): any reserve failure means the snapshot is
-                // incomplete. Do NOT publish Blocked on a partial list — that can
-                // strand the waiter if the only zombies were among the skipped
-                // matches. Fail closed with ENOMEM; flag stays set for rescan.
-                if reserve_failed {
-                    // ST-K3 FIX (W-1): same restore — see above.
-                    let mut proc = parent.lock();
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.waiting_child = None;
-                    return Err(SyscallError::ENOMEM);
-                }
-                drop(table);
-                (
-                    WaitChildList::Many(found),
-                    parent_ns,
-                    events_before,
-                    parent_gen,
-                )
             } else {
                 let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
                     .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
                 if let WaitTarget::Pid(want) = target {
-                    if crate::process::active_ptrace_count() == 0
+                    if !attached
+                        && !has_reports
                         && Arc::ptr_eq(&parent_ns, &crate::pid_namespace::ROOT_PID_NAMESPACE)
                         && proc.children.contains(&want)
                     {
@@ -3386,6 +3427,8 @@ where
                             parent_ns,
                             events_before,
                             parent_gen,
+                            false,
+                            false,
                         )
                     } else {
                         let mut snapshot = Vec::new();
@@ -3400,6 +3443,8 @@ where
                             parent_ns,
                             events_before,
                             parent_gen,
+                            attached,
+                            has_reports,
                         )
                     }
                 } else {
@@ -3420,6 +3465,8 @@ where
                         parent_ns,
                         events_before,
                         parent_gen,
+                        attached,
+                        has_reports,
                     )
                 }
             }
@@ -3427,7 +3474,7 @@ where
 
         // Wave 4: Check queued exit reports for non-child tracees whose
         // natural parent already reaped their zombie before this tracer waited.
-        if opts.exited && crate::process::active_ptrace_count() > 0 {
+        if opts.exited && has_ptrace_reports {
             let cached_match = {
                 let mut proc = parent.lock();
                 proc.ptrace_exit_reports.iter_mut().find_map(|rep| {
@@ -3493,21 +3540,26 @@ where
             }
         }
 
-        // Wave 4: When ptrace is active, merge any non-child tracees owned by
-        // this caller into the candidate list.
-        let child_list = if crate::process::active_ptrace_count() > 0 {
-            let extra = match crate::process::collect_ptrace_tracees(
-                pid,
-                parent_generation,
-                child_list.as_slice(),
-            ) {
-                Ok(extra) => extra,
-                Err(()) => {
-                    let mut proc = parent.lock();
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.waiting_child = None;
-                    return Err(SyscallError::ENOMEM);
+        // Wave 4: Only when THIS caller owns ptrace attachments or exit reports,
+        // merge any non-child tracees into the candidate list so unrelated
+        // single-threaded waiters never scan `PROCESS_TABLE`.
+        let child_list = if has_ptrace_attachments || has_ptrace_reports {
+            let extra = if has_ptrace_attachments {
+                match crate::process::collect_ptrace_tracees(
+                    pid,
+                    parent_generation,
+                    child_list.as_slice(),
+                ) {
+                    Ok(extra) => extra,
+                    Err(()) => {
+                        let mut proc = parent.lock();
+                        proc.enter_ready_at(crate::get_ticks());
+                        proc.waiting_child = None;
+                        return Err(SyscallError::ENOMEM);
+                    }
                 }
+            } else {
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
             };
             if extra.is_empty() && child_list.as_slice().is_empty() {
                 let mut proc = parent.lock();
