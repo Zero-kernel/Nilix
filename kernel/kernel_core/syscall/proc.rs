@@ -2365,9 +2365,7 @@ pub(super) fn sys_wait4(
     options: i32,
     entry_proc: Option<ProcessArc>,
 ) -> SyscallResult {
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
-        return Err(SyscallError::EINVAL);
-    }
+    let opts = wait4_validate_options(options)?;
     let target = if pid_sel > 0 {
         WaitTarget::Pid(pid_sel as ProcessId)
     } else if pid_sel == -1 {
@@ -2400,14 +2398,6 @@ pub(super) fn sys_wait4(
         WaitTarget::Pgid(global_pgid)
     };
 
-    let opts = WaitOptions {
-        nohang: options & WNOHANG != 0,
-        nowait: false,
-        exited: true,
-        stopped: options & WUNTRACED != 0,
-        continued: options & WCONTINUED != 0,
-    };
-
     // The wstatus store is the core's `publish` step: it runs at the point the
     // old inline code wrote it — after a child event is chosen, before the
     // child is unlinked/cleaned up — so an EFAULT leaves the event reportable
@@ -2430,6 +2420,23 @@ pub(super) fn sys_wait4(
 pub(super) const WNOHANG: i32 = 0x1;
 pub(super) const WUNTRACED: i32 = 0x2;
 pub(super) const WCONTINUED: i32 = 0x8;
+/// Linux `__WALL` (`0x40000000`): wait on all children regardless of clone type,
+/// including traced threads.
+pub(super) const __WALL: i32 = 0x4000_0000;
+
+/// Validate `wait4(2)` options mask, accepting `WNOHANG | WUNTRACED | WCONTINUED | __WALL`.
+pub(super) fn wait4_validate_options(options: i32) -> Result<WaitOptions, SyscallError> {
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | __WALL) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(WaitOptions {
+        nohang: options & WNOHANG != 0,
+        nowait: false,
+        exited: true,
+        stopped: options & WUNTRACED != 0,
+        continued: options & WCONTINUED != 0,
+    })
+}
 
 /// Which children a wait call will accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6428,6 +6435,24 @@ mod st_k3_waitid_oracle_tests {
         // Unknown bits are rejected, so future flags cannot be silently dropped.
         assert_eq!(
             waitid_validate_args(P_ALL, 0, WEXITED | 1 << 20),
+            Err(SyscallError::EINVAL)
+        );
+        // Linux waitid(2) rejects wait4-only `__WALL`, whereas wait4(2) accepts it.
+        assert_eq!(
+            waitid_validate_args(P_ALL, 0, WEXITED | __WALL),
+            Err(SyscallError::EINVAL)
+        );
+        let wall_opts = wait4_validate_options(__WALL).expect("wait4 accepts __WALL");
+        assert!(
+            wall_opts.exited && !wall_opts.nohang && !wall_opts.stopped && !wall_opts.continued
+        );
+        let combo_opts = wait4_validate_options(__WALL | WNOHANG | WUNTRACED | WCONTINUED)
+            .expect("wait4 accepts __WALL combined with standard flags");
+        assert!(
+            combo_opts.exited && combo_opts.nohang && combo_opts.stopped && combo_opts.continued
+        );
+        assert_eq!(
+            wait4_validate_options(__WALL | (1 << 20)),
             Err(SyscallError::EINVAL)
         );
     }

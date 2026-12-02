@@ -356,6 +356,8 @@ fn peek_tracee_word(
     target_arc: &ProcessArc,
     caller_pid: ProcessId,
     caller_gen: u64,
+    caller_has_ptrace: bool,
+    caller_user_ns: &Arc<crate::user_namespace::UserNamespace>,
     addr: u64,
 ) -> Result<u64, SyscallError> {
     validate_tracee_word_addr(addr)?;
@@ -373,6 +375,11 @@ fn peek_tracee_word(
             return Err(SyscallError::EIO);
         }
         let mm_guard = proc.mm.lock();
+        let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
+            || crate::signal::user_namespace_is_strict_ancestor(caller_user_ns, &mm_guard.user_ns);
+        if !ptrace_mm_access_permits(mm_guard.dumpable, caller_has_ptrace, caller_ns_covers_mm) {
+            return Err(SyscallError::EIO);
+        }
         let mut out = [0u8; 8];
         let mut copied = 0usize;
         while copied < 8 {
@@ -503,6 +510,8 @@ fn poke_tracee_word(
     target_arc: &ProcessArc,
     caller_pid: ProcessId,
     caller_gen: u64,
+    caller_has_ptrace: bool,
+    caller_user_ns: &Arc<crate::user_namespace::UserNamespace>,
     addr: u64,
     val: u64,
 ) -> Result<(), SyscallError> {
@@ -541,6 +550,15 @@ fn poke_tracee_word(
                 break 'step ChunkOutcome::Err(SyscallError::EIO);
             }
             let mut mm_guard = proc.mm.lock();
+            let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
+                || crate::signal::user_namespace_is_strict_ancestor(
+                    caller_user_ns,
+                    &mm_guard.user_ns,
+                );
+            if !ptrace_mm_access_permits(mm_guard.dumpable, caller_has_ptrace, caller_ns_covers_mm)
+            {
+                break 'step ChunkOutcome::Err(SyscallError::EIO);
+            }
             // Honor any sibling thread's active `fork_inner` reservation before
             // mutating page tables so a child can never inherit a present PTE
             // paired with an `UNFAULTED` VMA snapshot.
@@ -1059,6 +1077,44 @@ pub(crate) fn ptrace_dac_permits(
         && caller_rgid == t_sgid;
     let caps_cover = (t_cap_permitted & !caller_cap_permitted) == 0;
     (ids_match && caps_cover, false)
+}
+
+/// Pure Linux `cap_ptrace_traceme` authorization helper for voluntary
+/// `PTRACE_TRACEME` (unit-tested independently).
+///
+/// Unlike `PTRACE_ATTACH`, voluntary tracing does not require matching
+/// real/effective/saved UID/GIDs or a dumpable `mm`: it succeeds when either
+/// the parent holds `CAP_SYS_PTRACE` in a namespace covering the tracee's user
+/// namespace (privileged override), or the parent shares the tracee's user
+/// namespace and its permitted capability set covers the tracee's permitted set.
+#[inline]
+pub(crate) fn ptrace_traceme_permits(
+    parent_has_cap_sys_ptrace: bool,
+    parent_ns_covers_child_ns: bool,
+    same_user_ns: bool,
+    parent_cap_permitted: u64,
+    child_cap_permitted: u64,
+) -> (bool, bool) {
+    if parent_has_cap_sys_ptrace && parent_ns_covers_child_ns {
+        return (true, true);
+    }
+    if same_user_ns && (child_cap_permitted & !parent_cap_permitted) == 0 {
+        return (true, false);
+    }
+    (false, false)
+}
+
+/// Pure Linux `ptrace_access_vm` per-access dumpability helper (unit-tested
+/// independently). Accessing a nondumpable `mm` requires `CAP_SYS_PTRACE` (or
+/// admin cap right) in a user namespace equal to or strictly ancestor of
+/// `mm.user_ns`.
+#[inline]
+pub(crate) fn ptrace_mm_access_permits(
+    mm_dumpable: bool,
+    caller_has_cap_sys_ptrace: bool,
+    caller_ns_covers_mm_ns: bool,
+) -> bool {
+    mm_dumpable || (caller_has_cap_sys_ptrace && caller_ns_covers_mm_ns)
 }
 
 /// Outcome of the syscall-entry ptrace stop hook.
@@ -2469,21 +2525,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
     // 1. PTRACE_TRACEME: mark caller as traced by its natural parent.
     // ------------------------------------------------------------------------
     if request == PTRACE_TRACEME {
-        let (
-            own_ppid,
-            self_tgid,
-            self_ctx,
-            self_user_ns,
-            self_mm_user_ns,
-            self_mm_dumpable,
-            self_uid,
-            self_euid,
-            self_suid,
-            self_gid,
-            self_egid,
-            self_sgid,
-            self_cap_perm,
-        ) = {
+        let (own_ppid, self_tgid, self_ctx, self_user_ns, self_cap_perm) = {
             let p = caller_arc.lock();
             if p.tracer_pid.is_some() {
                 return Err(SyscallError::EPERM);
@@ -2491,33 +2533,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             let creds_arc = p.shared_credentials();
             let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
             let user_ns = Arc::clone(&p.user_ns);
-            let (dumpable, mm_user_ns) = {
-                let mm = p.mm.lock();
-                (mm.dumpable, Arc::clone(&mm.user_ns))
-            };
-            let u = user_ns.map_uid_from_ns(creds.uid);
-            let eu = user_ns.map_uid_from_ns(creds.euid);
-            let su = user_ns.map_uid_from_ns(creds.suid);
-            let g = user_ns.map_gid_from_ns(creds.gid);
-            let eg = user_ns.map_gid_from_ns(creds.egid);
-            let sg = user_ns.map_gid_from_ns(creds.sgid);
             let cap_perm = creds.cap_permitted;
             drop(creds);
-            (
-                p.ppid,
-                p.tgid,
-                lsm_process_ctx_from(&p)?,
-                user_ns,
-                mm_user_ns,
-                dumpable,
-                u,
-                eu,
-                su,
-                g,
-                eg,
-                sg,
-                cap_perm,
-            )
+            (p.ppid, p.tgid, lsm_process_ctx_from(&p)?, user_ns, cap_perm)
         };
         // Non-leader CLONE_THREAD tasks record `ppid == 0` and inherit their
         // real parent from the thread-group leader (matching `sys_getppid`).
@@ -2530,8 +2548,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             return Err(SyscallError::EPERM);
         }
         let parent_arc = get_process(ppid).ok_or(SyscallError::EPERM)?;
-        let (parent_gen, parent_ctx, privileged_attach) = {
-            let mut parent = parent_arc.lock();
+        let (parent_gen, parent_ctx, _privileged_attach) = {
+            let parent = parent_arc.lock();
             if matches!(
                 parent.state,
                 ProcessState::Zombie | ProcessState::Terminated
@@ -2540,39 +2558,14 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             }
             let pcreds_arc = parent.shared_credentials();
             let pcreds = pcreds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-            let same_user_ns = Arc::ptr_eq(&parent.user_ns, &self_user_ns)
-                && Arc::ptr_eq(&parent.user_ns, &self_mm_user_ns);
-            let ns_ok = (Arc::ptr_eq(&parent.user_ns, &self_user_ns)
-                || crate::signal::user_namespace_is_strict_ancestor(
-                    &parent.user_ns,
-                    &self_user_ns,
-                ))
-                && (Arc::ptr_eq(&parent.user_ns, &self_mm_user_ns)
-                    || crate::signal::user_namespace_is_strict_ancestor(
-                        &parent.user_ns,
-                        &self_mm_user_ns,
-                    ));
+            let same_user_ns = Arc::ptr_eq(&parent.user_ns, &self_user_ns);
+            let ns_ok = same_user_ns
+                || crate::signal::user_namespace_is_strict_ancestor(&parent.user_ns, &self_user_ns);
             let ns_has_cap = ns_ok && ((pcreds.cap_effective & CAP_SYS_PTRACE_BIT) != 0);
-            let p_ruid = parent.user_ns.map_uid_from_ns(pcreds.uid);
-            let p_rgid = parent.user_ns.map_gid_from_ns(pcreds.gid);
             let p_cap_perm = pcreds.cap_permitted;
             drop(pcreds);
-            let (dac_ok, privileged) = ptrace_dac_permits(
-                ns_has_cap,
-                ns_ok,
-                same_user_ns,
-                self_mm_dumpable,
-                p_ruid,
-                p_rgid,
-                p_cap_perm,
-                self_uid,
-                self_euid,
-                self_suid,
-                self_gid,
-                self_egid,
-                self_sgid,
-                self_cap_perm,
-            );
+            let (dac_ok, privileged) =
+                ptrace_traceme_permits(ns_has_cap, ns_ok, same_user_ns, p_cap_perm, self_cap_perm);
             if !dac_ok {
                 return Err(SyscallError::EPERM);
             }
@@ -2591,8 +2584,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         // reserve `ptrace_attached_count` while holding the parent's PCB lock so
         // any concurrent parent exit observes `had_ptrace_attachments = true`,
         // and capture the live parent authorization snapshot to re-validate
-        // against the tracee's live credentials and mm dumpability at commit.
-        let (parent_user_ns_final, p_cap_eff_final, p_ruid_final, p_rgid_final, p_cap_perm_final) = {
+        // against the tracee's live credentials and user namespace at commit.
+        let (parent_user_ns_final, p_cap_eff_final, p_cap_perm_final) = {
             let mut parent = parent_arc.lock();
             if parent.generation != parent_gen
                 || parent.teardown_done.load(Ordering::Acquire)
@@ -2606,40 +2599,15 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             let pcreds_arc = parent.shared_credentials();
             let pcreds = pcreds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
             let parent_user_ns = Arc::clone(&parent.user_ns);
-            let same_user_ns = Arc::ptr_eq(&parent_user_ns, &self_user_ns)
-                && Arc::ptr_eq(&parent_user_ns, &self_mm_user_ns);
-            let ns_ok = (Arc::ptr_eq(&parent_user_ns, &self_user_ns)
-                || crate::signal::user_namespace_is_strict_ancestor(
-                    &parent_user_ns,
-                    &self_user_ns,
-                ))
-                && (Arc::ptr_eq(&parent_user_ns, &self_mm_user_ns)
-                    || crate::signal::user_namespace_is_strict_ancestor(
-                        &parent_user_ns,
-                        &self_mm_user_ns,
-                    ));
+            let same_user_ns = Arc::ptr_eq(&parent_user_ns, &self_user_ns);
+            let ns_ok = same_user_ns
+                || crate::signal::user_namespace_is_strict_ancestor(&parent_user_ns, &self_user_ns);
             let p_cap_eff = pcreds.cap_effective;
             let ns_has_cap = ns_ok && ((p_cap_eff & CAP_SYS_PTRACE_BIT) != 0);
-            let p_ruid = parent_user_ns.map_uid_from_ns(pcreds.uid);
-            let p_rgid = parent_user_ns.map_gid_from_ns(pcreds.gid);
             let p_cap_perm = pcreds.cap_permitted;
             drop(pcreds);
-            let (dac_ok2, _priv2) = ptrace_dac_permits(
-                ns_has_cap,
-                ns_ok,
-                same_user_ns,
-                self_mm_dumpable,
-                p_ruid,
-                p_rgid,
-                p_cap_perm,
-                self_uid,
-                self_euid,
-                self_suid,
-                self_gid,
-                self_egid,
-                self_sgid,
-                self_cap_perm,
-            );
+            let (dac_ok2, _priv2) =
+                ptrace_traceme_permits(ns_has_cap, ns_ok, same_user_ns, p_cap_perm, self_cap_perm);
             if !dac_ok2 {
                 return Err(SyscallError::EPERM);
             }
@@ -2648,7 +2616,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             // concurrent sibling TRACEME callers cannot race on capacity.
             crate::process::reserve_ptrace_report_slot_locked(&mut parent)?;
             parent.ptrace_attached_count = parent.ptrace_attached_count.saturating_add(1);
-            (parent_user_ns, p_cap_eff, p_ruid, p_rgid, p_cap_perm)
+            (parent_user_ns, p_cap_eff, p_cap_perm)
         };
 
         let parent_still_matches = if self_tgid != caller_pid {
@@ -2664,47 +2632,27 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             if p.tracer_pid.is_some() || !own_parent_ok {
                 Err(SyscallError::EPERM)
             } else {
-                // Re-read live tracee credentials and mm dumpability under the
-                // tracee commit lock (`Process -> MmState` canonical order) so a
-                // concurrent sibling credential/dumpability change after the LSM
-                // hook cannot bypass DAC authorization.
+                // Re-read live tracee credentials and user namespace under the
+                // tracee commit lock so a concurrent sibling credential change
+                // after the LSM hook cannot bypass `cap_ptrace_traceme`.
                 let live_creds_arc = p.shared_credentials();
                 let live_check = match live_creds_arc.try_read() {
                     None => Err(SyscallError::EAGAIN),
                     Some(screds) => {
                         let live_user_ns = &p.user_ns;
-                        let (live_dumpable, live_mm_user_ns) = {
-                            let mm = p.mm.lock();
-                            (mm.dumpable, Arc::clone(&mm.user_ns))
-                        };
-                        let live_same_ns = Arc::ptr_eq(&parent_user_ns_final, live_user_ns)
-                            && Arc::ptr_eq(&parent_user_ns_final, &live_mm_user_ns);
-                        let live_ns_ok = (Arc::ptr_eq(&parent_user_ns_final, live_user_ns)
+                        let live_same_ns = Arc::ptr_eq(&parent_user_ns_final, live_user_ns);
+                        let live_ns_ok = live_same_ns
                             || crate::signal::user_namespace_is_strict_ancestor(
                                 &parent_user_ns_final,
                                 live_user_ns,
-                            ))
-                            && (Arc::ptr_eq(&parent_user_ns_final, &live_mm_user_ns)
-                                || crate::signal::user_namespace_is_strict_ancestor(
-                                    &parent_user_ns_final,
-                                    &live_mm_user_ns,
-                                ));
+                            );
                         let live_ns_has_cap =
                             live_ns_ok && ((p_cap_eff_final & CAP_SYS_PTRACE_BIT) != 0);
-                        let (dac_live, priv_live) = ptrace_dac_permits(
+                        let (dac_live, priv_live) = ptrace_traceme_permits(
                             live_ns_has_cap,
                             live_ns_ok,
                             live_same_ns,
-                            live_dumpable,
-                            p_ruid_final,
-                            p_rgid_final,
                             p_cap_perm_final,
-                            live_user_ns.map_uid_from_ns(screds.uid),
-                            live_user_ns.map_uid_from_ns(screds.euid),
-                            live_user_ns.map_uid_from_ns(screds.suid),
-                            live_user_ns.map_gid_from_ns(screds.gid),
-                            live_user_ns.map_gid_from_ns(screds.egid),
-                            live_user_ns.map_gid_from_ns(screds.sgid),
                             screds.cap_permitted,
                         );
                         if dac_live {
@@ -2726,6 +2674,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         p.ptrace_disarm_tf = false;
                         p.ptrace_request_stop_sig = 0;
                         p.ptrace_stop_event_code = 0;
+                        p.ptrace_in_signal_stop = false;
                         p.ptrace_stopped = false;
                         p.ptrace_stop_pending = false;
                         p.ptrace_stop_sig = 0;
@@ -3373,13 +3322,32 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
 
         PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
             validate_user_ptr(data as *const u8, 8)?;
-            let word = peek_tracee_word(&target_arc, caller_pid, caller_gen, addr)?;
+            let caller_has_ptrace =
+                (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0 || caller_has_admin;
+            let word = peek_tracee_word(
+                &target_arc,
+                caller_pid,
+                caller_gen,
+                caller_has_ptrace,
+                &caller_user_ns,
+                addr,
+            )?;
             copy_to_user(data as *mut u8, &word.to_le_bytes())?;
             Ok(0)
         }
 
         PTRACE_POKETEXT | PTRACE_POKEDATA => {
-            poke_tracee_word(&target_arc, caller_pid, caller_gen, addr, data)?;
+            let caller_has_ptrace =
+                (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0 || caller_has_admin;
+            poke_tracee_word(
+                &target_arc,
+                caller_pid,
+                caller_gen,
+                caller_has_ptrace,
+                &caller_user_ns,
+                addr,
+                data,
+            )?;
             Ok(0)
         }
 
@@ -3996,5 +3964,40 @@ mod wave4_ptrace_tests {
         proc.ptrace_stopped = false;
         proc.ptrace_injected_sig = None;
         proc.ptrace_injected_siginfo = None;
+
+        // Per-access mm dumpability check (`ptrace_access_vm`).
+        assert!(ptrace_mm_access_permits(true, false, false));
+        assert!(!ptrace_mm_access_permits(false, false, true));
+        assert!(!ptrace_mm_access_permits(false, true, false));
+        assert!(ptrace_mm_access_permits(false, true, true));
+
+        // Voluntary `PTRACE_TRACEME` (`cap_ptrace_traceme`): permits a child with
+        // dropped EUID / nondumpable mm when same-namespace parent covers its
+        // permitted capability set, rejects extra child permitted caps, and
+        // honors ancestor-namespace `CAP_SYS_PTRACE`.
+        assert_eq!(
+            ptrace_traceme_permits(false, true, true, 0b101, 0b001),
+            (true, false)
+        );
+        assert_eq!(
+            ptrace_traceme_permits(false, true, true, 0, 0),
+            (true, false)
+        );
+        assert_eq!(
+            ptrace_traceme_permits(false, true, true, 0b001, 0b011),
+            (false, false)
+        );
+        assert_eq!(
+            ptrace_traceme_permits(false, true, false, u64::MAX, 0),
+            (false, false)
+        );
+        assert_eq!(
+            ptrace_traceme_permits(true, true, false, 0, u64::MAX),
+            (true, true)
+        );
+        assert_eq!(
+            ptrace_traceme_permits(true, false, false, u64::MAX, 0),
+            (false, false)
+        );
     }
 }
