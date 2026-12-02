@@ -1203,13 +1203,17 @@ extern "C" fn syscall_dispatcher_bridge(
     let ret =
         kernel_core::syscall::syscall_dispatcher(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5);
     if kernel_core::process::has_pending_syscall_iretq() {
-        if let Some((user_rip, user_rflags)) = kernel_core::syscall::take_current_syscall_iretq() {
-            // SAFETY: still executing on this task's syscall kernel stack with a
-            // live `SyscallFrame` in `gs:[PERCPU_FRAME_PTR_OFFSET]`. Returning via
-            // `IRETQ` restores all 15 GPRs (including independent RCX and R11) plus
-            // RIP and RFLAGS without touching `syscall_entry_stub`'s static layout.
+        if let Some((user_rip, user_rflags, frame_ptr)) =
+            kernel_core::syscall::take_current_syscall_iretq()
+        {
+            // SAFETY: still executing on this task's syscall kernel stack with the
+            // task-owned `SyscallFrame` pointer carried across any reschedule
+            // (unlike `gs:[PERCPU_FRAME_PTR_OFFSET]`, which `switch_context` clears
+            // on voluntary yield/preemption). Returning via `IRETQ` restores all 15
+            // GPRs (including independent RCX and R11) plus RIP and RFLAGS without
+            // touching `syscall_entry_stub`'s static layout.
             unsafe {
-                syscall_return_via_iretq(ret as u64, user_rip, user_rflags);
+                syscall_return_via_iretq(ret as u64, user_rip, user_rflags, frame_ptr);
             }
         }
     }
@@ -1218,16 +1222,21 @@ extern "C" fn syscall_dispatcher_bridge(
 
 /// Slow-path syscall return via `IRETQ` when a tracer (or `rt_sigreturn`) set
 /// `RCX`/`R11` independently of `RIP`/`RFLAGS` (`SYSRETQ` cannot restore them
-/// separately). Mirrors `syscall_entry_stub`'s canonicality/high-half guards,
-/// RFLAGS sanitization, per-CPU flag cleanup, KPTI CR3 switch, and `SWAPGS+LFENCE`.
-unsafe fn syscall_return_via_iretq(ret_val: u64, user_rip: u64, user_rflags: u64) -> ! {
+/// separately). Uses the task-owned `frame_ptr` directly so voluntary yields
+/// (`sched_yield`) or preemption that clear `gs:[PERCPU_FRAME_PTR_OFFSET]`
+/// never lose the live frame. Mirrors `syscall_entry_stub`'s canonicality/
+/// high-half guards, RFLAGS sanitization, per-CPU flag cleanup, KPTI CR3
+/// switch, and `SWAPGS+LFENCE`.
+unsafe fn syscall_return_via_iretq(
+    ret_val: u64,
+    user_rip: u64,
+    user_rflags: u64,
+    frame_ptr: u64,
+) -> ! {
     asm!("cli", options(nomem, nostack, preserves_flags));
-    let frame_ptr: u64;
     asm!(
-        "mov {fp}, qword ptr gs:[{off_fp}]",
         "mov qword ptr gs:[{off_fp}], 0",
         "mov qword ptr gs:[{off_active}], 0",
-        fp = out(reg) frame_ptr,
         off_fp = const PERCPU_FRAME_PTR_OFFSET,
         off_active = const PERCPU_SYSCALL_ACTIVE_OFFSET,
         options(nostack, preserves_flags),

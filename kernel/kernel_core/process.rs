@@ -19076,11 +19076,14 @@ pub enum PtraceRipRflags {
         rflags: u64,
     },
     /// Inside a syscall where `RCX`/`R11` diverged from `RIP`/`RFLAGS` (e.g.,
-    /// via `PTRACE_POKEUSER`/`PTRACE_SETREGS` or `rt_sigreturn`); syscall exit
-    /// must return via `IRETQ` instead of `SYSRETQ` to restore all four values.
+    /// via `PTRACE_POKEUSER`/`PTRACE_SETREGS` or `rt_sigreturn`); carries the
+    /// task-owned kernel-stack `SyscallFrame` pointer across any voluntary or
+    /// preemptive reschedule so syscall exit can return via `IRETQ` instead of
+    /// `SYSRETQ` and restore all four values.
     Syscall {
         rip: u64,
         rflags: u64,
+        frame_ptr: u64,
     },
 }
 
@@ -19104,7 +19107,7 @@ impl PtraceRipRflags {
     pub fn rip_rflags(&self) -> Option<(u64, u64)> {
         match *self {
             Self::None => None,
-            Self::Irq { rip, rflags } | Self::Syscall { rip, rflags } => Some((rip, rflags)),
+            Self::Irq { rip, rflags } | Self::Syscall { rip, rflags, .. } => Some((rip, rflags)),
         }
     }
 
@@ -19112,7 +19115,7 @@ impl PtraceRipRflags {
     pub fn rip_rflags_mut(&mut self) -> Option<(&mut u64, &mut u64)> {
         match self {
             Self::None => None,
-            Self::Irq { rip, rflags } | Self::Syscall { rip, rflags } => Some((rip, rflags)),
+            Self::Irq { rip, rflags } | Self::Syscall { rip, rflags, .. } => Some((rip, rflags)),
         }
     }
 
@@ -19122,17 +19125,23 @@ impl PtraceRipRflags {
     }
 
     #[inline]
-    pub fn set_syscall(&mut self, new_rip: u64, new_rflags: u64) {
+    pub fn set_syscall(&mut self, new_rip: u64, new_rflags: u64, new_frame_ptr: u64) {
         match self {
-            Self::Syscall { rip, rflags } => {
+            Self::Syscall {
+                rip,
+                rflags,
+                frame_ptr,
+            } => {
                 *rip = new_rip;
                 *rflags = new_rflags;
+                *frame_ptr = new_frame_ptr;
             }
             _ => {
                 inc_pending_syscall_iretq();
                 *self = Self::Syscall {
                     rip: new_rip,
                     rflags: new_rflags,
+                    frame_ptr: new_frame_ptr,
                 };
             }
         }
@@ -19163,10 +19172,14 @@ impl PtraceRipRflags {
     }
 
     #[inline]
-    pub fn take_syscall(&mut self) -> Option<(u64, u64)> {
+    pub fn take_syscall(&mut self) -> Option<(u64, u64, u64)> {
         if matches!(self, Self::Syscall { .. }) {
             match core::mem::replace(self, Self::None) {
-                Self::Syscall { rip, rflags } => Some((rip, rflags)),
+                Self::Syscall {
+                    rip,
+                    rflags,
+                    frame_ptr,
+                } => Some((rip, rflags, frame_ptr)),
                 _ => None,
             }
         } else {

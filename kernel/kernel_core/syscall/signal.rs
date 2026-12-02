@@ -1268,7 +1268,7 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
     // Restore the interrupted register state into the live frame + the sanitized
     // fpstate into the exit-path FXSAVE area.
     let divergent_rcx_r11 = restored.rcx != restored.rip || restored.r11 != restored.rflags;
-    let committed = with_current_syscall_frame_mut(pid, |frame, fx| {
+    let committed_fp = with_current_syscall_frame_mut(pid, |frame, fx| {
         frame.rax = restored.rax;
         frame.rbx = restored.rbx;
         frame.rcx = if divergent_rcx_r11 {
@@ -1294,17 +1294,18 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
         frame.r14 = restored.r14;
         frame.r15 = restored.r15;
         fx.copy_from_slice(&fxbuf[..]);
+        frame as *const SyscallFrame as u64
     });
-    if committed.is_none() {
+    let Some(frame_ptr) = committed_fp else {
         crate::process::terminate_group_self_and_halt(pid, 139);
-    }
+    };
 
     // Restore the pre-handler blocked mask + clear the handler-live state.
     {
         let mut proc = proc_arc.lock();
         if divergent_rcx_r11 {
             proc.ptrace_irq_rip_rflags
-                .set_syscall(restored.rip, restored.rflags);
+                .set_syscall(restored.rip, restored.rflags, frame_ptr);
         } else {
             proc.ptrace_irq_rip_rflags.clear();
         }

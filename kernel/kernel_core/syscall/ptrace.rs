@@ -260,11 +260,13 @@ pub(crate) fn write_tracee_regs(
         f.r11 = new_r11;
     } else if new_rcx != new_rip || new_r11 != safe_rflags {
         // Syscall stop where tracer edited RCX/R11 independently from RIP/RFLAGS:
-        // promote to a `Syscall` overlay so immediate reads observe all four
-        // values and syscall exit returns via `IRETQ` instead of `SYSRETQ`.
+        // promote to a `Syscall` overlay carrying the task-owned frame pointer so
+        // immediate reads observe all four values and syscall exit returns via
+        // `IRETQ` even if a final reschedule clears the per-CPU frame pointer.
         f.rcx = new_rcx;
         f.r11 = new_r11;
-        proc.ptrace_irq_rip_rflags.set_syscall(new_rip, safe_rflags);
+        proc.ptrace_irq_rip_rflags
+            .set_syscall(new_rip, safe_rflags, frame_ptr as u64);
     } else {
         f.rcx = new_rip;
         f.r11 = safe_rflags;
@@ -322,10 +324,11 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
     }
 }
 
-/// Take any pending `PtraceRipRflags::Syscall` overlay on the current task so
-/// `arch::syscall::syscall_dispatcher_bridge` returns via `IRETQ` instead of
-/// `SYSRETQ` whenever `RCX`/`R11` diverged from `RIP`/`RFLAGS`.
-pub fn take_current_syscall_iretq() -> Option<(u64, u64)> {
+/// Take any pending `PtraceRipRflags::Syscall` overlay `(rip, rflags, frame_ptr)`
+/// on the current task so `arch::syscall::syscall_dispatcher_bridge` returns via
+/// `IRETQ` instead of `SYSRETQ` whenever `RCX`/`R11` diverged from `RIP`/`RFLAGS`,
+/// even if a reschedule (`sched_yield`/preemption) cleared the per-CPU frame slot.
+pub fn take_current_syscall_iretq() -> Option<(u64, u64, u64)> {
     let pid = current_pid()?;
     let proc_arc = get_process(pid)?;
     let mut proc = proc_arc.lock();
@@ -4003,9 +4006,10 @@ mod wave4_ptrace_tests {
         let after_r11 = read_tracee_regs(&proc).expect("PEEKUSER after R11 edit");
         assert_eq!(after_r11.words[6], 0x5555_6666_7777_8888, "R11 preserved");
         assert_eq!(after_r11.words[18], RFLAGS_BASE, "RFLAGS unchanged");
+        let expected_fp = &frame as *const SyscallFrame as u64;
         assert_eq!(
             proc.ptrace_irq_rip_rflags.take_syscall(),
-            Some((0x40_1000, RFLAGS_BASE))
+            Some((0x40_1000, RFLAGS_BASE, expected_fp))
         );
         assert_eq!(frame.rcx, 0x1111_2222_3333_4444);
         assert_eq!(frame.r11, 0x5555_6666_7777_8888);
