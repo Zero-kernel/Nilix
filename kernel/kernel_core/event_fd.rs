@@ -882,10 +882,14 @@ pub fn encode_signalfd_siginfo(sig: Signal, info: SigInfo, dst: &mut [u8; SIGNAL
     dst[0..4].copy_from_slice(&signo.to_ne_bytes()); // ssi_signo @ 0
     dst[4..8].copy_from_slice(&info.errno.to_ne_bytes()); // ssi_errno @ 4
     dst[8..12].copy_from_slice(&info.code.to_ne_bytes()); // ssi_code @ 8
-    dst[12..16].copy_from_slice(&(info.pid as u32).to_ne_bytes()); // ssi_pid @ 12
-    dst[16..20].copy_from_slice(&info.uid.to_ne_bytes()); // ssi_uid @ 16
-    dst[44..48].copy_from_slice(&(info.value as i32).to_ne_bytes()); // ssi_int @ 44
-    dst[48..56].copy_from_slice(&info.value.to_ne_bytes()); // ssi_ptr @ 48
+    if info.is_sigfault_layout() {
+        dst[72..80].copy_from_slice(&info.addr.to_ne_bytes()); // ssi_addr @ 72
+    } else {
+        dst[12..16].copy_from_slice(&(info.pid as u32).to_ne_bytes()); // ssi_pid @ 12
+        dst[16..20].copy_from_slice(&info.uid.to_ne_bytes()); // ssi_uid @ 16
+        dst[44..48].copy_from_slice(&(info.value as i32).to_ne_bytes()); // ssi_int @ 44
+        dst[48..56].copy_from_slice(&info.value.to_ne_bytes()); // ssi_ptr @ 48
+    }
 }
 
 /// Core kernel object for one `signalfd(2)` instance.
@@ -984,7 +988,7 @@ impl SignalFdInstance {
         } else if let Some(pid) = current_pid() {
             if let Some(proc_arc) = get_process(pid) {
                 let proc = proc_arc.lock();
-                (proc.pending_bits() & mask) != 0
+                (proc.pending_bits_with_ptrace() & mask) != 0
             } else {
                 false
             }
@@ -1059,11 +1063,14 @@ impl SignalFdInstance {
                     }
                 }
                 if count > 0 {
-                    more_matching = (proc.pending_bits() & mask) != 0;
+                    more_matching = (proc.pending_bits_with_ptrace() & mask) != 0;
                 } else if !nonblock {
                     let actions = proc.sigactions.lock();
+                    let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
                     other_deliverable = crate::signal::select_for_delivery(
-                        proc.wait_pending_bits() & !mask & !crate::signal::uncatchable_mask(),
+                        (proc.wait_pending_bits() | ptrace_bit)
+                            & !mask
+                            & !crate::signal::uncatchable_mask(),
                         proc.blocked,
                         proc.in_signal_handler,
                         &actions,
@@ -1114,13 +1121,17 @@ impl SignalFdInstance {
             if nonblock {
                 return Err(SyscallError::EAGAIN);
             }
-            if other_deliverable
-                || crate::process::wait_should_abort(pid)
-                || matches!(
-                    crate::syscall::maybe_handle_ptrace_stop_in_wait(pid),
-                    crate::syscall::WaitPtraceAction::AbortToSyscallExit
-                )
-            {
+            if crate::process::wait_should_abort(pid) {
+                return Err(SyscallError::EINTR);
+            }
+            match crate::syscall::maybe_handle_ptrace_stop_in_wait(pid) {
+                crate::syscall::WaitPtraceAction::None => {}
+                crate::syscall::WaitPtraceAction::ContinueWait => continue,
+                crate::syscall::WaitPtraceAction::AbortToSyscallExit => {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            if other_deliverable {
                 return Err(SyscallError::EINTR);
             }
 
@@ -1134,7 +1145,14 @@ impl SignalFdInstance {
             match self.wait_q.wait_with_timeout(None) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
-                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Interrupted => {
+                    if crate::process::wait_should_abort(pid)
+                        || crate::process::active_ptrace_count() == 0
+                    {
+                        return Err(SyscallError::EINTR);
+                    }
+                    continue;
+                }
                 net::WaitOutcome::Closed => return Err(SyscallError::EBADF),
                 net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
             }

@@ -7205,15 +7205,30 @@ impl Process {
 
     /// N2.6a: atomically dequeue one pending signal matching `mask` (regardless
     /// of whether it is currently blocked) for `rt_sigtimedwait(2)`.
+    /// Pending signal bitmask including any blocked/deferred signal retained in
+    /// `ptrace_injected_sig` when `rt_sigqueue` was full.
+    #[inline]
+    pub(crate) fn pending_bits_with_ptrace(&self) -> u64 {
+        self.pending_bits() | self.ptrace_injected_sig.map_or(0, |s| s.bit())
+    }
+
     pub(crate) fn take_pending_for_sigwait(
         &mut self,
         mask: u64,
     ) -> Option<(crate::signal::Signal, crate::signal::SigInfo)> {
-        let mut candidates = self.pending_bits() & mask;
+        let mut candidates = self.pending_bits_with_ptrace() & mask;
         while let Some(sig) = crate::signal::select_lowest_deliverable(candidates) {
             candidates &= !sig.bit();
-            if self.claim_pending(sig) {
+            if (self.pending_bits() & sig.bit()) != 0 && self.claim_pending(sig) {
                 let info = self.consume_own_pending(sig);
+                return Some((sig, info));
+            }
+            if self.ptrace_injected_sig == Some(sig) {
+                self.ptrace_injected_sig = None;
+                let info = self
+                    .ptrace_injected_siginfo
+                    .take()
+                    .unwrap_or_else(|| crate::signal::SigInfo::default_for(sig));
                 return Some((sig, info));
             }
         }
@@ -7229,7 +7244,11 @@ impl Process {
         info: crate::signal::SigInfo,
     ) {
         if signal.is_realtime() || !self.rt_sigqueue.has_signal(signal) {
-            let _ = self.rt_sigqueue.push(info);
+            if self.rt_sigqueue.push(info).is_err() && self.ptrace_injected_sig.is_none() {
+                self.ptrace_injected_sig = Some(signal);
+                self.ptrace_injected_siginfo = Some(info);
+                return;
+            }
         }
         self.pending_signals.set(signal);
     }

@@ -944,35 +944,15 @@ pub(super) fn sys_rt_sigtimedwait(
     });
 
     loop {
-        let outcome = {
+        let (taken, other_deliverable) = {
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
             let mut proc = proc_arc.lock();
             // Select lowest matching signal across both queued pending signals
             // and any overflow-retained `ptrace_injected_sig`. Within the same
             // signal number, consume older queued `rt_sigqueue` instances first
             // to preserve strict POSIX/Linux real-time FIFO ordering.
-            let mut candidates =
-                (proc.pending_bits() | proc.ptrace_injected_sig.map_or(0, |s| s.bit())) & these;
-            let mut taken: Option<(crate::signal::Signal, crate::signal::SigInfo)> = None;
-            while let Some(sig) = crate::signal::select_lowest_deliverable(candidates) {
-                candidates &= !sig.bit();
-                if (proc.pending_bits() & sig.bit()) != 0 && proc.claim_pending(sig) {
-                    let info = proc.consume_own_pending(sig);
-                    taken = Some((sig, info));
-                    break;
-                }
-                if proc.ptrace_injected_sig == Some(sig) {
-                    proc.ptrace_injected_sig = None;
-                    let info = proc
-                        .ptrace_injected_siginfo
-                        .take()
-                        .unwrap_or_else(|| crate::signal::SigInfo::default_for(sig));
-                    taken = Some((sig, info));
-                    break;
-                }
-            }
-            if let Some((sig, info)) = taken {
-                Ok(Some((sig, info)))
+            if let Some(pair) = proc.take_pending_for_sigwait(these) {
+                (Some(pair), false)
             } else {
                 let actions = proc.sigactions.lock();
                 let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
@@ -986,25 +966,17 @@ pub(super) fn sys_rt_sigtimedwait(
                     crate::signal::DeliveryMode::AnyActionable,
                 )
                 .is_some();
-                if other_deliverable {
-                    Err(SyscallError::EINTR)
-                } else {
-                    Ok(None)
-                }
+                (None, other_deliverable)
             }
         };
 
-        match outcome {
-            Ok(Some((sig, info))) => {
-                if !uinfo.is_null() {
-                    let mut wire = [0u8; 128];
-                    info.write_wire_bytes(&mut wire);
-                    copy_to_user(uinfo, &wire)?;
-                }
-                return Ok(sig.as_u8() as usize);
+        if let Some((sig, info)) = taken {
+            if !uinfo.is_null() {
+                let mut wire = [0u8; 128];
+                info.write_wire_bytes(&mut wire);
+                copy_to_user(uinfo, &wire)?;
             }
-            Err(e) => return Err(e),
-            Ok(None) => {}
+            return Ok(sig.as_u8() as usize);
         }
 
         if wait_should_abort(pid) {
@@ -1019,6 +991,9 @@ pub(super) fn sys_rt_sigtimedwait(
                 }
                 return Err(SyscallError::EINTR);
             }
+        }
+        if other_deliverable {
+            return Err(SyscallError::EINTR);
         }
 
         match deadline_tick {

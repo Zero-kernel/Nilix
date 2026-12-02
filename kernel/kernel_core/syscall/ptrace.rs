@@ -3464,6 +3464,11 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 }
                 bump_syscall_slow_event_seq();
             }
+            if let Some(sig) = deliver_sig {
+                if crate::event_fd::has_active_signalfds() {
+                    crate::event_fd::notify_signalfds_for_signal(sig);
+                }
+            }
             let kicked_by_fatal = crate::process::finish_process_exit_request(fatal_post);
             if needs_kick && !kicked_by_fatal {
                 let _ = crate::signal::kernel_kick_published();
