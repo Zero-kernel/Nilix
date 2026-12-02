@@ -2658,15 +2658,20 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     false
                 } else {
                     if t.ptrace_request_stop_sig == 0 {
+                        let stop_sig = if t.stopped && t.ptrace_group_stop_sig != 0 {
+                            t.ptrace_group_stop_sig
+                        } else {
+                            Signal::SIGTRAP.as_u8()
+                        };
                         let sender_ns_pid =
                             translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
                         t.ptrace_siginfo = make_ptrace_siginfo_with_code(
-                            Signal::SIGTRAP.as_u8(),
-                            ((PTRACE_EVENT_STOP as i32) << 8) | (Signal::SIGTRAP.as_u8() as i32),
+                            stop_sig,
+                            ((PTRACE_EVENT_STOP as i32) << 8) | (stop_sig as i32),
                             sender_ns_pid,
                             caller_euid_raw,
                         );
-                        t.ptrace_request_stop_sig = Signal::SIGTRAP.as_u8();
+                        t.ptrace_request_stop_sig = stop_sig;
                         t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
                     }
                     t.ptrace_listening = false;
@@ -2779,16 +2784,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 {
                     return Err(SyscallError::ESRCH);
                 }
-                if t.ptrace_stop_event_code == PTRACE_EVENT_EXEC {
-                    crate::pid_namespace::pid_in_namespace(
-                        &caller_pid_ns,
-                        t.ptrace_eventmsg as ProcessId,
-                    )
-                    .map(|p| p as u64)
-                    .unwrap_or(t.ptrace_eventmsg)
-                } else {
-                    t.ptrace_eventmsg
-                }
+                t.ptrace_eventmsg
             };
             copy_to_user(data as *mut u8, &msg.to_le_bytes())?;
             Ok(0)
@@ -3048,6 +3044,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     t.ptrace_seized = false;
                     t.ptrace_syscall_stop = false;
                     t.ptrace_single_step = false;
+                    t.ptrace_group_stop_sig = 0;
                     dec_active_ptrace_count();
                 } else {
                     t.ptrace_syscall_stop = is_syscall;

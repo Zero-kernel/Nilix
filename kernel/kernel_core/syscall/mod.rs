@@ -542,18 +542,21 @@ pub fn syscall_dispatcher(
                         }
                     }
                 }
-                ptrace::PtraceSyscallEntryOutcome::Skip(mut ret_val) => {
+                ptrace::PtraceSyscallEntryOutcome::Skip(ret_val) => {
                     if let Some((fp, owner)) = binding {
                         publish_syscall_frame_binding(fp, owner);
                     }
-                    if let Some(exit_code) =
-                        ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val)
-                    {
-                        increment_counter(TraceCounter::SyscallExit, 1);
-                        terminate_self_and_halt(pid, exit_code);
-                    }
-                    increment_counter(TraceCounter::SyscallExit, 1);
-                    return ret_val;
+                    // Route skipped syscalls through the common return safe point
+                    // so pending signals, exit stops, rescheduling, and rseq run
+                    // identically to dispatched syscalls with the tracer's RAX.
+                    return finish_syscall_tail_raw(
+                        ret_val,
+                        false,
+                        None,
+                        None,
+                        false,
+                        entry_event_seq,
+                    );
                 }
                 ptrace::PtraceSyscallEntryOutcome::Fatal(exit_code) => {
                     increment_counter(TraceCounter::SyscallExit, 1);
@@ -647,18 +650,8 @@ pub fn syscall_dispatcher(
                     );
                 }
             }
-            drop(entry_proc);
-            let mut ret = -(e as i64);
-            if crate::process::active_ptrace_count() > 0 {
-                if let Some(pid) = entry_pid {
-                    if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret) {
-                        increment_counter(TraceCounter::SyscallExit, 1);
-                        terminate_self_and_halt(pid, exit_code);
-                    }
-                }
-            }
-            increment_counter(TraceCounter::SyscallExit, 1);
-            return ret;
+            let ret = -(e as i64);
+            return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
         }
         seccomp::SeccompAction::Log => {
             // Log the violation but continue
@@ -720,18 +713,8 @@ pub fn syscall_dispatcher(
                 SyscallError::EPERM as i32,
                 timestamp,
             );
-            let mut ret = SyscallError::EPERM.as_i64();
-            drop(entry_proc);
-            if crate::process::active_ptrace_count() > 0 {
-                if let Some(pid) = entry_pid {
-                    if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret) {
-                        increment_counter(TraceCounter::SyscallExit, 1);
-                        terminate_self_and_halt(pid, exit_code);
-                    }
-                }
-            }
-            increment_counter(TraceCounter::SyscallExit, 1);
-            return ret;
+            let ret = SyscallError::EPERM.as_i64();
+            return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
         }
     };
     // GAP-5 exec step 2: the handed-over exec runs its own LSM exec hook.
@@ -744,19 +727,9 @@ pub fn syscall_dispatcher(
         increment_counter(TraceCounter::SyscallDenied, 1);
         // LSM denied the syscall - call exit hook and return error
         let errno = lsm_error_to_syscall(err);
-        let mut ret = errno.as_i64();
+        let ret = errno.as_i64();
         let _ = lsm::hook_syscall_exit(&lsm_ctx, ret as isize);
-        drop(entry_proc);
-        if crate::process::active_ptrace_count() > 0 {
-            if let Some(pid) = entry_pid {
-                if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret) {
-                    increment_counter(TraceCounter::SyscallExit, 1);
-                    terminate_self_and_halt(pid, exit_code);
-                }
-            }
-        }
-        increment_counter(TraceCounter::SyscallExit, 1);
-        return ret;
+        return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
     }
 
     // GAP-5 exec step 2: the exec a non-leader handed to this leader replaces
@@ -1606,10 +1579,10 @@ fn audit_syscall_exit(
 
 /// Return safe point, signal delivery and rescheduling for every syscall.
 fn finish_syscall_tail(
-    mut result: SyscallResult,
-    mut voluntary_yield: bool,
+    result: SyscallResult,
+    voluntary_yield: bool,
     restart_nr: Option<u64>,
-    mut entry_proc: Option<ProcessArc>,
+    entry_proc: Option<ProcessArc>,
     fast_clean_tail: bool,
     entry_event_seq: u64,
 ) -> i64 {
@@ -1617,11 +1590,32 @@ fn finish_syscall_tail(
     // delivery saves it into the sigframe (so `rt_sigreturn` restores the
     // interrupted context's RAX — the EINTR / partial-op short-count contract: the
     // FINAL `result` is used verbatim, never recomputed).
-    let mut ret_val: i64 = match &result {
+    let ret_val: i64 = match &result {
         Ok(val) => *val as i64,
         Err(err) => err.as_i64(),
     };
+    finish_syscall_tail_raw(
+        ret_val,
+        voluntary_yield,
+        restart_nr,
+        entry_proc,
+        fast_clean_tail,
+        entry_event_seq,
+    )
+}
 
+/// Core return safe point operating directly on the raw `i64` return value so
+/// tracer-skipped syscalls (`orig_rax = -1`), seccomp-errno, and LSM-denial
+/// returns share the exact same exit-stop, signal-delivery, reschedule, and
+/// rseq tail as normally dispatched syscalls.
+fn finish_syscall_tail_raw(
+    mut ret_val: i64,
+    mut voluntary_yield: bool,
+    restart_nr: Option<u64>,
+    mut entry_proc: Option<ProcessArc>,
+    fast_clean_tail: bool,
+    entry_event_seq: u64,
+) -> i64 {
     if fast_clean_tail && crate::process::syscall_slow_event_seq() == entry_event_seq {
         drop(entry_proc);
         crate::scheduler_hook::reschedule_if_needed_syscall_return();
@@ -1702,8 +1696,8 @@ fn finish_syscall_tail(
                     drop(proc_arc);
                     rseq_pid = None;
                     voluntary_yield = false;
-                    result = run_exec_handoff();
-                    ret_val = match &result {
+                    let handoff_result = run_exec_handoff();
+                    ret_val = match &handoff_result {
                         Ok(val) => *val as i64,
                         Err(err) => err.as_i64(),
                     };

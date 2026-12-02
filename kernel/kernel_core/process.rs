@@ -4548,6 +4548,10 @@ pub struct Process {
     /// True after `PTRACE_LISTEN` leaves a seized tracee group-stopped awaiting
     /// `SIGCONT` (or `PTRACE_INTERRUPT`) to emit the follow-up `PTRACE_EVENT_STOP`.
     pub ptrace_listening: bool,
+    /// Job-control stop signal (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) retained
+    /// across `PTRACE_LISTEN` so a subsequent `PTRACE_INTERRUPT` while still
+    /// group-stopped reports the original group-stop signal rather than `SIGTRAP`.
+    pub ptrace_group_stop_sig: u8,
     /// Last ptrace event message returned by `PTRACE_GETEVENTMSG`.
     pub ptrace_eventmsg: u64,
     /// Signal number associated with the current ptrace stop.
@@ -5665,6 +5669,7 @@ impl Process {
                 ptrace_restart_deadline: _,
                 ptrace_in_group_stop: _,
                 ptrace_listening: _,
+                ptrace_group_stop_sig: _,
                 ptrace_eventmsg: _,
                 ptrace_stop_sig: _,
                 ptrace_stopped: _,
@@ -5823,6 +5828,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_restart_deadline).write(None);
         addr_of_mut!((*dst).ptrace_in_group_stop).write(false);
         addr_of_mut!((*dst).ptrace_listening).write(false);
+        addr_of_mut!((*dst).ptrace_group_stop_sig).write(0);
         addr_of_mut!((*dst).ptrace_eventmsg).write(0);
         addr_of_mut!((*dst).ptrace_stop_sig).write(0);
         addr_of_mut!((*dst).ptrace_stopped).write(false);
@@ -8629,6 +8635,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_restart_deadline: _,
                 ptrace_in_group_stop: _,
                 ptrace_listening: _,
+                ptrace_group_stop_sig: _,
                 ptrace_eventmsg: _,
                 ptrace_stop_sig: _,
                 ptrace_stopped: _,
@@ -8784,6 +8791,7 @@ fn try_pop_recycled_pcb_for_fork(
         }
         proc.ptrace_in_group_stop = false;
         proc.ptrace_listening = false;
+        proc.ptrace_group_stop_sig = 0;
         proc.ptrace_eventmsg = 0;
         proc.ptrace_stop_sig = 0;
         proc.ptrace_stopped = false;
@@ -11128,6 +11136,19 @@ fn take_handoff_locked(proc: &mut Process) -> Option<Box<ExecHandoff>> {
     Some(handoff)
 }
 
+/// Tracing relationship moved from a non-leader thread `T` to its group leader
+/// `L` across `execve` handoff (`de_thread`), keeping `ACTIVE_PTRACE_COUNT` and
+/// `tracer.ptrace_attached_count` exact through commit or abandonment.
+#[derive(Debug, Clone, Copy)]
+pub struct PtraceExecTransfer {
+    pub(crate) tracer_pid: ProcessId,
+    pub(crate) tracer_generation: u64,
+    pub(crate) privileged_attach: bool,
+    pub(crate) seized: bool,
+    pub(crate) options: u32,
+    pub(crate) syscall_stop: bool,
+}
+
 /// T's own state that Linux keeps across exec and that can differ from L's
 /// here. Everything else a thread has is shared with L (credentials, the
 /// capability table, dispositions) or fixed for the group (cgroup, the
@@ -11151,6 +11172,13 @@ pub struct HandoffThreadState {
     /// that never runs gives it back (`discard_exec_handoff`).
     pub(crate) files: Option<Arc<FilesTable>>,
     pub(crate) fs: Option<Arc<crate::fs_context::FsContextHandle>>,
+    /// Former global TID of the exec'ing non-leader thread `T`.
+    pub(crate) exec_former_tid: ProcessId,
+    /// `T`'s former TID translated into the tracer's PID namespace while `T`
+    /// was still live (before `T` exits and detaches from its PID namespace).
+    pub(crate) exec_former_tid_in_tracer_ns: Option<ProcessId>,
+    /// Moved ptrace relationship owned by this handoff while in flight.
+    pub(crate) ptrace_transfer: Option<PtraceExecTransfer>,
 }
 
 impl ExecHandoff {
@@ -11178,12 +11206,53 @@ impl ExecHandoff {
     }
 }
 
+/// Release or restore an in-flight `PtraceExecTransfer` from an abandoned
+/// `ExecHandoff` (called with no PCB lock held).
+pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: PtraceExecTransfer) {
+    let tracer_alive = get_process(transfer.tracer_pid).is_some_and(|tarc| {
+        let t = tarc.lock();
+        t.generation == transfer.tracer_generation
+            && !t.teardown_done.load(Ordering::Acquire)
+            && !matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+    });
+    if tracer_alive {
+        if let Some(orig_arc) = get_process(original_tid) {
+            let mut orig = orig_arc.lock();
+            if !orig.teardown_done.load(Ordering::Acquire)
+                && !matches!(orig.state, ProcessState::Zombie | ProcessState::Terminated)
+                && orig.tracer_pid.is_none()
+            {
+                orig.tracer_pid = Some(transfer.tracer_pid);
+                orig.tracer_generation = transfer.tracer_generation;
+                orig.ptrace_privileged_attach = transfer.privileged_attach;
+                orig.ptrace_seized = transfer.seized;
+                orig.ptrace_options = transfer.options;
+                orig.ptrace_syscall_stop = transfer.syscall_stop;
+                return;
+            }
+        }
+    }
+    // Original thread or tracer is no longer eligible: release the single
+    // attachment count owned by this transfer.
+    if let Some(tarc) = get_process(transfer.tracer_pid) {
+        let mut t = tarc.lock();
+        if t.generation == transfer.tracer_generation && !t.teardown_done.load(Ordering::Acquire) {
+            t.ptrace_attached_count = t.ptrace_attached_count.saturating_sub(1);
+        }
+    }
+    dec_active_ptrace_count();
+}
+
 /// Drop a handoff that will not run, giving back the fd-table owner count it
 /// holds. `holder` is any live task of the group (its capability table and
 /// cgroup are the group's); the extracted descriptors drop after its lock.
-pub fn discard_exec_handoff(holder: &ProcessArc, handoff: Box<ExecHandoff>) {
+pub fn discard_exec_handoff(holder: &ProcessArc, mut handoff: Box<ExecHandoff>) {
     if let Some(files) = handoff.thread.files.as_ref() {
         give_back_files_owner(holder, files);
+    }
+    let former_tid = handoff.thread.exec_former_tid;
+    if let Some(transfer) = handoff.thread.ptrace_transfer.take() {
+        restore_or_release_ptrace_transfer(former_tid, transfer);
     }
     drop(handoff);
 }
@@ -11347,13 +11416,27 @@ pub struct TakenExecHandoff {
     pub exe_path: Option<PreparedExePath>,
     /// The exec'ing thread's staging admission; drop after the exec.
     pub peak: Option<mm::TransientPeakGuard>,
+    /// Former global TID of the exec'ing non-leader thread (for `PTRACE_EVENT_EXEC`).
+    pub exec_former_tid: ProcessId,
+    /// Pre-translated former TID in the tracer's PID namespace (captured before `T` exited).
+    pub exec_former_tid_in_tracer_ns: Option<ProcessId>,
 }
 
 /// Take the leader's pending handoff and install T's thread state (design
 /// step 5). Old handles are dropped, and an fd table this leader was the last
 /// owner of is closed, after the PCB lock is released.
 pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
-    let (taken, released_fds, old_files, old_fs, old_seccomp, old_pledge, old_pid_ns, kick) = {
+    let (
+        taken,
+        released_fds,
+        old_files,
+        old_fs,
+        old_seccomp,
+        old_pledge,
+        old_pid_ns,
+        kick,
+        incoming_ptrace,
+    ) = {
         let mut proc = process.lock();
         let handoff = take_handoff_locked(&mut proc)?;
         let ExecHandoff {
@@ -11417,6 +11500,8 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                 execfn,
                 exe_path,
                 peak,
+                exec_former_tid: thread.exec_former_tid,
+                exec_former_tid_in_tracer_ns: thread.exec_former_tid_in_tracer_ns,
             },
             released_fds,
             old_files,
@@ -11425,6 +11510,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             old_pledge,
             old_pid_ns,
             kick,
+            thread.ptrace_transfer,
         )
     };
     // R154-3: descriptors and handles drop with no PCB lock held.
@@ -11432,7 +11518,112 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
     drop(old_files);
     drop(old_fs);
     drop(old_seccomp);
+    drop(old_pledge);
     drop(old_pid_ns);
+    // Wave 4: Install the exec'ing non-leader's tracing relationship onto the
+    // leader (matching Linux `de_thread`), validating tracer liveness outside
+    // the leader PCB lock and releasing any replaced attachment count cleanly.
+    if let Some(transfer) = incoming_ptrace {
+        let tracer_alive = get_process(transfer.tracer_pid).is_some_and(|tarc| {
+            let t = tarc.lock();
+            t.generation == transfer.tracer_generation
+                && !t.teardown_done.load(Ordering::Acquire)
+                && !matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+        });
+        if tracer_alive {
+            let mut release_old_tracer: Option<(ProcessId, u64)> = None;
+            {
+                let mut proc = process.lock();
+                if let Some(old_tpid) = proc.tracer_pid {
+                    let old_tgen = proc.tracer_generation;
+                    if old_tpid == transfer.tracer_pid && old_tgen == transfer.tracer_generation {
+                        // Same tracer was attached to both leader and non-leader:
+                        // keep one attachment and merge exec'ing thread's options.
+                        proc.ptrace_options |= transfer.options;
+                        proc.ptrace_seized |= transfer.seized;
+                        proc.ptrace_syscall_stop |= transfer.syscall_stop;
+                        proc.ptrace_privileged_attach &= transfer.privileged_attach;
+                        release_old_tracer =
+                            Some((transfer.tracer_pid, transfer.tracer_generation));
+                    } else {
+                        // Different tracer on leader: non-leader's tracer takes over.
+                        proc.tracer_pid = Some(transfer.tracer_pid);
+                        proc.tracer_generation = transfer.tracer_generation;
+                        proc.ptrace_privileged_attach = transfer.privileged_attach;
+                        proc.ptrace_seized = transfer.seized;
+                        proc.ptrace_options = transfer.options;
+                        proc.ptrace_syscall_stop = transfer.syscall_stop;
+                        proc.ptrace_in_group_stop = false;
+                        proc.ptrace_listening = false;
+                        proc.ptrace_group_stop_sig = 0;
+                        release_old_tracer = Some((old_tpid, old_tgen));
+                    }
+                } else {
+                    proc.tracer_pid = Some(transfer.tracer_pid);
+                    proc.tracer_generation = transfer.tracer_generation;
+                    proc.ptrace_privileged_attach = transfer.privileged_attach;
+                    proc.ptrace_seized = transfer.seized;
+                    proc.ptrace_options = transfer.options;
+                    proc.ptrace_syscall_stop = transfer.syscall_stop;
+                    proc.ptrace_in_group_stop = false;
+                    proc.ptrace_listening = false;
+                    proc.ptrace_group_stop_sig = 0;
+                }
+            }
+            if let Some((rel_pid, rel_gen)) = release_old_tracer {
+                if let Some(tarc) = get_process(rel_pid) {
+                    let mut t = tarc.lock();
+                    if t.generation == rel_gen && !t.teardown_done.load(Ordering::Acquire) {
+                        t.ptrace_attached_count = t.ptrace_attached_count.saturating_sub(1);
+                    }
+                }
+                dec_active_ptrace_count();
+            }
+            // Post-commit liveness re-check in case tracer exited concurrently.
+            let tracer_still_alive = get_process(transfer.tracer_pid).is_some_and(|tarc| {
+                let t = tarc.lock();
+                t.generation == transfer.tracer_generation
+                    && !t.teardown_done.load(Ordering::Acquire)
+                    && !matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+            });
+            if !tracer_still_alive {
+                let mut fatal = FatalExitPost::None;
+                {
+                    let mut proc = process.lock();
+                    if proc.tracer_pid == Some(transfer.tracer_pid)
+                        && proc.tracer_generation == transfer.tracer_generation
+                    {
+                        proc.tracer_pid = None;
+                        proc.tracer_generation = 0;
+                        proc.ptrace_privileged_attach = false;
+                        proc.ptrace_seized = false;
+                        proc.ptrace_options = 0;
+                        proc.ptrace_syscall_stop = false;
+                        dec_active_ptrace_count();
+                        if (transfer.options & PTRACE_O_EXITKILL_BIT) != 0 {
+                            proc.group_fatal = true;
+                            proc.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+                            fatal =
+                                request_process_exit_locked(&mut proc, 128 + 9, crate::get_ticks());
+                        }
+                    }
+                }
+                let _ = finish_process_exit_request(fatal);
+            }
+            bump_syscall_slow_event_seq();
+        } else {
+            dec_active_ptrace_count();
+            if (transfer.options & PTRACE_O_EXITKILL_BIT) != 0 {
+                let fatal = {
+                    let mut proc = process.lock();
+                    proc.group_fatal = true;
+                    proc.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+                    request_process_exit_locked(&mut proc, 128 + 9, crate::get_ticks())
+                };
+                let _ = finish_process_exit_request(fatal);
+            }
+        }
+    }
     if kick {
         let _ = crate::signal::kernel_kick_reschedule();
     }
@@ -12686,11 +12877,13 @@ pub fn resume_job_control_locked(
     // clears any overlaid job-control `stopped` latch.
     if proc.ptrace_stopped {
         proc.stopped = false;
+        proc.ptrace_group_stop_sig = 0;
         return false;
     }
     if !proc.stopped && proc.state != ProcessState::Stopped {
         return false;
     }
+    proc.ptrace_group_stop_sig = 0;
     // Wave 4 (`PTRACE_LISTEN`): when `SIGCONT` wakes a seized tracee parked in
     // a group-stop listening state, queue a follow-up `PTRACE_EVENT_STOP` trap
     // so `wait_for_job_control_resume` notifies the tracer on resume.
@@ -16056,6 +16249,9 @@ mod thread_group_tests {
                 pid_ns_for_children: t.pid_ns_for_children.clone(),
                 files: Some(Arc::clone(&t.files)),
                 fs: Some(Arc::clone(&t.fs)),
+                exec_former_tid: t.pid,
+                exec_former_tid_in_tracer_ns: None,
+                ptrace_transfer: None,
             };
             (Arc::clone(&t.files), state)
         };
@@ -16151,6 +16347,9 @@ mod thread_group_tests {
                 pid_ns_for_children: l.pid_ns_for_children.clone(),
                 files: None,
                 fs: None,
+                exec_former_tid: l.pid,
+                exec_former_tid_in_tracer_ns: None,
+                ptrace_transfer: None,
             }
         };
         let group = Arc::clone(&leader.lock().thread_group);
@@ -17403,6 +17602,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_syscall_orig_valid = false;
                 proc.ptrace_in_group_stop = false;
                 proc.ptrace_listening = false;
+                proc.ptrace_group_stop_sig = 0;
                 if proc.ptrace_restart_deadline.take().is_some() {
                     dec_active_ptrace_restart_deadlines();
                 }
@@ -17538,7 +17738,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // Instead, validate clear_child_tid directly under mm lock at write time (below).
             // This is allocation-free and preserves TOCTOU protection.
         }
-        drop(dropped_handoff);
+        if let Some(mut handoff) = dropped_handoff {
+            let former_tid = handoff.thread.exec_former_tid;
+            if let Some(transfer) = handoff.thread.ptrace_transfer.take() {
+                restore_or_release_ptrace_transfer(former_tid, transfer);
+            }
+            drop(handoff);
+        }
         drop(handoff_fds);
         drop(exit_fds);
         if let Some(group) = retarget_group {
@@ -18428,6 +18634,7 @@ pub(crate) fn queue_seized_group_stop_locked(proc: &mut Process, sig: u8) {
         proc.ptrace_stop_event_code = ev;
         proc.ptrace_in_group_stop = true;
         proc.ptrace_listening = false;
+        proc.ptrace_group_stop_sig = sig;
     }
 }
 
@@ -18557,6 +18764,7 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 proc.ptrace_syscall_orig_valid = false;
                 proc.ptrace_in_group_stop = false;
                 proc.ptrace_listening = false;
+                proc.ptrace_group_stop_sig = 0;
                 if proc.ptrace_restart_deadline.take().is_some() {
                     dec_active_ptrace_restart_deadlines();
                 }
