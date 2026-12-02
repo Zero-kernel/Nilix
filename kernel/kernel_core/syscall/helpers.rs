@@ -875,11 +875,10 @@ impl IoScratchBuffer {
                 .map_err(|_| SyscallError::EFAULT)?;
                 off += iov.iov_len;
             }
-            debug_assert_eq!(off, total_req);
-            Ok(Self::Stack {
-                buf,
-                len: total_req,
-            })
+            if off != total_req {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(Self::Stack { buf, len: off })
         } else {
             let mut tmp = Self::Heap(try_admitted_zeroed_io_buffer(total_req)?);
             let mut off = 0usize;
@@ -1749,7 +1748,8 @@ pub struct VfsExtendedCallbacks {
     pub rename_at: fn(i32, &str, i32, &str, bool) -> Result<(), SyscallError>,
     pub symlink_at: fn(&str, i32, &str) -> Result<(), SyscallError>,
     pub readlink_at: fn(i32, &str) -> Result<alloc::string::String, SyscallError>,
-    pub readlink_at_into: fn(i32, &str, &mut [u8]) -> Result<usize, SyscallError>,
+    pub readlink_at_into:
+        fn(i32, &str, &mut [u8]) -> Result<Result<usize, alloc::string::String>, SyscallError>,
     pub access_at: fn(i32, &str, i32, i32) -> Result<(), SyscallError>,
     pub fchdir: fn(i32) -> Result<(), SyscallError>,
     pub truncate_path: fn(&str, u64) -> Result<(), SyscallError>,

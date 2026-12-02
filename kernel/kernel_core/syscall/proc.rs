@@ -5051,19 +5051,18 @@ pub(super) fn sys_capget(
     }
 
     let read_caps_from_proc =
-        |proc_arc: &ProcessArc| -> Option<crate::process::FullCredentialsSnapshot> {
+        |proc_arc: &ProcessArc| -> Result<crate::process::FullCredentialsSnapshot, SyscallError> {
             let tp = proc_arc.lock();
-            let guard = tp.try_credentials_read()?;
-            Some(crate::process::FullCredentialsSnapshot::from_creds(&guard))
+            let guard = tp.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+            Ok(crate::process::FullCredentialsSnapshot::from_creds(&guard))
         };
     let target_creds = if pid_arg == 0 {
         if let Some(proc_arc) = entry_proc {
-            read_caps_from_proc(proc_arc).ok_or(SyscallError::ESRCH)?
+            read_caps_from_proc(proc_arc)?
         } else {
             let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
             crate::process::with_process_ref(caller_pid, read_caps_from_proc)
-                .flatten()
-                .ok_or(SyscallError::ESRCH)?
+                .ok_or(SyscallError::ESRCH)??
         }
     } else {
         let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;

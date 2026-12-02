@@ -184,7 +184,8 @@ impl FsContextHandle {
 
     /// Install `umask`, returning the previous value.
     pub fn set_umask(&self, umask: u16) -> u16 {
-        let prev = core::mem::replace(&mut self.inner.lock().umask, umask);
+        let mut shared = self.inner.lock();
+        let prev = core::mem::replace(&mut shared.umask, umask);
         crate::process::bump_fs_ctx_mutation_seq();
         prev
     }
@@ -213,7 +214,8 @@ impl FsContextHandle {
 
     /// Unconditional publication (boot and hosted fixtures).
     pub fn replace(&self, replacement: FsContextState) -> FsContextState {
-        let prev = core::mem::replace(&mut self.inner.lock().state, replacement);
+        let mut shared = self.inner.lock();
+        let prev = core::mem::replace(&mut shared.state, replacement);
         crate::process::bump_fs_ctx_mutation_seq();
         prev
     }
@@ -224,9 +226,10 @@ impl FsContextHandle {
         let displaced = {
             let mut shared = self.inner.lock();
             shared.umask = 0o022;
-            core::mem::replace(&mut shared.state, FsContextState::empty())
+            let prev = core::mem::replace(&mut shared.state, FsContextState::empty());
+            crate::process::bump_fs_ctx_mutation_seq();
+            prev
         };
-        crate::process::bump_fs_ctx_mutation_seq();
         drop(displaced);
     }
 
@@ -240,9 +243,10 @@ impl FsContextHandle {
         let displaced = {
             let mut shared = self.inner.lock();
             shared.umask = umask;
-            core::mem::replace(&mut shared.state, state)
+            let prev = core::mem::replace(&mut shared.state, state);
+            crate::process::bump_fs_ctx_mutation_seq();
+            prev
         };
-        crate::process::bump_fs_ctx_mutation_seq();
         drop(displaced);
     }
 }

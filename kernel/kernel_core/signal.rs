@@ -1753,6 +1753,9 @@ pub(crate) fn send_signal_self_fast(
     expected_group: Option<&Arc<process::ThreadGroup>>,
 ) -> Result<SignalAction, SignalError> {
     if matches!(scope, SignalScope::Process) && process_arc.lock().thread_group.members() > 1 {
+        // Drop `process_arc` before delegating so a fatal self-signal that
+        // enters `terminate_group_self_and_halt` never leaks this Arc.
+        drop(process_arc);
         return send_process_signal(
             pid,
             signal,

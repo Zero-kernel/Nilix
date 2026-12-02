@@ -169,7 +169,10 @@ pub(super) fn sys_fcntl(
             // per-fd CLOEXEC tracking exists (Process::cloexec_fds, R39-4) —
             // F_DUPFD_CLOEXEC is F_DUPFD + set_fd_cloexec on the new fd,
             // mirroring sys_dup3's O_CLOEXEC handling.
-            with_current_proc(&mut |process_arc| {
+            // Drop any rejected descriptor strictly OUTSIDE both the PCB lock
+            // and `PROCESS_TABLE.read()` (R155-3 lock-order invariant).
+            let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
+            let res = with_current_proc(&mut |process_arc| {
                 let mut proc = process_arc.lock();
 
                 if arg >= proc.effective_fd_limit() as u64 {
@@ -194,8 +197,7 @@ pub(super) fn sys_fcntl(
                 ) {
                     Ok(fd) => fd,
                     Err(rejected) => {
-                        drop(proc);
-                        drop(rejected);
+                        rejected_fd = Some(rejected);
                         return Err(SyscallError::EMFILE);
                     }
                 };
@@ -206,7 +208,9 @@ pub(super) fn sys_fcntl(
                 }
 
                 Ok(new_fd as usize)
-            })
+            });
+            drop(rejected_fd);
+            res
         }
 
         F_GETFD => {
@@ -3564,7 +3568,8 @@ pub(super) fn sys_dup(oldfd: i32, entry_proc: Option<&ProcessArc>) -> SyscallRes
         return Err(SyscallError::EBADF);
     }
 
-    let dup_in_proc = |proc_arc: &ProcessArc| -> SyscallResult {
+    let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
+    let mut dup_in_proc = |proc_arc: &ProcessArc| -> SyscallResult {
         let mut proc = proc_arc.lock();
 
         let cloned = proc
@@ -3576,9 +3581,8 @@ pub(super) fn sys_dup(oldfd: i32, entry_proc: Option<&ProcessArc>) -> SyscallRes
         let newfd = match proc.allocate_fd_with_cloexec(cloned, false) {
             Ok(fd) => fd,
             Err(rejected) => {
-                // A descriptor destructor may acquire socket/waiter locks.
-                drop(proc);
-                drop(rejected);
+                // Defer drop strictly outside both PCB lock and `PROCESS_TABLE.read()`.
+                rejected_fd = Some(rejected);
                 return Err(SyscallError::EMFILE);
             }
         };
@@ -3588,12 +3592,14 @@ pub(super) fn sys_dup(oldfd: i32, entry_proc: Option<&ProcessArc>) -> SyscallRes
         }
         Ok(newfd as usize)
     };
-    if let Some(proc_arc) = entry_proc {
+    let res = if let Some(proc_arc) = entry_proc {
         dup_in_proc(proc_arc)
     } else {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
         crate::process::with_process_ref(pid, dup_in_proc).ok_or(SyscallError::ESRCH)?
-    }
+    };
+    drop(rejected_fd);
+    res
 }
 
 /// sys_dup2 - 复制文件描述符到指定位置
@@ -3621,10 +3627,11 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) 
         };
     }
 
-    // R155-3 FIX: Extract old fd under lock, drop OUTSIDE to prevent
-    // lock inversion (Process → SocketFile::drop → waiters → Process).
+    // R155-3 FIX: Extract old or rejected fd under lock, drop strictly OUTSIDE
+    // both PCB lock and `PROCESS_TABLE.read()` to prevent lock inversion.
     let epoll_active = crate::epoll::has_active_instances();
-    let dup2_in_proc = |proc_arc: &ProcessArc| {
+    let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
+    let mut dup2_in_proc = |proc_arc: &ProcessArc| {
         let mut proc = proc_arc.lock();
         if newfd >= proc.effective_fd_limit() {
             return Err(SyscallError::EBADF);
@@ -3638,8 +3645,7 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) 
         let displaced = match proc.replace_fd_charged_with_cloexec(newfd, cloned, false) {
             Ok(displaced) => displaced,
             Err(rejected) => {
-                drop(proc);
-                drop(rejected);
+                rejected_fd = Some(rejected);
                 return Err(SyscallError::EMFILE);
             }
         };
@@ -3658,12 +3664,14 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) 
         };
         Ok((displaced, detach))
     };
-    let (old_fd_entry, detach_info) = if let Some(proc_arc) = entry_proc {
-        dup2_in_proc(proc_arc)?
+    let outcome = if let Some(proc_arc) = entry_proc {
+        dup2_in_proc(proc_arc)
     } else {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        crate::process::with_process_ref(pid, dup2_in_proc).ok_or(SyscallError::ESRCH)??
+        crate::process::with_process_ref(pid, dup2_in_proc).ok_or(SyscallError::ESRCH)?
     };
+    drop(rejected_fd);
+    let (old_fd_entry, detach_info) = outcome?;
     if let Some((tgid, wk, write_end)) = detach_info {
         crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
     }
@@ -3700,10 +3708,11 @@ pub(super) fn sys_dup3(
         return Err(SyscallError::EINVAL);
     }
 
-    // R155-3 FIX: Extract old fd under lock, drop OUTSIDE to prevent
-    // lock inversion (Process → SocketFile::drop → waiters → Process).
+    // R155-3 FIX: Extract old or rejected fd under lock, drop strictly OUTSIDE
+    // both PCB lock and `PROCESS_TABLE.read()` to prevent lock inversion.
     let epoll_active = crate::epoll::has_active_instances();
-    let dup3_in_proc = |proc_arc: &ProcessArc| {
+    let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
+    let mut dup3_in_proc = |proc_arc: &ProcessArc| {
         let mut proc = proc_arc.lock();
         if newfd >= proc.effective_fd_limit() {
             return Err(SyscallError::EBADF);
@@ -3718,8 +3727,7 @@ pub(super) fn sys_dup3(
             match proc.replace_fd_charged_with_cloexec(newfd, cloned, flags & O_CLOEXEC != 0) {
                 Ok(removed) => removed,
                 Err(rejected) => {
-                    drop(proc);
-                    drop(rejected);
+                    rejected_fd = Some(rejected);
                     return Err(SyscallError::EMFILE);
                 }
             };
@@ -3740,12 +3748,14 @@ pub(super) fn sys_dup3(
         };
         Ok((removed, detach))
     };
-    let (old_fd_entry, detach_info) = if let Some(proc_arc) = entry_proc {
-        dup3_in_proc(proc_arc)?
+    let outcome = if let Some(proc_arc) = entry_proc {
+        dup3_in_proc(proc_arc)
     } else {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        crate::process::with_process_ref(pid, dup3_in_proc).ok_or(SyscallError::ESRCH)??
+        crate::process::with_process_ref(pid, dup3_in_proc).ok_or(SyscallError::ESRCH)?
     };
+    drop(rejected_fd);
+    let (old_fd_entry, detach_info) = outcome?;
     if let Some((tgid, wk, write_end)) = detach_info {
         crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
     }
@@ -5317,33 +5327,36 @@ pub(super) fn sys_readlinkat(
     if path.is_null() || buf.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    if bufsiz == 0 {
+    // Linux readlink(2)/readlinkat(2) treat bufsiz as signed `ssize_t`: <= 0 is EINVAL.
+    if (bufsiz as isize) <= 0 {
         return Err(SyscallError::EINVAL);
     }
     let ext = get_vfs_extended_callbacks()?;
-    // Fast stack buffer for targets <= 256 bytes (zero heap allocation, zero
-    // 4 KiB memset, zero String allocation). If the returned length equals the
-    // stack capacity and the caller wants more bytes, fall back to `readlink_at`.
+    // Single user-path fetch, single VFS traversal, single LSM check: targets
+    // < 256 bytes stay completely on the stack (`Ok(copied)`); longer targets
+    // return `Err(target)` using the already-resolved inode.
     const SMALL_LINK_BUF: usize = 256;
     let mut small = [0u8; SMALL_LINK_BUF];
     let probe_len = bufsiz.min(SMALL_LINK_BUF);
-    let copied = with_user_path_str(path, |path_str| {
+    match with_user_path_str(path, |path_str| {
         (ext.readlink_at_into)(dirfd, path_str, &mut small[..probe_len])
-    })?;
-    if copied < SMALL_LINK_BUF || bufsiz <= SMALL_LINK_BUF {
-        if copied > 0 {
-            crate::usercopy::copy_to_user_safe(buf, &small[..copied])
-                .map_err(|_| SyscallError::EFAULT)?;
+    })? {
+        Ok(copied) => {
+            if copied > 0 {
+                crate::usercopy::copy_to_user_safe(buf, &small[..copied])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(copied)
         }
-        return Ok(copied);
+        Err(target) => {
+            let copy_len = target.len().min(bufsiz);
+            if copy_len > 0 {
+                crate::usercopy::copy_to_user_safe(buf, &target.as_bytes()[..copy_len])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(copy_len)
+        }
     }
-    let target = with_user_path_str(path, |path_str| (ext.readlink_at)(dirfd, path_str))?;
-    let copy_len = target.len().min(bufsiz);
-    if copy_len > 0 {
-        crate::usercopy::copy_to_user_safe(buf, &target.as_bytes()[..copy_len])
-            .map_err(|_| SyscallError::EFAULT)?;
-    }
-    Ok(copy_len)
 }
 
 /// faccessat(269) - 3-arg Linux syscall (dirfd, path, mode).

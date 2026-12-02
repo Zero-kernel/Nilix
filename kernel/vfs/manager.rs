@@ -1274,20 +1274,24 @@ fn vfs_readdir_callback(
 
     // Zero-allocation O(N) fast path for filesystems implementing direct wire
     // serialization (e.g., `RamFs`). Uses a 4 KiB stack staging buffer and a
-    // single `copy_to_user_safe`; preserves RF180-14 atomic cookie commit.
-    const FAST_WIRE_CAP: usize = 4096;
-    let fast_cap = max_bytes.min(FAST_WIRE_CAP);
-    let mut fast_wire = [0u8; FAST_WIRE_CAP];
-    if let Some(batch_res) = inode.readdir_dirent64_batch(start_offset, &mut fast_wire[..fast_cap])
-    {
-        let (written, next_offset) = batch_res.map_err(fs_error_to_syscall)?;
-        if written == 0 {
-            return Ok(0);
+    // single `copy_to_user_safe`; preserves RF180-14 atomic cookie commit and
+    // skips stack zeroing on non-batch filesystems.
+    if inode.supports_dirent64_batch() {
+        const FAST_WIRE_CAP: usize = 4096;
+        let fast_cap = max_bytes.min(FAST_WIRE_CAP);
+        let mut fast_wire = [0u8; FAST_WIRE_CAP];
+        if let Some(batch_res) =
+            inode.readdir_dirent64_batch(start_offset, &mut fast_wire[..fast_cap])
+        {
+            let (written, next_offset) = batch_res.map_err(fs_error_to_syscall)?;
+            if written == 0 {
+                return Ok(0);
+            }
+            kernel_core::usercopy::copy_to_user_safe(user_dst, &fast_wire[..written])
+                .map_err(|_| SyscallError::EFAULT)?;
+            *offset_guard = next_offset as u64;
+            return Ok(written);
         }
-        kernel_core::usercopy::copy_to_user_safe(user_dst, &fast_wire[..written])
-            .map_err(|_| SyscallError::EFAULT)?;
-        *offset_guard = next_offset as u64;
-        return Ok(written);
     }
 
     // R114-2 + R180-25: budget against the exact Linux wire record. `d_name`

@@ -364,6 +364,12 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotDir)
     }
 
+    /// True if `readdir_dirent64_batch` is implemented for this inode so
+    /// `vfs_readdir_callback` avoids zeroing a 4 KiB stack buffer on fallback FSs.
+    fn supports_dirent64_batch(&self) -> bool {
+        false
+    }
+
     /// Optional zero-allocation O(N) Linux `linux_dirent64` batch serializer.
     /// Writes complete 8-byte-aligned wire records into `dst` starting at
     /// `start_offset`, returning `Some(Ok((bytes_written, next_offset)))` on
@@ -1013,12 +1019,18 @@ impl Drop for SharedFileOffset {
                 crate::flock::release_owner(owner_id);
             }
         }
+        // SAFETY: `strong` just transitioned 1 -> 0 with Release/Acquire
+        // synchronization, so no other strong handle exists. Live
+        // `WeakSharedFileOffset` handles may concurrently read `strong`/`weak`
+        // via shared references, so we MUST NOT construct `&mut SharedFileOffsetInner`
+        // (which would assert `noalias` over the whole struct); project each
+        // payload field directly from the raw pointer, matching `Arc::drop_slow`.
         unsafe {
-            let inner_mut = self.ptr.as_mut();
-            ManuallyDrop::drop(&mut inner_mut.pending_context);
-            ManuallyDrop::drop(&mut inner_mut.fifo_end);
-            ManuallyDrop::drop(&mut inner_mut.owner);
-            ManuallyDrop::drop(&mut inner_mut.value);
+            let raw = self.ptr.as_ptr();
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).pending_context));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).fifo_end));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).owner));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).value));
         }
         release_shared_offset_weak(self.ptr);
     }
@@ -1644,16 +1656,31 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_writable() {
             return Err(SyscallError::EBADF);
         }
+        let sync = cur_flags.is_sync();
+        // R178-21 / RF178-17: match `FileHandle::write` — use inode-level
+        // atomic `append_write*` for O_APPEND and `write_buffered_at` for
+        // non-O_SYNC writes so ext2 buffered writeback and multi-FD append
+        // atomicity are preserved identically.
         let mut offset = self.offset.lock();
-        let write_pos = if cur_flags.is_append() {
-            self.inode.stat().map_err(SyscallError::from)?.size
-        } else {
-            *offset
-        };
-        let written = self
-            .inode
-            .write_at(write_pos, buf)
+        if cur_flags.is_append() {
+            let (written, final_offset) = if sync {
+                self.inode.append_write(buf)
+            } else {
+                self.inode.append_write_buffered(buf)
+            }
             .map_err(SyscallError::from)?;
+            if self.seekable {
+                *offset = final_offset;
+            }
+            return Ok(written);
+        }
+        let write_pos = *offset;
+        let written = if sync {
+            self.inode.write_at(write_pos, buf)
+        } else {
+            self.inode.write_buffered_at(write_pos, buf)
+        }
+        .map_err(SyscallError::from)?;
         if self.seekable {
             *offset = write_pos.saturating_add(written as u64);
         }

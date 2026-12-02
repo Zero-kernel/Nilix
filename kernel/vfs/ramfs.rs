@@ -1920,6 +1920,10 @@ impl Inode for RamFsInode {
         }
     }
 
+    fn supports_dirent64_batch(&self) -> bool {
+        matches!(self.kind, NodeKind::Dir { .. })
+    }
+
     fn readdir_dirent64_batch(
         &self,
         start_offset: usize,

@@ -455,6 +455,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
         let displaced_self = core::mem::replace(&mut proc.mount_ns, target_ns.clone());
         let displaced_children =
             core::mem::replace(&mut proc.mount_ns_for_children, target_ns.clone());
+        crate::process::bump_fs_ctx_mutation_seq();
         Ok(Ok((displaced_self, displaced_children, displaced_fs)))
     });
 

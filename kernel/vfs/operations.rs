@@ -2617,14 +2617,15 @@ impl Vfs {
 
     /// Zero-heap fast path for `readlink(2)` / `readlinkat(2)`: reads symlink
     /// targets `< 256` bytes directly on the stack without allocating a 4,097 B
-    /// heap buffer or `String`, falling back to `try_zeroed_buf(4097)` for long
-    /// targets while preserving exact `NameTooLong` and UTF-8 validation.
+    /// heap buffer or `String`. For targets `>= 256` bytes, reuses the already
+    /// resolved and LSM-authorized `path.inode` (single user fetch, single VFS
+    /// traversal, single LSM hook) and returns `Ok(Err(target_string))`.
     pub fn readlink_at_into(
         &self,
         dirfd: i32,
         name: &str,
         dst: &mut [u8],
-    ) -> Result<usize, FsError> {
+    ) -> Result<Result<usize, String>, FsError> {
         let context = OperationContext::current_for_path(name)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
         let path = self.observe(&context, |view| {
@@ -2656,17 +2657,14 @@ impl Vfs {
             core::str::from_utf8(&small[..size]).map_err(|_| FsError::Invalid)?;
             let copy_len = size.min(dst.len());
             dst[..copy_len].copy_from_slice(&small[..copy_len]);
-            return Ok(copy_len);
+            return Ok(Ok(copy_len));
         }
         let mut bytes = try_zeroed_buf(4097)?;
         let full_size = path.inode.read_at(0, &mut bytes)?;
         if full_size > 4096 {
             return Err(FsError::NameTooLong);
         }
-        core::str::from_utf8(&bytes[..full_size]).map_err(|_| FsError::Invalid)?;
-        let copy_len = full_size.min(dst.len());
-        dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
-        Ok(copy_len)
+        Ok(Err(try_string_from_utf8_slice(&bytes[..full_size])?))
     }
 
     pub fn access_at(&self, dirfd: i32, name: &str, mode: i32, flags: i32) -> Result<(), FsError> {

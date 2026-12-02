@@ -11134,7 +11134,11 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             }
             None => (AdmittedMap::new(HeapClass::CoreProcess), None),
         };
-        let old_fs = thread.fs.map(|fs| core::mem::replace(&mut proc.fs, fs));
+        let old_fs = thread.fs.map(|fs| {
+            let prev = core::mem::replace(&mut proc.fs, fs);
+            bump_fs_ctx_mutation_seq();
+            prev
+        });
         (
             TakenExecHandoff {
                 elf_data,
