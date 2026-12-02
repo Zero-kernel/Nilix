@@ -214,6 +214,19 @@ pub(super) fn stdin_finish_wait() -> bool {
         x86_64::instructions::interrupts::enable_and_hlt();
     }
 
+    if !aborted {
+        if let Some(pid) = current_pid() {
+            if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+                STDIN_WAITERS.lock().retain(|&p| p != pid);
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => return true,
+                    super::ptrace::WaitPtraceAction::ContinueWait
+                    | super::ptrace::WaitPtraceAction::None => {}
+                }
+            }
+        }
+    }
+
     aborted
 }
 

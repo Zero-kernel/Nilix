@@ -252,9 +252,7 @@ impl EventFdInstance {
             }
 
             if let Some(pid) = current_pid() {
-                if crate::process::wait_should_abort(pid)
-                    || crate::signal::has_deliverable_signal(pid)
-                {
+                if crate::syscall::should_interrupt_blocking_wait(pid) {
                     return Err(SyscallError::EINTR);
                 }
             }
@@ -320,9 +318,7 @@ impl EventFdInstance {
             }
 
             if let Some(pid) = current_pid() {
-                if crate::process::wait_should_abort(pid)
-                    || crate::signal::has_deliverable_signal(pid)
-                {
+                if crate::syscall::should_interrupt_blocking_wait(pid) {
                     return Err(SyscallError::EINTR);
                 }
             }
@@ -716,9 +712,7 @@ impl TimerFdInstance {
             }
 
             if let Some(pid) = current_pid() {
-                if crate::process::wait_should_abort(pid)
-                    || crate::signal::has_deliverable_signal(pid)
-                {
+                if crate::syscall::should_interrupt_blocking_wait(pid) {
                     return Err(SyscallError::EINTR);
                 }
             }
@@ -1120,7 +1114,13 @@ impl SignalFdInstance {
             if nonblock {
                 return Err(SyscallError::EAGAIN);
             }
-            if other_deliverable || crate::process::wait_should_abort(pid) {
+            if other_deliverable
+                || crate::process::wait_should_abort(pid)
+                || matches!(
+                    crate::syscall::maybe_handle_ptrace_stop_in_wait(pid),
+                    crate::syscall::WaitPtraceAction::AbortToSyscallExit
+                )
+            {
                 return Err(SyscallError::EINTR);
             }
 

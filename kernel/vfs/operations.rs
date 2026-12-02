@@ -1378,13 +1378,14 @@ impl Vfs {
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let current = path::resolve(
+            let current = path::resolve_with_expire_policy(
                 &context,
                 &view,
                 name,
                 ResolveFlags::empty(),
                 final_link,
                 false,
+                (flags & MNT_EXPIRE) == 0,
             )
             .and_then(|r| r.found())
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -1569,7 +1570,16 @@ impl Vfs {
         let _topology = topology::read();
         let view = table.view.read();
         context.revalidate()?;
-        let resolved = path::resolve(context, &view, name, flags, final_link, false)?.found()?;
+        let resolved = path::resolve_with_expire_policy(
+            context,
+            &view,
+            name,
+            flags,
+            final_link,
+            false,
+            clear_expire,
+        )?
+        .found()?;
         if clear_expire {
             resolved.mount.clear_expire_mark();
         }

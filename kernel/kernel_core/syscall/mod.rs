@@ -182,10 +182,12 @@ pub use memory::{
 };
 pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
-pub(crate) use ptrace::make_ptrace_siginfo_with_code;
 pub use ptrace::{
     handle_ptrace_breakpoint_trap, handle_ptrace_debug_trap, handle_ptrace_irq_stop,
-    PtraceTrapOutcome,
+    has_pending_ptrace_wait_stop, should_interrupt_blocking_wait, PtraceTrapOutcome,
+};
+pub(crate) use ptrace::{
+    make_ptrace_siginfo_with_code, maybe_handle_ptrace_stop_in_wait, WaitPtraceAction,
 };
 pub(crate) use signal::reset_sigactions_for_exec;
 pub use signal::{

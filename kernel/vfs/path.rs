@@ -1160,6 +1160,7 @@ fn cross_down(
     view: &MountView,
     context: &OperationContext,
     no_xdev: bool,
+    clear_expire: bool,
 ) -> Result<ResolvedPath, FsError> {
     // Mounts can only cover directory inodes (enforced by `insert_mount`).
     // Regular files / symlinks / sockets and single-mount namespaces can never
@@ -1189,6 +1190,9 @@ fn cross_down(
         }
         if context.uid != 0 && !context.permits_dac(&path.inode.dac_meta()?, false, false, true) {
             return Err(FsError::PermDenied);
+        }
+        if clear_expire {
+            mount.clear_expire_mark();
         }
         path = mount.root(view.epoch);
     }
@@ -1452,6 +1456,18 @@ pub(crate) fn resolve(
     final_link: FinalLink,
     allow_missing: bool,
 ) -> Result<Resolution, FsError> {
+    resolve_with_expire_policy(context, view, input, flags, final_link, allow_missing, true)
+}
+
+pub(crate) fn resolve_with_expire_policy(
+    context: &OperationContext,
+    view: &MountView,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+    clear_expire: bool,
+) -> Result<Resolution, FsError> {
     resolve_at_inner(
         context,
         view,
@@ -1461,6 +1477,7 @@ pub(crate) fn resolve(
         final_link,
         allow_missing,
         false,
+        clear_expire,
     )
     .map(|(res, _, _, _)| res)
 }
@@ -1488,8 +1505,9 @@ pub(crate) fn resolve_with_canonical_path(
     flags: ResolveFlags,
     final_link: FinalLink,
 ) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
-    let (res, canonical, binding, _) =
-        resolve_at_inner(context, view, None, input, flags, final_link, false, true)?;
+    let (res, canonical, binding, _) = resolve_at_inner(
+        context, view, None, input, flags, final_link, false, true, true,
+    )?;
     Ok((res.found()?, canonical, binding))
 }
 
@@ -1503,8 +1521,9 @@ pub(crate) fn resolve_at_with_canonical_path(
     flags: ResolveFlags,
     final_link: FinalLink,
 ) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
-    let (res, canonical, binding, _) =
-        resolve_at_inner(context, view, base, input, flags, final_link, false, true)?;
+    let (res, canonical, binding, _) = resolve_at_inner(
+        context, view, base, input, flags, final_link, false, true, true,
+    )?;
     Ok((res.found()?, canonical, binding))
 }
 
@@ -1535,6 +1554,7 @@ pub(crate) fn resolve_at(
         final_link,
         allow_missing,
         false,
+        true,
     )
     .map(|(res, _, _, _)| res)
 }
@@ -1561,6 +1581,7 @@ pub(crate) fn resolve_at_tracked(
         final_link,
         allow_missing,
         false,
+        true,
     )
     .map(|(res, _, _, stable)| (res, stable))
 }
@@ -1575,6 +1596,7 @@ fn resolve_at_inner(
     final_link: FinalLink,
     allow_missing: bool,
     want_canonical: bool,
+    clear_expire: bool,
 ) -> Result<(Resolution, Option<String>, ExecBinding, bool), FsError> {
     validate_path(input)?;
     if flags.bits() & !0x3f != 0 || (flags.beneath() && flags.in_root()) {
@@ -1630,6 +1652,9 @@ fn resolve_at_inner(
     // overmount must not retarget it; only a name lookup enters a mount edge.
     // Borrow `input` directly with zero heap allocation; allocate an owned
     // buffer only if a symlink expansion actually occurs.
+    if clear_expire {
+        current.mount.clear_expire_mark();
+    }
     let mut pending_owned: Option<String> = None;
     let mut cursor = 0;
     let mut symlinks = 0;
@@ -1734,6 +1759,9 @@ fn resolve_at_inner(
                 parent(&current, &boundary, view, false, flags.no_xdev())?
             {
                 current = up;
+                if clear_expire {
+                    current.mount.clear_expire_mark();
+                }
             } else if flags.beneath() {
                 return Err(FsError::CrossDev);
             }
@@ -1778,7 +1806,7 @@ fn resolve_at_inner(
         if !want_canonical && !inode.is_symlink() {
             current.inode = inode;
             current.epoch = view.epoch;
-            current = cross_down(current, view, context, flags.no_xdev())?;
+            current = cross_down(current, view, context, flags.no_xdev(), clear_expire)?;
             if all_static_fs && !is_static_topology_fs(&current.mount.fs) {
                 all_static_fs = false;
             }
@@ -1795,6 +1823,7 @@ fn resolve_at_inner(
             view,
             context,
             flags.no_xdev(),
+            clear_expire,
         )?;
         if all_static_fs && !is_static_topology_fs(&next.mount.fs) {
             all_static_fs = false;
@@ -1853,6 +1882,9 @@ fn resolve_at_inner(
                     return Err(FsError::CrossDev);
                 }
                 current = view.canonical(&magic_handle.target)?;
+                if clear_expire {
+                    current.mount.clear_expire_mark();
+                }
                 last_step = None;
                 carried_exec = if want_canonical {
                     Some((magic_handle, magic_fallback))

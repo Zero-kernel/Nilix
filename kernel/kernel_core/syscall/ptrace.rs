@@ -1399,6 +1399,57 @@ pub(crate) fn maybe_handle_ptrace_stop_in_wait(pid: ProcessId) -> WaitPtraceActi
     }
 }
 
+/// Non-blocking probe for spin/pre-park loops: returns `true` when `pid` has a
+/// pending ptrace stop request or traced unblocked signal that should exit the
+/// spin loop and be handled outside resource locks.
+#[inline]
+pub fn has_pending_ptrace_wait_stop(pid: ProcessId) -> bool {
+    if crate::process::active_ptrace_count() == 0 {
+        return false;
+    }
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let proc = proc_arc.lock();
+    if proc.tracer_pid.is_none() {
+        return false;
+    }
+    if proc.ptrace_request_stop_sig != 0 {
+        return true;
+    }
+    if proc.wait_pending_bits() == 0 {
+        return false;
+    }
+    let actions = *proc.sigactions.lock();
+    crate::signal::select_for_delivery(
+        proc.wait_pending_bits(),
+        proc.blocked,
+        proc.in_signal_handler,
+        &actions,
+        crate::signal::DeliveryMode::AnyUnblocked,
+    )
+    .is_some()
+}
+
+/// Unified blocking-wait interrupt check for WaitQueue loops (`pipe`, `socket`,
+/// `eventfd`, `unix_socket`, `fifo`, `flock`, etc.) called strictly OUTSIDE
+/// resource locks.
+///
+/// Consumes any pending `PTRACE_ATTACH`/`PTRACE_INTERRUPT` stop request or
+/// unblocked ptrace signal-delivery stop in place before deciding whether the
+/// caller should unwind with `EINTR` or keep waiting.
+#[inline]
+pub fn should_interrupt_blocking_wait(pid: ProcessId) -> bool {
+    if crate::process::wait_should_abort(pid) {
+        return true;
+    }
+    match maybe_handle_ptrace_stop_in_wait(pid) {
+        WaitPtraceAction::AbortToSyscallExit => true,
+        WaitPtraceAction::ContinueWait => false,
+        WaitPtraceAction::None => crate::signal::has_deliverable_signal(pid),
+    }
+}
+
 /// Complete any tracer-approved signal disposition after an in-wait ptrace stop
 /// resumes: fatal signals abort the wait, job-control stops park in-place and
 /// resume waiting after `SIGCONT`, ignored signals resume waiting with zero
@@ -1547,6 +1598,7 @@ pub(crate) fn maybe_commit_ptrace_interrupt_restart(
         return;
     }
     if installed_handler_frame
+        || *ret_val != SyscallError::EINTR.as_i64()
         || (proc.ptrace_orig_rax as i64) < 0
         || proc
             .pending_kill

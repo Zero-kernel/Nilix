@@ -761,7 +761,10 @@ impl Pipe {
             }
             if (iter & 31) == 31 {
                 if let Some(pid) = current_pid() {
-                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                    if wait_should_abort(pid)
+                        || kernel_core::signal::has_deliverable_signal(pid)
+                        || kernel_core::syscall::has_pending_ptrace_wait_stop(pid)
+                    {
                         return false;
                     }
                 }
@@ -806,7 +809,10 @@ impl Pipe {
             }
             if (iter & 31) == 31 {
                 if let Some(pid) = current_pid() {
-                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                    if wait_should_abort(pid)
+                        || kernel_core::signal::has_deliverable_signal(pid)
+                        || kernel_core::syscall::has_pending_ptrace_wait_stop(pid)
+                    {
                         return false;
                     }
                 }
@@ -856,7 +862,7 @@ impl Pipe {
         let mut waited = false;
         loop {
             if let Some(pid) = current_pid() {
-                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                     if waited {
                         self.pass_on_read_wake();
                     }
@@ -942,9 +948,7 @@ impl Pipe {
                         return Err(PipeError::Closed);
                     }
                     if let Some(pid) = current_pid() {
-                        if wait_should_abort(pid)
-                            || kernel_core::signal::has_deliverable_signal(pid)
-                        {
+                        if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                             if waited {
                                 self.pass_on_read_wake();
                             }
@@ -968,7 +972,7 @@ impl Pipe {
         let mut waited = false;
         loop {
             if let Some(pid) = current_pid() {
-                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                     if waited {
                         self.pass_on_read_wake();
                     }
@@ -1034,9 +1038,7 @@ impl Pipe {
                         return Err(PipeError::Closed);
                     }
                     if let Some(pid) = current_pid() {
-                        if wait_should_abort(pid)
-                            || kernel_core::signal::has_deliverable_signal(pid)
-                        {
+                        if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                             if waited {
                                 self.pass_on_read_wake();
                             }
@@ -1081,7 +1083,7 @@ impl Pipe {
         loop {
             if waited {
                 if let Some(pid) = current_pid() {
-                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                    if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                         self.pass_on_read_wake();
                         return Err(PipeReadTransactionError::Pipe(PipeError::Interrupted));
                     }
@@ -1142,7 +1144,7 @@ impl Pipe {
 
             if !waited {
                 if let Some(pid) = current_pid() {
-                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                    if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(PipeReadTransactionError::Pipe(PipeError::Interrupted));
                     }
                 }
@@ -1219,9 +1221,7 @@ impl Pipe {
                         return Err(PipeReadTransactionError::Pipe(PipeError::Closed));
                     }
                     if let Some(pid) = current_pid() {
-                        if wait_should_abort(pid)
-                            || kernel_core::signal::has_deliverable_signal(pid)
-                        {
+                        if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                             if waited {
                                 self.pass_on_read_wake();
                             }
@@ -1262,7 +1262,7 @@ impl Pipe {
         let mut waited = false;
         loop {
             if let Some(pid) = current_pid() {
-                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                     if waited {
                         self.pass_on_read_wake();
                     }
@@ -1386,9 +1386,7 @@ impl Pipe {
                         return Err(PipeReadTransactionError::Pipe(PipeError::Closed));
                     }
                     if let Some(pid) = current_pid() {
-                        if wait_should_abort(pid)
-                            || kernel_core::signal::has_deliverable_signal(pid)
-                        {
+                        if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                             if waited {
                                 self.pass_on_read_wake();
                             }
@@ -1410,7 +1408,7 @@ impl Pipe {
         }
         loop {
             if let Some(pid) = current_pid() {
-                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                     return Err(PipeError::Interrupted);
                 }
             }
@@ -1473,9 +1471,7 @@ impl Pipe {
                         return Err(PipeError::Closed);
                     }
                     if let Some(pid) = current_pid() {
-                        if wait_should_abort(pid)
-                            || kernel_core::signal::has_deliverable_signal(pid)
-                        {
+                        if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                             return Err(PipeError::Interrupted);
                         }
                     }
@@ -1509,7 +1505,7 @@ impl Pipe {
         let mut total_written = 0usize;
         while total_written < src.len() {
             if let Some(pid) = current_pid() {
-                if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                     return if total_written > 0 {
                         Ok(total_written)
                     } else {
@@ -1609,9 +1605,7 @@ impl Pipe {
                         return Err(PipeError::Closed);
                     }
                     if let Some(pid) = current_pid() {
-                        if wait_should_abort(pid)
-                            || kernel_core::signal::has_deliverable_signal(pid)
-                        {
+                        if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                             return Err(PipeError::Interrupted);
                         }
                     }
@@ -1633,7 +1627,7 @@ impl Pipe {
         loop {
             if waited {
                 if let Some(pid) = current_pid() {
-                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                    if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(PipeError::Interrupted);
                     }
                 }
@@ -1666,7 +1660,7 @@ impl Pipe {
 
             if !waited {
                 if let Some(pid) = current_pid() {
-                    if wait_should_abort(pid) || kernel_core::signal::has_deliverable_signal(pid) {
+                    if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(PipeError::Interrupted);
                     }
                 }
@@ -1721,9 +1715,7 @@ impl Pipe {
                         return Err(PipeError::Closed);
                     }
                     if let Some(pid) = current_pid() {
-                        if wait_should_abort(pid)
-                            || kernel_core::signal::has_deliverable_signal(pid)
-                        {
+                        if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                             return Err(PipeError::Interrupted);
                         }
                     }

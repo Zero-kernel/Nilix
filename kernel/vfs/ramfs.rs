@@ -474,8 +474,7 @@ impl Drop for FifoEnd {
 #[inline]
 fn fifo_should_interrupt() -> bool {
     if let Some(pid) = kernel_core::current_pid() {
-        kernel_core::process::wait_should_abort(pid)
-            || kernel_core::signal::has_deliverable_signal(pid)
+        kernel_core::syscall::should_interrupt_blocking_wait(pid)
     } else {
         false
     }

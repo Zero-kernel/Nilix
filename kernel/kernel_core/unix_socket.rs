@@ -1968,9 +1968,7 @@ pub fn send_unix_message(
             }
             TryPushOutcome::RingBusy => {
                 if let Some(pid) = crate::process::current_pid() {
-                    if crate::process::wait_should_abort(pid)
-                        || crate::signal::has_deliverable_signal(pid)
-                    {
+                    if crate::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(SyscallError::EINTR);
                     }
                 }
@@ -2104,9 +2102,7 @@ where
             .is_err()
         {
             if let Some(pid) = crate::process::current_pid() {
-                if crate::process::wait_should_abort(pid)
-                    || crate::signal::has_deliverable_signal(pid)
-                {
+                if crate::syscall::should_interrupt_blocking_wait(pid) {
                     return Err(SyscallError::EINTR);
                 }
             }
@@ -2326,9 +2322,7 @@ where
                 return Err(SyscallError::EAGAIN);
             }
             if let Some(pid) = crate::process::current_pid() {
-                if crate::process::wait_should_abort(pid)
-                    || crate::signal::has_deliverable_signal(pid)
-                {
+                if crate::syscall::should_interrupt_blocking_wait(pid) {
                     return Err(SyscallError::EINTR);
                 }
             }
@@ -2497,8 +2491,7 @@ pub fn begin_unix_recv(
             return Err(SyscallError::EAGAIN);
         }
         if let Some(pid) = crate::process::current_pid() {
-            if crate::process::wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
-            {
+            if crate::syscall::should_interrupt_blocking_wait(pid) {
                 return Err(SyscallError::EINTR);
             }
         }
@@ -2878,9 +2871,7 @@ pub fn begin_unix_recv(
             }
             Step::RingBusy => {
                 if let Some(pid) = crate::process::current_pid() {
-                    if crate::process::wait_should_abort(pid)
-                        || crate::signal::has_deliverable_signal(pid)
-                    {
+                    if crate::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(SyscallError::EINTR);
                     }
                 }

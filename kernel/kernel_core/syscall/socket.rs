@@ -436,6 +436,15 @@ impl KernelSocketWaitHooks {
         }
 
         if let Some(outcome) = immediate {
+            if outcome == net::WaitOutcome::Interrupted {
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::ContinueWait => {
+                        return net::WaitOutcome::Woken;
+                    }
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit
+                    | super::ptrace::WaitPtraceAction::None => {}
+                }
+            }
             return outcome;
         }
 
@@ -562,6 +571,16 @@ impl KernelSocketWaitHooks {
         // Check if we were marked as timed out (by timer callback or inline check)
         if crate::process::consume_socket_timeout(pid, my_gen) {
             return net::WaitOutcome::TimedOut;
+        }
+
+        if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    return net::WaitOutcome::Interrupted;
+                }
+                super::ptrace::WaitPtraceAction::ContinueWait
+                | super::ptrace::WaitPtraceAction::None => {}
+            }
         }
 
         net::WaitOutcome::Woken
@@ -2178,7 +2197,7 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         // TCP_CONNECT_TIMEOUT (5s): SIGKILL/EINTR were delayed the whole window. Abort the
         // connect attempt and return EINTR so the task unwinds to its safe point.
         if let Some(pid) = current_pid() {
-            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+            if super::should_interrupt_blocking_wait(pid) {
                 net::socket_table().abort_tcp_connect(&socket);
                 return Err(SyscallError::EINTR);
             }
@@ -3776,8 +3795,7 @@ pub(super) fn sys_recvmmsg(
                     match sys_recvmsg(fd, hdr_ptr, (per_msg_flags | MSG_DONTWAIT) as i32) {
                         Ok(n) => break RecvMmsgStep::Got(n),
                         Err(SyscallError::EAGAIN) => {
-                            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
-                            {
+                            if super::should_interrupt_blocking_wait(pid) {
                                 break RecvMmsgStep::Err(SyscallError::EINTR);
                             }
                             let now = crate::time::monotonic_ns();
@@ -3809,9 +3827,7 @@ pub(super) fn sys_recvmmsg(
                                     }
                                     immediate_retries = immediate_retries.saturating_add(1);
                                     if immediate_retries > 2 {
-                                        if wait_should_abort(pid)
-                                            || crate::signal::has_deliverable_signal(pid)
-                                        {
+                                        if super::should_interrupt_blocking_wait(pid) {
                                             break RecvMmsgStep::Err(SyscallError::EINTR);
                                         }
                                         yield_with_deferred_work();
