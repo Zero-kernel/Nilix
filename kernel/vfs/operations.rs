@@ -1072,30 +1072,14 @@ impl Vfs {
                 return Err(SyscallError::EINVAL);
             }
             if (flags & MS_REC) != 0 {
-                // Collect every affected mount into `targets` BEFORE mutating
-                // any propagation mode so an allocation failure leaves the
-                // entire subtree completely unchanged.
-                let mut targets: mm::AdmittedVec<Arc<Mount>> =
-                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
-                targets
-                    .try_push(Arc::clone(&current.mount))
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                let mut idx = 0usize;
-                while idx < targets.len() {
-                    let parent_id = targets[idx].id;
-                    idx += 1;
-                    for m in view.mounts.values() {
-                        if m.parent.as_ref().map(|p| p.id) == Some(parent_id)
-                            && !targets.iter().any(|seen| seen.id == m.id)
-                        {
-                            targets
-                                .try_push(Arc::clone(m))
-                                .map_err(|_| SyscallError::ENOMEM)?;
-                        }
+                // Collect every affected mount ID via a single O(N log N)
+                // parent->children edge index BEFORE mutating any propagation
+                // mode so an allocation failure leaves the entire subtree unchanged.
+                let subtree_ids = Self::collect_mount_subtree_ids(&view.mounts, current.mount.id)?;
+                for &mid in subtree_ids.iter() {
+                    if let Some(m) = view.mounts.get(&mid) {
+                        m.set_propagation(new_prop);
                     }
-                }
-                for m in targets.iter() {
-                    m.set_propagation(new_prop);
                 }
             } else {
                 current.mount.set_propagation(new_prop);
@@ -1427,30 +1411,24 @@ impl Vfs {
             drop(current);
             drop(target);
 
-            let mut to_remove: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-            to_remove
-                .try_push(target_mount_id)
-                .map_err(|_| SyscallError::ENOMEM)?;
-
-            // Collect direct & transitive submounts.
-            let mut idx = 0usize;
-            while idx < to_remove.len() {
-                let parent_id = to_remove[idx];
-                idx += 1;
-                for m in view.mounts.values() {
-                    if m.parent.as_ref().map(|p| p.id) == Some(parent_id)
-                        && !to_remove.iter().any(|&id| id == m.id)
-                    {
-                        if (flags & MNT_DETACH) == 0 {
-                            if let Some(tm) = view.mounts.get(&target_mount_id) {
-                                tm.clear_expire_mark();
-                            }
-                            return Err(SyscallError::EBUSY);
-                        }
-                        to_remove.try_push(m.id).map_err(|_| SyscallError::ENOMEM)?;
+            let to_remove = if (flags & MNT_DETACH) == 0 {
+                if view.mounts.values().any(|m| {
+                    m.parent.as_ref().map(|p| p.id) == Some(target_mount_id)
+                        && m.id != target_mount_id
+                }) {
+                    if let Some(tm) = view.mounts.get(&target_mount_id) {
+                        tm.clear_expire_mark();
                     }
+                    return Err(SyscallError::EBUSY);
                 }
-            }
+                let mut single: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                single
+                    .try_push(target_mount_id)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                single
+            } else {
+                Self::collect_mount_subtree_ids(&view.mounts, target_mount_id)?
+            };
 
             // Ordinary unmount (and MNT_EXPIRE) must reject mounts with active users
             // (open file descriptions, process cwd/root, or live exec handles, including
@@ -1518,6 +1496,55 @@ impl Vfs {
         }
         drop(removed_mounts);
         Ok(())
+    }
+
+    /// Collect `root_id` and every transitive descendant mount ID in `mounts`
+    /// using a single sorted `(parent_id, child_id)` edge table so each mount
+    /// edge is visited once (`O(N log N)` worst case even near the 4,096-mount
+    /// limit) under the global topology write lock.
+    fn collect_mount_subtree_ids(
+        mounts: &mm::AdmittedMap<u64, Arc<Mount>>,
+        root_id: u64,
+    ) -> Result<mm::AdmittedVec<u64>, kernel_core::SyscallError> {
+        use kernel_core::SyscallError;
+
+        let max_nodes = mounts.len();
+        let mut edges: mm::AdmittedVec<(u64, u64)> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        edges
+            .try_reserve(max_nodes)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for m in mounts.values() {
+            if let Some(ref parent) = m.parent {
+                if parent.id != m.id {
+                    edges
+                        .try_push((parent.id, m.id))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
+        }
+        edges.as_mut_slice().sort_unstable();
+
+        let mut result: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        result.try_push(root_id).map_err(|_| SyscallError::ENOMEM)?;
+        let mut idx = 0usize;
+        while idx < result.len() {
+            let cur_parent = result[idx];
+            idx += 1;
+            let slice = edges.as_slice();
+            let start = slice.partition_point(|&(p, _)| p < cur_parent);
+            for &(p, child_id) in &slice[start..] {
+                if p != cur_parent {
+                    break;
+                }
+                if result.len() >= max_nodes {
+                    break;
+                }
+                result
+                    .try_push(child_id)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+        Ok(result)
     }
 
     fn lookup_using(
@@ -3999,7 +4026,19 @@ impl Vfs {
         nofollow: bool,
         empty_path: bool,
     ) -> Result<(), FsError> {
+        const AT_FDCWD: i32 = -100;
         let context = OperationContext::current()?;
+        if name.is_empty() && empty_path && dirfd != AT_FDCWD {
+            let handle = Self::fd_file_handle(&context, dirfd)?;
+            let _writer_guard = match handle.pinned_mount() {
+                Some(m) => {
+                    m.clear_expire_mark();
+                    Some(crate::path::MountWriterGuard::try_acquire(m)?)
+                }
+                None => None,
+            };
+            return self.apply_chown_on_inode(&context, handle.inode(), uid, gid);
+        }
         let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)?;
         let final_link = if nofollow {
             FinalLink::Return
