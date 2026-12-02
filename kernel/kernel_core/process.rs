@@ -4548,17 +4548,17 @@ pub struct Process {
     pub ptrace_irq_rip_rflags: Option<(u64, u64)>,
     /// Last 128-byte Linux `siginfo_t` for `PTRACE_GETSIGINFO`/`PTRACE_SETSIGINFO`.
     pub ptrace_siginfo: [u8; 128],
-    /// Generation-bound non-child tracer `(tracer_pid, tracer_gen)` awaiting exit status
-    /// on a zombie tracee (cleared when tracer consumes it, tracer exits, or natural
-    /// parent transfers it to the tracer's report queue on reap).
+    /// Transient in-flight handoff marker `(tracer_pid, tracer_gen)` held ONLY
+    /// while `terminate_process` is enqueuing a non-child `PtraceExitReport`
+    /// (before `teardown_done` is published) so concurrent `waitpid` does not
+    /// observe spurious `ECHILD` during teardown.
     pub ptrace_exit_tracer: Option<(ProcessId, u64)>,
-    /// True while a consuming waiter holds a claim on `ptrace_exit_tracer` during
-    /// userspace copyout (survives concurrent natural-parent reap via transfer).
-    pub ptrace_exit_claimed: bool,
     /// Real UID captured at process exit for `waitid` `si_uid` even after reap.
     pub exit_uid: u32,
     /// Per-thread signal injected by tracer via `PTRACE_CONT`/`SYSCALL`/`SINGLESTEP`/`DETACH`.
     pub ptrace_injected_sig: Option<crate::signal::Signal>,
+    /// Preserved (or `PTRACE_SETSIGINFO`-edited) `SigInfo` paired with `ptrace_injected_sig`.
+    pub ptrace_injected_siginfo: Option<crate::signal::SigInfo>,
     /// Number of currently attached tracees owned by this tracer (used to
     /// pre-reserve one `ptrace_exit_reports` slot per outstanding attachment).
     pub ptrace_attached_count: usize,
@@ -5646,9 +5646,9 @@ impl Process {
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
                 ptrace_exit_tracer: _,
-                ptrace_exit_claimed: _,
                 exit_uid: _,
                 ptrace_injected_sig: _,
+                ptrace_injected_siginfo: _,
                 ptrace_attached_count: _,
                 ptrace_exit_reports: _,
                 priority: _,
@@ -5798,9 +5798,9 @@ impl Process {
         addr_of_mut!((*dst).ptrace_irq_rip_rflags).write(None);
         addr_of_mut!((*dst).ptrace_siginfo).write([0u8; 128]);
         addr_of_mut!((*dst).ptrace_exit_tracer).write(None);
-        addr_of_mut!((*dst).ptrace_exit_claimed).write(false);
         addr_of_mut!((*dst).exit_uid).write(0);
         addr_of_mut!((*dst).ptrace_injected_sig).write(None);
+        addr_of_mut!((*dst).ptrace_injected_siginfo).write(None);
         addr_of_mut!((*dst).ptrace_attached_count).write(0);
         addr_of_mut!((*dst).ptrace_exit_reports).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).priority).write(priority);
@@ -8525,9 +8525,9 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
                 ptrace_exit_tracer: _,
-                ptrace_exit_claimed: _,
                 exit_uid: _,
                 ptrace_injected_sig: _,
+                ptrace_injected_siginfo: _,
                 ptrace_attached_count: _,
                 ptrace_exit_reports: _,
                 priority: _,
@@ -8672,9 +8672,9 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_irq_rip_rflags = None;
         proc.ptrace_siginfo = [0u8; 128];
         proc.ptrace_exit_tracer = None;
-        proc.ptrace_exit_claimed = false;
         proc.exit_uid = 0;
         proc.ptrace_injected_sig = None;
+        proc.ptrace_injected_siginfo = None;
         proc.ptrace_attached_count = 0;
         proc.ptrace_exit_reports.clear();
         proc.priority = priority;
@@ -12439,17 +12439,52 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
         assert_eq!(current_pid(), Some(pid));
         // IF-off lookup and observation are try-only. All Arc/guard temporaries
         // are gone before either scheduling, HLT, or local fatal termination.
+        let mut notify_tracer: Option<ProcessId> = None;
         let state = match try_get_process(pid) {
             None => StopBarrierState::Wait,
             Some(None) => panic!("executing stopped task disappeared"),
             Some(Some(arc)) => {
                 let observed = match arc.try_lock() {
-                    Some(proc) => stop_barrier_state(&proc, pid, generation),
+                    Some(mut proc) => {
+                        // Wave 4: Rendezvous with pending PTRACE_ATTACH or
+                        // PTRACE_INTERRUPT while parked in a job-control stop:
+                        // bind our live user frame, publish the ptrace stop,
+                        // preserve `proc.stopped`, and notify the tracer.
+                        if let Some(tpid) = proc.tracer_pid {
+                            if !proc.ptrace_stopped && proc.ptrace_request_stop_sig != 0 {
+                                let (fp, owner) = crate::syscall::current_syscall_frame_binding();
+                                if crate::syscall::is_valid_frame_binding(fp, owner, pid) {
+                                    proc.saved_frame_ptr = fp;
+                                    proc.saved_frame_owner = owner;
+                                }
+                                let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
+                                let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+                                proc.ptrace_stopped = true;
+                                proc.ptrace_stop_sig = req_sig;
+                                proc.ptrace_stop_event_code = req_ev;
+                                proc.ptrace_stop_pending = true;
+                                proc.state = ProcessState::Stopped;
+                                notify_tracer = Some(tpid);
+                            }
+                        }
+                        if (proc.stopped || proc.ptrace_stopped)
+                            && !proc.pending_kill.load(Ordering::Acquire)
+                            && proc.state != ProcessState::Stopped
+                        {
+                            proc.state = ProcessState::Stopped;
+                        }
+                        stop_barrier_state(&proc, pid, generation)
+                    }
                     None => StopBarrierState::Wait,
                 };
                 observed
             }
         };
+        if let Some(tpid) = notify_tracer {
+            interrupts::enable();
+            notify_tracer_of_ptrace_event(tpid, pid);
+            interrupts::disable();
+        }
         match state {
             StopBarrierState::Resumed => {
                 if entered_with_interrupts {
@@ -17118,7 +17153,15 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: AdmittedMap<i32, FileDescriptor>;
         let vfork_parent: Option<ProcessId>;
-        let detached_tracer_pid: Option<ProcessId>;
+        let detached_tracer: Option<(
+            ProcessId,
+            u64,
+            bool,
+            ProcessId,
+            crate::pid_namespace::ExitPidIdentity,
+        )>;
+        let mut creds_for_exit_uid: Option<Arc<SharedCredentials>> = None;
+        let mut captured_exit_uid: Option<u32> = None;
         // RF184-1: Removed mmap_snapshot (allocation-free validation)
 
         {
@@ -17153,7 +17196,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             proc.exit_code = Some(exit_code);
             parent_pid = proc.ppid;
             vfork_parent = proc.vfork_parent.take();
-            detached_tracer_pid = proc.tracer_pid.take();
+            let detached_tracer_pid = proc.tracer_pid.take();
+            let mut tracer_handoff_meta: Option<(ProcessId, u64, bool)> = None;
             if let Some(tpid) = detached_tracer_pid {
                 let tgen = proc.tracer_generation;
                 proc.tracer_generation = 0;
@@ -17169,16 +17213,18 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_stop_sig = 0;
                 proc.ptrace_irq_rip_rflags = None;
                 proc.ptrace_injected_sig = None;
-                proc.ptrace_exit_claimed = false;
-                if parent_pid != tpid && tgen != 0 {
-                    // Retain a generation-bound exit report on the zombie so a non-child
-                    // tracer can still observe the exit status via wait4/waitid without
-                    // blocking the natural parent's reap. `ACTIVE_PTRACE_COUNT` remains
-                    // held until consumed by the tracer, cleared on tracer exit, or
-                    // transferred/dropped on reap.
+                proc.ptrace_injected_siginfo = None;
+                let is_nonchild = parent_pid != tpid && tgen != 0;
+                if is_nonchild {
+                    // Mark in-flight handoff ONLY until teardown enqueues the
+                    // `PtraceExitReport` into `tracer.ptrace_exit_reports`
+                    // (before `teardown_done` is published).
                     proc.ptrace_exit_tracer = Some((tpid, tgen));
                 } else {
                     dec_active_ptrace_count();
+                }
+                if tgen != 0 {
+                    tracer_handoff_meta = Some((tpid, tgen, is_nonchild));
                 }
             }
             proc.ptrace_attached_count = 0;
@@ -17205,18 +17251,24 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     lsm_gid = creds.gid;
                     lsm_euid = creds.euid;
                     lsm_egid = creds.egid;
+                    captured_exit_uid = Some(creds.uid);
                 } else {
                     // Teardown cannot wait while holding the PCB. An in-flight
                     // credential writer makes the subject unavailable, so use
                     // the unprivileged overflow identity for fail-closed exit
-                    // mediation rather than bypassing writer admission.
+                    // mediation, while cloning the shared credentials handle to
+                    // read the real UID outside the PCB lock before publishing
+                    // `teardown_done`.
                     lsm_uid = 65534;
                     lsm_gid = 65534;
                     lsm_euid = 65534;
                     lsm_egid = 65534;
+                    creds_for_exit_uid = Some(Arc::clone(&proc.credentials));
                 }
             } // Drop creds read guard before mutable access below
-            proc.exit_uid = lsm_uid;
+            if let Some(uid) = captured_exit_uid {
+                proc.exit_uid = uid;
+            }
             // RF180-16: transfer the admitted chain; a dying task no longer
             // needs namespace visibility and teardown must not allocate.
             proc.exit_pid_identity = crate::pid_namespace::ExitPidIdentity::capture(
@@ -17224,6 +17276,15 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     .iter()
                     .map(|member| (member.ns.id().raw(), member.pid)),
             );
+            detached_tracer = tracer_handoff_meta.map(|(tpid, tgen, is_nonchild)| {
+                (
+                    tpid,
+                    tgen,
+                    is_nonchild,
+                    proc.thread_group.pgid(),
+                    proc.exit_pid_identity,
+                )
+            });
             // GAP-5 G8: leave the live set exactly once. A leader that exits
             // before its last thread keeps its PID-namespace identity (its tgid
             // stays resolvable for kill(2), a namespace init stays the init);
@@ -17455,9 +17516,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         if active_ptrace_count() > 0 {
             detach_ptrace_tracees_on_tracer_exit(pid, generation);
         }
-        if let Some(tracer_pid) = detached_tracer_pid {
-            notify_tracer_of_ptrace_event(tracer_pid, pid);
-        }
 
         // F.1: Detach from all namespaces
         crate::pid_namespace::detach_pid_chain(&pid_ns_chain, pid);
@@ -17542,6 +17600,64 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let _ = detach_vfork_child_shared_vm(pid, &process);
         }
 
+        // Capture stable real UID outside PCB lock if a sibling held the
+        // credentials write lock during teardown so `waitid` `si_uid` never
+        // permanently records the 65534 LSM fallback.
+        let final_exit_uid = if let Some(uid) = captured_exit_uid {
+            uid
+        } else if let Some(creds_arc) = creds_for_exit_uid.take() {
+            creds_arc.credentials.read().uid
+        } else {
+            lsm_uid
+        };
+
+        // Balance per-tracer attachment reservation for BOTH natural-parent and
+        // non-child tracees, and publish any non-child `PtraceExitReport`
+        // directly into the tracer's single authoritative pre-reserved queue
+        // BEFORE publishing `teardown_done` (zero reap-time handoff race).
+        let mut notify_nonchild_tracer: Option<ProcessId> = None;
+        if let Some((tpid, tgen, is_nonchild, child_pgid, child_exit_pid_identity)) =
+            detached_tracer
+        {
+            let mut stored = false;
+            if let Some(tracer_arc) = get_process(tpid) {
+                let mut tracer = tracer_arc.lock();
+                if tracer.generation == tgen
+                    && !matches!(
+                        tracer.state,
+                        ProcessState::Zombie | ProcessState::Terminated
+                    )
+                {
+                    tracer.ptrace_attached_count = tracer.ptrace_attached_count.saturating_sub(1);
+                    if is_nonchild {
+                        let tracer_ns =
+                            crate::pid_namespace::owning_namespace(&tracer.pid_ns_chain)
+                                .unwrap_or_else(|| {
+                                    Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE)
+                                });
+                        let view_pid = child_exit_pid_identity
+                            .pid_in(tracer_ns.id().raw())
+                            .unwrap_or(pid);
+                        let report = PtraceExitReport {
+                            global_pid: pid,
+                            view_pid,
+                            pgid: child_pgid,
+                            exit_code,
+                            uid: final_exit_uid,
+                            claimed: false,
+                        };
+                        if tracer.ptrace_exit_reports.try_push(report).is_ok() {
+                            stored = true;
+                            notify_nonchild_tracer = Some(tpid);
+                        }
+                    }
+                }
+            }
+            if is_nonchild && !stored {
+                dec_active_ptrace_count();
+            }
+        }
+
         // R169-9 FIX: heavy teardown (cgroup detach / pid-ns detach / clear_child_tid
         // futex / FPU-owner clear / watchdog / reparent) is now COMPLETE. Publish
         // teardown completion (Release) BEFORE waking/notifying the parent, so the
@@ -17551,12 +17667,18 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // `teardown_done == false` and refuses to free the PCB — closing the
         // IRQ-deferred early-reap / teardown-bypass leak (R169-9 BREAK #1).
         let (group, self_exit_on_cpu) = {
-            let proc = process.lock();
+            let mut proc = process.lock();
+            proc.exit_uid = final_exit_uid;
+            proc.ptrace_exit_tracer = None;
             proc.teardown_done.store(true, Ordering::Release);
             let self_exit_on_cpu =
                 current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire);
             (Arc::clone(&proc.thread_group), self_exit_on_cpu)
         };
+
+        if let Some(tpid) = notify_nonchild_tracer {
+            notify_tracer_of_ptrace_event(tpid, pid);
+        }
 
         // N4: Release a parent blocked in `sys_clone(CLONE_VFORK)` once this
         // child has completed teardown and will never touch the shared VM again.
@@ -18133,62 +18255,6 @@ pub(crate) fn reserve_ptrace_report_slot_locked(tracer: &mut Process) -> Result<
     Ok(())
 }
 
-/// Transfer any unconsumed non-child `ptrace_exit_tracer` report from a zombie
-/// being reaped by its natural parent into the tracer's pre-reserved report
-/// queue, preserving both any in-flight waiter claim and the tracee's UID.
-pub(crate) fn transfer_ptrace_exit_report_on_reap(child_pid: ProcessId) {
-    let Some(child_arc) = get_process(child_pid) else {
-        return;
-    };
-    let (tracer_pid, tracer_gen, exit_code, pgid, exit_uid, claimed, exit_pid_identity) = {
-        let mut child = child_arc.lock();
-        let Some((tpid, tgen)) = child.ptrace_exit_tracer.take() else {
-            return;
-        };
-        let claimed = core::mem::take(&mut child.ptrace_exit_claimed);
-        (
-            tpid,
-            tgen,
-            child.exit_code.unwrap_or(0),
-            child.thread_group.pgid(),
-            child.exit_uid,
-            claimed,
-            child.exit_pid_identity,
-        )
-    };
-    let mut stored = false;
-    if let Some(tracer_arc) = get_process(tracer_pid) {
-        let mut tracer = tracer_arc.lock();
-        if tracer.generation == tracer_gen
-            && !matches!(
-                tracer.state,
-                ProcessState::Zombie | ProcessState::Terminated
-            )
-        {
-            tracer.ptrace_attached_count = tracer.ptrace_attached_count.saturating_sub(1);
-            let tracer_ns = crate::pid_namespace::owning_namespace(&tracer.pid_ns_chain)
-                .unwrap_or_else(|| Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE));
-            let view_pid = exit_pid_identity
-                .pid_in(tracer_ns.id().raw())
-                .unwrap_or(child_pid);
-            let report = PtraceExitReport {
-                global_pid: child_pid,
-                view_pid,
-                pgid,
-                exit_code,
-                uid: exit_uid,
-                claimed,
-            };
-            if tracer.ptrace_exit_reports.try_push(report).is_ok() {
-                stored = true;
-            }
-        }
-    }
-    if !stored {
-        dec_active_ptrace_count();
-    }
-}
-
 /// Detach every live tracee owned by `(tracer_pid, tracer_generation)` on tracer
 /// exit. Allocation-free, single table pass in canonical `PROCESS_TABLE -> Process`
 /// order, honoring `PTRACE_O_EXITKILL` and resuming only debugger-owned ptrace
@@ -18204,11 +18270,6 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 continue;
             };
             let mut proc = arc.lock();
-            if proc.ptrace_exit_tracer == Some((tracer_pid, tracer_generation)) {
-                proc.ptrace_exit_tracer = None;
-                proc.ptrace_exit_claimed = false;
-                dec_active_ptrace_count();
-            }
             if proc.tracer_pid == Some(tracer_pid) && proc.tracer_generation == tracer_generation {
                 let tracee_pid = proc.pid;
                 let tracee_gen = proc.generation;
@@ -18225,6 +18286,7 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 proc.ptrace_stop_sig = 0;
                 proc.ptrace_irq_rip_rflags = None;
                 proc.ptrace_injected_sig = None;
+                proc.ptrace_injected_siginfo = None;
                 dec_active_ptrace_count();
                 if (opts & PTRACE_O_EXITKILL_BIT) != 0 {
                     proc.ptrace_stopped = false;
@@ -19171,9 +19233,6 @@ pub fn cleanup_zombie(pid: ProcessId) {
         "cleanup_zombie called on self (pid={}) — self-reaping causes UAF",
         pid
     );
-    if active_ptrace_count() > 0 {
-        transfer_ptrace_exit_report_on_reap(pid);
-    }
     // Phase 1: Detach process from PROCESS_TABLE under lock.
     // After `slot.take()`, no other code path can look up this PID in the table,
     // so the extracted Arc is the sole remaining reference to the PCB.

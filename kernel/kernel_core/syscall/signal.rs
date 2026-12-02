@@ -1642,16 +1642,24 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
         restore_poll_blocked_locked(&mut proc);
         return SignalTailStep::Done;
     }
-    crate::signal::discard_inert_pending(&mut proc);
+    let is_traced = proc.tracer_pid.is_some();
+    if !is_traced {
+        crate::signal::discard_inert_pending(&mut proc);
+    }
     // GAP-5: one coherent snapshot of the (possibly shared) table for the
     // whole Phase-1 decision.
     let actions = *proc.sigactions.lock();
+    let delivery_mode = if is_traced {
+        crate::signal::DeliveryMode::AnyUnblocked
+    } else {
+        crate::signal::DeliveryMode::AnyActionable
+    };
     let sig = match crate::signal::select_for_delivery(
         proc.pending_bits(),
         proc.blocked,
         proc.in_signal_handler,
         &actions,
-        crate::signal::DeliveryMode::AnyActionable,
+        delivery_mode,
     ) {
         Some(signal) => signal,
         None => {
@@ -1667,10 +1675,12 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
     }
     // Wave 4: For traced threads, stop for ptrace signal-delivery-stop BEFORE
     // applying the signal's disposition (Handler/Default/Ignored) unless this
-    // exact signal was just injected by the tracer via PTRACE_CONT/etc.
-    if proc.tracer_pid.is_some() && sig != crate::signal::Signal::SIGKILL {
+    // exact signal was just approved/injected by the tracer via PTRACE_CONT/etc.
+    let mut injected_siginfo: Option<crate::signal::SigInfo> = None;
+    if is_traced && sig != crate::signal::Signal::SIGKILL {
         if proc.ptrace_injected_sig == Some(sig) {
             proc.ptrace_injected_sig = None;
+            injected_siginfo = proc.ptrace_injected_siginfo.take();
         } else {
             let siginfo = proc.peek_own_siginfo(sig);
             proc.consume_own_pending(sig);
@@ -1682,7 +1692,7 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
             handler,
             flags,
             mask,
-        } => {
+        } if !proc.in_signal_handler => {
             // M0 item 5 (1b-2): if THIS syscall blocked-and-resumed, `switch_context`
             // zeroed the per-CPU `frame_ptr`, so the mutable accessor used by Phase 2/3
             // below would fail-closed and DEFER this handler to the next syscall (the
@@ -1702,7 +1712,7 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
             // former `bit` local was folded into select_lowest_deliverable).
             let delivered_action = actions[(sig.as_u8() - 1) as usize];
             let restorer = delivered_action.restorer;
-            let siginfo = proc.peek_own_siginfo(sig);
+            let siginfo = injected_siginfo.unwrap_or_else(|| proc.peek_own_siginfo(sig));
             let altstack = proc.sigaltstack;
             let uc_sigmask = proc.poll_restore_blocked.unwrap_or(proc.blocked);
             SignalTailStep::Handler {
@@ -1718,8 +1728,22 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
                 delivered_action,
             }
         }
-        crate::signal::Disposition::Ignored => {
-            // (race: reset to SIG_IGN after queueing.) Drop the bit and stop.
+        crate::signal::Disposition::Handler { .. } => {
+            // Already inside a signal handler: defer nested handler invocation
+            // while keeping the tracer-approved signal/siginfo pending for after
+            // rt_sigreturn.
+            if let Some(si) = injected_siginfo {
+                proc.ptrace_injected_sig = Some(sig);
+                proc.ptrace_injected_siginfo = Some(si);
+            }
+            restore_poll_blocked_locked(&mut proc);
+            SignalTailStep::Done
+        }
+        crate::signal::Disposition::Ignored
+        | crate::signal::Disposition::Default(
+            crate::signal::SignalAction::Ignore | crate::signal::SignalAction::Continue,
+        ) => {
+            // Ignored or inert default (after any ptrace signal-delivery stop).
             proc.consume_own_pending(sig);
             restore_poll_blocked_locked(&mut proc);
             SignalTailStep::Done
@@ -2227,8 +2251,22 @@ pub fn try_deliver_signal_on_irq_return(
             crate::request_resched_from_irq();
             return None;
         };
+        // Wave 4: For traced tasks, never steal a caught signal into its user
+        // handler before `handle_ptrace_irq_stop` lets the debugger observe,
+        // edit, or suppress it. Only deliver a signal explicitly approved via
+        // `ptrace_injected_sig`.
+        let candidate_mask = if proc_guard.tracer_pid.is_some() {
+            match proc_guard.ptrace_injected_sig {
+                Some(approved) => {
+                    proc_guard.pending_bits() & approved.bit() & !crate::signal::uncatchable_mask()
+                }
+                None => return None,
+            }
+        } else {
+            proc_guard.pending_bits() & !crate::signal::uncatchable_mask()
+        };
         let sig = match crate::signal::select_for_delivery(
-            proc_guard.pending_bits() & !crate::signal::uncatchable_mask(),
+            candidate_mask,
             proc_guard.blocked,
             proc_guard.in_signal_handler,
             &actions,
@@ -2250,7 +2288,13 @@ pub fn try_deliver_signal_on_irq_return(
         if !proc_guard.try_claim_pending_irq(sig) {
             return None;
         }
-        let siginfo = proc_guard.peek_own_siginfo(sig);
+        let siginfo = if proc_guard.ptrace_injected_sig == Some(sig) {
+            proc_guard
+                .ptrace_injected_siginfo
+                .unwrap_or_else(|| proc_guard.peek_own_siginfo(sig))
+        } else {
+            proc_guard.peek_own_siginfo(sig)
+        };
         let altstack = proc_guard.sigaltstack;
         let (target_rsp, skip_red_zone, stack) =
             if let Some(alt) = choose_altstack_target(interrupted_rsp, sa.flags, altstack) {
@@ -2459,6 +2503,7 @@ pub fn try_deliver_signal_on_irq_return(
         && !proc.in_signal_handler
         && !proc.exec_in_progress
         && proc.pending_signals.is_pending(sig)
+        && (proc.tracer_pid.is_none() || proc.ptrace_injected_sig == Some(sig))
         && proc.blocked == old_blocked
         && actions[index] == sa
         && stack_still_matches;
@@ -2475,6 +2520,10 @@ pub fn try_deliver_signal_on_irq_return(
     // for; its next syscall return hands them on (`recalc_shared_signals`),
     // since the IRQ path cannot take PROCESS_TABLE.
     proc.consume_own_pending(sig);
+    if proc.ptrace_injected_sig == Some(sig) {
+        proc.ptrace_injected_sig = None;
+        proc.ptrace_injected_siginfo = None;
+    }
     proc.saved_blocked = old_blocked;
     let mut newmask = old_blocked | sa_mask;
     if sa_flags & crate::signal::SA_NODEFER == 0 {

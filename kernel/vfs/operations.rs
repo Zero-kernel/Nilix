@@ -848,13 +848,10 @@ impl Vfs {
             if current.inode.ino() != current.mount.fs.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
-            if (remount_flags & MS_RDONLY) != 0
-                && !current.mount.is_readonly()
-                && current.mount.active_writers() > 0
-            {
-                return Err(SyscallError::EBUSY);
-            }
-            current.mount.set_flags(remount_flags);
+            current
+                .mount
+                .try_set_flags(remount_flags)
+                .map_err(crate::manager::fs_error_to_syscall)?;
             current.mount.clear_expire_mark();
             return Ok(());
         }
@@ -1679,11 +1676,14 @@ impl Vfs {
             {
                 return Err(FsError::PermDenied);
             }
-            // Reserve the mount active-writer slot WHILE still holding
-            // `topology::read()`, closing the TOCTOU window against a
+            // Atomically reserve the mount active-writer slot via
+            // `MountState::writer_gate`, serializing lock-free against
             // concurrent `MS_REMOUNT | MS_RDONLY` before `finalize` / `O_TRUNC`.
-            let writer_guard =
-                needs_writer_guard.then(|| crate::path::MountWriterGuard::acquire(&path.mount));
+            let writer_guard = if needs_writer_guard {
+                Some(crate::path::MountWriterGuard::try_acquire(&path.mount)?)
+            } else {
+                None
+            };
             Ok((stat, writer_guard))
         };
         let table = self.resolve_namespace_table(&context)?;

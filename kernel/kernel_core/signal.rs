@@ -1064,6 +1064,10 @@ pub fn any_handler_installed() -> bool {
 pub(crate) enum DeliveryMode {
     HandlerOnly,
     AnyActionable,
+    /// Select any unblocked pending signal (including `SIG_IGN` and default-ignore),
+    /// used before ptrace signal-delivery stops so debuggers observe ignored signals
+    /// before their disposition is applied.
+    AnyUnblocked,
 }
 
 /// Select real work without allowing an inert low bit to starve another signal.
@@ -1079,6 +1083,9 @@ pub(crate) fn select_for_delivery(
     let mut candidates = pending & !(blocked & !uncatchable_mask());
     while let Some(signal) = select_lowest_deliverable(candidates) {
         candidates &= !signal.bit();
+        if matches!(mode, DeliveryMode::AnyUnblocked) {
+            return Some(signal);
+        }
         match resolve_disposition(sigactions, signal) {
             Disposition::Handler { .. } if !in_handler => return Some(signal),
             Disposition::Default(SignalAction::Terminate | SignalAction::Stop)
@@ -2056,6 +2063,19 @@ fn send_signal_inner_with_arc(
         match disposition {
             Disposition::Handler { .. } => {
                 if should_wake {
+                    proc.enter_ready_at(crate::get_ticks());
+                    needs_kick = true;
+                }
+            }
+            Disposition::Ignored if proc.tracer_pid.is_some() && signal != Signal::SIGKILL => {
+                // Wave 4 (Linux ptrace(2)): Ignored signals still stop a traced
+                // thread for debugger observation/substitution before disposition
+                // is applied. Retain pending and wake if unblocked.
+                if (proc.blocked & signal.bit() == 0 || uncatchable_mask() & signal.bit() != 0)
+                    && proc.state == ProcessState::Blocked
+                    && !proc.stopped
+                    && !proc.ptrace_stopped
+                {
                     proc.enter_ready_at(crate::get_ticks());
                     needs_kick = true;
                 }

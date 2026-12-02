@@ -1203,7 +1203,7 @@ pub(crate) fn stage_pending_tls_bases(fs_base: u64, gs_base: u64) -> bool {
 /// M0 item 5 (1b-2): read this CPU's live `(frame_ptr, owner_pid)` binding (or `(0, 0)`
 /// if the callback is unregistered). Used to snapshot the binding at syscall entry.
 #[inline]
-pub(super) fn current_syscall_frame_binding() -> (u64, u64) {
+pub(crate) fn current_syscall_frame_binding() -> (u64, u64) {
     GET_FRAME_BINDING_CALLBACK.get().map_or((0, 0), |&cb| cb())
 }
 
@@ -1221,7 +1221,7 @@ pub(super) fn publish_syscall_frame_binding(frame_ptr: u64, owner_pid: u64) {
 /// the expected task. Shared by the entry-snapshot gate and the return-tail republish so
 /// the two can never diverge.
 #[inline]
-pub(super) fn is_valid_frame_binding(
+pub(crate) fn is_valid_frame_binding(
     frame_ptr: u64,
     owner_pid: u64,
     expected_pid: ProcessId,

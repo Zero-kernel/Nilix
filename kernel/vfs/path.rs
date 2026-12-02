@@ -49,6 +49,10 @@ pub(crate) const MOUNT_FLAG_NOSYMFOLLOW: u64 = 256;
 /// Persistent mount propagation mode stored on each `Mount`.
 pub(crate) const MOUNT_PROP_PRIVATE: u32 = 0;
 pub(crate) const MOUNT_PROP_UNBINDABLE: u32 = 1;
+/// High bit of `MountState::writer_gate`: set while the mount is read-only so
+/// writer admission (`open`, `mmap`, `mprotect`) and `MS_REMOUNT | MS_RDONLY`
+/// serialize lock-free without acquiring `topology::read()` under PCB/mm locks.
+const WRITER_GATE_RDONLY: u64 = 1u64 << 63;
 
 /// Live per-namespace mount policy and busy/writer accounting.
 ///
@@ -65,18 +69,25 @@ pub(crate) struct MountState {
     pub propagation: AtomicU32,
     /// Two-step `MNT_EXPIRE` probe latch (cleared whenever a non-umount operation uses the mount).
     pub expire_marked: AtomicBool,
-    /// Number of open writable file descriptions pinned to this mount (gates `MS_REMOUNT | MS_RDONLY`).
-    pub active_writers: AtomicUsize,
+    /// Bit 63 = read-only gate (`WRITER_GATE_RDONLY`); bits 0..62 = number of
+    /// active writable file descriptions and writable `MAP_SHARED` mappings
+    /// pinned to this mount (gates `MS_REMOUNT | MS_RDONLY` lock-free).
+    pub writer_gate: AtomicU64,
     _charge: HeapCharge,
 }
 
 impl MountState {
     pub(crate) fn try_new(flags: u64, propagation: u32) -> Result<Arc<Self>, FsError> {
+        let initial_gate = if (flags & MOUNT_FLAG_RDONLY) != 0 {
+            WRITER_GATE_RDONLY
+        } else {
+            0
+        };
         Arc::try_new(Self {
             flags: AtomicU64::new(flags),
             propagation: AtomicU32::new(propagation),
             expire_marked: AtomicBool::new(false),
-            active_writers: AtomicUsize::new(0),
+            writer_gate: AtomicU64::new(initial_gate),
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
@@ -181,8 +192,30 @@ impl Mount {
     }
 
     #[inline]
-    pub(crate) fn set_flags(&self, flags: u64) {
-        self.state.flags.store(flags, Ordering::Release);
+    pub(crate) fn try_set_flags(&self, flags: u64) -> Result<(), FsError> {
+        if (flags & MOUNT_FLAG_RDONLY) != 0 {
+            // Atomically latch WRITER_GATE_RDONLY only when zero active writers
+            // exist. Any concurrent writer admission either wins before this CAS
+            // (causing Busy here) or observes WRITER_GATE_RDONLY (failing with ReadOnly).
+            self.state
+                .writer_gate
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    if (cur & !WRITER_GATE_RDONLY) != 0 {
+                        None
+                    } else {
+                        Some(WRITER_GATE_RDONLY)
+                    }
+                })
+                .map_err(|_| FsError::Busy)?;
+            self.state.flags.store(flags, Ordering::Release);
+            Ok(())
+        } else {
+            self.state.flags.store(flags, Ordering::Release);
+            self.state
+                .writer_gate
+                .fetch_and(!WRITER_GATE_RDONLY, Ordering::Release);
+            Ok(())
+        }
     }
 
     #[inline]
@@ -238,26 +271,39 @@ impl Mount {
     }
 
     #[inline]
-    pub(crate) fn inc_active_writers(&self) {
-        let _ = self
-            .state
-            .active_writers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+    pub(crate) fn try_inc_active_writers(&self) -> Result<(), FsError> {
+        self.state
+            .writer_gate
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if (cur & WRITER_GATE_RDONLY) != 0 {
+                    return None;
+                }
+                let count = cur & !WRITER_GATE_RDONLY;
+                let next = count.checked_add(1)?;
+                if (next & WRITER_GATE_RDONLY) != 0 {
+                    return None;
+                }
+                Some(next)
+            })
+            .map(|_| ())
+            .map_err(|_| FsError::ReadOnly)
     }
 
     #[inline]
     pub(crate) fn dec_active_writers(&self) {
         let _ = self
             .state
-            .active_writers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                Some(n.saturating_sub(1))
+            .writer_gate
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let rdonly = cur & WRITER_GATE_RDONLY;
+                let count = cur & !WRITER_GATE_RDONLY;
+                Some(rdonly | count.saturating_sub(1))
             });
     }
 
     #[inline]
     pub(crate) fn active_writers(&self) -> usize {
-        self.state.active_writers.load(Ordering::Acquire)
+        (self.state.writer_gate.load(Ordering::Acquire) & !WRITER_GATE_RDONLY) as usize
     }
 
     pub fn root(self: &Arc<Self>, epoch: u64) -> ResolvedPath {
@@ -271,21 +317,20 @@ impl Mount {
 
 /// RAII reservation of one active writer on a `Mount`'s live `MountState`.
 ///
-/// Acquired while holding `topology::read()` alongside `!mount.is_readonly()`
-/// so a concurrent `MS_REMOUNT | MS_RDONLY` (which takes `topology::write()`)
-/// cannot succeed in the window between `open` validation and descriptor
-/// finalization / `O_TRUNC`.
+/// Atomically serialized against `MS_REMOUNT | MS_RDONLY` via `MountState::writer_gate`
+/// without taking any topology lock, eliminating ABBA lock inversions when called
+/// under PCB/mm locks (`sys_mprotect`) as well as closing open-vs-remount races.
 pub(crate) struct MountWriterGuard {
     mount: Option<Arc<Mount>>,
 }
 
 impl MountWriterGuard {
     #[inline]
-    pub(crate) fn acquire(mount: &Arc<Mount>) -> Self {
-        mount.inc_active_writers();
-        Self {
+    pub(crate) fn try_acquire(mount: &Arc<Mount>) -> Result<Self, FsError> {
+        mount.try_inc_active_writers()?;
+        Ok(Self {
             mount: Some(Arc::clone(mount)),
-        }
+        })
     }
 
     /// Transfer ownership of the active-writer count into a finalized

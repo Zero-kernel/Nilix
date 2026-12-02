@@ -162,6 +162,7 @@ pub use helpers::{
     VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
     VfsUtimeSpec,
 };
+pub(crate) use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
 pub(crate) use helpers::{stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES};
 #[cfg(feature = "syscall_test")]
 pub use memory::{arm_populate_fault_probe, POPULATE_FAULT_PROBE_PAGES};
@@ -181,7 +182,10 @@ pub use memory::{
 };
 pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
-pub use ptrace::{handle_ptrace_debug_trap, handle_ptrace_irq_stop, PtraceTrapOutcome};
+pub use ptrace::{
+    handle_ptrace_breakpoint_trap, handle_ptrace_debug_trap, handle_ptrace_irq_stop,
+    PtraceTrapOutcome,
+};
 pub(crate) use signal::reset_sigactions_for_exec;
 pub use signal::{
     default_fxsave_area, run_exec_signal_safepoint_self_test, run_irq_signal_delivery_self_test,
@@ -670,8 +674,18 @@ pub fn syscall_dispatcher(
                 SyscallError::EPERM as i32,
                 timestamp,
             );
+            let mut ret = SyscallError::EPERM.as_i64();
+            drop(entry_proc);
+            if crate::process::active_ptrace_count() > 0 {
+                if let Some(pid) = entry_pid {
+                    if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret) {
+                        increment_counter(TraceCounter::SyscallExit, 1);
+                        terminate_self_and_halt(pid, exit_code);
+                    }
+                }
+            }
             increment_counter(TraceCounter::SyscallExit, 1);
-            return SyscallError::EPERM.as_i64();
+            return ret;
         }
     };
     // GAP-5 exec step 2: the handed-over exec runs its own LSM exec hook.

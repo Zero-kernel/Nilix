@@ -704,10 +704,10 @@ pub(super) fn sys_clone(
         }
     }
 
-    // F.1: CLONE_NEWNS cannot be combined with CLONE_THREAD
-    // Mount namespace is per-process; threads must share the same mount namespace
-    if flags & CLONE_NEWNS != 0 && flags & CLONE_THREAD != 0 {
-        kprintln!("[sys_clone] CLONE_NEWNS cannot be combined with CLONE_THREAD");
+    // F.1: CLONE_NEWNS cannot be combined with CLONE_THREAD or CLONE_FS
+    // Mount namespace is per-process; threads and shared fs_struct must share the same mount namespace
+    if flags & CLONE_NEWNS != 0 && (flags & CLONE_THREAD != 0 || flags & CLONE_FS != 0) {
+        kprintln!("[sys_clone] CLONE_NEWNS cannot be combined with CLONE_THREAD or CLONE_FS");
         return Err(SyscallError::EINVAL);
     }
 
@@ -1062,51 +1062,66 @@ pub(super) fn sys_clone(
     let child_name = parent_name;
 
     // F.1: Handle CLONE_NEWNS - create new mount namespace
-    let (new_mount_ns, mut new_mount_table_guard) = if flags & CLONE_NEWNS != 0 {
-        match crate::mount_namespace::clone_namespace(parent_mount_ns.clone()) {
-            Ok(ns) => {
-                // R74-2 FIX: Eagerly materialize mount namespace tables.
-                //
-                // Without eager materialization, the child namespace's mount table
-                // is created lazily on first VFS access. This creates a race where
-                // mounts added to the parent AFTER clone() but BEFORE the child's
-                // first VFS access would leak into the child, bypassing namespace
-                // isolation.
-                //
-                // Fix: Materialize both parent and child mount tables NOW to
-                // snapshot the parent's mount state at clone time.
-                materialize_namespace(&parent_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
-                materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
-                // R180-22 FIX: the VFS mount-table registry is a second
-                // publication surface.  Own the exact new namespace table
-                // until the child is scheduler-visible; every intervening
-                // clone error removes it by globally-unique namespace ID.
-                let guard = PreparedMountTableGuard {
-                    ns: Arc::clone(&ns),
-                    armed: true,
-                };
+    let (new_mount_ns, mut new_mount_table_guard, mut new_mount_fs_state, _new_mount_fs_permit) =
+        if flags & CLONE_NEWNS != 0 {
+            match crate::mount_namespace::clone_namespace(parent_mount_ns.clone()) {
+                Ok(ns) => {
+                    // R74-2 FIX: Eagerly materialize mount namespace tables.
+                    //
+                    // Without eager materialization, the child namespace's mount table
+                    // is created lazily on first VFS access. This creates a race where
+                    // mounts added to the parent AFTER clone() but BEFORE the child's
+                    // first VFS access would leak into the child, bypassing namespace
+                    // isolation.
+                    //
+                    // Fix: Materialize both parent and child mount tables NOW to
+                    // snapshot the parent's mount state at clone time.
+                    materialize_namespace(&parent_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
+                    materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
+                    // R180-22 FIX: the VFS mount-table registry is a second
+                    // publication surface.  Own the exact new namespace table
+                    // until the child is scheduler-visible; every intervening
+                    // clone error removes it by globally-unique namespace ID.
+                    let guard = PreparedMountTableGuard {
+                        ns: Arc::clone(&ns),
+                        armed: true,
+                    };
+                    // Rebind child's root/cwd handles onto the cloned mount namespace
+                    // so the child pins its own namespace mounts (preventing unmount of
+                    // its own cwd leaf mount and detaching from parent namespace mounts).
+                    let (parent_fs_state, parent_fs_umask) = parent_fs.snapshot();
+                    let bindings = (crate::fs_context::callbacks()?.namespace_bindings)(
+                        &parent_mount_ns,
+                        &ns,
+                        &parent_fs_state,
+                    )?;
 
-                (Some(ns), Some(guard))
+                    (
+                        Some(ns),
+                        Some(guard),
+                        Some((bindings.state, parent_fs_umask)),
+                        Some(bindings.permit),
+                    )
+                }
+                Err(crate::mount_namespace::MountNsError::MaxDepthExceeded) => {
+                    klog!(
+                        Error,
+                        "[sys_clone] Failed to create mount namespace: max depth exceeded"
+                    );
+                    return Err(SyscallError::EAGAIN);
+                }
+                Err(e) => {
+                    klog!(
+                        Error,
+                        "[sys_clone] Failed to create mount namespace: {:?}",
+                        e
+                    );
+                    return Err(SyscallError::ENOMEM);
+                }
             }
-            Err(crate::mount_namespace::MountNsError::MaxDepthExceeded) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create mount namespace: max depth exceeded"
-                );
-                return Err(SyscallError::EAGAIN);
-            }
-            Err(e) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create mount namespace: {:?}",
-                    e
-                );
-                return Err(SyscallError::ENOMEM);
-            }
-        }
-    } else {
-        (None, None)
-    };
+        } else {
+            (None, None, None, None)
+        };
 
     // F.1: Handle CLONE_NEWIPC - create new IPC namespace
     let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
@@ -1643,13 +1658,20 @@ pub(super) fn sys_clone(
         // Credential identity stays prepared until scheduler admission below
         // establishes Provisioning; the LSM check uses that same prepared Arc.
         // GAP-5 slice 2: CLONE_FS shares the root/cwd/umask handle; otherwise the
-        // child's own admitted handle receives a copy. The displaced private
-        // handle is dropped with `displaced_sigactions`, after the child guard.
-        let displaced_fs = if flags & CLONE_FS != 0 {
-            Some(core::mem::replace(&mut child.fs, Arc::clone(&parent_fs)))
+        // child's own admitted handle receives either namespace-rebound root/cwd
+        // bindings (CLONE_NEWNS) or a copy of the parent's handle. Displaced handles
+        // are dropped with `displaced_sigactions`, after the child guard.
+        let (displaced_fs, displaced_fs_state) = if flags & CLONE_FS != 0 {
+            (
+                Some(core::mem::replace(&mut child.fs, Arc::clone(&parent_fs))),
+                None,
+            )
+        } else if let Some((rebound_state, rebound_umask)) = new_mount_fs_state.take() {
+            child.fs.set_umask(rebound_umask);
+            (None, Some(child.fs.replace(rebound_state)))
         } else {
             child.fs.copy_from(&parent_fs);
-            None
+            (None, None)
         };
         // M0-6: inherit rlimits on the CLONE_VM/THREAD manual-construction path
         // (the non-CLONE_VM path goes through fork_inner, which copies them too).
@@ -1684,6 +1706,7 @@ pub(super) fn sys_clone(
         // `seccomp_installing` was false again while the child still received
         // the stale pre-install filter stack.
         drop(child);
+        drop(displaced_fs_state);
         // GAP-5 (review D4): return the displaced tables' charge to the child.
         let freed = displaced_sigactions.map_or(0, crate::process::drop_displaced)
             + displaced_fs.map_or(0, crate::process::drop_displaced);
@@ -2464,72 +2487,9 @@ pub(super) struct WaitOutcome {
     pub(super) global_pid: ProcessId,
     pub(super) view_pid: ProcessId,
     pub(super) event: WaitEventKind,
-    /// Optional real UID captured before reap (used by `waitid` `si_uid` when a
-    /// non-child tracee was already reaped by its natural parent).
+    /// Optional real UID captured at exit (used by `waitid` `si_uid` even after
+    /// a non-child tracee is reaped by its natural parent).
     pub(super) uid: Option<u32>,
-}
-
-/// Commit or roll back a generation-bound claim on a non-child tracee exit
-/// report after `publish(&outcome)` finishes. If the natural parent reaped
-/// `child_pid` during copyout, `transfer_ptrace_exit_report_on_reap` already
-/// moved the claimed report into `owner_pid`'s `ptrace_exit_reports`, so this
-/// settles the claim seamlessly in either location without ever touching a
-/// reused PID slot.
-fn settle_nonchild_ptrace_exit_claim(
-    child_pid: ProcessId,
-    child_gen: u64,
-    owner_pid: ProcessId,
-    owner_gen: u64,
-    view_pid: ProcessId,
-    exit_code: i32,
-    commit: bool,
-) {
-    let mut settled_on_child = false;
-    if let Some(child_arc) = get_process(child_pid) {
-        let mut cg = child_arc.lock();
-        if cg.generation == child_gen
-            && cg.ptrace_exit_tracer == Some((owner_pid, owner_gen))
-            && cg.ptrace_exit_claimed
-        {
-            if commit {
-                cg.ptrace_exit_tracer = None;
-                cg.ptrace_exit_claimed = false;
-                crate::process::dec_active_ptrace_count();
-            } else {
-                cg.ptrace_exit_claimed = false;
-            }
-            settled_on_child = true;
-        }
-    }
-    if settled_on_child {
-        if commit {
-            if let Some(owner_arc) = get_process(owner_pid) {
-                let mut owner = owner_arc.lock();
-                if owner.generation == owner_gen {
-                    owner.ptrace_attached_count = owner.ptrace_attached_count.saturating_sub(1);
-                }
-            }
-        }
-        return;
-    }
-    if let Some(owner_arc) = get_process(owner_pid) {
-        let mut owner = owner_arc.lock();
-        if owner.generation == owner_gen {
-            if let Some(pos) = owner.ptrace_exit_reports.iter().position(|r| {
-                r.claimed
-                    && r.global_pid == child_pid
-                    && r.view_pid == view_pid
-                    && r.exit_code == exit_code
-            }) {
-                if commit {
-                    owner.ptrace_exit_reports.remove(pos);
-                    crate::process::dec_active_ptrace_count();
-                } else {
-                    owner.ptrace_exit_reports[pos].claimed = false;
-                }
-            }
-        }
-    }
 }
 
 /// Resolve the wake filter before publishing Blocked. A PID selector must
@@ -3573,34 +3533,15 @@ where
                     }
 
                     selected_exists = true;
-                    // Wave 4: Report final exit status to a non-child tracer without
-                    // reaping the zombie (preserving the natural parent's reap).
+                    // Wave 4: `ptrace_exit_tracer` is set only while `terminate_process`
+                    // is enqueuing the non-child `PtraceExitReport` into `parent.ptrace_exit_reports`
+                    // (before `teardown_done` is published). Treat it as pending so the next
+                    // iteration consumes the single authoritative report from `ptrace_exit_reports`.
                     if opts.exited
                         && is_ptrace_exited_for_me
-                        && !child.ptrace_exit_claimed
                         && child.ppid != pid
                         && child.state == ProcessState::Zombie
                     {
-                        if child
-                            .teardown_done
-                            .load(core::sync::atomic::Ordering::Acquire)
-                        {
-                            let code = child.exit_code.unwrap_or(0);
-                            let cgen = child.generation;
-                            let cuid = child.exit_uid;
-                            if !nowait {
-                                child.ptrace_exit_claimed = true;
-                            }
-                            reported_child = Some((
-                                *child_pid,
-                                WaitEventKind::Exited(code),
-                                view_pid,
-                                true,
-                                cgen,
-                                Some(cuid),
-                            ));
-                            break;
-                        }
                         selected_zombie_pending = true;
                     }
                     // R169-9: only reap a Zombie whose teardown has been published
@@ -3780,43 +3721,6 @@ where
                         proc.enter_ready_at(crate::get_ticks());
                         proc.waiting_child = None;
                         return Err(e);
-                    }
-                    let mut proc = parent.lock();
-                    proc.waiting_child = None;
-                    proc.enter_ready_at(crate::get_ticks());
-                    return Ok(Some(outcome));
-                }
-                WaitEventKind::Exited(exit_code) if is_ptrace_stop => {
-                    // Non-child ptrace exit report: deliver status to tracer WITHOUT
-                    // reaping the zombie, leaving the natural parent free to reap.
-                    // The generation-bound claim survives concurrent natural-parent reap.
-                    if let Err(e) = publish(&outcome) {
-                        if !nowait {
-                            settle_nonchild_ptrace_exit_claim(
-                                child_pid,
-                                child_gen,
-                                pid,
-                                parent_generation,
-                                parent_view_pid,
-                                exit_code,
-                                false,
-                            );
-                        }
-                        let mut proc = parent.lock();
-                        proc.enter_ready_at(crate::get_ticks());
-                        proc.waiting_child = None;
-                        return Err(e);
-                    }
-                    if !nowait {
-                        settle_nonchild_ptrace_exit_claim(
-                            child_pid,
-                            child_gen,
-                            pid,
-                            parent_generation,
-                            parent_view_pid,
-                            exit_code,
-                            true,
-                        );
                     }
                     let mut proc = parent.lock();
                     proc.waiting_child = None;
@@ -4046,21 +3950,25 @@ where
                 if Arc::ptr_eq(&p.thread_group, group) {
                     if opts.exited && ptrace_active && cached_report.is_none() {
                         for rep in p.ptrace_exit_reports.iter_mut() {
-                            if rep.claimed {
-                                continue;
-                            }
                             let matched = match target {
                                 WaitTarget::Any => true,
                                 WaitTarget::Pid(want) => rep.view_pid == want,
                                 WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
                             };
-                            if matched {
-                                if !nowait {
-                                    rep.claimed = true;
-                                }
-                                cached_report = Some((slot_pid, *rep));
-                                break 'scan;
+                            if !matched {
+                                continue;
                             }
+                            if rep.claimed {
+                                // Sibling waiter is mid-copyout; keep waiting in case it rolls back.
+                                selected_exists = true;
+                                transient = true;
+                                continue;
+                            }
+                            if !nowait {
+                                rep.claimed = true;
+                            }
+                            cached_report = Some((slot_pid, *rep));
+                            break 'scan;
                         }
                     }
                     if members.len() == members.capacity() {
@@ -4118,37 +4026,17 @@ where
                     }
                 }
                 selected_exists = true;
-                // Wave 4: Report non-child tracee exit status to the tracing group
-                // without reaping the zombie (preserving natural parent reap).
+                // Wave 4: `ptrace_exit_tracer` is set only while `terminate_process`
+                // is enqueuing the non-child `PtraceExitReport` into the tracer's
+                // `ptrace_exit_reports`. Treat as transient so the next scan consumes
+                // the single authoritative report under the owner's PCB lock.
                 if opts.exited
                     && !is_natural_child
-                    && !child.ptrace_exit_claimed
+                    && ptrace_exit_owner.is_some()
                     && child.state == ProcessState::Zombie
                 {
-                    if let Some(owner) = ptrace_exit_owner {
-                        if child
-                            .teardown_done
-                            .load(core::sync::atomic::Ordering::Acquire)
-                        {
-                            let code = child.exit_code.unwrap_or(0);
-                            let cgen = child.generation;
-                            let cuid = child.exit_uid;
-                            if !nowait {
-                                child.ptrace_exit_claimed = true;
-                            }
-                            found = Some((
-                                child_pid,
-                                WaitEventKind::Exited(code),
-                                view_pid,
-                                Some(owner),
-                                cgen,
-                                Some(cuid),
-                            ));
-                            break;
-                        }
-                        transient = true;
-                        continue;
-                    }
+                    transient = true;
+                    continue;
                 }
                 // A zombie leader whose group is empty is reported once its
                 // teardown is published and it has switched out for good.
@@ -4359,24 +4247,6 @@ where
                             }
                         }
                         return Err(e);
-                    }
-                    return Ok(Some(outcome));
-                }
-                WaitEventKind::Exited(exit_code) if ptrace_owner.is_some() => {
-                    let (owner_pid, owner_gen) = ptrace_owner.unwrap();
-                    if let Err(e) = publish(&outcome) {
-                        if !nowait {
-                            settle_nonchild_ptrace_exit_claim(
-                                child_pid, child_gen, owner_pid, owner_gen, view_pid, exit_code,
-                                false,
-                            );
-                        }
-                        return Err(e);
-                    }
-                    if !nowait {
-                        settle_nonchild_ptrace_exit_claim(
-                            child_pid, child_gen, owner_pid, owner_gen, view_pid, exit_code, true,
-                        );
                     }
                     return Ok(Some(outcome));
                 }

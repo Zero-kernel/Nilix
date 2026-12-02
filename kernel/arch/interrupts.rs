@@ -801,9 +801,8 @@ macro_rules! define_paranoid_idt_stub_err {
     };
 }
 
-// Normal exceptions without hardware error code (9 vectors)
+// Normal exceptions without hardware error code (8 vectors; #BP uses paranoid GPR stub below)
 define_idt_stub_no_err!(divide_error_stub, divide_error_handler);
-define_idt_stub_no_err!(breakpoint_stub, breakpoint_handler);
 define_idt_stub_no_err!(overflow_stub, overflow_handler);
 define_idt_stub_no_err!(bound_range_exceeded_stub, bound_range_exceeded_handler);
 define_idt_stub_no_err!(invalid_opcode_stub, invalid_opcode_handler);
@@ -928,8 +927,9 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
     };
 }
 
-// Paranoid exceptions: NMI, #DB, #MC (no error code) and #DF (with error code)
+// Paranoid exceptions: NMI, #DB, #BP, #MC (no error code) and #DF (with error code)
 define_paranoid_idt_stub_no_err_with_gprs!(debug_stub, debug_handler);
+define_paranoid_idt_stub_no_err_with_gprs!(breakpoint_stub, breakpoint_handler);
 define_paranoid_idt_stub_no_err!(nmi_stub, nmi_handler);
 define_paranoid_idt_stub_no_err!(machine_check_stub, machine_check_handler);
 define_paranoid_idt_stub_err!(double_fault_stub, double_fault_handler);
@@ -966,7 +966,9 @@ lazy_static! {
             idt.non_maskable_interrupt
                 .set_handler_addr(x86_64::VirtAddr::new(nmi_stub as u64))
                 .set_stack_index(gdt::NMI_IST_INDEX);
-            idt.breakpoint.set_handler_addr(x86_64::VirtAddr::new(breakpoint_stub as u64));
+            idt.breakpoint
+                .set_handler_addr(x86_64::VirtAddr::new(breakpoint_stub as u64))
+                .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
             idt.overflow.set_handler_addr(x86_64::VirtAddr::new(overflow_stub as u64));
             idt.bound_range_exceeded
                 .set_handler_addr(x86_64::VirtAddr::new(bound_range_exceeded_stub as u64));
@@ -1319,7 +1321,8 @@ extern "C" fn debug_handler(
             match kernel_core::syscall::handle_ptrace_debug_trap(&mut frame, &mut rip, &mut rflags)
             {
                 kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
-                kernel_core::syscall::PtraceTrapOutcome::Resumed => {
+                kernel_core::syscall::PtraceTrapOutcome::Resumed
+                | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler => {
                     gprs.rax = frame.rax;
                     gprs.rcx = frame.rcx;
                     gprs.rdx = frame.rdx;
@@ -1370,10 +1373,71 @@ extern "C" fn nmi_handler(_stack_frame: &mut InterruptStackFrameValue) {
 }
 
 /// #BP - Breakpoint (断点)
-extern "C" fn breakpoint_handler(stack_frame: &mut InterruptStackFrameValue) {
+extern "C" fn breakpoint_handler(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+) {
     clac_if_smap();
     INTERRUPT_STATS.breakpoint.fetch_add(1, Ordering::Relaxed);
-    // 断点异常：通常用于调试，静默处理
+    // Wave 4: Route Ring-3 software breakpoints (`int3` / 0xCC installed by a
+    // debugger via PTRACE_POKETEXT) to the tracer with saved user registers
+    // and SIGTRAP (`TRAP_BRKPT`).
+    if (stack_frame.code_segment.0 & 3) == 3 && kernel_core::process::active_ptrace_count() > 0 {
+        let mut frame = kernel_core::SyscallFrame {
+            rax: gprs.rax,
+            rcx: gprs.rcx,
+            rdx: gprs.rdx,
+            rbx: gprs.rbx,
+            rsp: stack_frame.stack_pointer.as_u64(),
+            rbp: gprs.rbp,
+            rsi: gprs.rsi,
+            rdi: gprs.rdi,
+            r8: gprs.r8,
+            r9: gprs.r9,
+            r10: gprs.r10,
+            r11: gprs.r11,
+            r12: gprs.r12,
+            r13: gprs.r13,
+            r14: gprs.r14,
+            r15: gprs.r15,
+        };
+        let mut rip = stack_frame.instruction_pointer.as_u64();
+        let mut rflags = stack_frame.cpu_flags.bits();
+        match kernel_core::syscall::handle_ptrace_breakpoint_trap(&mut frame, &mut rip, &mut rflags)
+        {
+            kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+            kernel_core::syscall::PtraceTrapOutcome::Resumed
+            | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler => {
+                gprs.rax = frame.rax;
+                gprs.rcx = frame.rcx;
+                gprs.rdx = frame.rdx;
+                gprs.rbx = frame.rbx;
+                gprs.rbp = frame.rbp;
+                gprs.rsi = frame.rsi;
+                gprs.rdi = frame.rdi;
+                gprs.r8 = frame.r8;
+                gprs.r9 = frame.r9;
+                gprs.r10 = frame.r10;
+                gprs.r11 = frame.r11;
+                gprs.r12 = frame.r12;
+                gprs.r13 = frame.r13;
+                gprs.r14 = frame.r14;
+                gprs.r15 = frame.r15;
+                if rip < 0x0000_8000_0000_0000 {
+                    stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                }
+                if frame.rsp < 0x0000_8000_0000_0000 {
+                    stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
+                }
+                stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                    (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                );
+            }
+            kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
+                kernel_core::process::terminate_self_and_halt(pid, code);
+            }
+        }
+    }
     // R117-4 FIX: Check pending_kill before returning to user-mode.
     check_pending_kill_on_exception_return(stack_frame);
 }
@@ -2726,6 +2790,7 @@ extern "C" fn timer_interrupt_body(
         // Wave 4: Deliver pending per-thread PTRACE_ATTACH / PTRACE_INTERRUPT
         // stops to CPU-bound Ring-3 tracees at this safe CPL3 progress point
         // (EOI/FPU done, irq_count == 0, IRQs enabled, no kernel locks held).
+        let mut ptrace_deliver_handler = false;
         if kernel_core::process::active_ptrace_count() > 0 {
             let mut frame = kernel_core::SyscallFrame {
                 rax: gpr.rax,
@@ -2749,7 +2814,8 @@ extern "C" fn timer_interrupt_body(
             let mut rflags = stack_frame.cpu_flags.bits();
             match kernel_core::syscall::handle_ptrace_irq_stop(&mut frame, &mut rip, &mut rflags) {
                 kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
-                kernel_core::syscall::PtraceTrapOutcome::Resumed => {
+                outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
+                | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
                     gpr.rax = frame.rax;
                     gpr.rcx = frame.rcx;
                     gpr.rdx = frame.rdx;
@@ -2774,6 +2840,12 @@ extern "C" fn timer_interrupt_body(
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
+                    if matches!(
+                        outcome,
+                        kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
+                    ) {
+                        ptrace_deliver_handler = true;
+                    }
                 }
                 kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
                     x86_interrupts::disable();
@@ -2783,6 +2855,53 @@ extern "C" fn timer_interrupt_body(
         }
         x86_interrupts::disable();
         debug_assert!(!x86_interrupts::are_enabled());
+        // If the tracer approved a caught signal during this timer-IRQ stop,
+        // build the user signal frame immediately using the preserved/edited
+        // `siginfo_t` so execution jumps straight to the handler on IRETQ.
+        if ptrace_deliver_handler {
+            if let Some(pid) = kernel_core::process::current_pid() {
+                if let Some((
+                    rip,
+                    rsp,
+                    rflags,
+                    rax,
+                    rbx,
+                    rcx,
+                    rdx,
+                    rsi,
+                    rdi,
+                    rbp,
+                    r8,
+                    r9,
+                    r10,
+                    r11,
+                    r12,
+                    r13,
+                    r14,
+                    r15,
+                )) = extract_irq_user_context(gpr, stack_frame)
+                {
+                    let fpu_state = unsafe {
+                        irq_save_fpu();
+                        let state = capture_irq_sigframe_fpu(pid);
+                        irq_restore_fpu();
+                        state
+                    };
+                    if let Some((handler_rip, handler_rsp, new_rflags)) =
+                        kernel_core::syscall::try_deliver_signal_on_irq_return(
+                            pid as u64, rip, rsp, rflags, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8,
+                            r9, r10, r11, r12, r13, r14, r15, &fpu_state,
+                        )
+                    {
+                        gpr.rax = 0;
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(handler_rip);
+                        stack_frame.stack_pointer = x86_64::VirtAddr::new(handler_rsp);
+                        stack_frame.cpu_flags =
+                            x86_64::registers::rflags::RFlags::from_bits_truncate(new_rflags);
+                    }
+                }
+            }
+        }
     }
 
     // R178-2 FIX: Check need_resched with IRQs off immediately before iretq.

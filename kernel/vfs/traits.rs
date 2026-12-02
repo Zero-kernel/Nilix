@@ -901,8 +901,9 @@ impl SharedFileOffset {
                 // (e.g., `O_RDONLY | O_TRUNC` or special device open).
             } else if track_writable_mount {
                 if let FileLifetime::Mount(ref mount) = owner {
-                    mount.inc_active_writers();
-                    inner.writable_mount_guard.store(true, Ordering::Release);
+                    if mount.try_inc_active_writers().is_ok() {
+                        inner.writable_mount_guard.store(true, Ordering::Release);
+                    }
                 }
             }
             *inner.owner = Some(owner);
@@ -2085,11 +2086,10 @@ struct VfsMmapBacking {
 impl VfsMmapBacking {
     fn reserve_mount_writer(&self) -> Result<bool, SyscallError> {
         if let FileLifetime::Mount(ref mount) = self._owner {
-            let _topo = crate::topology::read();
-            if mount.is_readonly() {
-                return Err(SyscallError::EROFS);
-            }
-            mount.inc_active_writers();
+            // Lock-free atomic admission against MountState::writer_gate;
+            // never acquires topology::read() so callers holding PCB/mm locks
+            // (such as sys_mprotect) cannot invert against procfs topology mounts.
+            mount.try_inc_active_writers().map_err(SyscallError::from)?;
             let _ = self
                 .mount_writer_refs
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
