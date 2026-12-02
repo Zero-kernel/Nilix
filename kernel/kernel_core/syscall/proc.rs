@@ -6222,7 +6222,7 @@ pub(super) fn waitid_validate_args(
     id: i32,
     options: i32,
 ) -> Result<(WaitTarget, WaitOptions), SyscallError> {
-    const KNOWN: i32 = WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT;
+    const KNOWN: i32 = WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | __WALL;
     if options & !KNOWN != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -6437,9 +6437,16 @@ mod st_k3_waitid_oracle_tests {
             waitid_validate_args(P_ALL, 0, WEXITED | 1 << 20),
             Err(SyscallError::EINVAL)
         );
-        // Linux waitid(2) rejects wait4-only `__WALL`, whereas wait4(2) accepts it.
+        // Linux accepts `__WALL` in both `wait4(2)` and `waitid(2)` (still
+        // requiring at least one of WEXITED | WSTOPPED | WCONTINUED for waitid).
+        let (_, waitid_wall) =
+            waitid_validate_args(P_PID, 1, WUNTRACED | __WALL).expect("waitid accepts __WALL");
+        assert!(waitid_wall.stopped && !waitid_wall.exited && !waitid_wall.continued);
+        let (_, waitid_wall_exit) =
+            waitid_validate_args(P_ALL, 0, WEXITED | __WALL).expect("waitid WEXITED | __WALL");
+        assert!(waitid_wall_exit.exited);
         assert_eq!(
-            waitid_validate_args(P_ALL, 0, WEXITED | __WALL),
+            waitid_validate_args(P_ALL, 0, __WALL),
             Err(SyscallError::EINVAL)
         );
         let wall_opts = wait4_validate_options(__WALL).expect("wait4 accepts __WALL");

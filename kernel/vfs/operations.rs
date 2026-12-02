@@ -1275,7 +1275,23 @@ impl Vfs {
                 if non_empty_data.is_some() {
                     return Err(SyscallError::EINVAL);
                 }
-                crate::procfs::ProcFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
+                let mount_pid_ns = context
+                    .with_process(|process| {
+                        let proc = process.lock();
+                        kernel_core::owning_namespace(&proc.pid_ns_chain)
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        kernel_core::current_pid()
+                            .and_then(kernel_core::get_process)
+                            .and_then(|process| {
+                                let proc = process.lock();
+                                kernel_core::owning_namespace(&proc.pid_ns_chain)
+                            })
+                    })
+                    .unwrap_or_else(|| Arc::clone(&kernel_core::ROOT_PID_NAMESPACE));
+                crate::procfs::ProcFs::try_new_for_pid_ns(mount_pid_ns)
+                    .map_err(crate::manager::fs_error_to_syscall)?
             }
             "devtmpfs" | "devfs" => {
                 if non_empty_data.is_some() {

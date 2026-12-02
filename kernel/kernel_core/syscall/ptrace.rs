@@ -184,9 +184,24 @@ pub(crate) fn write_tracee_regs(
         return Err(SyscallError::EIO);
     };
     let new_rip = new_regs.words[16];
+    let new_cs = new_regs.words[17];
     let new_rsp = new_regs.words[19];
+    let new_ss = new_regs.words[20];
     let new_fs_base = new_regs.words[21];
     let new_gs_base = new_regs.words[22];
+
+    // Security & Linux x86-64 `putreg` ABI: validate segment selectors BEFORE
+    // mutating any register state, rejecting null or non-user CS/SS selectors
+    // (covers both `PTRACE_SETREGS` and `PTRACE_POKEUSER`).
+    if new_cs == 0
+        || new_ss == 0
+        || (new_cs & 3) != 3
+        || (new_ss & 3) != 3
+        || new_cs != USER_CS
+        || new_ss != USER_SS
+    {
+        return Err(SyscallError::EIO);
+    }
 
     // Security: strictly enforce canonical lower-half Ring-3 addresses so a tracer
     // cannot point RIP/RSP/FS_BASE/GS_BASE into kernel space or non-canonical holes.
@@ -3642,16 +3657,28 @@ mod wave4_ptrace_tests {
         regs.words[10] = 0xaaaa_bbbb_cccc_dddd; // rax
         regs.words[15] = 39; // orig_rax (getpid)
         regs.words[16] = 0x0000_0000_0040_1234; // rip
-        regs.words[17] = 0x08; // attempted kernel CS (must be ignored)
+        regs.words[17] = USER_CS;
         regs.words[18] = 0x3000 | RFLAGS_TF | 0x0041; // attempted IOPL=3 + TF + ZF + CF
         regs.words[19] = 0x0000_7fff_ffff_e000; // rsp
-        regs.words[20] = 0x10; // attempted kernel SS (must be ignored)
+        regs.words[20] = USER_SS;
         regs.words[21] = 0x0000_7f00_0000_1000; // fs_base
         regs.words[22] = 0x0000_0000_0000_0000; // gs_base
 
         let wire = regs.to_le_bytes();
         let decoded = UserRegs::from_le_bytes(&wire);
         assert_eq!(decoded.words, regs.words);
+
+        // Reject null or non-user CS/SS BEFORE mutating any frame registers.
+        for &(slot, bad_sel) in &[(17usize, 0u64), (17, 0x08), (20, 0), (20, 0x10)] {
+            let mut bad = decoded;
+            bad.words[slot] = bad_sel;
+            assert_eq!(
+                write_tracee_regs(&mut proc, &bad),
+                Err(SyscallError::EIO),
+                "invalid selector {bad_sel:#x} in slot {slot} must fail"
+            );
+            assert_eq!(frame.rax, 0, "failed selector check must not mutate frame");
+        }
 
         write_tracee_regs(&mut proc, &decoded).expect("valid user regs accepted");
         assert_eq!(frame.r15, 0x1111_2222_3333_4444);

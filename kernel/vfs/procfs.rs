@@ -62,6 +62,10 @@ struct ProcIdentity {
     generation: u64,
     display_pid: u32,
     viewer_ns: Option<kernel_core::PidNamespaceArc>,
+    /// True when `viewer_ns` is pinned to a mounted `ProcFs` instance's PID
+    /// namespace (so readers from an ancestor/sibling PID namespace still view
+    /// processes through the mount's PID namespace while enforcing caller DAC).
+    pinned_mount_ns: bool,
     /// A procfs lookup may be opened by the creator of a newly-created user
     /// namespace even though the target's UID is not mapped yet.  Keep the
     /// creator's generation so a recycled PID can never inherit that map-write
@@ -91,12 +95,27 @@ pub struct ProcFs {
 
 impl ProcFs {
     /// Create a new procfs through fully fallible, admitted Arc publication.
+    /// When mounted at boot without a pinned PID namespace, lookups use the
+    /// caller's active PID namespace.
     pub fn try_new() -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_pid_ns(None)
+    }
+
+    /// Create a procfs instance pinned to the mounter's active PID namespace
+    /// (Linux `proc_fill_super` / `fs_context` PID namespace binding).
+    pub fn try_new_for_pid_ns(pid_ns: kernel_core::PidNamespaceArc) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_pid_ns(Some(pid_ns))
+    }
+
+    fn try_new_with_pid_ns(
+        pid_ns: Option<kernel_core::PidNamespaceArc>,
+    ) -> Result<Arc<Self>, FsError> {
         // R112-2: overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
 
         let root = try_new_procfs_arc(|charge| ProcRootInode {
             fs_id,
+            pid_ns,
             _heap_charge: Some(charge),
         })?;
 
@@ -315,6 +334,7 @@ impl FileSystem for ProcFs {
 /// /proc root directory inode
 struct ProcRootInode {
     fs_id: u64,
+    pid_ns: Option<kernel_core::PidNamespaceArc>,
     _heap_charge: Option<HeapCharge>,
 }
 
@@ -328,9 +348,9 @@ impl ProcRootInode {
                 // calling task itself.
                 let current = get_current_pid();
                 let identity = match current_group_leader_pid() {
-                    Some(leader) => bind_current_proc_identity(leader)
-                        .or_else(|_| bind_current_proc_identity(current))?,
-                    None => bind_current_proc_identity(current)?,
+                    Some(leader) => bind_current_proc_identity_in(leader, self.pid_ns.clone())
+                        .or_else(|_| bind_current_proc_identity_in(current, self.pid_ns.clone()))?,
+                    None => bind_current_proc_identity_in(current, self.pid_ns.clone())?,
                 };
                 Ok(try_new_procfs_arc(|charge| ProcSelfSymlink {
                     fs_id: self.fs_id,
@@ -339,7 +359,8 @@ impl ProcRootInode {
                 })?)
             }
             "thread-self" => {
-                let identity = bind_current_proc_identity(get_current_pid())?;
+                let identity =
+                    bind_current_proc_identity_in(get_current_pid(), self.pid_ns.clone())?;
                 let task = validate_proc_identity_binding(&identity).ok_or(FsError::NotFound)?;
                 let group_display = task_group_fields(&identity, &task)?.ns_tgid;
                 drop(task);
@@ -389,7 +410,7 @@ impl ProcRootInode {
             _ => {
                 // Try to parse as PID
                 if let Ok(ns_pid) = name.parse::<u32>() {
-                    let identity = bind_named_proc_identity(ns_pid)?;
+                    let identity = bind_named_proc_identity_in(ns_pid, self.pid_ns.clone())?;
                     return Ok(try_new_procfs_arc(|charge| ProcPidDirInode {
                         fs_id: self.fs_id,
                         identity,
@@ -487,7 +508,7 @@ impl Inode for ProcRootInode {
         // R31-1 FIX: List PIDs filtered by access control (self/root/same owner/gid)
         // GAP-5 G8: only thread-group leaders are listed; other task ids stay
         // reachable by lookup and are listed under /proc/<pid>/task.
-        let pids = list_pids()?;
+        let pids = list_pids_in(self.pid_ns.as_ref())?;
         let pid_offset = offset - static_entries.len();
 
         if let Some(global_pid) = pids
@@ -497,10 +518,10 @@ impl Inode for ProcRootInode {
             .nth(pid_offset)
         {
             // R141-5 FIX: Display namespace-local PID in directory names.
-            // Without this, directory entries show global kernel PIDs that
-            // don't match getpid() output in PID namespaces, breaking
-            // open("/proc/" + getpid() + "/status") inside containers.
-            let display_pid = caller_ns_local_pid(global_pid).unwrap_or(global_pid);
+            // When this procfs mount pins a PID namespace, render PIDs in the
+            // mount's PID namespace; otherwise use the caller's namespace.
+            let display_pid =
+                ns_local_pid_in(self.pid_ns.as_ref(), global_pid).unwrap_or(global_pid);
 
             return Ok(Some((
                 offset + 1,
@@ -1875,7 +1896,12 @@ impl ProcPidTaskDirInode {
         let ns_tid: u32 = name.parse().map_err(|_| FsError::NotFound)?;
         // The binding re-checks DAC and the viewer namespace for the member
         // itself, exactly as a /proc/[tid] lookup does.
-        let task = bind_named_proc_identity(ns_tid)?;
+        let pinned_ns = if self.identity.pinned_mount_ns {
+            self.identity.viewer_ns.clone()
+        } else {
+            None
+        };
+        let task = bind_named_proc_identity_in(ns_tid, pinned_ns)?;
         let bound = validate_proc_identity_binding(&task).ok_or(FsError::NotFound)?;
         // Membership is the identity of the shared group object; a tgid
         // number alone could name a recycled group.
@@ -2863,7 +2889,13 @@ fn get_current_pid() -> u32 {
 ///
 /// Codex review: Drop PROCESS_TABLE lock before calling PID namespace methods
 /// to avoid holding it across their internal Mutex acquisitions.
-fn caller_ns_local_pid(global_pid: u32) -> Option<u32> {
+fn ns_local_pid_in(
+    pinned_ns: Option<&kernel_core::PidNamespaceArc>,
+    global_pid: u32,
+) -> Option<u32> {
+    if let Some(ns) = pinned_ns {
+        return kernel_core::pid_in_namespace(ns, global_pid as usize).map(|p| p as u32);
+    }
     let caller_ns = {
         let table = PROCESS_TABLE.lock();
         process::current_pid()
@@ -2948,6 +2980,9 @@ fn current_viewer_namespace() -> Option<kernel_core::PidNamespaceArc> {
 }
 
 fn same_viewer_namespace(identity: &ProcIdentity) -> bool {
+    if identity.pinned_mount_ns {
+        return true;
+    }
     match (current_viewer_namespace(), identity.viewer_ns.as_ref()) {
         (None, None) => true,
         (Some(current), Some(bound)) => Arc::ptr_eq(&current, bound),
@@ -2957,25 +2992,35 @@ fn same_viewer_namespace(identity: &ProcIdentity) -> bool {
 
 /// RF178-19 FIX: Resolve a namespace-local name without the old global-PID
 /// fallback, then bind it to the exact process object and viewer namespace.
-fn bind_named_proc_identity(ns_pid: u32) -> Result<ProcIdentity, FsError> {
-    let viewer_ns = current_viewer_namespace();
+fn bind_named_proc_identity_in(
+    ns_pid: u32,
+    pinned_ns: Option<kernel_core::PidNamespaceArc>,
+) -> Result<ProcIdentity, FsError> {
+    let pinned_mount_ns = pinned_ns.is_some();
+    let viewer_ns = pinned_ns.or_else(current_viewer_namespace);
     let global_pid = match viewer_ns.as_ref() {
         Some(ns) => kernel_core::resolve_pid_in_namespace(ns, ns_pid as usize)
             .map(|pid| pid as u32)
             .ok_or(FsError::NotFound)?,
         None => ns_pid,
     };
-    bind_proc_identity(global_pid, viewer_ns, Some(ns_pid))
+    bind_proc_identity(global_pid, viewer_ns, Some(ns_pid), pinned_mount_ns)
 }
 
-fn bind_current_proc_identity(global_pid: u32) -> Result<ProcIdentity, FsError> {
-    bind_proc_identity(global_pid, current_viewer_namespace(), None)
+fn bind_current_proc_identity_in(
+    global_pid: u32,
+    pinned_ns: Option<kernel_core::PidNamespaceArc>,
+) -> Result<ProcIdentity, FsError> {
+    let pinned_mount_ns = pinned_ns.is_some();
+    let viewer_ns = pinned_ns.or_else(current_viewer_namespace);
+    bind_proc_identity(global_pid, viewer_ns, None, pinned_mount_ns)
 }
 
 fn bind_proc_identity(
     pid: u32,
     viewer_ns: Option<kernel_core::PidNamespaceArc>,
     expected_display_pid: Option<u32>,
+    pinned_mount_ns: bool,
 ) -> Result<ProcIdentity, FsError> {
     if pid == 0 {
         return Err(FsError::PermDenied);
@@ -3022,6 +3067,7 @@ fn bind_proc_identity(
         generation,
         display_pid,
         viewer_ns,
+        pinned_mount_ns,
         id_map_parent,
     };
     // Re-check only the stable binding here.  An authorized parent is
@@ -3219,17 +3265,24 @@ fn current_id_map_writer_snapshot(
 /// R29-1 FIX: Now returns actual PIDs from the process table
 /// R133-4 FIX: Filter by calling process's PID namespace for container isolation.
 /// A process only sees PIDs that are visible from its owning PID namespace.
-fn list_pids() -> Result<AdmittedVec<u32>, FsError> {
+fn list_pids_in(
+    pinned_ns: Option<&kernel_core::PidNamespaceArc>,
+) -> Result<AdmittedVec<u32>, FsError> {
     let table = PROCESS_TABLE.lock();
 
-    // R133-4 FIX: Determine the caller's owning PID namespace.
-    let caller_ns = process::current_pid()
-        .and_then(|pid| table.get(pid))
-        .and_then(|slot| slot.as_ref())
-        .and_then(|proc_arc| {
-            let p = proc_arc.lock();
-            kernel_core::owning_namespace(&p.pid_ns_chain)
-        });
+    // R133-4 FIX: Filter by the procfs mount's pinned PID namespace when set,
+    // otherwise fall back to the calling process's owning PID namespace.
+    let view_ns = if let Some(ns) = pinned_ns {
+        Some(Arc::clone(ns))
+    } else {
+        process::current_pid()
+            .and_then(|pid| table.get(pid))
+            .and_then(|slot| slot.as_ref())
+            .and_then(|proc_arc| {
+                let p = proc_arc.lock();
+                kernel_core::owning_namespace(&p.pid_ns_chain)
+            })
+    };
 
     let live = table.iter().filter(|slot| slot.is_some()).count();
     let mut snapshot = AdmittedVec::new(HeapClass::Procfs);
@@ -3249,7 +3302,7 @@ fn list_pids() -> Result<AdmittedVec<u32>, FsError> {
         if !is_thread_group_leader(p.pid, p.tgid) {
             continue;
         }
-        if caller_ns
+        if view_ns
             .as_ref()
             .is_some_and(|ns| !kernel_core::is_visible_in_namespace(ns, &p.pid_ns_chain))
         {
@@ -4047,6 +4100,7 @@ mod id_map_tests {
                 generation: 1,
                 display_pid: 1,
                 viewer_ns: None,
+                pinned_mount_ns: false,
                 id_map_parent: None,
             },
             kind: IdMapKind::Uid,
