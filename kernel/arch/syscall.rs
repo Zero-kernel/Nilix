@@ -1200,7 +1200,122 @@ extern "C" fn syscall_dispatcher_bridge(
     arg4: u64,
     arg5: u64,
 ) -> i64 {
-    kernel_core::syscall::syscall_dispatcher(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
+    let ret =
+        kernel_core::syscall::syscall_dispatcher(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5);
+    if kernel_core::process::has_pending_syscall_iretq() {
+        if let Some((user_rip, user_rflags)) = kernel_core::syscall::take_current_syscall_iretq() {
+            // SAFETY: still executing on this task's syscall kernel stack with a
+            // live `SyscallFrame` in `gs:[PERCPU_FRAME_PTR_OFFSET]`. Returning via
+            // `IRETQ` restores all 15 GPRs (including independent RCX and R11) plus
+            // RIP and RFLAGS without touching `syscall_entry_stub`'s static layout.
+            unsafe {
+                syscall_return_via_iretq(ret as u64, user_rip, user_rflags);
+            }
+        }
+    }
+    ret
+}
+
+/// Slow-path syscall return via `IRETQ` when a tracer (or `rt_sigreturn`) set
+/// `RCX`/`R11` independently of `RIP`/`RFLAGS` (`SYSRETQ` cannot restore them
+/// separately). Mirrors `syscall_entry_stub`'s canonicality/high-half guards,
+/// RFLAGS sanitization, per-CPU flag cleanup, KPTI CR3 switch, and `SWAPGS+LFENCE`.
+unsafe fn syscall_return_via_iretq(ret_val: u64, user_rip: u64, user_rflags: u64) -> ! {
+    asm!("cli", options(nomem, nostack, preserves_flags));
+    let frame_ptr: u64;
+    asm!(
+        "mov {fp}, qword ptr gs:[{off_fp}]",
+        "mov qword ptr gs:[{off_fp}], 0",
+        "mov qword ptr gs:[{off_active}], 0",
+        fp = out(reg) frame_ptr,
+        off_fp = const PERCPU_FRAME_PTR_OFFSET,
+        off_active = const PERCPU_SYSCALL_ACTIVE_OFFSET,
+        options(nostack, preserves_flags),
+    );
+    if frame_ptr == 0 {
+        syscall_bad_return(user_rip, 0);
+    }
+    let user_rsp = (*(frame_ptr as *const SyscallFrame)).rsp;
+    // Canonical lower-half Ring-3 address check (matches `syscall_entry_stub`).
+    const USER_HALF_LIMIT: u64 = 0x0000_8000_0000_0000;
+    if user_rip >= USER_HALF_LIMIT || user_rsp >= USER_HALF_LIMIT {
+        syscall_bad_return(user_rip, user_rsp);
+    }
+    let safe_rflags = (user_rflags & RFLAGS_USER_MASK) | 0x200u64;
+    syscall_iretq_trampoline(
+        frame_ptr as *const SyscallFrame,
+        ret_val,
+        user_rip,
+        safe_rflags,
+    )
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn syscall_iretq_trampoline(
+    frame_ptr: *const SyscallFrame,
+    ret_val: u64,
+    user_rip: u64,
+    safe_rflags: u64,
+) -> ! {
+    core::arch::naked_asm!(
+        // rdi = frame_ptr (above current rsp on the kernel stack)
+        // rsi = ret_val (restored into rax)
+        // rdx = validated canonical low-half user_rip
+        // rcx = sanitized safe_rflags (IF=1, privileged bits cleared)
+        "push {user_ss}",
+        "push qword ptr [rdi + {off_rsp}]",
+        "push rcx",
+        "push {user_cs}",
+        "push rdx",
+        "mov rax, rsi",
+        "mov rbx, [rdi + {off_rbx}]",
+        "mov rcx, [rdi + {off_rcx}]",
+        "mov rdx, [rdi + {off_rdx}]",
+        "mov rsi, [rdi + {off_rsi}]",
+        "mov rbp, [rdi + {off_rbp}]",
+        "mov r8,  [rdi + {off_r8}]",
+        "mov r9,  [rdi + {off_r9}]",
+        "mov r10, [rdi + {off_r10}]",
+        "mov r11, [rdi + {off_r11}]",
+        "mov r12, [rdi + {off_r12}]",
+        "mov r13, [rdi + {off_r13}]",
+        "mov r14, [rdi + {off_r14}]",
+        "mov r15, [rdi + {off_r15}]",
+        "mov rdi, [rdi + {off_rdi}]",
+        // H.3 KPTI: switch to user CR3 before SWAPGS + IRETQ while kernel GS is active.
+        "mov qword ptr gs:[{percpu_kpti_tmp}], rdx",
+        "mov rdx, qword ptr gs:[{percpu_kpti_user_cr3}]",
+        "test rdx, rdx",
+        "jz 2f",
+        "cmp rdx, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+        "je 2f",
+        "mov cr3, rdx",
+        "2:",
+        "mov rdx, qword ptr gs:[{percpu_kpti_tmp}]",
+        "swapgs",
+        "lfence",
+        "iretq",
+        user_cs = const crate::context_switch::USER_CODE_SELECTOR,
+        user_ss = const crate::context_switch::USER_DATA_SELECTOR,
+        off_rcx = const OFF_RCX,
+        off_rdx = const OFF_RDX,
+        off_rbx = const OFF_RBX,
+        off_rsp = const OFF_RSP,
+        off_rbp = const OFF_RBP,
+        off_rsi = const OFF_RSI,
+        off_rdi = const OFF_RDI,
+        off_r8 = const OFF_R8,
+        off_r9 = const OFF_R9,
+        off_r10 = const OFF_R10,
+        off_r11 = const OFF_R11,
+        off_r12 = const OFF_R12,
+        off_r13 = const OFF_R13,
+        off_r14 = const OFF_R14,
+        off_r15 = const OFF_R15,
+        percpu_kpti_kernel_cr3 = const PERCPU_KPTI_KERNEL_CR3_OFFSET,
+        percpu_kpti_user_cr3 = const PERCPU_KPTI_USER_CR3_OFFSET,
+        percpu_kpti_tmp = const PERCPU_KPTI_TMP_OFFSET,
+    );
 }
 
 // ============================================================================

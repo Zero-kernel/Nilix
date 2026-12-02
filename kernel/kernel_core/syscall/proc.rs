@@ -1426,6 +1426,7 @@ pub(super) fn sys_clone(
         None
     };
 
+    let parent_overlay = parent_arc.lock().ptrace_irq_rip_rflags.rip_rflags();
     {
         let mut child = child_arc.lock();
 
@@ -1533,12 +1534,13 @@ pub(super) fn sys_clone(
         // 使用 syscall 帧而非 parent.context，因为后者是上次调度时的状态
         // R102-6 FIX + N3.5: Use closure-based API and inherit live FPU/SIMD/XSAVE state.
         let frame_applied = with_current_syscall_frame_and_fpu(|frame, fx| {
+            let (parent_rip, parent_rflags) = parent_overlay.unwrap_or((frame.rcx, frame.r11));
             child.fpu_used =
                 crate::fpu::copy_fpu_state_into_default(&mut child.context.fx.data, fx);
             // R101-2 FIX: Gate SyscallFrame debug print behind debug_assertions
             kprintln!(
                 "[sys_clone] SyscallFrame: rcx(rip)=0x{:x}, rsp=0x{:x}, r9=0x{:x}",
-                frame.rcx,
+                parent_rip,
                 frame.rsp,
                 frame.r9
             );
@@ -1546,7 +1548,7 @@ pub(super) fn sys_clone(
             // 从 syscall 帧复制寄存器状态
             child.context.rax = 0; // 子进程 clone 返回值 = 0
             child.context.rbx = frame.rbx;
-            child.context.rcx = frame.rcx; // 用户 RIP (SYSCALL 保存)
+            child.context.rcx = frame.rcx;
             child.context.rdx = frame.rdx;
             child.context.rsi = frame.rsi;
             child.context.rdi = frame.rdi;
@@ -1554,15 +1556,13 @@ pub(super) fn sys_clone(
             child.context.r8 = frame.r8;
             child.context.r9 = frame.r9;
             child.context.r10 = frame.r10;
-            child.context.r11 = frame.r11; // 用户 RFLAGS
+            child.context.r11 = frame.r11;
             child.context.r12 = frame.r12;
             child.context.r13 = frame.r13;
             child.context.r14 = frame.r14;
             child.context.r15 = frame.r15;
-            // RIP = RCX (syscall 保存的用户返回地址)
-            child.context.rip = frame.rcx;
-            // RFLAGS = R11 (syscall 保存的用户 RFLAGS)
-            child.context.rflags = frame.r11;
+            child.context.rip = parent_rip;
+            child.context.rflags = parent_rflags;
             // 用户态段选择子
             child.context.cs = 0x23; // USER_CODE_SELECTOR
             child.context.ss = 0x1b; // USER_DATA_SELECTOR

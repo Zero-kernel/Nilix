@@ -1267,10 +1267,15 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
 
     // Restore the interrupted register state into the live frame + the sanitized
     // fpstate into the exit-path FXSAVE area.
+    let divergent_rcx_r11 = restored.rcx != restored.rip || restored.r11 != restored.rflags;
     let committed = with_current_syscall_frame_mut(pid, |frame, fx| {
         frame.rax = restored.rax;
         frame.rbx = restored.rbx;
-        frame.rcx = restored.rip; // SYSRET reads RCX as the user RIP.
+        frame.rcx = if divergent_rcx_r11 {
+            restored.rcx
+        } else {
+            restored.rip
+        };
         frame.rdx = restored.rdx;
         frame.rsi = restored.rsi;
         frame.rdi = restored.rdi;
@@ -1279,7 +1284,11 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
         frame.r8 = restored.r8;
         frame.r9 = restored.r9;
         frame.r10 = restored.r10;
-        frame.r11 = restored.rflags; // SYSRET reads R11 as RFLAGS (already sanitized).
+        frame.r11 = if divergent_rcx_r11 {
+            restored.r11
+        } else {
+            restored.rflags
+        };
         frame.r12 = restored.r12;
         frame.r13 = restored.r13;
         frame.r14 = restored.r14;
@@ -1293,6 +1302,12 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
     // Restore the pre-handler blocked mask + clear the handler-live state.
     {
         let mut proc = proc_arc.lock();
+        if divergent_rcx_r11 {
+            proc.ptrace_irq_rip_rflags
+                .set_syscall(restored.rip, restored.rflags);
+        } else {
+            proc.ptrace_irq_rip_rflags.clear();
+        }
         proc.blocked = proc.saved_blocked & !crate::signal::uncatchable_mask();
         proc.saved_blocked = 0;
         proc.in_signal_handler = false;
@@ -1875,15 +1890,19 @@ pub(super) fn finish_signal_tail_step(
             // parking at the signal-delivery stop so `PTRACE_GETREGS` sees it
             // and any `PTRACE_SETREGS` RAX/RIP edits survive on both suppress
             // and reinjected-handler delivery.
+            let pre_overlay_rip = get_process(pid)
+                .and_then(|p| p.lock().ptrace_irq_rip_rflags.rip_rflags().map(|(r, _)| r));
             let pre_rax = *result;
             let pre_rip = with_current_syscall_frame_mut(pid, |frame, _| {
                 frame.rax = pre_rax as u64;
-                frame.rcx
+                pre_overlay_rip.unwrap_or(frame.rcx)
             });
             let decision = super::ptrace::deliver_ptrace_signal_stop(pid, sig, siginfo);
-            if let Some((post_rax, post_rip)) =
-                with_current_syscall_frame_mut(pid, |frame, _| (frame.rax as i64, frame.rcx))
-            {
+            let post_overlay_rip = get_process(pid)
+                .and_then(|p| p.lock().ptrace_irq_rip_rflags.rip_rflags().map(|(r, _)| r));
+            if let Some((post_rax, post_rip)) = with_current_syscall_frame_mut(pid, |frame, _| {
+                (frame.rax as i64, post_overlay_rip.unwrap_or(frame.rcx))
+            }) {
                 *result = post_rax;
                 if post_rax != pre_rax
                     || pre_rip.is_some_and(|r| post_rip != r)
@@ -1955,7 +1974,10 @@ pub(super) fn finish_signal_tail_step(
     // Phase 2 (NO lock held — faultable copy_to_user; heap-free in-place staging,
     // D1RES-R1): snapshot the interrupted context + FXSAVE, build the sigframe, copy
     // it to the user stack.
+    let syscall_overlay = proc_arc.lock().ptrace_irq_rip_rflags.rip_rflags();
     let snap = with_current_syscall_frame_mut(pid, |frame, fx| {
+        let (interrupted_rip, interrupted_rflags) =
+            syscall_overlay.unwrap_or((frame.rcx, frame.r11));
         // N2.6a SA_RESTART: if a restartable syscall returned EINTR and this
         // handler has SA_RESTART set, rewind RIP by the 2-byte `syscall` (0f 05)
         // instruction and save the original syscall number into RAX so
@@ -1963,13 +1985,14 @@ pub(super) fn finish_signal_tail_step(
         let should_restart = restart_nr
             .filter(|_| (sa_flags & crate::signal::SA_RESTART) != 0)
             .filter(|_| {
-                frame.rcx >= 2 && crate::signal_frame::is_canonical_user_addr(frame.rcx - 2)
+                interrupted_rip >= 2
+                    && crate::signal_frame::is_canonical_user_addr(interrupted_rip - 2)
             });
         let (saved_rax, saved_rip) = match should_restart {
-            Some(nr) => (nr, frame.rcx - 2),
-            None => (*result as u64, frame.rcx),
+            Some(nr) => (nr, interrupted_rip - 2),
+            None => (*result as u64, interrupted_rip),
         };
-        // The SYSCALL path saved user RIP into RCX and user RFLAGS into R11.
+        // Preserve independent RCX/R11 GPRs alongside interrupted RIP/RFLAGS.
         let ctx = crate::signal_frame::SavedUserContext {
             rax: saved_rax,
             rbx: frame.rbx,
@@ -1987,8 +2010,8 @@ pub(super) fn finish_signal_tail_step(
             r13: frame.r13,
             r14: frame.r14,
             r15: frame.r15,
-            rip: saved_rip,    // user RIP (or rewound `syscall` for SA_RESTART)
-            rflags: frame.r11, // user RFLAGS
+            rip: saved_rip, // user RIP (or rewound `syscall` for SA_RESTART)
+            rflags: interrupted_rflags, // user RFLAGS
         };
         let mut fxcopy = [0u8; crate::signal_frame::FXSAVE_SIZE];
         fxcopy.copy_from_slice(&fx[..]);
@@ -2119,6 +2142,7 @@ pub(super) fn finish_signal_tail_step(
 
     let retarget = {
         let mut proc = proc_arc.lock();
+        proc.ptrace_irq_rip_rflags.clear();
         if from_ptrace_inject {
             if proc.ptrace_injected_sig == Some(sig) {
                 proc.consume_ptrace_injected();

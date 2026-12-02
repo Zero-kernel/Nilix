@@ -160,10 +160,13 @@ pub(crate) fn read_tracee_regs(proc: &Process) -> Result<UserRegs, SyscallError>
     r.words[13] = f.rsi;
     r.words[14] = f.rdi;
     r.words[15] = proc.ptrace_orig_rax;
-    let (rip, rflags) = proc.ptrace_irq_rip_rflags.unwrap_or((f.rcx, f.r11));
-    r.words[16] = rip; // user RIP (from hardware interrupt frame on #DB/IRQ, or RCX on SYSCALL)
+    let (rip, rflags) = proc
+        .ptrace_irq_rip_rflags
+        .rip_rflags()
+        .unwrap_or((f.rcx, f.r11));
+    r.words[16] = rip; // user RIP (from IRQ/Syscall overlay, or RCX on SYSCALL)
     r.words[17] = USER_CS;
-    r.words[18] = rflags; // user RFLAGS (from hardware interrupt frame on #DB/IRQ, or R11 on SYSCALL)
+    r.words[18] = rflags; // user RFLAGS (from IRQ/Syscall overlay, or R11 on SYSCALL)
     r.words[19] = f.rsp;
     r.words[20] = USER_SS;
     r.words[21] = proc.fs_base;
@@ -234,18 +237,35 @@ pub(crate) fn write_tracee_regs(
     f.rsi = new_regs.words[13];
     f.rdi = new_regs.words[14];
     f.rsp = new_rsp;
-    if let Some((ref mut irq_rip, ref mut irq_rflags)) = proc.ptrace_irq_rip_rflags {
-        // On `#DB` and timer-IRQ stops, user `RCX`/`R11` GPRs are independent of
-        // hardware `RIP`/`RFLAGS`. Preserve and allow editing all four separately.
-        *irq_rip = new_rip;
-        *irq_rflags = (*irq_rflags & !USER_EFLAGS_MASK)
-            | (new_regs.words[18] & USER_EFLAGS_MASK)
-            | RFLAGS_BASE;
-        f.rcx = new_regs.words[11];
-        f.r11 = new_regs.words[6];
+    let new_rcx = new_regs.words[11];
+    let new_r11 = new_regs.words[6];
+    let base_rflags = proc
+        .ptrace_irq_rip_rflags
+        .rip_rflags()
+        .map(|(_, rf)| rf)
+        .unwrap_or(f.r11);
+    let safe_rflags =
+        (base_rflags & !USER_EFLAGS_MASK) | (new_regs.words[18] & USER_EFLAGS_MASK) | RFLAGS_BASE;
+    if (safe_rflags & RFLAGS_TF) == 0 {
+        // Explicit TF clear via `PTRACE_SETREGS`/`PTRACE_POKEUSER` disarms any
+        // kernel-forced TF ownership.
+        proc.ptrace_forced_tf = false;
+    }
+    if let Some((ov_rip, ov_rflags)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
+        // `#DB`/IRQ stop or already-divergent syscall stop: keep RCX/R11 GPRs
+        // strictly separate from RIP/RFLAGS.
+        *ov_rip = new_rip;
+        *ov_rflags = safe_rflags;
+        f.rcx = new_rcx;
+        f.r11 = new_r11;
+    } else if new_rcx != new_rip || new_r11 != safe_rflags {
+        // Syscall stop where tracer edited RCX/R11 independently from RIP/RFLAGS:
+        // promote to a `Syscall` overlay so immediate reads observe all four
+        // values and syscall exit returns via `IRETQ` instead of `SYSRETQ`.
+        f.rcx = new_rcx;
+        f.r11 = new_r11;
+        proc.ptrace_irq_rip_rflags.set_syscall(new_rip, safe_rflags);
     } else {
-        let safe_rflags =
-            (f.r11 & !USER_EFLAGS_MASK) | (new_regs.words[18] & USER_EFLAGS_MASK) | RFLAGS_BASE;
         f.rcx = new_rip;
         f.r11 = safe_rflags;
     }
@@ -257,36 +277,59 @@ pub(crate) fn write_tracee_regs(
 
 /// Set or clear `RFLAGS.TF` (single-step trap flag) on a stopped tracee's
 /// verified user-mode frame. Never modifies kernel `proc.context`.
+///
+/// Mirrors Linux `user_enable_single_step` / `user_disable_single_step`
+/// (`TIF_FORCED_TF`): sets `ptrace_forced_tf` ONLY when `PTRACE_SINGLESTEP`
+/// actually introduces `TF` (i.e., `TF` was clear beforehand), and clears
+/// `RFLAGS.TF` on disarm only when `ptrace_forced_tf` is set so pre-existing
+/// user or `PTRACE_SETREGS` `TF` is preserved.
 fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), SyscallError> {
-    if !enable && !proc.ptrace_single_step {
-        // Only clear `RFLAGS.TF` when disarming a step owned by `PTRACE_SINGLESTEP`;
-        // preserve `TF` explicitly set via `PTRACE_SETREGS` when resuming with `PTRACE_CONT`.
+    if !enable {
+        proc.ptrace_single_step = false;
+        if !proc.ptrace_forced_tf {
+            return Ok(());
+        }
+        proc.ptrace_forced_tf = false;
+        if let Some((_, ov_rflags)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
+            *ov_rflags &= !RFLAGS_TF;
+        } else if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
+            // SAFETY: validated inside tracee's kernel stack under PCB lock.
+            unsafe {
+                (*frame_ptr).r11 &= !RFLAGS_TF;
+            }
+        }
         return Ok(());
     }
-    if let Some((_, ref mut irq_rflags)) = proc.ptrace_irq_rip_rflags {
-        if enable {
-            *irq_rflags |= RFLAGS_TF;
-        } else {
-            *irq_rflags &= !RFLAGS_TF;
+
+    if let Some((_, ov_rflags)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
+        if (*ov_rflags & RFLAGS_TF) == 0 {
+            *ov_rflags |= RFLAGS_TF;
+            proc.ptrace_forced_tf = true;
         }
-        proc.ptrace_single_step = enable;
+        proc.ptrace_single_step = true;
         Ok(())
     } else if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
         // SAFETY: validated inside tracee's kernel stack under PCB lock.
         let f = unsafe { &mut *frame_ptr };
-        if enable {
+        if (f.r11 & RFLAGS_TF) == 0 {
             f.r11 |= RFLAGS_TF;
-        } else {
-            f.r11 &= !RFLAGS_TF;
+            proc.ptrace_forced_tf = true;
         }
-        proc.ptrace_single_step = enable;
+        proc.ptrace_single_step = true;
         Ok(())
-    } else if enable {
-        Err(SyscallError::EIO)
     } else {
-        proc.ptrace_single_step = false;
-        Ok(())
+        Err(SyscallError::EIO)
     }
+}
+
+/// Take any pending `PtraceRipRflags::Syscall` overlay on the current task so
+/// `arch::syscall::syscall_dispatcher_bridge` returns via `IRETQ` instead of
+/// `SYSRETQ` whenever `RCX`/`R11` diverged from `RIP`/`RFLAGS`.
+pub fn take_current_syscall_iretq() -> Option<(u64, u64)> {
+    let pid = current_pid()?;
+    let proc_arc = get_process(pid)?;
+    let mut proc = proc_arc.lock();
+    proc.ptrace_irq_rip_rflags.take_syscall()
 }
 
 /// Translate a sender's global PID (`sender_global_tgid`) into the tracee's
@@ -1263,13 +1306,20 @@ fn park_tracee_in_ptrace_stop(
         }
         if disarm_single_step {
             proc.ptrace_single_step = false;
-            // SAFETY: tracee's own live syscall frame under PCB lock; disarm
-            // kernel-owned `PTRACE_SINGLESTEP` TF atomically on stop commit.
-            unsafe {
-                (*fp).r11 &= !RFLAGS_TF;
+            if proc.ptrace_forced_tf {
+                proc.ptrace_forced_tf = false;
+                if let Some((_, ov_rflags)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
+                    *ov_rflags &= !RFLAGS_TF;
+                } else {
+                    // SAFETY: tracee's own live syscall frame under PCB lock; disarm
+                    // kernel-forced `PTRACE_SINGLESTEP` TF atomically on stop commit.
+                    unsafe {
+                        (*fp).r11 &= !RFLAGS_TF;
+                    }
+                }
             }
         }
-        proc.ptrace_irq_rip_rflags = None;
+        proc.ptrace_irq_rip_rflags.clear_irq_only();
         proc.ptrace_in_signal_stop = is_signal_stop;
         proc.ptrace_stop_sig = sig;
         proc.ptrace_stop_event_code = event_code;
@@ -1372,7 +1422,7 @@ fn park_pending_ptrace_request_stop(
                 }
                 let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
                 let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
-                proc.ptrace_irq_rip_rflags = None;
+                proc.ptrace_irq_rip_rflags.clear_irq_only();
                 proc.ptrace_in_signal_stop = false;
                 proc.ptrace_stop_sig = req_sig;
                 proc.ptrace_stop_event_code = req_ev;
@@ -1714,13 +1764,22 @@ pub(crate) fn maybe_commit_ptrace_interrupt_restart(
     }
     let mut restarted = false;
     if let Some(fp) = tracee_saved_frame_mut(&proc) {
-        // SAFETY: tracee's own live syscall frame under PCB lock.
-        unsafe {
-            let rip = (*fp).rcx;
+        if let Some((ov_rip, _)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
+            let rip = *ov_rip;
             if rip >= 2 && crate::signal_frame::is_canonical_user_addr(rip - 2) {
-                (*fp).rcx = rip - 2;
+                *ov_rip = rip - 2;
                 *ret_val = proc.ptrace_orig_rax as i64;
                 restarted = true;
+            }
+        } else {
+            // SAFETY: tracee's own live syscall frame under PCB lock.
+            unsafe {
+                let rip = (*fp).rcx;
+                if rip >= 2 && crate::signal_frame::is_canonical_user_addr(rip - 2) {
+                    (*fp).rcx = rip - 2;
+                    *ret_val = proc.ptrace_orig_rax as i64;
+                    restarted = true;
+                }
             }
         }
     }
@@ -1905,10 +1964,15 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
             proc.saved_frame_ptr = frame_ptr;
             proc.saved_frame_owner = owner;
         }
-        let pre_rip = tracee_saved_frame_mut(&proc)
-            .map(|fp| {
-                // SAFETY: tracee's own live syscall frame under PCB lock.
-                unsafe { (*fp).rcx }
+        let pre_rip = proc
+            .ptrace_irq_rip_rflags
+            .rip_rflags()
+            .map(|(r, _)| r)
+            .or_else(|| {
+                tracee_saved_frame_mut(&proc).map(|fp| {
+                    // SAFETY: tracee's own live syscall frame under PCB lock.
+                    unsafe { (*fp).rcx }
+                })
             })
             .unwrap_or(0);
         (
@@ -1932,7 +1996,12 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
                     if let Some(fp) = tracee_saved_frame_mut(&proc) {
                         // SAFETY: preserve any `rax` edit from the event stop and
                         // invalidate `SA_RESTART` if the tracer altered RAX or RIP.
-                        let (post_rax, post_rip) = unsafe { ((*fp).rax as i64, (*fp).rcx) };
+                        let (post_rax, frame_rcx) = unsafe { ((*fp).rax as i64, (*fp).rcx) };
+                        let post_rip = proc
+                            .ptrace_irq_rip_rflags
+                            .rip_rflags()
+                            .map(|(r, _)| r)
+                            .unwrap_or(frame_rcx);
                         *ret_val = post_rax;
                         if post_rax != pre_req_ret
                             || post_rip != pre_req_rip
@@ -1986,10 +2055,14 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
             }
             let pre_rip = if let Some(fp) = tracee_saved_frame_mut(&proc) {
                 // SAFETY: tracee's own live syscall frame under PCB lock.
-                unsafe {
+                let frame_rcx = unsafe {
                     (*fp).rax = *ret_val as u64;
                     (*fp).rcx
-                }
+                };
+                proc.ptrace_irq_rip_rflags
+                    .rip_rflags()
+                    .map(|(r, _)| r)
+                    .unwrap_or(frame_rcx)
             } else {
                 0
             };
@@ -2078,7 +2151,12 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
         let mut proc = proc_arc.lock();
         if let Some(fp) = tracee_saved_frame_mut(&proc) {
             // SAFETY: reload return value and RIP to detect tracer edits.
-            let (post_rax, post_rip) = unsafe { ((*fp).rax as i64, (*fp).rcx) };
+            let (post_rax, frame_rcx) = unsafe { ((*fp).rax as i64, (*fp).rcx) };
+            let post_rip = proc
+                .ptrace_irq_rip_rflags
+                .rip_rflags()
+                .map(|(r, _)| r)
+                .unwrap_or(frame_rcx);
             *ret_val = post_rax;
             if post_rax != pre_ret
                 || post_rip != pre_stop_rip
@@ -2160,8 +2238,10 @@ fn park_ring3_interrupt_stop(
                     return PtraceTrapOutcome::NotHandled;
                 }
                 let was_kernel_single_step = proc.ptrace_single_step;
-                if was_kernel_single_step {
-                    proc.ptrace_single_step = false;
+                let was_forced_tf = proc.ptrace_forced_tf;
+                proc.ptrace_single_step = false;
+                if was_forced_tf {
+                    proc.ptrace_forced_tf = false;
                     *rflags &= !RFLAGS_TF;
                 }
                 (
@@ -2236,7 +2316,7 @@ fn park_ring3_interrupt_stop(
                         let prev_owner = proc.saved_frame_owner;
                         proc.saved_frame_ptr = frame as *mut SyscallFrame as u64;
                         proc.saved_frame_owner = pid as u64;
-                        proc.ptrace_irq_rip_rflags = Some((*rip, *rflags));
+                        proc.ptrace_irq_rip_rflags.set_irq(*rip, *rflags);
                         break 'prep IrqStep::CompleteInjected {
                             generation: proc.generation,
                             prev_frame_ptr: prev_ptr,
@@ -2252,7 +2332,7 @@ fn park_ring3_interrupt_stop(
                     let prev_owner = proc.saved_frame_owner;
                     proc.saved_frame_ptr = frame as *mut SyscallFrame as u64;
                     proc.saved_frame_owner = pid as u64;
-                    proc.ptrace_irq_rip_rflags = Some((*rip, *rflags));
+                    proc.ptrace_irq_rip_rflags.set_irq(*rip, *rflags);
                     break 'prep IrqStep::CompleteInjected {
                         generation: proc.generation,
                         prev_frame_ptr: prev_ptr,
@@ -2272,14 +2352,14 @@ fn park_ring3_interrupt_stop(
         // `orig_rax = -1` so debuggers do not mistake a trap for a syscall.
         proc.ptrace_orig_rax = u64::MAX;
         proc.ptrace_syscall_orig_valid = false;
-        proc.ptrace_irq_rip_rflags = Some((*rip, *rflags));
+        proc.ptrace_irq_rip_rflags.set_irq(*rip, *rflags);
         if tracee_saved_frame_mut(&proc).is_none()
             || !crate::process::try_mark_ptrace_stopped_locked(&mut proc)
         {
             proc.saved_frame_ptr = prev_ptr;
             proc.saved_frame_owner = prev_owner;
             proc.ptrace_orig_rax = prev_orig_rax;
-            proc.ptrace_irq_rip_rflags = None;
+            proc.ptrace_irq_rip_rflags.clear_irq_only();
             if let Some((sig, si)) = dequeued_sig {
                 if !proc.requeue_ptrace_blocked_signal(sig, si) {
                     proc.stage_ptrace_restored_signal(sig, si);
@@ -2343,7 +2423,7 @@ fn park_ring3_interrupt_stop(
                     let mut proc = proc_arc.lock();
                     proc.saved_frame_ptr = prev_frame_ptr;
                     proc.saved_frame_owner = prev_frame_owner;
-                    proc.ptrace_irq_rip_rflags = None;
+                    proc.ptrace_irq_rip_rflags.clear_irq_only();
                 }
                 return PtraceTrapOutcome::Fatal(pid, code);
             }
@@ -2410,7 +2490,7 @@ fn finish_ring3_injected_signal(
                         proc.term_sig = deliver_sig.as_u8();
                         proc.saved_frame_ptr = prev_frame_ptr;
                         proc.saved_frame_owner = prev_frame_owner;
-                        proc.ptrace_irq_rip_rflags = None;
+                        proc.ptrace_irq_rip_rflags.clear_irq_only();
                         PostAction::Fatal(crate::signal::signal_exit_code(deliver_sig))
                     }
                     crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
@@ -2471,7 +2551,7 @@ fn finish_ring3_injected_signal(
         let mut proc = proc_arc.lock();
         proc.saved_frame_ptr = prev_frame_ptr;
         proc.saved_frame_owner = prev_frame_owner;
-        let rr = proc.ptrace_irq_rip_rflags.take();
+        let rr = proc.ptrace_irq_rip_rflags.take_irq();
         (proc.fs_base, proc.gs_base, rr)
     };
     if let Some((new_rip, new_rflags)) = new_rip_rflags {
@@ -2685,6 +2765,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         p.ptrace_options = 0;
                         p.ptrace_syscall_stop = false;
                         p.ptrace_single_step = false;
+                        p.ptrace_forced_tf = false;
                         p.ptrace_disarm_tf = false;
                         p.ptrace_request_stop_sig = 0;
                         p.ptrace_stop_event_code = 0;
@@ -2736,13 +2817,14 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 p.ptrace_options = 0;
                 p.ptrace_syscall_stop = false;
                 p.ptrace_single_step = false;
+                p.ptrace_forced_tf = false;
                 p.ptrace_disarm_tf = false;
                 p.ptrace_request_stop_sig = 0;
                 p.ptrace_stop_event_code = 0;
                 p.ptrace_stopped = false;
                 p.ptrace_stop_pending = false;
                 p.ptrace_stop_sig = 0;
-                p.ptrace_irq_rip_rflags = None;
+                p.ptrace_irq_rip_rflags.clear();
                 p.ptrace_injected_sig = None;
                 p.ptrace_injected_siginfo = None;
                 dec_active_ptrace_count();
@@ -2984,6 +3066,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             t.ptrace_options = if is_seize { data as u32 } else { 0 };
             t.ptrace_syscall_stop = false;
             t.ptrace_single_step = false;
+            t.ptrace_forced_tf = false;
             t.ptrace_disarm_tf = false;
             t.ptrace_stop_event_code = 0;
             // Preserve any pending `ptrace_irq_rip_rflags` or detach-approved
@@ -3129,6 +3212,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_syscall_stop = false;
                 t.ptrace_single_step = false;
+                t.ptrace_forced_tf = false;
                 t.ptrace_in_group_stop = false;
                 t.ptrace_in_signal_stop = false;
                 t.ptrace_stopped = false;
@@ -3510,6 +3594,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     t.ptrace_seized = false;
                     t.ptrace_syscall_stop = false;
                     t.ptrace_single_step = false;
+                    t.ptrace_forced_tf = false;
                     t.ptrace_group_stop_sig = 0;
                     dec_active_ptrace_count();
                 } else {
@@ -3696,20 +3781,32 @@ mod wave4_ptrace_tests {
         write_tracee_regs(&mut proc, &decoded).expect("valid user regs accepted");
         assert_eq!(frame.r15, 0x1111_2222_3333_4444);
         assert_eq!(frame.rax, 0xaaaa_bbbb_cccc_dddd);
-        assert_eq!(frame.rcx, 0x0000_0000_0040_1234);
+        assert_eq!(frame.rcx, 0, "RCX GPR must remain independent of RIP");
+        assert_eq!(frame.r11, 0, "R11 GPR must remain independent of RFLAGS");
         assert_eq!(frame.rsp, 0x0000_7fff_ffff_e000);
-        assert_eq!(frame.r11 & 0x3000, 0, "IOPL must not be writable by ptrace");
-        assert_eq!(frame.r11 & RFLAGS_BASE, RFLAGS_BASE, "IF must stay set");
-        assert_ne!(frame.r11 & RFLAGS_TF, 0, "TF must be settable");
+        let (ov_rip, ov_rflags) = proc
+            .ptrace_irq_rip_rflags
+            .rip_rflags()
+            .expect("divergent RCX/R11 vs RIP/RFLAGS promotes to Syscall IRETQ overlay");
+        assert!(proc.ptrace_irq_rip_rflags.is_syscall());
+        assert_eq!(ov_rip, 0x0000_0000_0040_1234);
+        assert_eq!(ov_rflags & 0x3000, 0, "IOPL must not be writable by ptrace");
+        assert_eq!(ov_rflags & RFLAGS_BASE, RFLAGS_BASE, "IF must stay set");
+        assert_ne!(ov_rflags & RFLAGS_TF, 0, "TF must be settable");
         assert_eq!(proc.fs_base, 0x0000_7f00_0000_1000);
         // Kernel context continuation must remain completely untouched.
         assert_eq!(proc.context.rip, 0xffff_ffff_8000_abcd);
         assert_eq!(proc.context.rsp, 0xffff_ffff_8000_ef00);
 
         let readback = read_tracee_regs(&proc).expect("readback succeeds with live frame");
+        assert_eq!(readback.words[11], 0, "RCX readback matches written RCX");
+        assert_eq!(readback.words[6], 0, "R11 readback matches written R11");
+        assert_eq!(readback.words[16], 0x0000_0000_0040_1234);
+        assert_eq!(readback.words[18], ov_rflags);
         assert_eq!(readback.words[15], 39);
         assert_eq!(readback.words[17], USER_CS);
         assert_eq!(readback.words[20], USER_SS);
+        proc.ptrace_irq_rip_rflags.clear();
 
         // Reject kernel-half RIP, RSP, FS_BASE, GS_BASE.
         for bad_idx in [16usize, 19, 21, 22] {
@@ -3854,15 +3951,70 @@ mod wave4_ptrace_tests {
         set_tracee_single_step(&mut proc, true).expect("set TF on live frame");
         assert_ne!(frame.r11 & RFLAGS_TF, 0);
         assert!(proc.ptrace_single_step);
+        assert!(
+            proc.ptrace_forced_tf,
+            "SINGLESTEP introducing TF must mark ptrace_forced_tf"
+        );
         set_tracee_single_step(&mut proc, false).expect("clear TF on live frame");
         assert_eq!(frame.r11 & RFLAGS_TF, 0);
         assert!(!proc.ptrace_single_step);
+        assert!(!proc.ptrace_forced_tf);
+
+        // Pre-existing TF (e.g. set via PTRACE_SETREGS before PTRACE_SINGLESTEP)
+        // MUST NOT be marked forced and MUST stay set when disarming single-step.
+        let mut with_tf = read_tracee_regs(&proc).expect("readbase");
+        with_tf.words[18] |= RFLAGS_TF;
+        with_tf.words[6] = with_tf.words[18];
+        write_tracee_regs(&mut proc, &with_tf).expect("SETREGS TF=1");
+        assert_ne!(frame.r11 & RFLAGS_TF, 0);
+        assert!(!proc.ptrace_forced_tf);
+        set_tracee_single_step(&mut proc, true).expect("SINGLESTEP with TF already set");
+        assert!(proc.ptrace_single_step);
+        assert!(
+            !proc.ptrace_forced_tf,
+            "SINGLESTEP must NOT claim ownership of pre-existing TF"
+        );
+        set_tracee_single_step(&mut proc, false).expect("CONT after SINGLESTEP");
+        assert!(!proc.ptrace_single_step);
+        assert_ne!(
+            frame.r11 & RFLAGS_TF,
+            0,
+            "pre-existing TF must remain set for GETREGS and subsequent CONT"
+        );
+        frame.r11 = RFLAGS_BASE;
+
+        // At a syscall-exit stop, PTRACE_POKEUSER on RCX (slot 11) and R11 (slot 6)
+        // MUST update RCX/R11 independently of RIP (slot 16) and RFLAGS (slot 18),
+        // read back immediately, and stage an IRETQ exit overlay preserving all four.
+        frame.rcx = 0x40_1000;
+        frame.r11 = RFLAGS_BASE;
+        proc.ptrace_irq_rip_rflags.clear();
+        let mut poke_rcx = read_tracee_regs(&proc).expect("read syscall regs");
+        poke_rcx.words[11] = 0x1111_2222_3333_4444; // POKEUSER(RCX, ...)
+        write_tracee_regs(&mut proc, &poke_rcx).expect("POKEUSER RCX at syscall stop");
+        let after_rcx = read_tracee_regs(&proc).expect("PEEKUSER after RCX edit");
+        assert_eq!(after_rcx.words[11], 0x1111_2222_3333_4444, "RCX preserved");
+        assert_eq!(after_rcx.words[16], 0x40_1000, "RIP unchanged");
+        assert!(proc.ptrace_irq_rip_rflags.is_syscall());
+        assert!(crate::process::has_pending_syscall_iretq());
+        let mut poke_r11 = after_rcx;
+        poke_r11.words[6] = 0x5555_6666_7777_8888; // POKEUSER(R11, ...)
+        write_tracee_regs(&mut proc, &poke_r11).expect("POKEUSER R11 at syscall stop");
+        let after_r11 = read_tracee_regs(&proc).expect("PEEKUSER after R11 edit");
+        assert_eq!(after_r11.words[6], 0x5555_6666_7777_8888, "R11 preserved");
+        assert_eq!(after_r11.words[18], RFLAGS_BASE, "RFLAGS unchanged");
+        assert_eq!(
+            proc.ptrace_irq_rip_rflags.take_syscall(),
+            Some((0x40_1000, RFLAGS_BASE))
+        );
+        assert_eq!(frame.rcx, 0x1111_2222_3333_4444);
+        assert_eq!(frame.r11, 0x5555_6666_7777_8888);
 
         // On `#DB` / IRQ stops, `ptrace_irq_rip_rflags` keeps user RCX and R11
         // completely separate from hardware RIP and RFLAGS across GETREGS/SETREGS/TF.
         frame.rcx = 0x1234_5678_9abc_def0;
         frame.r11 = 0x0fed_cba9_8765_4321;
-        proc.ptrace_irq_rip_rflags = Some((0x40_2000, RFLAGS_BASE));
+        proc.ptrace_irq_rip_rflags.set_irq(0x40_2000, RFLAGS_BASE);
         let irq_regs = read_tracee_regs(&proc).expect("readback on #DB/IRQ stop");
         assert_eq!(irq_regs.words[11], 0x1234_5678_9abc_def0, "true user RCX");
         assert_eq!(irq_regs.words[6], 0x0fed_cba9_8765_4321, "true user R11");
@@ -3877,16 +4029,21 @@ mod wave4_ptrace_tests {
         assert_eq!(frame.rcx, 0xdead_beef_cafe_0001);
         assert_eq!(frame.r11, 0xdead_beef_cafe_0002);
         assert_eq!(
-            proc.ptrace_irq_rip_rflags,
+            proc.ptrace_irq_rip_rflags.rip_rflags(),
             Some((0x40_3000, RFLAGS_BASE | 0x41))
         );
         set_tracee_single_step(&mut proc, true).expect("set TF on #DB/IRQ rflags");
-        assert_ne!(proc.ptrace_irq_rip_rflags.unwrap().1 & RFLAGS_TF, 0);
+        assert_ne!(
+            proc.ptrace_irq_rip_rflags.rip_rflags().unwrap().1 & RFLAGS_TF,
+            0
+        );
         assert_eq!(
             frame.r11, 0xdead_beef_cafe_0002,
             "TF must not clobber user R11"
         );
-        proc.ptrace_irq_rip_rflags = None;
+        proc.ptrace_irq_rip_rflags.clear();
+        proc.ptrace_single_step = false;
+        proc.ptrace_forced_tf = false;
 
         // Ordinary SIGCONT (`resume_job_control_locked`) MUST NOT release a
         // debugger-owned `ptrace_stopped` tracee; `resume_ptrace_stop_locked` MUST.

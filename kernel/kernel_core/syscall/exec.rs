@@ -356,6 +356,7 @@ pub(super) fn begin_exec_handoff(
             proc.ptrace_options = 0;
             proc.ptrace_syscall_stop = false;
             proc.ptrace_single_step = false;
+            proc.ptrace_forced_tf = false;
             proc.ptrace_request_stop_sig = 0;
             proc.ptrace_stop_event_code = 0;
             proc.ptrace_stop_pending = false;
@@ -1495,6 +1496,8 @@ pub(super) fn exec_from_bytes(
         proc.ptrace_stop_pending = false;
         proc.ptrace_stop_sig = 0;
         proc.ptrace_single_step = false;
+        proc.ptrace_forced_tf = false;
+        proc.ptrace_irq_rip_rflags.clear();
         if proc.tracer_pid.is_some() {
             let trace_exec = (proc.ptrace_options as u64 & super::ptrace::PTRACE_O_TRACEEXEC) != 0;
             // Queue PTRACE_EVENT_EXEC on the explicit request-stop path

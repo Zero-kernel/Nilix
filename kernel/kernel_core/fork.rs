@@ -676,14 +676,16 @@ fn fork_prepare_child_state(
         // faults in Ring 3 and terminates the child with SIGSEGV, which is
         // correct Linux behavior, not a kernel bug.
         const USER_ADDR_LIMIT: u64 = crate::usercopy::USER_SPACE_TOP as u64;
-        if frame.rsp >= USER_ADDR_LIMIT || frame.rcx >= USER_ADDR_LIMIT {
+        let (parent_rip, parent_rflags) = parent
+            .ptrace_irq_rip_rflags
+            .rip_rflags()
+            .unwrap_or((frame.rcx, frame.r11));
+        if frame.rsp >= USER_ADDR_LIMIT || parent_rip >= USER_ADDR_LIMIT {
             return Err(ForkError::InvalidUserFrame);
         }
-        // SYSCALL entry saved: rcx = user RIP, r11 = user RFLAGS. Mirror
-        // the exact ABI the parent's own return path exposes (rcx/r11 are
-        // architecturally clobbered by SYSCALL, so userspace already
-        // treats them as such). switch_to_user sanitizes RFLAGS again
-        // (mask + force IF) before the IRETQ — defense in depth.
+        // SYSCALL entry saved: rcx = user RIP, r11 = user RFLAGS (or separated
+        // by a ptrace overlay). switch_to_user returns via IRETQ so independent
+        // RCX/R11 and RIP/RFLAGS are preserved verbatim, and sanitizes RFLAGS.
         child.context.rax = 0; // fork() returns 0 in the child
         child.context.rbx = frame.rbx;
         child.context.rcx = frame.rcx;
@@ -700,16 +702,16 @@ fn fork_prepare_child_state(
         child.context.r13 = frame.r13;
         child.context.r14 = frame.r14;
         child.context.r15 = frame.r15;
-        child.context.rip = frame.rcx; // user return RIP
-        child.context.rflags = frame.r11; // user RFLAGS
-                                          // cs/ss MUST be forced: the parent's saved context.cs is a KERNEL
-                                          // selector (both switch_context and switch_to_user save-halves
-                                          // store the live `mov ax, cs` — i.e. the kernel CS active at
-                                          // save time), so inheriting it routes the child through the
-                                          // scheduler's `next_cs & 3 == 3` check into switch_context, which
-                                          // `ret`s into the USER rsp set above (#PF at RIP=user-stack
-                                          // garbage; observed addr=0x1). Same idiom as the CLONE_VM child
-                                          // path (syscall.rs).
+        child.context.rip = parent_rip; // user return RIP
+        child.context.rflags = parent_rflags; // user RFLAGS
+                                              // cs/ss MUST be forced: the parent's saved context.cs is a KERNEL
+                                              // selector (both switch_context and switch_to_user save-halves
+                                              // store the live `mov ax, cs` — i.e. the kernel CS active at
+                                              // save time), so inheriting it routes the child through the
+                                              // scheduler's `next_cs & 3 == 3` check into switch_context, which
+                                              // `ret`s into the USER rsp set above (#PF at RIP=user-stack
+                                              // garbage; observed addr=0x1). Same idiom as the CLONE_VM child
+                                              // path (syscall.rs).
         child.context.cs = 0x23; // USER_CODE_SELECTOR
         child.context.ss = 0x1b; // USER_DATA_SELECTOR
     } else {

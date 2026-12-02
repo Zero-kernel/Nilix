@@ -402,16 +402,33 @@ pub(super) fn rseq_on_syscall_return(pid: ProcessId) {
         (proc.rseq_addr, proc.rseq_sig)
     };
 
-    let Some(mut user_rip) = with_current_syscall_frame_mut(pid, |frame, _| frame.rcx) else {
+    let overlay_rip = proc_arc
+        .lock()
+        .ptrace_irq_rip_rflags
+        .rip_rflags()
+        .map(|(r, _)| r);
+    let Some(mut user_rip) =
+        overlay_rip.or_else(|| with_current_syscall_frame_mut(pid, |frame, _| frame.rcx))
+    else {
         return;
     };
 
     match rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut user_rip) {
         Ok(aborted) => {
             if aborted {
-                let _ = with_current_syscall_frame_mut(pid, |frame, _| {
-                    frame.rcx = user_rip;
-                });
+                let mut proc = proc_arc.lock();
+                if let Some((ov_rip, _)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
+                    *ov_rip = user_rip;
+                } else {
+                    drop(proc);
+                    let _ = with_current_syscall_frame_mut(pid, |frame, _| {
+                        frame.rcx = user_rip;
+                    });
+                    proc_arc.lock().rseq_last_cpu = cur_cpu;
+                    return;
+                }
+                proc.rseq_last_cpu = cur_cpu;
+                return;
             }
             proc_arc.lock().rseq_last_cpu = cur_cpu;
         }

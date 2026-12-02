@@ -4527,6 +4527,9 @@ pub struct Process {
     pub ptrace_syscall_stop: bool,
     /// True when resumed via `PTRACE_SINGLESTEP` (consume `#DB` trap as ptrace SIGTRAP).
     pub ptrace_single_step: bool,
+    /// True only when `PTRACE_SINGLESTEP` actually introduced `RFLAGS.TF` (Linux
+    /// `TIF_FORCED_TF`), so pre-existing user/`PTRACE_SETREGS` `TF` is preserved.
+    pub ptrace_forced_tf: bool,
     /// Pending tracee-side safe-point stop signal (`ATTACH` SIGSTOP, `INTERRUPT`/exec SIGTRAP).
     pub ptrace_request_stop_sig: u8,
     /// Pending `PTRACE_EVENT_*` code for the current/requested ptrace stop (`0` = plain stop).
@@ -4573,10 +4576,11 @@ pub struct Process {
     /// published so `wait4`/`waitid` `EFAULT` rollback never restores a stale
     /// stop onto a resumed or newly-stopped tracee.
     pub ptrace_stop_seq: u64,
-    /// When parked at a Ring-3 `#DB` or IRQ stop, holds `(rip, rflags)`
-    /// independently from `SyscallFrame.{rcx, r11}` so true user `RCX`/`R11`
-    /// GPRs are preserved and editable via `PTRACE_GETREGS`/`PTRACE_SETREGS`.
-    pub ptrace_irq_rip_rflags: Option<(u64, u64)>,
+    /// Independent `(rip, rflags)` overlay separate from `SyscallFrame.{rcx, r11}`:
+    /// `Irq` for Ring-3 `#DB`/`#BP`/IRQ stops and `Syscall` when a tracer edits
+    /// `RCX`/`R11` independently of `RIP`/`RFLAGS` at a syscall stop (requiring an
+    /// `IRETQ` syscall exit rather than `SYSRETQ`).
+    pub ptrace_irq_rip_rflags: PtraceRipRflags,
     /// Last 128-byte Linux `siginfo_t` for `PTRACE_GETSIGINFO`/`PTRACE_SETSIGINFO`.
     pub ptrace_siginfo: [u8; 128],
     /// Whether `ptrace_siginfo` holds a valid siginfo payload for the current
@@ -5694,6 +5698,7 @@ impl Process {
                 ptrace_seized: _,
                 ptrace_syscall_stop: _,
                 ptrace_single_step: _,
+                ptrace_forced_tf: _,
                 ptrace_request_stop_sig: _,
                 ptrace_stop_event_code: _,
                 ptrace_orig_rax: _,
@@ -5861,6 +5866,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_seized).write(false);
         addr_of_mut!((*dst).ptrace_syscall_stop).write(false);
         addr_of_mut!((*dst).ptrace_single_step).write(false);
+        addr_of_mut!((*dst).ptrace_forced_tf).write(false);
         addr_of_mut!((*dst).ptrace_request_stop_sig).write(0);
         addr_of_mut!((*dst).ptrace_stop_event_code).write(0);
         addr_of_mut!((*dst).ptrace_orig_rax).write(0);
@@ -5876,7 +5882,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_stopped).write(false);
         addr_of_mut!((*dst).ptrace_stop_pending).write(false);
         addr_of_mut!((*dst).ptrace_stop_seq).write(0);
-        addr_of_mut!((*dst).ptrace_irq_rip_rflags).write(None);
+        addr_of_mut!((*dst).ptrace_irq_rip_rflags).write(PtraceRipRflags::None);
         addr_of_mut!((*dst).ptrace_siginfo).write([0u8; 128]);
         addr_of_mut!((*dst).ptrace_siginfo_valid).write(false);
         addr_of_mut!((*dst).ptrace_siginfo_uid_pending).write(false);
@@ -8766,6 +8772,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_seized: _,
                 ptrace_syscall_stop: _,
                 ptrace_single_step: _,
+                ptrace_forced_tf: _,
                 ptrace_request_stop_sig: _,
                 ptrace_stop_event_code: _,
                 ptrace_orig_rax: _,
@@ -8928,6 +8935,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_seized = false;
         proc.ptrace_syscall_stop = false;
         proc.ptrace_single_step = false;
+        proc.ptrace_forced_tf = false;
         proc.ptrace_request_stop_sig = 0;
         proc.ptrace_stop_event_code = 0;
         proc.ptrace_orig_rax = 0;
@@ -8945,7 +8953,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_stopped = false;
         proc.ptrace_stop_pending = false;
         proc.ptrace_stop_seq = 0;
-        proc.ptrace_irq_rip_rflags = None;
+        proc.ptrace_irq_rip_rflags.clear();
         proc.ptrace_siginfo = [0u8; 128];
         proc.ptrace_siginfo_valid = false;
         proc.ptrace_siginfo_uid_pending = false;
@@ -13134,7 +13142,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
                                         proc.saved_frame_owner = owner;
                                     }
                                     if !proc.ptrace_syscall_orig_valid
-                                        && proc.ptrace_irq_rip_rflags.is_none()
+                                        && !proc.ptrace_irq_rip_rflags.is_irq()
                                         && proc.saved_frame_ptr != 0
                                         && proc.saved_frame_owner == pid as u64
                                     {
@@ -17951,13 +17959,14 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_seized = false;
                 proc.ptrace_syscall_stop = false;
                 proc.ptrace_single_step = false;
+                proc.ptrace_forced_tf = false;
                 proc.ptrace_request_stop_sig = 0;
                 proc.ptrace_stop_event_code = 0;
                 proc.ptrace_stopped = false;
                 proc.ptrace_stop_pending = false;
                 proc.ptrace_stop_seq = 0;
                 proc.ptrace_stop_sig = 0;
-                proc.ptrace_irq_rip_rflags = None;
+                proc.ptrace_irq_rip_rflags.clear();
                 proc.ptrace_injected_sig = None;
                 proc.ptrace_injected_siginfo = None;
                 proc.ptrace_deferred_sig = None;
@@ -17989,6 +17998,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     dec_active_ptrace_count();
                 }
             }
+            proc.ptrace_irq_rip_rflags.clear();
             had_ptrace_attachments = proc.ptrace_attached_count > 0;
             proc.ptrace_attached_count = 0;
             dropped_ptrace_reports = core::mem::replace(
@@ -19029,6 +19039,150 @@ pub(crate) fn notify_parent_of_job_control_event(child_pid: ProcessId, _stopped:
 /// when no process is being traced.
 static ACTIVE_PTRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Global count of tasks carrying a divergent `PtraceRipRflags::Syscall`
+/// overlay requiring an `IRETQ` syscall exit so normal syscalls pay a single
+/// atomic load and untaken branch.
+static PENDING_SYSCALL_IRETQ_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub fn has_pending_syscall_iretq() -> bool {
+    PENDING_SYSCALL_IRETQ_COUNT.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+fn inc_pending_syscall_iretq() {
+    let _ = PENDING_SYSCALL_IRETQ_COUNT
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+}
+
+#[inline]
+fn dec_pending_syscall_iretq() {
+    let _ = PENDING_SYSCALL_IRETQ_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        Some(n.saturating_sub(1))
+    });
+}
+
+/// Independent `(rip, rflags)` overlay separated from `SyscallFrame.{rcx, r11}`.
+///
+/// `Drop` automatically maintains `PENDING_SYSCALL_IRETQ_COUNT` so a `Syscall`
+/// overlay can never leak its fast-path guard across exit, recycle, or teardown.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PtraceRipRflags {
+    None,
+    /// Parked at a Ring-3 `#DB`/`#BP`/IRQ stop whose hardware `IRETQ` frame
+    /// owns `(rip, rflags)` separately from `SyscallFrame.{rcx, r11}`.
+    Irq {
+        rip: u64,
+        rflags: u64,
+    },
+    /// Inside a syscall where `RCX`/`R11` diverged from `RIP`/`RFLAGS` (e.g.,
+    /// via `PTRACE_POKEUSER`/`PTRACE_SETREGS` or `rt_sigreturn`); syscall exit
+    /// must return via `IRETQ` instead of `SYSRETQ` to restore all four values.
+    Syscall {
+        rip: u64,
+        rflags: u64,
+    },
+}
+
+impl PtraceRipRflags {
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub fn is_irq(&self) -> bool {
+        matches!(self, Self::Irq { .. })
+    }
+
+    #[inline]
+    pub fn is_syscall(&self) -> bool {
+        matches!(self, Self::Syscall { .. })
+    }
+
+    #[inline]
+    pub fn rip_rflags(&self) -> Option<(u64, u64)> {
+        match *self {
+            Self::None => None,
+            Self::Irq { rip, rflags } | Self::Syscall { rip, rflags } => Some((rip, rflags)),
+        }
+    }
+
+    #[inline]
+    pub fn rip_rflags_mut(&mut self) -> Option<(&mut u64, &mut u64)> {
+        match self {
+            Self::None => None,
+            Self::Irq { rip, rflags } | Self::Syscall { rip, rflags } => Some((rip, rflags)),
+        }
+    }
+
+    #[inline]
+    pub fn set_irq(&mut self, rip: u64, rflags: u64) {
+        *self = Self::Irq { rip, rflags };
+    }
+
+    #[inline]
+    pub fn set_syscall(&mut self, new_rip: u64, new_rflags: u64) {
+        match self {
+            Self::Syscall { rip, rflags } => {
+                *rip = new_rip;
+                *rflags = new_rflags;
+            }
+            _ => {
+                inc_pending_syscall_iretq();
+                *self = Self::Syscall {
+                    rip: new_rip,
+                    rflags: new_rflags,
+                };
+            }
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        *self = Self::None;
+    }
+
+    #[inline]
+    pub fn clear_irq_only(&mut self) {
+        if matches!(self, Self::Irq { .. }) {
+            *self = Self::None;
+        }
+    }
+
+    #[inline]
+    pub fn take_irq(&mut self) -> Option<(u64, u64)> {
+        if matches!(self, Self::Irq { .. }) {
+            match core::mem::replace(self, Self::None) {
+                Self::Irq { rip, rflags } => Some((rip, rflags)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn take_syscall(&mut self) -> Option<(u64, u64)> {
+        if matches!(self, Self::Syscall { .. }) {
+            match core::mem::replace(self, Self::None) {
+                Self::Syscall { rip, rflags } => Some((rip, rflags)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PtraceRipRflags {
+    fn drop(&mut self) {
+        if matches!(self, Self::Syscall { .. }) {
+            dec_pending_syscall_iretq();
+        }
+    }
+}
+
 /// Global count of tasks carrying a preserved `PTRACE_INTERRUPT` relative-wait
 /// restart deadline so normal timed syscalls take zero locks.
 static ACTIVE_PTRACE_RESTART_DEADLINES: AtomicUsize = AtomicUsize::new(0);
@@ -19290,7 +19444,8 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 let tracee_pid = proc.pid;
                 let tracee_gen = proc.generation;
                 let opts = core::mem::take(&mut proc.ptrace_options);
-                let was_single_step = core::mem::take(&mut proc.ptrace_single_step);
+                proc.ptrace_single_step = false;
+                let was_forced_tf = core::mem::take(&mut proc.ptrace_forced_tf);
                 let was_listening = core::mem::take(&mut proc.ptrace_listening);
                 let was_signal_stop = core::mem::take(&mut proc.ptrace_in_signal_stop);
                 let stop_sig = proc.ptrace_stop_sig;
@@ -19337,10 +19492,10 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                     fatal_post =
                         fatal_post.merge(request_process_exit_locked(&mut proc, 128 + 9, now_tick));
                 } else {
-                    if was_single_step {
+                    if was_forced_tf {
                         const RFLAGS_TF_BIT: u64 = 1 << 8;
                         let mut cleared_in_frame = false;
-                        if let Some((_, ref mut rf)) = proc.ptrace_irq_rip_rflags {
+                        if let Some((_, rf)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
                             *rf &= !RFLAGS_TF_BIT;
                             cleared_in_frame = true;
                         } else if proc.ptrace_stopped
