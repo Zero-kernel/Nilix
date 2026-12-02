@@ -12857,7 +12857,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
         assert_eq!(current_pid(), Some(pid));
         // IF-off lookup and observation are try-only. All Arc/guard temporaries
         // are gone before either scheduling, HLT, or local fatal termination.
-        let mut notify_tracer: Option<ProcessId> = None;
+        let mut notify_tracer: Option<(ProcessId, u8, u8)> = None;
         let state = match try_get_process(pid) {
             None => StopBarrierState::Wait,
             Some(None) => panic!("executing stopped task disappeared"),
@@ -12896,7 +12896,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
                                 proc.ptrace_stop_pending = true;
                                 proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
                                 proc.state = ProcessState::Stopped;
-                                notify_tracer = Some(tpid);
+                                notify_tracer = Some((tpid, req_sig, req_ev));
                             }
                         }
                         if (proc.stopped || proc.ptrace_stopped)
@@ -12912,9 +12912,9 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
                 observed
             }
         };
-        if let Some(tpid) = notify_tracer {
+        if let Some((tpid, stop_sig, stop_ev)) = notify_tracer {
             interrupts::enable();
-            notify_tracer_of_ptrace_event(tpid, pid);
+            notify_tracer_of_ptrace_event(tpid, pid, stop_sig, stop_ev);
             interrupts::disable();
         }
         match state {
@@ -18106,7 +18106,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // parent (preventing duplicate wait reports when a sibling thread of the
         // parent traces the child). Store host KUID (`host_uid`) so `waitid` can
         // translate `si_uid` into the waiting tracer's user namespace.
-        let mut notify_nonchild_tracer: Option<ProcessId> = None;
+        let mut notify_nonchild_tracer: Option<(ProcessId, ProcessId, u32, i32, i32)> = None;
         if let Some((tpid, tgen, child_pgid, child_exit_pid_identity, tracee_user_ns, term_sig)) =
             detached_tracer
         {
@@ -18134,6 +18134,14 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                         let view_pid = child_exit_pid_identity
                             .pid_in(tracer_ns.id().raw())
                             .unwrap_or(pid);
+                        let view_uid = host_uid
+                            .and_then(|kuid| tracer.user_ns.map_uid_to_ns(kuid))
+                            .unwrap_or(65534);
+                        let (cld_code, cld_status) = if term_sig != 0 {
+                            (2i32, term_sig as i32) // CLD_KILLED
+                        } else {
+                            (1i32, exit_code & 0xff) // CLD_EXITED
+                        };
                         let report = PtraceExitReport {
                             global_pid: pid,
                             tracee_generation: generation,
@@ -18146,7 +18154,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                         };
                         if tracer.ptrace_exit_reports.try_push(report).is_ok() {
                             stored = true;
-                            notify_nonchild_tracer = Some(tpid);
+                            notify_nonchild_tracer =
+                                Some((tpid, view_pid, view_uid, cld_code, cld_status));
                         }
                     }
                 }
@@ -18174,8 +18183,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             (Arc::clone(&proc.thread_group), self_exit_on_cpu)
         };
 
-        if let Some(tpid) = notify_nonchild_tracer {
-            notify_tracer_of_ptrace_event(tpid, pid);
+        if let Some((tpid, view_pid, view_uid, cld_code, cld_status)) = notify_nonchild_tracer {
+            notify_tracer_of_ptrace_event_with_info(
+                tpid, pid, view_pid, view_uid, cld_code, cld_status,
+            );
         }
 
         // N4: Release a parent blocked in `sys_clone(CLONE_VFORK)` once this
@@ -18766,13 +18777,73 @@ pub(crate) fn dec_active_ptrace_count() {
     });
 }
 
-/// Wake a tracer waiting in `wait4`/`waitid` and send `SIGCHLD` for a ptrace
-/// stop or tracee exit event. Must be called with no PCB locks held.
-pub(crate) fn notify_tracer_of_ptrace_event(tracer_pid: ProcessId, tracee_pid: ProcessId) {
+/// Wake a tracer waiting in `wait4`/`waitid` and send `SIGCHLD` with Linux
+/// `_sigchld` `siginfo_t` (`CLD_TRAPPED`, translated tracee PID/UID, stop
+/// status) for a ptrace stop. Must be called with no PCB locks held.
+pub(crate) fn notify_tracer_of_ptrace_event(
+    tracer_pid: ProcessId,
+    tracee_pid: ProcessId,
+    stop_sig: u8,
+    stop_event: u8,
+) {
     let Some(tracer_arc) = get_process(tracer_pid) else {
         return;
     };
-    let _ = crate::signal::send_signal_kernel(tracer_pid, crate::signal::Signal::SIGCHLD);
+    let (tracer_pid_ns, tracer_user_ns) = {
+        let tracer = tracer_arc.lock();
+        let pid_ns = crate::pid_namespace::owning_namespace(&tracer.pid_ns_chain)
+            .unwrap_or_else(|| Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE));
+        (pid_ns, Arc::clone(&tracer.user_ns))
+    };
+    let (view_pid, view_uid) = if let Some(tracee_arc) = get_process(tracee_pid) {
+        let tracee = tracee_arc.lock();
+        let vp = tracee.wait_pid_in_namespace(&tracer_pid_ns).unwrap_or(0);
+        let host_uid = tracee
+            .shared_credentials()
+            .try_read()
+            .and_then(|c| tracee.user_ns.map_uid_from_ns(c.uid));
+        let vu = host_uid
+            .and_then(|kuid| tracer_user_ns.map_uid_to_ns(kuid))
+            .unwrap_or(65534);
+        (vp, vu)
+    } else {
+        (0, 65534)
+    };
+    let cld_status = ((stop_event as i32) << 8) | (stop_sig as i32);
+    notify_tracer_of_ptrace_event_with_info(
+        tracer_pid, tracee_pid, view_pid, view_uid, 4, // CLD_TRAPPED
+        cld_status,
+    );
+}
+
+/// Wake a tracer waiting in `wait4`/`waitid` and send `SIGCHLD` with an
+/// explicit `_sigchld` `SigInfo` payload (`si_code`, `si_pid`, `si_uid`,
+/// `si_status`). Must be called with no PCB locks held.
+pub(crate) fn notify_tracer_of_ptrace_event_with_info(
+    tracer_pid: ProcessId,
+    tracee_pid: ProcessId,
+    view_pid: ProcessId,
+    view_uid: u32,
+    cld_code: i32,
+    cld_status: i32,
+) {
+    let Some(tracer_arc) = get_process(tracer_pid) else {
+        return;
+    };
+    let siginfo = crate::signal::SigInfo {
+        signo: crate::signal::Signal::SIGCHLD.as_u8() as i32,
+        errno: 0,
+        code: cld_code,
+        pid: view_pid as i32,
+        uid: view_uid,
+        value: (cld_status as u32) as u64,
+        addr: 0,
+    };
+    let _ = crate::signal::send_signal_kernel_with_info(
+        tracer_pid,
+        crate::signal::Signal::SIGCHLD,
+        siginfo,
+    );
     let (mut wake_tracer, tracer_group, single_member) = {
         let mut tracer_proc = tracer_arc.lock();
         let (woke, group, single) = notify_parent_pcb_for_child_exit(

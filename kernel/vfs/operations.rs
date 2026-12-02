@@ -883,13 +883,19 @@ impl Vfs {
             if prop_bits != 0 {
                 return Err(SyscallError::EINVAL);
             }
+            let is_bind_remount = (flags & MS_BIND) != 0;
             let mut remount_flags = flags & MS_PERSISTENT_MASK;
-            if let Some(opts) = non_empty_data {
-                for tok in opts.split(',').filter(|t| !t.is_empty()) {
-                    match tok {
-                        "ro" => remount_flags |= MS_RDONLY,
-                        "rw" => remount_flags &= !MS_RDONLY,
-                        _ => return Err(SyscallError::EINVAL),
+            // Linux `mount(2)` ignores filesystem option `data` for bind
+            // remounts (`MS_REMOUNT | MS_BIND`) and takes per-mount flags
+            // solely from `flags`.
+            if !is_bind_remount {
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" => remount_flags |= MS_RDONLY,
+                            "rw" => remount_flags &= !MS_RDONLY,
+                            _ => return Err(SyscallError::EINVAL),
+                        }
                     }
                 }
             }
@@ -921,7 +927,6 @@ impl Vfs {
             if current.inode.ino() != current.mount.fs.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
-            let is_bind_remount = (flags & MS_BIND) != 0;
             // Linux `mount(2)` remount semantics: when the caller omits all
             // access-time flags, preserve the mount's current access-time bits
             // (`MS_NOATIME` / `MS_NODIRATIME`).

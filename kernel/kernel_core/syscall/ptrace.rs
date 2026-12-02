@@ -570,6 +570,16 @@ fn poke_tracee_word(
                             }
                             let mut frame_out = leaf.frame();
 
+                            // Protect globally shared read-only `[vvar, vdso]` frames
+                            // from ptrace writes so a debugger breakpoint in one
+                            // process can never mutate shared pages of unrelated tasks.
+                            if (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
+                                || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
+                                || crate::vdso::is_shared_frame(frame_out)
+                            {
+                                return (PresentCheck::Err(SyscallError::EIO), false);
+                            }
+
                             // Break BOTH writable-intent CoW (`cow_flag()`) and fork-shared
                             // read-only private text CoW (`cow_readonly_flag()` alone).
                             if flags.contains(cow_flag()) || flags.contains(cow_readonly_flag()) {
@@ -1149,7 +1159,7 @@ fn park_tracee_in_ptrace_stop(
         (tpid, proc.generation)
     };
     // All `Arc<Process>` handles are dropped before parking.
-    notify_tracer_of_ptrace_event(tracer_pid, pid);
+    notify_tracer_of_ptrace_event(tracer_pid, pid, sig, event_code);
     let fatal = crate::process::wait_for_ptrace_resume(pid, generation);
     if fatal.is_none() {
         // Apply any `fs_base`/`gs_base` edits performed via `PTRACE_SETREGS` on
@@ -1180,7 +1190,7 @@ fn park_pending_ptrace_request_stop(
     pid: ProcessId,
     publish_ret_val: Option<i64>,
 ) -> PendingStopPark {
-    let (tracer_pid, generation) = {
+    let (tracer_pid, generation, stop_sig, stop_event) = {
         let Some(proc_arc) = get_process(pid) else {
             return PendingStopPark::NotCommitted;
         };
@@ -1228,9 +1238,9 @@ fn park_pending_ptrace_request_stop(
         proc.ptrace_stop_event_code = req_ev;
         proc.ptrace_stop_pending = true;
         proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
-        (tpid, proc.generation)
+        (tpid, proc.generation, req_sig, req_ev)
     };
-    notify_tracer_of_ptrace_event(tracer_pid, pid);
+    notify_tracer_of_ptrace_event(tracer_pid, pid, stop_sig, stop_event);
     let fatal = crate::process::wait_for_ptrace_resume(pid, generation);
     if fatal.is_none() {
         if let Some(proc_arc) = get_process(pid) {
@@ -1786,6 +1796,8 @@ fn park_ring3_interrupt_stop(
         Park {
             tracer_pid: ProcessId,
             generation: u64,
+            stop_sig: u8,
+            stop_event: u8,
             prev_frame_ptr: u64,
             prev_frame_owner: u64,
         },
@@ -1921,6 +1933,8 @@ fn park_ring3_interrupt_stop(
             IrqStep::Park {
                 tracer_pid: tpid,
                 generation: proc.generation,
+                stop_sig,
+                stop_event,
                 prev_frame_ptr: prev_ptr,
                 prev_frame_owner: prev_owner,
             }
@@ -1937,6 +1951,8 @@ fn park_ring3_interrupt_stop(
         IrqStep::Park {
             tracer_pid,
             generation,
+            stop_sig,
+            stop_event,
             prev_frame_ptr,
             prev_frame_owner,
         } => {
@@ -1946,7 +1962,7 @@ fn park_ring3_interrupt_stop(
                 x86_64::instructions::interrupts::enable();
             }
 
-            notify_tracer_of_ptrace_event(tracer_pid, pid);
+            notify_tracer_of_ptrace_event(tracer_pid, pid, stop_sig, stop_event);
             let fatal_code = crate::process::wait_for_ptrace_resume(pid, generation);
 
             #[cfg(target_os = "none")]
