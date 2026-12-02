@@ -613,6 +613,14 @@ impl Vfs {
             if covered.inode.ino() == covered.mount.fs.root_inode().ino() {
                 return Err(FsError::Busy);
             }
+            if view.mounts.values().any(|m| {
+                m.parent_id == covered.mount.id
+                    && m.covered_fs_id == covered.inode.fs_id()
+                    && m.covered_ino == covered.inode.ino()
+                    && m.covered.is_some()
+            }) {
+                return Err(FsError::Busy);
+            }
         } else if view.root.is_some() {
             return Err(FsError::Exists);
         }

@@ -3143,7 +3143,9 @@ where
             return wait_reap_group_opts(target, opts, publish, pid, &parent, &group);
         }
         FastWaitCheck::AbortEintr => {
-            return Err(SyscallError::EINTR);
+            if crate::process::active_ptrace_count() == 0 || wait_should_abort(pid) {
+                return Err(SyscallError::EINTR);
+            }
         }
         FastWaitCheck::DirectCandidate(want, parent_namespace) => {
             let direct_zombie = get_process(want).and_then(|child_proc| {
@@ -3604,7 +3606,7 @@ where
             child_list
         };
 
-        let prepared = prepare_child_wait_checked(
+        let prepared = match prepare_child_wait_checked(
             &parent,
             pid,
             target,
@@ -3612,7 +3614,26 @@ where
             &parent_namespace,
             Some(events_before_snapshot),
             get_process,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(SyscallError::EINTR)
+                if crate::process::active_ptrace_count() > 0 && !wait_should_abort(pid) =>
+            {
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                        return Err(SyscallError::EINTR);
+                    }
+                    super::ptrace::WaitPtraceAction::None => {
+                        if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                            return Err(SyscallError::EINTR);
+                        }
+                        continue;
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let mut selected_exists = false;
         // A selected zombie whose teardown/switch-out is still in flight: the
         // wake was genuine, only early (wake_reaper_after_switch follows).
@@ -4078,7 +4099,19 @@ where
     loop {
         // C3 repair 3 (#90): this CPU's wait sequence before the pass.
         let snapshot = crate::wait_kick::snapshot();
-        if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+        if wait_should_abort(pid) {
+            return Err(SyscallError::EINTR);
+        }
+        if crate::process::active_ptrace_count() > 0 {
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::None => {}
+                super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+        }
+        if crate::signal::has_deliverable_signal(pid) {
             return Err(SyscallError::EINTR);
         }
         // After the signal checks, so the scan reports a child this pass ends.
@@ -4485,20 +4518,45 @@ where
             yield_and_halt();
             continue;
         }
+        let mut pre_block_abort = false;
+        let mut pre_block_ptrace = false;
         {
             let mut proc = caller.lock();
             if crate::signal::should_abort_pending_block(&proc) {
-                return Err(SyscallError::EINTR);
-            }
-            if group.child_events() != events {
+                if proc.tracer_pid.is_some() && !crate::process::wait_abort_locked(&proc) {
+                    pre_block_ptrace = true;
+                } else {
+                    pre_block_abort = true;
+                }
+            } else if group.child_events() != events {
                 continue;
-            }
-            // The hosted interleaving pauses here with the caller PCB locked.
-            #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
-            selective_wait_tests::group_wait_phase(selective_wait_tests::GroupWaitPhase::Checked);
+            } else {
+                // The hosted interleaving pauses here with the caller PCB locked.
+                #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+                selective_wait_tests::group_wait_phase(
+                    selective_wait_tests::GroupWaitPhase::Checked,
+                );
 
-            proc.enter_blocked_at(crate::get_ticks());
-            proc.waiting_child = Some(wake_pid);
+                proc.enter_blocked_at(crate::get_ticks());
+                proc.waiting_child = Some(wake_pid);
+            }
+        }
+        if pre_block_abort {
+            return Err(SyscallError::EINTR);
+        }
+        if pre_block_ptrace {
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    return Err(SyscallError::EINTR);
+                }
+                super::ptrace::WaitPtraceAction::None => {
+                    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                        return Err(SyscallError::EINTR);
+                    }
+                    continue;
+                }
+            }
         }
         #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
         selective_wait_tests::group_wait_phase(selective_wait_tests::GroupWaitPhase::Blocked);
