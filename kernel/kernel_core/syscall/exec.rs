@@ -361,6 +361,7 @@ pub(super) fn begin_exec_handoff(
             proc.ptrace_stop_pending = false;
             proc.ptrace_stop_sig = 0;
             proc.ptrace_in_group_stop = false;
+            proc.ptrace_in_signal_stop = false;
             proc.ptrace_listening = false;
             proc.ptrace_interrupt_pending = false;
             proc.ptrace_group_stop_sig = 0;

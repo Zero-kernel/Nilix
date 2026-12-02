@@ -1348,6 +1348,32 @@ pub(crate) fn render_cwd(context: &OperationContext, view: &MountView) -> Result
     render_directory(&cwd, &root, view)
 }
 
+/// Encode spaces, tabs, newlines, and backslashes using standard Linux
+/// `/proc/mounts` (`mangle_path` / `getmntent`) octal escapes.
+fn write_escaped_mount_field(out: &mut mm::AdmittedString, value: &str) -> Result<(), FsError> {
+    use core::fmt::Write;
+    let mut start = 0usize;
+    for (idx, b) in value.bytes().enumerate() {
+        let esc = match b {
+            b' ' => "\\040",
+            b'\t' => "\\011",
+            b'\n' => "\\012",
+            b'\\' => "\\134",
+            _ => continue,
+        };
+        if start < idx {
+            out.write_str(&value[start..idx])
+                .map_err(|_| FsError::NoMem)?;
+        }
+        out.write_str(esc).map_err(|_| FsError::NoMem)?;
+        start = idx + 1;
+    }
+    if start < value.len() {
+        out.write_str(&value[start..]).map_err(|_| FsError::NoMem)?;
+    }
+    Ok(())
+}
+
 /// N2.7: Format active mounts visible under the caller's process root in Linux
 /// `/proc/mounts` format: `<source> <target> <fstype> <opts> 0 0\n`.
 pub(crate) fn render_mounts(
@@ -1416,15 +1442,12 @@ pub(crate) fn render_mounts(
 
     let mut out = mm::AdmittedString::new(HeapClass::Procfs);
     for (target, fs_type, readonly, flags) in entries.iter() {
-        write!(
-            &mut out,
-            "{} {} {} {}",
-            fs_type,
-            target,
-            fs_type,
-            if *readonly { "ro" } else { "rw" }
-        )
-        .map_err(|_| FsError::NoMem)?;
+        write_escaped_mount_field(&mut out, fs_type)?;
+        out.write_str(" ").map_err(|_| FsError::NoMem)?;
+        write_escaped_mount_field(&mut out, target)?;
+        out.write_str(" ").map_err(|_| FsError::NoMem)?;
+        write_escaped_mount_field(&mut out, fs_type)?;
+        write!(&mut out, " {}", if *readonly { "ro" } else { "rw" }).map_err(|_| FsError::NoMem)?;
         if (*flags & MOUNT_FLAG_NOSUID) != 0 {
             write!(&mut out, ",nosuid").map_err(|_| FsError::NoMem)?;
         }
@@ -2009,5 +2032,13 @@ mod tests {
             assert_eq!(allocate_root_epoch(&counter), Err(FsError::NoMem));
             assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
         }
+
+        let mut escaped = mm::AdmittedString::new(HeapClass::Procfs);
+        write_escaped_mount_field(&mut escaped, "/mnt/build cache\tline\nback\\slash")
+            .expect("escape mount field");
+        assert_eq!(
+            escaped.as_str(),
+            "/mnt/build\\040cache\\011line\\012back\\134slash"
+        );
     }
 }

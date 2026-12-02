@@ -3001,7 +3001,7 @@ impl Vfs {
             {
                 return Err(FsError::ReadOnly);
             }
-            if (mode & 1 != 0) && !stat.mode.is_dir() && resolved.mount.is_noexec() {
+            if (mode & 1 != 0) && stat.mode.is_file() && resolved.mount.is_noexec() {
                 return Err(FsError::PermDenied);
             }
             if !context.permits(&stat, mode & 4 != 0, mode & 2 != 0, mode & 1 != 0) {
@@ -3798,7 +3798,7 @@ impl Vfs {
             {
                 return Err(FsError::ReadOnly);
             }
-            if (mode & 1 != 0) && !stat.mode.is_dir() && resolved.mount.is_noexec() {
+            if (mode & 1 != 0) && stat.mode.is_file() && resolved.mount.is_noexec() {
                 return Err(FsError::PermDenied);
             }
             check_dac(&stat)?;
@@ -6876,11 +6876,20 @@ mod tests {
         vfs.symlink_using("/m1/link", "/m1/bin", root_ctx())
             .unwrap();
 
-        // MS_NOEXEC blocks exec; MS_NOSYMFOLLOW blocks symlink traversal with ELOOP.
+        // MS_NOEXEC blocks exec and X_OK on regular files, while allowing X_OK on
+        // directories; MS_NOSYMFOLLOW blocks symlink traversal with ELOOP.
         assert!(matches!(
             vfs.read_exec_using_sink("/m1/bin", root_ctx(), |_| Ok(())),
             Err(SyscallError::EACCES)
         ));
+        assert_eq!(
+            vfs.access_authorized("/m1/bin", 1, root_ctx(), |_, _, _| Ok(())),
+            Err(FsError::PermDenied)
+        );
+        assert_eq!(
+            vfs.access_authorized("/m1", 1, root_ctx(), |_, _, _| Ok(())),
+            Ok(())
+        );
         assert!(matches!(
             vfs.lookup_using(
                 "/m1/link",
@@ -6890,6 +6899,32 @@ mod tests {
             ),
             Err(FsError::SymlinkLoop)
         ));
+
+        // Mountpoint with space and backslash renders octal-escaped in /proc/mounts.
+        vfs.create_trusted("/m1/build cache\\dir", FileMode::directory(0o755))
+            .expect("mkdir mountpoint with space and backslash");
+        vfs.mount_syscall_with_context(
+            None,
+            "/m1/build cache\\dir",
+            Some("tmpfs"),
+            0,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("mount on path with space and backslash");
+        let mounts_text = vfs
+            .render_mounts_in_namespace(&ROOT_MNT_NAMESPACE)
+            .expect("render /proc/mounts");
+        assert!(
+            mounts_text
+                .as_str()
+                .contains("tmpfs /m1/build\\040cache\\134dir tmpfs rw 0 0\n"),
+            "expected escaped mountpoint in /proc/mounts, got: {}",
+            mounts_text.as_str()
+        );
+        vfs.umount2_syscall_with_context("/m1/build cache\\dir", 0, true, opt_ctx())
+            .expect("umount space/backslash mountpoint");
 
         // 3. Open writable FD pins mount against RW->RO remount (EBUSY) and ordinary umount (EBUSY).
         let (rw_fd, _) = vfs

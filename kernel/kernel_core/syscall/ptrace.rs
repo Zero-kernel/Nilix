@@ -1094,7 +1094,7 @@ pub(crate) fn deliver_ptrace_signal_stop(
     siginfo: crate::signal::SigInfo,
 ) -> PtraceSignalDecision {
     let si_bytes = siginfo_to_ptrace_bytes(sig, &siginfo);
-    match park_tracee_in_ptrace_stop(pid, sig.as_u8(), 0, 0, false, Some(si_bytes)) {
+    match park_tracee_in_ptrace_stop(pid, sig.as_u8(), 0, 0, false, Some(si_bytes), true) {
         PendingStopPark::Committed(Some(code)) => PtraceSignalDecision::Fatal(code),
         PendingStopPark::Committed(None) => {
             if let Some(proc_arc) = get_process(pid) {
@@ -1164,6 +1164,7 @@ fn park_tracee_in_ptrace_stop(
     eventmsg: u64,
     disarm_single_step: bool,
     siginfo: Option<[u8; 128]>,
+    is_signal_stop: bool,
 ) -> PendingStopPark {
     let (tracer_pid, generation) = {
         let Some(proc_arc) = get_process(pid) else {
@@ -1202,6 +1203,7 @@ fn park_tracee_in_ptrace_stop(
             }
         }
         proc.ptrace_irq_rip_rflags = None;
+        proc.ptrace_in_signal_stop = is_signal_stop;
         proc.ptrace_stop_sig = sig;
         proc.ptrace_stop_event_code = event_code;
         proc.ptrace_eventmsg = eventmsg;
@@ -1304,6 +1306,7 @@ fn park_pending_ptrace_request_stop(
                 let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
                 let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
                 proc.ptrace_irq_rip_rflags = None;
+                proc.ptrace_in_signal_stop = false;
                 proc.ptrace_stop_sig = req_sig;
                 proc.ptrace_stop_event_code = req_ev;
                 proc.ptrace_stop_pending = true;
@@ -1752,6 +1755,7 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
             PTRACE_EVENTMSG_SYSCALL_ENTRY,
             false,
             Some(si),
+            false,
         ) {
             PendingStopPark::Committed(Some(code)) => {
                 return PtraceSyscallEntryOutcome::Fatal(code);
@@ -1981,6 +1985,7 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
                 PTRACE_EVENTMSG_SYSCALL_EXIT,
                 false,
                 Some(si),
+                false,
             ) {
                 PendingStopPark::Committed(Some(code)) => return Some(code),
                 PendingStopPark::Committed(None) | PendingStopPark::NotCommitted => {}
@@ -1989,7 +1994,15 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
         }
         ExitStopKind::SingleStep { pre_stop_rip } => {
             let si = make_ptrace_trap_siginfo(TRAP_TRACE, pre_stop_rip);
-            match park_tracee_in_ptrace_stop(pid, Signal::SIGTRAP.as_u8(), 0, 0, true, Some(si)) {
+            match park_tracee_in_ptrace_stop(
+                pid,
+                Signal::SIGTRAP.as_u8(),
+                0,
+                0,
+                true,
+                Some(si),
+                false,
+            ) {
                 PendingStopPark::Committed(Some(code)) => return Some(code),
                 PendingStopPark::Committed(None) | PendingStopPark::NotCommitted => {}
             }
@@ -2078,12 +2091,13 @@ fn park_ring3_interrupt_stop(
         {
             return PtraceTrapOutcome::NotHandled;
         }
-        let (stop_sig, stop_event, sig_override_info) = match kind {
+        let (stop_sig, stop_event, sig_override_info, is_signal_stop, dequeued_sig) = match kind {
             Ring3TrapKind::DebugSingleStep => {
                 if !proc.ptrace_single_step && (*rflags & RFLAGS_TF) == 0 {
                     return PtraceTrapOutcome::NotHandled;
                 }
-                if proc.ptrace_single_step {
+                let was_kernel_single_step = proc.ptrace_single_step;
+                if was_kernel_single_step {
                     proc.ptrace_single_step = false;
                     *rflags &= !RFLAGS_TF;
                 }
@@ -2091,12 +2105,16 @@ fn park_ring3_interrupt_stop(
                     Signal::SIGTRAP.as_u8(),
                     0u8,
                     Some(make_ptrace_trap_siginfo(TRAP_TRACE, *rip)),
+                    !was_kernel_single_step,
+                    None,
                 )
             }
             Ring3TrapKind::Breakpoint => (
                 Signal::SIGTRAP.as_u8(),
                 0u8,
                 Some(make_ptrace_trap_siginfo(TRAP_BRKPT, *rip)),
+                true,
+                None,
             ),
             Ring3TrapKind::TimerIrq => {
                 if proc.ptrace_request_stop_sig != 0 {
@@ -2113,7 +2131,7 @@ fn park_ring3_interrupt_stop(
                     }
                     let req = core::mem::take(&mut proc.ptrace_request_stop_sig);
                     let ev = core::mem::take(&mut proc.ptrace_stop_event_code);
-                    (req, ev, None)
+                    (req, ev, None, false, None)
                 } else if proc.pending_bits() != 0 {
                     // Intercept ANY unblocked non-SIGKILL signal (including
                     // caught handlers and SIG_IGN) before applying disposition.
@@ -2133,7 +2151,7 @@ fn park_ring3_interrupt_stop(
                         let si = proc.peek_own_siginfo(sig);
                         proc.consume_own_pending(sig);
                         let si_bytes = siginfo_to_ptrace_bytes(sig, &si);
-                        (sig.as_u8(), 0u8, Some(si_bytes))
+                        (sig.as_u8(), 0u8, Some(si_bytes), true, Some((sig, si)))
                     } else if proc.ptrace_injected_sig.is_some_and(|s| {
                         (proc.blocked & !crate::signal::uncatchable_mask()) & s.bit() == 0
                     }) {
@@ -2188,8 +2206,15 @@ fn park_ring3_interrupt_stop(
             proc.saved_frame_owner = prev_owner;
             proc.ptrace_orig_rax = prev_orig_rax;
             proc.ptrace_irq_rip_rflags = None;
+            if let Some((sig, si)) = dequeued_sig {
+                if !proc.requeue_ptrace_blocked_signal(sig, si) {
+                    proc.ptrace_injected_sig = Some(sig);
+                    proc.ptrace_injected_siginfo = Some(si);
+                }
+            }
             IrqStep::NotHandled
         } else {
+            proc.ptrace_in_signal_stop = is_signal_stop;
             proc.ptrace_stop_sig = stop_sig;
             proc.ptrace_stop_event_code = stop_event;
             proc.ptrace_stop_pending = true;
@@ -3142,6 +3167,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_syscall_stop = false;
                 t.ptrace_single_step = false;
                 t.ptrace_in_group_stop = false;
+                t.ptrace_in_signal_stop = false;
                 t.ptrace_stopped = false;
                 t.ptrace_siginfo_valid = false;
                 t.ptrace_siginfo_uid_pending = false;
@@ -3468,6 +3494,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_eventmsg = 0;
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_in_group_stop = false;
+                t.ptrace_in_signal_stop = false;
                 t.ptrace_listening = false;
                 t.ptrace_interrupt_pending = false;
                 t.ptrace_siginfo_valid = false;
@@ -3568,6 +3595,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_eventmsg = 0;
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_in_group_stop = false;
+                t.ptrace_in_signal_stop = false;
                 t.ptrace_listening = false;
                 t.ptrace_interrupt_pending = false;
                 t.ptrace_siginfo_valid = false;
@@ -3929,5 +3957,44 @@ mod wave4_ptrace_tests {
             ptrace_bytes_to_siginfo(Signal::SIGTRAP, &brk).addr,
             0x0040_1234
         );
+
+        // Implicit tracer-exit detach during a signal-delivery stop preserves
+        // the intercepted signal and its (possibly edited) siginfo, while
+        // non-signal stops (syscall/event) or explicit `PTRACE_CONT(0)` do not.
+        proc.ptrace_stopped = true;
+        proc.ptrace_injected_sig = None;
+        proc.ptrace_injected_siginfo = None;
+        crate::process::restore_signal_stop_on_implicit_detach_locked(
+            &mut proc,
+            false,
+            Signal::SIGTRAP.as_u8(),
+            true,
+            &brk,
+        );
+        assert_eq!(proc.ptrace_injected_sig, None);
+        assert_eq!(proc.ptrace_injected_siginfo, None);
+
+        let term_si = crate::signal::SigInfo {
+            signo: Signal::SIGTERM.as_i32(),
+            errno: 0,
+            code: -1, // SI_QUEUE
+            pid: 88,
+            uid: 1002,
+            value: 0x1234_5678_9abc_def0,
+            addr: 0,
+        };
+        let term_raw = siginfo_to_ptrace_bytes(Signal::SIGTERM, &term_si);
+        crate::process::restore_signal_stop_on_implicit_detach_locked(
+            &mut proc,
+            true,
+            Signal::SIGTERM.as_u8(),
+            true,
+            &term_raw,
+        );
+        assert_eq!(proc.ptrace_injected_sig, Some(Signal::SIGTERM));
+        assert_eq!(proc.ptrace_injected_siginfo, Some(term_si));
+        proc.ptrace_stopped = false;
+        proc.ptrace_injected_sig = None;
+        proc.ptrace_injected_siginfo = None;
     }
 }
