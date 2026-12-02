@@ -3174,10 +3174,15 @@ where
                     {
                         return None;
                     }
+                    let event = if child.term_sig != 0 {
+                        WaitEventKind::Signaled(child.term_sig)
+                    } else {
+                        WaitEventKind::Exited(child.exit_code.unwrap_or(0))
+                    };
                     let outcome = WaitOutcome {
                         global_pid: want,
                         view_pid: want,
-                        event: WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
+                        event,
                         host_uid: Some(child.user_ns.map_uid_from_ns(child.exit_uid)),
                     };
                     drop(child);
@@ -3685,9 +3690,14 @@ where
                         && child.tgid == *child_pid
                         && child.thread_group.members() == 1
                     {
+                        let event = if child.term_sig != 0 {
+                            WaitEventKind::Signaled(child.term_sig)
+                        } else {
+                            WaitEventKind::Exited(child.exit_code.unwrap_or(0))
+                        };
                         reported_child = Some((
                             *child_pid,
-                            WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
+                            event,
                             view_pid,
                             false,
                             child.generation,
@@ -4219,9 +4229,14 @@ where
                         transient = true;
                         continue;
                     }
+                    let event = if child.term_sig != 0 {
+                        WaitEventKind::Signaled(child.term_sig)
+                    } else {
+                        WaitEventKind::Exited(child.exit_code.unwrap_or(0))
+                    };
                     found = Some((
                         child_pid,
-                        WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
+                        event,
                         view_pid,
                         None,
                         child.generation,

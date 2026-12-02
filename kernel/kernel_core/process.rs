@@ -12705,7 +12705,7 @@ pub(crate) fn request_process_exit_locked(
     // selectable. Every consumer that can act on the request takes this PCB
     // guard, so it cannot observe the post-publication normalization half-done.
     proc.pending_exit_code.store(exit_code, Ordering::Relaxed);
-    if (129..=192).contains(&exit_code) {
+    if proc.tracer_pid.is_some() && (129..=192).contains(&exit_code) && proc.term_sig == 0 {
         proc.term_sig = (exit_code - 128) as u8;
     }
     proc.pending_kill.store(true, Ordering::Release);
@@ -17476,7 +17476,7 @@ pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
     if let Some(process) = get_process(pid) {
         let mut p = process.lock();
         p.group_fatal = true;
-        if (129..=192).contains(&exit_code) && p.term_sig == 0 {
+        if p.tracer_pid.is_some() && (129..=192).contains(&exit_code) && p.term_sig == 0 {
             p.term_sig = (exit_code - 128) as u8;
         }
     }
@@ -18980,6 +18980,7 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                     // PTRACE_O_EXITKILL terminates the entire tracee thread group
                     // (matching ordinary SIGKILL group-fatal semantics).
                     proc.group_fatal = true;
+                    proc.term_sig = crate::signal::Signal::SIGKILL.as_u8();
                     // Signal 9 (SIGKILL) fatal exit encoding (128 + 9 = 137).
                     fatal_post =
                         fatal_post.merge(request_process_exit_locked(&mut proc, 128 + 9, now_tick));

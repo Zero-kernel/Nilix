@@ -116,7 +116,7 @@ impl FsWriteState {
     }
 
     #[inline]
-    fn try_set_readonly(&self, readonly: bool) -> Result<(), FsError> {
+    fn try_set_readonly(&self, readonly: bool) -> Result<bool, FsError> {
         if readonly {
             self.writer_gate
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -126,12 +126,13 @@ impl FsWriteState {
                         Some(WRITER_GATE_RDONLY)
                     }
                 })
-                .map(|_| ())
+                .map(|prev| (prev & WRITER_GATE_RDONLY) != 0)
                 .map_err(|_| FsError::Busy)
         } else {
-            self.writer_gate
+            let prev = self
+                .writer_gate
                 .fetch_and(!WRITER_GATE_RDONLY, Ordering::Release);
-            Ok(())
+            Ok((prev & WRITER_GATE_RDONLY) != 0)
         }
     }
 }
@@ -342,7 +343,7 @@ impl Mount {
         // Ordinary `MS_REMOUNT`: enforce read-only state and active-writer
         // exclusion across the entire filesystem instance (all bind aliases).
         if want_ro {
-            self.state.fs_state.try_set_readonly(true)?;
+            let was_fs_readonly = self.state.fs_state.try_set_readonly(true)?;
             if self
                 .state
                 .writer_gate
@@ -355,7 +356,9 @@ impl Mount {
                 })
                 .is_err()
             {
-                let _ = self.state.fs_state.try_set_readonly(false);
+                if !was_fs_readonly {
+                    let _ = self.state.fs_state.try_set_readonly(false);
+                }
                 return Err(FsError::Busy);
             }
             self.state.flags.store(flags, Ordering::Release);
