@@ -1422,10 +1422,10 @@ pub(super) fn exec_from_bytes(
                     self_ns_pid,
                     euid,
                 );
-            } else {
-                proc.ptrace_request_stop_sig = 0;
-                proc.ptrace_stop_event_code = 0;
             }
+            // Otherwise (e.g. seized tracee without PTRACE_O_TRACEEXEC), leave
+            // any outstanding PTRACE_INTERRUPT / request stop intact so the
+            // syscall-exit hook still delivers it.
         } else {
             proc.ptrace_request_stop_sig = 0;
             proc.ptrace_stop_event_code = 0;

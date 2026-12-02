@@ -1775,14 +1775,19 @@ fn park_ring3_interrupt_stop(
         };
         let prev_ptr = proc.saved_frame_ptr;
         let prev_owner = proc.saved_frame_owner;
+        let prev_orig_rax = proc.ptrace_orig_rax;
         proc.saved_frame_ptr = frame as *mut SyscallFrame as u64;
         proc.saved_frame_owner = pid as u64;
+        // Linux x86-64 ABI: non-syscall interrupt/exception frames expose
+        // `orig_rax = -1` so debuggers do not mistake a trap for a syscall.
+        proc.ptrace_orig_rax = u64::MAX;
         proc.ptrace_irq_rip_rflags = Some((*rip, *rflags));
         if tracee_saved_frame_mut(&proc).is_none()
             || !crate::process::try_mark_ptrace_stopped_locked(&mut proc)
         {
             proc.saved_frame_ptr = prev_ptr;
             proc.saved_frame_owner = prev_owner;
+            proc.ptrace_orig_rax = prev_orig_rax;
             proc.ptrace_irq_rip_rflags = None;
             IrqStep::NotHandled
         } else {

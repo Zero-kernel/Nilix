@@ -3918,6 +3918,7 @@ impl Vfs {
         nofollow: bool,
     ) -> Result<(), FsError> {
         use kernel_core::syscall::VfsUtimeSpec;
+        let both_omit = matches!(atime, VfsUtimeSpec::Omit) && matches!(mtime, VfsUtimeSpec::Omit);
         let context = match name {
             Some(path) => OperationContext::current_for_path(path)?,
             None => OperationContext::current()?,
@@ -3930,9 +3931,13 @@ impl Vfs {
                     if handle.flags().is_path() {
                         return Err(FsError::BadFd);
                     }
-                    let guard = match handle.pinned_mount() {
-                        Some(m) => Some(crate::path::MountWriterGuard::try_acquire(m)?),
-                        None => None,
+                    let guard = if both_omit {
+                        None
+                    } else {
+                        match handle.pinned_mount() {
+                            Some(m) => Some(crate::path::MountWriterGuard::try_acquire(m)?),
+                            None => None,
+                        }
                     };
                     (handle.inode().clone(), guard)
                 }
@@ -3955,12 +3960,15 @@ impl Vfs {
                         )
                     })?;
                     resolved.mount.clear_expire_mark();
-                    let guard = crate::path::MountWriterGuard::try_acquire(&resolved.mount)?;
-                    (resolved.inode, Some(guard))
+                    let guard = if both_omit {
+                        None
+                    } else {
+                        Some(crate::path::MountWriterGuard::try_acquire(&resolved.mount)?)
+                    };
+                    (resolved.inode, guard)
                 }
             };
 
-        let both_omit = matches!(atime, VfsUtimeSpec::Omit) && matches!(mtime, VfsUtimeSpec::Omit);
         if both_omit {
             let _ = inode.stat()?;
             return Ok(());
