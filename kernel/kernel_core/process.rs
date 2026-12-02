@@ -13056,7 +13056,7 @@ pub fn resume_job_control_locked(
         let trap = crate::signal::Signal::SIGTRAP.as_u8();
         let ev: u8 = 128; // PTRACE_EVENT_STOP
         let self_ns_pid =
-            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(proc.tgid);
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(proc.pid);
         let (ruid, uid_pending) = match proc.shared_credentials().try_read() {
             Some(c) => (c.uid, false),
             None => (65534, true),
@@ -18794,7 +18794,7 @@ pub(crate) fn queue_seized_group_stop_locked(proc: &mut Process, sig: u8) {
         if proc.ptrace_seized {
             let ev: u8 = 128; // PTRACE_EVENT_STOP
             let self_ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
-                .unwrap_or(proc.tgid);
+                .unwrap_or(proc.pid);
             let (ruid, uid_pending) = match proc.shared_credentials().try_read() {
                 Some(c) => (c.uid, false),
                 None => (65534, true),
@@ -19004,6 +19004,7 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 proc.ptrace_syscall_stop = false;
                 proc.ptrace_request_stop_sig = 0;
                 proc.ptrace_stop_event_code = 0;
+                proc.ptrace_eventmsg = 0;
                 proc.ptrace_stop_pending = false;
                 proc.ptrace_stop_seq = 0;
                 proc.ptrace_stop_sig = 0;

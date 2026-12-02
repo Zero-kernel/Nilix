@@ -1502,6 +1502,7 @@ pub(super) fn exec_from_bytes(
                     proc.ptrace_eventmsg = exec_event_tid as u64;
                     super::ptrace::PTRACE_EVENT_EXEC
                 } else {
+                    proc.ptrace_eventmsg = 0;
                     0
                 };
                 let self_ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)

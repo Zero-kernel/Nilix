@@ -58,6 +58,9 @@ pub const PTRACE_O_EXITKILL: u64 = 0x0010_0000;
 pub const PTRACE_EVENT_EXEC: u8 = 4;
 /// `PTRACE_EVENT_STOP` wait status event code (`(PTRACE_EVENT_STOP << 16) | (SIGTRAP << 8) | 0x7f`).
 pub const PTRACE_EVENT_STOP: u8 = 128;
+/// Linux `PTRACE_GETEVENTMSG` values for syscall-enter and syscall-exit stops.
+pub const PTRACE_EVENTMSG_SYSCALL_ENTRY: u64 = 1;
+pub const PTRACE_EVENTMSG_SYSCALL_EXIT: u64 = 2;
 
 /// Valid Linux `PTRACE_O_*` option mask limited strictly to wired event producers.
 pub const PTRACE_O_MASK: u64 = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
@@ -1055,7 +1058,7 @@ pub(crate) fn deliver_ptrace_signal_stop(
     siginfo: crate::signal::SigInfo,
 ) -> PtraceSignalDecision {
     let si_bytes = siginfo_to_ptrace_bytes(sig, &siginfo);
-    match park_tracee_in_ptrace_stop(pid, sig.as_u8(), 0, Some(si_bytes)) {
+    match park_tracee_in_ptrace_stop(pid, sig.as_u8(), 0, 0, Some(si_bytes)) {
         PendingStopPark::Committed(Some(code)) => PtraceSignalDecision::Fatal(code),
         PendingStopPark::Committed(None) => {
             if let Some(proc_arc) = get_process(pid) {
@@ -1122,6 +1125,7 @@ fn park_tracee_in_ptrace_stop(
     pid: ProcessId,
     sig: u8,
     event_code: u8,
+    eventmsg: u64,
     siginfo: Option<[u8; 128]>,
 ) -> PendingStopPark {
     let (tracer_pid, generation) = {
@@ -1155,6 +1159,7 @@ fn park_tracee_in_ptrace_stop(
         proc.ptrace_irq_rip_rflags = None;
         proc.ptrace_stop_sig = sig;
         proc.ptrace_stop_event_code = event_code;
+        proc.ptrace_eventmsg = eventmsg;
         proc.ptrace_stop_pending = true;
         proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
         if let Some(si) = siginfo {
@@ -1169,10 +1174,14 @@ fn park_tracee_in_ptrace_stop(
     let fatal = crate::process::wait_for_ptrace_resume(pid, generation);
     if fatal.is_none() {
         // Apply any `fs_base`/`gs_base` edits performed via `PTRACE_SETREGS` on
-        // this CPU even when the tracer resumed us before `switch_context` ran.
+        // this CPU even when the tracer resumed us before `switch_context` ran,
+        // and clear the finished stop's event message unless a new stop is armed.
         if let Some(proc_arc) = get_process(pid) {
             let (fs_base, gs_base) = {
-                let proc = proc_arc.lock();
+                let mut proc = proc_arc.lock();
+                if !proc.ptrace_stopped && proc.ptrace_request_stop_sig == 0 {
+                    proc.ptrace_eventmsg = 0;
+                }
                 (proc.fs_base, proc.gs_base)
             };
             stage_pending_tls_bases(fs_base, gs_base);
@@ -1273,7 +1282,10 @@ fn park_pending_ptrace_request_stop(
     if fatal.is_none() {
         if let Some(proc_arc) = get_process(pid) {
             let (fs_base, gs_base) = {
-                let proc = proc_arc.lock();
+                let mut proc = proc_arc.lock();
+                if !proc.ptrace_stopped && proc.ptrace_request_stop_sig == 0 {
+                    proc.ptrace_eventmsg = 0;
+                }
                 (proc.fs_base, proc.gs_base)
             };
             stage_pending_tls_bases(fs_base, gs_base);
@@ -1636,7 +1648,13 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
             self_ns_pid,
             ruid,
         );
-        match park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
+        match park_tracee_in_ptrace_stop(
+            pid,
+            syscall_sig,
+            0,
+            PTRACE_EVENTMSG_SYSCALL_ENTRY,
+            Some(si),
+        ) {
             PendingStopPark::Committed(Some(code)) => {
                 return PtraceSyscallEntryOutcome::Fatal(code);
             }
@@ -1781,7 +1799,13 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
             self_ns_pid,
             ruid,
         );
-        match park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
+        match park_tracee_in_ptrace_stop(
+            pid,
+            syscall_sig,
+            0,
+            PTRACE_EVENTMSG_SYSCALL_EXIT,
+            Some(si),
+        ) {
             PendingStopPark::Committed(Some(code)) => return Some(code),
             PendingStopPark::Committed(None) | PendingStopPark::NotCommitted => {}
         }
@@ -1982,6 +2006,7 @@ fn park_ring3_interrupt_stop(
                 proc.ptrace_siginfo = si_bytes;
                 proc.ptrace_siginfo_valid = true;
                 proc.ptrace_siginfo_uid_pending = false;
+                proc.ptrace_eventmsg = 0;
             }
             IrqStep::Park {
                 tracer_pid: tpid,
@@ -2860,19 +2885,21 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         } else {
                             Signal::SIGTRAP.as_u8()
                         };
-                        let sender_ns_pid =
-                            translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
-                        let sender_ns_uid = caller_ruid
-                            .and_then(|kuid| t.user_ns.map_uid_to_ns(kuid))
-                            .unwrap_or(65534);
+                        // Linux `do_jobctl_trap`: synthetic `PTRACE_EVENT_STOP`
+                        // identifies the tracee itself (its virtual TID and live
+                        // real UID resolved when the tracee publishes the stop).
+                        let self_ns_tid =
+                            crate::pid_namespace::pid_in_owning_namespace(&t.pid_ns_chain)
+                                .unwrap_or(t.pid);
                         t.ptrace_siginfo = make_ptrace_siginfo_with_code(
                             stop_sig,
                             ((PTRACE_EVENT_STOP as i32) << 8) | (stop_sig as i32),
-                            sender_ns_pid,
-                            sender_ns_uid,
+                            self_ns_tid,
+                            65534,
                         );
                         t.ptrace_siginfo_valid = true;
-                        t.ptrace_siginfo_uid_pending = false;
+                        t.ptrace_siginfo_uid_pending = true;
+                        t.ptrace_eventmsg = 0;
                         t.ptrace_request_stop_sig = stop_sig;
                         t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
                     }
@@ -2929,6 +2956,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         t.ptrace_stop_pending = false;
                         t.ptrace_stop_sig = 0;
                         t.ptrace_stop_event_code = 0;
+                        t.ptrace_eventmsg = 0;
                         t.ptrace_request_stop_sig = 0;
                         t.ptrace_syscall_stop = false;
                         t.ptrace_single_step = false;
@@ -2949,7 +2977,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                             let trap = Signal::SIGTRAP.as_u8();
                             let self_ns_pid =
                                 crate::pid_namespace::pid_in_owning_namespace(&t.pid_ns_chain)
-                                    .unwrap_or(t.tgid);
+                                    .unwrap_or(t.pid);
                             t.ptrace_siginfo = make_ptrace_siginfo_with_code(
                                 trap,
                                 ((PTRACE_EVENT_STOP as i32) << 8) | (trap as i32),
@@ -3252,6 +3280,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_stop_pending = false;
                 t.ptrace_stop_sig = 0;
                 t.ptrace_stop_event_code = 0;
+                t.ptrace_eventmsg = 0;
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_in_group_stop = false;
                 t.ptrace_listening = false;
@@ -3314,6 +3343,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_stop_pending = false;
                 t.ptrace_stop_sig = 0;
                 t.ptrace_stop_event_code = 0;
+                t.ptrace_eventmsg = 0;
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_in_group_stop = false;
                 t.ptrace_listening = false;

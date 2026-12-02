@@ -1616,7 +1616,10 @@ fn finish_syscall_tail_raw(
     fast_clean_tail: bool,
     entry_event_seq: u64,
 ) -> i64 {
-    if fast_clean_tail && crate::process::syscall_slow_event_seq() == entry_event_seq {
+    if fast_clean_tail
+        && crate::process::active_ptrace_restart_deadlines() == 0
+        && crate::process::syscall_slow_event_seq() == entry_event_seq
+    {
         drop(entry_proc);
         crate::scheduler_hook::reschedule_if_needed_syscall_return();
         increment_counter(TraceCounter::SyscallExit, 1);
@@ -1667,6 +1670,9 @@ fn finish_syscall_tail_raw(
                 has_interrupt_restart = proc.ptrace_interrupt_restart;
                 if !has_interrupt_restart {
                     proc.ptrace_syscall_orig_valid = false;
+                    if proc.ptrace_restart_deadline.take().is_some() {
+                        crate::process::dec_active_ptrace_restart_deadlines();
+                    }
                 }
                 let frame_bound = proc.saved_frame_ptr != 0 && proc.saved_frame_owner == pid as u64;
                 let step = match crate::process::syscall_safe_point_locked(&mut proc, frame_bound) {
