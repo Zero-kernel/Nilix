@@ -344,6 +344,7 @@ pub(super) fn begin_exec_handoff(
                 syscall_stop: proc.ptrace_syscall_stop,
                 request_stop_sig: proc.ptrace_request_stop_sig,
                 stop_event_code: proc.ptrace_stop_event_code,
+                interrupt_pending: proc.ptrace_interrupt_pending,
                 siginfo: proc.ptrace_siginfo,
                 siginfo_valid: proc.ptrace_siginfo_valid,
                 siginfo_uid_pending: proc.ptrace_siginfo_uid_pending,
@@ -361,6 +362,7 @@ pub(super) fn begin_exec_handoff(
             proc.ptrace_stop_sig = 0;
             proc.ptrace_in_group_stop = false;
             proc.ptrace_listening = false;
+            proc.ptrace_interrupt_pending = false;
             proc.ptrace_group_stop_sig = 0;
             proc.ptrace_siginfo_valid = false;
             proc.ptrace_siginfo_uid_pending = false;

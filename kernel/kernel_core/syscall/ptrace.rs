@@ -1058,7 +1058,7 @@ pub(crate) fn deliver_ptrace_signal_stop(
     siginfo: crate::signal::SigInfo,
 ) -> PtraceSignalDecision {
     let si_bytes = siginfo_to_ptrace_bytes(sig, &siginfo);
-    match park_tracee_in_ptrace_stop(pid, sig.as_u8(), 0, 0, Some(si_bytes)) {
+    match park_tracee_in_ptrace_stop(pid, sig.as_u8(), 0, 0, false, Some(si_bytes)) {
         PendingStopPark::Committed(Some(code)) => PtraceSignalDecision::Fatal(code),
         PendingStopPark::Committed(None) => {
             if let Some(proc_arc) = get_process(pid) {
@@ -1126,6 +1126,7 @@ fn park_tracee_in_ptrace_stop(
     sig: u8,
     event_code: u8,
     eventmsg: u64,
+    disarm_single_step: bool,
     siginfo: Option<[u8; 128]>,
 ) -> PendingStopPark {
     let (tracer_pid, generation) = {
@@ -1150,11 +1151,19 @@ fn park_tracee_in_ptrace_stop(
             proc.saved_frame_ptr = frame_ptr;
             proc.saved_frame_owner = owner;
         }
-        if tracee_saved_frame_mut(&proc).is_none() {
+        let Some(fp) = tracee_saved_frame_mut(&proc) else {
             return PendingStopPark::NotCommitted;
-        }
+        };
         if !crate::process::try_mark_ptrace_stopped_locked(&mut proc) {
             return PendingStopPark::NotCommitted;
+        }
+        if disarm_single_step {
+            proc.ptrace_single_step = false;
+            // SAFETY: tracee's own live syscall frame under PCB lock; disarm
+            // kernel-owned `PTRACE_SINGLESTEP` TF atomically on stop commit.
+            unsafe {
+                (*fp).r11 &= !RFLAGS_TF;
+            }
         }
         proc.ptrace_irq_rip_rflags = None;
         proc.ptrace_stop_sig = sig;
@@ -1622,7 +1631,7 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
                 Signal::SIGTRAP.as_u8()
             };
             let ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
-                .unwrap_or(proc.tgid);
+                .unwrap_or(proc.pid);
             (sc_sig, ruid, creds_fallback, ns_pid)
         }
     };
@@ -1653,6 +1662,7 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
             syscall_sig,
             0,
             PTRACE_EVENTMSG_SYSCALL_ENTRY,
+            false,
             Some(si),
         ) {
             PendingStopPark::Committed(Some(code)) => {
@@ -1719,8 +1729,11 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
 
     // If `PTRACE_INTERRUPT` unwound a blocked wait under `PTRACE_SYSCALL`, report
     // the syscall-exit stop FIRST (Linux ptrace(2)) and cancel transparent restart
-    // if the tracer modifies `RAX` or `RIP`.
-    let interrupt_syscall_first = {
+    // if the tracer modifies `RAX` or `RIP`. Also record whether single-stepping
+    // was active across this syscall so resuming a syscall-entry stop (or stepping
+    // into `syscall`) with `PTRACE_SINGLESTEP` traps at syscall exit before the
+    // next user instruction executes, without double-stopping after `PTRACE_EVENT_EXEC`.
+    let (interrupt_syscall_first, mut entered_with_single_step) = {
         let Some(proc_arc) = get_process(pid) else {
             return None;
         };
@@ -1728,7 +1741,10 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
         if proc.tracer_pid.is_none() {
             return None;
         }
-        proc.ptrace_interrupt_restart && proc.ptrace_syscall_stop
+        (
+            proc.ptrace_interrupt_restart && proc.ptrace_syscall_stop,
+            proc.ptrace_single_step,
+        )
     };
 
     if !interrupt_syscall_first {
@@ -1736,6 +1752,9 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
             PendingStopPark::NotCommitted => {}
             PendingStopPark::Committed(Some(code)) => return Some(code),
             PendingStopPark::Committed(None) => {
+                // Resuming an exit-time event/interrupt stop with `PTRACE_SINGLESTEP`
+                // steps the next user instruction rather than re-stopping here.
+                entered_with_single_step = false;
                 if let Some(proc_arc) = get_process(pid) {
                     let proc = proc_arc.lock();
                     if let Some(fp) = tracee_saved_frame_mut(&proc) {
@@ -1747,14 +1766,30 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
         }
     }
 
+    enum ExitStopKind {
+        None,
+        Syscall {
+            sig: u8,
+            ruid: u32,
+            creds_fallback: Option<alloc::sync::Arc<crate::process::SharedCredentials>>,
+            pre_stop_rip: u64,
+            self_ns_pid: ProcessId,
+        },
+        SingleStep {
+            pre_stop_rip: u64,
+        },
+    }
+
     // Re-read the debugger's restart mode and options AFTER any preceding stop.
-    let (syscall_sig, ruid, creds_fallback, pre_stop_rip, self_ns_pid) = {
+    let exit_stop = {
         let Some(proc_arc) = get_process(pid) else {
             return None;
         };
         let mut proc = proc_arc.lock();
-        if proc.tracer_pid.is_none() || !proc.ptrace_syscall_stop {
-            (0u8, 0u32, None, 0u64, 0usize)
+        if proc.tracer_pid.is_none()
+            || (!proc.ptrace_syscall_stop && !(entered_with_single_step && proc.ptrace_single_step))
+        {
+            ExitStopKind::None
         } else {
             let (frame_ptr, owner) = current_syscall_frame_binding();
             if is_valid_frame_binding(frame_ptr, owner, pid) {
@@ -1770,58 +1805,88 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
             } else {
                 0
             };
-            let creds_arc = proc.shared_credentials();
-            let maybe_ruid = creds_arc.try_read().map(|c| c.uid);
-            let (ruid, creds_fallback) = match maybe_ruid {
-                Some(u) => (u, None),
-                None => (0u32, Some(creds_arc)),
-            };
-            let sc_sig = if (proc.ptrace_options as u64 & PTRACE_O_TRACESYSGOOD) != 0 {
-                Signal::SIGTRAP.as_u8() | 0x80
+            if proc.ptrace_syscall_stop {
+                let creds_arc = proc.shared_credentials();
+                let maybe_ruid = creds_arc.try_read().map(|c| c.uid);
+                let (ruid, creds_fallback) = match maybe_ruid {
+                    Some(u) => (u, None),
+                    None => (0u32, Some(creds_arc)),
+                };
+                let sc_sig = if (proc.ptrace_options as u64 & PTRACE_O_TRACESYSGOOD) != 0 {
+                    Signal::SIGTRAP.as_u8() | 0x80
+                } else {
+                    Signal::SIGTRAP.as_u8()
+                };
+                let ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                    .unwrap_or(proc.pid);
+                ExitStopKind::Syscall {
+                    sig: sc_sig,
+                    ruid,
+                    creds_fallback,
+                    pre_stop_rip: pre_rip,
+                    self_ns_pid: ns_pid,
+                }
             } else {
-                Signal::SIGTRAP.as_u8()
-            };
-            let ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
-                .unwrap_or(proc.tgid);
-            (sc_sig, ruid, creds_fallback, pre_rip, ns_pid)
+                ExitStopKind::SingleStep {
+                    pre_stop_rip: pre_rip,
+                }
+            }
         }
     };
 
-    if syscall_sig != 0 {
-        let ruid = match creds_fallback {
-            Some(creds_arc) => creds_arc.begin_authorization().read().uid,
-            None => ruid,
-        };
-        let pre_ret = *ret_val;
-        let si = make_ptrace_siginfo_with_code(
-            Signal::SIGTRAP.as_u8(),
-            syscall_sig as i32,
-            self_ns_pid,
+    let pre_stop_rip = match exit_stop {
+        ExitStopKind::None => return None,
+        ExitStopKind::Syscall {
+            sig: syscall_sig,
             ruid,
-        );
-        match park_tracee_in_ptrace_stop(
-            pid,
-            syscall_sig,
-            0,
-            PTRACE_EVENTMSG_SYSCALL_EXIT,
-            Some(si),
-        ) {
-            PendingStopPark::Committed(Some(code)) => return Some(code),
-            PendingStopPark::Committed(None) | PendingStopPark::NotCommitted => {}
+            creds_fallback,
+            pre_stop_rip,
+            self_ns_pid,
+        } => {
+            let ruid = match creds_fallback {
+                Some(creds_arc) => creds_arc.begin_authorization().read().uid,
+                None => ruid,
+            };
+            let si = make_ptrace_siginfo_with_code(
+                Signal::SIGTRAP.as_u8(),
+                syscall_sig as i32,
+                self_ns_pid,
+                ruid,
+            );
+            match park_tracee_in_ptrace_stop(
+                pid,
+                syscall_sig,
+                0,
+                PTRACE_EVENTMSG_SYSCALL_EXIT,
+                false,
+                Some(si),
+            ) {
+                PendingStopPark::Committed(Some(code)) => return Some(code),
+                PendingStopPark::Committed(None) | PendingStopPark::NotCommitted => {}
+            }
+            pre_stop_rip
         }
-        if let Some(proc_arc) = get_process(pid) {
-            let mut proc = proc_arc.lock();
-            if let Some(fp) = tracee_saved_frame_mut(&proc) {
-                // SAFETY: reload return value and RIP to detect tracer edits.
-                let (post_rax, post_rip) = unsafe { ((*fp).rax as i64, (*fp).rcx) };
-                *ret_val = post_rax;
-                if proc.ptrace_interrupt_restart
-                    && (post_rax != pre_ret || post_rip != pre_stop_rip)
-                {
-                    proc.ptrace_interrupt_restart = false;
-                    if proc.ptrace_restart_deadline.take().is_some() {
-                        crate::process::dec_active_ptrace_restart_deadlines();
-                    }
+        ExitStopKind::SingleStep { pre_stop_rip } => {
+            let si = make_ptrace_trap_siginfo(TRAP_TRACE, pre_stop_rip);
+            match park_tracee_in_ptrace_stop(pid, Signal::SIGTRAP.as_u8(), 0, 0, true, Some(si)) {
+                PendingStopPark::Committed(Some(code)) => return Some(code),
+                PendingStopPark::Committed(None) | PendingStopPark::NotCommitted => {}
+            }
+            pre_stop_rip
+        }
+    };
+
+    let pre_ret = *ret_val;
+    if let Some(proc_arc) = get_process(pid) {
+        let mut proc = proc_arc.lock();
+        if let Some(fp) = tracee_saved_frame_mut(&proc) {
+            // SAFETY: reload return value and RIP to detect tracer edits.
+            let (post_rax, post_rip) = unsafe { ((*fp).rax as i64, (*fp).rcx) };
+            *ret_val = post_rax;
+            if proc.ptrace_interrupt_restart && (post_rax != pre_ret || post_rip != pre_stop_rip) {
+                proc.ptrace_interrupt_restart = false;
+                if proc.ptrace_restart_deadline.take().is_some() {
+                    crate::process::dec_active_ptrace_restart_deadlines();
                 }
             }
         }
@@ -2874,9 +2939,11 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     return Err(SyscallError::EIO);
                 }
                 // Linux ptrace(2): if the tracee is already in a published
-                // ptrace stop (signal-delivery, syscall, exec, etc.), leave
-                // its status, siginfo, and wait-consumption state untouched.
+                // ptrace stop (signal-delivery, syscall, exec, etc.), preserve
+                // its current stop state and record a separate pending interrupt
+                // so a follow-up `PTRACE_EVENT_STOP` is delivered on resume.
                 if t.ptrace_stopped {
+                    t.ptrace_interrupt_pending = true;
                     false
                 } else {
                     if t.ptrace_request_stop_sig == 0 {
@@ -2925,79 +2992,69 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         }
 
         PTRACE_LISTEN => {
-            let mut fallback_ruid: Option<u32> = None;
-            let needs_kick = loop {
-                let creds_for_retry = {
-                    let mut t = target_arc.lock();
-                    if t.tracer_pid != Some(caller_pid)
-                        || t.tracer_generation != caller_gen
-                        || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
-                        || !t.ptrace_stopped
-                    {
-                        return Err(SyscallError::ESRCH);
-                    }
-                    if !t.ptrace_seized || !t.ptrace_in_group_stop {
-                        return Err(SyscallError::EIO);
-                    }
-                    let listen_ruid = if !t.stopped {
-                        if let Some(ruid) = fallback_ruid {
-                            Some(ruid)
-                        } else if let Some(c) = t.shared_credentials().try_read() {
-                            Some(c.uid)
-                        } else {
-                            None
-                        }
+            let needs_kick = {
+                let mut t = target_arc.lock();
+                if t.tracer_pid != Some(caller_pid)
+                    || t.tracer_generation != caller_gen
+                    || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || !t.ptrace_stopped
+                {
+                    return Err(SyscallError::ESRCH);
+                }
+                if !t.ptrace_seized || t.ptrace_stop_event_code != PTRACE_EVENT_STOP {
+                    return Err(SyscallError::EIO);
+                }
+                let was_group_stop = t.ptrace_in_group_stop;
+                let had_pending_interrupt = core::mem::take(&mut t.ptrace_interrupt_pending);
+                let immediate_followup = had_pending_interrupt || (was_group_stop && !t.stopped);
+                t.ptrace_stop_pending = false;
+                t.ptrace_stop_sig = 0;
+                t.ptrace_stop_event_code = 0;
+                t.ptrace_eventmsg = 0;
+                t.ptrace_request_stop_sig = 0;
+                t.ptrace_syscall_stop = false;
+                t.ptrace_single_step = false;
+                t.ptrace_in_group_stop = false;
+                t.ptrace_stopped = false;
+                t.ptrace_siginfo_valid = false;
+                t.ptrace_siginfo_uid_pending = false;
+                if !immediate_followup {
+                    // Remain stopped in `wait_for_job_control_resume` or
+                    // `wait_for_ptrace_resume` until `SIGCONT` or
+                    // `PTRACE_INTERRUPT` triggers the next `PTRACE_EVENT_STOP`.
+                    t.ptrace_listening = true;
+                    false
+                } else {
+                    // Either `SIGCONT` already cleared `t.stopped` while we
+                    // were parked in a group-stop, or a pending `PTRACE_INTERRUPT`
+                    // arrived while stopped: queue the follow-up `PTRACE_EVENT_STOP`
+                    // and wake the tracee so the tracer is notified.
+                    let stop_sig = if t.stopped && t.ptrace_group_stop_sig != 0 {
+                        t.ptrace_group_stop_sig
                     } else {
-                        None
+                        Signal::SIGTRAP.as_u8()
                     };
-                    if !t.stopped && listen_ruid.is_none() {
-                        Some(t.shared_credentials())
-                    } else {
-                        t.ptrace_stop_pending = false;
-                        t.ptrace_stop_sig = 0;
-                        t.ptrace_stop_event_code = 0;
-                        t.ptrace_eventmsg = 0;
-                        t.ptrace_request_stop_sig = 0;
-                        t.ptrace_syscall_stop = false;
-                        t.ptrace_single_step = false;
-                        t.ptrace_in_group_stop = false;
-                        t.ptrace_stopped = false;
-                        t.ptrace_siginfo_valid = false;
-                        t.ptrace_siginfo_uid_pending = false;
-                        if t.stopped {
-                            // Remain group-stopped inside `wait_for_job_control_resume`
-                            // until `SIGCONT` (or `PTRACE_INTERRUPT`) triggers the next
-                            // `PTRACE_EVENT_STOP`.
-                            t.ptrace_listening = true;
-                            break false;
-                        } else {
-                            // `SIGCONT` already cleared `t.stopped` while we were parked
-                            // in the group-stop: queue the follow-up `PTRACE_EVENT_STOP`
-                            // trap and wake the tracee so the tracer is notified.
-                            let trap = Signal::SIGTRAP.as_u8();
-                            let self_ns_pid =
-                                crate::pid_namespace::pid_in_owning_namespace(&t.pid_ns_chain)
-                                    .unwrap_or(t.pid);
-                            t.ptrace_siginfo = make_ptrace_siginfo_with_code(
-                                trap,
-                                ((PTRACE_EVENT_STOP as i32) << 8) | (trap as i32),
-                                self_ns_pid,
-                                listen_ruid.unwrap_or(0),
-                            );
-                            t.ptrace_siginfo_valid = true;
-                            t.ptrace_siginfo_uid_pending = false;
-                            t.ptrace_request_stop_sig = trap;
-                            t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
-                            t.ptrace_listening = false;
-                            if matches!(t.state, ProcessState::Blocked | ProcessState::Stopped) {
-                                t.enter_ready_at(crate::get_ticks());
-                            }
-                            break true;
-                        }
+                    let self_ns_tid =
+                        crate::pid_namespace::pid_in_owning_namespace(&t.pid_ns_chain)
+                            .unwrap_or(t.pid);
+                    t.ptrace_siginfo = make_ptrace_siginfo_with_code(
+                        stop_sig,
+                        ((PTRACE_EVENT_STOP as i32) << 8) | (stop_sig as i32),
+                        self_ns_tid,
+                        65534,
+                    );
+                    t.ptrace_siginfo_valid = true;
+                    t.ptrace_siginfo_uid_pending = true;
+                    t.ptrace_request_stop_sig = stop_sig;
+                    t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
+                    t.ptrace_listening = false;
+                    if t.stopped {
+                        t.ptrace_in_group_stop = true;
                     }
-                };
-                if let Some(creds_arc) = creds_for_retry {
-                    fallback_ruid = Some(creds_arc.begin_authorization().read().uid);
+                    if matches!(t.state, ProcessState::Blocked | ProcessState::Stopped) {
+                        t.enter_ready_at(crate::get_ticks());
+                    }
+                    true
                 }
             };
             if needs_kick {
@@ -3277,6 +3334,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     }
                 }
                 set_tracee_single_step(&mut t, is_singlestep)?;
+                let had_pending_interrupt = core::mem::take(&mut t.ptrace_interrupt_pending);
                 t.ptrace_stop_pending = false;
                 t.ptrace_stop_sig = 0;
                 t.ptrace_stop_event_code = 0;
@@ -3284,6 +3342,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_in_group_stop = false;
                 t.ptrace_listening = false;
+                t.ptrace_interrupt_pending = false;
                 t.ptrace_siginfo_valid = false;
                 t.ptrace_siginfo_uid_pending = false;
                 let mut fatal = crate::process::FatalExitPost::None;
@@ -3299,6 +3358,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         crate::get_ticks(),
                     );
                 }
+                let mut queued_interrupt = false;
                 if is_detach {
                     t.tracer_pid = None;
                     t.tracer_generation = 0;
@@ -3311,8 +3371,38 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     dec_active_ptrace_count();
                 } else {
                     t.ptrace_syscall_stop = is_syscall;
+                    if had_pending_interrupt && deliver_sig != Some(Signal::SIGKILL) {
+                        let stop_sig = if t.stopped && t.ptrace_group_stop_sig != 0 {
+                            t.ptrace_group_stop_sig
+                        } else {
+                            Signal::SIGTRAP.as_u8()
+                        };
+                        let self_ns_tid =
+                            crate::pid_namespace::pid_in_owning_namespace(&t.pid_ns_chain)
+                                .unwrap_or(t.pid);
+                        t.ptrace_siginfo = make_ptrace_siginfo_with_code(
+                            stop_sig,
+                            ((PTRACE_EVENT_STOP as i32) << 8) | (stop_sig as i32),
+                            self_ns_tid,
+                            65534,
+                        );
+                        t.ptrace_siginfo_valid = true;
+                        t.ptrace_siginfo_uid_pending = true;
+                        t.ptrace_request_stop_sig = stop_sig;
+                        t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
+                        if t.stopped {
+                            t.ptrace_in_group_stop = true;
+                        }
+                        queued_interrupt = true;
+                    }
                 }
-                let kick = crate::process::resume_ptrace_stop_locked(&mut t, t_pid, t_gen);
+                let mut kick = crate::process::resume_ptrace_stop_locked(&mut t, t_pid, t_gen);
+                if queued_interrupt
+                    && matches!(t.state, ProcessState::Blocked | ProcessState::Stopped)
+                {
+                    t.enter_ready_at(crate::get_ticks());
+                    kick = true;
+                }
                 (kick, fatal)
             };
             if is_detach {
@@ -3347,6 +3437,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_in_group_stop = false;
                 t.ptrace_listening = false;
+                t.ptrace_interrupt_pending = false;
                 t.ptrace_siginfo_valid = false;
                 t.ptrace_siginfo_uid_pending = false;
                 t.ptrace_injected_sig = None;
