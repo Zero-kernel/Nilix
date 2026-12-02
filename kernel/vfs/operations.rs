@@ -1490,8 +1490,18 @@ impl Vfs {
             detached
         };
         if (flags & MNT_DETACH) != 0 {
+            // Only flush mounts whose last reference is held exclusively by this
+            // detach list (no open descriptors, no cwd/root, no remaining bind
+            // aliases); busy or aliased filesystems defer cleanup until their
+            // last reference drops (`Drop for Ext2Fs`), keeping blocking I/O off
+            // the busy lazy-detach path.
             for m in removed_mounts.iter() {
-                let _ = m.fs.shutdown_sync();
+                if Arc::strong_count(m) == 1
+                    && Arc::strong_count(&m.state) == 1
+                    && Arc::strong_count(&m.fs) == 1
+                {
+                    let _ = m.fs.shutdown_sync();
+                }
             }
         }
         drop(removed_mounts);

@@ -3535,7 +3535,11 @@ where
                             && r.global_pid == rep.global_pid
                             && r.tracee_generation == rep.tracee_generation
                     }) {
-                        proc.ptrace_exit_reports.remove(pos);
+                        if proc.ptrace_attached_count > 0 {
+                            proc.ptrace_exit_reports.remove_retaining_capacity(pos);
+                        } else {
+                            proc.ptrace_exit_reports.remove(pos);
+                        }
                         crate::process::dec_active_ptrace_count();
                     }
                 }
@@ -4355,7 +4359,11 @@ where
                             && r.global_pid == rep.global_pid
                             && r.tracee_generation == rep.tracee_generation
                     }) {
-                        owner.ptrace_exit_reports.remove(pos);
+                        if owner.ptrace_attached_count > 0 {
+                            owner.ptrace_exit_reports.remove_retaining_capacity(pos);
+                        } else {
+                            owner.ptrace_exit_reports.remove(pos);
+                        }
                         crate::process::dec_active_ptrace_count();
                     }
                 }

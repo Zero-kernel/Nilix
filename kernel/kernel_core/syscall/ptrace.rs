@@ -2129,6 +2129,17 @@ pub fn handle_ptrace_debug_trap(
     rip: &mut u64,
     rflags: &mut u64,
 ) -> PtraceTrapOutcome {
+    if (*rflags & RFLAGS_TF) != 0 {
+        if let Some(pid) = current_pid() {
+            if let Some(proc_arc) = get_process(pid) {
+                let mut proc = proc_arc.lock();
+                if proc.tracer_pid.is_none() && core::mem::take(&mut proc.ptrace_disarm_tf) {
+                    *rflags &= !RFLAGS_TF;
+                    return PtraceTrapOutcome::Resumed;
+                }
+            }
+        }
+    }
     park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::DebugSingleStep, true)
 }
 
@@ -2362,6 +2373,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 p.ptrace_options = 0;
                 p.ptrace_syscall_stop = false;
                 p.ptrace_single_step = false;
+                p.ptrace_disarm_tf = false;
                 p.ptrace_request_stop_sig = 0;
                 p.ptrace_stop_event_code = 0;
                 p.ptrace_stopped = false;
@@ -2409,6 +2421,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 p.ptrace_options = 0;
                 p.ptrace_syscall_stop = false;
                 p.ptrace_single_step = false;
+                p.ptrace_disarm_tf = false;
                 p.ptrace_request_stop_sig = 0;
                 p.ptrace_stop_event_code = 0;
                 p.ptrace_stopped = false;
@@ -2659,6 +2672,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             t.ptrace_options = if is_seize { data as u32 } else { 0 };
             t.ptrace_syscall_stop = false;
             t.ptrace_single_step = false;
+            t.ptrace_disarm_tf = false;
             t.ptrace_stop_event_code = 0;
             t.ptrace_irq_rip_rflags = None;
             t.ptrace_injected_sig = None;

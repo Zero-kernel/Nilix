@@ -4575,6 +4575,10 @@ pub struct Process {
     /// stop (false for legacy `PTRACE_ATTACH`/`PTRACE_TRACEME` group stops,
     /// where Linux returns `EINVAL` from `PTRACE_GETSIGINFO`/`PTRACE_SETSIGINFO`).
     pub ptrace_siginfo_valid: bool,
+    /// Set when an implicit tracer-exit detach disarms an already-running
+    /// `PTRACE_SINGLESTEP` tracee so its next Ring-3 `#DB` trap clears hardware
+    /// `RFLAGS.TF` cleanly instead of trapping forever.
+    pub ptrace_disarm_tf: bool,
     /// Transient in-flight handoff marker `(tracer_pid, tracer_gen)` held ONLY
     /// while `terminate_process` is enqueuing a non-child `PtraceExitReport`
     /// (before `teardown_done` is published) so concurrent `waitpid` does not
@@ -5686,6 +5690,7 @@ impl Process {
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
                 ptrace_siginfo_valid: _,
+                ptrace_disarm_tf: _,
                 ptrace_exit_tracer: _,
                 exit_uid: _,
                 ptrace_injected_sig: _,
@@ -5847,6 +5852,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_irq_rip_rflags).write(None);
         addr_of_mut!((*dst).ptrace_siginfo).write([0u8; 128]);
         addr_of_mut!((*dst).ptrace_siginfo_valid).write(false);
+        addr_of_mut!((*dst).ptrace_disarm_tf).write(false);
         addr_of_mut!((*dst).ptrace_exit_tracer).write(None);
         addr_of_mut!((*dst).exit_uid).write(0);
         addr_of_mut!((*dst).ptrace_injected_sig).write(None);
@@ -8656,6 +8662,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
                 ptrace_siginfo_valid: _,
+                ptrace_disarm_tf: _,
                 ptrace_exit_tracer: _,
                 exit_uid: _,
                 ptrace_injected_sig: _,
@@ -8814,6 +8821,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_irq_rip_rflags = None;
         proc.ptrace_siginfo = [0u8; 128];
         proc.ptrace_siginfo_valid = false;
+        proc.ptrace_disarm_tf = false;
         proc.ptrace_exit_tracer = None;
         proc.exit_uid = 0;
         proc.ptrace_injected_sig = None;
@@ -17720,6 +17728,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_listening = false;
                 proc.ptrace_group_stop_sig = 0;
                 proc.ptrace_siginfo_valid = false;
+                proc.ptrace_disarm_tf = false;
                 if proc.ptrace_restart_deadline.take().is_some() {
                     dec_active_ptrace_restart_deadlines();
                 }
@@ -18949,22 +18958,21 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 let tracee_pid = proc.pid;
                 let tracee_gen = proc.generation;
                 let opts = core::mem::take(&mut proc.ptrace_options);
+                let was_single_step = core::mem::take(&mut proc.ptrace_single_step);
                 proc.tracer_pid = None;
                 proc.tracer_generation = 0;
                 proc.ptrace_privileged_attach = false;
                 proc.ptrace_seized = false;
                 proc.ptrace_syscall_stop = false;
-                proc.ptrace_single_step = false;
                 proc.ptrace_request_stop_sig = 0;
                 proc.ptrace_stop_event_code = 0;
                 proc.ptrace_stop_pending = false;
                 proc.ptrace_stop_seq = 0;
                 proc.ptrace_stop_sig = 0;
-                // Keep `ptrace_irq_rip_rflags` intact so any `PTRACE_SETREGS`
-                // RIP/RFLAGS edits made at a breakpoint or IRQ stop are still
-                // applied by the interrupt-return path when the tracee resumes.
-                proc.ptrace_injected_sig = None;
-                proc.ptrace_injected_siginfo = None;
+                // Keep `ptrace_irq_rip_rflags`, `ptrace_injected_sig`, and
+                // `ptrace_injected_siginfo` intact for surviving tracees so
+                // any `PTRACE_SETREGS` RIP/RFLAGS edits and any tracer-approved
+                // pending signal are still delivered (matching explicit detach).
                 proc.ptrace_syscall_orig_valid = false;
                 proc.ptrace_in_group_stop = false;
                 proc.ptrace_listening = false;
@@ -18972,7 +18980,10 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 proc.ptrace_siginfo_valid = false;
                 dec_active_ptrace_count();
                 if (opts & PTRACE_O_EXITKILL_BIT) != 0 {
+                    proc.ptrace_injected_sig = None;
+                    proc.ptrace_injected_siginfo = None;
                     proc.ptrace_interrupt_restart = false;
+                    proc.ptrace_disarm_tf = false;
                     if proc.ptrace_restart_deadline.take().is_some() {
                         dec_active_ptrace_restart_deadlines();
                     }
@@ -18984,12 +18995,39 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                     // Signal 9 (SIGKILL) fatal exit encoding (128 + 9 = 137).
                     fatal_post =
                         fatal_post.merge(request_process_exit_locked(&mut proc, 128 + 9, now_tick));
-                } else if proc.ptrace_stopped {
-                    // Retain `ptrace_interrupt_restart` and `ptrace_restart_deadline`
-                    // on surviving tracees so `finish_syscall_tail` can restart a
-                    // `PTRACE_INTERRUPT`-unwound timed wait against its original
-                    // deadline after implicit detach.
-                    needs_kick |= resume_ptrace_stop_locked(&mut proc, tracee_pid, tracee_gen);
+                } else {
+                    if was_single_step {
+                        const RFLAGS_TF_BIT: u64 = 1 << 8;
+                        let mut cleared_in_frame = false;
+                        if let Some((_, ref mut rf)) = proc.ptrace_irq_rip_rflags {
+                            *rf &= !RFLAGS_TF_BIT;
+                            cleared_in_frame = true;
+                        }
+                        if proc.ptrace_stopped
+                            && proc.saved_frame_ptr != 0
+                            && proc.saved_frame_owner == tracee_pid as u64
+                        {
+                            // SAFETY: tracee is parked in ptrace stop with its own
+                            // live `SyscallFrame` pinned on its kernel stack.
+                            unsafe {
+                                (*(proc.saved_frame_ptr as *mut crate::syscall::SyscallFrame))
+                                    .r11 &= !RFLAGS_TF_BIT;
+                            }
+                            cleared_in_frame = true;
+                        }
+                        if !cleared_in_frame {
+                            // Tracee was already running with debugger-armed TF:
+                            // disarm TF on its next Ring-3 `#DB` trap cleanly.
+                            proc.ptrace_disarm_tf = true;
+                        }
+                    }
+                    if proc.ptrace_stopped {
+                        // Retain `ptrace_interrupt_restart` and `ptrace_restart_deadline`
+                        // on surviving tracees so `finish_syscall_tail` can restart a
+                        // `PTRACE_INTERRUPT`-unwound timed wait against its original
+                        // deadline after implicit detach.
+                        needs_kick |= resume_ptrace_stop_locked(&mut proc, tracee_pid, tracee_gen);
+                    }
                 }
             }
         }

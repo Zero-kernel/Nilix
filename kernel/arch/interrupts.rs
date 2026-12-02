@@ -1297,7 +1297,9 @@ extern "C" fn debug_handler(
         // Wave 4: Turn a Ring-3 PTRACE_SINGLESTEP `#DB` trap into a waitable
         // ptrace SIGTRAP stop while preserving true user `RCX`/`R11` GPRs
         // independently from hardware `RIP`/`RFLAGS`.
-        if kernel_core::process::active_ptrace_count() > 0 {
+        if kernel_core::process::active_ptrace_count() > 0
+            || (stack_frame.cpu_flags.bits() & 0x100) != 0
+        {
             let mut frame = kernel_core::SyscallFrame {
                 rax: gprs.rax,
                 rcx: gprs.rcx,
