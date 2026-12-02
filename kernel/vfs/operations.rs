@@ -922,6 +922,13 @@ impl Vfs {
                 return Err(SyscallError::EINVAL);
             }
             let is_bind_remount = (flags & MS_BIND) != 0;
+            // Linux `mount(2)` remount semantics: when the caller omits all
+            // access-time flags, preserve the mount's current access-time bits
+            // (`MS_NOATIME` / `MS_NODIRATIME`).
+            const MS_ATIME_MASK: u64 = MS_NOATIME | MS_NODIRATIME;
+            if (remount_flags & MS_ATIME_MASK) == 0 {
+                remount_flags |= current.mount.flags() & MS_ATIME_MASK;
+            }
             current
                 .mount
                 .try_set_flags(remount_flags, is_bind_remount)

@@ -18868,17 +18868,17 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 // applied by the interrupt-return path when the tracee resumes.
                 proc.ptrace_injected_sig = None;
                 proc.ptrace_injected_siginfo = None;
-                proc.ptrace_interrupt_restart = false;
                 proc.ptrace_syscall_orig_valid = false;
                 proc.ptrace_in_group_stop = false;
                 proc.ptrace_listening = false;
                 proc.ptrace_group_stop_sig = 0;
                 proc.ptrace_siginfo_valid = false;
-                if proc.ptrace_restart_deadline.take().is_some() {
-                    dec_active_ptrace_restart_deadlines();
-                }
                 dec_active_ptrace_count();
                 if (opts & PTRACE_O_EXITKILL_BIT) != 0 {
+                    proc.ptrace_interrupt_restart = false;
+                    if proc.ptrace_restart_deadline.take().is_some() {
+                        dec_active_ptrace_restart_deadlines();
+                    }
                     proc.ptrace_stopped = false;
                     // PTRACE_O_EXITKILL terminates the entire tracee thread group
                     // (matching ordinary SIGKILL group-fatal semantics).
@@ -18887,6 +18887,10 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                     fatal_post =
                         fatal_post.merge(request_process_exit_locked(&mut proc, 128 + 9, now_tick));
                 } else if proc.ptrace_stopped {
+                    // Retain `ptrace_interrupt_restart` and `ptrace_restart_deadline`
+                    // on surviving tracees so `finish_syscall_tail` can restart a
+                    // `PTRACE_INTERRUPT`-unwound timed wait against its original
+                    // deadline after implicit detach.
                     needs_kick |= resume_ptrace_stop_locked(&mut proc, tracee_pid, tracee_gen);
                 }
             }

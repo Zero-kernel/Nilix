@@ -1040,16 +1040,46 @@ pub(crate) fn deliver_ptrace_signal_stop(
     siginfo: crate::signal::SigInfo,
 ) -> PtraceSignalDecision {
     let si_bytes = siginfo_to_ptrace_bytes(sig, &siginfo);
-    if let Some(code) = park_tracee_in_ptrace_stop(pid, sig.as_u8(), 0, Some(si_bytes)) {
-        return PtraceSignalDecision::Fatal(code);
-    }
-    if let Some(proc_arc) = get_process(pid) {
-        let proc = proc_arc.lock();
-        if let Some(deliver_sig) = proc.ptrace_injected_sig {
-            return PtraceSignalDecision::Deliver(deliver_sig);
+    match park_tracee_in_ptrace_stop(pid, sig.as_u8(), 0, Some(si_bytes)) {
+        PendingStopPark::Committed(Some(code)) => PtraceSignalDecision::Fatal(code),
+        PendingStopPark::Committed(None) => {
+            if let Some(proc_arc) = get_process(pid) {
+                let proc = proc_arc.lock();
+                if let Some(deliver_sig) = proc.ptrace_injected_sig {
+                    return PtraceSignalDecision::Deliver(deliver_sig);
+                }
+            }
+            PtraceSignalDecision::Suppress
+        }
+        PendingStopPark::NotCommitted => {
+            // The stop could not be published (e.g., tracer exited concurrently
+            // or tracee is terminating). Preserve the already-consumed signal
+            // and its siginfo so the caller delivers it normally instead of
+            // silently dropping it.
+            if let Some(proc_arc) = get_process(pid) {
+                let mut proc = proc_arc.lock();
+                if proc
+                    .pending_kill
+                    .load(core::sync::atomic::Ordering::Acquire)
+                {
+                    let code = proc
+                        .pending_exit_code
+                        .load(core::sync::atomic::Ordering::Acquire);
+                    return PtraceSignalDecision::Fatal(if code != 0 { code } else { 128 + 9 });
+                }
+                if let Some(prev_sig) = proc.ptrace_injected_sig.take() {
+                    let prev_si = proc
+                        .ptrace_injected_siginfo
+                        .take()
+                        .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
+                    let _ = proc.requeue_ptrace_blocked_signal(prev_sig, prev_si);
+                }
+                proc.ptrace_injected_sig = Some(sig);
+                proc.ptrace_injected_siginfo = Some(siginfo);
+            }
+            PtraceSignalDecision::Deliver(sig)
         }
     }
-    PtraceSignalDecision::Suppress
 }
 
 /// Outcome of a Ring-3 `#DB`, `#BP`, or timer-IRQ ptrace stop hook.
@@ -1072,23 +1102,27 @@ pub enum PtraceTrapOutcome {
 /// verifying the tracee's Ring-3 `SyscallFrame` is saved on its own kernel
 /// stack, drops all `Arc<Process>` references, wakes the tracer, parks in
 /// `wait_for_ptrace_resume`, and commits any tracer-edited TLS bases on this
-/// CPU before returning (returning `Some(exit_code)` if killed).
+/// CPU before returning.
 fn park_tracee_in_ptrace_stop(
     pid: ProcessId,
     sig: u8,
     event_code: u8,
     siginfo: Option<[u8; 128]>,
-) -> Option<i32> {
+) -> PendingStopPark {
     let (tracer_pid, generation) = {
-        let proc_arc = get_process(pid)?;
+        let Some(proc_arc) = get_process(pid) else {
+            return PendingStopPark::NotCommitted;
+        };
         let mut proc = proc_arc.lock();
-        let tpid = proc.tracer_pid?;
+        let Some(tpid) = proc.tracer_pid else {
+            return PendingStopPark::NotCommitted;
+        };
         if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
             || proc
                 .pending_kill
                 .load(core::sync::atomic::Ordering::Acquire)
         {
-            return None;
+            return PendingStopPark::NotCommitted;
         }
         // Ensure the live task-owned Ring-3 frame binding is published on the PCB
         // before making the stop visible to `wait4` / `PTRACE_GETREGS`.
@@ -1098,10 +1132,10 @@ fn park_tracee_in_ptrace_stop(
             proc.saved_frame_owner = owner;
         }
         if tracee_saved_frame_mut(&proc).is_none() {
-            return None;
+            return PendingStopPark::NotCommitted;
         }
         if !crate::process::try_mark_ptrace_stopped_locked(&mut proc) {
-            return None;
+            return PendingStopPark::NotCommitted;
         }
         proc.ptrace_irq_rip_rflags = None;
         proc.ptrace_stop_sig = sig;
@@ -1128,7 +1162,7 @@ fn park_tracee_in_ptrace_stop(
             stage_pending_tls_bases(fs_base, gs_base);
         }
     }
-    fatal
+    PendingStopPark::Committed(fatal)
 }
 
 /// Result of attempting to commit and park a pending `ptrace_request_stop_sig`.
@@ -1558,10 +1592,26 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
             self_ns_pid,
             euid,
         );
-        if let Some(code) = park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
-            return PtraceSyscallEntryOutcome::Fatal(code);
+        match park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
+            PendingStopPark::Committed(Some(code)) => {
+                return PtraceSyscallEntryOutcome::Fatal(code);
+            }
+            PendingStopPark::Committed(None) => {
+                stopped = true;
+            }
+            PendingStopPark::NotCommitted => {
+                if let Some(proc_arc) = get_process(pid) {
+                    let proc = proc_arc.lock();
+                    if let Some(fp) = tracee_saved_frame_mut(&proc) {
+                        // SAFETY: restore original syscall number in `rax` when the
+                        // entry stop was not committed.
+                        unsafe {
+                            (*fp).rax = proc.ptrace_orig_rax;
+                        }
+                    }
+                }
+            }
         }
-        stopped = true;
     }
     if stopped {
         if let Some(proc_arc) = get_process(pid) {
@@ -1682,8 +1732,9 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
             self_ns_pid,
             euid,
         );
-        if let Some(code) = park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
-            return Some(code);
+        match park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
+            PendingStopPark::Committed(Some(code)) => return Some(code),
+            PendingStopPark::Committed(None) | PendingStopPark::NotCommitted => {}
         }
         if let Some(proc_arc) = get_process(pid) {
             let mut proc = proc_arc.lock();
