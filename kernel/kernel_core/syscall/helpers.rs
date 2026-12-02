@@ -147,8 +147,9 @@ pub(super) fn stdin_finish_wait() -> bool {
     // 尝试切换到其他进程
     crate::force_reschedule();
 
-    // R171-F3: true if a pending kill ended the wait (the caller returns EINTR).
-    let mut aborted = false;
+    // R171-F3: track whether a pending kill or signal ended the wait.
+    let mut aborted_by_kill = false;
+    let mut aborted_by_signal = false;
 
     // 如果 force_reschedule 返回，说明没有其他进程可运行
     // 当前进程已被标记为 Blocked，需要等待中断（键盘/串口）唤醒
@@ -175,7 +176,7 @@ pub(super) fn stdin_finish_wait() -> bool {
                             proc.enter_ready_at(crate::get_ticks());
                         }
                     }
-                    aborted = true;
+                    aborted_by_kill = true;
                     return false;
                 }
                 // M0-5 sub-slice 1b: same EINTR cleanup for a deliverable handler signal
@@ -189,7 +190,7 @@ pub(super) fn stdin_finish_wait() -> bool {
                             proc.enter_ready_at(crate::get_ticks());
                         }
                     }
-                    aborted = true;
+                    aborted_by_signal = true;
                     return false;
                 }
             }
@@ -214,20 +215,30 @@ pub(super) fn stdin_finish_wait() -> bool {
         x86_64::instructions::interrupts::enable_and_hlt();
     }
 
-    if !aborted {
+    if aborted_by_kill {
+        return true;
+    }
+    if aborted_by_signal {
         if let Some(pid) = current_pid() {
-            if super::ptrace::has_pending_ptrace_wait_stop(pid) {
-                STDIN_WAITERS.lock().retain(|&p| p != pid);
-                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => return true,
-                    super::ptrace::WaitPtraceAction::ContinueWait
-                    | super::ptrace::WaitPtraceAction::None => {}
-                }
+            return !matches!(
+                super::ptrace::maybe_handle_ptrace_stop_in_wait(pid),
+                super::ptrace::WaitPtraceAction::ContinueWait
+            );
+        }
+        return true;
+    }
+    if let Some(pid) = current_pid() {
+        if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+            STDIN_WAITERS.lock().retain(|&p| p != pid);
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => return true,
+                super::ptrace::WaitPtraceAction::ContinueWait
+                | super::ptrace::WaitPtraceAction::None => {}
             }
         }
     }
 
-    aborted
+    false
 }
 
 /// 唤醒一个等待 stdin 的进程 (IRQ-safe fast path).

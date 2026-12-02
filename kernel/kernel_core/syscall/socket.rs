@@ -452,9 +452,10 @@ impl KernelSocketWaitHooks {
         crate::force_reschedule();
 
         // Phase 3: HLT loop waiting for interrupt (if no other process to run)
-        // R171-F3: track whether a pending kill (not a normal wake/timeout/close)
-        // ended the wait, so we can report Interrupted (EINTR) below.
-        let mut aborted = false;
+        // R171-F3: track whether a pending kill or signal (not a normal wake/timeout/close)
+        // ended the wait, so we can report Interrupted (EINTR) or consult ptrace below.
+        let mut aborted_by_kill = false;
+        let mut aborted_by_signal = false;
         loop {
             let snapshot = crate::wait_kick::snapshot();
             let should_continue = x86_64::instructions::interrupts::without_interrupts(|| {
@@ -470,7 +471,7 @@ impl KernelSocketWaitHooks {
                     if let Some(proc_arc) = get_process(pid) {
                         proc_arc.lock().enter_ready_at(crate::get_ticks());
                     }
-                    aborted = true;
+                    aborted_by_kill = true;
                     return false;
                 }
                 // M0-5 sub-slice 1b: same EINTR cleanup for a deliverable handler signal,
@@ -483,7 +484,7 @@ impl KernelSocketWaitHooks {
                     if let Some(proc_arc) = get_process(pid) {
                         proc_arc.lock().enter_ready_at(crate::get_ticks());
                     }
-                    aborted = true;
+                    aborted_by_signal = true;
                     return false;
                 }
                 if let Some(proc_arc) = get_process(pid) {
@@ -556,9 +557,17 @@ impl KernelSocketWaitHooks {
         // R171-F3 FIX: a pending-kill abort takes precedence over a coincident
         // close/timeout/wake — consume any stale timeout marker for THIS wait and
         // report Interrupted so the caller returns EINTR instead of re-parking.
-        if aborted {
+        if aborted_by_kill {
             crate::process::consume_socket_timeout(pid, my_gen);
             return net::WaitOutcome::Interrupted;
+        }
+        if aborted_by_signal {
+            crate::process::consume_socket_timeout(pid, my_gen);
+            return match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::ContinueWait => net::WaitOutcome::Woken,
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit
+                | super::ptrace::WaitPtraceAction::None => net::WaitOutcome::Interrupted,
+            };
         }
 
         // Determine outcome using timeout marker (fixes race between timer and wake)
@@ -574,6 +583,13 @@ impl KernelSocketWaitHooks {
         }
 
         if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+            // Dequeue our exact `(queue_addr, pid, my_gen)` waiter BEFORE
+            // parking for ptrace or returning so an abandoned wait never leaves
+            // a stale slot on the socket wait queue.
+            SOCKET_WAITERS
+                .lock()
+                .remove_waiter(queue_addr, pid, Some(my_gen));
+            crate::process::consume_socket_timeout(pid, my_gen);
             match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
                 super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
                     return net::WaitOutcome::Interrupted;
