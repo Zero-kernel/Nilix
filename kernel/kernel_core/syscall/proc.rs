@@ -3162,6 +3162,7 @@ where
                         .load(core::sync::atomic::Ordering::Acquire)
                     && child.tgid == want
                     && child.thread_group.members() == 1
+                    && !child.ptrace_exit_pending_reap
                 {
                     if !nowait
                         && child
@@ -3530,23 +3531,33 @@ where
                     proc.waiting_child = None;
                     return Err(e);
                 }
-                let mut proc = parent.lock();
-                if !nowait {
-                    if let Some(pos) = proc.ptrace_exit_reports.iter().position(|r| {
-                        r.claimed
-                            && r.global_pid == rep.global_pid
-                            && r.tracee_generation == rep.tracee_generation
-                    }) {
-                        if proc.ptrace_attached_count > 0 {
-                            proc.ptrace_exit_reports.remove_retaining_capacity(pos);
-                        } else {
-                            proc.ptrace_exit_reports.remove(pos);
+                let mut released = false;
+                {
+                    let mut proc = parent.lock();
+                    if !nowait {
+                        if let Some(pos) = proc.ptrace_exit_reports.iter().position(|r| {
+                            r.claimed
+                                && r.global_pid == rep.global_pid
+                                && r.tracee_generation == rep.tracee_generation
+                        }) {
+                            if proc.ptrace_attached_count > 0 {
+                                proc.ptrace_exit_reports.remove_retaining_capacity(pos);
+                            } else {
+                                proc.ptrace_exit_reports.remove(pos);
+                            }
+                            crate::process::dec_active_ptrace_count();
+                            released = true;
                         }
-                        crate::process::dec_active_ptrace_count();
                     }
+                    proc.waiting_child = None;
+                    proc.enter_ready_at(crate::get_ticks());
                 }
-                proc.waiting_child = None;
-                proc.enter_ready_at(crate::get_ticks());
+                if released {
+                    crate::process::release_ptrace_exit_reservation(
+                        rep.global_pid,
+                        rep.tracee_generation,
+                    );
+                }
                 return Ok(Some(outcome));
             }
         }
@@ -3705,6 +3716,7 @@ where
                     if opts.exited
                         && child.ppid == pid
                         && child.state == ProcessState::Zombie
+                        && !child.ptrace_exit_pending_reap
                         && child
                             .teardown_done
                             .load(core::sync::atomic::Ordering::Acquire)
@@ -3730,7 +3742,11 @@ where
                         ));
                         break;
                     }
-                    if opts.exited && child.ppid == pid && child.state == ProcessState::Zombie {
+                    if opts.exited
+                        && child.ppid == pid
+                        && child.state == ProcessState::Zombie
+                        && !child.ptrace_exit_pending_reap
+                    {
                         selected_zombie_pending = true;
                     }
                     // Wave 4: Always report ptrace stops to the tracer even without WUNTRACED.
@@ -4239,7 +4255,9 @@ where
                 // A zombie leader whose group is empty is reported once its
                 // teardown is published and it has switched out for good.
                 if opts.exited && is_natural_child && child.state == ProcessState::Zombie {
-                    let reportable = child.tgid == child_pid && child.thread_group.members() == 1;
+                    let reportable = child.tgid == child_pid
+                        && child.thread_group.members() == 1
+                        && !child.ptrace_exit_pending_reap;
                     let reapable = reportable
                         && child
                             .teardown_done
@@ -4385,6 +4403,7 @@ where
                 return Err(e);
             }
             if !nowait {
+                let mut released = false;
                 if let Some(owner_arc) = get_process(owner_pid) {
                     let mut owner = owner_arc.lock();
                     if let Some(pos) = owner.ptrace_exit_reports.iter().position(|r| {
@@ -4398,7 +4417,14 @@ where
                             owner.ptrace_exit_reports.remove(pos);
                         }
                         crate::process::dec_active_ptrace_count();
+                        released = true;
                     }
+                }
+                if released {
+                    crate::process::release_ptrace_exit_reservation(
+                        rep.global_pid,
+                        rep.tracee_generation,
+                    );
                 }
             }
             return Ok(Some(outcome));

@@ -1496,25 +1496,19 @@ pub(super) fn exec_from_bytes(
         proc.ptrace_single_step = false;
         if proc.tracer_pid.is_some() {
             let trace_exec = (proc.ptrace_options as u64 & super::ptrace::PTRACE_O_TRACEEXEC) != 0;
-            // Queue PTRACE_EVENT_EXEC when enabled; otherwise queue the legacy
-            // post-exec SIGTRAP ONLY for legacy TRACEME/ATTACH (skip for SEIZE).
-            if trace_exec || !proc.ptrace_seized {
+            // Queue PTRACE_EVENT_EXEC on the explicit request-stop path
+            // (independent of the signal mask). For legacy TRACEME/ATTACH
+            // without PTRACE_O_TRACEEXEC, enqueue SIGTRAP via normal signal
+            // delivery so a blocked SIGTRAP remains pending until unblocked
+            // (matching Linux `fs/exec.c` `send_sig(SIGTRAP, current, 0)`).
+            if trace_exec {
                 proc.ptrace_request_stop_sig = crate::signal::Signal::SIGTRAP.as_u8();
-                proc.ptrace_stop_event_code = if trace_exec {
-                    proc.ptrace_eventmsg = exec_event_tid as u64;
-                    super::ptrace::PTRACE_EVENT_EXEC
-                } else {
-                    proc.ptrace_eventmsg = 0;
-                    0
-                };
+                proc.ptrace_stop_event_code = super::ptrace::PTRACE_EVENT_EXEC;
+                proc.ptrace_eventmsg = exec_event_tid as u64;
                 let self_ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
-                    .unwrap_or(proc.tgid);
-                let exec_si_code = if trace_exec {
-                    ((super::ptrace::PTRACE_EVENT_EXEC as i32) << 8)
-                        | (crate::signal::Signal::SIGTRAP.as_u8() as i32)
-                } else {
-                    0x80 // SI_KERNEL
-                };
+                    .unwrap_or(proc.pid);
+                let exec_si_code = ((super::ptrace::PTRACE_EVENT_EXEC as i32) << 8)
+                    | (crate::signal::Signal::SIGTRAP.as_u8() as i32);
                 proc.ptrace_siginfo = super::ptrace::make_ptrace_siginfo_with_code(
                     crate::signal::Signal::SIGTRAP.as_u8(),
                     exec_si_code,
@@ -1523,6 +1517,23 @@ pub(super) fn exec_from_bytes(
                 );
                 proc.ptrace_siginfo_valid = true;
                 proc.ptrace_siginfo_uid_pending = false;
+            } else if !proc.ptrace_seized {
+                let trap = crate::signal::Signal::SIGTRAP;
+                let self_ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                    .unwrap_or(proc.pid);
+                let si = crate::signal::SigInfo {
+                    signo: trap.as_u8() as i32,
+                    errno: 0,
+                    code: 0x80, // SI_KERNEL
+                    pid: self_ns_pid as i32,
+                    uid: stack_creds.uid,
+                    value: 0,
+                    addr: 0,
+                };
+                if !proc.rt_sigqueue.has_signal(trap) {
+                    let _ = proc.rt_sigqueue.push(si);
+                }
+                proc.pending_signals.set(trap);
             }
             // Otherwise (e.g. seized tracee without PTRACE_O_TRACEEXEC), leave
             // any outstanding PTRACE_INTERRUPT / request stop intact so the

@@ -4592,6 +4592,10 @@ pub struct Process {
     /// (before `teardown_done` is published) so concurrent `waitpid` does not
     /// observe spurious `ECHILD` during teardown.
     pub ptrace_exit_tracer: Option<(ProcessId, u64)>,
+    /// True while a zombie leader's exit status is still reserved for a
+    /// non-child tracer's pending `PtraceExitReport`; cleared (and the natural
+    /// parent notified) when the tracer consumes the report or exits.
+    pub ptrace_exit_pending_reap: bool,
     /// Real UID captured at process exit for `waitid` `si_uid` even after reap.
     pub exit_uid: u32,
     /// Per-thread signal injected by tracer via `PTRACE_CONT`/`SYSCALL`/`SINGLESTEP`/`DETACH`.
@@ -5702,6 +5706,7 @@ impl Process {
                 ptrace_siginfo_uid_pending: _,
                 ptrace_disarm_tf: _,
                 ptrace_exit_tracer: _,
+                ptrace_exit_pending_reap: _,
                 exit_uid: _,
                 ptrace_injected_sig: _,
                 ptrace_injected_siginfo: _,
@@ -5866,6 +5871,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_siginfo_uid_pending).write(false);
         addr_of_mut!((*dst).ptrace_disarm_tf).write(false);
         addr_of_mut!((*dst).ptrace_exit_tracer).write(None);
+        addr_of_mut!((*dst).ptrace_exit_pending_reap).write(false);
         addr_of_mut!((*dst).exit_uid).write(0);
         addr_of_mut!((*dst).ptrace_injected_sig).write(None);
         addr_of_mut!((*dst).ptrace_injected_siginfo).write(None);
@@ -8697,6 +8703,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_siginfo_uid_pending: _,
                 ptrace_disarm_tf: _,
                 ptrace_exit_tracer: _,
+                ptrace_exit_pending_reap: _,
                 exit_uid: _,
                 ptrace_injected_sig: _,
                 ptrace_injected_siginfo: _,
@@ -8858,6 +8865,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_siginfo_uid_pending = false;
         proc.ptrace_disarm_tf = false;
         proc.ptrace_exit_tracer = None;
+        proc.ptrace_exit_pending_reap = false;
         proc.exit_uid = 0;
         proc.ptrace_injected_sig = None;
         proc.ptrace_injected_siginfo = None;
@@ -17763,6 +17771,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     let mut teardown_completed = false;
     if let Some(process) = get_process(pid) {
         let children_to_reparent: AdmittedVec<ProcessId>;
+        let dropped_ptrace_reports: AdmittedVec<PtraceExitReport>;
         let parent_pid: ProcessId;
         let clear_child_tid: u64;
         let tgid: ProcessId;
@@ -17873,7 +17882,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     // Mark in-flight handoff until teardown checks thread-group
                     // parentage and either enqueues a non-child `PtraceExitReport`
                     // or releases `ACTIVE_PTRACE_COUNT` before `teardown_done`.
+                    // Also reserve the zombie leader BEFORE pushing the report
+                    // so a concurrent tracer consume/exit can cleanly release it.
                     proc.ptrace_exit_tracer = Some((tpid, tgen));
+                    if proc.tgid == pid {
+                        proc.ptrace_exit_pending_reap = true;
+                    }
                     tracer_handoff_meta = Some((tpid, tgen));
                 } else {
                     dec_active_ptrace_count();
@@ -17881,10 +17895,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
             had_ptrace_attachments = proc.ptrace_attached_count > 0;
             proc.ptrace_attached_count = 0;
-            for _ in 0..proc.ptrace_exit_reports.len() {
-                dec_active_ptrace_count();
-            }
-            proc.ptrace_exit_reports.clear();
+            dropped_ptrace_reports = core::mem::replace(
+                &mut proc.ptrace_exit_reports,
+                AdmittedVec::new(HeapClass::CoreProcess),
+            );
             // R158-10 FIX: take() instead of clone()+clear() — avoids infallible alloc on exit.
             children_to_reparent =
                 core::mem::replace(&mut proc.children, AdmittedVec::new(HeapClass::CoreProcess));
@@ -18177,6 +18191,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         if had_ptrace_attachments {
             detach_ptrace_tracees_on_tracer_exit(pid, generation);
         }
+        if !dropped_ptrace_reports.is_empty() {
+            for rep in dropped_ptrace_reports.iter() {
+                dec_active_ptrace_count();
+                release_ptrace_exit_reservation(rep.global_pid, rep.tracee_generation);
+            }
+        }
+        drop(dropped_ptrace_reports);
 
         // F.1: Detach from all namespaces
         crate::pid_namespace::detach_pid_chain(&pid_ns_chain, pid);
@@ -18279,6 +18300,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // parent traces the child). Store host KUID (`host_uid`) so `waitid` can
         // translate `si_uid` into the waiting tracer's user namespace.
         let mut notify_nonchild_tracer: Option<(ProcessId, ProcessId, u32, i32, i32)> = None;
+        let mut reserved_for_nonchild_tracer = false;
         if let Some((tpid, tgen, child_pgid, child_exit_pid_identity, tracee_user_ns, term_sig)) =
             detached_tracer
         {
@@ -18332,7 +18354,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     }
                 }
             }
-            if !stored {
+            if stored {
+                reserved_for_nonchild_tracer = true;
+            } else {
                 dec_active_ptrace_count();
             }
         }
@@ -18345,14 +18369,22 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // store, every reaper gate (wait_process / cleanup_zombie / sys_wait4) sees
         // `teardown_done == false` and refuses to free the PCB — closing the
         // IRQ-deferred early-reap / teardown-bypass leak (R169-9 BREAK #1).
-        let (group, self_exit_on_cpu) = {
+        let (group, self_exit_on_cpu, still_reserved_for_tracer) = {
             let mut proc = process.lock();
             proc.exit_uid = final_exit_uid;
             proc.ptrace_exit_tracer = None;
+            if !reserved_for_nonchild_tracer {
+                proc.ptrace_exit_pending_reap = false;
+            }
+            let still_reserved = proc.ptrace_exit_pending_reap;
             proc.teardown_done.store(true, Ordering::Release);
             let self_exit_on_cpu =
                 current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire);
-            (Arc::clone(&proc.thread_group), self_exit_on_cpu)
+            (
+                Arc::clone(&proc.thread_group),
+                self_exit_on_cpu,
+                still_reserved,
+            )
         };
 
         if let Some((tpid, view_pid, view_uid, cld_code, cld_status)) = notify_nonchild_tracer {
@@ -18374,7 +18406,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // order under the same lock, and the claim makes it exactly once.
             // A single-task process is its own last member and is reported here,
             // as before (R160-16 SIGCHLD plus the parent wake).
-            let report = {
+            // Wave 4: if a non-child tracer still holds an unconsumed exit report,
+            // defer notifying the natural parent until the tracer reaps or exits.
+            let report = if still_reserved_for_tracer {
+                false
+            } else {
                 let _table = PROCESS_TABLE.read();
                 group.members() == 1 && group.claim_parent_notification()
             };
@@ -18420,8 +18456,43 @@ fn claim_group_exit_report_locked(
     let leader = leader.lock();
     let reportable = Arc::ptr_eq(&leader.thread_group, group)
         && leader.state == ProcessState::Zombie
+        && !leader.ptrace_exit_pending_reap
         && leader.teardown_done.load(Ordering::Acquire);
     (reportable && group.claim_parent_notification()).then_some(leader.ppid)
+}
+
+/// Wave 4: Release a zombie leader's non-child tracer reservation once the
+/// tracer consumes its `PtraceExitReport` or exits, then notify and wake the
+/// tracee's natural parent (or current reaper after reparenting) if teardown is
+/// complete and this leader is the last remaining group member.
+pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u64) {
+    let notify = {
+        let Some(child_arc) = get_process(child_pid) else {
+            return;
+        };
+        let mut child = child_arc.lock();
+        if child.generation != child_gen || !child.ptrace_exit_pending_reap {
+            return;
+        }
+        child.ptrace_exit_pending_reap = false;
+        let ready = child.state == ProcessState::Zombie
+            && child.tgid == child_pid
+            && child.teardown_done.load(Ordering::Acquire);
+        if ready {
+            Some((child.ppid, Arc::clone(&child.thread_group)))
+        } else {
+            None
+        }
+    };
+    if let Some((parent_pid, group)) = notify {
+        let should_notify = {
+            let _table = PROCESS_TABLE.read();
+            group.members() == 1 && group.claim_parent_notification()
+        };
+        if should_notify {
+            notify_parent_of_group_exit(parent_pid, child_pid, &group, false);
+        }
+    }
 }
 
 /// GAP-5 slice 4 G1: report a group's exit to its parent (R160-16 SIGCHLD)
