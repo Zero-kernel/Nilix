@@ -686,22 +686,51 @@ impl MountView {
         next.mounts
             .try_insert(root.id, root)
             .map_err(|_| FsError::NoMem)?;
-        while next.mounts.len() < self.mounts.len() {
-            let before = next.mounts.len();
-            for (id, source) in self.mounts.iter() {
-                if next.mounts.contains_key(id) {
-                    continue;
+        let mut edges: AdmittedVec<(u64, u64)> = AdmittedVec::new(HeapClass::Vfs);
+        edges
+            .try_reserve(self.mounts.len())
+            .map_err(|_| FsError::NoMem)?;
+        for (id, source) in self.mounts.iter() {
+            if *id == new_root.mount.id {
+                continue;
+            }
+            let parent_id = if *id == old_root.mount.id {
+                new_root.mount.id
+            } else {
+                let parent = source.parent.as_ref().ok_or(FsError::Invalid)?;
+                if source.covered.is_none() || parent.id == *id {
+                    return Err(FsError::Invalid);
                 }
-                let (parent_id, covered) = if *id == old_root.mount.id {
-                    (new_root.mount.id, put_old.inode.clone())
+                parent.id
+            };
+            edges
+                .try_push((parent_id, *id))
+                .map_err(|_| FsError::NoMem)?;
+        }
+        edges.as_mut_slice().sort_unstable();
+        let mut order: AdmittedVec<u64> = AdmittedVec::new(HeapClass::Vfs);
+        order
+            .try_reserve(self.mounts.len())
+            .map_err(|_| FsError::NoMem)?;
+        order
+            .try_push(new_root.mount.id)
+            .map_err(|_| FsError::NoMem)?;
+        let mut idx = 0usize;
+        while idx < order.len() {
+            let cur_parent_id = order[idx];
+            idx += 1;
+            let slice = edges.as_slice();
+            let start = slice.partition_point(|&(p, _)| p < cur_parent_id);
+            for &(p, child_id) in &slice[start..] {
+                if p != cur_parent_id {
+                    break;
+                }
+                let source = self.mounts.get(&child_id).ok_or(FsError::Invalid)?;
+                let parent = next.mounts.get(&cur_parent_id).ok_or(FsError::Invalid)?;
+                let covered = if child_id == old_root.mount.id {
+                    put_old.inode.clone()
                 } else {
-                    (
-                        source.parent.as_ref().ok_or(FsError::Invalid)?.id,
-                        source.covered.as_ref().ok_or(FsError::Invalid)?.clone(),
-                    )
-                };
-                let Some(parent) = next.mounts.get(&parent_id) else {
-                    continue;
+                    source.covered.as_ref().ok_or(FsError::Invalid)?.clone()
                 };
                 if covered.fs_id() != parent.fs.fs_id() {
                     return Err(FsError::CrossDev);
@@ -712,21 +741,23 @@ impl MountView {
                     epoch,
                 };
                 let replacement = Mount::try_represent_with_state(
-                    *id,
+                    child_id,
                     source.fs.clone(),
                     Some(&attachment),
                     Arc::clone(&source.state),
                     retirement,
                 )?;
                 next.mounts
-                    .try_insert(*id, replacement)
+                    .try_insert(child_id, replacement)
                     .map_err(|_| FsError::NoMem)?;
+                if order.len() >= self.mounts.len() {
+                    return Err(FsError::Invalid);
+                }
+                order.try_push(child_id).map_err(|_| FsError::NoMem)?;
             }
-            // Every pass either installs at least one mount or identifies a
-            // cycle/missing parent. No new edge ever targets the old graph.
-            if before == next.mounts.len() {
-                return Err(FsError::Invalid);
-            }
+        }
+        if next.mounts.len() != self.mounts.len() {
+            return Err(FsError::Invalid);
         }
         next.recompute_covered_bloom();
         Ok(next)
@@ -751,46 +782,76 @@ impl NamespaceMountTable {
                 .map_err(|_| FsError::NoMem)?;
             // Clone each mount with an isolated `MountState` (copying current
             // flags and propagation while resetting writer/busy refcounts) and
-            // re-link parent edges inside the new namespace's own mount graph.
-            // Sharing `mount.fs` keeps the backing filesystem identical while
-            // ensuring remounts, propagation edits, and ordinary umounts stay
-            // isolated between parent and child mount namespaces.
-            while view.mounts.len() < source.mounts.len() {
-                let before = view.mounts.len();
-                for (id, src_mount) in source.mounts.iter() {
-                    if view.mounts.contains_key(id) {
-                        continue;
+            // re-link parent edges in parent-first O(N log N) order so MS_MOVE
+            // chains never degrade cloning into O(N^2) under the topology lock.
+            let mut edges: AdmittedVec<(u64, u64)> = AdmittedVec::new(HeapClass::Vfs);
+            edges
+                .try_reserve(source.mounts.len())
+                .map_err(|_| FsError::NoMem)?;
+            let mut order: AdmittedVec<u64> = AdmittedVec::new(HeapClass::Vfs);
+            order
+                .try_reserve(source.mounts.len())
+                .map_err(|_| FsError::NoMem)?;
+            for (id, src_mount) in source.mounts.iter() {
+                match src_mount.parent.as_ref() {
+                    None => {
+                        order.try_push(*id).map_err(|_| FsError::NoMem)?;
                     }
-                    let attachment = match (src_mount.parent.as_ref(), src_mount.covered.as_ref()) {
-                        (None, _) => None,
-                        (Some(parent_edge), Some(covered_inode)) => {
-                            let Some(cloned_parent) = view.mounts.get(&parent_edge.id) else {
-                                continue;
-                            };
-                            Some(ResolvedPath {
-                                mount: cloned_parent.clone(),
-                                inode: covered_inode.clone(),
-                                epoch: source.epoch,
-                            })
+                    Some(parent_edge) => {
+                        if src_mount.covered.is_none() || parent_edge.id == *id {
+                            return Err(FsError::Invalid);
                         }
-                        (Some(_), None) => return Err(FsError::Invalid),
-                    };
-                    let cloned = Mount::try_represent_with_fs_state(
-                        *id,
-                        src_mount.fs.clone(),
-                        attachment.as_ref(),
-                        src_mount.flags(),
-                        src_mount.propagation(),
-                        Arc::clone(&src_mount.state.fs_state),
-                        retirement,
-                    )?;
-                    view.mounts
-                        .try_insert(*id, cloned)
-                        .map_err(|_| FsError::NoMem)?;
+                        edges
+                            .try_push((parent_edge.id, *id))
+                            .map_err(|_| FsError::NoMem)?;
+                    }
                 }
-                if before == view.mounts.len() {
-                    return Err(FsError::Invalid);
+            }
+            edges.as_mut_slice().sort_unstable();
+            let mut idx = 0usize;
+            while idx < order.len() {
+                let cur_id = order[idx];
+                idx += 1;
+                let src_mount = source.mounts.get(&cur_id).ok_or(FsError::Invalid)?;
+                let attachment = match (src_mount.parent.as_ref(), src_mount.covered.as_ref()) {
+                    (None, _) => None,
+                    (Some(parent_edge), Some(covered_inode)) => {
+                        let cloned_parent =
+                            view.mounts.get(&parent_edge.id).ok_or(FsError::Invalid)?;
+                        Some(ResolvedPath {
+                            mount: cloned_parent.clone(),
+                            inode: covered_inode.clone(),
+                            epoch: source.epoch,
+                        })
+                    }
+                    (Some(_), None) => return Err(FsError::Invalid),
+                };
+                let cloned = Mount::try_represent_with_fs_state(
+                    cur_id,
+                    src_mount.fs.clone(),
+                    attachment.as_ref(),
+                    src_mount.flags(),
+                    src_mount.propagation(),
+                    Arc::clone(&src_mount.state.fs_state),
+                    retirement,
+                )?;
+                view.mounts
+                    .try_insert(cur_id, cloned)
+                    .map_err(|_| FsError::NoMem)?;
+                let slice = edges.as_slice();
+                let start = slice.partition_point(|&(p, _)| p < cur_id);
+                for &(p, child_id) in &slice[start..] {
+                    if p != cur_id {
+                        break;
+                    }
+                    if order.len() >= source.mounts.len() {
+                        return Err(FsError::Invalid);
+                    }
+                    order.try_push(child_id).map_err(|_| FsError::NoMem)?;
                 }
+            }
+            if view.mounts.len() != source.mounts.len() {
+                return Err(FsError::Invalid);
             }
             view.root = source.root;
             view.epoch = source.epoch;

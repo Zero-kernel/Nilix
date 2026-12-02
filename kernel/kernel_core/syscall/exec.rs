@@ -346,6 +346,7 @@ pub(super) fn begin_exec_handoff(
                 stop_event_code: proc.ptrace_stop_event_code,
                 siginfo: proc.ptrace_siginfo,
                 siginfo_valid: proc.ptrace_siginfo_valid,
+                siginfo_uid_pending: proc.ptrace_siginfo_uid_pending,
             };
             proc.tracer_pid = None;
             proc.tracer_generation = 0;
@@ -362,6 +363,7 @@ pub(super) fn begin_exec_handoff(
             proc.ptrace_listening = false;
             proc.ptrace_group_stop_sig = 0;
             proc.ptrace_siginfo_valid = false;
+            proc.ptrace_siginfo_uid_pending = false;
             Some(transfer)
         } else {
             None
@@ -1495,11 +1497,6 @@ pub(super) fn exec_from_bytes(
             // Queue PTRACE_EVENT_EXEC when enabled; otherwise queue the legacy
             // post-exec SIGTRAP ONLY for legacy TRACEME/ATTACH (skip for SEIZE).
             if trace_exec || !proc.ptrace_seized {
-                let euid = proc
-                    .shared_credentials()
-                    .try_read()
-                    .map(|c| c.euid)
-                    .unwrap_or(0);
                 proc.ptrace_request_stop_sig = crate::signal::Signal::SIGTRAP.as_u8();
                 proc.ptrace_stop_event_code = if trace_exec {
                     proc.ptrace_eventmsg = exec_event_tid as u64;
@@ -1519,9 +1516,10 @@ pub(super) fn exec_from_bytes(
                     crate::signal::Signal::SIGTRAP.as_u8(),
                     exec_si_code,
                     self_ns_pid,
-                    euid,
+                    stack_creds.uid,
                 );
                 proc.ptrace_siginfo_valid = true;
+                proc.ptrace_siginfo_uid_pending = false;
             }
             // Otherwise (e.g. seized tracee without PTRACE_O_TRACEEXEC), leave
             // any outstanding PTRACE_INTERRUPT / request stop intact so the
@@ -1530,6 +1528,7 @@ pub(super) fn exec_from_bytes(
             proc.ptrace_request_stop_sig = 0;
             proc.ptrace_stop_event_code = 0;
             proc.ptrace_siginfo_valid = false;
+            proc.ptrace_siginfo_uid_pending = false;
         }
         // M0-6 poll/select: a live ppoll/pselect6 mask stash cannot survive the
         // address-space replacement (the syscall that set it is being replaced).
