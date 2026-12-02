@@ -1663,6 +1663,7 @@ fn finish_syscall_tail(
                 }
             }
         }
+        let mut installed_handler_frame = false;
         if let Some(proc_arc) = entry_proc.or_else(|| get_process(pid)) {
             let (phase1, has_rseq) = {
                 let mut proc = proc_arc.lock();
@@ -1713,18 +1714,27 @@ fn finish_syscall_tail(
                             let handoff_proc = handoff_arc.lock();
                             maybe_deliver_signal_phase1(pid, &handoff_arc, handoff_proc)
                         };
-                        finish_signal_tail_step(pid, ret_val, None, handoff_arc, step);
+                        installed_handler_frame =
+                            finish_signal_tail_step(pid, ret_val, None, handoff_arc, step);
                     }
                 }
-                other => finish_signal_tail_step(pid, ret_val, restart_nr, proc_arc, other),
+                other => {
+                    installed_handler_frame =
+                        finish_signal_tail_step(pid, ret_val, restart_nr, proc_arc, other);
+                }
             }
         }
         // If `PTRACE_INTERRUPT` unwound an interruptible wait under `PTRACE_SYSCALL`
-        // and no signal handler redirected the frame (nor did the tracer alter
-        // `RAX`/`RIP`), rewind `RIP` by 2 bytes (`syscall`) and restore `orig_rax`
-        // so the interrupted syscall transparently restarts on return to Ring 3.
+        // and no new signal handler frame was installed on this syscall return
+        // (nor did the tracer alter `RAX`/`RIP`), rewind `RIP` by 2 bytes (`syscall`)
+        // and restore `orig_rax` so the interrupted syscall transparently restarts
+        // on return to Ring 3 — even when invoked from inside an existing handler.
         if crate::process::active_ptrace_count() > 0 {
-            ptrace::maybe_commit_ptrace_interrupt_restart(pid, &mut ret_val);
+            ptrace::maybe_commit_ptrace_interrupt_restart(
+                pid,
+                &mut ret_val,
+                installed_handler_frame,
+            );
         }
     } else {
         drop(entry_proc);

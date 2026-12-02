@@ -940,7 +940,10 @@ impl Vfs {
             if current_src.mount.is_unbindable() {
                 return Err(SyscallError::EINVAL);
             }
-            let bind_flags = current_src.mount.flags() | (flags & MS_PERSISTENT_MASK);
+            // Linux `mount(2)` ignores per-mount flags (including `MS_RDONLY`) on
+            // the initial `MS_BIND`, inheriting the source mount's flags verbatim;
+            // per-mount flags are updated separately via `MS_REMOUNT | MS_BIND`.
+            let bind_flags = current_src.mount.flags();
             return self
                 .insert_mount_with_optional_fs_state(
                     &mut view,

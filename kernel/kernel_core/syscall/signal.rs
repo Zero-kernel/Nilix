@@ -938,14 +938,31 @@ pub(super) fn sys_rt_sigtimedwait(
         let outcome = {
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
             let mut proc = proc_arc.lock();
-            if let Some(sig) = proc.ptrace_injected_sig.filter(|s| (these & s.bit()) != 0) {
-                proc.ptrace_injected_sig = None;
-                let info = proc
-                    .ptrace_injected_siginfo
-                    .take()
-                    .unwrap_or_else(|| crate::signal::SigInfo::default_for(sig));
-                Ok(Some((sig, info)))
-            } else if let Some((sig, info)) = proc.take_pending_for_sigwait(these) {
+            // Select lowest matching signal across both queued pending signals
+            // and any overflow-retained `ptrace_injected_sig`. Within the same
+            // signal number, consume older queued `rt_sigqueue` instances first
+            // to preserve strict POSIX/Linux real-time FIFO ordering.
+            let mut candidates =
+                (proc.pending_bits() | proc.ptrace_injected_sig.map_or(0, |s| s.bit())) & these;
+            let mut taken: Option<(crate::signal::Signal, crate::signal::SigInfo)> = None;
+            while let Some(sig) = crate::signal::select_lowest_deliverable(candidates) {
+                candidates &= !sig.bit();
+                if (proc.pending_bits() & sig.bit()) != 0 && proc.claim_pending(sig) {
+                    let info = proc.consume_own_pending(sig);
+                    taken = Some((sig, info));
+                    break;
+                }
+                if proc.ptrace_injected_sig == Some(sig) {
+                    proc.ptrace_injected_sig = None;
+                    let info = proc
+                        .ptrace_injected_siginfo
+                        .take()
+                        .unwrap_or_else(|| crate::signal::SigInfo::default_for(sig));
+                    taken = Some((sig, info));
+                    break;
+                }
+            }
+            if let Some((sig, info)) = taken {
                 Ok(Some((sig, info)))
             } else {
                 let actions = proc.sigactions.lock();
@@ -1823,7 +1840,7 @@ pub(super) fn finish_signal_tail_step(
     restart_nr: Option<u64>,
     proc_arc: crate::process::ProcessArc,
     step: SignalTailStep,
-) {
+) -> bool {
     let (
         sig,
         siginfo,
@@ -1837,7 +1854,7 @@ pub(super) fn finish_signal_tail_step(
         delivered_action,
         from_ptrace_inject,
     ) = match step {
-        SignalTailStep::Done | SignalTailStep::ExecHandoff => return,
+        SignalTailStep::Done | SignalTailStep::ExecHandoff => return false,
         SignalTailStep::Exit(exit_code) => {
             drop(proc_arc);
             terminate_self_and_halt(pid, exit_code);
@@ -1849,7 +1866,7 @@ pub(super) fn finish_signal_tail_step(
                 terminate_self_and_halt(pid, code);
             }
             poll_restore_sigmask_tail(pid);
-            return;
+            return false;
         }
         SignalTailStep::Default {
             sig,
@@ -1858,14 +1875,14 @@ pub(super) fn finish_signal_tail_step(
             drop(proc_arc);
             apply_default_at_safepoint(pid, sig, from_ptrace_inject); // may not return
             poll_restore_sigmask_tail(pid);
-            return;
+            return false;
         }
         SignalTailStep::PtraceSignalStop { sig, siginfo } => {
             drop(proc_arc);
             match super::ptrace::deliver_ptrace_signal_stop(pid, sig, siginfo) {
                 super::ptrace::PtraceSignalDecision::Suppress => {
                     poll_restore_sigmask_tail(pid);
-                    return;
+                    return false;
                 }
                 super::ptrace::PtraceSignalDecision::Fatal(exit_code) => {
                     terminate_self_and_halt(pid, exit_code);
@@ -1878,9 +1895,9 @@ pub(super) fn finish_signal_tail_step(
                             let proc = re_arc.lock();
                             maybe_deliver_signal_phase1(pid, &re_arc, proc)
                         };
-                        finish_signal_tail_step(pid, result, restart_nr, re_arc, next_step);
+                        return finish_signal_tail_step(pid, result, restart_nr, re_arc, next_step);
                     }
-                    return;
+                    return false;
                 }
             }
         }
@@ -1959,7 +1976,7 @@ pub(super) fn finish_signal_tail_step(
         Some(s) => s,
         None => {
             restore_poll_blocked_locked(&mut proc_arc.lock());
-            return;
+            return false;
         }
     };
     // N4.4: Linux `rseq_signal_deliver()` — update rseq CPU-ID fields and abort any
@@ -2073,7 +2090,7 @@ pub(super) fn finish_signal_tail_step(
         // the sigframe bytes are on the user stack but control flow is unchanged, so
         // there is no delivery; the pending bit stays set for a later attempt.
         restore_poll_blocked_locked(&mut proc_arc.lock());
-        return;
+        return false;
     }
 
     let retarget = {
@@ -2129,6 +2146,7 @@ pub(super) fn finish_signal_tail_step(
     if let Some(code) = crate::process::take_pending_process_exit(pid) {
         terminate_self_and_halt(pid, code);
     }
+    true
 }
 
 // ────────────────────────────────────────────────────────────────────────────────

@@ -1352,8 +1352,13 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
 
 /// Rewind user RIP by 2 bytes (`syscall`) and restore `orig_rax` when
 /// `PTRACE_INTERRUPT` unwound an interruptible wait under `PTRACE_SYSCALL`
-/// and neither the tracer nor a delivered signal handler altered execution.
-pub(crate) fn maybe_commit_ptrace_interrupt_restart(pid: ProcessId, ret_val: &mut i64) {
+/// and neither the tracer nor a newly installed signal handler frame on this
+/// syscall return altered execution.
+pub(crate) fn maybe_commit_ptrace_interrupt_restart(
+    pid: ProcessId,
+    ret_val: &mut i64,
+    installed_handler_frame: bool,
+) {
     let Some(proc_arc) = get_process(pid) else {
         return;
     };
@@ -1361,7 +1366,7 @@ pub(crate) fn maybe_commit_ptrace_interrupt_restart(pid: ProcessId, ret_val: &mu
     if !core::mem::take(&mut proc.ptrace_interrupt_restart) {
         return;
     }
-    if proc.in_signal_handler
+    if installed_handler_frame
         || proc
             .pending_kill
             .load(core::sync::atomic::Ordering::Acquire)
@@ -2677,34 +2682,19 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 }
                 let t_pid = t.pid;
                 let t_gen = t.generation;
-                set_tracee_single_step(&mut t, is_singlestep)?;
-                t.ptrace_stop_pending = false;
-                t.ptrace_stop_sig = 0;
-                t.ptrace_stop_event_code = 0;
-                t.ptrace_request_stop_sig = 0;
-                // Record any tracer-injected signal strictly on THIS thread
-                // (never process-directed `send_signal_kernel` which could pick
-                // a sibling thread). Preserve original or `PTRACE_SETSIGINFO`-edited
-                // `siginfo_t` when `deliver_sig` matches the edited `si_signo`;
-                // synthesize `SI_USER` otherwise. If the requested signal is
-                // currently blocked by the tracee, requeue it directly into
-                // `pending_signals`/`rt_sigqueue` (Linux `ptrace_signal` requeue)
-                // so `rt_sigpending`/`rt_sigtimedwait` observe it and later
-                // `PTRACE_CONT(0)` stops never drop it.
-                let mut fatal = crate::process::FatalExitPost::None;
+                // Pre-check that the tracee frame exists before staging any
+                // signal substitution so `set_tracee_single_step` cannot fail
+                // after a requeue commits.
+                if t.ptrace_irq_rip_rflags.is_none() && tracee_saved_frame_mut(&t).is_none() {
+                    return Err(SyscallError::EIO);
+                }
+                // Stage any non-SIGKILL signal substitution BEFORE committing the
+                // restart (`set_tracee_single_step`, clearing stop flags, or waking
+                // the tracee). If the private RT queue cannot accept the new blocked
+                // instance or preserve an already-occupied `ptrace_injected_sig`,
+                // fail with `EAGAIN` while leaving the stop and earlier payload intact.
                 if let Some(sig) = deliver_sig {
-                    if sig == Signal::SIGKILL {
-                        // SIGKILL is process-wide (group-fatal).
-                        t.ptrace_injected_sig = None;
-                        t.ptrace_injected_siginfo = None;
-                        t.group_fatal = true;
-                        t.term_sig = Signal::SIGKILL.as_u8();
-                        fatal = crate::process::request_process_exit_locked(
-                            &mut t,
-                            128 + 9,
-                            crate::get_ticks(),
-                        );
-                    } else {
+                    if sig != Signal::SIGKILL {
                         let edited_signo = i32::from_le_bytes([
                             t.ptrace_siginfo[0],
                             t.ptrace_siginfo[1],
@@ -2728,43 +2718,34 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                             (t.blocked & !crate::signal::uncatchable_mask()) & sig.bit() != 0;
                         if new_is_blocked {
                             if !t.requeue_ptrace_blocked_signal(sig, injected_si) {
-                                // `rt_sigqueue` is full: preserve any earlier deferred
-                                // instance if possible and retain this blocked instance
-                                // in `ptrace_injected_sig` until a queue slot opens.
-                                if let Some(prev_sig) = t.ptrace_injected_sig.take() {
-                                    let prev_si =
-                                        t.ptrace_injected_siginfo.take().unwrap_or_else(|| {
-                                            crate::signal::SigInfo::default_for(prev_sig)
-                                        });
-                                    let _ = t.requeue_ptrace_blocked_signal(prev_sig, prev_si);
+                                if let Some(prev_sig) = t.ptrace_injected_sig {
+                                    let prev_si = t.ptrace_injected_siginfo.unwrap_or_else(|| {
+                                        crate::signal::SigInfo::default_for(prev_sig)
+                                    });
+                                    if !t.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
+                                        return Err(SyscallError::EAGAIN);
+                                    }
                                 }
                                 t.ptrace_injected_sig = Some(sig);
                                 t.ptrace_injected_siginfo = Some(injected_si);
                             }
                         } else {
-                            // Preserve any previously deferred approved signal (e.g.
-                            // deferred while `in_signal_handler` was set) before
-                            // installing the newly approved unblocked signal.
-                            if let Some(prev_sig) = t.ptrace_injected_sig.take() {
-                                let prev_si =
-                                    t.ptrace_injected_siginfo.take().unwrap_or_else(|| {
-                                        crate::signal::SigInfo::default_for(prev_sig)
-                                    });
-                                let _ = t.requeue_ptrace_blocked_signal(prev_sig, prev_si);
+                            if let Some(prev_sig) = t.ptrace_injected_sig {
+                                let prev_si = t.ptrace_injected_siginfo.unwrap_or_else(|| {
+                                    crate::signal::SigInfo::default_for(prev_sig)
+                                });
+                                if !t.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
+                                    return Err(SyscallError::EAGAIN);
+                                }
                             }
-                            // Track the tracer-approved unblocked instance separately
-                            // from `pending_signals`/`RtSigQueue` so extra queued RT
-                            // instances are never double-consumed on delivery.
                             t.ptrace_injected_sig = Some(sig);
                             t.ptrace_injected_siginfo = Some(injected_si);
                         }
                     }
                 } else if let Some(prev_sig) = t.ptrace_injected_sig {
                     // Resuming an unrelated stop with `data == 0`: keep any
-                    // previously approved deferred signal (e.g. deferred inside
-                    // another signal handler or retained while `rt_sigqueue` was
-                    // full) intact! If it is currently blocked, opportunistically
-                    // migrate it into `pending_signals`/`rt_sigqueue`.
+                    // previously approved deferred signal intact; if blocked,
+                    // opportunistically migrate it into `pending_signals`/`rt_sigqueue`.
                     if (t.blocked & !crate::signal::uncatchable_mask()) & prev_sig.bit() != 0 {
                         let prev_si = t
                             .ptrace_injected_siginfo
@@ -2774,6 +2755,24 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                             t.ptrace_injected_siginfo = None;
                         }
                     }
+                }
+                set_tracee_single_step(&mut t, is_singlestep)?;
+                t.ptrace_stop_pending = false;
+                t.ptrace_stop_sig = 0;
+                t.ptrace_stop_event_code = 0;
+                t.ptrace_request_stop_sig = 0;
+                let mut fatal = crate::process::FatalExitPost::None;
+                if deliver_sig == Some(Signal::SIGKILL) {
+                    // SIGKILL is process-wide (group-fatal).
+                    t.ptrace_injected_sig = None;
+                    t.ptrace_injected_siginfo = None;
+                    t.group_fatal = true;
+                    t.term_sig = Signal::SIGKILL.as_u8();
+                    fatal = crate::process::request_process_exit_locked(
+                        &mut t,
+                        128 + 9,
+                        crate::get_ticks(),
+                    );
                 }
                 if is_detach {
                     t.tracer_pid = None;
