@@ -848,61 +848,97 @@ fn poke_tracee_word(
                             if (vma_flags & super::memory::MMAP_REGION_FLAG_PROT_EXEC) == 0 {
                                 pte_flags |= PageTableFlags::NO_EXECUTE;
                             }
-                            let mut table_pool: [Option<PhysFrame>; 3] = [None, None, None];
-                            let mut pool_err: Option<SyscallError> = None;
-                            for slot in table_pool.iter_mut() {
-                                let Some(tf) = frame_alloc.allocate_frame() else {
-                                    pool_err = Some(SyscallError::ENOMEM);
-                                    break;
-                                };
-                                if let Some(tv) = mm::try_phys_to_virt(tf.start_address(), 4096) {
-                                    // SAFETY: `tv` covers the freshly allocated 4 KiB table frame.
-                                    // lint-repr-c-copy: allow (zero-fill fresh 4 KiB page-table frame)
-                                    unsafe {
-                                        core::slice::from_raw_parts_mut(
-                                            tv.as_mut_ptr::<u8>(),
-                                            4096,
-                                        )
-                                        .fill(0);
-                                    }
-                                    *slot = Some(tf);
-                                } else {
-                                    frame_alloc.deallocate_frame(tf);
-                                    pool_err = Some(SyscallError::EIO);
-                                    break;
-                                }
-                            }
-                            if let Some(err) = pool_err {
-                                for prev in table_pool.iter_mut().flatten() {
-                                    frame_alloc.deallocate_frame(*prev);
-                                }
-                                frame_alloc.deallocate_frame(new_frame);
-                                break 'step ChunkOutcome::Err(err);
-                            }
-
                             let mut used_tables: [Option<PhysFrame>; 3] = [None, None, None];
-                            let map_res = unsafe {
+                            enum ExistingMapTry {
+                                Mapped,
+                                NeedTables(u8),
+                                Failed,
+                            }
+                            let fast_try = unsafe {
                                 mm::page_table::with_user_root_manager_sync(
                                     root_phys,
                                     user_root_phys,
-                                    |mgr| match mgr
-                                        .map_single_user_page_with_prezeroed_tables_no_flush(
-                                            page,
-                                            new_frame,
-                                            pte_flags,
-                                            &mut table_pool,
-                                            &mut used_tables,
-                                        ) {
-                                        Ok((used_count, pml4_mod)) => (Ok(used_count), pml4_mod),
-                                        Err(_) => (Err(SyscallError::EIO), false),
+                                    |mgr| match mgr.map_single_user_page_existing_pt_no_flush(
+                                        page, new_frame, pte_flags,
+                                    ) {
+                                        Ok(pml4_mod) => (ExistingMapTry::Mapped, pml4_mod),
+                                        Err(
+                                            mm::page_table::SingleMapExistingError::NeedTables(
+                                                missing,
+                                            ),
+                                        ) => (ExistingMapTry::NeedTables(missing), false),
+                                        Err(_) => (ExistingMapTry::Failed, false),
                                     },
                                 )
                             };
-                            for slot in table_pool.iter_mut() {
-                                if let Some(unused) = slot.take() {
-                                    frame_alloc.deallocate_frame(unused);
+                            let map_res = match fast_try {
+                                Some(ExistingMapTry::Mapped) => Some(Ok(0usize)),
+                                Some(ExistingMapTry::Failed) => Some(Err(SyscallError::EIO)),
+                                None => None,
+                                Some(ExistingMapTry::NeedTables(missing)) => {
+                                    let needed = (missing as usize).clamp(1, 3);
+                                    let mut table_pool: [Option<PhysFrame>; 3] = [None, None, None];
+                                    let mut pool_err: Option<SyscallError> = None;
+                                    for slot in table_pool.iter_mut().take(needed) {
+                                        let Some(tf) = frame_alloc.allocate_frame() else {
+                                            pool_err = Some(SyscallError::ENOMEM);
+                                            break;
+                                        };
+                                        if let Some(tv) =
+                                            mm::try_phys_to_virt(tf.start_address(), 4096)
+                                        {
+                                            // SAFETY: `tv` covers the freshly allocated 4 KiB table frame.
+                                            // lint-repr-c-copy: allow (zero-fill fresh 4 KiB page-table frame)
+                                            unsafe {
+                                                core::slice::from_raw_parts_mut(
+                                                    tv.as_mut_ptr::<u8>(),
+                                                    4096,
+                                                )
+                                                .fill(0);
+                                            }
+                                            *slot = Some(tf);
+                                        } else {
+                                            frame_alloc.deallocate_frame(tf);
+                                            pool_err = Some(SyscallError::EIO);
+                                            break;
+                                        }
+                                    }
+                                    if let Some(err) = pool_err {
+                                        for prev in table_pool.iter_mut().flatten() {
+                                            frame_alloc.deallocate_frame(*prev);
+                                        }
+                                        frame_alloc.deallocate_frame(new_frame);
+                                        break 'step ChunkOutcome::Err(err);
+                                    }
+                                    let res = unsafe {
+                                        mm::page_table::with_user_root_manager_sync(
+                                            root_phys,
+                                            user_root_phys,
+                                            |mgr| {
+                                                match mgr
+                                                .map_single_user_page_with_prezeroed_tables_no_flush(
+                                                    page,
+                                                    new_frame,
+                                                    pte_flags,
+                                                    &mut table_pool,
+                                                    &mut used_tables,
+                                                ) {
+                                                Ok((used_count, pml4_mod)) => {
+                                                    (Ok(used_count), pml4_mod)
+                                                }
+                                                Err(_) => (Err(SyscallError::EIO), false),
+                                            }
+                                            },
+                                        )
+                                    };
+                                    for slot in table_pool.iter_mut() {
+                                        if let Some(unused) = slot.take() {
+                                            frame_alloc.deallocate_frame(unused);
+                                        }
+                                    }
+                                    res
                                 }
-                            }
+                            };
                             match map_res {
                                 Some(Ok(used_count)) => {
                                     mm_guard.lazy_anon_resident_bytes =

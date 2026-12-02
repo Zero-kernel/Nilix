@@ -4411,24 +4411,39 @@ impl Vfs {
         let topology = topology::read();
         let source = self.ensure_namespace_table(source_ns)?;
         let target = self.ensure_namespace_table(target_ns)?;
-        let (root, cwd) = {
+        let is_child_clone = target_ns
+            .parent()
+            .is_some_and(|p| Arc::ptr_eq(&p, source_ns));
+        let (root, cwd, root_in_source, cwd_in_source) = {
             let view = source.view.read();
-            (
-                path::handle_path(&state.root, &view)?,
-                path::handle_path(&state.cwd, &view)?,
-            )
+            let root = path::handle_path(&state.root, &view)?;
+            let cwd = path::handle_path(&state.cwd, &view)?;
+            let root_in_source = view.mounts.contains_key(&root.mount.id);
+            let cwd_in_source = view.mounts.contains_key(&cwd.mount.id);
+            (root, cwd, root_in_source, cwd_in_source)
         };
         let replacement = {
             let view = target.view.read();
-            let transfer = |path: &ResolvedPath| {
-                if !view.mounts.contains_key(&path.mount.id) {
-                    return Err(FsError::CrossDev);
+            let transfer = |path: &ResolvedPath,
+                            in_source: bool,
+                            saved: &Option<Arc<dyn kernel_core::fs_context::FsDirectoryHandle>>|
+             -> Result<
+                Arc<dyn kernel_core::fs_context::FsDirectoryHandle>,
+                FsError,
+            > {
+                if view.mounts.contains_key(&path.mount.id) {
+                    return view.canonical(path)?.directory_handle();
                 }
-                view.canonical(path)?.directory_handle()
+                if is_child_clone && !in_source {
+                    if let Some(existing) = saved {
+                        return Ok(Arc::clone(existing));
+                    }
+                }
+                Err(FsError::CrossDev)
             };
             kernel_core::fs_context::FsContextState {
-                root: Some(transfer(&root)?),
-                cwd: Some(transfer(&cwd)?),
+                root: Some(transfer(&root, root_in_source, &state.root)?),
+                cwd: Some(transfer(&cwd, cwd_in_source, &state.cwd)?),
                 generation: state.generation.checked_add(1).ok_or(FsError::Again)?,
             }
         };
