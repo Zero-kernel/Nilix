@@ -3741,6 +3741,8 @@ pub(super) fn sys_recvmmsg(
         return Err(SyscallError::EINVAL);
     }
 
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let saved_restart_deadline = super::ptrace::take_ptrace_restart_deadline(pid, 299);
     let wait_for_one = (flags & MSG_WAITFORONE) != 0;
     let mut per_msg_flags = flags & !MSG_WAITFORONE;
 
@@ -3760,7 +3762,10 @@ pub(super) fn sys_recvmmsg(
         let timeout_ns = (tv_sec as u64)
             .saturating_mul(1_000_000_000)
             .saturating_add(tv_nsec as u64);
-        Some(crate::time::monotonic_ns().saturating_add(timeout_ns))
+        Some(
+            saved_restart_deadline
+                .unwrap_or_else(|| crate::time::monotonic_ns().saturating_add(timeout_ns)),
+        )
     } else {
         None
     };
@@ -3777,7 +3782,6 @@ pub(super) fn sys_recvmmsg(
         return Err(SyscallError::EFAULT);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let base_addr = msgvec as usize;
     let stride = core::mem::size_of::<MMsgHdr>();
     let mut datagrams: usize = 0;
@@ -3890,6 +3894,11 @@ pub(super) fn sys_recvmmsg(
             RecvMmsgStep::Err(err) => {
                 if datagrams > 0 {
                     break;
+                }
+                if err == SyscallError::EINTR {
+                    if let Some(deadline) = deadline_ns {
+                        super::ptrace::save_ptrace_restart_deadline(pid, 299, deadline);
+                    }
                 }
                 return Err(err);
             }

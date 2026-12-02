@@ -1774,7 +1774,11 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
 ///
 /// Returns `Some(fatal_exit_code)` if a fatal signal arrived while parked so
 /// callers can unwind/drop any `Arc<Process>` references before terminating.
-pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) -> Option<i32> {
+pub(crate) fn maybe_ptrace_syscall_exit_stop(
+    pid: ProcessId,
+    ret_val: &mut i64,
+    restart_nr: &mut Option<u64>,
+) -> Option<i32> {
     if crate::process::active_ptrace_count() == 0 {
         return None;
     }
@@ -1785,21 +1789,34 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
     // was active across this syscall so resuming a syscall-entry stop (or stepping
     // into `syscall`) with `PTRACE_SINGLESTEP` traps at syscall exit before the
     // next user instruction executes, without double-stopping after `PTRACE_EVENT_EXEC`.
-    let (interrupt_syscall_first, mut entered_with_single_step) = {
+    let (interrupt_syscall_first, mut entered_with_single_step, pre_req_rip) = {
         let Some(proc_arc) = get_process(pid) else {
             return None;
         };
-        let proc = proc_arc.lock();
+        let mut proc = proc_arc.lock();
         if proc.tracer_pid.is_none() {
             return None;
         }
+        let (frame_ptr, owner) = current_syscall_frame_binding();
+        if is_valid_frame_binding(frame_ptr, owner, pid) {
+            proc.saved_frame_ptr = frame_ptr;
+            proc.saved_frame_owner = owner;
+        }
+        let pre_rip = tracee_saved_frame_mut(&proc)
+            .map(|fp| {
+                // SAFETY: tracee's own live syscall frame under PCB lock.
+                unsafe { (*fp).rcx }
+            })
+            .unwrap_or(0);
         (
             proc.ptrace_interrupt_restart && proc.ptrace_syscall_stop,
             proc.ptrace_single_step,
+            pre_rip,
         )
     };
 
     if !interrupt_syscall_first {
+        let pre_req_ret = *ret_val;
         match park_pending_ptrace_request_stop(pid, Some(*ret_val)) {
             PendingStopPark::NotCommitted => {}
             PendingStopPark::Committed(Some(code)) => return Some(code),
@@ -1808,10 +1825,26 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
                 // steps the next user instruction rather than re-stopping here.
                 entered_with_single_step = false;
                 if let Some(proc_arc) = get_process(pid) {
-                    let proc = proc_arc.lock();
+                    let mut proc = proc_arc.lock();
                     if let Some(fp) = tracee_saved_frame_mut(&proc) {
-                        // SAFETY: preserve any `rax` edit from the event stop.
-                        *ret_val = unsafe { (*fp).rax as i64 };
+                        // SAFETY: preserve any `rax` edit from the event stop and
+                        // invalidate `SA_RESTART` if the tracer altered RAX or RIP.
+                        let (post_rax, post_rip) = unsafe { ((*fp).rax as i64, (*fp).rcx) };
+                        *ret_val = post_rax;
+                        if post_rax != pre_req_ret
+                            || post_rip != pre_req_rip
+                            || post_rax != SyscallError::EINTR.as_i64()
+                        {
+                            *restart_nr = None;
+                        }
+                        if proc.ptrace_interrupt_restart
+                            && (post_rax != pre_req_ret || post_rip != pre_req_rip)
+                        {
+                            proc.ptrace_interrupt_restart = false;
+                            if proc.ptrace_restart_deadline.take().is_some() {
+                                crate::process::dec_active_ptrace_restart_deadlines();
+                            }
+                        }
                     }
                 }
             }
@@ -1935,6 +1968,12 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
             // SAFETY: reload return value and RIP to detect tracer edits.
             let (post_rax, post_rip) = unsafe { ((*fp).rax as i64, (*fp).rcx) };
             *ret_val = post_rax;
+            if post_rax != pre_ret
+                || post_rip != pre_stop_rip
+                || post_rax != SyscallError::EINTR.as_i64()
+            {
+                *restart_nr = None;
+            }
             if proc.ptrace_interrupt_restart && (post_rax != pre_ret || post_rip != pre_stop_rip) {
                 proc.ptrace_interrupt_restart = false;
                 if proc.ptrace_restart_deadline.take().is_some() {

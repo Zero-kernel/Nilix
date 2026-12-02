@@ -1827,8 +1827,8 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
 #[cold]
 pub(super) fn finish_signal_tail_step(
     pid: ProcessId,
-    result: i64,
-    restart_nr: Option<u64>,
+    result: &mut i64,
+    mut restart_nr: Option<u64>,
     proc_arc: crate::process::ProcessArc,
     step: SignalTailStep,
 ) -> bool {
@@ -1870,7 +1870,39 @@ pub(super) fn finish_signal_tail_step(
         }
         SignalTailStep::PtraceSignalStop { sig, siginfo } => {
             drop(proc_arc);
-            match super::ptrace::deliver_ptrace_signal_stop(pid, sig, siginfo) {
+            // Publish the live syscall return value into the saved frame BEFORE
+            // parking at the signal-delivery stop so `PTRACE_GETREGS` sees it
+            // and any `PTRACE_SETREGS` RAX/RIP edits survive on both suppress
+            // and reinjected-handler delivery.
+            let pre_rax = *result;
+            let pre_rip = with_current_syscall_frame_mut(pid, |frame, _| {
+                frame.rax = pre_rax as u64;
+                frame.rcx
+            });
+            let decision = super::ptrace::deliver_ptrace_signal_stop(pid, sig, siginfo);
+            if let Some((post_rax, post_rip)) =
+                with_current_syscall_frame_mut(pid, |frame, _| (frame.rax as i64, frame.rcx))
+            {
+                *result = post_rax;
+                if post_rax != pre_rax
+                    || pre_rip.is_some_and(|r| post_rip != r)
+                    || post_rax != SyscallError::EINTR.as_i64()
+                {
+                    restart_nr = None;
+                }
+                if post_rax != pre_rax || pre_rip.is_some_and(|r| post_rip != r) {
+                    if let Some(re_arc) = get_process(pid) {
+                        let mut proc = re_arc.lock();
+                        if proc.ptrace_interrupt_restart {
+                            proc.ptrace_interrupt_restart = false;
+                            if proc.ptrace_restart_deadline.take().is_some() {
+                                crate::process::dec_active_ptrace_restart_deadlines();
+                            }
+                        }
+                    }
+                }
+            }
+            match decision {
                 super::ptrace::PtraceSignalDecision::Suppress => {
                     poll_restore_sigmask_tail(pid);
                     return false;
@@ -1934,7 +1966,7 @@ pub(super) fn finish_signal_tail_step(
             });
         let (saved_rax, saved_rip) = match should_restart {
             Some(nr) => (nr, frame.rcx - 2),
-            None => (result as u64, frame.rcx),
+            None => (*result as u64, frame.rcx),
         };
         // The SYSCALL path saved user RIP into RCX and user RFLAGS into R11.
         let ctx = crate::signal_frame::SavedUserContext {

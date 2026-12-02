@@ -1613,7 +1613,7 @@ fn finish_syscall_tail(
 fn finish_syscall_tail_raw(
     mut ret_val: i64,
     mut voluntary_yield: bool,
-    restart_nr: Option<u64>,
+    mut restart_nr: Option<u64>,
     mut entry_proc: Option<ProcessArc>,
     fast_clean_tail: bool,
     entry_event_seq: u64,
@@ -1657,7 +1657,9 @@ fn finish_syscall_tail_raw(
             };
             if is_traced {
                 drop(entry_proc.take());
-                if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val) {
+                if let Some(exit_code) =
+                    ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val, &mut restart_nr)
+                {
                     increment_counter(TraceCounter::SyscallExit, 1);
                     terminate_self_and_halt(pid, exit_code);
                 }
@@ -1710,9 +1712,12 @@ fn finish_syscall_tail_raw(
                         Err(err) => err.as_i64(),
                     };
                     if crate::process::active_ptrace_count() > 0 {
-                        if let Some(exit_code) =
-                            ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val)
-                        {
+                        let mut no_restart = None;
+                        if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(
+                            pid,
+                            &mut ret_val,
+                            &mut no_restart,
+                        ) {
                             increment_counter(TraceCounter::SyscallExit, 1);
                             terminate_self_and_halt(pid, exit_code);
                         }
@@ -1723,12 +1728,19 @@ fn finish_syscall_tail_raw(
                             maybe_deliver_signal_phase1(pid, &handoff_arc, handoff_proc)
                         };
                         installed_handler_frame =
-                            finish_signal_tail_step(pid, ret_val, None, handoff_arc, step);
+                            finish_signal_tail_step(pid, &mut ret_val, None, handoff_arc, step);
                     }
                 }
                 other => {
-                    installed_handler_frame =
-                        finish_signal_tail_step(pid, ret_val, restart_nr, proc_arc, other);
+                    let effective_restart =
+                        restart_nr.filter(|_| ret_val == SyscallError::EINTR.as_i64());
+                    installed_handler_frame = finish_signal_tail_step(
+                        pid,
+                        &mut ret_val,
+                        effective_restart,
+                        proc_arc,
+                        other,
+                    );
                 }
             }
         }
