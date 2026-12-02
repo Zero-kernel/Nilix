@@ -1119,6 +1119,35 @@ pub(crate) fn root_identity(
     }
 }
 
+/// Returns `true` when `handle` is a saved `DirectoryHandle` whose stored
+/// `(mount, inode, epoch)` is redirected by `view.transitions` to `target`
+/// (e.g., an old `/` root or cwd handle redirected to the active namespace
+/// root after `pivot_root`).
+pub(crate) fn handle_is_redirected_to(
+    handle: &Arc<dyn FsDirectoryHandle>,
+    target: &Arc<dyn FsDirectoryHandle>,
+    view: &MountView,
+) -> bool {
+    if view.transitions.is_empty() {
+        return false;
+    }
+    let Some(target_dir) = target.as_any().downcast_ref::<DirectoryHandle>() else {
+        return false;
+    };
+    let Some(dir) = handle.as_any().downcast_ref::<DirectoryHandle>() else {
+        return false;
+    };
+    let original = &dir.path;
+    let start = PathIdentity::of(original);
+    let mut identity = start;
+    for transition in &view.transitions {
+        if transition.epoch > original.epoch && transition.old == identity {
+            identity = transition.new;
+        }
+    }
+    identity != start && identity == PathIdentity::of(&target_dir.path)
+}
+
 pub(crate) fn handle_path(
     handle: &Option<Arc<dyn FsDirectoryHandle>>,
     view: &MountView,

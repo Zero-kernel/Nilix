@@ -25,7 +25,8 @@ pub struct FsContextState {
     pub generation: u64,
 }
 
-static INITIAL_DIRECTORY: spin::Once<Arc<dyn FsDirectoryHandle>> = spin::Once::new();
+static INITIAL_DIRECTORY: spin::RwLock<Option<Arc<dyn FsDirectoryHandle>>> =
+    spin::RwLock::new(None);
 
 pub struct FsCallbacks {
     pub access: fn(&str, i32) -> Result<(), crate::SyscallError>,
@@ -59,16 +60,29 @@ pub fn callbacks() -> Result<&'static FsCallbacks, crate::SyscallError> {
 /// Boot installs the initial directory after the root mount exists. Earlier
 /// kernel PCBs remain explicitly unbound; absence is never implicit authority.
 pub fn install_initial_directory(directory: Arc<dyn FsDirectoryHandle>) {
-    assert!(
-        INITIAL_DIRECTORY.get().is_none(),
-        "initial filesystem root replaced"
-    );
-    INITIAL_DIRECTORY.call_once(|| directory);
+    let mut guard = INITIAL_DIRECTORY.write();
+    assert!(guard.is_none(), "initial filesystem root replaced");
+    *guard = Some(directory);
+}
+
+/// Atomically rebind `INITIAL_DIRECTORY` when `pivot_root` redirects the root
+/// mount namespace's initial `/` handle, returning the replaced handle to drop
+/// outside locks.
+pub fn rebind_initial_directory_if(
+    should_rebind: impl FnOnce(&Arc<dyn FsDirectoryHandle>) -> bool,
+    replacement: Arc<dyn FsDirectoryHandle>,
+) -> Option<Arc<dyn FsDirectoryHandle>> {
+    let mut guard = INITIAL_DIRECTORY.write();
+    if guard.as_ref().is_some_and(should_rebind) {
+        guard.replace(replacement)
+    } else {
+        None
+    }
 }
 
 impl Default for FsContextState {
     fn default() -> Self {
-        let root = INITIAL_DIRECTORY.get().cloned();
+        let root = INITIAL_DIRECTORY.read().clone();
         Self {
             cwd: root.clone(),
             root,
@@ -218,6 +232,39 @@ impl FsContextHandle {
         let prev = core::mem::replace(&mut shared.state, replacement);
         crate::process::bump_fs_ctx_mutation_seq();
         prev
+    }
+
+    /// Rebind any `root` or `cwd` handle satisfying `should_rebind` to
+    /// `replacement` (used by `pivot_root` so logically-redirected handles do
+    /// not retain references to the old root mount). Displaced handles are
+    /// returned so their final drop never runs under the handle lock.
+    pub fn rebind_redirected_handles(
+        &self,
+        should_rebind: impl Fn(&Arc<dyn FsDirectoryHandle>) -> bool,
+        replacement: &Arc<dyn FsDirectoryHandle>,
+    ) -> (
+        Option<Arc<dyn FsDirectoryHandle>>,
+        Option<Arc<dyn FsDirectoryHandle>>,
+    ) {
+        let mut shared = self.inner.lock();
+        let rebind_root = shared.state.root.as_ref().is_some_and(&should_rebind);
+        let rebind_cwd = shared.state.cwd.as_ref().is_some_and(&should_rebind);
+        if !rebind_root && !rebind_cwd {
+            return (None, None);
+        }
+        let old_root = if rebind_root {
+            shared.state.root.replace(Arc::clone(replacement))
+        } else {
+            None
+        };
+        let old_cwd = if rebind_cwd {
+            shared.state.cwd.replace(Arc::clone(replacement))
+        } else {
+            None
+        };
+        shared.state.generation = shared.state.generation.wrapping_add(1);
+        crate::process::bump_fs_ctx_mutation_seq();
+        (old_root, old_cwd)
     }
 
     /// Drop any retained root/cwd inode references and reset `umask` to the

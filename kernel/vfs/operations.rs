@@ -847,7 +847,13 @@ impl Vfs {
         if (flags & !MS_SUPPORTED_MASK) != 0 {
             return Err(SyscallError::EINVAL);
         }
-        if (flags & MS_UNSUPPORTED_FLAGS) != 0 {
+        // Only reject unsupported attribute flags on operations that apply them
+        // (standard filesystem mounts and `MS_REMOUNT`, including `MS_REMOUNT | MS_BIND`).
+        // Initial `MS_BIND` and `MS_MOVE` inherit existing mount attributes verbatim,
+        // and propagation-only changes validate their own exact flag set below.
+        let applies_attrs =
+            (flags & MS_REMOUNT) != 0 || (flags & (MS_BIND | MS_MOVE | MS_PROPAGATION_MASK)) == 0;
+        if applies_attrs && (flags & MS_UNSUPPORTED_FLAGS) != 0 {
             return Err(SyscallError::EOPNOTSUPP);
         }
         let prop_bits = flags & MS_PROPAGATION_MASK;
@@ -1453,11 +1459,14 @@ impl Vfs {
             {
                 return Err(SyscallError::EINVAL);
             }
-            // Release local `ResolvedPath` Arc<Mount> clones before checking live
-            // user refcount (`Arc::strong_count == 1` under `topology::write()`,
-            // with per-CPU `OPEN_PATH_CACHE` already cleared by `topology::write()`).
+            // Release local `ResolvedPath` and `OperationContext` `Arc<Mount>`
+            // clones before checking live user refcount (`Arc::strong_count == 1`
+            // under `topology::write()`, with per-CPU `OPEN_PATH_CACHE` already
+            // cleared by `topology::write()`).
+            let caller_mount_ns = Arc::clone(context.mount_namespace());
             drop(current);
             drop(target);
+            drop(context);
 
             let to_remove = if (flags & MNT_DETACH) == 0 {
                 if view.mounts.values().any(|m| {
@@ -1483,12 +1492,39 @@ impl Vfs {
             // descriptors opened before MS_MOVE/pivot_root that still share `MountState`);
             // detaching an in-use mount is reserved for `MNT_DETACH`.
             if (flags & MNT_DETACH) == 0 {
+                let mut is_busy = {
+                    let target_mount = view
+                        .mounts
+                        .get(&target_mount_id)
+                        .ok_or(SyscallError::EINVAL)?;
+                    Arc::strong_count(target_mount) > 1
+                        || Arc::strong_count(&target_mount.state) > 1
+                };
+                // If `pivot_root` transitions exist in this namespace, rebind any
+                // redirected process root/cwd handles (e.g. from a concurrent fork)
+                // to the active root so logically-redirected handles never pin `put_old`.
+                if is_busy && !view.transitions.is_empty() {
+                    if let Ok(new_root_handle) =
+                        view.root_path().and_then(|root| root.directory_handle())
+                    {
+                        let _rebound_init = Self::rebind_redirected_fs_handles_locked(
+                            &caller_mount_ns,
+                            &view,
+                            &new_root_handle,
+                        );
+                    }
+                    let target_mount = view
+                        .mounts
+                        .get(&target_mount_id)
+                        .ok_or(SyscallError::EINVAL)?;
+                    is_busy = Arc::strong_count(target_mount) > 1
+                        || Arc::strong_count(&target_mount.state) > 1;
+                }
                 let target_mount = view
                     .mounts
                     .get(&target_mount_id)
                     .ok_or(SyscallError::EINVAL)?;
-                if Arc::strong_count(target_mount) > 1 || Arc::strong_count(&target_mount.state) > 1
-                {
+                if is_busy {
                     target_mount.clear_expire_mark();
                     return Err(SyscallError::EBUSY);
                 }
@@ -4387,6 +4423,49 @@ impl Vfs {
         Ok((new_root, put_old))
     }
 
+    /// Rebind any process `fs.root` / `fs.cwd` (and `INITIAL_DIRECTORY` in the
+    /// root mount namespace) whose stored `DirectoryHandle` is redirected by
+    /// `view.transitions`, matching Linux `chroot_fs_refs`. Preserves open file
+    /// descriptors and unredirected directory handles (e.g., subdirectories on
+    /// `put_old`) so real pins still return `EBUSY` on `umount2`.
+    ///
+    /// Lock order: caller holds `topology::write()` + `table.view` guard; acquires
+    /// `PROCESS_TABLE.read()` -> `Process.lock()` canonically and drops replaced
+    /// handles after releasing each PCB lock.
+    fn rebind_redirected_fs_handles_locked(
+        mount_ns: &Arc<MountNamespace>,
+        view: &MountView,
+        new_root_handle: &Arc<dyn kernel_core::fs_context::FsDirectoryHandle>,
+    ) -> Option<Arc<dyn kernel_core::fs_context::FsDirectoryHandle>> {
+        let old_init = if mount_ns.id() == ROOT_MNT_NAMESPACE.id() {
+            kernel_core::fs_context::rebind_initial_directory_if(
+                |h| path::handle_is_redirected_to(h, new_root_handle, view),
+                Arc::clone(new_root_handle),
+            )
+        } else {
+            None
+        };
+        let table = kernel_core::process::PROCESS_TABLE.read();
+        for slot in table.iter() {
+            let Some(proc_arc) = slot else {
+                continue;
+            };
+            let (old_root, old_cwd) = {
+                let proc = proc_arc.lock();
+                if !Arc::ptr_eq(&proc.mount_ns, mount_ns) {
+                    continue;
+                }
+                proc.fs.rebind_redirected_handles(
+                    |h| path::handle_is_redirected_to(h, new_root_handle, view),
+                    new_root_handle,
+                )
+            };
+            drop(old_root);
+            drop(old_cwd);
+        }
+        old_init
+    }
+
     fn pivot_authorized<H>(
         &self,
         new_name: &str,
@@ -4403,7 +4482,7 @@ impl Vfs {
         authorize(&context, &new_root, &put_old)?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let retirement = self.retirement()?;
-        let old_view = {
+        let (old_view, old_init) = {
             let topology = topology::write();
             topology.context(&context).defer(&retirement)?;
             let mut view = table.view.write();
@@ -4413,8 +4492,16 @@ impl Vfs {
                 return Err(FsError::Again);
             }
             let prepared = view.prepare_pivot(&current_new, &current_old, &retirement)?;
-            core::mem::replace(&mut *view, prepared)
+            let new_root_handle = prepared.root_path()?.directory_handle()?;
+            let old_view = core::mem::replace(&mut *view, prepared);
+            let old_init = Self::rebind_redirected_fs_handles_locked(
+                context.mount_namespace(),
+                &view,
+                &new_root_handle,
+            );
+            (old_view, old_init)
         };
+        drop(old_init);
         drop(old_view);
         Ok(())
     }
@@ -6961,6 +7048,34 @@ mod tests {
         vfs.umount2_syscall_with_context("/m1/build cache\\dir", 0, true, opt_ctx())
             .expect("umount space/backslash mountpoint");
 
+        // Initial `MS_BIND | MS_RELATIME` inherits source attributes and ignores
+        // MS_RELATIME, while `MS_REMOUNT | MS_BIND | MS_RELATIME` still fails with EOPNOTSUPP.
+        const MS_RELATIME: u64 = 1 << 21;
+        vfs.mount_syscall_with_context(
+            Some("/m1"),
+            "/m2",
+            None,
+            MS_BIND | MS_RELATIME,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("initial MS_BIND | MS_RELATIME succeeds");
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                None,
+                "/m2",
+                None,
+                MS_REMOUNT | MS_BIND | MS_RELATIME,
+                None,
+                true,
+                opt_ctx(),
+            ),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx())
+            .expect("umount bind mount");
+
         // 3. Open writable FD pins mount against RW->RO remount (EBUSY) and ordinary umount (EBUSY).
         let (rw_fd, _) = vfs
             .open_at_authorized_with_stat(
@@ -7390,5 +7505,121 @@ mod tests {
         vfs.remove_namespace_id(child_ns2.id());
         vfs.umount2_syscall_with_context("/m1", 0, true, opt_ctx())
             .expect("clean unmount /m1");
+
+        // After `pivot_root("/new", "/new/old")`, redirected process root/cwd handles
+        // MUST NOT keep `/old` busy on ordinary `umount2("/old", 0)`, while genuine
+        // open descriptors on the old root MUST continue to pin it (`EBUSY`).
+        let pvfs = pivot_fixture();
+        let pv_ns = MountNamespace::new_child(ROOT_MNT_NAMESPACE.clone()).unwrap();
+        pvfs.materialize_namespace(&pv_ns).unwrap();
+        let pv_ctx = || pvfs.trusted_context(&pv_ns).unwrap();
+        pvfs.create_using("/old_pin", FileMode::regular(0o644), pv_ctx())
+            .unwrap();
+        let (old_fd, _) = pvfs
+            .open_at_authorized_with_stat(
+                None,
+                "/old_pin",
+                OpenFlags::from_bits(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                pv_ctx(),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        let pv_proc = kernel_core::process::Process::try_new_pcb(
+            901,
+            0,
+            kernel_core::process::ProcessNameSnapshot::from_parts("pivot-umount", ""),
+            10,
+        )
+        .unwrap();
+        {
+            let mut p = pv_proc.lock();
+            p.mount_ns = pv_ns.clone();
+            let _ = p.fs.replace(pv_ctx().fs);
+        }
+        // Also attach a second process whose `cwd` is on a subdirectory of the
+        // old root (`old_sub`): `pivot_root` redirects its `root` (`/` -> new
+        // root) but MUST NOT redirect its unredirected subdirectory `cwd`, so
+        // `old_sub` continues to pin `/old` (`EBUSY`) until it leaves.
+        pvfs.create_using("/old_sub", FileMode::directory(0o755), pv_ctx())
+            .unwrap();
+        let old_sub_handle = pvfs
+            .lookup_using(
+                "/old_sub",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &pv_ctx(),
+            )
+            .unwrap()
+            .directory_handle()
+            .unwrap();
+        let pv_sub_proc = kernel_core::process::Process::try_new_pcb(
+            902,
+            0,
+            kernel_core::process::ProcessNameSnapshot::from_parts("pivot-subcwd", ""),
+            10,
+        )
+        .unwrap();
+        {
+            let mut p = pv_sub_proc.lock();
+            p.mount_ns = pv_ns.clone();
+            let mut st = pv_ctx().fs;
+            st.cwd = Some(old_sub_handle);
+            let _ = p.fs.replace(st);
+        }
+        let (pv_slot, pv_sub_slot) = {
+            let mut table = kernel_core::process::PROCESS_TABLE.write();
+            if table.is_empty() {
+                table.try_push(None).unwrap();
+            }
+            let slot1 = table.len();
+            table.try_push(Some(Arc::clone(&pv_proc))).unwrap();
+            let slot2 = table.len();
+            table.try_push(Some(Arc::clone(&pv_sub_proc))).unwrap();
+            (slot1, slot2)
+        };
+        struct PvSlotGuard(usize, usize);
+        impl Drop for PvSlotGuard {
+            fn drop(&mut self) {
+                let mut table = kernel_core::process::PROCESS_TABLE.write();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+                if let Some(s) = table.get_mut(self.1) {
+                    *s = None;
+                }
+            }
+        }
+        let _pv_guard = PvSlotGuard(pv_slot, pv_sub_slot);
+        pvfs.pivot_authorized("/new", "/new/old", pv_ctx(), |_, _, _| Ok(()))
+            .expect("pivot_root into /new");
+        // Genuine open FD and unredirected subdirectory cwd on old filesystem
+        // MUST still pin `/old` with EBUSY.
+        assert_eq!(
+            pvfs.umount2_syscall_with_context("/old", 0, true, Some(pv_ctx())),
+            Err(SyscallError::EBUSY)
+        );
+        drop(old_fd);
+        // Unredirected subdirectory `cwd` on `pv_sub_proc` still pins `/old`.
+        assert_eq!(
+            pvfs.umount2_syscall_with_context("/old", 0, true, Some(pv_ctx())),
+            Err(SyscallError::EBUSY)
+        );
+        // Once `pv_sub_proc` moves its `cwd` to the new root, only redirected
+        // root/cwd handles remain (already rebound to new root) so ordinary
+        // `umount2("/old", 0)` succeeds cleanly.
+        {
+            let p = pv_sub_proc.lock();
+            let _ = p.fs.replace(pv_ctx().fs);
+        }
+        pvfs.umount2_syscall_with_context("/old", 0, true, Some(pv_ctx()))
+            .expect("ordinary umount2(/old, 0) succeeds after pivot_root rebind");
+        drop(_pv_guard);
+        drop(pv_sub_proc);
+        drop(pv_proc);
+        pvfs.remove_namespace_id(pv_ns.id());
     }
 }
