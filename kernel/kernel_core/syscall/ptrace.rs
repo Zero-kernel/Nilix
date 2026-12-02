@@ -2295,8 +2295,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         // Re-verify parent liveness and capabilities before commit (TOCTOU guard),
         // reserve `ptrace_attached_count` while holding the parent's PCB lock so
         // any concurrent parent exit observes `had_ptrace_attachments = true`,
-        // and store the exact privilege granted by this final check.
-        let privileged_attach_final = {
+        // and capture the live parent authorization snapshot to re-validate
+        // against the tracee's live credentials and mm dumpability at commit.
+        let (parent_user_ns_final, p_cap_eff_final, p_ruid_final, p_rgid_final, p_cap_perm_final) = {
             let mut parent = parent_arc.lock();
             if parent.generation != parent_gen
                 || parent.teardown_done.load(Ordering::Acquire)
@@ -2309,24 +2310,26 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             }
             let pcreds_arc = parent.shared_credentials();
             let pcreds = pcreds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-            let same_user_ns = Arc::ptr_eq(&parent.user_ns, &self_user_ns)
-                && Arc::ptr_eq(&parent.user_ns, &self_mm_user_ns);
-            let ns_ok = (Arc::ptr_eq(&parent.user_ns, &self_user_ns)
+            let parent_user_ns = Arc::clone(&parent.user_ns);
+            let same_user_ns = Arc::ptr_eq(&parent_user_ns, &self_user_ns)
+                && Arc::ptr_eq(&parent_user_ns, &self_mm_user_ns);
+            let ns_ok = (Arc::ptr_eq(&parent_user_ns, &self_user_ns)
                 || crate::signal::user_namespace_is_strict_ancestor(
-                    &parent.user_ns,
+                    &parent_user_ns,
                     &self_user_ns,
                 ))
-                && (Arc::ptr_eq(&parent.user_ns, &self_mm_user_ns)
+                && (Arc::ptr_eq(&parent_user_ns, &self_mm_user_ns)
                     || crate::signal::user_namespace_is_strict_ancestor(
-                        &parent.user_ns,
+                        &parent_user_ns,
                         &self_mm_user_ns,
                     ));
-            let ns_has_cap = ns_ok && ((pcreds.cap_effective & CAP_SYS_PTRACE_BIT) != 0);
-            let p_ruid = parent.user_ns.map_uid_from_ns(pcreds.uid);
-            let p_rgid = parent.user_ns.map_gid_from_ns(pcreds.gid);
+            let p_cap_eff = pcreds.cap_effective;
+            let ns_has_cap = ns_ok && ((p_cap_eff & CAP_SYS_PTRACE_BIT) != 0);
+            let p_ruid = parent_user_ns.map_uid_from_ns(pcreds.uid);
+            let p_rgid = parent_user_ns.map_gid_from_ns(pcreds.gid);
             let p_cap_perm = pcreds.cap_permitted;
             drop(pcreds);
-            let (dac_ok2, priv2) = ptrace_dac_permits(
+            let (dac_ok2, _priv2) = ptrace_dac_permits(
                 ns_has_cap,
                 ns_ok,
                 same_user_ns,
@@ -2350,7 +2353,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             // concurrent sibling TRACEME callers cannot race on capacity.
             crate::process::reserve_ptrace_report_slot_locked(&mut parent)?;
             parent.ptrace_attached_count = parent.ptrace_attached_count.saturating_add(1);
-            priv2
+            (parent_user_ns, p_cap_eff, p_ruid, p_rgid, p_cap_perm)
         };
 
         let parent_still_matches = if self_tgid != caller_pid {
@@ -2358,39 +2361,94 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         } else {
             true
         };
-        let attach_ok = if !parent_still_matches {
-            false
+        let attach_res: Result<(), SyscallError> = if !parent_still_matches {
+            Err(SyscallError::EPERM)
         } else {
             let mut p = caller_arc.lock();
             let own_parent_ok = self_tgid != caller_pid || p.ppid == ppid;
             if p.tracer_pid.is_some() || !own_parent_ok {
-                false
+                Err(SyscallError::EPERM)
             } else {
-                p.tracer_pid = Some(ppid);
-                p.tracer_generation = parent_gen;
-                p.ptrace_privileged_attach = privileged_attach_final;
-                p.ptrace_seized = false;
-                p.ptrace_options = 0;
-                p.ptrace_syscall_stop = false;
-                p.ptrace_single_step = false;
-                p.ptrace_disarm_tf = false;
-                p.ptrace_request_stop_sig = 0;
-                p.ptrace_stop_event_code = 0;
-                p.ptrace_stopped = false;
-                p.ptrace_stop_pending = false;
-                p.ptrace_stop_sig = 0;
-                // Preserve any in-flight `ptrace_irq_rip_rflags` or detach-injected
-                // signal payload until the tracee finishes consuming them.
-                inc_active_ptrace_count();
-                true
+                // Re-read live tracee credentials and mm dumpability under the
+                // tracee commit lock (`Process -> MmState` canonical order) so a
+                // concurrent sibling credential/dumpability change after the LSM
+                // hook cannot bypass DAC authorization.
+                let live_creds_arc = p.shared_credentials();
+                let live_check = match live_creds_arc.try_read() {
+                    None => Err(SyscallError::EAGAIN),
+                    Some(screds) => {
+                        let live_user_ns = &p.user_ns;
+                        let (live_dumpable, live_mm_user_ns) = {
+                            let mm = p.mm.lock();
+                            (mm.dumpable, Arc::clone(&mm.user_ns))
+                        };
+                        let live_same_ns = Arc::ptr_eq(&parent_user_ns_final, live_user_ns)
+                            && Arc::ptr_eq(&parent_user_ns_final, &live_mm_user_ns);
+                        let live_ns_ok = (Arc::ptr_eq(&parent_user_ns_final, live_user_ns)
+                            || crate::signal::user_namespace_is_strict_ancestor(
+                                &parent_user_ns_final,
+                                live_user_ns,
+                            ))
+                            && (Arc::ptr_eq(&parent_user_ns_final, &live_mm_user_ns)
+                                || crate::signal::user_namespace_is_strict_ancestor(
+                                    &parent_user_ns_final,
+                                    &live_mm_user_ns,
+                                ));
+                        let live_ns_has_cap =
+                            live_ns_ok && ((p_cap_eff_final & CAP_SYS_PTRACE_BIT) != 0);
+                        let (dac_live, priv_live) = ptrace_dac_permits(
+                            live_ns_has_cap,
+                            live_ns_ok,
+                            live_same_ns,
+                            live_dumpable,
+                            p_ruid_final,
+                            p_rgid_final,
+                            p_cap_perm_final,
+                            live_user_ns.map_uid_from_ns(screds.uid),
+                            live_user_ns.map_uid_from_ns(screds.euid),
+                            live_user_ns.map_uid_from_ns(screds.suid),
+                            live_user_ns.map_gid_from_ns(screds.gid),
+                            live_user_ns.map_gid_from_ns(screds.egid),
+                            live_user_ns.map_gid_from_ns(screds.sgid),
+                            screds.cap_permitted,
+                        );
+                        if dac_live {
+                            Ok(priv_live)
+                        } else {
+                            Err(SyscallError::EPERM)
+                        }
+                    }
+                };
+                match live_check {
+                    Ok(priv_live) => {
+                        p.tracer_pid = Some(ppid);
+                        p.tracer_generation = parent_gen;
+                        p.ptrace_privileged_attach = priv_live;
+                        p.ptrace_seized = false;
+                        p.ptrace_options = 0;
+                        p.ptrace_syscall_stop = false;
+                        p.ptrace_single_step = false;
+                        p.ptrace_disarm_tf = false;
+                        p.ptrace_request_stop_sig = 0;
+                        p.ptrace_stop_event_code = 0;
+                        p.ptrace_stopped = false;
+                        p.ptrace_stop_pending = false;
+                        p.ptrace_stop_sig = 0;
+                        // Preserve any in-flight `ptrace_irq_rip_rflags` or detach-injected
+                        // signal payload until the tracee finishes consuming them.
+                        inc_active_ptrace_count();
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
         };
-        if !attach_ok {
+        if let Err(err) = attach_res {
             let mut parent = parent_arc.lock();
             if parent.generation == parent_gen && !parent.teardown_done.load(Ordering::Acquire) {
                 parent.ptrace_attached_count = parent.ptrace_attached_count.saturating_sub(1);
             }
-            return Err(SyscallError::EPERM);
+            return Err(err);
         }
 
         // Post-commit liveness re-check under the parent's PCB lock: totally
@@ -2444,7 +2502,6 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         caller_user_ns,
         caller_ruid,
         caller_rgid,
-        caller_euid_raw,
         caller_cap_effective,
         caller_cap_permitted,
     ) = {
@@ -2456,7 +2513,6 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         let user_ns = Arc::clone(&p.user_ns);
         let ruid = user_ns.map_uid_from_ns(creds.uid);
         let rgid = user_ns.map_gid_from_ns(creds.gid);
-        let euid_raw = creds.euid;
         let cap_eff = creds.cap_effective;
         let cap_perm = creds.cap_permitted;
         drop(creds);
@@ -2467,7 +2523,6 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             user_ns,
             ruid,
             rgid,
-            euid_raw,
             cap_eff,
             cap_perm,
         )
@@ -2678,8 +2733,10 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             inc_active_ptrace_count();
             if !is_seize {
                 let sender_ns_pid = translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
-                let si =
-                    make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), sender_ns_pid, caller_euid_raw);
+                let sender_ns_uid = caller_ruid
+                    .and_then(|kuid| t.user_ns.map_uid_to_ns(kuid))
+                    .unwrap_or(65534);
+                let si = make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), sender_ns_pid, sender_ns_uid);
                 t.ptrace_siginfo = si;
                 t.ptrace_siginfo_valid = true;
                 // Always request a per-thread tracee-side ptrace stop so the
@@ -2751,11 +2808,14 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         };
                         let sender_ns_pid =
                             translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
+                        let sender_ns_uid = caller_ruid
+                            .and_then(|kuid| t.user_ns.map_uid_to_ns(kuid))
+                            .unwrap_or(65534);
                         t.ptrace_siginfo = make_ptrace_siginfo_with_code(
                             stop_sig,
                             ((PTRACE_EVENT_STOP as i32) << 8) | (stop_sig as i32),
                             sender_ns_pid,
-                            caller_euid_raw,
+                            sender_ns_uid,
                         );
                         t.ptrace_siginfo_valid = true;
                         t.ptrace_request_stop_sig = stop_sig;
@@ -3059,12 +3119,15 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         } else {
                             let sender_ns_pid =
                                 translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
+                            let sender_ns_uid = caller_ruid
+                                .and_then(|kuid| t.user_ns.map_uid_to_ns(kuid))
+                                .unwrap_or(65534);
                             crate::signal::SigInfo {
                                 signo: sig.as_i32(),
                                 errno: 0,
                                 code: crate::signal::SI_USER,
                                 pid: sender_ns_pid as i32,
-                                uid: caller_euid_raw,
+                                uid: sender_ns_uid,
                                 value: 0,
                                 addr: 0,
                             }
