@@ -964,21 +964,23 @@ pub(super) fn exec_from_bytes(
     // the builder call.
     // =========================================================================
 
-    // N2.4: Resolve any setuid/setgid transition (honoring `no_new_privs` and
+    // N2.4 + Wave 4: Resolve any setuid/setgid transition (honoring `no_new_privs`,
+    // unprivileged ptrace attachment serialized via `exec_in_progress`, and
     // user-namespace ID mapping) and snapshot post-exec credentials for
     // AT_UID/EUID/GID/EGID/SECURE under a scoped lock released before stack build.
     let (stack_creds, pending_exec_creds) = {
         let proc = process.lock();
         let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
-        let no_new_privs = proc.seccomp_state.no_new_privs;
-        let mapped_suid = if no_new_privs {
+        let suppress_setid = proc.seccomp_state.no_new_privs
+            || (proc.tracer_pid.is_some() && !proc.ptrace_privileged_attach);
+        let mapped_suid = if suppress_setid {
             None
         } else {
             exec_setid
                 .setuid
                 .and_then(|host_uid| proc.user_ns.map_uid_to_ns(host_uid))
         };
-        let mapped_sgid = if no_new_privs {
+        let mapped_sgid = if suppress_setid {
             None
         } else {
             exec_setid
@@ -992,7 +994,7 @@ pub(super) fn exec_from_bytes(
             creds.egid,
             mapped_suid,
             mapped_sgid,
-            no_new_privs,
+            suppress_setid,
         );
         let creds_arc = transition.map(|t| (proc.shared_credentials(), t));
         (sc, creds_arc)
@@ -1382,9 +1384,36 @@ pub(super) fn exec_from_bytes(
         // Keep the active task-owned kernel-stack frame. Exec replaces user
         // memory, but SYSRET and return-time signal delivery still consume it.
         proc.in_signal_handler = false;
-        // Wave 4: Clear any stale ptrace stop latch across image replacement.
+        // Wave 4: Clear stale ptrace stop latch across image replacement, and if
+        // this process is traced (`PTRACE_TRACEME` or attached), schedule the
+        // mandatory post-exec stop (`PTRACE_EVENT_EXEC` if `PTRACE_O_TRACEEXEC`,
+        // otherwise legacy `SIGTRAP`) before returning to the new Ring-3 image.
         proc.ptrace_stop_pending = false;
         proc.ptrace_stop_sig = 0;
+        proc.ptrace_single_step = false;
+        if proc.tracer_pid.is_some() {
+            let euid = proc
+                .shared_credentials()
+                .try_read()
+                .map(|c| c.euid)
+                .unwrap_or(0);
+            proc.ptrace_request_stop_sig = crate::signal::Signal::SIGTRAP.as_u8();
+            proc.ptrace_stop_event_code =
+                if (proc.ptrace_options as u64 & super::ptrace::PTRACE_O_TRACEEXEC) != 0 {
+                    proc.ptrace_eventmsg = proc.pid as u64;
+                    super::ptrace::PTRACE_EVENT_EXEC
+                } else {
+                    0
+                };
+            proc.ptrace_siginfo = super::ptrace::make_ptrace_siginfo(
+                crate::signal::Signal::SIGTRAP.as_u8(),
+                proc.pid,
+                euid,
+            );
+        } else {
+            proc.ptrace_request_stop_sig = 0;
+            proc.ptrace_stop_event_code = 0;
+        }
         // M0-6 poll/select: a live ppoll/pselect6 mask stash cannot survive the
         // address-space replacement (the syscall that set it is being replaced).
         proc.poll_restore_blocked = None;

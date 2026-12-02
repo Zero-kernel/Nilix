@@ -2,7 +2,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kernel_core::fs_context::{FsContextState, FsDirectoryHandle};
 use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedVec, HeapCharge, HeapClass};
 use spin::RwLock;
@@ -39,6 +39,17 @@ fn charge_arc<T>() -> Result<HeapCharge, FsError> {
     .map_err(|_| FsError::NoMem)
 }
 
+/// Persistent Linux mount flags stored on each `Mount`.
+pub(crate) const MOUNT_FLAG_RDONLY: u64 = 1;
+pub(crate) const MOUNT_FLAG_NOSUID: u64 = 2;
+pub(crate) const MOUNT_FLAG_NODEV: u64 = 4;
+pub(crate) const MOUNT_FLAG_NOEXEC: u64 = 8;
+pub(crate) const MOUNT_FLAG_NOSYMFOLLOW: u64 = 256;
+
+/// Persistent mount propagation mode stored on each `Mount`.
+pub(crate) const MOUNT_PROP_PRIVATE: u32 = 0;
+pub(crate) const MOUNT_PROP_UNBINDABLE: u32 = 1;
+
 pub(crate) struct Mount {
     pub id: u64,
     pub fs: Arc<dyn FileSystem>,
@@ -49,6 +60,15 @@ pub(crate) struct Mount {
     pub parent_id: u64,
     pub covered_fs_id: u64,
     pub covered_ino: u64,
+    /// Persistent Linux `MS_*` mount flags (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`,
+    /// `MS_NOEXEC`, `MS_NOSYMFOLLOW`, etc.).
+    pub flags: AtomicU64,
+    /// Persistent mount propagation mode (`MOUNT_PROP_PRIVATE` or `MOUNT_PROP_UNBINDABLE`).
+    pub propagation: AtomicU32,
+    /// Two-step `MNT_EXPIRE` probe latch (cleared whenever a non-umount operation uses the mount).
+    pub expire_marked: AtomicBool,
+    /// Number of open writable file descriptions pinned to this mount (gates `MS_REMOUNT | MS_RDONLY`).
+    pub active_writers: AtomicUsize,
     _charge: HeapCharge,
 }
 
@@ -58,10 +78,20 @@ impl Mount {
         covered: Option<&ResolvedPath>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_attrs(fs, covered, 0, MOUNT_PROP_PRIVATE, retirement)
+    }
+
+    pub(crate) fn try_new_with_attrs(
+        fs: Arc<dyn FileSystem>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
         let id = NEXT_MOUNT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| FsError::NoSpace)?;
-        Self::try_represent(id, fs, covered, retirement)
+        Self::try_represent_with_attrs(id, fs, covered, flags, propagation, retirement)
     }
 
     /// Preserve the mounted object's ID while replacing its immutable ancestry.
@@ -70,6 +100,17 @@ impl Mount {
         id: u64,
         fs: Arc<dyn FileSystem>,
         covered: Option<&ResolvedPath>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        Self::try_represent_with_attrs(id, fs, covered, 0, MOUNT_PROP_PRIVATE, retirement)
+    }
+
+    pub(crate) fn try_represent_with_attrs(
+        id: u64,
+        fs: Arc<dyn FileSystem>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
         let (parent_id, covered_fs_id, covered_ino) = match covered {
@@ -88,9 +129,96 @@ impl Mount {
             parent_id,
             covered_fs_id,
             covered_ino,
+            flags: AtomicU64::new(flags),
+            propagation: AtomicU32::new(propagation),
+            expire_marked: AtomicBool::new(false),
+            active_writers: AtomicUsize::new(0),
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
+    }
+
+    #[inline]
+    pub(crate) fn flags(&self) -> u64 {
+        self.flags.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_flags(&self, flags: u64) {
+        self.flags.store(flags, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_readonly(&self) -> bool {
+        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_RDONLY) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_nosuid(&self) -> bool {
+        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOSUID) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_nodev(&self) -> bool {
+        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_NODEV) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_noexec(&self) -> bool {
+        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOEXEC) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_nosymfollow(&self) -> bool {
+        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOSYMFOLLOW) != 0
+    }
+
+    #[inline]
+    pub(crate) fn propagation(&self) -> u32 {
+        self.propagation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_propagation(&self, prop: u32) {
+        self.propagation.store(prop, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_unbindable(&self) -> bool {
+        self.propagation.load(Ordering::Acquire) == MOUNT_PROP_UNBINDABLE
+    }
+
+    #[inline]
+    pub(crate) fn clear_expire_mark(&self) {
+        if self.expire_marked.load(Ordering::Relaxed) {
+            self.expire_marked.store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_mark_or_consume_expire(&self) -> bool {
+        self.expire_marked.swap(true, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(crate) fn inc_active_writers(&self) {
+        let _ = self
+            .active_writers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+    }
+
+    #[inline]
+    pub(crate) fn dec_active_writers(&self) {
+        let _ = self
+            .active_writers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    #[inline]
+    pub(crate) fn active_writers(&self) -> usize {
+        self.active_writers.load(Ordering::Acquire)
     }
 
     pub fn root(self: &Arc<Self>, epoch: u64) -> ResolvedPath {
@@ -222,10 +350,12 @@ impl MountView {
             .map_err(|_| FsError::NoMem)?;
         next.epoch = epoch;
         next.root = Some(new_root.mount.id);
-        let root = Mount::try_represent(
+        let root = Mount::try_represent_with_attrs(
             new_root.mount.id,
             new_root.mount.fs.clone(),
             None,
+            new_root.mount.flags(),
+            new_root.mount.propagation(),
             retirement,
         )?;
         next.mounts
@@ -256,8 +386,14 @@ impl MountView {
                     inode: covered,
                     epoch,
                 };
-                let replacement =
-                    Mount::try_represent(*id, source.fs.clone(), Some(&attachment), retirement)?;
+                let replacement = Mount::try_represent_with_attrs(
+                    *id,
+                    source.fs.clone(),
+                    Some(&attachment),
+                    source.flags(),
+                    source.propagation(),
+                    retirement,
+                )?;
                 next.mounts
                     .try_insert(*id, replacement)
                     .map_err(|_| FsError::NoMem)?;
@@ -1231,6 +1367,9 @@ fn resolve_at_inner(
                     FinalLink::Reject => return Err(FsError::SymlinkLoop),
                     FinalLink::Follow => {}
                 }
+            }
+            if next.mount.is_nosymfollow() {
+                return Err(FsError::SymlinkLoop);
             }
             symlinks += 1;
             if symlinks > 40 {

@@ -823,8 +823,113 @@ define_idt_stub_err!(
 define_idt_stub_err!(page_fault_stub, page_fault_handler);
 define_idt_stub_err!(alignment_check_stub, alignment_check_handler);
 
+/// Saved GPR frame layout pushed by `define_paranoid_idt_stub_no_err_with_gprs!`.
+#[repr(C)]
+struct ParanoidGprFrame {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rbp: u64,
+    rdi: u64,
+    rsi: u64,
+    rdx: u64,
+    rcx: u64,
+    rbx: u64,
+    rax: u64,
+}
+
+macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
+    ($(#[$meta:meta])* $stub:ident, $body:ident) => {
+        $(#[$meta])*
+        #[unsafe(naked)]
+        unsafe extern "C" fn $stub() -> ! {
+            core::arch::naked_asm!(
+                "push rax",
+                "push rbx",
+                "push rcx",
+                "push rdx",
+                "push rsi",
+                "push rdi",
+                "push rbp",
+                "push r8",
+                "push r9",
+                "push r10",
+                "push r11",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "xor r12d, r12d",
+                "xor r14d, r14d",
+                "mov ecx, 0xC0000101",
+                "rdmsr",
+                "test edx, edx",
+                "js 1f",
+                "mov ecx, 0xC0000102",
+                "rdmsr",
+                "test edx, edx",
+                "jns 2f",
+                "swapgs",
+                "lfence",
+                "mov r12d, 1",
+                "1:",
+                "mov rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+                "test rax, rax",
+                "jz 2f",
+                "mov r13, cr3",
+                "mov rdx, rax",
+                "btr rdx, 63",
+                "cmp r13, rdx",
+                "je 2f",
+                "mov cr3, rax",
+                "mov r14d, 1",
+                "2:",
+                "lea rdi, [rsp + {gpr_bytes}]",
+                "mov rsi, rsp",
+                "mov rbp, rsp",
+                "and rsp, -16",
+                "call {body}",
+                "mov rsp, rbp",
+                "test r14d, r14d",
+                "jz 3f",
+                "mov cr3, r13",
+                "3:",
+                "test r12d, r12d",
+                "jz 4f",
+                "swapgs",
+                "lfence",
+                "4:",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop r11",
+                "pop r10",
+                "pop r9",
+                "pop r8",
+                "pop rbp",
+                "pop rdi",
+                "pop rsi",
+                "pop rdx",
+                "pop rcx",
+                "pop rbx",
+                "pop rax",
+                "iretq",
+                gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
+                body = sym $body,
+            );
+        }
+    };
+}
+
 // Paranoid exceptions: NMI, #DB, #MC (no error code) and #DF (with error code)
-define_paranoid_idt_stub_no_err!(debug_stub, debug_handler);
+define_paranoid_idt_stub_no_err_with_gprs!(debug_stub, debug_handler);
 define_paranoid_idt_stub_no_err!(nmi_stub, nmi_handler);
 define_paranoid_idt_stub_no_err!(machine_check_stub, machine_check_handler);
 define_paranoid_idt_stub_err!(double_fault_stub, double_fault_handler);
@@ -1150,7 +1255,10 @@ extern "C" fn divide_error_handler(stack_frame: &mut InterruptStackFrameValue) {
 /// R174-A3 FIX: Clear debug registers before returning to user mode to prevent
 /// KASLR bypass. User processes can set DR0-DR3 to kernel addresses; when #DB
 /// fires, those addresses would leak if not cleared.
-extern "C" fn debug_handler(stack_frame: &mut InterruptStackFrameValue) {
+extern "C" fn debug_handler(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+) {
     clac_if_smap();
     // Re-arm per-CPU DR scrubbing so the next syscall entry or context switch
     // clears DR0..DR3, DR6, DR7 even if `#DB` fired in kernel mode or via TF.
@@ -1182,6 +1290,54 @@ extern "C" fn debug_handler(stack_frame: &mut InterruptStackFrameValue) {
             // NOTE: DR7 (debug control register) is NOT cleared - it controls whether
             // breakpoints are enabled. Clearing it would disable debugging entirely.
             // The vulnerability is ADDRESS leakage (DR0-DR3), not control state.
+        }
+
+        // Wave 4: Turn a Ring-3 PTRACE_SINGLESTEP `#DB` trap into a waitable
+        // ptrace SIGTRAP stop before the tracee executes another instruction.
+        if kernel_core::process::active_ptrace_count() > 0 {
+            let mut frame = kernel_core::SyscallFrame {
+                rax: gprs.rax,
+                rcx: stack_frame.instruction_pointer.as_u64(),
+                rdx: gprs.rdx,
+                rbx: gprs.rbx,
+                rsp: stack_frame.stack_pointer.as_u64(),
+                rbp: gprs.rbp,
+                rsi: gprs.rsi,
+                rdi: gprs.rdi,
+                r8: gprs.r8,
+                r9: gprs.r9,
+                r10: gprs.r10,
+                r11: stack_frame.cpu_flags.bits(),
+                r12: gprs.r12,
+                r13: gprs.r13,
+                r14: gprs.r14,
+                r15: gprs.r15,
+            };
+            if kernel_core::syscall::handle_ptrace_debug_trap(&mut frame) {
+                gprs.rax = frame.rax;
+                gprs.rdx = frame.rdx;
+                gprs.rbx = frame.rbx;
+                gprs.rbp = frame.rbp;
+                gprs.rsi = frame.rsi;
+                gprs.rdi = frame.rdi;
+                gprs.r8 = frame.r8;
+                gprs.r9 = frame.r9;
+                gprs.r10 = frame.r10;
+                gprs.r12 = frame.r12;
+                gprs.r13 = frame.r13;
+                gprs.r14 = frame.r14;
+                gprs.r15 = frame.r15;
+                // Sanitize return RIP/RSP/RFLAGS before returning to Ring 3.
+                if frame.rcx < 0x0000_8000_0000_0000 {
+                    stack_frame.instruction_pointer = x86_64::VirtAddr::new(frame.rcx);
+                }
+                if frame.rsp < 0x0000_8000_0000_0000 {
+                    stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
+                }
+                stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                    (frame.r11 & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                );
+            }
         }
     }
 

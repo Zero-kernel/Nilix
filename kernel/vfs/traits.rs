@@ -571,6 +571,8 @@ struct SharedFileOffsetInner {
     fifo_end: ManuallyDrop<Option<crate::ramfs::FifoEnd>>,
     /// True only between `PreparedFileHandle::finalize` and `finish_open()`.
     has_pending_context: core::sync::atomic::AtomicBool,
+    /// True when this open file description incremented `Mount::active_writers`.
+    writable_mount_guard: core::sync::atomic::AtomicBool,
     pending_context:
         ManuallyDrop<spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>>,
     /// Initialized before publication and moved out only by the last weak
@@ -829,6 +831,7 @@ impl SharedFileOffset {
                 core::ptr::write(&mut inner.owner, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.fifo_end, ManuallyDrop::new(None));
                 inner.has_pending_context.store(false, Ordering::Relaxed);
+                inner.writable_mount_guard.store(false, Ordering::Relaxed);
                 core::ptr::write(
                     &mut inner.pending_context,
                     ManuallyDrop::new(spin::Mutex::new(None)),
@@ -851,6 +854,7 @@ impl SharedFileOffset {
             owner: ManuallyDrop::new(None),
             fifo_end: ManuallyDrop::new(None),
             has_pending_context: core::sync::atomic::AtomicBool::new(false),
+            writable_mount_guard: core::sync::atomic::AtomicBool::new(false),
             pending_context: ManuallyDrop::new(spin::Mutex::new(None)),
             charge: MaybeUninit::uninit(),
         })
@@ -879,11 +883,18 @@ impl SharedFileOffset {
         owner: FileLifetime,
         fifo_end: Option<crate::ramfs::FifoEnd>,
         context: Option<alloc::boxed::Box<crate::context::OperationContext>>,
+        track_writable_mount: bool,
     ) {
         // SAFETY: `self` is uniquely owned before publication (`strong == 1`).
         unsafe {
             let inner = self.ptr.as_mut();
             debug_assert_eq!(inner.strong.load(Ordering::Relaxed), 1);
+            if track_writable_mount {
+                if let FileLifetime::Mount(ref mount) = owner {
+                    mount.inc_active_writers();
+                    inner.writable_mount_guard.store(true, Ordering::Release);
+                }
+            }
             *inner.owner = Some(owner);
             *inner.fifo_end = fifo_end;
             let has_ctx = context.is_some();
@@ -1027,6 +1038,11 @@ impl Drop for SharedFileOffset {
         // payload field directly from the raw pointer, matching `Arc::drop_slow`.
         unsafe {
             let raw = self.ptr.as_ptr();
+            if (*raw).writable_mount_guard.swap(false, Ordering::AcqRel) {
+                if let Some(FileLifetime::Mount(ref mount)) = *(*raw).owner {
+                    mount.dec_active_writers();
+                }
+            }
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).pending_context));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).fifo_end));
             ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).owner));
@@ -1233,7 +1249,9 @@ impl PreparedFileHandle {
             && fifo_end.is_none()
             && owner.filesystem().is_volatile_noop_fsync()
             && inode.is_fsync_eligible();
-        self.offset.init_description(owner, fifo_end, self.context);
+        let track_writable_mount = flags.is_writable() && !flags.is_path();
+        self.offset
+            .init_description(owner, fifo_end, self.context, track_writable_mount);
         self.descriptor.finalize(FileHandle {
             inode,
             offset: self.offset,
@@ -1455,6 +1473,9 @@ impl FileHandle {
         if !flags.is_writable() {
             return Err(FsError::BadFd);
         }
+        if self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+            return Err(FsError::ReadOnly);
+        }
         if let Some(fifo) = self.offset.fifo_end() {
             return fifo.write(data, flags.is_nonblock());
         }
@@ -1490,6 +1511,9 @@ impl FileHandle {
         let flags = self.flags();
         if !flags.is_writable() {
             return Err(FsError::BadFd);
+        }
+        if self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+            return Err(FsError::ReadOnly);
         }
         if !self.seekable {
             return Err(FsError::Seek);
@@ -1656,6 +1680,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_writable() {
             return Err(SyscallError::EBADF);
         }
+        if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+            if m.is_readonly() {
+                return Err(SyscallError::EROFS);
+            }
+        }
         let sync = cur_flags.is_sync();
         // R178-21 / RF178-17: match `FileHandle::write` — use inode-level
         // atomic `append_write*` for O_APPEND and `write_buffered_at` for
@@ -1729,6 +1758,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
         if !cur_flags.is_writable() {
             return Err(SyscallError::EBADF);
+        }
+        if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+            if m.is_readonly() {
+                return Err(SyscallError::EROFS);
+            }
         }
         if !self.seekable {
             return Err(SyscallError::ESPIPE);

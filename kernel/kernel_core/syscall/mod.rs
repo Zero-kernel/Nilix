@@ -181,6 +181,7 @@ pub use memory::{
 };
 pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
+pub use ptrace::handle_ptrace_debug_trap;
 pub(crate) use signal::reset_sigactions_for_exec;
 pub use signal::{
     default_fxsave_area, run_exec_signal_safepoint_self_test, run_irq_signal_delivery_self_test,
@@ -654,6 +655,14 @@ pub fn syscall_dispatcher(
     // strong count never stays pinned on the abandoned syscall stack.
     if seccomp::syscall_table::drops_entry_proc(syscall_num) {
         entry_proc = None;
+    }
+
+    // Wave 4: Ptrace syscall-entry stop (and pending ATTACH/INTERRUPT tracee-side
+    // safe-point stop) when at least one process is actively traced.
+    if crate::process::active_ptrace_count() > 0 {
+        if let Some(pid) = entry_pid {
+            ptrace::maybe_ptrace_syscall_entry_stop(pid, syscall_num);
+        }
     }
 
     use seccomp::syscall_table::DispatchedSyscall as Sc;
@@ -1562,6 +1571,11 @@ fn finish_syscall_tail(
                 }
                 other => finish_signal_tail_step(pid, ret_val, restart_nr, proc_arc, other),
             }
+        }
+        // Wave 4: Tracee-side safe-point ptrace stops (post-exec SIGTRAP /
+        // PTRACE_EVENT_EXEC, pending ATTACH/INTERRUPT, and PTRACE_SYSCALL exit).
+        if crate::process::active_ptrace_count() > 0 {
+            ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val);
         }
     } else {
         drop(entry_proc);

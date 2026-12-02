@@ -1621,6 +1621,9 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
             if !file.flags().is_writable() {
                 return Err(SyscallError::EINVAL);
             }
+            if file.pinned_mount().is_some_and(|m| m.is_readonly()) {
+                return Err(SyscallError::EROFS);
+            }
             Ok(file.clone())
         })
         .ok_or(SyscallError::ESRCH)??;
@@ -1719,6 +1722,9 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
                 .ok_or(SyscallError::ENODEV)?;
             if file.flags().is_path() || !file.flags().is_writable() {
                 return Err(SyscallError::EBADF);
+            }
+            if file.pinned_mount().is_some_and(|m| m.is_readonly()) {
+                return Err(SyscallError::EROFS);
             }
             Ok(file.clone())
         })

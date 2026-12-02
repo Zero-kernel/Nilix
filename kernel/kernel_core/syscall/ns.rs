@@ -717,7 +717,7 @@ pub(super) fn sys_mount(
     }
 
     let mut fstype_buf = [0u8; 64];
-    let mut data_buf = [0u8; 256];
+    let mut data_buf = [0u8; 512];
 
     let fstype = if fstype_ptr.is_null() {
         None
@@ -727,31 +727,11 @@ pub(super) fn sys_mount(
     let data = if data_ptr.is_null() {
         None
     } else {
-        // Validate non-null mount data pointer readability even if options are unused.
+        // Copy mount options faithfully; never silently discard options exceeding
+        // the buffer limit (return EINVAL so unsupported/oversized options fail closed).
         match copy_optional_user_cstr(data_ptr, &mut data_buf) {
             Ok(opt) => opt,
-            Err(SyscallError::ENAMETOOLONG) => {
-                // Allow long mount option strings up to 4096 bytes (Linux page limit)
-                // by validating the remaining bytes for NUL termination.
-                let base = data_ptr as usize;
-                let mut i = data_buf.len();
-                let mut terminated = false;
-                while i < 4096 {
-                    let mut b = [0u8; 1];
-                    let cur = base.checked_add(i).ok_or(SyscallError::EFAULT)?;
-                    crate::usercopy::copy_from_user_safe(&mut b, cur as *const u8)
-                        .map_err(|_| SyscallError::EFAULT)?;
-                    if b[0] == 0 {
-                        terminated = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !terminated {
-                    return Err(SyscallError::EINVAL);
-                }
-                None
-            }
+            Err(SyscallError::ENAMETOOLONG) => return Err(SyscallError::EINVAL),
             Err(e) => return Err(e),
         }
     };

@@ -2563,13 +2563,18 @@ impl RamFs {
     /// Create a new RAM filesystem with fully fallible, aggregate-admitted Arc
     /// publication. Boot callers may explicitly fail closed with `expect`.
     pub fn try_new() -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_root_attrs(0o755, 0, 0)
+    }
+
+    /// Create a fresh RamFs / tmpfs instance with explicit root directory
+    /// permission mode and ownership (applied before the mount is published).
+    pub fn try_new_with_root_attrs(mode: u32, uid: u32, gid: u32) -> Result<Arc<Self>, FsError> {
         let fs_arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, fs_arc_bytes))?;
         // R112-2: overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
         let retirement = Retirement::try_new(HeapClass::RamFs)?;
-        // Root directory is owned by root (uid=0, gid=0)
-        let root = RamFsInode::new_dir(fs_id, 1, 0o755, 0, 0, &retirement)?;
+        let root = RamFsInode::new_dir(fs_id, 1, (mode & 0o7777) as u16, uid, gid, &retirement)?;
         let charge = heap_no_space(reservation.commit())?;
 
         Arc::try_new(Self {

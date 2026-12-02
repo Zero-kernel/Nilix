@@ -45,8 +45,15 @@ pub const PTRACE_SEIZE: i64 = 0x4206;
 pub const PTRACE_INTERRUPT: i64 = 0x4207;
 pub const PTRACE_LISTEN: i64 = 0x4208;
 
-/// Valid Linux `PTRACE_O_*` option mask.
-pub const PTRACE_O_MASK: u64 = 0x0030_00ff;
+/// Supported Linux `PTRACE_O_*` option bits (only events actually delivered).
+pub const PTRACE_O_TRACESYSGOOD: u64 = 0x0000_0001;
+pub const PTRACE_O_TRACEEXEC: u64 = 0x0000_0010;
+pub const PTRACE_O_EXITKILL: u64 = 0x0010_0000;
+/// `PTRACE_EVENT_EXEC` wait status event code (`(PTRACE_EVENT_EXEC << 16) | (SIGTRAP << 8) | 0x7f`).
+pub const PTRACE_EVENT_EXEC: u8 = 4;
+
+/// Valid Linux `PTRACE_O_*` option mask limited strictly to wired event producers.
+pub const PTRACE_O_MASK: u64 = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
 
 /// Ring-3 segment selectors (matching `arch/gdt.rs`).
 const USER_CS: u64 = 0x23;
@@ -114,68 +121,57 @@ fn tracee_saved_frame_mut(proc: &Process) -> Option<*mut SyscallFrame> {
 }
 
 /// Snapshot tracee registers in Linux x86-64 `user_regs_struct` order.
-fn read_tracee_regs(proc: &Process) -> UserRegs {
+///
+/// Security: ONLY reads from a verified Ring-3 `SyscallFrame` pinned on the
+/// stopped tracee's kernel stack. Never falls back to `proc.context`, which
+/// holds the scheduler's kernel RIP/RSP continuation when blocked in kernel.
+pub(crate) fn read_tracee_regs(proc: &Process) -> Result<UserRegs, SyscallError> {
+    let Some(frame_ptr) = tracee_saved_frame_mut(proc) else {
+        return Err(SyscallError::EIO);
+    };
     let mut r = UserRegs::default();
-    if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
-        // SAFETY: `tracee_saved_frame_mut` validated `saved_frame_owner == proc.pid`,
-        // alignment, and bounds within this stopped tracee's live kernel stack while
-        // holding `proc`'s PCB lock.
-        let f = unsafe { *frame_ptr };
-        r.words[0] = f.r15;
-        r.words[1] = f.r14;
-        r.words[2] = f.r13;
-        r.words[3] = f.r12;
-        r.words[4] = f.rbp;
-        r.words[5] = f.rbx;
-        r.words[6] = f.r11;
-        r.words[7] = f.r10;
-        r.words[8] = f.r9;
-        r.words[9] = f.r8;
-        r.words[10] = f.rax;
-        r.words[11] = f.rcx;
-        r.words[12] = f.rdx;
-        r.words[13] = f.rsi;
-        r.words[14] = f.rdi;
-        r.words[15] = f.rax; // orig_rax
-        r.words[16] = f.rcx; // user RIP saved in RCX by SYSCALL
-        r.words[17] = USER_CS;
-        r.words[18] = f.r11; // user RFLAGS saved in R11 by SYSCALL
-        r.words[19] = f.rsp;
-        r.words[20] = USER_SS;
-    } else {
-        let c = &proc.context;
-        r.words[0] = c.r15;
-        r.words[1] = c.r14;
-        r.words[2] = c.r13;
-        r.words[3] = c.r12;
-        r.words[4] = c.rbp;
-        r.words[5] = c.rbx;
-        r.words[6] = c.r11;
-        r.words[7] = c.r10;
-        r.words[8] = c.r9;
-        r.words[9] = c.r8;
-        r.words[10] = c.rax;
-        r.words[11] = c.rcx;
-        r.words[12] = c.rdx;
-        r.words[13] = c.rsi;
-        r.words[14] = c.rdi;
-        r.words[15] = c.rax;
-        r.words[16] = c.rip;
-        r.words[17] = if c.cs != 0 { c.cs } else { USER_CS };
-        r.words[18] = c.rflags;
-        r.words[19] = c.rsp;
-        r.words[20] = if c.ss != 0 { c.ss } else { USER_SS };
-    }
+    // SAFETY: `tracee_saved_frame_mut` validated `saved_frame_owner == proc.pid`,
+    // alignment, and bounds within this stopped tracee's live kernel stack while
+    // holding `proc`'s PCB lock.
+    let f = unsafe { *frame_ptr };
+    r.words[0] = f.r15;
+    r.words[1] = f.r14;
+    r.words[2] = f.r13;
+    r.words[3] = f.r12;
+    r.words[4] = f.rbp;
+    r.words[5] = f.rbx;
+    r.words[6] = f.r11;
+    r.words[7] = f.r10;
+    r.words[8] = f.r9;
+    r.words[9] = f.r8;
+    r.words[10] = f.rax;
+    r.words[11] = f.rcx;
+    r.words[12] = f.rdx;
+    r.words[13] = f.rsi;
+    r.words[14] = f.rdi;
+    r.words[15] = proc.ptrace_orig_rax;
+    r.words[16] = f.rcx; // user RIP saved in RCX by SYSCALL (or #DB frame)
+    r.words[17] = USER_CS;
+    r.words[18] = f.r11; // user RFLAGS saved in R11 by SYSCALL (or #DB frame)
+    r.words[19] = f.rsp;
+    r.words[20] = USER_SS;
     r.words[21] = proc.fs_base;
     r.words[22] = proc.gs_base;
-    r
+    Ok(r)
 }
 
 /// Sanitize and write Linux x86-64 `user_regs_struct` back to a stopped tracee.
+///
+/// Security: ONLY writes to a verified Ring-3 `SyscallFrame` pinned on the
+/// stopped tracee's kernel stack; fails with `EIO` if no user frame is saved,
+/// preventing modification of `proc.context` kernel continuations.
 pub(crate) fn write_tracee_regs(
     proc: &mut Process,
     new_regs: &UserRegs,
 ) -> Result<(), SyscallError> {
+    let Some(frame_ptr) = tracee_saved_frame_mut(proc) else {
+        return Err(SyscallError::EIO);
+    };
     let new_rip = new_regs.words[16];
     let new_rsp = new_regs.words[19];
     let new_fs_base = new_regs.words[21];
@@ -192,64 +188,35 @@ pub(crate) fn write_tracee_regs(
         return Err(SyscallError::EIO);
     }
 
-    let prev_rflags = if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
-        // SAFETY: validated above under PCB lock.
-        unsafe { (*frame_ptr).r11 }
-    } else {
-        proc.context.rflags
-    };
+    // SAFETY: validated above under PCB lock on a stopped tracee.
+    let f = unsafe { &mut *frame_ptr };
     let safe_rflags =
-        (prev_rflags & !USER_EFLAGS_MASK) | (new_regs.words[18] & USER_EFLAGS_MASK) | RFLAGS_BASE;
-
-    if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
-        // SAFETY: validated above under PCB lock on a stopped tracee.
-        let f = unsafe { &mut *frame_ptr };
-        f.r15 = new_regs.words[0];
-        f.r14 = new_regs.words[1];
-        f.r13 = new_regs.words[2];
-        f.r12 = new_regs.words[3];
-        f.rbp = new_regs.words[4];
-        f.rbx = new_regs.words[5];
-        f.r10 = new_regs.words[7];
-        f.r9 = new_regs.words[8];
-        f.r8 = new_regs.words[9];
-        f.rax = new_regs.words[10];
-        f.rdx = new_regs.words[12];
-        f.rsi = new_regs.words[13];
-        f.rdi = new_regs.words[14];
-        f.rcx = new_rip;
-        f.r11 = safe_rflags;
-        f.rsp = new_rsp;
-    } else {
-        let c = &mut proc.context;
-        c.r15 = new_regs.words[0];
-        c.r14 = new_regs.words[1];
-        c.r13 = new_regs.words[2];
-        c.r12 = new_regs.words[3];
-        c.rbp = new_regs.words[4];
-        c.rbx = new_regs.words[5];
-        c.r11 = new_regs.words[6];
-        c.r10 = new_regs.words[7];
-        c.r9 = new_regs.words[8];
-        c.r8 = new_regs.words[9];
-        c.rax = new_regs.words[10];
-        c.rcx = new_regs.words[11];
-        c.rdx = new_regs.words[12];
-        c.rsi = new_regs.words[13];
-        c.rdi = new_regs.words[14];
-        c.rip = new_rip;
-        c.rflags = safe_rflags;
-        c.rsp = new_rsp;
-        c.cs = USER_CS;
-        c.ss = USER_SS;
-    }
+        (f.r11 & !USER_EFLAGS_MASK) | (new_regs.words[18] & USER_EFLAGS_MASK) | RFLAGS_BASE;
+    f.r15 = new_regs.words[0];
+    f.r14 = new_regs.words[1];
+    f.r13 = new_regs.words[2];
+    f.r12 = new_regs.words[3];
+    f.rbp = new_regs.words[4];
+    f.rbx = new_regs.words[5];
+    f.r10 = new_regs.words[7];
+    f.r9 = new_regs.words[8];
+    f.r8 = new_regs.words[9];
+    f.rax = new_regs.words[10];
+    f.rdx = new_regs.words[12];
+    f.rsi = new_regs.words[13];
+    f.rdi = new_regs.words[14];
+    f.rcx = new_rip;
+    f.r11 = safe_rflags;
+    f.rsp = new_rsp;
+    proc.ptrace_orig_rax = new_regs.words[15];
     proc.fs_base = new_fs_base;
     proc.gs_base = new_gs_base;
     Ok(())
 }
 
-/// Set or clear `RFLAGS.TF` (single-step trap flag) on a stopped tracee.
-fn set_tracee_single_step(proc: &mut Process, enable: bool) {
+/// Set or clear `RFLAGS.TF` (single-step trap flag) on a stopped tracee's
+/// verified user-mode frame. Never modifies kernel `proc.context`.
+fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), SyscallError> {
     if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
         // SAFETY: validated inside tracee's kernel stack under PCB lock.
         let f = unsafe { &mut *frame_ptr };
@@ -258,15 +225,18 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) {
         } else {
             f.r11 &= !RFLAGS_TF;
         }
+        proc.ptrace_single_step = enable;
+        Ok(())
     } else if enable {
-        proc.context.rflags |= RFLAGS_TF;
+        Err(SyscallError::EIO)
     } else {
-        proc.context.rflags &= !RFLAGS_TF;
+        proc.ptrace_single_step = false;
+        Ok(())
     }
 }
 
 /// Build a 128-byte Linux `siginfo_t` buffer for a ptrace stop signal.
-fn make_ptrace_siginfo(sig: u8, sender_pid: ProcessId, sender_uid: u32) -> [u8; 128] {
+pub(crate) fn make_ptrace_siginfo(sig: u8, sender_pid: ProcessId, sender_uid: u32) -> [u8; 128] {
     let mut buf = [0u8; 128];
     buf[0..4].copy_from_slice(&(sig as i32).to_le_bytes()); // si_signo
     buf[8..12].copy_from_slice(&(0i32).to_le_bytes()); // si_code = SI_USER
@@ -343,8 +313,30 @@ fn peek_tracee_word(
     Ok(u64::from_le_bytes(bytes))
 }
 
-/// Write an 8-byte word into a stopped tracee's address space, breaking CoW
-/// frames when needed and refusing writes into shared read-only mappings.
+/// Compute replacement leaf PTE flags when breaking CoW during `POKETEXT`/`POKEDATA`.
+///
+/// - Writable-intent CoW (`cow_flag()` set): remove both CoW bits and restore `WRITABLE`.
+/// - Read-only private CoW (`cow_readonly_flag()` alone, e.g. fork-shared text):
+///   remove both CoW bits while RETAINING the read-only user PTE (do not add `WRITABLE`).
+#[inline]
+pub(crate) fn ptrace_cow_broken_flags(flags: PageTableFlags) -> PageTableFlags {
+    let is_writable_cow = flags.contains(cow_flag());
+    let mut new_flags = flags;
+    new_flags.remove(cow_flag());
+    new_flags.remove(cow_readonly_flag());
+    if is_writable_cow {
+        new_flags.insert(PageTableFlags::WRITABLE);
+    }
+    new_flags
+}
+
+/// Write an 8-byte word into a stopped tracee's address space, breaking both
+/// writable and read-only private CoW frames when needed and refusing writes
+/// into shared read-only mappings.
+///
+/// Safety: every replaced old frame keeps its `PAGE_REF_COUNT` reference alive
+/// until AFTER the cross-CPU TLB shootdown completes on EVERY exit path
+/// (including an error on the second page of a cross-page word).
 fn poke_tracee_word(
     target_arc: &ProcessArc,
     caller_pid: ProcessId,
@@ -354,9 +346,13 @@ fn poke_tracee_word(
 ) -> Result<(), SyscallError> {
     validate_tracee_word_addr(addr)?;
     let bytes = val.to_le_bytes();
-    let mut deferred_free: [Option<PhysFrame>; 2] = [None, None];
-    let mut deferred_free_len = 0usize;
-    let need_tlb_flush = {
+    // Each entry holds `(old_phys, old_frame)` for a CoW replacement whose
+    // `PAGE_REF_COUNT.release(old_phys)` MUST wait until after TLB shootdown.
+    let mut deferred_release: [Option<(usize, PhysFrame)>; 2] = [None, None];
+    let mut deferred_release_len = 0usize;
+    let mut need_tlb_flush = false;
+
+    let write_outcome: Result<(), SyscallError> = {
         let proc = target_arc.lock();
         if proc.tracer_pid != Some(caller_pid)
             || proc.tracer_generation != caller_gen
@@ -373,8 +369,7 @@ fn poke_tracee_word(
         // SAFETY: `proc` and `proc.mm` locks pin `root_phys` alive; only 4 KiB leaf
         // PTEs are updated (never PML4 entries).
         let write_res = unsafe {
-            with_user_root_manager(root_phys, |mgr| -> Result<bool, SyscallError> {
-                let mut flushed = false;
+            with_user_root_manager(root_phys, |mgr| -> Result<(), SyscallError> {
                 let mut written = 0usize;
                 let mut frame_alloc = FrameAllocator::new();
                 while written < 8 {
@@ -392,15 +387,14 @@ fn poke_tracee_word(
                     }
                     let mut target_frame = leaf.frame();
 
-                    if flags.contains(cow_flag()) {
+                    // Break BOTH writable-intent CoW (`cow_flag()`) and fork-shared
+                    // read-only private text CoW (`cow_readonly_flag()` alone).
+                    if flags.contains(cow_flag()) || flags.contains(cow_readonly_flag()) {
                         let old_frame = target_frame;
                         let old_phys = old_frame.start_address().as_u64() as usize;
+                        let new_flags = ptrace_cow_broken_flags(flags);
                         match PAGE_REF_COUNT.claim_unique(old_phys) {
                             CowUniqueClaim::Claimed => {
-                                let mut new_flags = flags;
-                                new_flags.remove(cow_flag());
-                                new_flags.remove(cow_readonly_flag());
-                                new_flags.insert(PageTableFlags::WRITABLE);
                                 if leaf.replace(old_frame, old_frame, new_flags).is_err() {
                                     let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
                                     return Err(SyscallError::EIO);
@@ -410,7 +404,7 @@ fn poke_tracee_word(
                                     let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
                                     return Err(SyscallError::EIO);
                                 }
-                                flushed = true;
+                                need_tlb_flush = true;
                             }
                             CowUniqueClaim::Shared => {
                                 let new_frame =
@@ -435,22 +429,19 @@ fn poke_tracee_word(
                                 core::sync::atomic::compiler_fence(
                                     core::sync::atomic::Ordering::Release,
                                 );
-                                let mut new_flags = flags;
-                                new_flags.remove(cow_flag());
-                                new_flags.remove(cow_readonly_flag());
-                                new_flags.insert(PageTableFlags::WRITABLE);
                                 if leaf.replace(old_frame, new_frame, new_flags).is_err() {
                                     frame_alloc.deallocate_frame(new_frame);
                                     return Err(SyscallError::EIO);
                                 }
-                                if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last)
-                                    && deferred_free_len < deferred_free.len()
-                                {
-                                    deferred_free[deferred_free_len] = Some(old_frame);
-                                    deferred_free_len += 1;
+                                // Retain the old frame's refcount until AFTER the cross-CPU
+                                // TLB shootdown completes outside all locks.
+                                if deferred_release_len < deferred_release.len() {
+                                    deferred_release[deferred_release_len] =
+                                        Some((old_phys, old_frame));
+                                    deferred_release_len += 1;
                                 }
                                 target_frame = new_frame;
-                                flushed = true;
+                                need_tlb_flush = true;
                             }
                             CowUniqueClaim::Invalid => return Err(SyscallError::EIO),
                         }
@@ -477,22 +468,29 @@ fn poke_tracee_word(
                     dst.copy_from_slice(&bytes[written..written + chunk]);
                     written += chunk;
                 }
-                Ok(flushed)
+                Ok(())
             })
         };
-        write_res.ok_or(SyscallError::EIO)??
+        match write_res {
+            Some(res) => res,
+            None => Err(SyscallError::EIO),
+        }
     };
+
+    // Unconditionally flush TLB BEFORE releasing any replaced old CoW frame
+    // references, even when a cross-page write failed on its second page.
     if need_tlb_flush {
         mm::flush_all_address_spaces();
     }
-    // Deallocate any unreferenced old CoW frames strictly AFTER TLB shootdown.
-    if deferred_free_len > 0 {
+    if deferred_release_len > 0 {
         let mut frame_alloc = FrameAllocator::new();
-        for frame in deferred_free.into_iter().flatten() {
-            frame_alloc.deallocate_frame(frame);
+        for (old_phys, old_frame) in deferred_release.into_iter().flatten() {
+            if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
+                frame_alloc.deallocate_frame(old_frame);
+            }
         }
     }
-    Ok(())
+    write_outcome
 }
 
 /// Snapshot of target authentication state for Phase-1 / Phase-2 TOCTOU re-verification.
@@ -503,10 +501,285 @@ struct PtraceTargetAuth {
     gid: u32,
     egid: u32,
     sgid: u32,
+    cap_permitted: u64,
     user_ns: Arc<crate::user_namespace::UserNamespace>,
     mm_ptr: usize,
     mm_dumpable: bool,
     mm_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    privileged_override: bool,
+}
+
+/// Pure Linux `ptrace_may_access` DAC helper (unit-tested independently).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ptrace_dac_permits(
+    has_cap_sys_ptrace: bool,
+    ns_ancestor_or_same: bool,
+    same_user_ns: bool,
+    mm_dumpable: bool,
+    caller_ruid: Option<u32>,
+    caller_rgid: Option<u32>,
+    caller_cap_permitted: u64,
+    t_uid: Option<u32>,
+    t_euid: Option<u32>,
+    t_suid: Option<u32>,
+    t_gid: Option<u32>,
+    t_egid: Option<u32>,
+    t_sgid: Option<u32>,
+    t_cap_permitted: u64,
+) -> (bool, bool) {
+    if has_cap_sys_ptrace && ns_ancestor_or_same {
+        return (true, true);
+    }
+    if !mm_dumpable || !same_user_ns {
+        return (false, false);
+    }
+    let ids_match = caller_ruid.is_some()
+        && caller_rgid.is_some()
+        && caller_ruid == t_uid
+        && caller_ruid == t_euid
+        && caller_ruid == t_suid
+        && caller_rgid == t_gid
+        && caller_rgid == t_egid
+        && caller_rgid == t_sgid;
+    let caps_cover = (t_cap_permitted & !caller_cap_permitted) == 0;
+    (ids_match && caps_cover, false)
+}
+
+/// Tracee-side safe-point stop core: publishes a waitable ptrace stop AFTER
+/// verifying the tracee's Ring-3 `SyscallFrame` is saved on its own kernel
+/// stack, wakes the tracer, and parks until resumed by `PTRACE_CONT`/etc.
+fn park_tracee_in_ptrace_stop(
+    pid: ProcessId,
+    proc_arc: &ProcessArc,
+    sig: u8,
+    event_code: u8,
+    siginfo: Option<[u8; 128]>,
+) {
+    let (tracer_pid, generation) = {
+        let mut proc = proc_arc.lock();
+        let Some(tpid) = proc.tracer_pid else {
+            return;
+        };
+        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        // Ensure the live task-owned Ring-3 frame binding is published on the PCB
+        // before making the stop visible to `wait4` / `PTRACE_GETREGS`.
+        let (frame_ptr, owner) = current_syscall_frame_binding();
+        if is_valid_frame_binding(frame_ptr, owner, pid) {
+            proc.saved_frame_ptr = frame_ptr;
+            proc.saved_frame_owner = owner;
+        }
+        if tracee_saved_frame_mut(&proc).is_none() {
+            return;
+        }
+        if !try_mark_job_control_stopped_locked(&mut proc) {
+            return;
+        }
+        proc.ptrace_stop_sig = sig;
+        proc.ptrace_stop_event_code = event_code;
+        proc.ptrace_stop_pending = true;
+        if let Some(si) = siginfo {
+            proc.ptrace_siginfo = si;
+        }
+        (tpid, proc.generation)
+    };
+    notify_tracer_of_ptrace_event(tracer_pid, pid);
+    crate::process::wait_for_job_control_resume(pid, generation);
+}
+
+/// Syscall-entry ptrace hook: records `orig_rax` and delivers a syscall-entry
+/// stop when the tracee was resumed with `PTRACE_SYSCALL` (or a pending
+/// `ATTACH`/`INTERRUPT` stop was requested before this syscall).
+pub(crate) fn maybe_ptrace_syscall_entry_stop(pid: ProcessId, syscall_num: u64) {
+    if crate::process::active_ptrace_count() == 0 {
+        return;
+    }
+    let Some(proc_arc) = get_process(pid) else {
+        return;
+    };
+    let (pending_sig, pending_event, syscall_sig, euid) = {
+        let mut proc = proc_arc.lock();
+        if proc.tracer_pid.is_none() {
+            return;
+        }
+        proc.ptrace_orig_rax = syscall_num;
+        let euid = proc
+            .shared_credentials()
+            .try_read()
+            .map(|c| c.euid)
+            .unwrap_or(0);
+        let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
+        let req_ev = if req_sig != 0 {
+            core::mem::take(&mut proc.ptrace_stop_event_code)
+        } else {
+            0
+        };
+        let sc_sig = if proc.ptrace_syscall_stop {
+            if (proc.ptrace_options as u64 & PTRACE_O_TRACESYSGOOD) != 0 {
+                Signal::SIGTRAP.as_u8() | 0x80
+            } else {
+                Signal::SIGTRAP.as_u8()
+            }
+        } else {
+            0
+        };
+        (req_sig, req_ev, sc_sig, euid)
+    };
+    if pending_sig != 0 {
+        park_tracee_in_ptrace_stop(pid, &proc_arc, pending_sig, pending_event, None);
+    }
+    if syscall_sig != 0 {
+        let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), pid, euid);
+        park_tracee_in_ptrace_stop(pid, &proc_arc, syscall_sig, 0, Some(si));
+    }
+}
+
+/// Syscall-exit ptrace hook: delivers any pending tracee-side stop (post-exec
+/// `SIGTRAP`/`PTRACE_EVENT_EXEC`, `ATTACH` `SIGSTOP`, or `INTERRUPT` `SIGTRAP`)
+/// and, if `PTRACE_SYSCALL` is active, delivers the syscall-exit stop with
+/// `ret_val` visible/modifiable through `PTRACE_GETREGS`/`PTRACE_SETREGS`.
+pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) {
+    if crate::process::active_ptrace_count() == 0 {
+        return;
+    }
+    let Some(proc_arc) = get_process(pid) else {
+        return;
+    };
+    let (pending_sig, pending_event, syscall_sig, euid) = {
+        let mut proc = proc_arc.lock();
+        if proc.tracer_pid.is_none() {
+            return;
+        }
+        let euid = proc
+            .shared_credentials()
+            .try_read()
+            .map(|c| c.euid)
+            .unwrap_or(0);
+        let req_sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
+        let req_ev = if req_sig != 0 {
+            core::mem::take(&mut proc.ptrace_stop_event_code)
+        } else {
+            0
+        };
+        let sc_sig = if proc.ptrace_syscall_stop {
+            if (proc.ptrace_options as u64 & PTRACE_O_TRACESYSGOOD) != 0 {
+                Signal::SIGTRAP.as_u8() | 0x80
+            } else {
+                Signal::SIGTRAP.as_u8()
+            }
+        } else {
+            0
+        };
+        if req_sig != 0 || sc_sig != 0 {
+            if let Some(fp) = tracee_saved_frame_mut(&proc) {
+                // SAFETY: tracee's own live syscall frame under PCB lock.
+                unsafe {
+                    (*fp).rax = *ret_val as u64;
+                }
+            }
+        }
+        (req_sig, req_ev, sc_sig, euid)
+    };
+    if pending_sig != 0 {
+        park_tracee_in_ptrace_stop(pid, &proc_arc, pending_sig, pending_event, None);
+    }
+    if syscall_sig != 0 {
+        let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), pid, euid);
+        park_tracee_in_ptrace_stop(pid, &proc_arc, syscall_sig, 0, Some(si));
+    }
+    if pending_sig != 0 || syscall_sig != 0 {
+        let proc = proc_arc.lock();
+        if let Some(fp) = tracee_saved_frame_mut(&proc) {
+            // SAFETY: reload return value in case tracer updated `rax` via SETREGS.
+            *ret_val = unsafe { (*fp).rax as i64 };
+        }
+    }
+}
+
+/// Handle a Ring-3 `#DB` single-step trap on a traced task.
+///
+/// Called from `arch::interrupts::debug_handler` on the tracee's own kernel stack
+/// (interrupts initially disabled). When the current task is traced and single-stepping,
+/// clears `TF`, exposes `frame` as the verified user-mode frame for this stop,
+/// enables IRQs while parked in `wait_for_job_control_resume`, disables IRQs again
+/// before returning, and returns `true` so the `#DB` handler copies any tracer
+/// register updates back into the hardware/GPR interrupt frame.
+pub fn handle_ptrace_debug_trap(frame: &mut SyscallFrame) -> bool {
+    if crate::process::active_ptrace_count() == 0 {
+        return false;
+    }
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+
+    let (tracer_pid, generation, prev_frame_ptr, prev_frame_owner) = {
+        let mut proc = proc_arc.lock();
+        let Some(tpid) = proc.tracer_pid else {
+            return false;
+        };
+        if !proc.ptrace_single_step && (frame.r11 & RFLAGS_TF) == 0 {
+            return false;
+        }
+        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        // Consume the single-step trap and clear TF before exposing the frame.
+        proc.ptrace_single_step = false;
+        frame.r11 &= !RFLAGS_TF;
+        let prev_ptr = proc.saved_frame_ptr;
+        let prev_owner = proc.saved_frame_owner;
+        proc.saved_frame_ptr = frame as *mut SyscallFrame as u64;
+        proc.saved_frame_owner = pid as u64;
+        if tracee_saved_frame_mut(&proc).is_none()
+            || !try_mark_job_control_stopped_locked(&mut proc)
+        {
+            proc.saved_frame_ptr = prev_ptr;
+            proc.saved_frame_owner = prev_owner;
+            return false;
+        }
+        let euid = proc
+            .shared_credentials()
+            .try_read()
+            .map(|c| c.euid)
+            .unwrap_or(0);
+        proc.ptrace_stop_sig = Signal::SIGTRAP.as_u8();
+        proc.ptrace_stop_event_code = 0;
+        proc.ptrace_stop_pending = true;
+        proc.ptrace_siginfo = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), pid, euid);
+        (tpid, proc.generation, prev_ptr, prev_owner)
+    };
+
+    // Enable interrupts while notifying tracer and parking in scheduler.
+    #[cfg(target_os = "none")]
+    x86_64::instructions::interrupts::enable();
+
+    notify_tracer_of_ptrace_event(tracer_pid, pid);
+    crate::process::wait_for_job_control_resume(pid, generation);
+
+    #[cfg(target_os = "none")]
+    x86_64::instructions::interrupts::disable();
+
+    let (fs_base, gs_base) = {
+        let mut proc = proc_arc.lock();
+        proc.saved_frame_ptr = prev_frame_ptr;
+        proc.saved_frame_owner = prev_frame_owner;
+        (proc.fs_base, proc.gs_base)
+    };
+    stage_pending_tls_bases(fs_base, gs_base);
+    true
 }
 
 /// Linux `ptrace(2)` (syscall 101): process tracing and debugging.
@@ -551,9 +824,13 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             }
             p.tracer_pid = Some(ppid);
             p.tracer_generation = parent_gen;
+            p.ptrace_privileged_attach = false;
             p.ptrace_seized = false;
             p.ptrace_options = 0;
             p.ptrace_syscall_stop = false;
+            p.ptrace_single_step = false;
+            p.ptrace_request_stop_sig = 0;
+            p.ptrace_stop_event_code = 0;
             p.ptrace_stop_pending = false;
             p.ptrace_stop_sig = 0;
             inc_active_ptrace_count();
@@ -572,6 +849,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         caller_rgid,
         caller_euid_raw,
         caller_cap_effective,
+        caller_cap_permitted,
     ) = {
         let p = caller_arc.lock();
         let creds_arc = p.shared_credentials();
@@ -583,6 +861,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         let rgid = user_ns.map_gid_from_ns(creds.gid);
         let euid_raw = creds.euid;
         let cap_eff = creds.cap_effective;
+        let cap_perm = creds.cap_permitted;
         drop(creds);
         (
             p.generation,
@@ -593,6 +872,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             rgid,
             euid_raw,
             cap_eff,
+            cap_perm,
         )
     };
     let caller_has_admin = current_has_cap_rights(cap::CapRights::ADMIN);
@@ -621,17 +901,33 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0 || caller_has_admin;
 
         let capture_auth =
-            |t: &Process| -> Result<(lsm::ProcessCtx, PtraceTargetAuth, bool), SyscallError> {
+            |t: &Process,
+             cur_caller_has_ptrace: bool,
+             cur_caller_cap_perm: u64|
+             -> Result<(lsm::ProcessCtx, PtraceTargetAuth, bool), SyscallError> {
                 if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
                     return Err(SyscallError::ESRCH);
+                }
+                if t.exec_in_progress {
+                    // Serialize ptrace attach with an in-flight execve so set-ID
+                    // credential computation cannot race with tracer attachment.
+                    return Err(SyscallError::EAGAIN);
                 }
                 if t.tgid == caller_tgid || t.memory_space == 0 || t.tracer_pid.is_some() {
                     return Err(SyscallError::EPERM);
                 }
-                let (uid, euid, suid, gid, egid, sgid) = {
+                let (uid, euid, suid, gid, egid, sgid, cap_permitted) = {
                     let tc_arc = t.shared_credentials();
                     let c = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                    (c.uid, c.euid, c.suid, c.gid, c.egid, c.sgid)
+                    (
+                        c.uid,
+                        c.euid,
+                        c.suid,
+                        c.gid,
+                        c.egid,
+                        c.sgid,
+                        c.cap_permitted,
+                    )
                 };
                 let target_ctx = lsm_process_ctx_from(t)?;
                 let mm_ptr = Arc::as_ptr(&t.mm) as usize;
@@ -639,6 +935,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     let mm = t.mm.lock();
                     (mm.dumpable, Arc::clone(&mm.user_ns))
                 };
+                let same_user_ns = Arc::ptr_eq(&caller_user_ns, &t.user_ns)
+                    && Arc::ptr_eq(&caller_user_ns, &mm_user_ns);
                 let ns_ok = (Arc::ptr_eq(&caller_user_ns, &t.user_ns)
                     || crate::signal::user_namespace_is_strict_ancestor(
                         &caller_user_ns,
@@ -649,28 +947,22 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                             &caller_user_ns,
                             &mm_user_ns,
                         ));
-                let dac_ok = if has_cap_sys_ptrace && ns_ok {
-                    true
-                } else if caller_user_ns.is_root() && caller_ruid == Some(0) && ns_ok {
-                    true
-                } else if !mm_dumpable || !ns_ok {
-                    false
-                } else {
-                    let tu = t.user_ns.map_uid_from_ns(uid);
-                    let teu = t.user_ns.map_uid_from_ns(euid);
-                    let tsu = t.user_ns.map_uid_from_ns(suid);
-                    let tg = t.user_ns.map_gid_from_ns(gid);
-                    let teg = t.user_ns.map_gid_from_ns(egid);
-                    let tsg = t.user_ns.map_gid_from_ns(sgid);
-                    caller_ruid.is_some()
-                        && caller_rgid.is_some()
-                        && caller_ruid == tu
-                        && caller_ruid == teu
-                        && caller_ruid == tsu
-                        && caller_rgid == tg
-                        && caller_rgid == teg
-                        && caller_rgid == tsg
-                };
+                let (dac_ok, privileged_override) = ptrace_dac_permits(
+                    cur_caller_has_ptrace,
+                    ns_ok,
+                    same_user_ns,
+                    mm_dumpable,
+                    caller_ruid,
+                    caller_rgid,
+                    cur_caller_cap_perm,
+                    t.user_ns.map_uid_from_ns(uid),
+                    t.user_ns.map_uid_from_ns(euid),
+                    t.user_ns.map_uid_from_ns(suid),
+                    t.user_ns.map_gid_from_ns(gid),
+                    t.user_ns.map_gid_from_ns(egid),
+                    t.user_ns.map_gid_from_ns(sgid),
+                    cap_permitted,
+                );
                 Ok((
                     target_ctx,
                     PtraceTargetAuth {
@@ -680,10 +972,12 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         gid,
                         egid,
                         sgid,
+                        cap_permitted,
                         user_ns: Arc::clone(&t.user_ns),
                         mm_ptr,
                         mm_dumpable,
                         mm_user_ns,
+                        privileged_override,
                     },
                     dac_ok,
                 ))
@@ -692,7 +986,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         // Phase 1: DAC & subject snapshot.
         let (target_ctx1, snap1, dac1) = {
             let t = target_arc.lock();
-            capture_auth(&t)?
+            capture_auth(&t, has_cap_sys_ptrace, caller_cap_permitted)?
         };
         if !dac1 {
             return Err(SyscallError::EPERM);
@@ -703,10 +997,25 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         lsm::hook_ptrace(&tracer_ctx, &target_ctx1, lsm::ptrace_op::ATTACH)
             .map_err(lsm_error_to_syscall)?;
 
+        // Re-snapshot caller's capability masks before Phase-2 commit (TOCTOU guard).
+        let (caller_cap_eff2, caller_cap_perm2) = {
+            let p = caller_arc.lock();
+            let creds_arc = p.shared_credentials();
+            let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+            (creds.cap_effective, creds.cap_permitted)
+        };
+        let has_cap_sys_ptrace2 = (caller_cap_eff2 & CAP_SYS_PTRACE_BIT) != 0 || caller_has_admin;
+
         // Phase 2: TOCTOU re-verification & atomic attach commit.
-        let notify_stop = {
+        enum AttachStopAction {
+            None,
+            NotifyAlreadyStopped,
+            SignalTraceeSigstop,
+        }
+        let stop_action = {
             let mut t = target_arc.lock();
-            let (target_ctx2, snap2, dac2) = capture_auth(&t)?;
+            let (target_ctx2, snap2, dac2) =
+                capture_auth(&t, has_cap_sys_ptrace2, caller_cap_perm2)?;
             if !dac2
                 || snap2.uid != snap1.uid
                 || snap2.euid != snap1.euid
@@ -714,6 +1023,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 || snap2.gid != snap1.gid
                 || snap2.egid != snap1.egid
                 || snap2.sgid != snap1.sgid
+                || snap2.cap_permitted != snap1.cap_permitted
                 || snap2.mm_ptr != snap1.mm_ptr
                 || snap2.mm_dumpable != snap1.mm_dumpable
                 || !Arc::ptr_eq(&snap2.user_ns, &snap1.user_ns)
@@ -727,29 +1037,45 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             }
             t.tracer_pid = Some(caller_pid);
             t.tracer_generation = caller_gen;
+            t.ptrace_privileged_attach = snap2.privileged_override;
             t.ptrace_seized = is_seize;
             t.ptrace_options = if is_seize { data as u32 } else { 0 };
             t.ptrace_syscall_stop = false;
+            t.ptrace_single_step = false;
+            t.ptrace_stop_event_code = 0;
             inc_active_ptrace_count();
             if !is_seize {
-                let stopped = try_mark_job_control_stopped_locked(&mut t);
-                if stopped {
-                    if t.state == ProcessState::Ready {
-                        t.state = ProcessState::Stopped;
-                    }
+                let si = make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), caller_pid, caller_euid_raw);
+                t.ptrace_siginfo = si;
+                let already_safely_stopped = (t.stopped || t.state == ProcessState::Stopped)
+                    && !t.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+                    && tracee_saved_frame_mut(&t).is_some();
+                if already_safely_stopped {
                     t.ptrace_stop_sig = Signal::SIGSTOP.as_u8();
                     t.ptrace_stop_pending = true;
-                    t.ptrace_siginfo =
-                        make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), caller_pid, caller_euid_raw);
+                    t.ptrace_request_stop_sig = 0;
+                    AttachStopAction::NotifyAlreadyStopped
+                } else {
+                    // Defer stop publication until the tracee reaches its own
+                    // safe point and saves a verified Ring-3 frame.
+                    t.ptrace_request_stop_sig = Signal::SIGSTOP.as_u8();
+                    t.ptrace_stop_pending = false;
+                    AttachStopAction::SignalTraceeSigstop
                 }
-                stopped
             } else {
-                false
+                t.ptrace_request_stop_sig = 0;
+                AttachStopAction::None
             }
         };
         bump_syscall_slow_event_seq();
-        if notify_stop {
-            notify_tracer_of_ptrace_event(caller_pid, target_global_pid);
+        match stop_action {
+            AttachStopAction::None => {}
+            AttachStopAction::NotifyAlreadyStopped => {
+                notify_tracer_of_ptrace_event(caller_pid, target_global_pid);
+            }
+            AttachStopAction::SignalTraceeSigstop => {
+                let _ = crate::signal::send_signal_kernel(target_global_pid, Signal::SIGSTOP);
+            }
         }
         return Ok(0);
     }
@@ -759,7 +1085,11 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
     // ------------------------------------------------------------------------
     match request {
         PTRACE_INTERRUPT => {
-            let stopped = {
+            enum InterruptAction {
+                NotifyAlreadyStopped,
+                KickTracee,
+            }
+            let action = {
                 let mut t = target_arc.lock();
                 if t.tracer_pid != Some(caller_pid)
                     || t.tracer_generation != caller_gen
@@ -770,20 +1100,32 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 if !t.ptrace_seized {
                     return Err(SyscallError::EIO);
                 }
-                let ok = try_mark_job_control_stopped_locked(&mut t);
-                if ok {
-                    if t.state == ProcessState::Ready {
-                        t.state = ProcessState::Stopped;
-                    }
+                t.ptrace_siginfo =
+                    make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), caller_pid, caller_euid_raw);
+                t.ptrace_stop_event_code = 0;
+                let already_safely_stopped = (t.stopped || t.state == ProcessState::Stopped)
+                    && !t.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+                    && tracee_saved_frame_mut(&t).is_some();
+                if already_safely_stopped {
                     t.ptrace_stop_sig = Signal::SIGTRAP.as_u8();
                     t.ptrace_stop_pending = true;
-                    t.ptrace_siginfo =
-                        make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), caller_pid, caller_euid_raw);
+                    t.ptrace_request_stop_sig = 0;
+                    InterruptAction::NotifyAlreadyStopped
+                } else {
+                    // Publish the waitable stop from a tracee-side safe point after
+                    // saving its user frame; wake any interruptible block.
+                    t.ptrace_request_stop_sig = Signal::SIGTRAP.as_u8();
+                    InterruptAction::KickTracee
                 }
-                ok
             };
-            if stopped {
-                notify_tracer_of_ptrace_event(caller_pid, target_global_pid);
+            bump_syscall_slow_event_seq();
+            match action {
+                InterruptAction::NotifyAlreadyStopped => {
+                    notify_tracer_of_ptrace_event(caller_pid, target_global_pid);
+                }
+                InterruptAction::KickTracee => {
+                    let _ = crate::signal::kernel_kick_published();
+                }
             }
             Ok(0)
         }
@@ -881,7 +1223,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 {
                     return Err(SyscallError::ESRCH);
                 }
-                read_tracee_regs(&t)
+                read_tracee_regs(&t)?
             };
             let wire = regs.to_le_bytes();
             copy_to_user(data as *mut u8, &wire)?;
@@ -922,7 +1264,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 }
                 let idx = (addr / 8) as usize;
                 if idx < USER_REGS_COUNT {
-                    read_tracee_regs(&t).words[idx]
+                    read_tracee_regs(&t)?.words[idx]
                 } else {
                     0
                 }
@@ -944,7 +1286,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             {
                 return Err(SyscallError::ESRCH);
             }
-            let mut regs = read_tracee_regs(&t);
+            let mut regs = read_tracee_regs(&t)?;
             regs.words[idx] = data;
             write_tracee_regs(&mut t, &regs)?;
             Ok(0)
@@ -986,15 +1328,19 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 }
                 let t_pid = t.pid;
                 let t_gen = t.generation;
-                set_tracee_single_step(&mut t, is_singlestep);
+                set_tracee_single_step(&mut t, is_singlestep)?;
                 t.ptrace_stop_pending = false;
                 t.ptrace_stop_sig = 0;
+                t.ptrace_stop_event_code = 0;
+                t.ptrace_request_stop_sig = 0;
                 if is_detach {
                     t.tracer_pid = None;
                     t.tracer_generation = 0;
+                    t.ptrace_privileged_attach = false;
                     t.ptrace_options = 0;
                     t.ptrace_seized = false;
                     t.ptrace_syscall_stop = false;
+                    t.ptrace_single_step = false;
                     dec_active_ptrace_count();
                 } else {
                     t.ptrace_syscall_stop = is_syscall;
@@ -1036,17 +1382,48 @@ mod wave4_ptrace_tests {
     use super::*;
     use alloc::string::String;
 
+    fn bind_test_user_frame(proc: &mut Process, frame: &mut SyscallFrame) {
+        let base = frame as *mut SyscallFrame as u64;
+        proc.kernel_stack = VirtAddr::new(base);
+        proc.kernel_stack_top = VirtAddr::new(base + size_of::<SyscallFrame>() as u64 + 64);
+        proc.saved_frame_ptr = base;
+        proc.saved_frame_owner = proc.pid as u64;
+    }
+
     #[test]
     fn user_regs_wire_roundtrip_is_216_bytes_and_sanitizes_privileged_fields() {
         assert_eq!(USER_REGS_BYTES, 216);
         let mut proc = Process::new(0x4001, 1, String::from("ptrace-regs"), 120);
-        proc.context.cs = USER_CS;
-        proc.context.ss = USER_SS;
-        proc.context.rflags = RFLAGS_BASE;
+        // Without a verified user frame, register access must fail closed and
+        // never expose or overwrite kernel `proc.context`.
+        proc.context.rip = 0xffff_ffff_8000_abcd;
+        proc.context.rsp = 0xffff_ffff_8000_ef00;
+        assert_eq!(read_tracee_regs(&proc).err(), Some(SyscallError::EIO));
+
+        let mut frame = SyscallFrame {
+            rax: 0,
+            rcx: 0x40_0000,
+            rdx: 0,
+            rbx: 0,
+            rsp: 0x7fff_ff00_0000,
+            rbp: 0,
+            rsi: 0,
+            rdi: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: RFLAGS_BASE,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+        };
+        bind_test_user_frame(&mut proc, &mut frame);
 
         let mut regs = UserRegs::default();
         regs.words[0] = 0x1111_2222_3333_4444; // r15
         regs.words[10] = 0xaaaa_bbbb_cccc_dddd; // rax
+        regs.words[15] = 39; // orig_rax (getpid)
         regs.words[16] = 0x0000_0000_0040_1234; // rip
         regs.words[17] = 0x08; // attempted kernel CS (must be ignored)
         regs.words[18] = 0x3000 | RFLAGS_TF | 0x0041; // attempted IOPL=3 + TF + ZF + CF
@@ -1060,24 +1437,22 @@ mod wave4_ptrace_tests {
         assert_eq!(decoded.words, regs.words);
 
         write_tracee_regs(&mut proc, &decoded).expect("valid user regs accepted");
-        assert_eq!(proc.context.r15, 0x1111_2222_3333_4444);
-        assert_eq!(proc.context.rax, 0xaaaa_bbbb_cccc_dddd);
-        assert_eq!(proc.context.rip, 0x0000_0000_0040_1234);
-        assert_eq!(proc.context.rsp, 0x0000_7fff_ffff_e000);
-        assert_eq!(proc.context.cs, USER_CS, "CS must stay Ring 3");
-        assert_eq!(proc.context.ss, USER_SS, "SS must stay Ring 3");
-        assert_eq!(
-            proc.context.rflags & 0x3000,
-            0,
-            "IOPL must not be writable by ptrace"
-        );
-        assert_eq!(
-            proc.context.rflags & RFLAGS_BASE,
-            RFLAGS_BASE,
-            "IF must stay set"
-        );
-        assert_ne!(proc.context.rflags & RFLAGS_TF, 0, "TF must be settable");
+        assert_eq!(frame.r15, 0x1111_2222_3333_4444);
+        assert_eq!(frame.rax, 0xaaaa_bbbb_cccc_dddd);
+        assert_eq!(frame.rcx, 0x0000_0000_0040_1234);
+        assert_eq!(frame.rsp, 0x0000_7fff_ffff_e000);
+        assert_eq!(frame.r11 & 0x3000, 0, "IOPL must not be writable by ptrace");
+        assert_eq!(frame.r11 & RFLAGS_BASE, RFLAGS_BASE, "IF must stay set");
+        assert_ne!(frame.r11 & RFLAGS_TF, 0, "TF must be settable");
         assert_eq!(proc.fs_base, 0x0000_7f00_0000_1000);
+        // Kernel context continuation must remain completely untouched.
+        assert_eq!(proc.context.rip, 0xffff_ffff_8000_abcd);
+        assert_eq!(proc.context.rsp, 0xffff_ffff_8000_ef00);
+
+        let readback = read_tracee_regs(&proc).expect("readback succeeds with live frame");
+        assert_eq!(readback.words[15], 39);
+        assert_eq!(readback.words[17], USER_CS);
+        assert_eq!(readback.words[20], USER_SS);
 
         // Reject kernel-half RIP, RSP, FS_BASE, GS_BASE.
         for bad_idx in [16usize, 19, 21, 22] {
@@ -1111,16 +1486,120 @@ mod wave4_ptrace_tests {
     }
 
     #[test]
-    fn ptrace_single_step_and_siginfo_encoding() {
-        let mut proc = Process::new(0x4002, 1, String::from("ptrace-step"), 120);
-        assert!(proc.tracer_pid.is_none());
-        assert!(!proc.ptrace_stop_pending);
-        assert_eq!(proc.ptrace_options, 0);
+    fn ptrace_single_step_options_cow_and_dac_enforced() {
+        // Option mask rejects unwired PTRACE_O_TRACEFORK (0x2).
+        assert_eq!(PTRACE_O_MASK & 0x2, 0);
+        assert_ne!(PTRACE_O_MASK & PTRACE_O_TRACESYSGOOD, 0);
+        assert_ne!(PTRACE_O_MASK & PTRACE_O_TRACEEXEC, 0);
+        assert_ne!(PTRACE_O_MASK & PTRACE_O_EXITKILL, 0);
 
-        set_tracee_single_step(&mut proc, true);
-        assert_ne!(proc.context.rflags & RFLAGS_TF, 0);
-        set_tracee_single_step(&mut proc, false);
-        assert_eq!(proc.context.rflags & RFLAGS_TF, 0);
+        // Read-only private CoW retains read-only user PTE after breaking CoW.
+        let ro_cow =
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | cow_readonly_flag();
+        let ro_broken = ptrace_cow_broken_flags(ro_cow);
+        assert!(!ro_broken.contains(cow_readonly_flag()));
+        assert!(!ro_broken.contains(cow_flag()));
+        assert!(!ro_broken.contains(PageTableFlags::WRITABLE));
+
+        // Writable CoW restores WRITABLE after breaking CoW.
+        let rw_cow = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | cow_flag();
+        let rw_broken = ptrace_cow_broken_flags(rw_cow);
+        assert!(!rw_broken.contains(cow_flag()));
+        assert!(rw_broken.contains(PageTableFlags::WRITABLE));
+
+        // DAC: matching UIDs with strict subset of permitted capabilities MUST fail,
+        // even for uid=0 once capabilities were dropped.
+        assert_eq!(
+            ptrace_dac_permits(
+                false,
+                true,
+                true,
+                true,
+                Some(0),
+                Some(0),
+                0,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                1 << 12,
+            ),
+            (false, false)
+        );
+        // Superset of permitted caps in same user_ns + dumpable succeeds (unprivileged).
+        assert_eq!(
+            ptrace_dac_permits(
+                false,
+                true,
+                true,
+                true,
+                Some(1000),
+                Some(1000),
+                0b11,
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                0b01,
+            ),
+            (true, false)
+        );
+        // Namespaced CAP_SYS_PTRACE override succeeds with privileged=true.
+        assert_eq!(
+            ptrace_dac_permits(
+                true,
+                true,
+                false,
+                false,
+                Some(0),
+                Some(0),
+                0,
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                u64::MAX,
+            ),
+            (true, true)
+        );
+
+        let mut proc = Process::new(0x4002, 1, String::from("ptrace-step"), 120);
+        assert_eq!(
+            set_tracee_single_step(&mut proc, true),
+            Err(SyscallError::EIO),
+            "single-step without verified user frame must fail"
+        );
+        let mut frame = SyscallFrame {
+            rax: 0,
+            rcx: 0x40_0000,
+            rdx: 0,
+            rbx: 0,
+            rsp: 0x7fff_ff00_0000,
+            rbp: 0,
+            rsi: 0,
+            rdi: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: RFLAGS_BASE,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+        };
+        bind_test_user_frame(&mut proc, &mut frame);
+        set_tracee_single_step(&mut proc, true).expect("set TF on live frame");
+        assert_ne!(frame.r11 & RFLAGS_TF, 0);
+        assert!(proc.ptrace_single_step);
+        set_tracee_single_step(&mut proc, false).expect("clear TF on live frame");
+        assert_eq!(frame.r11 & RFLAGS_TF, 0);
+        assert!(!proc.ptrace_single_step);
 
         let si = make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), 42, 1000);
         assert_eq!(

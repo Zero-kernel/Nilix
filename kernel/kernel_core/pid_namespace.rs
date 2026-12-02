@@ -62,7 +62,7 @@ const PID_PATH_SLOTS: usize = MAX_PID_NS_LEVEL as usize + 1;
 
 /// Numeric exit identity survives removal of the live namespace memberships.
 /// Namespace IDs never wrap/reuse; the PCB owns this snapshot until reap.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ExitPidIdentity {
     entries: [(u64, ProcessId); PID_PATH_SLOTS],
     len: usize,
