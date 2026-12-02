@@ -17272,6 +17272,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         )>;
         let mut creds_for_exit_uid: Option<Arc<SharedCredentials>> = None;
         let mut captured_exit_uid: Option<u32> = None;
+        let had_ptrace_attachments: bool;
         // RF184-1: Removed mmap_snapshot (allocation-free validation)
 
         {
@@ -17335,6 +17336,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     dec_active_ptrace_count();
                 }
             }
+            had_ptrace_attachments = proc.ptrace_attached_count > 0;
             proc.ptrace_attached_count = 0;
             for _ in 0..proc.ptrace_exit_reports.len() {
                 dec_active_ptrace_count();
@@ -17620,9 +17622,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         if !children_to_reparent.is_empty() {
             reparent_orphans(&children_to_reparent, pid, &own_group);
         }
-        // Wave 4: Detach any tracees owned by this exiting tracer (zero-alloc scan;
-        // skipped completely when no ptrace session is active anywhere in the kernel).
-        if active_ptrace_count() > 0 {
+        // Wave 4: Detach any tracees owned by this exiting tracer (gated on the
+        // task-local attachment count so unrelated exiting processes never scan
+        // `PROCESS_TABLE`).
+        if had_ptrace_attachments {
             detach_ptrace_tracees_on_tracer_exit(pid, generation);
         }
 
@@ -18416,7 +18419,9 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 proc.ptrace_stop_event_code = 0;
                 proc.ptrace_stop_pending = false;
                 proc.ptrace_stop_sig = 0;
-                proc.ptrace_irq_rip_rflags = None;
+                // Keep `ptrace_irq_rip_rflags` intact so any `PTRACE_SETREGS`
+                // RIP/RFLAGS edits made at a breakpoint or IRQ stop are still
+                // applied by the interrupt-return path when the tracee resumes.
                 proc.ptrace_injected_sig = None;
                 proc.ptrace_injected_siginfo = None;
                 proc.ptrace_interrupt_restart = false;

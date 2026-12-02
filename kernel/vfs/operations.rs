@@ -1166,8 +1166,15 @@ impl Vfs {
                         }
                     }
                 }
-                crate::ramfs::RamFs::try_new_with_root_attrs(root_mode, root_uid, root_gid)
+                if fs_name == "tmpfs" {
+                    crate::ramfs::RamFs::try_new_tmpfs_with_root_attrs(
+                        root_mode, root_uid, root_gid,
+                    )
                     .map_err(crate::manager::fs_error_to_syscall)?
+                } else {
+                    crate::ramfs::RamFs::try_new_with_root_attrs(root_mode, root_uid, root_gid)
+                        .map_err(crate::manager::fs_error_to_syscall)?
+                }
             }
             "proc" => {
                 if non_empty_data.is_some() {
@@ -4071,13 +4078,19 @@ impl Vfs {
         let context = OperationContext::current_for_path(name)?;
         let resolved =
             self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
-        resolved.mount.fs.statfs()
+        let mut stat = resolved.mount.fs.statfs()?;
+        stat.f_flags |= resolved.mount.statfs_flags();
+        Ok(stat)
     }
 
     pub fn fstatfs(&self, fd: i32) -> Result<crate::types::FsStat, FsError> {
         let context = OperationContext::current()?;
         let handle = Self::fd_file_handle(&context, fd)?;
-        handle.filesystem().statfs()
+        let mut stat = handle.filesystem().statfs()?;
+        if let Some(mount) = handle.pinned_mount() {
+            stat.f_flags |= mount.statfs_flags();
+        }
+        Ok(stat)
     }
 
     fn pivot_pair(

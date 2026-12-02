@@ -396,6 +396,45 @@ impl Mount {
         (self.state.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOSYMFOLLOW) != 0
     }
 
+    /// Translate live mount flags (including effective superblock-wide read-only
+    /// state shared across bind aliases) into Linux `statfs.f_flags` (`ST_*`).
+    #[inline]
+    pub(crate) fn statfs_flags(&self) -> i64 {
+        const ST_RDONLY: i64 = 0x0001;
+        const ST_NOSUID: i64 = 0x0002;
+        const ST_NODEV: i64 = 0x0004;
+        const ST_NOEXEC: i64 = 0x0008;
+        const ST_VALID: i64 = 0x0020;
+        const ST_NOATIME: i64 = 0x0400;
+        const ST_NODIRATIME: i64 = 0x0800;
+        const ST_NOSYMFOLLOW: i64 = 0x2000;
+
+        let flags = self.state.flags.load(Ordering::Acquire);
+        let mut out = ST_VALID;
+        if (flags & MOUNT_FLAG_RDONLY) != 0 || self.state.fs_state.is_readonly() {
+            out |= ST_RDONLY;
+        }
+        if (flags & MOUNT_FLAG_NOSUID) != 0 {
+            out |= ST_NOSUID;
+        }
+        if (flags & MOUNT_FLAG_NODEV) != 0 {
+            out |= ST_NODEV;
+        }
+        if (flags & MOUNT_FLAG_NOEXEC) != 0 {
+            out |= ST_NOEXEC;
+        }
+        if (flags & MOUNT_FLAG_NOATIME) != 0 {
+            out |= ST_NOATIME;
+        }
+        if (flags & MOUNT_FLAG_NODIRATIME) != 0 {
+            out |= ST_NODIRATIME;
+        }
+        if (flags & MOUNT_FLAG_NOSYMFOLLOW) != 0 {
+            out |= ST_NOSYMFOLLOW;
+        }
+        out
+    }
+
     #[inline]
     pub(crate) fn propagation(&self) -> u32 {
         self.state.propagation.load(Ordering::Acquire)
