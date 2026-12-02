@@ -883,13 +883,23 @@ impl SharedFileOffset {
         owner: FileLifetime,
         fifo_end: Option<crate::ramfs::FifoEnd>,
         context: Option<alloc::boxed::Box<crate::context::OperationContext>>,
+        pre_reserved_writer: Option<crate::path::MountWriterGuard>,
         track_writable_mount: bool,
     ) {
         // SAFETY: `self` is uniquely owned before publication (`strong == 1`).
         unsafe {
             let inner = self.ptr.as_mut();
             debug_assert_eq!(inner.strong.load(Ordering::Relaxed), 1);
-            if track_writable_mount {
+            if let Some(guard) = pre_reserved_writer {
+                // Reservation was already acquired under `topology::read()` alongside
+                // `!mount.is_readonly()`; transfer it into this open file description.
+                if track_writable_mount && matches!(owner, FileLifetime::Mount(_)) {
+                    guard.consume();
+                    inner.writable_mount_guard.store(true, Ordering::Release);
+                }
+                // Otherwise `guard` drops here and releases the temporary reservation
+                // (e.g., `O_RDONLY | O_TRUNC` or special device open).
+            } else if track_writable_mount {
                 if let FileLifetime::Mount(ref mount) = owner {
                     mount.inc_active_writers();
                     inner.writable_mount_guard.store(true, Ordering::Release);
@@ -1142,6 +1152,7 @@ pub struct PreparedFileHandle {
     offset: SharedFileOffset,
     owner: Option<FileLifetime>,
     context: Option<alloc::boxed::Box<crate::context::OperationContext>>,
+    writer_guard: Option<crate::path::MountWriterGuard>,
 }
 
 #[derive(Clone)]
@@ -1175,7 +1186,16 @@ impl PreparedFileHandle {
             offset,
             owner: None,
             context: None,
+            writer_guard: None,
         })
+    }
+
+    pub(crate) fn with_writer_guard(
+        mut self,
+        writer_guard: Option<crate::path::MountWriterGuard>,
+    ) -> Self {
+        self.writer_guard = writer_guard;
+        self
     }
 
     pub fn bind_filesystem(mut self, filesystem: Arc<dyn FileSystem>) -> Self {
@@ -1245,13 +1265,28 @@ impl PreparedFileHandle {
             .status()
             .store(flags.0 & FILE_STATUS_MUTABLE, Ordering::Relaxed);
         let is_dir = inode.is_dir();
+        let is_special = fifo_end.is_some()
+            || matches!(
+                inode.open_stat().map(|s| s.file_type),
+                Ok(crate::types::FileType::CharDevice
+                    | crate::types::FileType::BlockDevice
+                    | crate::types::FileType::Fifo
+                    | crate::types::FileType::Socket)
+            );
         let fsync_is_noop_ramfs = !flags.is_path()
             && fifo_end.is_none()
             && owner.filesystem().is_volatile_noop_fsync()
             && inode.is_fsync_eligible();
-        let track_writable_mount = flags.is_writable() && !flags.is_path();
-        self.offset
-            .init_description(owner, fifo_end, self.context, track_writable_mount);
+        // Special files (e.g. /dev/null on a read-only devfs) neither fail
+        // writes with EROFS nor hold mount writer reservations against RO remount.
+        let track_writable_mount = flags.is_writable() && !flags.is_path() && !is_special;
+        self.offset.init_description(
+            owner,
+            fifo_end,
+            self.context,
+            self.writer_guard,
+            track_writable_mount,
+        );
         self.descriptor.finalize(FileHandle {
             inode,
             offset: self.offset,
@@ -1260,6 +1295,7 @@ impl PreparedFileHandle {
             seekable,
             is_dir,
             fsync_is_noop_ramfs,
+            is_special,
         })
     }
 }
@@ -1285,6 +1321,8 @@ pub struct FileHandle {
     is_dir: bool,
     /// Cached volatile-RAMFS `fsync` fast-path eligibility (1 B).
     fsync_is_noop_ramfs: bool,
+    /// True for char/block devices, FIFOs, and sockets (exempt from `MS_RDONLY` write EROFS) (1 B).
+    is_special: bool,
 }
 
 // Phase 5 invariant: `FileHandle` fits strictly inside `FileDescriptorStorage::Inline`
@@ -1313,6 +1351,7 @@ impl Clone for FileHandle {
             seekable: self.seekable,
             is_dir: self.is_dir,
             fsync_is_noop_ramfs: self.fsync_is_noop_ramfs,
+            is_special: self.is_special,
         }
     }
 }
@@ -1431,6 +1470,7 @@ impl FileHandle {
             seekable: self.seekable,
             is_dir: self.is_dir,
             fsync_is_noop_ramfs: self.fsync_is_noop_ramfs,
+            is_special: self.is_special,
         };
         Ok(prepared.finalize(detached))
     }
@@ -1473,7 +1513,7 @@ impl FileHandle {
         if !flags.is_writable() {
             return Err(FsError::BadFd);
         }
-        if self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+        if !self.is_special && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
             return Err(FsError::ReadOnly);
         }
         if let Some(fifo) = self.offset.fifo_end() {
@@ -1512,7 +1552,7 @@ impl FileHandle {
         if !flags.is_writable() {
             return Err(FsError::BadFd);
         }
-        if self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+        if !self.is_special && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
             return Err(FsError::ReadOnly);
         }
         if !self.seekable {
@@ -1596,6 +1636,7 @@ struct FileDirectRw {
     flags: OpenFlags,
     seekable: bool,
     is_dir: bool,
+    is_special: bool,
 }
 
 impl kernel_core::poll::DirectRwInline for FileDirectRw {
@@ -1680,9 +1721,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_writable() {
             return Err(SyscallError::EBADF);
         }
-        if let FileLifetime::Mount(ref m) = *self.offset.owner() {
-            if m.is_readonly() {
-                return Err(SyscallError::EROFS);
+        if !self.is_special {
+            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+                if m.is_readonly() {
+                    return Err(SyscallError::EROFS);
+                }
             }
         }
         let sync = cur_flags.is_sync();
@@ -1759,9 +1802,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_writable() {
             return Err(SyscallError::EBADF);
         }
-        if let FileLifetime::Mount(ref m) = *self.offset.owner() {
-            if m.is_readonly() {
-                return Err(SyscallError::EROFS);
+        if !self.is_special {
+            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+                if m.is_readonly() {
+                    return Err(SyscallError::EROFS);
+                }
             }
         }
         if !self.seekable {
@@ -1802,6 +1847,7 @@ impl FileOps for FileHandle {
                 flags: self.flags,
                 seekable: self.seekable,
                 is_dir: self.is_dir,
+                is_special: self.is_special,
             },
         ))
     }
@@ -1990,11 +2036,14 @@ impl FileOps for FileHandle {
             lsm::hook_file_permission(&task, inode_stat.ino, perm)
                 .map_err(|_| SyscallError::EACCES)?;
         }
+        let allow_exec = !self.pinned_mount().is_some_and(|m| m.is_noexec());
         let backing = VfsMmapBacking {
             inode: Arc::clone(&self.inode),
             _owner: self.offset.owner().clone(),
             writable: self.flags.is_writable(),
+            allow_exec,
             cached_size: core::sync::atomic::AtomicU64::new(inode_stat.size),
+            mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
         };
         let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
         Ok(arc)
@@ -2026,7 +2075,53 @@ struct VfsMmapBacking {
     inode: Arc<dyn Inode>,
     _owner: FileLifetime,
     writable: bool,
+    allow_exec: bool,
     cached_size: core::sync::atomic::AtomicU64,
+    /// Active writable `MAP_SHARED` VMA reservations pinned against `_owner`
+    /// so `MS_REMOUNT | MS_RDONLY` stays blocked even after the FD closes.
+    mount_writer_refs: core::sync::atomic::AtomicUsize,
+}
+
+impl VfsMmapBacking {
+    fn reserve_mount_writer(&self) -> Result<bool, SyscallError> {
+        if let FileLifetime::Mount(ref mount) = self._owner {
+            let _topo = crate::topology::read();
+            if mount.is_readonly() {
+                return Err(SyscallError::EROFS);
+            }
+            mount.inc_active_writers();
+            let _ = self
+                .mount_writer_refs
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn release_mount_writer(&self) {
+        if let FileLifetime::Mount(ref mount) = self._owner {
+            if self
+                .mount_writer_refs
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                mount.dec_active_writers();
+            }
+        }
+    }
+}
+
+impl Drop for VfsMmapBacking {
+    fn drop(&mut self) {
+        let remaining = self.mount_writer_refs.swap(0, Ordering::AcqRel);
+        if remaining > 0 {
+            if let FileLifetime::Mount(ref mount) = self._owner {
+                for _ in 0..remaining {
+                    mount.dec_active_writers();
+                }
+            }
+        }
+    }
 }
 
 impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
@@ -2050,6 +2145,10 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 
     fn is_writable(&self) -> bool {
         self.writable
+    }
+
+    fn allows_exec(&self) -> bool {
+        self.allow_exec
     }
 
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
@@ -2082,23 +2181,49 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn try_on_shared_mmap_attach(&self, writable: bool) -> Result<(), SyscallError> {
-        self.inode
+        let reserved = if writable {
+            self.reserve_mount_writer()?
+        } else {
+            false
+        };
+        if let Err(err) = self
+            .inode
             .try_mmap_shared_attach(writable)
             .map_err(SyscallError::from)
+        {
+            if reserved {
+                self.release_mount_writer();
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn try_on_shared_mmap_upgrade_writable(&self) -> Result<(), SyscallError> {
-        self.inode
+        let reserved = self.reserve_mount_writer()?;
+        if let Err(err) = self
+            .inode
             .try_mmap_shared_upgrade_writable()
             .map_err(SyscallError::from)
+        {
+            if reserved {
+                self.release_mount_writer();
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn on_shared_mmap_detach_with_mode(&self, writable: bool) {
         self.inode.mmap_shared_detach_with_mode(writable);
+        if writable {
+            self.release_mount_writer();
+        }
     }
 
     fn rollback_shared_mmap_writable(&self) {
         self.inode.mmap_shared_rollback_writable();
+        self.release_mount_writer();
     }
 }
 

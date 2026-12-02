@@ -415,6 +415,12 @@ pub fn syscall_dispatcher(
         // syscall is harmless (this task has no handler in its own table, so no frame
         // is ever built and the unset owner is never consulted).
         set_syscall_frame_owner(pid);
+        // Capture and validate the current CPU's syscall-frame binding BEFORE
+        // any ptrace syscall-entry stop (which can switch CPUs or let the tracer
+        // run on this CPU, clearing the per-CPU slot via `switch_context`).
+        let (entry_fp, entry_owner) = current_syscall_frame_binding();
+        let binding =
+            is_valid_frame_binding(entry_fp, entry_owner, pid).then_some((entry_fp, entry_owner));
         // Wave 4: Run ptrace syscall-entry stop (and any pending ATTACH/INTERRUPT
         // stop) BEFORE seccomp, LSM, and dispatch — with zero `Arc<Process>` held —
         // so tracer edits to `orig_rax` / arguments take full effect across seccomp,
@@ -436,6 +442,9 @@ pub fn syscall_dispatcher(
                     arg5 = new_args[5];
                 }
                 ptrace::PtraceSyscallEntryOutcome::Skip(mut ret_val) => {
+                    if let Some((fp, owner)) = binding {
+                        publish_syscall_frame_binding(fp, owner);
+                    }
                     if let Some(exit_code) =
                         ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val)
                     {
@@ -449,6 +458,12 @@ pub fn syscall_dispatcher(
                     increment_counter(TraceCounter::SyscallExit, 1);
                     terminate_self_and_halt(pid, exit_code);
                 }
+            }
+            // Republish the captured syscall-frame binding onto the (possibly
+            // new) CPU after waking from the entry stop so `syscall_entry_prepare`
+            // and the syscall-exit stop always observe the live frame.
+            if let Some((fp, owner)) = binding {
+                publish_syscall_frame_binding(fp, owner);
             }
         }
         // M0 item 5 (1b-2): SNAPSHOT the live syscall-frame binding into the PCB so
@@ -464,9 +479,8 @@ pub fn syscall_dispatcher(
         // (R154-I1: such a thread must not run one more syscall) and reports an exec
         // handed to this group leader. A member of a multi-member group always
         // snapshots: a non-leader's exec may run on this frame at syscall return.
-        let (frame_ptr, owner) = current_syscall_frame_binding();
-        let binding = is_valid_frame_binding(frame_ptr, owner, pid).then_some((frame_ptr, owner));
-        let want_snapshot = matches!(syscall_num, 15 | 59 | 322 | 517);
+        let want_snapshot =
+            matches!(syscall_num, 15 | 59 | 322 | 517) || crate::process::active_ptrace_count() > 0;
         match crate::process::syscall_entry_prepare(pid, syscall_num, &args, binding, want_snapshot)
         {
             crate::process::SyscallEntryState::Exit(exit_code) => {
@@ -583,8 +597,18 @@ pub fn syscall_dispatcher(
                     );
                 }
             }
+            drop(entry_proc);
+            let mut ret = -(e as i64);
+            if crate::process::active_ptrace_count() > 0 {
+                if let Some(pid) = entry_pid {
+                    if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret) {
+                        increment_counter(TraceCounter::SyscallExit, 1);
+                        terminate_self_and_halt(pid, exit_code);
+                    }
+                }
+            }
             increment_counter(TraceCounter::SyscallExit, 1);
-            return -(e as i64);
+            return ret;
         }
         seccomp::SeccompAction::Log => {
             // Log the violation but continue
@@ -660,8 +684,17 @@ pub fn syscall_dispatcher(
         increment_counter(TraceCounter::SyscallDenied, 1);
         // LSM denied the syscall - call exit hook and return error
         let errno = lsm_error_to_syscall(err);
-        let ret = errno.as_i64();
+        let mut ret = errno.as_i64();
         let _ = lsm::hook_syscall_exit(&lsm_ctx, ret as isize);
+        drop(entry_proc);
+        if crate::process::active_ptrace_count() > 0 {
+            if let Some(pid) = entry_pid {
+                if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret) {
+                    increment_counter(TraceCounter::SyscallExit, 1);
+                    terminate_self_and_halt(pid, exit_code);
+                }
+            }
+        }
         increment_counter(TraceCounter::SyscallExit, 1);
         return ret;
     }

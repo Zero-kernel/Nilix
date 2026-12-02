@@ -916,6 +916,11 @@ pub trait MmapFileBacking: Send + Sync {
         false
     }
 
+    /// Wave 4: Whether the backing mount allows executable mappings (`false` on `MS_NOEXEC`).
+    fn allows_exec(&self) -> bool {
+        true
+    }
+
     /// N3.2c: Load or fetch the shared `PageCacheEntry` backing `page_index`.
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
         let _ = page_index;
@@ -4547,6 +4552,16 @@ pub struct Process {
     /// on a zombie tracee (cleared when tracer consumes it, tracer exits, or natural
     /// parent transfers it to the tracer's report queue on reap).
     pub ptrace_exit_tracer: Option<(ProcessId, u64)>,
+    /// True while a consuming waiter holds a claim on `ptrace_exit_tracer` during
+    /// userspace copyout (survives concurrent natural-parent reap via transfer).
+    pub ptrace_exit_claimed: bool,
+    /// Real UID captured at process exit for `waitid` `si_uid` even after reap.
+    pub exit_uid: u32,
+    /// Per-thread signal injected by tracer via `PTRACE_CONT`/`SYSCALL`/`SINGLESTEP`/`DETACH`.
+    pub ptrace_injected_sig: Option<crate::signal::Signal>,
+    /// Number of currently attached tracees owned by this tracer (used to
+    /// pre-reserve one `ptrace_exit_reports` slot per outstanding attachment).
+    pub ptrace_attached_count: usize,
     /// Pre-reserved queue of non-child tracee exit reports transferred when the natural
     /// parent reaped a zombie before this tracer called `wait4`/`waitid`.
     pub ptrace_exit_reports: AdmittedVec<PtraceExitReport>,
@@ -5631,6 +5646,10 @@ impl Process {
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
                 ptrace_exit_tracer: _,
+                ptrace_exit_claimed: _,
+                exit_uid: _,
+                ptrace_injected_sig: _,
+                ptrace_attached_count: _,
                 ptrace_exit_reports: _,
                 priority: _,
                 dynamic_priority: _,
@@ -5779,6 +5798,10 @@ impl Process {
         addr_of_mut!((*dst).ptrace_irq_rip_rflags).write(None);
         addr_of_mut!((*dst).ptrace_siginfo).write([0u8; 128]);
         addr_of_mut!((*dst).ptrace_exit_tracer).write(None);
+        addr_of_mut!((*dst).ptrace_exit_claimed).write(false);
+        addr_of_mut!((*dst).exit_uid).write(0);
+        addr_of_mut!((*dst).ptrace_injected_sig).write(None);
+        addr_of_mut!((*dst).ptrace_attached_count).write(0);
         addr_of_mut!((*dst).ptrace_exit_reports).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).priority).write(priority);
         addr_of_mut!((*dst).dynamic_priority).write(priority);
@@ -8502,6 +8525,10 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
                 ptrace_exit_tracer: _,
+                ptrace_exit_claimed: _,
+                exit_uid: _,
+                ptrace_injected_sig: _,
+                ptrace_attached_count: _,
                 ptrace_exit_reports: _,
                 priority: _,
                 dynamic_priority: _,
@@ -8645,6 +8672,10 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_irq_rip_rflags = None;
         proc.ptrace_siginfo = [0u8; 128];
         proc.ptrace_exit_tracer = None;
+        proc.ptrace_exit_claimed = false;
+        proc.exit_uid = 0;
+        proc.ptrace_injected_sig = None;
+        proc.ptrace_attached_count = 0;
         proc.ptrace_exit_reports.clear();
         proc.priority = priority;
         proc.dynamic_priority = priority;
@@ -12483,6 +12514,9 @@ pub fn resume_job_control_locked(
 
 /// Explicitly release a debugger-owned ptrace stop (`PTRACE_CONT`,
 /// `PTRACE_SYSCALL`, `PTRACE_SINGLESTEP`, `PTRACE_DETACH`, or tracer exit).
+///
+/// Preserves any independent job-control `proc.stopped` state so detaching a
+/// seized task stopped by ordinary `SIGSTOP` does not spuriously resume it.
 pub(crate) fn resume_ptrace_stop_locked(
     proc: &mut Process,
     expected_pid: ProcessId,
@@ -12494,9 +12528,13 @@ pub(crate) fn resume_ptrace_stop_locked(
     {
         return false;
     }
-    let was_stopped = proc.ptrace_stopped || proc.stopped || proc.state == ProcessState::Stopped;
+    if !proc.ptrace_stopped {
+        return false;
+    }
     proc.ptrace_stopped = false;
-    if !was_stopped {
+    // If an independent job-control stop is also active, keep the task stopped
+    // until a matching `SIGCONT` clears `proc.stopped`.
+    if proc.stopped {
         return false;
     }
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
@@ -17130,6 +17168,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_stop_pending = false;
                 proc.ptrace_stop_sig = 0;
                 proc.ptrace_irq_rip_rflags = None;
+                proc.ptrace_injected_sig = None;
+                proc.ptrace_exit_claimed = false;
                 if parent_pid != tpid && tgen != 0 {
                     // Retain a generation-bound exit report on the zombie so a non-child
                     // tracer can still observe the exit status via wait4/waitid without
@@ -17141,6 +17181,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     dec_active_ptrace_count();
                 }
             }
+            proc.ptrace_attached_count = 0;
             for _ in 0..proc.ptrace_exit_reports.len() {
                 dec_active_ptrace_count();
             }
@@ -17175,8 +17216,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     lsm_egid = 65534;
                 }
             } // Drop creds read guard before mutable access below
-              // RF180-16: transfer the admitted chain; a dying task no longer
-              // needs namespace visibility and teardown must not allocate.
+            proc.exit_uid = lsm_uid;
+            // RF180-16: transfer the admitted chain; a dying task no longer
+            // needs namespace visibility and teardown must not allocate.
             proc.exit_pid_identity = crate::pid_namespace::ExitPidIdentity::capture(
                 proc.pid_ns_chain
                     .iter()
@@ -18063,29 +18105,54 @@ pub struct PtraceExitReport {
     pub view_pid: ProcessId,
     pub pgid: ProcessId,
     pub exit_code: i32,
+    /// Real UID captured at tracee exit so `waitid` reports accurate `si_uid`
+    /// even after the natural parent has reaped `global_pid`.
+    pub uid: u32,
     /// Atomically claimed by a consuming waiter before copying status to
     /// userspace (restored on copyout error; untouched by `WNOWAIT`).
     pub claimed: bool,
 }
 
+/// Reserve capacity in `tracer.ptrace_exit_reports` for every currently
+/// outstanding attachment plus one new attachment, so later natural-parent
+/// reaps under memory pressure never lose an exit report.
+pub(crate) fn reserve_ptrace_report_slot_locked(tracer: &mut Process) -> Result<(), SyscallError> {
+    let needed = tracer
+        .ptrace_exit_reports
+        .len()
+        .checked_add(tracer.ptrace_attached_count)
+        .and_then(|n| n.checked_add(1))
+        .ok_or(SyscallError::ENOMEM)?;
+    let extra = needed.saturating_sub(tracer.ptrace_exit_reports.len());
+    if extra > 0 {
+        tracer
+            .ptrace_exit_reports
+            .try_reserve(extra)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    Ok(())
+}
+
 /// Transfer any unconsumed non-child `ptrace_exit_tracer` report from a zombie
 /// being reaped by its natural parent into the tracer's pre-reserved report
-/// queue, preserving the natural parent's ability to reap immediately while
-/// keeping every tracee's final exit status visible to the tracer.
+/// queue, preserving both any in-flight waiter claim and the tracee's UID.
 pub(crate) fn transfer_ptrace_exit_report_on_reap(child_pid: ProcessId) {
     let Some(child_arc) = get_process(child_pid) else {
         return;
     };
-    let (tracer_pid, tracer_gen, exit_code, pgid, exit_pid_identity) = {
+    let (tracer_pid, tracer_gen, exit_code, pgid, exit_uid, claimed, exit_pid_identity) = {
         let mut child = child_arc.lock();
         let Some((tpid, tgen)) = child.ptrace_exit_tracer.take() else {
             return;
         };
+        let claimed = core::mem::take(&mut child.ptrace_exit_claimed);
         (
             tpid,
             tgen,
             child.exit_code.unwrap_or(0),
             child.thread_group.pgid(),
+            child.exit_uid,
+            claimed,
             child.exit_pid_identity,
         )
     };
@@ -18098,6 +18165,7 @@ pub(crate) fn transfer_ptrace_exit_report_on_reap(child_pid: ProcessId) {
                 ProcessState::Zombie | ProcessState::Terminated
             )
         {
+            tracer.ptrace_attached_count = tracer.ptrace_attached_count.saturating_sub(1);
             let tracer_ns = crate::pid_namespace::owning_namespace(&tracer.pid_ns_chain)
                 .unwrap_or_else(|| Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE));
             let view_pid = exit_pid_identity
@@ -18108,7 +18176,8 @@ pub(crate) fn transfer_ptrace_exit_report_on_reap(child_pid: ProcessId) {
                 view_pid,
                 pgid,
                 exit_code,
-                claimed: false,
+                uid: exit_uid,
+                claimed,
             };
             if tracer.ptrace_exit_reports.try_push(report).is_ok() {
                 stored = true;
@@ -18122,7 +18191,8 @@ pub(crate) fn transfer_ptrace_exit_report_on_reap(child_pid: ProcessId) {
 
 /// Detach every live tracee owned by `(tracer_pid, tracer_generation)` on tracer
 /// exit. Allocation-free, single table pass in canonical `PROCESS_TABLE -> Process`
-/// order, honoring `PTRACE_O_EXITKILL` and resuming ptrace-stopped tracees.
+/// order, honoring `PTRACE_O_EXITKILL` and resuming only debugger-owned ptrace
+/// stops (leaving independent job-control stops intact).
 fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation: u64) {
     let now_tick = crate::get_ticks();
     let mut fatal_post = FatalExitPost::None;
@@ -18136,6 +18206,7 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
             let mut proc = arc.lock();
             if proc.ptrace_exit_tracer == Some((tracer_pid, tracer_generation)) {
                 proc.ptrace_exit_tracer = None;
+                proc.ptrace_exit_claimed = false;
                 dec_active_ptrace_count();
             }
             if proc.tracer_pid == Some(tracer_pid) && proc.tracer_generation == tracer_generation {
@@ -18153,14 +18224,14 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 proc.ptrace_stop_pending = false;
                 proc.ptrace_stop_sig = 0;
                 proc.ptrace_irq_rip_rflags = None;
+                proc.ptrace_injected_sig = None;
                 dec_active_ptrace_count();
                 if (opts & PTRACE_O_EXITKILL_BIT) != 0 {
                     proc.ptrace_stopped = false;
                     // Signal 9 (SIGKILL) fatal exit encoding (128 + 9 = 137).
                     fatal_post =
                         fatal_post.merge(request_process_exit_locked(&mut proc, 128 + 9, now_tick));
-                } else if proc.ptrace_stopped || proc.stopped || proc.state == ProcessState::Stopped
-                {
+                } else if proc.ptrace_stopped {
                     needs_kick |= resume_ptrace_stop_locked(&mut proc, tracee_pid, tracee_gen);
                 }
             }

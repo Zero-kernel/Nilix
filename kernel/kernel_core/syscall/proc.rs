@@ -2464,6 +2464,72 @@ pub(super) struct WaitOutcome {
     pub(super) global_pid: ProcessId,
     pub(super) view_pid: ProcessId,
     pub(super) event: WaitEventKind,
+    /// Optional real UID captured before reap (used by `waitid` `si_uid` when a
+    /// non-child tracee was already reaped by its natural parent).
+    pub(super) uid: Option<u32>,
+}
+
+/// Commit or roll back a generation-bound claim on a non-child tracee exit
+/// report after `publish(&outcome)` finishes. If the natural parent reaped
+/// `child_pid` during copyout, `transfer_ptrace_exit_report_on_reap` already
+/// moved the claimed report into `owner_pid`'s `ptrace_exit_reports`, so this
+/// settles the claim seamlessly in either location without ever touching a
+/// reused PID slot.
+fn settle_nonchild_ptrace_exit_claim(
+    child_pid: ProcessId,
+    child_gen: u64,
+    owner_pid: ProcessId,
+    owner_gen: u64,
+    view_pid: ProcessId,
+    exit_code: i32,
+    commit: bool,
+) {
+    let mut settled_on_child = false;
+    if let Some(child_arc) = get_process(child_pid) {
+        let mut cg = child_arc.lock();
+        if cg.generation == child_gen
+            && cg.ptrace_exit_tracer == Some((owner_pid, owner_gen))
+            && cg.ptrace_exit_claimed
+        {
+            if commit {
+                cg.ptrace_exit_tracer = None;
+                cg.ptrace_exit_claimed = false;
+                crate::process::dec_active_ptrace_count();
+            } else {
+                cg.ptrace_exit_claimed = false;
+            }
+            settled_on_child = true;
+        }
+    }
+    if settled_on_child {
+        if commit {
+            if let Some(owner_arc) = get_process(owner_pid) {
+                let mut owner = owner_arc.lock();
+                if owner.generation == owner_gen {
+                    owner.ptrace_attached_count = owner.ptrace_attached_count.saturating_sub(1);
+                }
+            }
+        }
+        return;
+    }
+    if let Some(owner_arc) = get_process(owner_pid) {
+        let mut owner = owner_arc.lock();
+        if owner.generation == owner_gen {
+            if let Some(pos) = owner.ptrace_exit_reports.iter().position(|r| {
+                r.claimed
+                    && r.global_pid == child_pid
+                    && r.view_pid == view_pid
+                    && r.exit_code == exit_code
+            }) {
+                if commit {
+                    owner.ptrace_exit_reports.remove(pos);
+                    crate::process::dec_active_ptrace_count();
+                } else {
+                    owner.ptrace_exit_reports[pos].claimed = false;
+                }
+            }
+        }
+    }
 }
 
 /// Resolve the wake filter before publishing Blocked. A PID selector must
@@ -3123,6 +3189,7 @@ where
                         global_pid: want,
                         view_pid: want,
                         event: WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
+                        uid: Some(child.exit_uid),
                     };
                     drop(child);
                     Some((child_proc, outcome))
@@ -3376,6 +3443,7 @@ where
                     global_pid: rep.global_pid,
                     view_pid: rep.view_pid,
                     event: WaitEventKind::Exited(rep.exit_code),
+                    uid: Some(rep.uid),
                 };
                 if let Err(e) = publish(&outcome) {
                     let mut proc = parent.lock();
@@ -3459,9 +3527,16 @@ where
         // A selected zombie whose teardown/switch-out is still in flight: the
         // wake was genuine, only early (wake_reaper_after_switch follows).
         let mut selected_zombie_pending = false;
-        // `(child_pid, event, view_pid, is_ptrace_only)` — `is_ptrace_only` is
-        // true for ptrace stops AND non-child ptrace exit reports (never reap).
-        let mut reported_child: Option<(ProcessId, WaitEventKind, ProcessId, bool)> = None;
+        // `(child_pid, event, view_pid, is_ptrace_only, child_gen, uid)` —
+        // `is_ptrace_only` is true for ptrace stops AND non-child ptrace exit reports (never reap).
+        let mut reported_child: Option<(
+            ProcessId,
+            WaitEventKind,
+            ProcessId,
+            bool,
+            u64,
+            Option<u32>,
+        )> = None;
         let mut stale_pids: vec::Vec<ProcessId> = vec::Vec::new();
 
         for child_pid in child_list.as_slice().iter() {
@@ -3502,6 +3577,7 @@ where
                     // reaping the zombie (preserving the natural parent's reap).
                     if opts.exited
                         && is_ptrace_exited_for_me
+                        && !child.ptrace_exit_claimed
                         && child.ppid != pid
                         && child.state == ProcessState::Zombie
                     {
@@ -3510,12 +3586,19 @@ where
                             .load(core::sync::atomic::Ordering::Acquire)
                         {
                             let code = child.exit_code.unwrap_or(0);
+                            let cgen = child.generation;
+                            let cuid = child.exit_uid;
                             if !nowait {
-                                child.ptrace_exit_tracer = None;
-                                crate::process::dec_active_ptrace_count();
+                                child.ptrace_exit_claimed = true;
                             }
-                            reported_child =
-                                Some((*child_pid, WaitEventKind::Exited(code), view_pid, true));
+                            reported_child = Some((
+                                *child_pid,
+                                WaitEventKind::Exited(code),
+                                view_pid,
+                                true,
+                                cgen,
+                                Some(cuid),
+                            ));
                             break;
                         }
                         selected_zombie_pending = true;
@@ -3544,6 +3627,8 @@ where
                             WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
                             view_pid,
                             false,
+                            child.generation,
+                            Some(child.exit_uid),
                         ));
                         break;
                     }
@@ -3569,7 +3654,8 @@ where
                             sig,
                             event: ev_code,
                         };
-                        reported_child = Some((*child_pid, kind, view_pid, true));
+                        reported_child =
+                            Some((*child_pid, kind, view_pid, true, child.generation, None));
                         break;
                     }
                     // N2.5: Report WUNTRACED / WSTOPPED and WCONTINUED on live child leaders.
@@ -3589,6 +3675,8 @@ where
                                     WaitEventKind::Stopped(sig),
                                     view_pid,
                                     false,
+                                    child.generation,
+                                    None,
                                 ));
                                 break;
                             }
@@ -3600,8 +3688,14 @@ where
                                 child.thread_group.take_continue_event()
                             };
                             if cont {
-                                reported_child =
-                                    Some((*child_pid, WaitEventKind::Continued, view_pid, false));
+                                reported_child = Some((
+                                    *child_pid,
+                                    WaitEventKind::Continued,
+                                    view_pid,
+                                    false,
+                                    child.generation,
+                                    None,
+                                ));
                                 break;
                             }
                         }
@@ -3618,11 +3712,14 @@ where
             }
         }
 
-        if let Some((child_pid, event, parent_view_pid, is_ptrace_stop)) = reported_child {
+        if let Some((child_pid, event, parent_view_pid, is_ptrace_stop, child_gen, cached_uid)) =
+            reported_child
+        {
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid: parent_view_pid,
                 event,
+                uid: cached_uid,
             };
 
             match event {
@@ -3692,20 +3789,34 @@ where
                 WaitEventKind::Exited(exit_code) if is_ptrace_stop => {
                     // Non-child ptrace exit report: deliver status to tracer WITHOUT
                     // reaping the zombie, leaving the natural parent free to reap.
+                    // The generation-bound claim survives concurrent natural-parent reap.
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
-                            if let Some(c) = get_process(child_pid) {
-                                let mut cg = c.lock();
-                                if cg.ptrace_exit_tracer.is_none() {
-                                    cg.ptrace_exit_tracer = Some((pid, parent_generation));
-                                    crate::process::inc_active_ptrace_count();
-                                }
-                            }
+                            settle_nonchild_ptrace_exit_claim(
+                                child_pid,
+                                child_gen,
+                                pid,
+                                parent_generation,
+                                parent_view_pid,
+                                exit_code,
+                                false,
+                            );
                         }
                         let mut proc = parent.lock();
                         proc.enter_ready_at(crate::get_ticks());
                         proc.waiting_child = None;
                         return Err(e);
+                    }
+                    if !nowait {
+                        settle_nonchild_ptrace_exit_claim(
+                            child_pid,
+                            child_gen,
+                            pid,
+                            parent_generation,
+                            parent_view_pid,
+                            exit_code,
+                            true,
+                        );
                     }
                     let mut proc = parent.lock();
                     proc.waiting_child = None;
@@ -3915,12 +4026,14 @@ where
         let mut grew = false;
         // A candidate that becomes reapable without a report: poll for it.
         let mut transient = false;
-        // (child, event, view pid, ptrace_owner: Option<(tracer_pid, tracer_gen)>)
+        // (child, event, view pid, ptrace_owner, child_gen, cached_uid)
         let mut found: Option<(
             ProcessId,
             WaitEventKind,
             ProcessId,
             Option<(ProcessId, u64)>,
+            u64,
+            Option<u32>,
         )> = None;
         // Cached non-child ptrace exit report claimed from a member PCB.
         let mut cached_report: Option<(ProcessId, crate::process::PtraceExitReport)> = None;
@@ -4007,22 +4120,29 @@ where
                 selected_exists = true;
                 // Wave 4: Report non-child tracee exit status to the tracing group
                 // without reaping the zombie (preserving natural parent reap).
-                if opts.exited && !is_natural_child && child.state == ProcessState::Zombie {
+                if opts.exited
+                    && !is_natural_child
+                    && !child.ptrace_exit_claimed
+                    && child.state == ProcessState::Zombie
+                {
                     if let Some(owner) = ptrace_exit_owner {
                         if child
                             .teardown_done
                             .load(core::sync::atomic::Ordering::Acquire)
                         {
                             let code = child.exit_code.unwrap_or(0);
+                            let cgen = child.generation;
+                            let cuid = child.exit_uid;
                             if !nowait {
-                                child.ptrace_exit_tracer = None;
-                                crate::process::dec_active_ptrace_count();
+                                child.ptrace_exit_claimed = true;
                             }
                             found = Some((
                                 child_pid,
                                 WaitEventKind::Exited(code),
                                 view_pid,
                                 Some(owner),
+                                cgen,
+                                Some(cuid),
                             ));
                             break;
                         }
@@ -4065,6 +4185,8 @@ where
                         WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
                         view_pid,
                         None,
+                        child.generation,
+                        Some(child.exit_uid),
                     ));
                     break;
                 }
@@ -4087,7 +4209,14 @@ where
                             sig,
                             event: ev_code,
                         };
-                        found = Some((child_pid, kind, view_pid, Some(owner)));
+                        found = Some((
+                            child_pid,
+                            kind,
+                            view_pid,
+                            Some(owner),
+                            child.generation,
+                            None,
+                        ));
                         break;
                     }
                 }
@@ -4102,7 +4231,14 @@ where
                             child.thread_group.take_stop_event()
                         };
                         if let Some(sig) = stop_sig {
-                            found = Some((child_pid, WaitEventKind::Stopped(sig), view_pid, None));
+                            found = Some((
+                                child_pid,
+                                WaitEventKind::Stopped(sig),
+                                view_pid,
+                                None,
+                                child.generation,
+                                None,
+                            ));
                             break;
                         }
                     }
@@ -4113,7 +4249,14 @@ where
                             child.thread_group.take_continue_event()
                         };
                         if cont {
-                            found = Some((child_pid, WaitEventKind::Continued, view_pid, None));
+                            found = Some((
+                                child_pid,
+                                WaitEventKind::Continued,
+                                view_pid,
+                                None,
+                                child.generation,
+                                None,
+                            ));
                             break;
                         }
                     }
@@ -4128,6 +4271,7 @@ where
                 global_pid: rep.global_pid,
                 view_pid: rep.view_pid,
                 event: WaitEventKind::Exited(rep.exit_code),
+                uid: Some(rep.uid),
             };
             if let Err(e) = publish(&outcome) {
                 if !nowait {
@@ -4165,11 +4309,12 @@ where
         #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
         selective_wait_tests::group_wait_phase(selective_wait_tests::GroupWaitPhase::Scanned);
 
-        if let Some((child_pid, event, view_pid, ptrace_owner)) = found {
+        if let Some((child_pid, event, view_pid, ptrace_owner, child_gen, cached_uid)) = found {
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid,
                 event,
+                uid: cached_uid,
             };
             match event {
                 WaitEventKind::Stopped(sig) => {
@@ -4217,18 +4362,21 @@ where
                     }
                     return Ok(Some(outcome));
                 }
-                WaitEventKind::Exited(_) if ptrace_owner.is_some() => {
+                WaitEventKind::Exited(exit_code) if ptrace_owner.is_some() => {
+                    let (owner_pid, owner_gen) = ptrace_owner.unwrap();
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
-                            if let Some(c) = get_process(child_pid) {
-                                let mut cg = c.lock();
-                                if cg.ptrace_exit_tracer.is_none() {
-                                    cg.ptrace_exit_tracer = ptrace_owner;
-                                    crate::process::inc_active_ptrace_count();
-                                }
-                            }
+                            settle_nonchild_ptrace_exit_claim(
+                                child_pid, child_gen, owner_pid, owner_gen, view_pid, exit_code,
+                                false,
+                            );
                         }
                         return Err(e);
+                    }
+                    if !nowait {
+                        settle_nonchild_ptrace_exit_claim(
+                            child_pid, child_gen, owner_pid, owner_gen, view_pid, exit_code, true,
+                        );
                     }
                     return Ok(Some(outcome));
                 }
@@ -6018,10 +6166,12 @@ pub(super) fn sys_waitid(
         // try_read (not read): a blocking credential read here would be taken
         // while the wait path already holds process state, so a contended
         // writer could deadlock. uid 0 on contention is the fail-soft answer.
-        let uid = get_process(outcome.global_pid)
-            .map(|p| p.lock().shared_credentials())
-            .and_then(|creds| creds.try_read().map(|c| c.uid))
-            .unwrap_or(0);
+        let uid = outcome.uid.unwrap_or_else(|| {
+            get_process(outcome.global_pid)
+                .map(|p| p.lock().shared_credentials())
+                .and_then(|creds| creds.try_read().map(|c| c.uid))
+                .unwrap_or(0)
+        });
         let (si_code, si_status) = outcome.event.encode_waitid_code_status();
         write_siginfo(outcome.view_pid, uid, si_code, si_status)
     };

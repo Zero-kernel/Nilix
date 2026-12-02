@@ -1392,24 +1392,31 @@ pub(super) fn exec_from_bytes(
         proc.ptrace_stop_sig = 0;
         proc.ptrace_single_step = false;
         if proc.tracer_pid.is_some() {
-            let euid = proc
-                .shared_credentials()
-                .try_read()
-                .map(|c| c.euid)
-                .unwrap_or(0);
-            proc.ptrace_request_stop_sig = crate::signal::Signal::SIGTRAP.as_u8();
-            proc.ptrace_stop_event_code =
-                if (proc.ptrace_options as u64 & super::ptrace::PTRACE_O_TRACEEXEC) != 0 {
+            let trace_exec = (proc.ptrace_options as u64 & super::ptrace::PTRACE_O_TRACEEXEC) != 0;
+            // Queue PTRACE_EVENT_EXEC when enabled; otherwise queue the legacy
+            // post-exec SIGTRAP ONLY for legacy TRACEME/ATTACH (skip for SEIZE).
+            if trace_exec || !proc.ptrace_seized {
+                let euid = proc
+                    .shared_credentials()
+                    .try_read()
+                    .map(|c| c.euid)
+                    .unwrap_or(0);
+                proc.ptrace_request_stop_sig = crate::signal::Signal::SIGTRAP.as_u8();
+                proc.ptrace_stop_event_code = if trace_exec {
                     proc.ptrace_eventmsg = proc.pid as u64;
                     super::ptrace::PTRACE_EVENT_EXEC
                 } else {
                     0
                 };
-            proc.ptrace_siginfo = super::ptrace::make_ptrace_siginfo(
-                crate::signal::Signal::SIGTRAP.as_u8(),
-                proc.pid,
-                euid,
-            );
+                proc.ptrace_siginfo = super::ptrace::make_ptrace_siginfo(
+                    crate::signal::Signal::SIGTRAP.as_u8(),
+                    proc.pid,
+                    euid,
+                );
+            } else {
+                proc.ptrace_request_stop_sig = 0;
+                proc.ptrace_stop_event_code = 0;
+            }
         } else {
             proc.ptrace_request_stop_sig = 0;
             proc.ptrace_stop_event_code = 0;

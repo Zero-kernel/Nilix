@@ -735,13 +735,12 @@ impl Vfs {
         const MS_MGC_VAL: u64 = 0xc0ed_0000;
 
         const MS_PROPAGATION_MASK: u64 = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
-        const MS_UNSUPPORTED_FLAGS: u64 = MS_MANDLOCK | MS_POSIXACL | MS_I_VERSION;
+        const MS_UNSUPPORTED_FLAGS: u64 =
+            MS_MANDLOCK | MS_POSIXACL | MS_I_VERSION | MS_SYNCHRONOUS | MS_DIRSYNC;
         const MS_PERSISTENT_MASK: u64 = MS_RDONLY
             | MS_NOSUID
             | MS_NODEV
             | MS_NOEXEC
-            | MS_SYNCHRONOUS
-            | MS_DIRSYNC
             | MS_NOSYMFOLLOW
             | MS_NOATIME
             | MS_NODIRATIME
@@ -865,6 +864,11 @@ impl Vfs {
             if non_empty_data.is_some() {
                 return Err(SyscallError::EINVAL);
             }
+            if (flags & MS_REC) != 0 {
+                // Recursive bind-mount subtree cloning is not yet implemented;
+                // fail closed instead of silently publishing only the root mount.
+                return Err(SyscallError::EOPNOTSUPP);
+            }
             let src_path = match source {
                 Some(s) if !s.is_empty() => s,
                 _ => return Err(SyscallError::ENOENT),
@@ -959,25 +963,34 @@ impl Vfs {
             if current.inode.ino() != current.mount.fs.root_inode().ino() {
                 return Err(SyscallError::EINVAL);
             }
-            current.mount.set_propagation(new_prop);
             if (flags & MS_REC) != 0 {
-                let mut stack: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-                stack
-                    .try_push(current.mount.id)
+                // Collect every affected mount into `targets` BEFORE mutating
+                // any propagation mode so an allocation failure leaves the
+                // entire subtree completely unchanged.
+                let mut targets: mm::AdmittedVec<Arc<Mount>> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                targets
+                    .try_push(Arc::clone(&current.mount))
                     .map_err(|_| SyscallError::ENOMEM)?;
                 let mut idx = 0usize;
-                while idx < stack.len() {
-                    let parent_id = stack[idx];
+                while idx < targets.len() {
+                    let parent_id = targets[idx].id;
                     idx += 1;
                     for m in view.mounts.values() {
                         if m.parent.as_ref().map(|p| p.id) == Some(parent_id)
-                            && !stack.iter().any(|&id| id == m.id)
+                            && !targets.iter().any(|seen| seen.id == m.id)
                         {
-                            m.set_propagation(new_prop);
-                            stack.try_push(m.id).map_err(|_| SyscallError::ENOMEM)?;
+                            targets
+                                .try_push(Arc::clone(m))
+                                .map_err(|_| SyscallError::ENOMEM)?;
                         }
                     }
                 }
+                for m in targets.iter() {
+                    m.set_propagation(new_prop);
+                }
+            } else {
+                current.mount.set_propagation(new_prop);
             }
             return Ok(());
         }
@@ -1223,7 +1236,13 @@ impl Vfs {
             FinalLink::Follow
         };
         let target = self
-            .lookup_using(name, ResolveFlags::empty(), final_link, &context)
+            .lookup_using_raw(
+                name,
+                ResolveFlags::empty(),
+                final_link,
+                &context,
+                (flags & MNT_EXPIRE) == 0,
+            )
             .map_err(crate::manager::fs_error_to_syscall)?;
         lsm::hook_file_umount(&context.subject, hash_path(name), flags as u64)
             .map_err(|_| SyscallError::EPERM)?;
@@ -1343,11 +1362,26 @@ impl Vfs {
         final_link: FinalLink,
         context: &OperationContext,
     ) -> Result<ResolvedPath, FsError> {
+        self.lookup_using_raw(name, flags, final_link, context, true)
+    }
+
+    fn lookup_using_raw(
+        &self,
+        name: &str,
+        flags: ResolveFlags,
+        final_link: FinalLink,
+        context: &OperationContext,
+        clear_expire: bool,
+    ) -> Result<ResolvedPath, FsError> {
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
         let view = table.view.read();
         context.revalidate()?;
-        path::resolve(context, &view, name, flags, final_link, false)?.found()
+        let resolved = path::resolve(context, &view, name, flags, final_link, false)?.found()?;
+        if clear_expire {
+            resolved.mount.clear_expire_mark();
+        }
+        Ok(resolved)
     }
 
     #[allow(clippy::type_complexity)]
@@ -1625,17 +1659,13 @@ impl Vfs {
             if stat.is_dir() && flags.is_writable() {
                 return Err(FsError::IsDir);
             }
-            if !flags.is_path()
-                && (flags.is_writable() || flags.is_truncate())
-                && path.mount.is_readonly()
-                && !matches!(
-                    stat.file_type,
-                    FileType::CharDevice
-                        | FileType::BlockDevice
-                        | FileType::Fifo
-                        | FileType::Socket
-                )
-            {
+            let is_special = matches!(
+                stat.file_type,
+                FileType::CharDevice | FileType::BlockDevice | FileType::Fifo | FileType::Socket
+            );
+            let needs_writer_guard =
+                !flags.is_path() && (flags.is_writable() || flags.is_truncate()) && !is_special;
+            if needs_writer_guard && path.mount.is_readonly() {
                 return Err(FsError::ReadOnly);
             }
             if !flags.is_path()
@@ -1649,7 +1679,12 @@ impl Vfs {
             {
                 return Err(FsError::PermDenied);
             }
-            Ok(stat)
+            // Reserve the mount active-writer slot WHILE still holding
+            // `topology::read()`, closing the TOCTOU window against a
+            // concurrent `MS_REMOUNT | MS_RDONLY` before `finalize` / `O_TRUNC`.
+            let writer_guard =
+                needs_writer_guard.then(|| crate::path::MountWriterGuard::acquire(&path.mount));
+            Ok((stat, writer_guard))
         };
         let table = self.resolve_namespace_table(&context)?;
 
@@ -1660,7 +1695,7 @@ impl Vfs {
         // topology-validated per-CPU positive path cache for root-namespace
         // absolute paths.
         if authorize_is_noop && !flags.is_create() {
-            let (resolved, stat_summary) = {
+            let (resolved, stat_summary, writer_guard) = {
                 let _topology = topology::read();
                 let view = table.view.read();
                 context.revalidate()?;
@@ -1679,7 +1714,8 @@ impl Vfs {
                 } else {
                     None
                 };
-                let (path, open_stat) = if let Some((seq, root_mnt_id, root_ino)) = cache_key {
+                let (path, open_stat, guard) = if let Some((seq, root_mnt_id, root_ino)) = cache_key
+                {
                     if let Some(hit) = probe_open_path_cache(
                         seq,
                         view.epoch,
@@ -1689,14 +1725,14 @@ impl Vfs {
                         context.gid,
                         name,
                     ) {
-                        let st = check_file(&hit)?;
-                        (hit, st)
+                        let (st, g) = check_file(&hit)?;
+                        (hit, st, g)
                     } else {
                         let (plan, static_no_symlink) = path::resolve_at_tracked(
                             &context, &view, None, name, resolve, final_link, false,
                         )?;
                         let resolved_path = plan.found()?;
-                        let st = check_file(&resolved_path)?;
+                        let (st, g) = check_file(&resolved_path)?;
                         if static_no_symlink && st.file_type == FileType::Regular {
                             insert_open_path_cache(
                                 seq,
@@ -1709,7 +1745,7 @@ impl Vfs {
                                 &resolved_path,
                             );
                         }
-                        (resolved_path, st)
+                        (resolved_path, st, g)
                     }
                 } else {
                     let base = match base_handle {
@@ -1726,12 +1762,13 @@ impl Vfs {
                         false,
                     )?;
                     let resolved_path = plan.found()?;
-                    let st = check_file(&resolved_path)?;
-                    (resolved_path, st)
+                    let (st, g) = check_file(&resolved_path)?;
+                    (resolved_path, st, g)
                 };
                 let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
-                (path, summary)
+                (path, summary, guard)
             };
+            let prepared = prepared.with_writer_guard(writer_guard);
             let prepared = if flags.is_truncate() && flags.is_writable() {
                 prepared.try_bind_path(&resolved, context)?
             } else {
@@ -1820,7 +1857,7 @@ impl Vfs {
                     .map_err(|_| FsError::PermDenied)?;
             }
         }
-        let (resolved, created) = if let Resolution::Found(expected) = &plan {
+        let (resolved, created, writer_guard) = if let Resolution::Found(expected) = &plan {
             // Existing-file open performs zero topology mutation: revalidate
             // under a shared `topology::read()` lock instead of serializing
             // all CPUs behind `topology::write()`.
@@ -1835,9 +1872,10 @@ impl Vfs {
                 // Zero VFS structural/metadata mutations (`topology::write()`
                 // covers create/unlink/rename/mount/umount/chmod/chown/setattr),
                 // zero mount-view changes, and revalidated credentials/root/cwd
-                // prove `name` still resolves identically to `expected` with
-                // unchanged DAC/mode metadata from Pass 1.
-                (expected.clone(), false)
+                // prove `name` still resolves identically to `expected`; acquire
+                // any mount writer reservation under this same `topology::read()`.
+                let (_, guard) = check_file(expected)?;
+                (expected.clone(), false, guard)
             } else {
                 let base = match base_handle {
                     Some(h) => Some(h.resolved_path(&view)?),
@@ -1854,12 +1892,12 @@ impl Vfs {
                 )?;
                 match current {
                     Resolution::Found(current) if expected.same(&current) => {
-                        let stat = check_file(&current)?;
+                        let (stat, guard) = check_file(&current)?;
                         if Some(stat.mode_raw()) != authorized_mode {
                             return Err(FsError::Again);
                         }
                         authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
-                        (current, false)
+                        (current, false, guard)
                     }
                     _ => return Err(FsError::Again),
                 }
@@ -1908,11 +1946,13 @@ impl Vfs {
                             epoch: view.epoch,
                         },
                         true,
+                        None,
                     )
                 }
                 _ => return Err(FsError::Again),
             }
         };
+        let mut writer_guard = writer_guard;
         if created {
             resolved.mount.clear_expire_mark();
             let stat = resolved.inode.stat()?;
@@ -1947,11 +1987,14 @@ impl Vfs {
                 false,
             )?
             .found()?;
-            if !current.same(&resolved) || check_file(&current)?.mode_raw() != stat.mode.to_raw() {
+            let (cur_stat, guard) = check_file(&current)?;
+            if !current.same(&resolved) || cur_stat.mode_raw() != stat.mode.to_raw() {
                 return Err(FsError::Again);
             }
+            writer_guard = guard;
             authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
         }
+        let prepared = prepared.with_writer_guard(writer_guard);
         let fd = if flags.is_truncate() && flags.is_writable() {
             let prepared = prepared.try_bind_path(&resolved, context)?;
             resolved.inode.open(flags, prepared)?
@@ -6856,5 +6899,129 @@ mod tests {
         drop(pre_ro_fd);
         vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx())
             .expect("unmount /m2 after closing last descriptor");
+
+        // 10. Regression checks: MS_BIND|MS_REC and MS_SYNCHRONOUS return EOPNOTSUPP,
+        // stat_using clears MNT_EXPIRE, MS_NOEXEC disables mmap_backing allows_exec(),
+        // writable MAP_SHARED keeps active_writers > 0 after FD close, and inherited
+        // parent DirectoryHandles in a child mount namespace resolve to child's Mount.
+        const MS_SYNCHRONOUS: u64 = 16;
+        const MS_REC: u64 = 16384;
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                None,
+                "/m1",
+                Some("tmpfs"),
+                MS_SYNCHRONOUS,
+                None,
+                true,
+                opt_ctx(),
+            ),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        vfs.mount_syscall_with_context(
+            None,
+            "/m1",
+            Some("tmpfs"),
+            MS_NOEXEC,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("mount /m1 with MS_NOEXEC");
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("/m1"),
+                "/m2",
+                None,
+                MS_BIND | MS_REC,
+                None,
+                true,
+                opt_ctx(),
+            ),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+
+        let f_mm = vfs
+            .create_trusted("/m1/map.bin", FileMode::regular(0o644))
+            .unwrap();
+        f_mm.write_at(0, b"mmap-test").unwrap();
+        drop(f_mm);
+        let (mm_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/m1/map.bin",
+                OpenFlags::from_bits(OpenFlags::O_RDWR),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        let backing = mm_fd.mmap_backing(true).expect("mmap_backing on RW fd");
+        assert!(
+            !backing.allows_exec(),
+            "MS_NOEXEC mount must disallow PROT_EXEC on file-backed mmap"
+        );
+        backing
+            .try_on_shared_mmap_attach(true)
+            .expect("attach writable MAP_SHARED");
+        drop(mm_fd);
+        // Even after FD closes, live writable MAP_SHARED MUST block RO remount.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                None,
+                "/m1",
+                None,
+                MS_REMOUNT | MS_RDONLY,
+                None,
+                true,
+                opt_ctx(),
+            ),
+            Err(SyscallError::EBUSY)
+        );
+        backing.on_shared_mmap_detach_with_mode(true);
+        drop(backing);
+
+        // stat_using between two MNT_EXPIRE probes clears the expire mark.
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/m1", MNT_EXPIRE, true, opt_ctx()),
+            Err(SyscallError::EAGAIN)
+        );
+        vfs.stat_using("/m1/map.bin", true, root_ctx()).unwrap();
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/m1", MNT_EXPIRE, true, opt_ctx()),
+            Err(SyscallError::EAGAIN)
+        );
+
+        // Inherited parent FsContextState (root/cwd handles) in a cloned child
+        // namespace MUST canonicalize to the child's Mount so remounting `/` in
+        // the child never mutates the parent's root flags.
+        let parent_fs_state = root_ctx().fs;
+        let child_ns2 = MountNamespace::new_child(ROOT_MNT_NAMESPACE.clone()).unwrap();
+        vfs.materialize_namespace(&child_ns2).unwrap();
+        let inherited_child_ctx = OperationContext::trusted(child_ns2.clone(), parent_fs_state);
+        vfs.mount_syscall_with_context(
+            None,
+            "/",
+            None,
+            MS_REMOUNT | MS_NOEXEC,
+            None,
+            true,
+            Some(inherited_child_ctx),
+        )
+        .expect("child remount / with MS_NOEXEC via inherited handles");
+        let parent_root = vfs
+            .lookup_using("/", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap();
+        assert!(
+            !parent_root.mount.is_noexec(),
+            "parent root mount MUST NOT be mutated by child remount via inherited handles"
+        );
+        drop(parent_root);
+        vfs.remove_namespace_id(child_ns2.id());
+        vfs.umount2_syscall_with_context("/m1", 0, true, opt_ctx())
+            .expect("clean unmount /m1");
     }
 }

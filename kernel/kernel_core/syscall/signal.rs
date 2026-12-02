@@ -1563,6 +1563,12 @@ pub(super) enum SignalTailStep {
     PendingKill,
     /// Default signal action must run outside the PCB lock, then restore poll mask.
     Default(crate::signal::Signal),
+    /// Wave 4: Traced thread intercepted an unblocked non-SIGKILL signal before
+    /// applying its disposition; park for ptrace signal-delivery-stop.
+    PtraceSignalStop {
+        sig: crate::signal::Signal,
+        siginfo: crate::signal::SigInfo,
+    },
     /// Handler frame delivery (Phase 2/3) outside the PCB lock.
     Handler {
         sig: crate::signal::Signal,
@@ -1658,6 +1664,18 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
     if !proc.claim_pending(sig) {
         restore_poll_blocked_locked(&mut proc);
         return SignalTailStep::Done;
+    }
+    // Wave 4: For traced threads, stop for ptrace signal-delivery-stop BEFORE
+    // applying the signal's disposition (Handler/Default/Ignored) unless this
+    // exact signal was just injected by the tracer via PTRACE_CONT/etc.
+    if proc.tracer_pid.is_some() && sig != crate::signal::Signal::SIGKILL {
+        if proc.ptrace_injected_sig == Some(sig) {
+            proc.ptrace_injected_sig = None;
+        } else {
+            let siginfo = proc.peek_own_siginfo(sig);
+            proc.consume_own_pending(sig);
+            return SignalTailStep::PtraceSignalStop { sig, siginfo };
+        }
     }
     match crate::signal::resolve_disposition(&actions, sig) {
         crate::signal::Disposition::Handler {
@@ -1755,6 +1773,30 @@ pub(super) fn finish_signal_tail_step(
             apply_default_at_safepoint(pid, sig); // may not return
             poll_restore_sigmask_tail(pid);
             return;
+        }
+        SignalTailStep::PtraceSignalStop { sig, siginfo } => {
+            drop(proc_arc);
+            match super::ptrace::deliver_ptrace_signal_stop(pid, sig, siginfo) {
+                super::ptrace::PtraceSignalDecision::Suppress => {
+                    poll_restore_sigmask_tail(pid);
+                    return;
+                }
+                super::ptrace::PtraceSignalDecision::Fatal(exit_code) => {
+                    terminate_self_and_halt(pid, exit_code);
+                }
+                super::ptrace::PtraceSignalDecision::Deliver(deliver_sig) => {
+                    // Apply the tracer-selected signal on THIS exact thread
+                    // (re-entering Phase 1 with `ptrace_injected_sig` already set).
+                    if let Some(re_arc) = get_process(pid) {
+                        let next_step = {
+                            let proc = re_arc.lock();
+                            maybe_deliver_signal_phase1(pid, &re_arc, proc)
+                        };
+                        finish_signal_tail_step(pid, result, restart_nr, re_arc, next_step);
+                    }
+                    return;
+                }
+            }
         }
         SignalTailStep::Handler {
             sig,

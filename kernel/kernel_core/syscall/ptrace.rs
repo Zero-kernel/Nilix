@@ -51,6 +51,8 @@ pub const PTRACE_O_TRACEEXEC: u64 = 0x0000_0010;
 pub const PTRACE_O_EXITKILL: u64 = 0x0010_0000;
 /// `PTRACE_EVENT_EXEC` wait status event code (`(PTRACE_EVENT_EXEC << 16) | (SIGTRAP << 8) | 0x7f`).
 pub const PTRACE_EVENT_EXEC: u8 = 4;
+/// `PTRACE_EVENT_STOP` wait status event code (`(PTRACE_EVENT_STOP << 16) | (SIGTRAP << 8) | 0x7f`).
+pub const PTRACE_EVENT_STOP: u8 = 128;
 
 /// Valid Linux `PTRACE_O_*` option mask limited strictly to wired event producers.
 pub const PTRACE_O_MASK: u64 = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
@@ -581,6 +583,37 @@ pub(crate) enum PtraceSyscallEntryOutcome {
     Fatal(i32),
 }
 
+/// Outcome of a ptrace signal-delivery-stop when the tracee wakes.
+pub(crate) enum PtraceSignalDecision {
+    /// Tracer resumed with `data == 0` (suppress the intercepted signal).
+    Suppress,
+    /// Tracer resumed with `data == sig` (deliver this signal on this exact thread).
+    Deliver(Signal),
+    /// A fatal signal killed the tracee while parked.
+    Fatal(i32),
+}
+
+/// Deliver a ptrace signal-delivery-stop on `pid` BEFORE applying the
+/// intercepted signal's disposition, then report the tracer's resume decision.
+pub(crate) fn deliver_ptrace_signal_stop(
+    pid: ProcessId,
+    sig: Signal,
+    siginfo: crate::signal::SigInfo,
+) -> PtraceSignalDecision {
+    let si_bytes = make_ptrace_siginfo(sig.as_u8(), siginfo.pid.max(0) as usize, siginfo.uid);
+    if let Some(code) = park_tracee_in_ptrace_stop(pid, sig.as_u8(), 0, Some(si_bytes)) {
+        return PtraceSignalDecision::Fatal(code);
+    }
+    if let Some(proc_arc) = get_process(pid) {
+        let mut proc = proc_arc.lock();
+        if let Some(deliver_sig) = proc.ptrace_injected_sig {
+            proc.pending_signals.set(deliver_sig);
+            return PtraceSignalDecision::Deliver(deliver_sig);
+        }
+    }
+    PtraceSignalDecision::Suppress
+}
+
 /// Outcome of a Ring-3 `#DB` or timer-IRQ ptrace stop hook.
 pub enum PtraceTrapOutcome {
     /// Current task was not stopped by ptrace.
@@ -827,20 +860,43 @@ fn park_ring3_interrupt_stop(
         {
             return PtraceTrapOutcome::NotHandled;
         }
-        let (stop_sig, stop_event) = if is_debug_trap {
+        let (stop_sig, stop_event, sig_override_info) = if is_debug_trap {
             if !proc.ptrace_single_step && (*rflags & RFLAGS_TF) == 0 {
                 return PtraceTrapOutcome::NotHandled;
             }
             proc.ptrace_single_step = false;
             *rflags &= !RFLAGS_TF;
-            (Signal::SIGTRAP.as_u8(), 0u8)
+            (Signal::SIGTRAP.as_u8(), 0u8, None)
         } else {
             let req = core::mem::take(&mut proc.ptrace_request_stop_sig);
-            if req == 0 {
+            if req != 0 {
+                let ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+                (req, ev, None)
+            } else if proc.pending_bits() != 0 {
+                // Also intercept unblocked non-SIGKILL signals arriving at a
+                // CPU-bound traced Ring-3 thread before default termination.
+                let actions = *proc.sigactions.lock();
+                let selected = crate::signal::select_for_delivery(
+                    proc.pending_bits(),
+                    proc.blocked,
+                    proc.in_signal_handler,
+                    &actions,
+                    crate::signal::DeliveryMode::AnyActionable,
+                )
+                .filter(|&s| s != Signal::SIGKILL && proc.ptrace_injected_sig != Some(s));
+                let Some(sig) = selected else {
+                    return PtraceTrapOutcome::NotHandled;
+                };
+                if !proc.claim_pending(sig) {
+                    return PtraceTrapOutcome::NotHandled;
+                }
+                let si = proc.peek_own_siginfo(sig);
+                proc.consume_own_pending(sig);
+                let si_bytes = make_ptrace_siginfo(sig.as_u8(), si.pid.max(0) as usize, si.uid);
+                (sig.as_u8(), 0u8, Some(si_bytes))
+            } else {
                 return PtraceTrapOutcome::NotHandled;
             }
-            let ev = core::mem::take(&mut proc.ptrace_stop_event_code);
-            (req, ev)
         };
         let prev_ptr = proc.saved_frame_ptr;
         let prev_owner = proc.saved_frame_owner;
@@ -863,7 +919,9 @@ fn park_ring3_interrupt_stop(
         proc.ptrace_stop_sig = stop_sig;
         proc.ptrace_stop_event_code = stop_event;
         proc.ptrace_stop_pending = true;
-        if is_debug_trap {
+        if let Some(si_bytes) = sig_override_info {
+            proc.ptrace_siginfo = si_bytes;
+        } else if is_debug_trap {
             proc.ptrace_siginfo = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), pid, euid);
         }
         (tpid, proc.generation, prev_ptr, prev_owner)
@@ -1022,9 +1080,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             drop(pcreds);
             let (dac_ok, privileged) = ptrace_dac_permits(
                 ns_has_cap,
+                ns_ok,
                 same_user_ns,
                 self_mm_dumpable,
-                Arc::ptr_eq(&self_user_ns, &self_mm_user_ns),
                 p_ruid,
                 p_rgid,
                 p_cap_perm,
@@ -1039,11 +1097,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             if !dac_ok {
                 return Err(SyscallError::EPERM);
             }
-            // Pre-reserve exit report capacity on parent before attaching.
-            parent
-                .ptrace_exit_reports
-                .try_reserve(1)
-                .map_err(|_| SyscallError::ENOMEM)?;
+            // Pre-reserve exit report capacity for all outstanding attachments
+            // plus this new attachment before committing.
+            crate::process::reserve_ptrace_report_slot_locked(&mut parent)?;
             (
                 parent.generation,
                 lsm_process_ctx_from(&parent)?,
@@ -1087,9 +1143,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             drop(pcreds);
             let (dac_ok2, _) = ptrace_dac_permits(
                 ns_has_cap,
+                ns_ok,
                 same_user_ns,
                 self_mm_dumpable,
-                Arc::ptr_eq(&self_user_ns, &self_mm_user_ns),
                 p_ruid,
                 p_rgid,
                 p_cap_perm,
@@ -1124,7 +1180,14 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             p.ptrace_stop_pending = false;
             p.ptrace_stop_sig = 0;
             p.ptrace_irq_rip_rflags = None;
+            p.ptrace_injected_sig = None;
             inc_active_ptrace_count();
+        }
+        {
+            let mut parent = parent_arc.lock();
+            if parent.generation == parent_gen {
+                parent.ptrace_attached_count = parent.ptrace_attached_count.saturating_add(1);
+            }
         }
         bump_syscall_slow_event_seq();
         return Ok(0);
@@ -1288,13 +1351,11 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         lsm::hook_ptrace(&tracer_ctx, &target_ctx1, lsm::ptrace_op::ATTACH)
             .map_err(lsm_error_to_syscall)?;
 
-        // Re-snapshot caller's capability masks and pre-reserve a non-child exit
-        // report slot before Phase-2 commit (TOCTOU + unbounded report guard).
+        // Re-snapshot caller's capability masks and pre-reserve one exit-report
+        // slot per outstanding attachment plus this new attach before Phase-2 commit.
         let (caller_cap_eff2, caller_cap_perm2) = {
             let mut p = caller_arc.lock();
-            p.ptrace_exit_reports
-                .try_reserve(1)
-                .map_err(|_| SyscallError::ENOMEM)?;
+            crate::process::reserve_ptrace_report_slot_locked(&mut p)?;
             let creds_arc = p.shared_credentials();
             let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
             (creds.cap_effective, creds.cap_permitted)
@@ -1304,7 +1365,6 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         // Phase 2: TOCTOU re-verification & atomic attach commit.
         enum AttachStopAction {
             None,
-            NotifyAlreadyStopped,
             KickTraceeOnly,
         }
         let stop_action = {
@@ -1339,44 +1399,35 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             t.ptrace_single_step = false;
             t.ptrace_stop_event_code = 0;
             t.ptrace_irq_rip_rflags = None;
+            t.ptrace_injected_sig = None;
             inc_active_ptrace_count();
             if !is_seize {
                 let si = make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), caller_pid, caller_euid_raw);
                 t.ptrace_siginfo = si;
-                let already_safely_stopped =
-                    (t.ptrace_stopped || t.stopped || t.state == ProcessState::Stopped)
-                        && !t.on_cpu.load(core::sync::atomic::Ordering::Acquire)
-                        && tracee_saved_frame_mut(&t).is_some();
-                if already_safely_stopped {
-                    t.ptrace_stopped = true;
-                    t.ptrace_stop_sig = Signal::SIGSTOP.as_u8();
-                    t.ptrace_stop_pending = true;
-                    t.ptrace_request_stop_sig = 0;
-                    AttachStopAction::NotifyAlreadyStopped
-                } else {
-                    // Request a per-thread ptrace stop (never a process-wide
-                    // SIGSTOP that would suspend unattached sibling threads).
-                    // Consumed at syscall entry/exit or Ring-3 timer-IRQ return.
-                    t.ptrace_stopped = false;
-                    t.ptrace_request_stop_sig = Signal::SIGSTOP.as_u8();
-                    t.ptrace_stop_pending = false;
-                    if t.state == ProcessState::Blocked {
-                        t.enter_ready_at(crate::get_ticks());
-                    }
-                    AttachStopAction::KickTraceeOnly
+                // Always request a per-thread tracee-side ptrace stop so the
+                // tracee captures its exact current user registers (never
+                // reusing a potentially stale `saved_frame_ptr` from an earlier
+                // syscall on a job-control-stopped thread).
+                t.ptrace_stopped = false;
+                t.ptrace_request_stop_sig = Signal::SIGSTOP.as_u8();
+                t.ptrace_stop_pending = false;
+                if t.state == ProcessState::Blocked {
+                    t.enter_ready_at(crate::get_ticks());
                 }
+                AttachStopAction::KickTraceeOnly
             } else {
                 t.ptrace_stopped = false;
                 t.ptrace_request_stop_sig = 0;
                 AttachStopAction::None
             }
         };
+        {
+            let mut caller = caller_arc.lock();
+            caller.ptrace_attached_count = caller.ptrace_attached_count.saturating_add(1);
+        }
         bump_syscall_slow_event_seq();
         match stop_action {
             AttachStopAction::None => {}
-            AttachStopAction::NotifyAlreadyStopped => {
-                notify_tracer_of_ptrace_event(caller_pid, target_global_pid);
-            }
             AttachStopAction::KickTraceeOnly => {
                 let _ = crate::signal::kernel_kick_published();
                 let _ = crate::wait_kick::kick_broadcast();
@@ -1407,22 +1458,29 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 }
                 t.ptrace_siginfo =
                     make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), caller_pid, caller_euid_raw);
-                t.ptrace_stop_event_code = 0;
-                let already_safely_stopped =
-                    (t.ptrace_stopped || t.stopped || t.state == ProcessState::Stopped)
-                        && !t.on_cpu.load(core::sync::atomic::Ordering::Acquire)
-                        && tracee_saved_frame_mut(&t).is_some();
-                if already_safely_stopped {
-                    t.ptrace_stopped = true;
-                    t.ptrace_stop_sig = Signal::SIGTRAP.as_u8();
+                // Only reuse an already-acknowledged ptrace stop whose live
+                // frame was captured by the tracee for this exact stop.
+                let already_ptrace_stopped = t.ptrace_stopped
+                    && !t.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+                    && tracee_saved_frame_mut(&t).is_some();
+                if already_ptrace_stopped {
+                    if t.ptrace_stop_sig == 0 {
+                        t.ptrace_stop_sig = Signal::SIGTRAP.as_u8();
+                    }
+                    if t.ptrace_stop_event_code == 0 {
+                        t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
+                    }
                     t.ptrace_stop_pending = true;
                     t.ptrace_request_stop_sig = 0;
                     InterruptAction::NotifyAlreadyStopped
                 } else {
-                    // Publish the waitable stop from a tracee-side safe point
-                    // (syscall entry/exit or Ring-3 timer-IRQ return) after saving
-                    // its user registers; wake any interruptible block.
+                    // Publish the synthetic PTRACE_EVENT_STOP from a tracee-side
+                    // safe point (syscall entry/exit or Ring-3 timer-IRQ return)
+                    // after saving its current user registers.
                     t.ptrace_request_stop_sig = Signal::SIGTRAP.as_u8();
+                    if t.ptrace_stop_event_code == 0 {
+                        t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
+                    }
                     if t.state == ProcessState::Blocked {
                         t.enter_ready_at(crate::get_ticks());
                     }
@@ -1631,7 +1689,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             let is_singlestep = request == PTRACE_SINGLESTEP;
             let is_syscall = request == PTRACE_SYSCALL;
 
-            let needs_kick = {
+            let (needs_kick, fatal_post) = {
                 let mut t = target_arc.lock();
                 if t.tracer_pid != Some(caller_pid)
                     || t.tracer_generation != caller_gen
@@ -1647,6 +1705,23 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_stop_sig = 0;
                 t.ptrace_stop_event_code = 0;
                 t.ptrace_request_stop_sig = 0;
+                // Record any tracer-injected signal strictly on THIS thread
+                // (never process-directed `send_signal_kernel` which could pick
+                // a sibling thread). SIGKILL terminates immediately.
+                let mut fatal = crate::process::FatalExitPost::None;
+                t.ptrace_injected_sig = None;
+                if let Some(sig) = deliver_sig {
+                    if sig == Signal::SIGKILL {
+                        fatal = crate::process::request_process_exit_locked(
+                            &mut t,
+                            128 + 9,
+                            crate::get_ticks(),
+                        );
+                    } else {
+                        t.ptrace_injected_sig = Some(sig);
+                        t.pending_signals.set(sig);
+                    }
+                }
                 if is_detach {
                     t.tracer_pid = None;
                     t.tracer_generation = 0;
@@ -1659,16 +1734,19 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 } else {
                     t.ptrace_syscall_stop = is_syscall;
                 }
-                crate::process::resume_ptrace_stop_locked(&mut t, t_pid, t_gen)
+                let kick = crate::process::resume_ptrace_stop_locked(&mut t, t_pid, t_gen);
+                (kick, fatal)
             };
             if is_detach {
+                {
+                    let mut caller = caller_arc.lock();
+                    caller.ptrace_attached_count = caller.ptrace_attached_count.saturating_sub(1);
+                }
                 bump_syscall_slow_event_seq();
             }
-            if needs_kick {
+            let kicked_by_fatal = crate::process::finish_process_exit_request(fatal_post);
+            if needs_kick && !kicked_by_fatal {
                 let _ = crate::signal::kernel_kick_published();
-            }
-            if let Some(sig) = deliver_sig {
-                let _ = crate::signal::send_signal_kernel(target_global_pid, sig);
             }
             Ok(0)
         }
@@ -1948,7 +2026,7 @@ mod wave4_ptrace_tests {
         // Ordinary SIGCONT (`resume_job_control_locked`) MUST NOT release a
         // debugger-owned `ptrace_stopped` tracee; `resume_ptrace_stop_locked` MUST.
         proc.state = ProcessState::Stopped;
-        proc.stopped = true;
+        proc.stopped = false;
         proc.ptrace_stopped = true;
         let t_pid = proc.pid;
         let t_gen = proc.generation;
@@ -1960,6 +2038,35 @@ mod wave4_ptrace_tests {
             &mut proc, t_pid, t_gen
         ));
         assert!(!proc.ptrace_stopped);
+
+        // When both job-control `stopped` and `ptrace_stopped` are active,
+        // releasing ptrace must leave job-control `stopped` intact until SIGCONT.
+        proc.state = ProcessState::Stopped;
+        proc.stopped = true;
+        proc.ptrace_stopped = true;
+        assert!(!crate::process::resume_ptrace_stop_locked(
+            &mut proc, t_pid, t_gen
+        ));
+        assert!(!proc.ptrace_stopped);
+        assert!(proc.stopped, "job-control stop must survive ptrace resume");
+        assert_eq!(proc.state, ProcessState::Stopped);
+        assert!(crate::process::resume_job_control_locked(
+            &mut proc, t_pid, t_gen
+        ));
+        assert!(!proc.stopped);
+
+        // Tracer exit-report reservation scales with attached tracee count.
+        proc.ptrace_attached_count = 0;
+        for _ in 0..10 {
+            crate::process::reserve_ptrace_report_slot_locked(&mut proc)
+                .expect("reserve report slot");
+            proc.ptrace_attached_count += 1;
+        }
+        assert!(
+            proc.ptrace_exit_reports.capacity() >= 10,
+            "capacity should cover all attached tracees"
+        );
+        assert_eq!(PTRACE_EVENT_STOP, 128);
 
         let si = make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), 42, 1000);
         assert_eq!(

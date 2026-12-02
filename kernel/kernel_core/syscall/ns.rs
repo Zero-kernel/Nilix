@@ -69,12 +69,15 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
 
     // Snapshot every source under one PCB lock.  These Arcs pin the exact
     // parents used by the prepare phase until the atomic publication below.
-    let (tgid, current_pid_children_ns, current_mount_ns) = {
+    let (tgid, current_pid_children_ns, current_mount_ns, fs_context, fs_umask) = {
         let proc = proc_arc.lock();
+        let (fs_state, umask) = proc.fs.snapshot();
         (
             proc.tgid,
             proc.pid_ns_for_children.clone(),
             proc.mount_ns.clone(),
+            fs_state,
+            umask,
         )
     };
     let publication_sources = crate::pid_namespace::PidPublicationSources::from_leaf(Arc::clone(
@@ -120,36 +123,57 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         None
     };
 
-    let (prepared_mount_ns, mut prepared_mount_table_guard) = if flags & CLONE_NEWNS != 0 {
-        let new_ns =
-            crate::mount_namespace::clone_namespace(current_mount_ns.clone()).map_err(|e| {
-                klog!(
-                    Error,
-                    "[sys_unshare] Failed to prepare mount namespace: {:?}",
-                    e
-                );
-                match e {
-                    crate::mount_namespace::MountNsError::MaxDepthExceeded
-                    | crate::mount_namespace::MountNsError::MaxCountExceeded
-                    | crate::mount_namespace::MountNsError::NamespaceShuttingDown => {
-                        SyscallError::EAGAIN
+    let (prepared_mount_ns, mut prepared_mount_table_guard, mut prepared_fs, binding_permit) =
+        if flags & CLONE_NEWNS != 0 {
+            let new_ns = crate::mount_namespace::clone_namespace(current_mount_ns.clone())
+                .map_err(|e| {
+                    klog!(
+                        Error,
+                        "[sys_unshare] Failed to prepare mount namespace: {:?}",
+                        e
+                    );
+                    match e {
+                        crate::mount_namespace::MountNsError::MaxDepthExceeded
+                        | crate::mount_namespace::MountNsError::MaxCountExceeded
+                        | crate::mount_namespace::MountNsError::NamespaceShuttingDown => {
+                            SyscallError::EAGAIN
+                        }
+                        _ => SyscallError::ENOMEM,
                     }
-                    _ => SyscallError::ENOMEM,
-                }
-            })?;
+                })?;
 
-        // R74-2: materialization is part of PREPARE.  If either snapshot fails,
-        // both local namespace Arcs are dropped and the process remains unchanged.
-        materialize_namespace(&current_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
-        materialize_namespace(&new_ns).map_err(|_| SyscallError::ENOMEM)?;
-        let guard = PreparedMountTableGuard {
-            ns: Arc::clone(&new_ns),
-            armed: true,
+            // R74-2: materialization is part of PREPARE.  If either snapshot fails,
+            // both local namespace Arcs are dropped and the process remains unchanged.
+            materialize_namespace(&current_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
+            materialize_namespace(&new_ns).map_err(|_| SyscallError::ENOMEM)?;
+            let guard = PreparedMountTableGuard {
+                ns: Arc::clone(&new_ns),
+                armed: true,
+            };
+            // Rebind process root/cwd handles onto the cloned namespace's isolated
+            // mount view (matching `sys_setns`) so the child stops holding parent
+            // `Mount` references and remounts of `/` stay isolated from the parent.
+            // Allocating a fresh `FsContextHandle` also implicitly unshares `fs`
+            // on `CLONE_NEWNS` (matching Linux) so any `CLONE_FS` peer is unaffected.
+            let bindings = (crate::fs_context::callbacks()?.namespace_bindings)(
+                &current_mount_ns,
+                &new_ns,
+                &fs_context,
+            )?;
+            let new_fs_handle = Arc::try_new(crate::fs_context::FsContextHandle::new(
+                bindings.state,
+                fs_umask,
+            ))
+            .map_err(|_| SyscallError::ENOMEM)?;
+            (
+                Some(new_ns),
+                Some(guard),
+                Some(new_fs_handle),
+                Some(bindings.permit),
+            )
+        } else {
+            (None, None, None, None)
         };
-        (Some(new_ns), Some(guard))
-    } else {
-        (None, None)
-    };
 
     // RF180-16 COMMIT: PID lifecycle source -> PCB is the canonical lock order.
     // Process publication takes the same source lock(s) before PROCESS_TABLE and
@@ -157,7 +181,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     // creator publishing under this process. Revalidate both prepared sources
     // only after acquiring the PCB so a concurrent unshare cannot commit stale
     // snapshots. No allocation/materialization remains after the first assignment.
-    let publish = || -> Result<(), SyscallError> {
+    let publish = || -> Result<Option<Arc<crate::fs_context::FsContextHandle>>, SyscallError> {
         // RF180-15 FIX: namespace sources -> PROCESS_TABLE -> PCB. The held
         // table makes same-tgid recount and namespace publication indivisible
         // with CLONE_THREAD identity publication.
@@ -186,29 +210,39 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         let mut proc = proc_arc.lock();
         let pid_source_changed = prepared_pid_ns.is_some()
             && !Arc::ptr_eq(&proc.pid_ns_for_children, &current_pid_children_ns);
-        let mount_source_changed =
-            prepared_mount_ns.is_some() && !Arc::ptr_eq(&proc.mount_ns, &current_mount_ns);
+        let mount_source_changed = prepared_mount_ns.is_some()
+            && (!Arc::ptr_eq(&proc.mount_ns, &current_mount_ns) || !proc.fs.matches(&fs_context));
         if proc.tgid != tgid || pid_source_changed || mount_source_changed {
             return Err(SyscallError::EAGAIN);
         }
         if let Some(ref new_ns) = prepared_pid_ns {
             proc.pid_ns_for_children = new_ns.clone();
         }
+        let mut displaced_fs = None;
         if let Some(ref new_ns) = prepared_mount_ns {
             proc.mount_ns = new_ns.clone();
+            if let Some(new_fs) = prepared_fs.take() {
+                let current_umask = proc.fs.umask();
+                if current_umask != fs_umask {
+                    new_fs.set_umask(current_umask);
+                }
+                displaced_fs = Some(core::mem::replace(&mut proc.fs, new_fs));
+            }
             crate::process::bump_fs_ctx_mutation_seq();
             proc.mount_ns_for_children = new_ns.clone();
         }
-        Ok(())
+        Ok(displaced_fs)
     };
 
-    publication_sources
+    let displaced_fs = publication_sources
         .with_live_publication(publish)
         .map_err(|_| SyscallError::EAGAIN)??;
 
     if let Some(guard) = prepared_mount_table_guard.as_mut() {
         guard.commit();
     }
+    drop(binding_permit);
+    drop(displaced_fs);
 
     // Logging/audit are best-effort observations after an infallible commit;
     // they never change the syscall result or roll back one namespace leg.

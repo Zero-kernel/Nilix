@@ -2065,6 +2065,21 @@ fn send_signal_inner_with_arc(
                 proc.discard_pending(signal);
             }
             Disposition::Default(_)
+                if proc.tracer_pid.is_some()
+                    && signal != Signal::SIGKILL
+                    && (proc.blocked & signal.bit() == 0
+                        || uncatchable_mask() & signal.bit() != 0) =>
+            {
+                // Wave 4: Traced thread receiving an unblocked non-SIGKILL signal
+                // MUST stop for ptrace signal-delivery-stop BEFORE applying its
+                // default Terminate/Stop disposition, allowing the debugger to
+                // observe, modify, or suppress the signal.
+                if proc.state == ProcessState::Blocked && !proc.stopped && !proc.ptrace_stopped {
+                    proc.enter_ready_at(crate::get_ticks());
+                    needs_kick = true;
+                }
+            }
+            Disposition::Default(_)
                 if proc.blocked & signal.bit() != 0 && uncatchable_mask() & signal.bit() == 0 =>
             {
                 // Delivery is deferred. SIGCONT's generation-time resume is

@@ -269,6 +269,41 @@ impl Mount {
     }
 }
 
+/// RAII reservation of one active writer on a `Mount`'s live `MountState`.
+///
+/// Acquired while holding `topology::read()` alongside `!mount.is_readonly()`
+/// so a concurrent `MS_REMOUNT | MS_RDONLY` (which takes `topology::write()`)
+/// cannot succeed in the window between `open` validation and descriptor
+/// finalization / `O_TRUNC`.
+pub(crate) struct MountWriterGuard {
+    mount: Option<Arc<Mount>>,
+}
+
+impl MountWriterGuard {
+    #[inline]
+    pub(crate) fn acquire(mount: &Arc<Mount>) -> Self {
+        mount.inc_active_writers();
+        Self {
+            mount: Some(Arc::clone(mount)),
+        }
+    }
+
+    /// Transfer ownership of the active-writer count into a finalized
+    /// `SharedFileOffset` without decrementing on drop.
+    #[inline]
+    pub(crate) fn consume(mut self) {
+        let _ = self.mount.take();
+    }
+}
+
+impl Drop for MountWriterGuard {
+    fn drop(&mut self) {
+        if let Some(mount) = self.mount.take() {
+            mount.dec_active_writers();
+        }
+    }
+}
+
 pub(crate) struct MountView {
     pub mounts: AdmittedMap<u64, Arc<Mount>>,
     pub root: Option<u64>,
@@ -739,7 +774,10 @@ pub(crate) fn handle_path(
         .map(|handle| &handle.path)
         .ok_or(FsError::PermDenied)?;
     if view.transitions.is_empty() && original.epoch == view.epoch {
-        return Ok(original.clone());
+        // Canonicalize against `view.mounts` even at matching epoch so a handle
+        // inherited across a cloned mount namespace resolves to the child
+        // namespace's isolated `Mount` rather than aliasing the parent's `Mount`.
+        return view.canonical(original);
     }
     let mut identity = PathIdentity::of(original);
     for transition in &view.transitions {

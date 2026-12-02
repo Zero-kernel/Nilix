@@ -4656,6 +4656,9 @@ pub(super) fn sys_mmap(
         };
         let require_write = is_shared && (prot & PROT_WRITE != 0);
         let backing = cloned_fd.mmap_backing(require_write)?;
+        if (prot & PROT_EXEC) != 0 && !backing.allows_exec() {
+            return Err(SyscallError::EPERM);
+        }
         let file_size = backing.file_size()?;
         drop(cloned_fd);
         Some(crate::process::FileMmapRegion {
@@ -6146,16 +6149,26 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         for (&base, &entry) in mm.mmap_regions.iter() {
             let region_len = mmap_region_len(entry);
             let region_end = base.saturating_add(region_len);
-            if entry.is_shared() && base < end && region_end > addr {
-                if !entry.is_file() || is_target_prot_none {
-                    return Err(SyscallError::EOPNOTSUPP);
-                }
-                if (prot & PROT_WRITE) != 0 {
+            if base < end && region_end > addr {
+                if entry.is_file() && (prot & PROT_EXEC) != 0 {
                     let Some(fr) = mm.file_regions.get(&base) else {
-                        return Err(SyscallError::EACCES);
+                        return Err(SyscallError::EPERM);
                     };
-                    if !fr.backing.is_writable() {
-                        return Err(SyscallError::EACCES);
+                    if !fr.backing.allows_exec() {
+                        return Err(SyscallError::EPERM);
+                    }
+                }
+                if entry.is_shared() {
+                    if !entry.is_file() || is_target_prot_none {
+                        return Err(SyscallError::EOPNOTSUPP);
+                    }
+                    if (prot & PROT_WRITE) != 0 {
+                        let Some(fr) = mm.file_regions.get(&base) else {
+                            return Err(SyscallError::EACCES);
+                        };
+                        if !fr.backing.is_writable() {
+                            return Err(SyscallError::EACCES);
+                        }
                     }
                 }
             }
