@@ -781,6 +781,12 @@ impl FutexDeferredWakes {
 /// consistent with userspace futex-word stores/loads.
 static FUTEX_TABLE_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+#[inline]
+fn set_futex_table_len(len: usize) {
+    FUTEX_TABLE_LEN.store(len, Ordering::SeqCst);
+    kernel_core::syscall::set_futex_active_buckets(len);
+}
+
 fn lookup_bucket(key: FutexKey) -> Option<FutexBucketRef> {
     if FUTEX_TABLE_LEN.load(Ordering::SeqCst) == 0 {
         return None;
@@ -4339,7 +4345,7 @@ fn unlink_first_dead_space_bucket() -> Option<FutexQueueRef> {
             (bucket.queue.clone(), bucket.waiters.take_empty_capacity())
         };
         let removed = table.remove_retaining_capacity(&key);
-        FUTEX_TABLE_LEN.store(table.len(), Ordering::SeqCst);
+        set_futex_table_len(table.len());
         let retired = table.take_empty_capacity();
         (queue, removed, retired, retired_records)
     };
@@ -4516,7 +4522,7 @@ fn publish_futex_bucket_candidate(
     FUTEX_EVER_PUBLISHED.store(true, Ordering::Release);
     match table.insert_unique_reserved(key, owner) {
         Ok(()) => {
-            FUTEX_TABLE_LEN.store(table.len(), Ordering::SeqCst);
+            set_futex_table_len(table.len());
             FutexBucketPublish::Ready(
                 table
                     .get(&key)
@@ -4621,7 +4627,7 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
                     b.unlinked = true; // tombstone published atomically with the removal below
                     drop(b);
                     removed = table.remove_retaining_capacity(&key);
-                    FUTEX_TABLE_LEN.store(table.len(), Ordering::SeqCst);
+                    set_futex_table_len(table.len());
                     retired = table.take_empty_capacity();
                 }
             }
@@ -4684,7 +4690,7 @@ pub fn futex_drop_space(space: usize) -> usize {
             match unlinked {
                 Some((retired_records, retired_pi)) => {
                     let removed = table.remove_retaining_capacity(&key);
-                    FUTEX_TABLE_LEN.store(table.len(), Ordering::SeqCst);
+                    set_futex_table_len(table.len());
                     (
                         removed,
                         table.take_empty_capacity(),
@@ -5101,7 +5107,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
                 }
                 if table.iter().all(Option::is_none) {
                     table.clear_retaining_capacity();
-                    FUTEX_TABLE_LEN.store(0, Ordering::SeqCst);
+                    set_futex_table_len(0);
                     table.take_empty_capacity()
                 } else {
                     None

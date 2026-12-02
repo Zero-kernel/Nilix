@@ -56,8 +56,104 @@ impl OperationContext {
             .unwrap_or(&*kernel_core::ROOT_USER_NAMESPACE)
     }
 
+    #[inline]
+    pub(crate) fn with_process<R>(&self, f: impl FnOnce(&ProcessArc) -> R) -> Option<R> {
+        if let Some(p) = &self.process {
+            Some(f(p))
+        } else {
+            let pid = self.snapshot_pid?;
+            kernel_core::process::with_process_ref(pid, f)
+        }
+    }
+
     pub fn current() -> Result<Self, FsError> {
-        Self::current_using(None)
+        Self::current_with_cwd_hint(true)
+    }
+
+    /// Snapshot current task context for a pathname operation, omitting the
+    /// `cwd` clone when `path` is absolute (still verifying `cwd.is_some()`
+    /// under the lock via `snapshot_for_open(false)`).
+    pub fn current_for_path(path: &str) -> Result<Self, FsError> {
+        Self::current_with_cwd_hint(!path.starts_with('/'))
+    }
+
+    fn current_with_cwd_hint(need_cwd: bool) -> Result<Self, FsError> {
+        let pid = current_pid().ok_or(FsError::PermDenied)?;
+        let root_mnt_ns_id = kernel_core::ROOT_MNT_NAMESPACE.id();
+        let (credentials, namespace, user_namespace, fs, umask, cwd_omitted, tgid, seq0) =
+            kernel_core::process::with_process_ref(pid, |process| {
+                let proc = process.lock();
+                let seq0 = kernel_core::process::fs_ctx_mutation_seq();
+                let (fs, umask, cwd_omitted) = proc.fs.snapshot_for_open(need_cwd);
+                let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {
+                    None
+                } else {
+                    Some(proc.mount_ns.clone())
+                };
+                let user_ns = if proc.user_ns.is_root() {
+                    None
+                } else {
+                    Some(proc.user_ns.clone())
+                };
+                (
+                    proc.shared_credentials(),
+                    mount_ns,
+                    user_ns,
+                    fs,
+                    umask,
+                    cwd_omitted,
+                    proc.tgid,
+                    seq0,
+                )
+            })
+            .ok_or(FsError::PermDenied)?;
+        let authorization = credentials
+            .try_begin_authorization()
+            .ok_or(FsError::PermDenied)?;
+        // Fast path: if no filesystem, namespace, or credential mutation ran
+        // anywhere in the kernel between Lock #1 and `try_begin_authorization()`,
+        // the snapshot is already consistent — skip Lock #2 and `ProcessArc` clone.
+        let (process, snapshot_seq) = if kernel_core::process::fs_ctx_mutation_seq() == seq0 {
+            (None, seq0)
+        } else {
+            let process = get_process(pid).ok_or(FsError::PermDenied)?;
+            let seq = {
+                let proc = process.lock();
+                let seq = kernel_core::process::fs_ctx_mutation_seq();
+                let expected_mnt = namespace
+                    .as_ref()
+                    .unwrap_or(&*kernel_core::ROOT_MNT_NAMESPACE);
+                let expected_usr = user_namespace
+                    .as_ref()
+                    .unwrap_or(&*kernel_core::ROOT_USER_NAMESPACE);
+                let fs_ok = if cwd_omitted {
+                    proc.fs.matches_root(&fs)
+                } else {
+                    proc.fs.matches(&fs)
+                };
+                if !proc.credentials_match_authorization(&authorization)
+                    || !Arc::ptr_eq(&proc.mount_ns, expected_mnt)
+                    || !Arc::ptr_eq(&proc.user_ns, expected_usr)
+                    || !fs_ok
+                {
+                    return Err(FsError::PermDenied);
+                }
+                seq
+            };
+            (Some(process), seq)
+        };
+        Self::finish_from_parts(
+            pid,
+            tgid,
+            process,
+            authorization,
+            namespace,
+            user_namespace,
+            fs,
+            umask,
+            snapshot_seq,
+            cwd_omitted,
+        )
     }
 
     pub fn current_using(existing: Option<&CredentialAuthorization>) -> Result<Self, FsError> {

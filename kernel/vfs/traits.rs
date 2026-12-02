@@ -234,6 +234,14 @@ pub trait FileSystem: Send + Sync {
     fn check_io_health(&self) -> Result<(), FsError> {
         Ok(())
     }
+
+    /// True ONLY for volatile in-memory filesystems (e.g. `RamFs`) whose
+    /// `flush_buffered()` and `sync()` are guaranteed infallible no-ops on
+    /// regular/directory/symlink inodes. Enables a leaf-safe `fsync`/`fdatasync`
+    /// fast path without releasing the PCB lock.
+    fn is_volatile_noop_fsync(&self) -> bool {
+        false
+    }
 }
 
 /// Lightweight DAC permission metadata (`perm`, `uid`, `gid`) used during
@@ -354,6 +362,31 @@ pub trait Inode: Send + Sync {
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         let _ = offset;
         Err(FsError::NotDir)
+    }
+
+    /// True if `readdir_dirent64_batch` is implemented for this inode so
+    /// `vfs_readdir_callback` avoids zeroing a 4 KiB stack buffer on fallback FSs.
+    fn supports_dirent64_batch(&self) -> bool {
+        false
+    }
+
+    /// Optional zero-allocation O(N) Linux `linux_dirent64` batch serializer.
+    /// Writes complete 8-byte-aligned wire records into `dst` starting at
+    /// `start_offset`, returning `Some(Ok((bytes_written, next_offset)))` on
+    /// success, `Some(Err(FsError::Invalid))` if the first entry exceeds
+    /// `dst.len()`, or `None` to fall back to per-entry `readdir()`.
+    fn readdir_dirent64_batch(
+        &self,
+        _start_offset: usize,
+        _dst: &mut [u8],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        None
+    }
+
+    /// True if this inode's file type is eligible for `fsync`/`fdatasync`
+    /// (`Regular`, `Directory`, or `Symlink`) without consulting `stat()`.
+    fn is_fsync_eligible(&self) -> bool {
+        false
     }
 
     /// Read data at given offset
@@ -530,6 +563,16 @@ struct SharedFileOffsetInner {
     /// Released automatically when the last strong reference to this open file
     /// description drops, with zero ABA against the recycle pool.
     flock_owner_id: AtomicU64,
+    /// Open-file-description filesystem/mount lifetime owner (moved here from
+    /// `FileHandle` so `FileHandle` fits in 40B `FileDescriptorStorage::Inline`
+    /// and `dup`/`read`/`write` skip cloning `FileLifetime`).
+    owner: ManuallyDrop<Option<FileLifetime>>,
+    /// N2.3: Active FIFO endpoint guard for named pipe open file descriptions.
+    fifo_end: ManuallyDrop<Option<crate::ramfs::FifoEnd>>,
+    /// True only between `PreparedFileHandle::finalize` and `finish_open()`.
+    has_pending_context: core::sync::atomic::AtomicBool,
+    pending_context:
+        ManuallyDrop<spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>>,
     /// Initialized before publication and moved out only by the last weak
     /// owner, immediately before the backing allocation is deallocated.
     charge: MaybeUninit<HeapCharge>,
@@ -783,6 +826,13 @@ impl SharedFileOffset {
                 core::ptr::write(&mut inner.value, ManuallyDrop::new(spin::Mutex::new(0)));
                 inner.status.store(0, Ordering::Relaxed);
                 inner.flock_owner_id.store(0, Ordering::Relaxed);
+                core::ptr::write(&mut inner.owner, ManuallyDrop::new(None));
+                core::ptr::write(&mut inner.fifo_end, ManuallyDrop::new(None));
+                inner.has_pending_context.store(false, Ordering::Relaxed);
+                core::ptr::write(
+                    &mut inner.pending_context,
+                    ManuallyDrop::new(spin::Mutex::new(None)),
+                );
             }
             return Ok(Self { ptr });
         }
@@ -798,6 +848,10 @@ impl SharedFileOffset {
             value: ManuallyDrop::new(spin::Mutex::new(0)),
             status: AtomicU32::new(0),
             flock_owner_id: AtomicU64::new(0),
+            owner: ManuallyDrop::new(None),
+            fifo_end: ManuallyDrop::new(None),
+            has_pending_context: core::sync::atomic::AtomicBool::new(false),
+            pending_context: ManuallyDrop::new(spin::Mutex::new(None)),
             charge: MaybeUninit::uninit(),
         })
         .map_err(|_| FsError::NoMem)?;
@@ -805,6 +859,9 @@ impl SharedFileOffset {
             Ok(charge) => charge,
             Err(_) => {
                 unsafe {
+                    ManuallyDrop::drop(&mut inner.pending_context);
+                    ManuallyDrop::drop(&mut inner.fifo_end);
+                    ManuallyDrop::drop(&mut inner.owner);
                     ManuallyDrop::drop(&mut inner.value);
                 }
                 return Err(FsError::NoMem);
@@ -813,6 +870,71 @@ impl SharedFileOffset {
         inner.charge.write(charge);
         let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(inner)) };
         Ok(Self { ptr })
+    }
+
+    /// Initialize open-file-description metadata on a freshly-created unique
+    /// `SharedFileOffset` (`strong == 1, weak == 1`) before publication.
+    fn init_description(
+        &mut self,
+        owner: FileLifetime,
+        fifo_end: Option<crate::ramfs::FifoEnd>,
+        context: Option<alloc::boxed::Box<crate::context::OperationContext>>,
+    ) {
+        // SAFETY: `self` is uniquely owned before publication (`strong == 1`).
+        unsafe {
+            let inner = self.ptr.as_mut();
+            debug_assert_eq!(inner.strong.load(Ordering::Relaxed), 1);
+            *inner.owner = Some(owner);
+            *inner.fifo_end = fifo_end;
+            let has_ctx = context.is_some();
+            *inner.pending_context.get_mut() = context;
+            inner.has_pending_context.store(has_ctx, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn owner(&self) -> &FileLifetime {
+        // SAFETY: initialized by `init_description` before any `FileHandle`
+        // is constructed and kept live by this strong reference.
+        unsafe {
+            self.ptr
+                .as_ref()
+                .owner
+                .as_ref()
+                .expect("FileHandle SharedFileOffset missing FileLifetime owner")
+        }
+    }
+
+    #[inline]
+    fn fifo_end(&self) -> Option<&crate::ramfs::FifoEnd> {
+        unsafe { self.ptr.as_ref().fifo_end.as_ref() }
+    }
+
+    #[inline]
+    fn has_pending_context(&self) -> bool {
+        unsafe {
+            self.ptr
+                .as_ref()
+                .has_pending_context
+                .load(Ordering::Acquire)
+        }
+    }
+
+    #[inline]
+    fn assert_finalized(&self, msg: &str) {
+        if self.has_pending_context() {
+            let inner = unsafe { self.ptr.as_ref() };
+            assert!(inner.pending_context.lock().is_none(), "{msg}");
+        }
+    }
+
+    pub(crate) fn take_pending_context(
+        &self,
+    ) -> Option<alloc::boxed::Box<crate::context::OperationContext>> {
+        let inner = unsafe { self.ptr.as_ref() };
+        let ctx = inner.pending_context.lock().take();
+        inner.has_pending_context.store(false, Ordering::Release);
+        ctx
     }
 
     #[inline]
@@ -897,8 +1019,18 @@ impl Drop for SharedFileOffset {
                 crate::flock::release_owner(owner_id);
             }
         }
+        // SAFETY: `strong` just transitioned 1 -> 0 with Release/Acquire
+        // synchronization, so no other strong handle exists. Live
+        // `WeakSharedFileOffset` handles may concurrently read `strong`/`weak`
+        // via shared references, so we MUST NOT construct `&mut SharedFileOffsetInner`
+        // (which would assert `noalias` over the whole struct); project each
+        // payload field directly from the raw pointer, matching `Arc::drop_slow`.
         unsafe {
-            ManuallyDrop::drop(&mut self.ptr.as_mut().value);
+            let raw = self.ptr.as_ptr();
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).pending_context));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).fifo_end));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).owner));
+            ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).value));
         }
         release_shared_offset_weak(self.ptr);
     }
@@ -1077,7 +1209,7 @@ impl PreparedFileHandle {
     }
 
     fn finalize_inner(
-        self,
+        mut self,
         inode: Arc<dyn Inode>,
         flags: OpenFlags,
         seekable: bool,
@@ -1096,46 +1228,51 @@ impl PreparedFileHandle {
         self.offset
             .status()
             .store(flags.0 & FILE_STATUS_MUTABLE, Ordering::Relaxed);
-        let has_pending_context = self.context.is_some();
         let is_dir = inode.is_dir();
+        let fsync_is_noop_ramfs = !flags.is_path()
+            && fifo_end.is_none()
+            && owner.filesystem().is_volatile_noop_fsync()
+            && inode.is_fsync_eligible();
+        self.offset.init_description(owner, fifo_end, self.context);
         self.descriptor.finalize(FileHandle {
             inode,
             offset: self.offset,
+            cap_id: core::sync::atomic::AtomicU64::new(0), // U.S2 SLICE-3B: born uninitialized; set at install
             flags,
             seekable,
             is_dir,
-            cap_id: core::sync::atomic::AtomicU64::new(0), // U.S2 SLICE-3B: born uninitialized; set at install
-            owner,
-            has_pending_context: core::sync::atomic::AtomicBool::new(has_pending_context),
-            pending_context: spin::Mutex::new(self.context),
-            fifo_end,
+            fsync_is_noop_ramfs,
         })
     }
 }
 
 #[non_exhaustive]
 pub struct FileHandle {
-    /// The underlying inode
+    /// The underlying inode (16 B). Drops BEFORE `offset` so `FileLifetime`
+    /// inside `SharedFileOffsetInner` outlives the inode drop.
     pub inode: Arc<dyn Inode>,
-    owner: FileLifetime,
-    pub(crate) has_pending_context: core::sync::atomic::AtomicBool,
-    pub(crate) pending_context:
-        spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>,
-    /// Current file offset (shared via Arc for clone to share offset)
+    /// Current file offset + shared open-file-description state (`owner`,
+    /// `fifo_end`, `pending_context`) (8 B).
     pub offset: SharedFileOffset,
-    /// Original immutable access/creation flags. Read current status via flags().
+    /// U.S2 SLICE-3B: Capability ID for this regular file handle (`0` = unset,
+    /// write-once via CAS so dup/fork clones share capability identity while
+    /// `SCM_RIGHTS` detached transfers start unbound) (8 B).
+    pub(crate) cap_id: core::sync::atomic::AtomicU64,
+    /// Original immutable access/creation flags. Read current status via flags() (4 B).
     flags: OpenFlags,
-    /// Whether this handle supports seeking
+    /// Whether this handle supports seeking (1 B).
     pub seekable: bool,
     /// Cached directory bit captured at open() time so `try_seek_fast` can allow
-    /// Linux-compatible directory `lseek(SEEK_SET/SEEK_CUR)` under `Process.lock()`.
+    /// Linux-compatible directory `lseek(SEEK_SET/SEEK_CUR)` under `Process.lock()` (1 B).
     is_dir: bool,
-    /// U.S2 SLICE-3B: Capability ID for this regular file handle (`0` = unset,
-    /// write-once via CAS so dup/fork clones share capability identity).
-    pub(crate) cap_id: core::sync::atomic::AtomicU64,
-    /// N2.3: Active FIFO endpoint guard when this handle refers to an open named pipe.
-    fifo_end: Option<crate::ramfs::FifoEnd>,
+    /// Cached volatile-RAMFS `fsync` fast-path eligibility (1 B).
+    fsync_is_noop_ramfs: bool,
 }
+
+// Phase 5 invariant: `FileHandle` fits strictly inside `FileDescriptorStorage::Inline`
+// (5 * 8 = 40 bytes), eliminating per-descriptor heap/recycle-pool locking on every
+// `open`, `dup*`, `fork`, and `close`.
+const _: () = assert!(core::mem::size_of::<FileHandle>() <= 40);
 
 /// R41-3 FIX: Implement Clone for FileHandle to allow dropping process lock before I/O.
 ///
@@ -1147,24 +1284,17 @@ pub struct FileHandle {
 /// U.S2 SLICE-3B: Clone also copies the cap_id if set.
 impl Clone for FileHandle {
     fn clone(&self) -> Self {
-        if self.has_pending_context.load(Ordering::Acquire) {
-            assert!(
-                self.pending_context.lock().is_none(),
-                "unfinalized file handle cloned"
-            );
-        }
+        self.offset
+            .assert_finalized("unfinalized file handle cloned");
         let raw_cap = self.cap_id.load(Ordering::Acquire);
         Self {
             inode: Arc::clone(&self.inode),
-            owner: self.owner.clone(),
-            has_pending_context: core::sync::atomic::AtomicBool::new(false),
-            pending_context: spin::Mutex::new(None),
             offset: self.offset.clone(),
+            cap_id: core::sync::atomic::AtomicU64::new(raw_cap),
             flags: self.flags,
             seekable: self.seekable,
             is_dir: self.is_dir,
-            cap_id: core::sync::atomic::AtomicU64::new(raw_cap),
-            fifo_end: self.fifo_end.clone(),
+            fsync_is_noop_ramfs: self.fsync_is_noop_ramfs,
         }
     }
 }
@@ -1195,7 +1325,7 @@ impl FileHandle {
                 // unlinked descriptors no longer in the fs dirty registry)
                 // before issuing the filesystem-wide durability barrier.
                 self.inode.flush_buffered()?;
-                self.owner.filesystem().sync()
+                self.offset.owner().filesystem().sync()
             }
             // Linux has no fsync for these. Raw block nodes refuse because
             // devfs has no route to the driver barrier.
@@ -1214,7 +1344,7 @@ impl FileHandle {
         }
         match self.inode.stat()?.mode.file_type {
             FileType::Regular | FileType::Directory | FileType::Symlink | FileType::BlockDevice => {
-                self.owner.filesystem().check_io_health()?;
+                self.offset.owner().filesystem().check_io_health()?;
                 self.inode.flush_buffered()?;
                 Ok(true)
             }
@@ -1227,11 +1357,11 @@ impl FileHandle {
     }
 
     pub(crate) fn filesystem(&self) -> &Arc<dyn FileSystem> {
-        self.owner.filesystem()
+        self.offset.owner().filesystem()
     }
 
     pub(crate) fn pinned_mount(&self) -> Option<&Arc<crate::path::Mount>> {
-        match &self.owner {
+        match self.offset.owner() {
             FileLifetime::Mount(mount) => Some(mount),
             FileLifetime::Filesystem(_) => None,
         }
@@ -1251,7 +1381,7 @@ impl FileHandle {
 
     /// True if this open handle is a named FIFO endpoint.
     pub fn is_fifo(&self) -> bool {
-        self.fifo_end.is_some()
+        self.offset.fifo_end().is_some()
     }
 
     /// N2.3: Transactional read from a named FIFO open handle (honoring O_NONBLOCK).
@@ -1260,7 +1390,7 @@ impl FileHandle {
         buf: &mut [u8],
         commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
     ) -> Result<usize, FsError> {
-        let fifo = self.fifo_end.as_ref().ok_or(FsError::Invalid)?;
+        let fifo = self.offset.fifo_end().ok_or(FsError::Invalid)?;
         fifo.read_with_commit(buf, self.flags().is_nonblock(), commit)
     }
 
@@ -1272,24 +1402,17 @@ impl FileHandle {
     /// N4.1 (`SCM_RIGHTS`): clone this handle with a fresh unbound `cap_id`
     /// so the receiving process can install its own capability entry.
     fn try_clone_detached_descriptor(&self) -> Result<FileDescriptor, ()> {
-        if self.has_pending_context.load(Ordering::Acquire) {
-            assert!(
-                self.pending_context.lock().is_none(),
-                "unfinalized file handle cloned for transfer"
-            );
-        }
+        self.offset
+            .assert_finalized("unfinalized file handle cloned for transfer");
         let prepared = FileDescriptor::try_prepare(HeapClass::Vfs)?;
         let detached = Self {
             inode: Arc::clone(&self.inode),
-            owner: self.owner.clone(),
-            has_pending_context: core::sync::atomic::AtomicBool::new(false),
-            pending_context: spin::Mutex::new(None),
             offset: self.offset.clone(),
+            cap_id: core::sync::atomic::AtomicU64::new(0),
             flags: self.flags,
             seekable: self.seekable,
             is_dir: self.is_dir,
-            cap_id: core::sync::atomic::AtomicU64::new(0),
-            fifo_end: self.fifo_end.clone(),
+            fsync_is_noop_ramfs: self.fsync_is_noop_ramfs,
         };
         Ok(prepared.finalize(detached))
     }
@@ -1315,7 +1438,7 @@ impl FileHandle {
         if !self.flags().is_readable() {
             return Err(FsError::BadFd);
         }
-        if let Some(ref fifo) = self.fifo_end {
+        if let Some(fifo) = self.offset.fifo_end() {
             let mut nop = |_: &[u8]| Ok(());
             return fifo.read_with_commit(buf, self.flags().is_nonblock(), &mut nop);
         }
@@ -1332,7 +1455,7 @@ impl FileHandle {
         if !flags.is_writable() {
             return Err(FsError::BadFd);
         }
-        if let Some(ref fifo) = self.fifo_end {
+        if let Some(fifo) = self.offset.fifo_end() {
             return fifo.write(data, flags.is_nonblock());
         }
 
@@ -1445,7 +1568,6 @@ impl FileHandle {
 /// re-entering `PROCESS_TABLE.read()` + `Process.lock()` through `fd_read_callback`.
 struct FileDirectRw {
     inode: Arc<dyn Inode>,
-    _owner: FileLifetime,
     offset: SharedFileOffset,
     flags: OpenFlags,
     seekable: bool,
@@ -1534,16 +1656,31 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_writable() {
             return Err(SyscallError::EBADF);
         }
+        let sync = cur_flags.is_sync();
+        // R178-21 / RF178-17: match `FileHandle::write` — use inode-level
+        // atomic `append_write*` for O_APPEND and `write_buffered_at` for
+        // non-O_SYNC writes so ext2 buffered writeback and multi-FD append
+        // atomicity are preserved identically.
         let mut offset = self.offset.lock();
-        let write_pos = if cur_flags.is_append() {
-            self.inode.stat().map_err(SyscallError::from)?.size
-        } else {
-            *offset
-        };
-        let written = self
-            .inode
-            .write_at(write_pos, buf)
+        if cur_flags.is_append() {
+            let (written, final_offset) = if sync {
+                self.inode.append_write(buf)
+            } else {
+                self.inode.append_write_buffered(buf)
+            }
             .map_err(SyscallError::from)?;
+            if self.seekable {
+                *offset = final_offset;
+            }
+            return Ok(written);
+        }
+        let write_pos = *offset;
+        let written = if sync {
+            self.inode.write_at(write_pos, buf)
+        } else {
+            self.inode.write_buffered_at(write_pos, buf)
+        }
+        .map_err(SyscallError::from)?;
         if self.seekable {
             *offset = write_pos.saturating_add(written as u64);
         }
@@ -1621,19 +1758,28 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
 
 impl FileOps for FileHandle {
     fn direct_rw_arm(&self) -> Option<kernel_core::poll::OwnedDirectRw> {
-        if self.fifo_end.is_some() || self.has_pending_context.load(Ordering::Acquire) {
+        if self.offset.fifo_end().is_some() || self.offset.has_pending_context() {
             return None;
         }
         Some(kernel_core::poll::OwnedDirectRw::from_inline_ops(
             FileDirectRw {
                 inode: Arc::clone(&self.inode),
-                _owner: self.owner.clone(),
                 offset: self.offset.clone(),
                 flags: self.flags,
                 seekable: self.seekable,
                 is_dir: self.is_dir,
             },
         ))
+    }
+
+    fn try_fsync_fast(&self) -> Option<Result<(), SyscallError>> {
+        if self.fsync_is_noop_ramfs {
+            Some(Ok(()))
+        } else if self.flags.is_path() {
+            Some(Err(SyscallError::EBADF))
+        } else {
+            None
+        }
     }
 
     fn try_seek_fast(&self, offset: i64, whence: i32) -> Option<Result<u64, SyscallError>> {
@@ -1670,7 +1816,7 @@ impl FileOps for FileHandle {
         Some(Ok(new_offset))
     }
     fn poll_arm(&self) -> kernel_core::poll::PollArm {
-        if let Some(ref fifo) = self.fifo_end {
+        if let Some(fifo) = self.offset.fifo_end() {
             return fifo.poll_arm();
         }
         if self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
@@ -1783,7 +1929,7 @@ impl FileOps for FileHandle {
         if self.flags.is_path() {
             return Err(SyscallError::EBADF);
         }
-        if self.fifo_end.is_some() {
+        if self.offset.fifo_end().is_some() {
             return Err(SyscallError::ENODEV);
         }
         let inode_stat = self.inode.stat().map_err(SyscallError::from)?;
@@ -1812,7 +1958,7 @@ impl FileOps for FileHandle {
         }
         let backing = VfsMmapBacking {
             inode: Arc::clone(&self.inode),
-            _owner: self.owner.clone(),
+            _owner: self.offset.owner().clone(),
             writable: self.flags.is_writable(),
             cached_size: core::sync::atomic::AtomicU64::new(inode_stat.size),
         };
@@ -2208,7 +2354,13 @@ mod rf180_37_tests {
 
         let cloned = original.try_clone().expect("fallible descriptor clone");
         let two_descriptors = mm::heap_class_snapshot(HeapClass::Vfs);
-        assert!(two_descriptors.committed_bytes > one_descriptor.committed_bytes);
+        // Phase 5: `FileHandle` (<= 40B) is stored inline in `FileDescriptor`,
+        // so cloning shares the admitted `SharedFileOffsetInner` with zero extra
+        // VFS heap charge.
+        assert_eq!(
+            two_descriptors.committed_bytes,
+            one_descriptor.committed_bytes
+        );
         let cloned_handle = cloned
             .as_any()
             .downcast_ref::<FileHandle>()
@@ -2223,7 +2375,7 @@ mod rf180_37_tests {
         assert_eq!(
             mm::heap_class_snapshot(HeapClass::Vfs),
             one_descriptor,
-            "dropping one descriptor must release exactly one outer allocation"
+            "dropping one inline descriptor must keep the shared offset charge intact"
         );
         let cloned_handle = cloned
             .as_any()
@@ -2239,7 +2391,7 @@ mod rf180_37_tests {
         drop(cloned);
         let weak_only = mm::heap_class_snapshot(HeapClass::Vfs);
         assert!(weak_only.committed_bytes > before.committed_bytes);
-        assert!(weak_only.committed_bytes < one_descriptor.committed_bytes);
+        assert_eq!(weak_only.committed_bytes, one_descriptor.committed_bytes);
         assert!(weak.upgrade().is_none());
 
         drop(weak);

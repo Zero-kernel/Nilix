@@ -793,6 +793,15 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Lock-order-safe fast `fsync`/`fdatasync` under `Process` lock for
+    /// descriptors whose durability barrier is a guaranteed infallible no-op
+    /// (e.g., non-`O_PATH` `RamFs` files) or immediate `EBADF` (`O_PATH`).
+    /// Returns `None` for persistent/device-backed descriptors so the caller
+    /// drops `Process` lock before issuing the VFS/block barrier.
+    fn try_fsync_fast(&self) -> Option<Result<(), SyscallError>> {
+        None
+    }
+
     /// N3.2b: Acquire a regular-file backing handle for `mmap(2)`.
     ///
     /// Called OUTSIDE `Process` lock on a cloned `FileDescriptor` so inode stat,
@@ -11125,7 +11134,11 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             }
             None => (AdmittedMap::new(HeapClass::CoreProcess), None),
         };
-        let old_fs = thread.fs.map(|fs| core::mem::replace(&mut proc.fs, fs));
+        let old_fs = thread.fs.map(|fs| {
+            let prev = core::mem::replace(&mut proc.fs, fs);
+            bump_fs_ctx_mutation_seq();
+            prev
+        });
         (
             TakenExecHandoff {
                 elf_data,
@@ -11293,7 +11306,23 @@ pub fn syscall_clean_tail_eligible_with_args(syscall_num: u64, args: &[u64; 6]) 
 fn syscall_needs_extended_entry_cache(syscall_num: u64) -> bool {
     matches!(
         syscall_num,
-        4 | 6 | 13 | 14 | 97 | 99 | 110 | 111 | 118 | 120 | 121 | 127 | 131 | 140 | 217 | 262 | 302
+        4 | 6
+            | 13
+            | 14
+            | 97
+            | 99
+            | 110
+            | 111
+            | 118
+            | 120
+            | 121
+            | 124
+            | 127
+            | 131
+            | 140
+            | 217
+            | 262
+            | 302
     )
 }
 
@@ -11309,6 +11338,8 @@ pub struct SyscallEntryFastCache {
     pub ns_ppid: u32,
     /// Namespace-local process group ID (`u32::MAX` sentinel = uncached, fall back to slow path).
     pub ns_pgid: u32,
+    /// Namespace-local session ID (`u32::MAX` sentinel = uncached, fall back to slow path).
+    pub ns_sid: u32,
     pub blocked: u64,
     pub altstack_sp: u64,
     pub altstack_size: u64,
@@ -11386,26 +11417,47 @@ impl SyscallEntryCacheSlot {
 static SYSCALL_ENTRY_CACHE: [SyscallEntryCacheSlot; cpu_local::MAX_CPUS] =
     [const { SyscallEntryCacheSlot::new() }; cpu_local::MAX_CPUS];
 
+const NS_SID_PACKED_SENTINEL: u64 = 0x3f_ffff;
+
 #[inline]
 fn pack_meta_flags(
     altstack_flags: u32,
     nice: i8,
     all_sigactions_dfl: bool,
     is_root_user_ns: bool,
+    ns_sid: u32,
 ) -> u64 {
+    let packed_sid = if (ns_sid as u64) < NS_SID_PACKED_SENTINEL {
+        ns_sid as u64
+    } else {
+        NS_SID_PACKED_SENTINEL
+    };
     (altstack_flags as u64)
         | (((nice as u8) as u64) << 32)
         | ((all_sigactions_dfl as u64) << 40)
         | ((is_root_user_ns as u64) << 41)
+        | (packed_sid << 42)
 }
 
 #[inline]
-fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool) {
+fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32) {
     let altstack_flags = packed as u32;
     let nice = ((packed >> 32) as u8) as i8;
     let all_sigactions_dfl = ((packed >> 40) & 1) != 0;
     let is_root_user_ns = ((packed >> 41) & 1) != 0;
-    (altstack_flags, nice, all_sigactions_dfl, is_root_user_ns)
+    let raw_sid = (packed >> 42) & NS_SID_PACKED_SENTINEL;
+    let ns_sid = if raw_sid == NS_SID_PACKED_SENTINEL {
+        u32::MAX
+    } else {
+        raw_sid as u32
+    };
+    (
+        altstack_flags,
+        nice,
+        all_sigactions_dfl,
+        is_root_user_ns,
+        ns_sid,
+    )
 }
 
 #[cfg(target_os = "none")]
@@ -11442,13 +11494,14 @@ fn try_read_syscall_entry_cache(
         let meta_flags = slot.meta_flags.load(Ordering::Relaxed);
         let cgroup_id = slot.cgroup_id.load(Ordering::Relaxed);
         let rlim_nofile_packed = slot.rlim_nofile_packed.load(Ordering::Relaxed);
-        let (altstack_flags, nice, all_sigactions_dfl, is_root_user_ns) =
+        let (altstack_flags, nice, all_sigactions_dfl, is_root_user_ns, ns_sid) =
             unpack_meta_flags(meta_flags);
         Some(SyscallEntryFastCache {
             suid: suid_sgid as u32,
             sgid: (suid_sgid >> 32) as u32,
             ns_ppid: ns_ppid_pgid as u32,
             ns_pgid: (ns_ppid_pgid >> 32) as u32,
+            ns_sid,
             blocked,
             altstack_sp,
             altstack_size,
@@ -11553,6 +11606,7 @@ fn populate_syscall_entry_cache(
                     ext.nice,
                     ext.all_sigactions_dfl,
                     ext.is_root_user_ns,
+                    ext.ns_sid,
                 ),
                 Ordering::Relaxed,
             );
@@ -11736,6 +11790,7 @@ pub fn syscall_entry_prepare(
             (Some(c), Some((suid, sgid)), Some(ntgid), Some(ntid)) if ntgid != 0 && ntid != 0 => {
                 let own_ppid = proc.ppid;
                 let global_pgid = proc.thread_group.pgid();
+                let global_sid = proc.thread_group.sid();
                 let owning_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain);
                 let rl_nofile = proc.rlimits[RLIMIT_NOFILE];
                 let (rlim_nofile_cur, rlim_nofile_max) = if rl_nofile.rlim_cur < u32::MAX as u64
@@ -11753,11 +11808,22 @@ pub fn syscall_entry_prepare(
                     Some(_) if global_pgid == tgid && ntgid < u32::MAX as usize => ntgid as u32,
                     _ => u32::MAX,
                 };
+                let ns_sid = match &owning_ns {
+                    None if (global_sid as u64) < NS_SID_PACKED_SENTINEL => global_sid as u32,
+                    Some(ns) if ns.is_root() && (global_sid as u64) < NS_SID_PACKED_SENTINEL => {
+                        global_sid as u32
+                    }
+                    Some(_) if global_sid == tgid && (ntgid as u64) < NS_SID_PACKED_SENTINEL => {
+                        ntgid as u32
+                    }
+                    _ => u32::MAX,
+                };
                 let ext = SyscallEntryFastCache {
                     suid,
                     sgid,
                     ns_ppid: if own_ppid == 0 { 0 } else { u32::MAX },
                     ns_pgid,
+                    ns_sid,
                     blocked: proc.blocked,
                     altstack_sp: proc.sigaltstack.sp,
                     altstack_size: proc.sigaltstack.size,
@@ -14006,10 +14072,10 @@ pub fn current_umask() -> Option<u16> {
 /// 设置当前进程的umask，返回旧的umask
 pub fn set_current_umask(new_mask: u16) -> Option<u16> {
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let mut proc = slot.as_ref()?.lock();
-    Some(proc.fs.set_umask(new_mask & 0o777)) // 只保留权限位
+    with_process_ref(pid, |proc_arc| {
+        let mut proc = proc_arc.lock();
+        proc.fs.set_umask(new_mask & 0o777) // 只保留权限位
+    })
 }
 
 // ========== 能力表访问 ==========

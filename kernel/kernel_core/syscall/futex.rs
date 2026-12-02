@@ -502,6 +502,21 @@ pub(super) fn sys_futex(
     // 获取回调函数（无锁原子读取）
     let futex_fn = get_futex_callback().ok_or(SyscallError::ENOSYS)?;
 
+    // Fast empty-table return for FUTEX_WAKE / FUTEX_WAKE_BITSET (after
+    // pointer, alignment, hardware-TLB readability probe, and LSM mediation).
+    // The `SeqCst` fence orders the caller's prior userspace futex-word store
+    // strictly before observing `FUTEX_ACTIVE_BUCKETS == 0` (matching Linux's
+    // `smp_mb()` in `hb_waiters_pending()`), preventing store-buffer missed wakes.
+    if let LinuxFutexOp::Wake { bitset } = request {
+        if bitset == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if !futex_has_active_buckets() {
+            return Ok(0);
+        }
+    }
+
     let call = match request {
         LinuxFutexOp::Wait { bitset, .. } => FutexRequest::Wait {
             expected: val,

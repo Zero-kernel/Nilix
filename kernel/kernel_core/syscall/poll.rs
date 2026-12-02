@@ -238,8 +238,23 @@ pub(super) fn poll_snapshot_kinds(
     pid: ProcessId,
     entries: &mut [PollEntry],
 ) -> Result<(), SyscallError> {
+    poll_snapshot_kinds_with_proc(pid, None, entries)
+}
+
+pub(super) fn poll_snapshot_kinds_with_proc(
+    pid: ProcessId,
+    entry_proc: Option<&ProcessArc>,
+    entries: &mut [PollEntry],
+) -> Result<(), SyscallError> {
     for e in entries.iter_mut() {
         e.kind = FdKind::Nval;
+    }
+    if let Some(proc_arc) = entry_proc {
+        let p = proc_arc.lock();
+        for e in entries.iter_mut() {
+            e.kind = poll_classify(&p, e.fd);
+        }
+        return Ok(());
     }
     crate::process::with_process_ref(pid, |proc_arc| {
         let p = proc_arc.lock();
@@ -358,7 +373,15 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
 /// One readiness scan: re-snapshot kinds, probe each, mask against interest.
 /// Returns the count of fds with non-zero revents.
 pub(super) fn poll_scan(pid: ProcessId, entries: &mut [PollEntry]) -> Result<usize, SyscallError> {
-    poll_snapshot_kinds(pid, entries)?;
+    poll_scan_with_proc(pid, None, entries)
+}
+
+pub(super) fn poll_scan_with_proc(
+    pid: ProcessId,
+    entry_proc: Option<&ProcessArc>,
+    entries: &mut [PollEntry],
+) -> Result<usize, SyscallError> {
+    poll_snapshot_kinds_with_proc(pid, entry_proc, entries)?;
     let mut n = 0usize;
     for e in entries.iter_mut() {
         let computed = poll_probe(&e.kind);
@@ -792,7 +815,12 @@ pub(super) fn poll_writeback_timeval(
 }
 
 /// poll(2) — wait for events on a set of file descriptors.
-pub(super) fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> Result<usize, SyscallError> {
+pub(super) fn sys_poll(
+    fds: u64,
+    nfds: u64,
+    timeout: u64,
+    entry_proc: Option<&ProcessArc>,
+) -> Result<usize, SyscallError> {
     // I5: bound the RAW nfds before any cast / alloc / user-memory validation.
     if nfds > crate::poll::POLL_MAX_NFDS as u64 {
         return Err(SyscallError::EINVAL);
@@ -806,6 +834,13 @@ pub(super) fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> Result<usize, Sysca
 
     let mut entries = poll_copyin_pollfds(fds, nfds, bytes)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    // Fast immediate scan using `entry_proc` when available: covers ready and
+    // zero-timeout polls without re-entering `poll_wait_loop` or `PROCESS_TABLE`.
+    let n0 = poll_scan_with_proc(pid, entry_proc, &mut entries)?;
+    if n0 > 0 || timeout_ms == Some(0) {
+        poll_writeback_revents(fds, &entries)?;
+        return Ok(n0);
+    }
     let preflight =
         (nfds > 0 && nfds <= SMALL_POLL_INLINE).then_some(PollWritePreflight::Poll { fds, bytes });
     let r = poll_wait_loop(pid, &mut entries, timeout_ms, false, preflight);
@@ -830,6 +865,7 @@ pub(super) fn sys_ppoll(
     tmo: *mut u8,
     sigmask: u64,
     sigsetsize: u64,
+    entry_proc: Option<&ProcessArc>,
 ) -> Result<usize, SyscallError> {
     if nfds > crate::poll::POLL_MAX_NFDS as u64 {
         return Err(SyscallError::EINVAL);
@@ -842,11 +878,12 @@ pub(super) fn sys_ppoll(
 
     // All fallible copy-ins BEFORE the mask swap (I6): EINVAL/EFAULT/ENOMEM on
     // arguments never need a restore.
-    let timeout_ms = if tmo.is_null() {
-        None
+    let (timeout_ms, tmo_was_zero) = if tmo.is_null() {
+        (None, true)
     } else {
         let (sec, nsec) = poll_copyin_timespec(tmo as *const u8)?;
-        crate::poll::timespec_to_ms(sec, nsec).map_err(|_| SyscallError::EINVAL)?
+        let ms = crate::poll::timespec_to_ms(sec, nsec).map_err(|_| SyscallError::EINVAL)?;
+        (ms, sec == 0 && nsec == 0)
     };
     let new_mask: Option<u64> = if sigmask != 0 {
         if sigsetsize as usize != LINUX_KERNEL_SIGSET_SIZE {
@@ -861,6 +898,21 @@ pub(super) fn sys_ppoll(
     let mut entries = poll_copyin_pollfds(fds, nfds, bytes)?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+
+    // Fast immediate scan when no temporary sigmask swap was requested.
+    if new_mask.is_none() {
+        let n0 = poll_scan_with_proc(pid, entry_proc, &mut entries)?;
+        if n0 > 0 || timeout_ms == Some(0) {
+            if !tmo.is_null() && !tmo_was_zero {
+                if let Some(total) = timeout_ms {
+                    let (sec, nsec) = crate::poll::ms_to_timespec(total);
+                    let _ = poll_writeback_timespec(tmo, sec, nsec);
+                }
+            }
+            poll_writeback_revents(fds, &entries)?;
+            return Ok(n0);
+        }
+    }
 
     // Mask swap = the LAST op before the wait; only acquire `proc_arc` when a
     // temporary sigmask was supplied (avoids PROCESS_TABLE lock + Arc clone on
@@ -908,7 +960,7 @@ pub(super) fn sys_ppoll(
     }
 
     // Remaining-time write-back on EVERY return path (raw-Linux ppoll; ignore fault).
-    if !tmo.is_null() {
+    if !tmo.is_null() && !tmo_was_zero {
         if let Some(total) = timeout_ms {
             let elapsed = crate::time::get_ticks().saturating_sub(start);
             let (sec, nsec) = crate::poll::ms_to_timespec(total.saturating_sub(elapsed));
@@ -1135,6 +1187,113 @@ pub(super) fn select_writeback_sets(
     Ok(total)
 }
 
+/// Fast single-word (`1 <= nb <= 64`) non-blocking / immediate-ready path for
+/// `select(2)` and `pselect6(2)` (when no temporary sigmask is supplied).
+///
+/// Uses a single `UserAccessGuard` for copy-in (`copy_from_user_u64_opt_triple`)
+/// and a single `UserAccessGuard` for write-back (`copy_to_user_u64_opt_triple`),
+/// avoiding 768 bytes of `[u64; 16]` array zeroing and 16-entry `PollEntry` init.
+/// Returns `Ok(Some(total))` when completed immediately (or `Err`), and
+/// `Ok(None)` when blocking in `poll_wait_loop` is required.
+#[allow(clippy::too_many_arguments)]
+fn try_select_single_word_fast(
+    nb: usize,
+    readfds: *mut u8,
+    writefds: *mut u8,
+    exceptfds: *mut u8,
+    timeout_ms: Option<u64>,
+    pid: ProcessId,
+    entry_proc: Option<&ProcessArc>,
+) -> Result<Option<(usize, bool)>, SyscallError> {
+    if nb == 0 || nb > 64 {
+        return Ok(None);
+    }
+    let (mut rw, mut ww, mut ew) = crate::usercopy::copy_from_user_u64_opt_triple(
+        readfds as *const u8,
+        writefds as *const u8,
+        exceptfds as *const u8,
+    )
+    .map_err(|_| SyscallError::EFAULT)?;
+    let trim = if nb == 64 { u64::MAX } else { (1u64 << nb) - 1 };
+    rw &= trim;
+    ww &= trim;
+    ew &= trim;
+
+    let mut combined = rw | ww | ew;
+    let active = combined.count_ones() as usize;
+    const FAST_SLOTS: usize = 8;
+    if active > FAST_SLOTS {
+        return Ok(None);
+    }
+
+    let mut buf = [const {
+        PollEntry {
+            fd: -1,
+            events: 0,
+            revents: 0,
+            kind: FdKind::Skip,
+        }
+    }; FAST_SLOTS];
+    let mut len = 0usize;
+    while combined != 0 {
+        let bit = combined.trailing_zeros() as usize;
+        combined &= combined - 1;
+        let mask = 1u64 << bit;
+        let mut events = 0i16;
+        if (rw & mask) != 0 {
+            events |= crate::poll::POLLIN;
+        }
+        if (ww & mask) != 0 {
+            events |= crate::poll::POLLOUT;
+        }
+        if (ew & mask) != 0 {
+            events |= crate::poll::POLLPRI;
+        }
+        buf[len] = PollEntry {
+            fd: bit as i32,
+            events,
+            revents: 0,
+            kind: FdKind::Skip,
+        };
+        len += 1;
+    }
+
+    let ready = poll_scan_with_proc(pid, entry_proc, &mut buf[..len])?;
+    if buf[..len]
+        .iter()
+        .any(|e| e.revents & crate::poll::POLLNVAL != 0)
+    {
+        return Err(SyscallError::EBADF);
+    }
+    if ready == 0 && timeout_ms != Some(0) {
+        return Ok(None);
+    }
+
+    let mut orw = 0u64;
+    let mut oww = 0u64;
+    let mut oew = 0u64;
+    let mut total = 0usize;
+    for e in &buf[..len] {
+        let (rd, wr, ex) = crate::poll::select_bits(e.revents);
+        let mask = 1u64 << (e.fd as usize);
+        if rd && (rw & mask) != 0 {
+            orw |= mask;
+            total += 1;
+        }
+        if wr && (ww & mask) != 0 {
+            oww |= mask;
+            total += 1;
+        }
+        if ex && (ew & mask) != 0 {
+            oew |= mask;
+            total += 1;
+        }
+    }
+    crate::usercopy::copy_to_user_u64_opt_triple(readfds, orw, writefds, oww, exceptfds, oew)
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(Some((total, true)))
+}
+
 /// select(2) — synchronous I/O multiplexing over fd_set bitmaps.
 pub(super) fn sys_select(
     nfds_raw: i32,
@@ -1142,6 +1301,7 @@ pub(super) fn sys_select(
     writefds: *mut u8,
     exceptfds: *mut u8,
     tv: *mut u8,
+    entry_proc: Option<&ProcessArc>,
 ) -> Result<usize, SyscallError> {
     if nfds_raw < 0 {
         return Err(SyscallError::EINVAL);
@@ -1149,18 +1309,31 @@ pub(super) fn sys_select(
     // Clamp to MAX_FD (Linux clamps nfds to the fdtable size BEFORE sizing) — bits
     // in [MAX_FD, nfds) are never read or written (structural), matching Linux.
     let nb = core::cmp::min(nfds_raw as usize, crate::process::MAX_FD as usize);
-    let timeout_ms = if tv.is_null() {
-        None
+    let (timeout_ms, tv_was_zero) = if tv.is_null() {
+        (None, true)
     } else {
         let (sec, usec) = poll_copyin_timeval(tv as *const u8)?;
-        crate::poll::timeval_to_ms(sec, usec).map_err(|_| SyscallError::EINVAL)?
+        let ms = crate::poll::timeval_to_ms(sec, usec).map_err(|_| SyscallError::EINVAL)?;
+        (ms, sec == 0 && usec == 0)
     };
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    if let Some((total, _)) = try_select_single_word_fast(
+        nb, readfds, writefds, exceptfds, timeout_ms, pid, entry_proc,
+    )? {
+        if !tv.is_null() && !tv_was_zero {
+            if let Some(t) = timeout_ms {
+                let (sec, usec) = crate::poll::ms_to_timeval(t);
+                let _ = poll_writeback_timeval(tv, sec, usec);
+            }
+        }
+        return Ok(total);
+    }
 
     let (words, rset, wset, eset, has_r, has_w, has_e) =
         select_copyin_sets(readfds, writefds, exceptfds, nb)?;
     let mut entries = select_build_entries(words, &rset, &wset, &eset, nb)?;
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let start = if !tv.is_null() && timeout_ms.is_some() {
         crate::time::get_ticks()
     } else {
@@ -1175,7 +1348,7 @@ pub(super) fn sys_select(
     let r = poll_wait_loop(pid, &mut entries, timeout_ms, true, select_preflight);
 
     // Remaining-time write-back on EVERY return path (raw-Linux; ignore fault).
-    if !tv.is_null() {
+    if !tv.is_null() && !tv_was_zero {
         if let Some(total) = timeout_ms {
             let elapsed = crate::time::get_ticks().saturating_sub(start);
             let (sec, usec) = crate::poll::ms_to_timeval(total.saturating_sub(elapsed));
@@ -1202,6 +1375,7 @@ pub(super) fn sys_pselect6(
     exceptfds: *mut u8,
     ts: *mut u8,
     sigpack: u64,
+    entry_proc: Option<&ProcessArc>,
 ) -> Result<usize, SyscallError> {
     if nfds_raw < 0 {
         return Err(SyscallError::EINVAL);
@@ -1209,11 +1383,12 @@ pub(super) fn sys_pselect6(
     let nb = core::cmp::min(nfds_raw as usize, crate::process::MAX_FD as usize);
 
     // All fallible copy-ins BEFORE the mask swap (I6).
-    let timeout_ms = if ts.is_null() {
-        None
+    let (timeout_ms, ts_was_zero) = if ts.is_null() {
+        (None, true)
     } else {
         let (sec, nsec) = poll_copyin_timespec(ts as *const u8)?;
-        crate::poll::timespec_to_ms(sec, nsec).map_err(|_| SyscallError::EINVAL)?
+        let ms = crate::poll::timespec_to_ms(sec, nsec).map_err(|_| SyscallError::EINVAL)?;
+        (ms, sec == 0 && nsec == 0)
     };
     // sigpack: { ss: u64 ptr, ss_len: u64 }.
     let new_mask: Option<u64> = if sigpack != 0 {
@@ -1235,11 +1410,25 @@ pub(super) fn sys_pselect6(
         None
     };
 
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    if new_mask.is_none() {
+        if let Some((total, _)) = try_select_single_word_fast(
+            nb, readfds, writefds, exceptfds, timeout_ms, pid, entry_proc,
+        )? {
+            if !ts.is_null() && !ts_was_zero {
+                if let Some(t) = timeout_ms {
+                    let (sec, nsec) = crate::poll::ms_to_timespec(t);
+                    let _ = poll_writeback_timespec(ts, sec, nsec);
+                }
+            }
+            return Ok(total);
+        }
+    }
+
     let (words, rset, wset, eset, has_r, has_w, has_e) =
         select_copyin_sets(readfds, writefds, exceptfds, nb)?;
     let mut entries = select_build_entries(words, &rset, &wset, &eset, nb)?;
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let mask_state: Option<(ProcessArc, u64)> = if let Some(m) = new_mask {
         let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
         let (old, retarget) = {
@@ -1287,7 +1476,7 @@ pub(super) fn sys_pselect6(
     }
 
     // Remaining-time write-back on EVERY path, AFTER the mask restore.
-    if !ts.is_null() {
+    if !ts.is_null() && !ts_was_zero {
         if let Some(total) = timeout_ms {
             let elapsed = crate::time::get_ticks().saturating_sub(start);
             let (sec, nsec) = crate::poll::ms_to_timespec(total.saturating_sub(elapsed));
