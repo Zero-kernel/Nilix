@@ -1460,13 +1460,18 @@ impl Vfs {
                 }
             }
 
-            // Flush all mounts BEFORE mutating view.mounts so durability failure leaves
-            // the mount table untouched.
-            for &mid in to_remove.iter() {
-                if let Some(m) = view.mounts.get(&mid) {
-                    match m.fs.shutdown_sync() {
-                        Ok(()) | Err(FsError::NotSupported) => {}
-                        Err(e) => return Err(crate::manager::fs_error_to_syscall(e)),
+            // For ordinary unmount, flush BEFORE mutating `view.mounts` so a
+            // durability error leaves the mount table untouched. For `MNT_DETACH`,
+            // defer filesystem sync until AFTER dropping the global topology write
+            // lock so slow flushes never stall unrelated lookups and I/O errors
+            // cannot leave the lazily-detached mount visible.
+            if (flags & MNT_DETACH) == 0 {
+                for &mid in to_remove.iter() {
+                    if let Some(m) = view.mounts.get(&mid) {
+                        match m.fs.shutdown_sync() {
+                            Ok(()) | Err(FsError::NotSupported) => {}
+                            Err(e) => return Err(crate::manager::fs_error_to_syscall(e)),
+                        }
                     }
                 }
             }
@@ -1484,6 +1489,11 @@ impl Vfs {
             view.recompute_covered_bloom();
             detached
         };
+        if (flags & MNT_DETACH) != 0 {
+            for m in removed_mounts.iter() {
+                let _ = m.fs.shutdown_sync();
+            }
+        }
         drop(removed_mounts);
         Ok(())
     }

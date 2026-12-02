@@ -342,6 +342,10 @@ pub(super) fn begin_exec_handoff(
                 seized: proc.ptrace_seized,
                 options: proc.ptrace_options,
                 syscall_stop: proc.ptrace_syscall_stop,
+                request_stop_sig: proc.ptrace_request_stop_sig,
+                stop_event_code: proc.ptrace_stop_event_code,
+                siginfo: proc.ptrace_siginfo,
+                siginfo_valid: proc.ptrace_siginfo_valid,
             };
             proc.tracer_pid = None;
             proc.tracer_generation = 0;

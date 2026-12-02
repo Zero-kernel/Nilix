@@ -2270,9 +2270,6 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             if !dac_ok {
                 return Err(SyscallError::EPERM);
             }
-            // Pre-reserve exit report capacity for all outstanding attachments
-            // plus this new attachment before committing.
-            crate::process::reserve_ptrace_report_slot_locked(&mut parent)?;
             (
                 parent.generation,
                 lsm_process_ctx_from(&parent)?,
@@ -2337,6 +2334,10 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             if !dac_ok2 {
                 return Err(SyscallError::EPERM);
             }
+            // Reserve exit report capacity under the SAME parent PCB lock
+            // immediately before incrementing `ptrace_attached_count` so
+            // concurrent sibling TRACEME callers cannot race on capacity.
+            crate::process::reserve_ptrace_report_slot_locked(&mut parent)?;
             parent.ptrace_attached_count = parent.ptrace_attached_count.saturating_add(1);
             priv2
         };

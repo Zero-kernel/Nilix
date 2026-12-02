@@ -11164,6 +11164,10 @@ pub struct PtraceExecTransfer {
     pub(crate) seized: bool,
     pub(crate) options: u32,
     pub(crate) syscall_stop: bool,
+    pub(crate) request_stop_sig: u8,
+    pub(crate) stop_event_code: u8,
+    pub(crate) siginfo: [u8; 128],
+    pub(crate) siginfo_valid: bool,
 }
 
 /// T's own state that Linux keeps across exec and that can differ from L's
@@ -11247,6 +11251,10 @@ pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: Ptr
                 orig.ptrace_seized = transfer.seized;
                 orig.ptrace_options = transfer.options;
                 orig.ptrace_syscall_stop = transfer.syscall_stop;
+                orig.ptrace_request_stop_sig = transfer.request_stop_sig;
+                orig.ptrace_stop_event_code = transfer.stop_event_code;
+                orig.ptrace_siginfo = transfer.siginfo;
+                orig.ptrace_siginfo_valid = transfer.siginfo_valid;
                 restored = true;
             }
         }
@@ -11274,6 +11282,8 @@ pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: Ptr
                         orig.ptrace_seized = false;
                         orig.ptrace_options = 0;
                         orig.ptrace_syscall_stop = false;
+                        orig.ptrace_request_stop_sig = 0;
+                        orig.ptrace_stop_event_code = 0;
                         orig.ptrace_in_group_stop = false;
                         orig.ptrace_listening = false;
                         orig.ptrace_group_stop_sig = 0;
@@ -11622,11 +11632,16 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                     if old_tpid == transfer.tracer_pid && old_tgen == transfer.tracer_generation {
                         // Same tracer was attached to both leader and non-leader:
                         // keep one attachment and preserve the exec'ing thread's
-                        // per-thread tracing mode and options (Linux `de_thread`).
+                        // per-thread tracing mode, options, and pending interrupt
+                        // stop state (Linux `de_thread`).
                         proc.ptrace_privileged_attach = transfer.privileged_attach;
                         proc.ptrace_seized = transfer.seized;
                         proc.ptrace_options = transfer.options;
                         proc.ptrace_syscall_stop = transfer.syscall_stop;
+                        proc.ptrace_request_stop_sig = transfer.request_stop_sig;
+                        proc.ptrace_stop_event_code = transfer.stop_event_code;
+                        proc.ptrace_siginfo = transfer.siginfo;
+                        proc.ptrace_siginfo_valid = transfer.siginfo_valid;
                         proc.ptrace_in_group_stop = false;
                         proc.ptrace_listening = false;
                         proc.ptrace_group_stop_sig = 0;
@@ -11640,6 +11655,10 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                         proc.ptrace_seized = transfer.seized;
                         proc.ptrace_options = transfer.options;
                         proc.ptrace_syscall_stop = transfer.syscall_stop;
+                        proc.ptrace_request_stop_sig = transfer.request_stop_sig;
+                        proc.ptrace_stop_event_code = transfer.stop_event_code;
+                        proc.ptrace_siginfo = transfer.siginfo;
+                        proc.ptrace_siginfo_valid = transfer.siginfo_valid;
                         proc.ptrace_in_group_stop = false;
                         proc.ptrace_listening = false;
                         proc.ptrace_group_stop_sig = 0;
@@ -11652,6 +11671,10 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                     proc.ptrace_seized = transfer.seized;
                     proc.ptrace_options = transfer.options;
                     proc.ptrace_syscall_stop = transfer.syscall_stop;
+                    proc.ptrace_request_stop_sig = transfer.request_stop_sig;
+                    proc.ptrace_stop_event_code = transfer.stop_event_code;
+                    proc.ptrace_siginfo = transfer.siginfo;
+                    proc.ptrace_siginfo_valid = transfer.siginfo_valid;
                     proc.ptrace_in_group_stop = false;
                     proc.ptrace_listening = false;
                     proc.ptrace_group_stop_sig = 0;
@@ -11686,6 +11709,9 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                         proc.ptrace_seized = false;
                         proc.ptrace_options = 0;
                         proc.ptrace_syscall_stop = false;
+                        proc.ptrace_request_stop_sig = 0;
+                        proc.ptrace_stop_event_code = 0;
+                        proc.ptrace_siginfo_valid = false;
                         dec_active_ptrace_count();
                         if (transfer.options & PTRACE_O_EXITKILL_BIT) != 0 {
                             proc.group_fatal = true;
