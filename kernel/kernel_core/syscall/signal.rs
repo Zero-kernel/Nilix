@@ -238,19 +238,76 @@ pub(super) fn kill_common(
     mode: KillTarget,
     explicit_info: Option<crate::signal::SigInfo>,
 ) -> SyscallResult {
-    use crate::signal::{
-        send_signal, send_signal_queueinfo, send_signal_tgsigqueueinfo, send_signal_thread,
-        signal_name, Signal,
-    };
+    use crate::signal::{send_signal_self_fast, signal_name, Signal, SignalScope};
 
     let self_global_pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
-    // F.1: Translate namespace-local PID to global PID
-    let owning_ns = {
-        let self_proc = get_process(self_global_pid).ok_or(SyscallError::ESRCH)?;
+    // Single-lookup self-signal fast path: avoids 6-10 redundant
+    // `PROCESS_TABLE.read()` / `Process.lock()` / DAC / init passes when a
+    // process signals itself (`kill(self, sig)`, `tkill(self, sig)`, `tgkill`).
+    let self_proc = get_process(self_global_pid).ok_or(SyscallError::ESRCH)?;
+    let (owning_ns, self_ns_tid, self_ns_tgid, self_tgid) = {
         let proc = self_proc.lock();
-        crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+        let owning_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain);
+        let ns_tid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+            .unwrap_or(self_global_pid);
+        let ns_tgid = if proc.tgid == self_global_pid {
+            ns_tid
+        } else {
+            proc.ns_tgid
+        };
+        (owning_ns, ns_tid, ns_tgid, proc.tgid)
     };
+
+    let is_self_target = match mode {
+        KillTarget::Process => pid == self_ns_tgid && self_tgid == self_global_pid,
+        KillTarget::Thread => pid == self_ns_tid,
+        KillTarget::ThreadInGroup(tgid) => pid == self_ns_tid && tgid == self_ns_tgid,
+    };
+    if is_self_target {
+        drop(owning_ns);
+        if !lsm::is_permissive_noop() {
+            let task_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+            let sig_ctx = lsm::SignalCtx {
+                target_pid: self_global_pid,
+                sig,
+                cap: None,
+            };
+            if let Err(err) = lsm::hook_signal_send(&task_ctx, &sig_ctx) {
+                return Err(lsm_error_to_syscall(err));
+            }
+        }
+        if sig == 0 {
+            let _ = self_proc
+                .lock()
+                .try_credentials_read()
+                .ok_or(SyscallError::EAGAIN)?;
+            return Ok(0);
+        }
+        let signal = Signal::from_raw(sig)?;
+        let scope = match mode {
+            KillTarget::Process => SignalScope::Process,
+            KillTarget::Thread | KillTarget::ThreadInGroup(_) => SignalScope::Thread,
+        };
+        let _action = send_signal_self_fast(
+            self_global_pid,
+            self_proc,
+            signal,
+            scope,
+            explicit_info,
+            explicit_info.is_some(),
+            None,
+        )?;
+        kprintln!(
+            "sys_kill: sent {} to PID {} (action: {:?})",
+            signal_name(signal),
+            pid,
+            _action
+        );
+        return Ok(0);
+    }
+    drop(self_proc);
+
     let to_global = |local: ProcessId| -> Result<ProcessId, SyscallError> {
         match &owning_ns {
             // Translate using caller's namespace

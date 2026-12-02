@@ -1247,10 +1247,10 @@ impl Vfs {
         Ok(stat)
     }
     pub fn stat(&self, name: &str) -> Result<Stat, FsError> {
-        self.stat_using(name, true, OperationContext::current()?)
+        self.stat_using(name, true, OperationContext::current_for_path(name)?)
     }
     pub fn stat_nofollow(&self, name: &str) -> Result<Stat, FsError> {
-        self.stat_using(name, false, OperationContext::current()?)
+        self.stat_using(name, false, OperationContext::current_for_path(name)?)
     }
     pub fn stat_trusted(&self, name: &str) -> Result<Stat, FsError> {
         self.stat_using(name, true, self.trusted_context(&ROOT_MNT_NAMESPACE)?)
@@ -2036,23 +2036,25 @@ impl Vfs {
             } else {
                 replacement.cwd = Some(handle);
             }
-            let process = context.process.as_ref().ok_or(FsError::PermDenied)?;
-            let proc = process.lock();
-            let published = if !Arc::ptr_eq(&proc.mount_ns, context.mount_namespace())
-                || !Arc::ptr_eq(&proc.user_ns, context.user_namespace())
-                || !context
-                    .authorization
-                    .as_ref()
-                    .map(|auth| proc.credentials_match_authorization(auth))
-                    .unwrap_or(false)
-            {
-                Err(replacement)
-            } else {
-                // GAP-5 slice 2: the snapshot check and the store share one handle
-                // critical section, so a CLONE_FS sharer's chdir cannot interleave.
-                proc.fs.replace_if_matches(&context.fs, replacement)
-            };
-            drop(proc);
+            let published = context
+                .with_process(|process| {
+                    let proc = process.lock();
+                    if !Arc::ptr_eq(&proc.mount_ns, context.mount_namespace())
+                        || !Arc::ptr_eq(&proc.user_ns, context.user_namespace())
+                        || !context
+                            .authorization
+                            .as_ref()
+                            .map(|auth| proc.credentials_match_authorization(auth))
+                            .unwrap_or(false)
+                    {
+                        Err(replacement)
+                    } else {
+                        // GAP-5 slice 2: the snapshot check and the store share one handle
+                        // critical section, so a CLONE_FS sharer's chdir cannot interleave.
+                        proc.fs.replace_if_matches(&context.fs, replacement)
+                    }
+                })
+                .ok_or(FsError::PermDenied)?;
             // Displaced or rejected directory handles are released only after
             // the PCB lock, so a final directory drop never runs under it.
             match published {
@@ -2077,15 +2079,18 @@ impl Vfs {
         if fd < 0 {
             return Err(FsError::BadFd);
         }
-        let process = context.process.as_ref().ok_or(FsError::BadFd)?;
-        let proc = process.lock();
-        let desc = proc.get_fd(fd).ok_or(FsError::BadFd)?;
-        let handle = desc
-            .as_any()
-            .downcast_ref::<FileHandle>()
-            .ok_or(FsError::NotDir)?
-            .clone();
-        Ok(handle)
+        context
+            .with_process(|process| {
+                let proc = process.lock();
+                let desc = proc.get_fd(fd).ok_or(FsError::BadFd)?;
+                let handle = desc
+                    .as_any()
+                    .downcast_ref::<FileHandle>()
+                    .ok_or(FsError::NotDir)?
+                    .clone();
+                Ok(handle)
+            })
+            .ok_or(FsError::BadFd)?
     }
 
     /// Resolve an optional base `FileHandle` for a `dirfd` + `path` pair.
@@ -2579,7 +2584,7 @@ impl Vfs {
     }
 
     pub fn readlink_at(&self, dirfd: i32, name: &str) -> Result<String, FsError> {
-        let context = OperationContext::current()?;
+        let context = OperationContext::current_for_path(name)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
         let path = self.observe(&context, |view| {
             let base = match base_handle.as_ref() {
@@ -2610,13 +2615,67 @@ impl Vfs {
         try_string_from_utf8_slice(&bytes[..size])
     }
 
+    /// Zero-heap fast path for `readlink(2)` / `readlinkat(2)`: reads symlink
+    /// targets `< 256` bytes directly on the stack without allocating a 4,097 B
+    /// heap buffer or `String`, falling back to `try_zeroed_buf(4097)` for long
+    /// targets while preserving exact `NameTooLong` and UTF-8 validation.
+    pub fn readlink_at_into(
+        &self,
+        dirfd: i32,
+        name: &str,
+        dst: &mut [u8],
+    ) -> Result<usize, FsError> {
+        let context = OperationContext::current_for_path(name)?;
+        let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
+        let path = self.observe(&context, |view| {
+            let base = match base_handle.as_ref() {
+                Some(h) => Some(h.resolved_path(view)?),
+                None => None,
+            };
+            path::resolve_at(
+                &context,
+                view,
+                base.as_ref(),
+                name,
+                ResolveFlags::empty(),
+                FinalLink::Return,
+                false,
+            )?
+            .found()
+        })?;
+        if !path.inode.is_symlink() {
+            return Err(FsError::Invalid);
+        }
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, path.inode.ino(), 0)
+                .map_err(|_| FsError::PermDenied)?;
+        }
+        let mut small = [0u8; 256];
+        let size = path.inode.read_at(0, &mut small)?;
+        if size < small.len() {
+            core::str::from_utf8(&small[..size]).map_err(|_| FsError::Invalid)?;
+            let copy_len = size.min(dst.len());
+            dst[..copy_len].copy_from_slice(&small[..copy_len]);
+            return Ok(copy_len);
+        }
+        let mut bytes = try_zeroed_buf(4097)?;
+        let full_size = path.inode.read_at(0, &mut bytes)?;
+        if full_size > 4096 {
+            return Err(FsError::NameTooLong);
+        }
+        core::str::from_utf8(&bytes[..full_size]).map_err(|_| FsError::Invalid)?;
+        let copy_len = full_size.min(dst.len());
+        dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        Ok(copy_len)
+    }
+
     pub fn access_at(&self, dirfd: i32, name: &str, mode: i32, flags: i32) -> Result<(), FsError> {
         const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
         const AT_EACCESS: i32 = 0x200;
         if mode & !7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS) != 0 {
             return Err(FsError::Invalid);
         }
-        let context = OperationContext::current()?;
+        let context = OperationContext::current_for_path(name)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
         let final_link = if flags & AT_SYMLINK_NOFOLLOW != 0 {
             FinalLink::Return
@@ -2706,21 +2765,23 @@ impl Vfs {
                 .checked_add(1)
                 .ok_or(FsError::Again)?;
             replacement.cwd = Some(dir_handle);
-            let process = context.process.as_ref().ok_or(FsError::PermDenied)?;
-            let proc = process.lock();
-            let published = if !Arc::ptr_eq(&proc.mount_ns, context.mount_namespace())
-                || !Arc::ptr_eq(&proc.user_ns, context.user_namespace())
-                || !context
-                    .authorization
-                    .as_ref()
-                    .map(|auth| proc.credentials_match_authorization(auth))
-                    .unwrap_or(false)
-            {
-                Err(replacement)
-            } else {
-                proc.fs.replace_if_matches(&context.fs, replacement)
-            };
-            drop(proc);
+            let published = context
+                .with_process(|process| {
+                    let proc = process.lock();
+                    if !Arc::ptr_eq(&proc.mount_ns, context.mount_namespace())
+                        || !Arc::ptr_eq(&proc.user_ns, context.user_namespace())
+                        || !context
+                            .authorization
+                            .as_ref()
+                            .map(|auth| proc.credentials_match_authorization(auth))
+                            .unwrap_or(false)
+                    {
+                        Err(replacement)
+                    } else {
+                        proc.fs.replace_if_matches(&context.fs, replacement)
+                    }
+                })
+                .ok_or(FsError::PermDenied)?;
             match published {
                 Ok(displaced) => displaced,
                 Err(rejected) => {
@@ -2792,7 +2853,7 @@ impl Vfs {
         mode: u32,
         nofollow: bool,
     ) -> Result<(), FsError> {
-        let context = OperationContext::current()?;
+        let context = OperationContext::current_for_path(name)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, name, false)?;
         let final_link = if nofollow {
             FinalLink::Return
@@ -2931,7 +2992,10 @@ impl Vfs {
         nofollow: bool,
     ) -> Result<(), FsError> {
         use kernel_core::syscall::VfsUtimeSpec;
-        let context = OperationContext::current()?;
+        let context = match name {
+            Some(path) => OperationContext::current_for_path(path)?,
+            None => OperationContext::current()?,
+        };
         let inode: Arc<dyn Inode> = match name {
             None => {
                 // Linux futimens: utimensat(fd, NULL, times, 0) operates on dirfd.
@@ -3006,7 +3070,11 @@ impl Vfs {
         follow: bool,
         empty_path: bool,
     ) -> Result<(), FsError> {
-        let context = OperationContext::current()?;
+        let context = if oldpath.starts_with('/') && newpath.starts_with('/') {
+            OperationContext::current_for_path(oldpath)?
+        } else {
+            OperationContext::current()?
+        };
         let old_base = Self::target_base_handle(&context, olddirfd, oldpath, empty_path)?;
         let new_base = Self::dirfd_base_handle(&context, newdirfd, newpath, false)?;
         let final_link = if follow {
@@ -3070,7 +3138,7 @@ impl Vfs {
     }
 
     pub fn statfs_path(&self, name: &str) -> Result<crate::types::FsStat, FsError> {
-        let context = OperationContext::current()?;
+        let context = OperationContext::current_for_path(name)?;
         let resolved =
             self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
         resolved.mount.fs.statfs()

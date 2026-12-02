@@ -4940,14 +4940,33 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
 }
 
 /// `getgroups(115)`
-pub(super) fn sys_getgroups(size: i32, list: *mut u32) -> SyscallResult {
+pub(super) fn sys_getgroups(
+    size: i32,
+    list: *mut u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     if size < 0 {
         return Err(SyscallError::EINVAL);
     }
-    let groups = crate::process::current_supplementary_groups()
-        .map_err(creds_err_to_syscall)?
-        .ok_or(SyscallError::ESRCH)?;
-    let count = groups.len();
+    let mut gids = [0u32; crate::process::NGROUPS_MAX];
+    let mut read_from_proc = |proc_arc: &ProcessArc| -> Result<usize, SyscallError> {
+        let proc = proc_arc.lock();
+        let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
+        let count = creds
+            .supplementary_groups
+            .len()
+            .min(crate::process::NGROUPS_MAX);
+        if size != 0 && (size as usize) >= count && count > 0 {
+            gids[..count].copy_from_slice(&creds.supplementary_groups[..count]);
+        }
+        Ok(count)
+    };
+    let count = if let Some(proc_arc) = entry_proc {
+        read_from_proc(proc_arc)?
+    } else {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        crate::process::with_process_ref(pid, read_from_proc).ok_or(SyscallError::ESRCH)??
+    };
     if size == 0 {
         return Ok(count);
     }
@@ -4958,11 +4977,9 @@ pub(super) fn sys_getgroups(size: i32, list: *mut u32) -> SyscallResult {
         if list.is_null() {
             return Err(SyscallError::EFAULT);
         }
-        let mut raw = [0u8; crate::process::NGROUPS_MAX * 4];
-        for (i, &gid) in groups.iter().enumerate() {
-            raw[i * 4..i * 4 + 4].copy_from_slice(&gid.to_ne_bytes());
-        }
-        copy_to_user(list as *mut u8, &raw[..count * 4])?;
+        // lint-repr-c-copy: allow (u32 array, zero padding)
+        let raw = unsafe { core::slice::from_raw_parts(gids.as_ptr().cast::<u8>(), count * 4) };
+        copy_to_user(list as *mut u8, raw)?;
     }
     Ok(count)
 }
@@ -5003,7 +5020,11 @@ pub(super) const fn cap_version_entries(version: u32) -> Option<usize> {
 }
 
 /// `capget(125)`
-pub(super) fn sys_capget(hdrp: *mut u8, datap: *mut u8) -> SyscallResult {
+pub(super) fn sys_capget(
+    hdrp: *mut u8,
+    datap: *mut u8,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     if hdrp.is_null() {
         return Err(SyscallError::EFAULT);
     }
@@ -5029,10 +5050,23 @@ pub(super) fn sys_capget(hdrp: *mut u8, datap: *mut u8) -> SyscallResult {
         return Ok(0);
     }
 
-    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let read_caps_from_proc =
+        |proc_arc: &ProcessArc| -> Option<crate::process::FullCredentialsSnapshot> {
+            let tp = proc_arc.lock();
+            let guard = tp.try_credentials_read()?;
+            Some(crate::process::FullCredentialsSnapshot::from_creds(&guard))
+        };
     let target_creds = if pid_arg == 0 {
-        crate::process::current_full_credentials().ok_or(SyscallError::ESRCH)?
+        if let Some(proc_arc) = entry_proc {
+            read_caps_from_proc(proc_arc).ok_or(SyscallError::ESRCH)?
+        } else {
+            let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(caller_pid, read_caps_from_proc)
+                .flatten()
+                .ok_or(SyscallError::ESRCH)?
+        }
     } else {
+        let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
         let caller = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
         let target_global = {
             let p = caller.lock();
@@ -5223,19 +5257,29 @@ pub(super) fn sys_getpgid(
 }
 
 /// sys_getsid - get session ID of `pid` (0 = caller) (syscall 124, N2.5).
-pub(super) fn sys_getsid(pid: i32) -> SyscallResult {
+pub(super) fn sys_getsid(
+    pid: i32,
+    fast_cache: Option<&crate::process::SyscallEntryFastCache>,
+) -> SyscallResult {
     if pid < 0 {
         return Err(SyscallError::ESRCH);
     }
+    if pid == 0 {
+        if let Some(cache) = fast_cache {
+            if cache.ns_sid != u32::MAX {
+                return Ok(cache.ns_sid as usize);
+            }
+        }
+    }
     let caller = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (caller_sid, owning_ns) = {
-        let arc = get_process(caller).ok_or(SyscallError::ESRCH)?;
+    let (caller_sid, owning_ns) = crate::process::with_process_ref(caller, |arc| {
         let p = arc.lock();
         (
             p.thread_group.sid(),
             crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
         )
-    };
+    })
+    .ok_or(SyscallError::ESRCH)?;
     let global_sid = if pid == 0 {
         caller_sid
     } else {
@@ -5288,6 +5332,7 @@ pub(super) fn sys_setsid() -> SyscallResult {
         tg.set_sid(caller_tgid);
         tg.set_pgid(caller_tgid);
         tg.set_has_ctty(false);
+        crate::process::bump_syscall_slow_event_seq();
     }
 
     Ok(translate_id_for_caller(caller_tgid, &owning_ns))

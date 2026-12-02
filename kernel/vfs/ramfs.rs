@@ -1920,6 +1920,103 @@ impl Inode for RamFsInode {
         }
     }
 
+    fn readdir_dirent64_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [u8],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        const HEADER: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
+        const DT_REG: u8 = 8;
+        const DT_DIR: u8 = 4;
+        const DT_LNK: u8 = 10;
+        const DT_FIFO: u8 = 1;
+        const DT_SOCK: u8 = 12;
+
+        let NodeKind::Dir { state } = &self.kind else {
+            return Some(Err(FsError::NotDir));
+        };
+
+        if i64::try_from(start_offset.saturating_add(2)).is_err() {
+            return None;
+        }
+        let mut pos = 0usize;
+        let mut offset = start_offset;
+        let write_rec = |dst: &mut [u8],
+                         pos: &mut usize,
+                         ino: u64,
+                         next: usize,
+                         d_type: u8,
+                         name: &[u8]|
+         -> Result<bool, FsError> {
+            let next_cookie = i64::try_from(next).map_err(|_| FsError::Invalid)?;
+            let reclen = (HEADER + name.len() + 1 + 7) & !7;
+            if reclen > u16::MAX as usize {
+                return Err(FsError::Invalid);
+            }
+            if *pos == 0 && reclen > dst.len() {
+                return Err(FsError::Invalid);
+            }
+            if *pos + reclen > dst.len() {
+                return Ok(false);
+            }
+            let out = &mut dst[*pos..*pos + reclen];
+            out[0..8].copy_from_slice(&ino.to_ne_bytes());
+            out[8..16].copy_from_slice(&next_cookie.to_ne_bytes());
+            out[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+            out[18] = d_type;
+            out[HEADER..HEADER + name.len()].copy_from_slice(name);
+            out[HEADER + name.len()..reclen].fill(0);
+            *pos += reclen;
+            Ok(true)
+        };
+
+        let state = state.read();
+        if offset == 0 {
+            match write_rec(dst, &mut pos, self.ino, 1, DT_DIR, b".") {
+                Ok(true) => offset = 1,
+                Ok(false) => return Some(Ok((pos, offset))),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        if offset == 1 {
+            match write_rec(dst, &mut pos, self.ino, 2, DT_DIR, b"..") {
+                Ok(true) => offset = 2,
+                Ok(false) => return Some(Ok((pos, offset))),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let real_offset = offset - 2;
+        for (name, inode) in state.entries.iter().skip(real_offset) {
+            let d_type = match &inode.kind {
+                NodeKind::Dir { .. } => DT_DIR,
+                NodeKind::Symlink { .. } => DT_LNK,
+                NodeKind::Fifo { .. } => DT_FIFO,
+                NodeKind::Socket { .. } => DT_SOCK,
+                NodeKind::File { .. } => DT_REG,
+            };
+            match write_rec(
+                dst,
+                &mut pos,
+                inode.ino,
+                offset + 1,
+                d_type,
+                name.as_bytes(),
+            ) {
+                Ok(true) => offset += 1,
+                Ok(false) => break,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok((pos, offset)))
+    }
+
+    fn is_fsync_eligible(&self) -> bool {
+        matches!(
+            self.kind,
+            NodeKind::File { .. } | NodeKind::Dir { .. } | NodeKind::Symlink { .. }
+        )
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         match &self.kind {
             NodeKind::File { state } => {
@@ -2514,6 +2611,10 @@ impl FileSystem for RamFs {
     /// ST-K4: RAM-backed and volatile; success says nothing about persistent media.
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
+    }
+
+    fn is_volatile_noop_fsync(&self) -> bool {
+        true
     }
 
     fn directory_parent(

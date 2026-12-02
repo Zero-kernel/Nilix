@@ -824,6 +824,79 @@ impl IoScratchBuffer {
         }
     }
 
+    /// Stage `len` user bytes directly into stack or admitted heap memory without
+    /// pre-zeroing the `<= 4 KiB` stack buffer before overwriting it.
+    #[inline]
+    pub(super) fn try_from_user(src: *const u8, len: usize) -> Result<Self, SyscallError> {
+        if len <= SMALL_IO_STACK_BUF {
+            let mut buf = core::mem::MaybeUninit::<[u8; SMALL_IO_STACK_BUF]>::uninit();
+            // SAFETY: `len <= SMALL_IO_STACK_BUF`; `copy_from_user_uninit`
+            // initializes every byte in `[..len]` before returning `Ok(())`.
+            // lint-repr-c-copy: allow (MaybeUninit<u8> byte slice, zero padding)
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(
+                    buf.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+                    len,
+                )
+            };
+            crate::usercopy::copy_from_user_uninit(dst, src).map_err(|_| SyscallError::EFAULT)?;
+            Ok(Self::Stack { buf, len })
+        } else {
+            let mut tmp = Self::Heap(try_admitted_zeroed_io_buffer(len)?);
+            copy_from_user(tmp.as_mut_slice(), src)?;
+            Ok(tmp)
+        }
+    }
+
+    /// Stage scatter-gather `iovs` totaling `total_req` bytes directly into stack
+    /// memory without pre-zeroing when `total_req <= SMALL_IO_STACK_BUF`.
+    pub(super) fn try_from_user_iovecs(
+        iovs: &[Iovec],
+        total_req: usize,
+    ) -> Result<Self, SyscallError> {
+        if total_req <= SMALL_IO_STACK_BUF {
+            let mut buf = core::mem::MaybeUninit::<[u8; SMALL_IO_STACK_BUF]>::uninit();
+            // lint-repr-c-copy: allow (MaybeUninit<u8> byte slice, zero padding)
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(
+                    buf.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+                    total_req,
+                )
+            };
+            let mut off = 0usize;
+            for iov in iovs {
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                crate::usercopy::copy_from_user_uninit(
+                    &mut dst[off..off + iov.iov_len],
+                    iov.iov_base as *const u8,
+                )
+                .map_err(|_| SyscallError::EFAULT)?;
+                off += iov.iov_len;
+            }
+            debug_assert_eq!(off, total_req);
+            Ok(Self::Stack {
+                buf,
+                len: total_req,
+            })
+        } else {
+            let mut tmp = Self::Heap(try_admitted_zeroed_io_buffer(total_req)?);
+            let mut off = 0usize;
+            for iov in iovs {
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                copy_from_user(
+                    &mut tmp.as_mut_slice()[off..off + iov.iov_len],
+                    iov.iov_base as *const u8,
+                )?;
+                off += iov.iov_len;
+            }
+            Ok(tmp)
+        }
+    }
+
     #[inline]
     pub(super) fn as_slice(&self) -> &[u8] {
         match self {
@@ -1676,6 +1749,7 @@ pub struct VfsExtendedCallbacks {
     pub rename_at: fn(i32, &str, i32, &str, bool) -> Result<(), SyscallError>,
     pub symlink_at: fn(&str, i32, &str) -> Result<(), SyscallError>,
     pub readlink_at: fn(i32, &str) -> Result<alloc::string::String, SyscallError>,
+    pub readlink_at_into: fn(i32, &str, &mut [u8]) -> Result<usize, SyscallError>,
     pub access_at: fn(i32, &str, i32, i32) -> Result<(), SyscallError>,
     pub fchdir: fn(i32) -> Result<(), SyscallError>,
     pub truncate_path: fn(&str, u64) -> Result<(), SyscallError>,
@@ -1916,6 +1990,23 @@ pub fn register_fd_close_callback(cb: FdCloseCallback) {
 /// 注册 Futex 操作回调
 pub fn register_futex_callback(cb: FutexCallback) {
     FUTEX_CALLBACK.call_once(|| cb);
+}
+
+/// Exact number of live buckets currently resident in the IPC futex table.
+/// Mirrored with `SeqCst` by `ipc::futex` whenever a bucket is inserted or
+/// removed so `sys_futex(FUTEX_WAKE*)` can return `0` after an `smp_mb()`
+/// (`fence(SeqCst)`) without re-entering IPC or locking `PROCESS_TABLE`/`PCB`.
+static FUTEX_ACTIVE_BUCKETS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+pub fn set_futex_active_buckets(len: usize) {
+    FUTEX_ACTIVE_BUCKETS.store(len, core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline]
+pub(super) fn futex_has_active_buckets() -> bool {
+    FUTEX_ACTIVE_BUCKETS.load(core::sync::atomic::Ordering::SeqCst) != 0
 }
 
 /// 注册 VFS 打开文件回调

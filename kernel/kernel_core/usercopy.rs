@@ -1245,6 +1245,23 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         dst.copy_from_slice(&val.to_ne_bytes());
         return Ok(());
     }
+    if len == 16 {
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, src_base, 16, false);
+        let mut lo = 0u64;
+        let mut hi = 0u64;
+        if unsafe { __zero_os_usercopy_get_u64(&mut lo, src as *const u64) } != 0 {
+            return Err(());
+        }
+        if unsafe { __zero_os_usercopy_get_u64(&mut hi, src_base.wrapping_add(8) as *const u64) }
+            != 0
+        {
+            return Err(());
+        }
+        dst[0..8].copy_from_slice(&lo.to_ne_bytes());
+        dst[8..16].copy_from_slice(&hi.to_ne_bytes());
+        return Ok(());
+    }
 
     let dst_ptr = dst.as_mut_ptr();
 
@@ -1278,6 +1295,83 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
 
         // R65-10 FIX: SMAP guard and UserCopyGuard dropped here, clearing per-CPU
         // state before interrupts are re-enabled.  Migration is now safe.
+    }
+
+    Ok(())
+}
+
+/// Fault-tolerant copy from user space into an uninitialized kernel byte slice.
+///
+/// Identical safety and exception-table recovery to [`copy_from_user_safe`],
+/// avoiding redundant pre-zeroing of stack write-staging buffers (`write`,
+/// `pwrite64`, `writev`, `pwritev`). On `Ok(())`, every byte in `dst` has been
+/// written from user memory.
+pub fn copy_from_user_uninit(
+    dst: &mut [core::mem::MaybeUninit<u8>],
+    src: *const u8,
+) -> Result<(), ()> {
+    let len = dst.len();
+    if len == 0 {
+        return Ok(());
+    }
+
+    let src_base = src as usize;
+    if !validate_user_range(src_base, len) {
+        return Err(());
+    }
+
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    if len == 4 {
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, src_base, 4, false);
+        let mut val = 0u32;
+        if unsafe { __zero_os_usercopy_get_u32(&mut val, src as *const u32) } != 0 {
+            return Err(());
+        }
+        // lint-repr-c-copy: allow (4-byte u32 to_ne_bytes copy, zero padding)
+        unsafe {
+            core::ptr::copy_nonoverlapping(val.to_ne_bytes().as_ptr(), dst_ptr, 4);
+        }
+        return Ok(());
+    }
+    if len == 8 {
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, src_base, 8, false);
+        let mut val = 0u64;
+        if unsafe { __zero_os_usercopy_get_u64(&mut val, src as *const u64) } != 0 {
+            return Err(());
+        }
+        // lint-repr-c-copy: allow (8-byte u64 to_ne_bytes copy, zero padding)
+        unsafe {
+            core::ptr::copy_nonoverlapping(val.to_ne_bytes().as_ptr(), dst_ptr, 8);
+        }
+        return Ok(());
+    }
+
+    let mut offset = 0usize;
+    while offset < len {
+        let chunk_end = (offset + USERCOPY_CHUNK_SIZE).min(len);
+        let chunk_len = chunk_end - offset;
+        let user_chunk_start = src_base.wrapping_add(offset);
+
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard =
+            UserCopyGuard::new_on_cpu(smap_guard.cpu_id, user_chunk_start, chunk_len, false);
+
+        // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
+        // dst is a disjoint kernel buffer; `.ex_table` recovers any user #PF.
+        let remaining = unsafe {
+            __zero_os_usercopy_copy_bytes(
+                dst_ptr.add(offset),
+                user_chunk_start as *const u8,
+                chunk_len,
+            )
+        };
+        if remaining != 0 {
+            return Err(());
+        }
+
+        offset = chunk_end;
     }
 
     Ok(())
@@ -1333,6 +1427,23 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
         let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
         let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, dst_base, 8, false);
         if unsafe { __zero_os_usercopy_put_u64(dst as *mut u64, val) } != 0 {
+            return Err(());
+        }
+        return Ok(());
+    }
+    if len == 16 {
+        let lo = u64::from_ne_bytes([
+            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+        ]);
+        let hi = u64::from_ne_bytes([
+            src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
+        ]);
+        let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+        let _guard = UserCopyGuard::new_on_cpu(smap_guard.cpu_id, dst_base, 16, false);
+        if unsafe { __zero_os_usercopy_put_u64(dst as *mut u64, lo) } != 0 {
+            return Err(());
+        }
+        if unsafe { __zero_os_usercopy_put_u64(dst_base.wrapping_add(8) as *mut u64, hi) } != 0 {
             return Err(());
         }
         return Ok(());
@@ -1424,6 +1535,140 @@ pub fn copy_to_user_u32_triple(
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
     if unsafe { __zero_os_usercopy_put_u32(a3 as *mut u32, v3) } != 0 {
         return Err(());
+    }
+    Ok(())
+}
+
+/// Write two `u32` values to two user pointers under a single SMAP/IRQ guard
+/// (used by `getcpu` to avoid 2× `cli`/`stac`/`clac`/`sti`).
+pub fn copy_to_user_u32_pair(p1: *mut u32, v1: u32, p2: *mut u32, v2: u32) -> Result<(), ()> {
+    let a1 = p1 as usize;
+    let a2 = p2 as usize;
+    if !validate_user_range(a1, 4) || !validate_user_range(a2, 4) {
+        return Err(());
+    }
+    if !smap_enabled_cached() {
+        copy_to_user_safe(p1 as *mut u8, &v1.to_ne_bytes())?;
+        copy_to_user_safe(p2 as *mut u8, &v2.to_ne_bytes())?;
+        return Ok(());
+    }
+    let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+    let cpu = smap_guard.cpu_id;
+    let _guard = UserCopyGuard::new_on_cpu(cpu, a1, 4, false);
+    if unsafe { __zero_os_usercopy_put_u32(a1 as *mut u32, v1) } != 0 {
+        return Err(());
+    }
+    with_usercopy_state(cpu, |s| {
+        s.start.store(a2, Ordering::Relaxed);
+        s.end.store(a2.saturating_add(4), Ordering::Relaxed);
+    });
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    if unsafe { __zero_os_usercopy_put_u32(a2 as *mut u32, v2) } != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Read up to three optional `u64` words from user pointers under a single
+/// SMAP/IRQ guard (used by 1-word `select`/`pselect6` for `fd_set` copy-in).
+pub fn copy_from_user_u64_opt_triple(
+    p1: *const u8,
+    p2: *const u8,
+    p3: *const u8,
+) -> Result<(u64, u64, u64), ()> {
+    let ptrs = [p1 as usize, p2 as usize, p3 as usize];
+    for &addr in &ptrs {
+        if addr != 0 && !validate_user_range(addr, 8) {
+            return Err(());
+        }
+    }
+    if ptrs[0] == 0 && ptrs[1] == 0 && ptrs[2] == 0 {
+        return Ok((0, 0, 0));
+    }
+    if !smap_enabled_cached() {
+        let mut out = [0u64; 3];
+        for (i, &addr) in ptrs.iter().enumerate() {
+            if addr != 0 {
+                let mut b = [0u8; 8];
+                copy_from_user_safe(&mut b, addr as *const u8)?;
+                out[i] = u64::from_ne_bytes(b);
+            }
+        }
+        return Ok((out[0], out[1], out[2]));
+    }
+    let first = ptrs.iter().copied().find(|&a| a != 0).unwrap();
+    let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+    let cpu = smap_guard.cpu_id;
+    let _guard = UserCopyGuard::new_on_cpu(cpu, first, 8, false);
+    let mut out = [0u64; 3];
+    let mut cur_start = first;
+    for (i, &addr) in ptrs.iter().enumerate() {
+        if addr == 0 {
+            continue;
+        }
+        if addr != cur_start {
+            with_usercopy_state(cpu, |s| {
+                s.start.store(addr, Ordering::Relaxed);
+                s.end.store(addr.saturating_add(8), Ordering::Relaxed);
+            });
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            cur_start = addr;
+        }
+        let mut val = 0u64;
+        if unsafe { __zero_os_usercopy_get_u64(&mut val, addr as *const u64) } != 0 {
+            return Err(());
+        }
+        out[i] = val;
+    }
+    Ok((out[0], out[1], out[2]))
+}
+
+/// Write up to three optional `u64` words to user pointers under a single
+/// SMAP/IRQ guard (used by 1-word `select`/`pselect6` for `fd_set` write-back).
+pub fn copy_to_user_u64_opt_triple(
+    p1: *mut u8,
+    v1: u64,
+    p2: *mut u8,
+    v2: u64,
+    p3: *mut u8,
+    v3: u64,
+) -> Result<(), ()> {
+    let entries = [(p1 as usize, v1), (p2 as usize, v2), (p3 as usize, v3)];
+    for &(addr, _) in &entries {
+        if addr != 0 && !validate_user_range(addr, 8) {
+            return Err(());
+        }
+    }
+    let Some(first) = entries.iter().find_map(|&(a, _)| (a != 0).then_some(a)) else {
+        return Ok(());
+    };
+    if !smap_enabled_cached() {
+        for &(addr, val) in &entries {
+            if addr != 0 {
+                copy_to_user_safe(addr as *mut u8, &val.to_ne_bytes())?;
+            }
+        }
+        return Ok(());
+    }
+    let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+    let cpu = smap_guard.cpu_id;
+    let _guard = UserCopyGuard::new_on_cpu(cpu, first, 8, false);
+    let mut cur_start = first;
+    for &(addr, val) in &entries {
+        if addr == 0 {
+            continue;
+        }
+        if addr != cur_start {
+            with_usercopy_state(cpu, |s| {
+                s.start.store(addr, Ordering::Relaxed);
+                s.end.store(addr.saturating_add(8), Ordering::Relaxed);
+            });
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            cur_start = addr;
+        }
+        if unsafe { __zero_os_usercopy_put_u64(addr as *mut u64, val) } != 0 {
+            return Err(());
+        }
     }
     Ok(())
 }

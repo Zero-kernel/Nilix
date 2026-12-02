@@ -1304,6 +1304,11 @@ pub(super) fn sys_getcpu(cpu_ptr: *mut u32, node_ptr: *mut u32, _tcache: usize) 
     let cpu_id = cpu_local::current_cpu_id() as u32;
     let node_id = 0u32;
 
+    if !cpu_ptr.is_null() && !node_ptr.is_null() {
+        crate::usercopy::copy_to_user_u32_pair(cpu_ptr, cpu_id, node_ptr, node_id)
+            .map_err(|_| SyscallError::EFAULT)?;
+        return Ok(0);
+    }
     if !cpu_ptr.is_null() {
         crate::usercopy::copy_to_user_safe(cpu_ptr as *mut u8, &cpu_id.to_le_bytes())
             .map_err(|_| SyscallError::EFAULT)?;

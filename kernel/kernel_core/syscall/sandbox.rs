@@ -488,6 +488,7 @@ pub(super) fn sys_prctl(
     arg3: u64,
     _arg4: u64,
     _arg5: u64,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
     // R165-16 FIX: Invoke the dedicated task-level LSM hook for prctl. It was
     // defined (lsm::hook_task_prctl) but never called from this syscall, so an
@@ -496,12 +497,17 @@ pub(super) fn sys_prctl(
     // R131-1 FIX pattern: build the ctx from the locked proc and drop it before
     // calling the hook to avoid Process-mutex re-entrancy.
     if !lsm::is_permissive_noop() {
-        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        let ctx = crate::process::with_process_ref(pid, |proc_arc| -> Result<_, SyscallError> {
+        let ctx = if let Some(proc_arc) = entry_proc {
             let proc = proc_arc.lock();
-            Ok(lsm_process_ctx_from(&proc)?)
-        })
-        .ok_or(SyscallError::ESRCH)??;
+            lsm_process_ctx_from(&proc)?
+        } else {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, |proc_arc| -> Result<_, SyscallError> {
+                let proc = proc_arc.lock();
+                Ok(lsm_process_ctx_from(&proc)?)
+            })
+            .ok_or(SyscallError::ESRCH)??
+        };
         if lsm::hook_task_prctl(&ctx, option, arg2).is_err() {
             return Err(SyscallError::EPERM);
         }
@@ -590,16 +596,20 @@ pub(super) fn sys_prctl(
             const TASK_COMM_LEN: usize = 16;
             let dst = arg2 as *mut u8;
             validate_user_ptr_mut(dst, TASK_COMM_LEN)?;
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let comm = crate::process::with_process_ref(pid, |proc_arc| {
+            let read_comm = |proc_arc: &ProcessArc| -> [u8; TASK_COMM_LEN] {
                 let proc = proc_arc.lock();
                 let mut buf = [0u8; TASK_COMM_LEN];
                 let bytes = proc.name.as_bytes();
                 let n = bytes.len().min(TASK_COMM_LEN - 1);
                 buf[..n].copy_from_slice(&bytes[..n]);
                 buf
-            })
-            .ok_or(SyscallError::ESRCH)?;
+            };
+            let comm = if let Some(proc_arc) = entry_proc {
+                read_comm(proc_arc)
+            } else {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, read_comm).ok_or(SyscallError::ESRCH)?
+            };
             crate::usercopy::copy_to_user_safe(dst, &comm).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
@@ -618,16 +628,26 @@ pub(super) fn sys_prctl(
             Ok(0)
         }
         PR_GET_NO_NEW_PRIVS => {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let proc = proc_arc.lock();
-            Ok(proc.seccomp_state.no_new_privs as usize)
+            if let Some(proc_arc) = entry_proc {
+                Ok(proc_arc.lock().seccomp_state.no_new_privs as usize)
+            } else {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, |proc_arc| {
+                    proc_arc.lock().seccomp_state.no_new_privs as usize
+                })
+                .ok_or(SyscallError::ESRCH)
+            }
         }
         PR_GET_SECCOMP => {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let proc = proc_arc.lock();
-            Ok(current_seccomp_mode(&proc.seccomp_state))
+            if let Some(proc_arc) = entry_proc {
+                Ok(current_seccomp_mode(&proc_arc.lock().seccomp_state))
+            } else {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, |proc_arc| {
+                    current_seccomp_mode(&proc_arc.lock().seccomp_state)
+                })
+                .ok_or(SyscallError::ESRCH)
+            }
         }
         PR_SET_SECCOMP => {
             // prctl(PR_SET_SECCOMP, mode, filter_ptr, 0, 0)

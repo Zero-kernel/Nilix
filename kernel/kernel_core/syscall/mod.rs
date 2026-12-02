@@ -145,18 +145,19 @@ pub use helpers::{
     run_authorized_cap_grant_audit_self_test, run_fd_publication_transaction_self_test,
     run_fileops_cap_id_self_test, run_fork_reconcile_refcount_self_test,
     run_saved_frame_binding_self_test, run_transient_io_admission_self_test,
-    set_syscall_frame_owner, test_is_mount_ns_callback_registered, wake_stdin_waiters,
-    with_current_syscall_frame, with_current_syscall_frame_and_fpu, with_current_syscall_frame_mut,
-    AuthorizedCapGrant, AuthorizedCapReservation, DirEntry, ExecReadResult, FdCloseCallback,
-    FdReadCallback, FdWriteCallback, FileType, FutexCallback, GetFrameBindingCallback,
-    GetSyscallFrameCallback, GetSyscallFrameMutCallback, MountNsMaterializeCallback,
-    MountNsMaterializeRollbackCallback, PipeCreateCallback, PreparedVfsOpen,
-    SetFrameBindingCallback, SetFrameOwnerCallback, StagePendingTlsBasesCallback, SyscallFrame,
-    VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks, VfsLseekCallback, VfsOpenCallback,
-    VfsOpenProcessSnapshot, VfsOpenWithResolveCallback, VfsPreadCallback, VfsPwriteCallback,
-    VfsReadFileAtCallback, VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback,
-    VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs, VfsStatNofollowCallback,
-    VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback, VfsUtimeSpec,
+    set_futex_active_buckets, set_syscall_frame_owner, test_is_mount_ns_callback_registered,
+    wake_stdin_waiters, with_current_syscall_frame, with_current_syscall_frame_and_fpu,
+    with_current_syscall_frame_mut, AuthorizedCapGrant, AuthorizedCapReservation, DirEntry,
+    ExecReadResult, FdCloseCallback, FdReadCallback, FdWriteCallback, FileType, FutexCallback,
+    GetFrameBindingCallback, GetSyscallFrameCallback, GetSyscallFrameMutCallback,
+    MountNsMaterializeCallback, MountNsMaterializeRollbackCallback, PipeCreateCallback,
+    PreparedVfsOpen, SetFrameBindingCallback, SetFrameOwnerCallback, StagePendingTlsBasesCallback,
+    SyscallFrame, VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks, VfsLseekCallback,
+    VfsOpenCallback, VfsOpenProcessSnapshot, VfsOpenWithResolveCallback, VfsPreadCallback,
+    VfsPwriteCallback, VfsReadFileAtCallback, VfsReadFileCallback, VfsReaddirCallback,
+    VfsReadlinkCallback, VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs,
+    VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
+    VfsUtimeSpec,
 };
 pub(crate) use helpers::{stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES};
 #[cfg(feature = "syscall_test")]
@@ -719,7 +720,7 @@ pub fn syscall_dispatcher(
             Sc::Getpgrp => sys_getpgrp(fast_cache.as_ref()),
             Sc::Setsid => sys_setsid(),
             Sc::Getpgid => sys_getpgid(arg0 as i32, fast_cache.as_ref()),
-            Sc::Getsid => sys_getsid(arg0 as i32),
+            Sc::Getsid => sys_getsid(arg0 as i32, fast_cache.as_ref()),
             Sc::Getuid => sys_getuid(entry_creds),
             Sc::Geteuid => sys_geteuid(entry_creds),
             Sc::Getgid => sys_getgid(entry_creds),
@@ -729,7 +730,7 @@ pub fn syscall_dispatcher(
             Sc::Setgid => sys_setgid(arg0 as u32),
             Sc::Setreuid => sys_setreuid(arg0 as u32, arg1 as u32),
             Sc::Setregid => sys_setregid(arg0 as u32, arg1 as u32),
-            Sc::Getgroups => sys_getgroups(arg0 as i32, arg1 as *mut u32),
+            Sc::Getgroups => sys_getgroups(arg0 as i32, arg1 as *mut u32, entry_proc.as_ref()),
             Sc::Setgroups => sys_setgroups(arg0 as usize, arg1 as *const u32),
             Sc::Setresuid => sys_setresuid(arg0 as u32, arg1 as u32, arg2 as u32),
             Sc::Getresuid => sys_getresuid(
@@ -749,7 +750,7 @@ pub fn syscall_dispatcher(
             ),
             Sc::Setfsuid => sys_setfsuid(arg0 as u32),
             Sc::Setfsgid => sys_setfsgid(arg0 as u32),
-            Sc::Capget => sys_capget(arg0 as *mut u8, arg1 as *mut u8),
+            Sc::Capget => sys_capget(arg0 as *mut u8, arg1 as *mut u8, entry_proc.as_ref()),
             Sc::Capset => sys_capset(arg0 as *const u8, arg1 as *const u8),
             Sc::SetTidAddress => sys_set_tid_address(arg0 as *mut i32, entry_proc.as_ref()),
             Sc::SetRobustList => sys_set_robust_list(arg0 as *const u8, arg1 as usize),
@@ -888,10 +889,10 @@ pub fn syscall_dispatcher(
             Sc::Readv => sys_readv(arg0 as i32, arg1 as *const Iovec, arg2 as usize),
             Sc::Writev => sys_writev(arg0 as i32, arg1 as *const Iovec, arg2 as usize),
             Sc::Pipe => sys_pipe(arg0 as *mut i32, entry_proc.as_ref()),
-            Sc::Dup => sys_dup(arg0 as i32),
-            Sc::Dup2 => sys_dup2(arg0 as i32, arg1 as i32),
-            Sc::Fcntl => sys_fcntl(arg0 as i32, arg1 as i32, arg2),
-            Sc::Dup3 => sys_dup3(arg0 as i32, arg1 as i32, arg2 as i32),
+            Sc::Dup => sys_dup(arg0 as i32, entry_proc.as_ref()),
+            Sc::Dup2 => sys_dup2(arg0 as i32, arg1 as i32, entry_proc.as_ref()),
+            Sc::Fcntl => sys_fcntl(arg0 as i32, arg1 as i32, arg2, entry_proc.as_ref()),
+            Sc::Dup3 => sys_dup3(arg0 as i32, arg1 as i32, arg2 as i32, entry_proc.as_ref()),
             Sc::Truncate => sys_truncate(arg0 as *const u8, arg1 as i64),
             Sc::Ftruncate => sys_ftruncate(arg0 as i32, arg1 as i64),
             Sc::Flock => sys_flock(arg0 as i32, arg1 as i32),
@@ -917,8 +918,8 @@ pub fn syscall_dispatcher(
             Sc::Vmsplice => {
                 sys_vmsplice(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3 as u32)
             }
-            Sc::Fsync => sys_fsync(arg0 as i32),
-            Sc::Fdatasync => sys_fdatasync(arg0 as i32),
+            Sc::Fsync => sys_fsync(arg0 as i32, entry_proc.as_ref()),
+            Sc::Fdatasync => sys_fdatasync(arg0 as i32, entry_proc.as_ref()),
             Sc::Sync => sys_sync(),
             Sc::SyncFileRange => {
                 sys_sync_file_range(arg0 as i32, arg1 as i64, arg2 as i64, arg3 as u32)
@@ -958,7 +959,7 @@ pub fn syscall_dispatcher(
             ),
             Sc::Chmod => sys_chmod(arg0 as *const u8, arg1 as u32),
             Sc::Fchmod => sys_fchmod(arg0 as i32, arg1 as u32),
-            Sc::Umask => sys_umask(arg0 as u32),
+            Sc::Umask => sys_umask(arg0 as u32, entry_proc.as_ref()),
             Sc::Mknod => sys_mknod(arg0 as *const u8, arg1 as u32, arg2),
             Sc::Statfs => sys_statfs(arg0 as *const u8, arg1 as *mut u8),
             Sc::Fstatfs => sys_fstatfs(arg0 as i32, arg1 as *mut u8),
@@ -1051,7 +1052,7 @@ pub fn syscall_dispatcher(
             ),
 
             // 安全/沙箱 (Seccomp/Prctl)
-            Sc::Prctl => sys_prctl(arg0 as i32, arg1, arg2, arg3, arg4),
+            Sc::Prctl => sys_prctl(arg0 as i32, arg1, arg2, arg3, arg4, entry_proc.as_ref()),
             Sc::Seccomp => sys_seccomp(arg0 as u32, arg1 as u32, arg2),
 
             // 时间相关
@@ -1263,13 +1264,14 @@ pub fn syscall_dispatcher(
             // M0-6 poll/select: I/O multiplexing (poll/select/pselect6/ppoll).
             // ppoll/pselect6 timeout args are *mut: raw-Linux writes remaining time
             // back (glibc hides this in a local; man ppoll/pselect6 NOTES).
-            Sc::Poll => sys_poll(arg0, arg1, arg2),
+            Sc::Poll => sys_poll(arg0, arg1, arg2, entry_proc.as_ref()),
             Sc::Select => sys_select(
                 arg0 as i32,
                 arg1 as *mut u8,
                 arg2 as *mut u8,
                 arg3 as *mut u8,
                 arg4 as *mut u8,
+                entry_proc.as_ref(),
             ),
             Sc::Pselect6 => sys_pselect6(
                 arg0 as i32,
@@ -1278,8 +1280,9 @@ pub fn syscall_dispatcher(
                 arg3 as *mut u8,
                 arg4 as *mut u8,
                 arg5,
+                entry_proc.as_ref(),
             ),
-            Sc::Ppoll => sys_ppoll(arg0, arg1, arg2 as *mut u8, arg3, arg4),
+            Sc::Ppoll => sys_ppoll(arg0, arg1, arg2 as *mut u8, arg3, arg4, entry_proc.as_ref()),
             // N4.2: epoll* (Linux x86_64 ABI)
             Sc::EpollCreate => sys_epoll_create(arg0 as i32),
             Sc::EpollCreate1 => sys_epoll_create1(arg0 as u32),

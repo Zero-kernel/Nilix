@@ -576,9 +576,7 @@ fn finish_open_using(
     if !file.flags().is_truncate() || !file.flags().is_writable() {
         return Ok(false);
     }
-    let context = file.pending_context.lock().take();
-    file.has_pending_context
-        .store(false, core::sync::atomic::Ordering::Release);
+    let context = file.offset.take_pending_context();
     let stat = file.inode.stat()?;
     if stat.mode.file_type != FileType::Regular {
         return Ok(false);
@@ -1019,6 +1017,10 @@ pub fn register_syscall_callbacks() {
                     .map_err(fs_error_to_syscall)
             },
             readlink_at: |dirfd, path| VFS.readlink_at(dirfd, path).map_err(fs_error_to_syscall),
+            readlink_at_into: |dirfd, path, dst| {
+                VFS.readlink_at_into(dirfd, path, dst)
+                    .map_err(fs_error_to_syscall)
+            },
             access_at: |dirfd, path, mode, flags| {
                 VFS.access_at(dirfd, path, mode, flags)
                     .map_err(fs_error_to_syscall)
@@ -1224,14 +1226,12 @@ fn vfs_readdir_callback(
     copyout: kernel_core::syscall::VfsDirCopyout,
 ) -> Result<usize, SyscallError> {
     use kernel_core::current_pid;
-    use kernel_core::get_process;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    // Get inode and the shared offset object from the file handle.
-    // FIX: Extract inode Arc and offset to release process lock before I/O
-    let (inode, shared_offset, _owner) = {
+    // Get inode and the shared offset object (which pins `FileLifetime`) without
+    // cloning `ProcessArc` or duplicating `FileHandle`.
+    let (inode, shared_offset) = kernel_core::process::with_process_ref(pid, |proc_arc| {
         let proc = proc_arc.lock();
         let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
 
@@ -1248,28 +1248,47 @@ fn vfs_readdir_callback(
             return Err(SyscallError::EBADF);
         }
 
-        (
-            Arc::clone(&file_handle.inode),
-            file_handle.offset.clone(),
-            file_handle.clone(),
-        )
-    };
+        Ok((Arc::clone(&file_handle.inode), file_handle.offset.clone()))
+    })
+    .ok_or(SyscallError::ESRCH)??;
     // Process lock released here - safe for procfs operations
     if !inode.is_dir() {
         return Err(SyscallError::ENOTDIR);
     }
 
     // R37-4 FIX (Codex review): Add MAC check for sys_getdents64.
-    let dir_stat = inode.stat().map_err(fs_error_to_syscall)?;
-    let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
-    lsm::hook_file_permission(&context.subject, dir_stat.ino, 0x05)
-        .map_err(|_| SyscallError::EACCES)?;
+    // Skip `OperationContext::current()` + `inode.stat()` when LSM is in
+    // permissive no-op mode.
+    if !lsm::is_permissive_noop() {
+        let dir_stat = inode.stat().map_err(fs_error_to_syscall)?;
+        let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
+        lsm::hook_file_permission(&context.subject, dir_stat.ino, 0x05)
+            .map_err(|_| SyscallError::EACCES)?;
+    }
 
     // R180-L1: serialize concurrent operations on this open file description.
     // Hold the offset lock through enumeration and user copyout; publish the new
     // position only after copyout succeeds.
     let mut offset_guard = shared_offset.lock();
     let start_offset = usize::try_from(*offset_guard).map_err(|_| SyscallError::EOVERFLOW)?;
+
+    // Zero-allocation O(N) fast path for filesystems implementing direct wire
+    // serialization (e.g., `RamFs`). Uses a 4 KiB stack staging buffer and a
+    // single `copy_to_user_safe`; preserves RF180-14 atomic cookie commit.
+    const FAST_WIRE_CAP: usize = 4096;
+    let fast_cap = max_bytes.min(FAST_WIRE_CAP);
+    let mut fast_wire = [0u8; FAST_WIRE_CAP];
+    if let Some(batch_res) = inode.readdir_dirent64_batch(start_offset, &mut fast_wire[..fast_cap])
+    {
+        let (written, next_offset) = batch_res.map_err(fs_error_to_syscall)?;
+        if written == 0 {
+            return Ok(0);
+        }
+        kernel_core::usercopy::copy_to_user_safe(user_dst, &fast_wire[..written])
+            .map_err(|_| SyscallError::EFAULT)?;
+        *offset_guard = next_offset as u64;
+        return Ok(written);
+    }
 
     // R114-2 + R180-25: budget against the exact Linux wire record. `d_name`
     // starts immediately after d_type at byte 19; the 24-byte Rust struct size
@@ -1581,19 +1600,20 @@ mod rf180_37_open_tests {
 /// Called by sys_ftruncate to truncate a file
 fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
-    let process = context.process.as_ref().ok_or(SyscallError::ESRCH)?;
-    let file = {
-        let proc = process.lock();
-        let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-        let file = handle
-            .as_any()
-            .downcast_ref::<FileHandle>()
-            .ok_or(SyscallError::ENOSYS)?;
-        if !file.flags().is_writable() {
-            return Err(SyscallError::EINVAL);
-        }
-        file.clone()
-    };
+    let file = context
+        .with_process(|process| {
+            let proc = process.lock();
+            let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            let file = handle
+                .as_any()
+                .downcast_ref::<FileHandle>()
+                .ok_or(SyscallError::ENOSYS)?;
+            if !file.flags().is_writable() {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(file.clone())
+        })
+        .ok_or(SyscallError::ESRCH)??;
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
     lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
     file.inode.truncate(length).map_err(fs_error_to_syscall)
@@ -1676,22 +1696,23 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
         .ok_or(SyscallError::EFBIG)?;
 
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
-    let process = context.process.as_ref().ok_or(SyscallError::ESRCH)?;
-    let file = {
-        let proc = process.lock();
-        let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-        if handle.pipe_id().is_some() {
-            return Err(SyscallError::ESPIPE);
-        }
-        let file = handle
-            .as_any()
-            .downcast_ref::<FileHandle>()
-            .ok_or(SyscallError::ENODEV)?;
-        if file.flags().is_path() || !file.flags().is_writable() {
-            return Err(SyscallError::EBADF);
-        }
-        file.clone()
-    };
+    let file = context
+        .with_process(|process| {
+            let proc = process.lock();
+            let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            if handle.pipe_id().is_some() {
+                return Err(SyscallError::ESPIPE);
+            }
+            let file = handle
+                .as_any()
+                .downcast_ref::<FileHandle>()
+                .ok_or(SyscallError::ENODEV)?;
+            if file.flags().is_path() || !file.flags().is_writable() {
+                return Err(SyscallError::EBADF);
+            }
+            Ok(file.clone())
+        })
+        .ok_or(SyscallError::ESRCH)??;
 
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
     match stat.mode.file_type {

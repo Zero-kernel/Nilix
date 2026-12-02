@@ -1598,7 +1598,7 @@ pub fn send_signal_kernel_thread_with_info(
 
 /// GAP-5 G7: where a generated signal is queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SignalScope {
+pub(crate) enum SignalScope {
     /// Process-directed: the thread group's shared set; any member may take it.
     Process,
     /// Thread-directed (`tkill`, `tgkill`): the target task's own set.
@@ -1739,6 +1739,42 @@ fn audit_20261031_signal_dac_requires_mapped_identity() {
     assert!(mapped_signal_dac(Some(0), Some(0), None));
 }
 
+/// Single-lock fast path for a task signaling itself (`kill(self, sig)`,
+/// `tkill(self, sig)`, `tgkill(self, self, sig)`). Falls back to
+/// `send_process_signal` when a process-directed signal targets a multi-threaded
+/// group so sibling selection runs identically.
+pub(crate) fn send_signal_self_fast(
+    pid: ProcessId,
+    process_arc: ProcessArc,
+    signal: Signal,
+    scope: SignalScope,
+    explicit_info: Option<SigInfo>,
+    fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
+) -> Result<SignalAction, SignalError> {
+    if matches!(scope, SignalScope::Process) && process_arc.lock().thread_group.members() > 1 {
+        return send_process_signal(
+            pid,
+            signal,
+            true,
+            explicit_info,
+            fail_on_queue_full,
+            expected_group,
+        );
+    }
+    send_signal_inner_with_arc(
+        pid,
+        process_arc,
+        signal,
+        true,
+        true,
+        scope,
+        explicit_info,
+        fail_on_queue_full,
+        expected_group,
+    )
+}
+
 /// Inner implementation shared by user-facing and kernel-internal signal paths.
 ///
 /// When `enforce_permissions` is true, POSIX UID/EUID checks are applied.
@@ -1753,29 +1789,52 @@ fn send_signal_inner(
     fail_on_queue_full: bool,
     expected_group: Option<&Arc<process::ThreadGroup>>,
 ) -> Result<SignalAction, SignalError> {
+    let process_arc = process::get_process(pid).ok_or(SignalError::NoSuchProcess)?;
+    send_signal_inner_with_arc(
+        pid,
+        process_arc,
+        signal,
+        enforce_permissions,
+        false,
+        scope,
+        explicit_info,
+        fail_on_queue_full,
+        expected_group,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_signal_inner_with_arc(
+    pid: ProcessId,
+    process_arc: ProcessArc,
+    signal: Signal,
+    enforce_permissions: bool,
+    verified_self: bool,
+    scope: SignalScope,
+    explicit_info: Option<SigInfo>,
+    fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
+) -> Result<SignalAction, SignalError> {
     // 注意：我们需要调用调度器的 resume_stopped，它在 sched crate 中
     // 由于循环依赖的限制，我们通过回调机制实现
-
-    // R65-26 FIX: Get target process Arc ONCE and hold it throughout the operation.
-    // This prevents TOCTOU where PID is reused between permission check and signal delivery.
-    // Previously, we fetched the process twice: once for permission check, once for signal.
-    let process_arc = process::get_process(pid).ok_or(SignalError::NoSuchProcess)?;
-    if let Some(exp_group) = expected_group {
-        if !Arc::ptr_eq(&process_arc.lock().thread_group, exp_group) {
-            return Err(SignalError::NoSuchProcess);
-        }
-    }
 
     // Synthesize `SigInfo` when the caller did not supply an explicit one (e.g.
     // `kill`, `tkill`, `tgkill`, or kernel-originated signal).
     let mut synthesized_sender: Option<(i32, u32)> = None;
+    let is_self_signal =
+        verified_self || (enforce_permissions && process::current_pid() == Some(pid));
 
     // 【安全修复 Z-9】POSIX 权限检查（深度防御）
     // 使用 UID/EUID 而非仅父子关系
     // R115-2 FIX: Only enforce permission checks on user-facing paths.
     // Kernel-internal paths (namespace cascade, OOM killer) use send_signal_kernel()
     // which sets enforce_permissions=false to bypass these checks.
-    if enforce_permissions {
+    if enforce_permissions && !is_self_signal {
+        if let Some(exp_group) = expected_group {
+            if !Arc::ptr_eq(&process_arc.lock().thread_group, exp_group) {
+                return Err(SignalError::NoSuchProcess);
+            }
+        }
         // R188-U09-3 FIX: a user-facing signal operation must have an
         // authenticated current task.  The old `if let Some(...)` shape made
         // the entire DAC check disappear when `current_pid()` was `None`,
@@ -1783,23 +1842,21 @@ fn send_signal_inner(
         // signal authority.  Kernel-internal callers use `send_signal_kernel`
         // and intentionally bypass this branch.
         let sender_pid = require_signal_sender_pid(process::current_pid())?;
-        if explicit_info.is_none() {
-            if let Some(sender_arc) = process::get_process(sender_pid) {
-                let s = sender_arc.lock();
+        let sender_arc = process::get_process(sender_pid).ok_or(SignalError::NoSuchProcess)?;
+        let sender_tgid = {
+            let s = sender_arc.lock();
+            if explicit_info.is_none() {
                 let uid = s.try_credentials_read().map_or(0, |c| c.uid);
                 let visible_pid = s.ns_tgid.max(s.tgid);
                 synthesized_sender = Some((visible_pid as i32, uid));
             }
-        }
+            s.tgid
+        };
         let has_dac_permission = user_signal_dac_allowed(&process_arc)?;
         let mut namespace_init_supervisor = false;
         // GAP-5 (review D1): init is a process; name the target's and the
         // sender's thread groups, not the selected task.
         let target_tgid = process_arc.lock().tgid;
-        let sender_tgid = process::get_process(sender_pid)
-            .ok_or(SignalError::NoSuchProcess)?
-            .lock()
-            .tgid;
 
         // R188-U02-2: namespace init is a namespace-wide failure boundary.
         // Re-check this relationship at the single delivery choke point so a
@@ -1808,7 +1865,6 @@ fn send_signal_inner(
         // an ADMIN-capable ancestor user namespace is accepted as a
         // defense-in-depth escape for a task that stayed in the same PID ns.
         if sender_tgid != target_tgid {
-            let sender_arc = process::get_process(sender_pid).ok_or(SignalError::NoSuchProcess)?;
             let (target_user_ns, target_init_ns) = {
                 let target = process_arc.lock();
                 let init_ns = target
@@ -1894,6 +1950,18 @@ fn send_signal_inner(
             return Err(SignalError::NoSuchProcess);
         }
 
+        // Self-signal fast path: synthesize sender metadata and enforce
+        // CredentialBusy consistency inside the single PCB lock.
+        if enforce_permissions && is_self_signal {
+            let creds = proc
+                .try_credentials_read()
+                .ok_or(SignalError::CredentialBusy)?;
+            if explicit_info.is_none() {
+                let visible_pid = proc.ns_tgid.max(proc.tgid);
+                synthesized_sender = Some((visible_pid as i32, creds.uid));
+            }
+        }
+
         // Queue the signal (always — delivery/clear decisions follow).
         // GAP-5 G7 + N2.6a: process-directed signals go to the group's shared
         // set/queue, so they survive the exit of the member chosen to be woken.
@@ -1967,31 +2035,23 @@ fn send_signal_inner(
         // (sub-slice 1a does NOT wake a blocked-in-syscall target — that is 1b); its
         // default action is NOT executed at send time.
         // GAP-5: resolve under a short table hold; the arms below re-lock it.
-        let disposition = resolve_disposition(&proc.sigactions.lock(), signal);
-        match disposition {
-            Disposition::Handler { .. } => {
-                // Leave the signal pending for safe-point delivery. SIGCONT is the one
-                // job-control case that must still take effect even when caught: a
-                // caught SIGCONT MUST un-stop a stopped target so it can reach a safe
-                // point and run its handler (otherwise it would be stranded stopped
-                // forever). Resume, but DO NOT clear the pending bit — the handler
-                // needs it.
-                // M0-5 sub-slice 1b: EINTR-wake a target BLOCKED in a syscall so it unwinds
-                // to its syscall-return tail and returns EINTR (the handler then delivers at
-                // its NEXT syscall entry — 1a re-establishes the per-CPU frame there). Routed
-                // through the SAME pure predicate the wait-site epilogues use (so the wake and
-                // the epilogue agree on the lowest deliverable bit — no socket lost-wakeup).
-                // Guarded `== Blocked && !stopped`: a job-control-stopped+blocked task must
-                // keep its Blocked wait-state (un-stop is SIGCONT's resume_stopped path, not
-                // this). Bare state flip — the PCB stays in the scheduler; select_next re-picks
-                // it on `== Ready`. Idempotent vs a racing data-wake (the `== Blocked` guard).
-                let should_wake = signal_is_deliverable(
+        let (disposition, should_wake) = {
+            let sa = proc.sigactions.lock();
+            let disposition = resolve_disposition(&sa, signal);
+            let should_wake = matches!(disposition, Disposition::Handler { .. })
+                && proc.state == ProcessState::Blocked
+                && !proc.stopped
+                && signal_is_deliverable(
                     proc.pending_bits(),
                     proc.blocked,
                     proc.in_signal_handler,
-                    &proc.sigactions.lock(),
+                    &sa,
                 );
-                if should_wake && proc.state == ProcessState::Blocked && !proc.stopped {
+            (disposition, should_wake)
+        };
+        match disposition {
+            Disposition::Handler { .. } => {
+                if should_wake {
                     proc.enter_ready_at(crate::get_ticks());
                     needs_kick = true;
                 }
@@ -2058,6 +2118,7 @@ fn send_signal_inner(
         // signal; if the queued signal is still waiting and this member cannot
         // take it now, another member is chosen.
         if matches!(scope, SignalScope::Process)
+            && proc.thread_group.members() > 1
             && proc.thread_group.shared_pending() & signal.bit() != 0
             && (proc.blocked & signal.bit() != 0
                 || (proc.in_signal_handler && matches!(disposition, Disposition::Handler { .. })))

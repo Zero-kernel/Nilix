@@ -132,7 +132,12 @@ pub(super) fn sys_pipe2(
 /// # Returns
 ///
 /// Command-dependent result or errno
-pub(super) fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> SyscallResult {
+pub(super) fn sys_fcntl(
+    fd: i32,
+    cmd: i32,
+    arg: u64,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     // fcntl command constants
     const F_DUPFD: i32 = 0;
     const F_GETFD: i32 = 1;
@@ -148,6 +153,15 @@ pub(super) fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> SyscallResult {
     // FD_CLOEXEC flag
     const FD_CLOEXEC: i32 = 1;
 
+    let with_current_proc = |f: &mut dyn FnMut(&ProcessArc) -> SyscallResult| -> SyscallResult {
+        if let Some(proc_arc) = entry_proc {
+            f(proc_arc)
+        } else {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, f).ok_or(SyscallError::ESRCH)?
+        }
+    };
+
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
             // Duplicate fd to lowest-numbered fd >= arg.
@@ -155,62 +169,61 @@ pub(super) fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> SyscallResult {
             // per-fd CLOEXEC tracking exists (Process::cloexec_fds, R39-4) —
             // F_DUPFD_CLOEXEC is F_DUPFD + set_fd_cloexec on the new fd,
             // mirroring sys_dup3's O_CLOEXEC handling.
-            // Get current process
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let mut proc = process_arc.lock();
+            with_current_proc(&mut |process_arc| {
+                let mut proc = process_arc.lock();
 
-            if arg >= proc.effective_fd_limit() as u64 {
-                return Err(SyscallError::EINVAL);
-            }
-            let min_fd = arg as i32;
-
-            // Get the source fd
-            let cloned_desc = proc
-                .get_fd(fd)
-                .ok_or(SyscallError::EBADF)?
-                .try_clone_box()
-                .map_err(|_| SyscallError::ENOMEM)?;
-            // One Process transaction chooses the lowest non-published and
-            // non-reserved fd >= min_fd, admits both retained containers,
-            // charges files.max, and publishes CLOEXEC atomically.
-            let new_fd = match proc.allocate_fd_from_with_cloexec(
-                cloned_desc,
-                min_fd,
-                cmd == F_DUPFD_CLOEXEC,
-            ) {
-                Ok(fd) => fd,
-                Err(rejected) => {
-                    drop(proc);
-                    drop(rejected);
-                    return Err(SyscallError::EMFILE);
+                if arg >= proc.effective_fd_limit() as u64 {
+                    return Err(SyscallError::EINVAL);
                 }
-            };
-            // U.S3-A3 FIX: bump the shared CapEntry refcount for the installed
-            // copy only after publication succeeds.
-            if let Some(cid) = proc.get_fd(new_fd).and_then(|d| d.cap_id()) {
-                proc.capability_increment_refcount(cid);
-            }
+                let min_fd = arg as i32;
 
-            Ok(new_fd as usize)
+                // Get the source fd
+                let cloned_desc = proc
+                    .get_fd(fd)
+                    .ok_or(SyscallError::EBADF)?
+                    .try_clone_box()
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let cid = cloned_desc.cap_id();
+                // One Process transaction chooses the lowest non-published and
+                // non-reserved fd >= min_fd, admits both retained containers,
+                // charges files.max, and publishes CLOEXEC atomically.
+                let new_fd = match proc.allocate_fd_from_with_cloexec(
+                    cloned_desc,
+                    min_fd,
+                    cmd == F_DUPFD_CLOEXEC,
+                ) {
+                    Ok(fd) => fd,
+                    Err(rejected) => {
+                        drop(proc);
+                        drop(rejected);
+                        return Err(SyscallError::EMFILE);
+                    }
+                };
+                // U.S3-A3 FIX: bump the shared CapEntry refcount for the installed
+                // copy only after publication succeeds.
+                if let Some(cid) = cid {
+                    proc.capability_increment_refcount(cid);
+                }
+
+                Ok(new_fd as usize)
+            })
         }
 
         F_GETFD => {
-            // Get file descriptor flags (only FD_CLOEXEC is defined).
-            // R173-06 companion: report the REAL per-fd CLOEXEC state instead
-            // of the old hardcoded 0 (which lied for fds marked via dup3/pipe2).
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let proc = process_arc.lock();
-
-            // Check if fd exists
-            proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-
-            if proc.files.lock().cloexec_fds.contains(&fd) {
-                Ok(FD_CLOEXEC as usize)
-            } else {
-                Ok(0)
-            }
+            // Get file descriptor flags (only FD_CLOEXEC is defined) under ONE
+            // `files.lock()` acquisition.
+            with_current_proc(&mut |process_arc| {
+                let proc = process_arc.lock();
+                let files = proc.files.lock();
+                if !files.fd_table.contains_key(&fd) {
+                    return Err(SyscallError::EBADF);
+                }
+                if files.cloexec_fds.contains(&fd) {
+                    Ok(FD_CLOEXEC as usize)
+                } else {
+                    Ok(0)
+                }
+            })
         }
 
         F_SETFD => {
@@ -222,40 +235,36 @@ pub(super) fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> SyscallResult {
                 return Err(SyscallError::EINVAL);
             }
 
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let mut proc = process_arc.lock();
+            with_current_proc(&mut |process_arc| {
+                let mut proc = process_arc.lock();
 
-            // Check if fd exists (existence-gate BEFORE mutating the mark, so
-            // cloexec_fds can never hold an entry for an absent fd —
-            // INV: cloexec_fds ⊆ fd_table keys, relied on by exec's drain).
-            proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+                // Check if fd exists (existence-gate BEFORE mutating the mark, so
+                // cloexec_fds can never hold an entry for an absent fd —
+                // INV: cloexec_fds ⊆ fd_table keys, relied on by exec's drain).
+                proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
 
-            proc.set_fd_cloexec(fd, flags & FD_CLOEXEC != 0)
-                .map_err(|_| SyscallError::ENOMEM)?;
+                proc.set_fd_cloexec(fd, flags & FD_CLOEXEC != 0)
+                    .map_err(|_| SyscallError::ENOMEM)?;
 
-            Ok(0)
+                Ok(0)
+            })
         }
 
         F_GETFL => {
             // Get file status flags
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let proc = process_arc.lock();
-
-            let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-            descriptor.status_flags().map(|flags| flags as usize)
+            with_current_proc(&mut |process_arc| {
+                let proc = process_arc.lock();
+                let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+                descriptor.status_flags().map(|flags| flags as usize)
+            })
         }
 
-        F_SETFL => {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+        F_SETFL => with_current_proc(&mut |process_arc| {
             let proc = process_arc.lock();
-
             let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
             descriptor.set_status_flags(arg as u32)?;
             Ok(0)
-        }
+        }),
 
         F_SETOWN => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -486,9 +495,9 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     // Validate user buffer early
     validate_user_ptr(buf, count)?;
 
-    // R180-10 FIX: stack-inline <= 4 KiB (zero heap), admitted heap otherwise.
-    let mut tmp = IoScratchBuffer::try_zeroed(count)?;
-    copy_from_user(tmp.as_mut_slice(), buf)?;
+    // R180-10 FIX: stack-inline <= 4 KiB (zero heap, no redundant pre-zeroing),
+    // admitted heap otherwise.
+    let tmp = IoScratchBuffer::try_from_user(buf, count)?;
 
     // Call positioned write (does not mutate fd offset)
     match target {
@@ -683,16 +692,7 @@ fn sys_pwritev_common(
                 validate_user_ptr(entry.iov_base, entry.iov_len)?;
             }
         }
-        let mut tmp = IoScratchBuffer::try_zeroed(total_req)?;
-        let mut off = 0usize;
-        for entry in iov_array.iter() {
-            if entry.iov_len == 0 {
-                continue;
-            }
-            let end = off + entry.iov_len;
-            copy_from_user(&mut tmp.as_mut_slice()[off..end], entry.iov_base)?;
-            off = end;
-        }
+        let tmp = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
         let written = match target {
             PositionedFd::Direct(direct) => {
                 direct.pwrite_flags(offset as u64, tmp.as_slice(), rwf_flags)?
@@ -1247,10 +1247,9 @@ pub(super) fn sys_write(
     }
 
     // R180-10 FIX: keep aggregate admission through copyin and any blocking
-    // pipe/socket write callback. Small transfers (<= 256 B) use stack storage
-    // and consume zero heap bytes.
-    let mut tmp = IoScratchBuffer::try_zeroed(count)?;
-    copy_from_user(tmp.as_mut_slice(), buf)?;
+    // pipe/socket write callback. Small transfers (<= 4 KiB) use stack storage
+    // without redundant pre-zeroing and consume zero heap bytes.
+    let tmp = IoScratchBuffer::try_from_user(buf, count)?;
 
     // stdout(1)/stderr(2): 直接打印
     // R158-I9 FIX: Accept non-UTF-8 bytes (POSIX write(2) is byte-oriented).
@@ -1458,16 +1457,7 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
                         validate_user_ptr(entry.iov_base, entry.iov_len)?;
                     }
                 }
-                let mut tmp = IoScratchBuffer::try_zeroed(total_req)?;
-                let mut off = 0usize;
-                for entry in iov_array.iter() {
-                    if entry.iov_len == 0 {
-                        continue;
-                    }
-                    let end = off + entry.iov_len;
-                    copy_from_user(&mut tmp.as_mut_slice()[off..end], entry.iov_base)?;
-                    off = end;
-                }
+                let tmp = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
                 let written = direct.write(tmp.as_slice())?;
                 return Ok(written.min(total_req));
             }
@@ -3097,22 +3087,20 @@ pub(super) fn sys_linkat(
     if oldpath.is_null() || newpath.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let old_bytes =
-        crate::usercopy::copy_user_cstring(oldpath).map_err(|_| SyscallError::EFAULT)?;
-    let new_bytes =
-        crate::usercopy::copy_user_cstring(newpath).map_err(|_| SyscallError::EFAULT)?;
-    let old_str = core::str::from_utf8(&old_bytes).map_err(|_| SyscallError::EINVAL)?;
-    let new_str = core::str::from_utf8(&new_bytes).map_err(|_| SyscallError::EINVAL)?;
     let ext = get_vfs_extended_callbacks()?;
-    (ext.link_at)(
-        olddirfd,
-        old_str,
-        newdirfd,
-        new_str,
-        flags & AT_SYMLINK_FOLLOW != 0,
-        flags & AT_EMPTY_PATH != 0,
-    )?;
-    Ok(0)
+    with_user_path_str(oldpath, |old_str| {
+        with_user_path_str(newpath, |new_str| {
+            (ext.link_at)(
+                olddirfd,
+                old_str,
+                newdirfd,
+                new_str,
+                flags & AT_SYMLINK_FOLLOW != 0,
+                flags & AT_EMPTY_PATH != 0,
+            )?;
+            Ok(0)
+        })
+    })
 }
 
 /// sys_symlink - create symbolic link
@@ -3131,47 +3119,18 @@ pub(super) fn sys_symlink(target: *const u8, linkpath: *const u8) -> SyscallResu
         return Err(SyscallError::EFAULT);
     }
 
-    // 1. Copy both paths from userspace (SMAP-safe)
-    let target_bytes =
-        crate::usercopy::copy_user_cstring(target).map_err(|_| SyscallError::EFAULT)?;
-    let target_str = core::str::from_utf8(&target_bytes).map_err(|_| SyscallError::EINVAL)?;
-
-    let linkpath_bytes =
-        crate::usercopy::copy_user_cstring(linkpath).map_err(|_| SyscallError::EFAULT)?;
-    let linkpath_str = core::str::from_utf8(&linkpath_bytes).map_err(|_| SyscallError::EINVAL)?;
-
-    // 2. Call VFS symlink callback (lock-free atomic load)
     let symlink_fn = get_vfs_symlink_callback().ok_or(SyscallError::ENOSYS)?;
-    symlink_fn(linkpath_str, target_str)?;
-
-    Ok(0)
+    with_user_path_str(target, |target_str| {
+        with_user_path_str(linkpath, |linkpath_str| {
+            symlink_fn(linkpath_str, target_str)?;
+            Ok(0)
+        })
+    })
 }
 
-/// sys_readlink - read value of symbolic link
+/// sys_readlink - read value of symbolic link (delegates to stack-buffered `sys_readlinkat`)
 pub(super) fn sys_readlink(path: *const u8, buf: *mut u8, bufsiz: usize) -> SyscallResult {
-    // M0-6 SLICE 3: Read symbolic link target
-    if path.is_null() || buf.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-
-    // SYM-READLINK-BUFSIZ-ZERO fix: Linux readlink(2) requires bufsiz > 0.
-    // A zero-sized buffer is EINVAL, not a no-op that returns 0.
-    if bufsiz == 0 {
-        return Err(SyscallError::EINVAL);
-    }
-
-    let readlink_fn = get_vfs_readlink_callback().ok_or(SyscallError::ENOSYS)?;
-    let target = with_user_path_str(path, |path_str| readlink_fn(path_str))?;
-
-    // Copy to userspace (truncate if needed, NO null terminator per POSIX)
-    let copy_len = target.len().min(bufsiz);
-    if copy_len > 0 {
-        let target_bytes = target.as_bytes();
-        crate::usercopy::copy_to_user_safe(buf, &target_bytes[..copy_len])
-            .map_err(|_| SyscallError::EFAULT)?;
-    }
-
-    Ok(copy_len)
+    sys_readlinkat(AT_FDCWD, path, buf, bufsiz)
 }
 
 /// sys_unlink - 删除文件
@@ -3223,10 +3182,12 @@ pub(super) fn do_rename_str(old_str: &str, new_str: &str, noreplace: bool) -> Sy
 
 /// sys_rename(82): relative paths use the process's owned cwd.
 pub(super) fn sys_rename(oldp: *const u8, newp: *const u8) -> SyscallResult {
-    let (old_bytes, new_bytes) = copy_rename_paths(oldp, newp)?;
-    let old_str = core::str::from_utf8(&old_bytes).map_err(|_| SyscallError::EINVAL)?;
-    let new_str = core::str::from_utf8(&new_bytes).map_err(|_| SyscallError::EINVAL)?;
-    do_rename_str(old_str, new_str, false)
+    if oldp.is_null() || newp.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    with_user_path_str(oldp, |old_str| {
+        with_user_path_str(newp, |new_str| do_rename_str(old_str, new_str, false))
+    })
 }
 
 /// sys_renameat(264) - N2.3: full general dirfd resolution.
@@ -3236,12 +3197,16 @@ pub(super) fn sys_renameat(
     newdirfd: i32,
     newp: *const u8,
 ) -> SyscallResult {
-    let (old_bytes, new_bytes) = copy_rename_paths(oldp, newp)?;
-    let old_str = core::str::from_utf8(&old_bytes).map_err(|_| SyscallError::EINVAL)?;
-    let new_str = core::str::from_utf8(&new_bytes).map_err(|_| SyscallError::EINVAL)?;
+    if oldp.is_null() || newp.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
     let ext = get_vfs_extended_callbacks()?;
-    (ext.rename_at)(olddirfd, old_str, newdirfd, new_str, false)?;
-    Ok(0)
+    with_user_path_str(oldp, |old_str| {
+        with_user_path_str(newp, |new_str| {
+            (ext.rename_at)(olddirfd, old_str, newdirfd, new_str, false)?;
+            Ok(0)
+        })
+    })
 }
 
 /// sys_renameat2(316). RENAME_NOREPLACE + general dirfd; EXCHANGE/WHITEOUT/unknown-bit => EINVAL.
@@ -3258,13 +3223,17 @@ pub(super) fn sys_renameat2(
     if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
         return Err(SyscallError::EINVAL); // unimplemented (also rejects NOREPLACE|EXCHANGE)
     }
+    if oldp.is_null() || newp.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
     let noreplace = flags & RENAME_NOREPLACE != 0;
-    let (old_bytes, new_bytes) = copy_rename_paths(oldp, newp)?;
-    let old_str = core::str::from_utf8(&old_bytes).map_err(|_| SyscallError::EINVAL)?;
-    let new_str = core::str::from_utf8(&new_bytes).map_err(|_| SyscallError::EINVAL)?;
     let ext = get_vfs_extended_callbacks()?;
-    (ext.rename_at)(olddirfd, old_str, newdirfd, new_str, noreplace)?;
-    Ok(0)
+    with_user_path_str(oldp, |old_str| {
+        with_user_path_str(newp, |new_str| {
+            (ext.rename_at)(olddirfd, old_str, newdirfd, new_str, noreplace)?;
+            Ok(0)
+        })
+    })
 }
 
 /// sys_access - 检查文件访问权限
@@ -3590,13 +3559,12 @@ pub(super) fn sys_openat2(
 // ============================================================================
 
 /// sys_dup - 复制文件描述符
-pub(super) fn sys_dup(oldfd: i32) -> SyscallResult {
+pub(super) fn sys_dup(oldfd: i32, entry_proc: Option<&ProcessArc>) -> SyscallResult {
     if oldfd < 0 {
         return Err(SyscallError::EBADF);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let res = crate::process::with_process_ref(pid, |proc_arc| {
+    let dup_in_proc = |proc_arc: &ProcessArc| -> SyscallResult {
         let mut proc = proc_arc.lock();
 
         let cloned = proc
@@ -3604,6 +3572,7 @@ pub(super) fn sys_dup(oldfd: i32) -> SyscallResult {
             .ok_or(SyscallError::EBADF)?
             .try_clone_box()
             .map_err(|_| SyscallError::ENOMEM)?;
+        let cid = cloned.cap_id();
         let newfd = match proc.allocate_fd_with_cloexec(cloned, false) {
             Ok(fd) => fd,
             Err(rejected) => {
@@ -3614,17 +3583,21 @@ pub(super) fn sys_dup(oldfd: i32) -> SyscallResult {
             }
         };
         // U.S3-A3 FIX: bump CapEntry refcount under the already-held Process lock.
-        if let Some(cid) = proc.get_fd(newfd).and_then(|d| d.cap_id()) {
+        if let Some(cid) = cid {
             proc.capability_increment_refcount(cid);
         }
         Ok(newfd as usize)
-    })
-    .ok_or(SyscallError::ESRCH)?;
-    res
+    };
+    if let Some(proc_arc) = entry_proc {
+        dup_in_proc(proc_arc)
+    } else {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        crate::process::with_process_ref(pid, dup_in_proc).ok_or(SyscallError::ESRCH)?
+    }
 }
 
 /// sys_dup2 - 复制文件描述符到指定位置
-pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
+pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) -> SyscallResult {
     if oldfd < 0 || newfd < 0 {
         return Err(SyscallError::EBADF);
     }
@@ -3634,20 +3607,24 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
         return Err(SyscallError::EBADF);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     if oldfd == newfd {
-        return crate::process::with_process_ref(pid, |proc_arc| {
+        let check_same = |proc_arc: &ProcessArc| -> SyscallResult {
             let proc = proc_arc.lock();
             proc.get_fd(oldfd).ok_or(SyscallError::EBADF)?;
             Ok(newfd as usize)
-        })
-        .ok_or(SyscallError::ESRCH)?;
+        };
+        return if let Some(proc_arc) = entry_proc {
+            check_same(proc_arc)
+        } else {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, check_same).ok_or(SyscallError::ESRCH)?
+        };
     }
 
     // R155-3 FIX: Extract old fd under lock, drop OUTSIDE to prevent
     // lock inversion (Process → SocketFile::drop → waiters → Process).
     let epoll_active = crate::epoll::has_active_instances();
-    let (old_fd_entry, detach_info) = crate::process::with_process_ref(pid, |proc_arc| {
+    let dup2_in_proc = |proc_arc: &ProcessArc| {
         let mut proc = proc_arc.lock();
         if newfd >= proc.effective_fd_limit() {
             return Err(SyscallError::EBADF);
@@ -3657,6 +3634,7 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
             .ok_or(SyscallError::EBADF)?
             .try_clone_box()
             .map_err(|_| SyscallError::ENOMEM)?;
+        let cid = cloned.cap_id();
         let displaced = match proc.replace_fd_charged_with_cloexec(newfd, cloned, false) {
             Ok(displaced) => displaced,
             Err(rejected) => {
@@ -3665,7 +3643,7 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
                 return Err(SyscallError::EMFILE);
             }
         };
-        if let Some(cid) = proc.get_fd(newfd).and_then(|d| d.cap_id()) {
+        if let Some(cid) = cid {
             proc.capability_increment_refcount(cid);
         }
         let detach = if epoll_active {
@@ -3679,8 +3657,13 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
             None
         };
         Ok((displaced, detach))
-    })
-    .ok_or(SyscallError::ESRCH)??;
+    };
+    let (old_fd_entry, detach_info) = if let Some(proc_arc) = entry_proc {
+        dup2_in_proc(proc_arc)?
+    } else {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        crate::process::with_process_ref(pid, dup2_in_proc).ok_or(SyscallError::ESRCH)??
+    };
     if let Some((tgid, wk, write_end)) = detach_info {
         crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
     }
@@ -3692,7 +3675,12 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32) -> SyscallResult {
 /// sys_dup3 - 复制文件描述符(带flags)
 ///
 /// flags: O_CLOEXEC(0x80000)
-pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
+pub(super) fn sys_dup3(
+    oldfd: i32,
+    newfd: i32,
+    flags: i32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     if oldfd < 0 || newfd < 0 {
         return Err(SyscallError::EBADF);
     }
@@ -3712,12 +3700,10 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
         return Err(SyscallError::EINVAL);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-
     // R155-3 FIX: Extract old fd under lock, drop OUTSIDE to prevent
     // lock inversion (Process → SocketFile::drop → waiters → Process).
     let epoll_active = crate::epoll::has_active_instances();
-    let (old_fd_entry, detach_info) = crate::process::with_process_ref(pid, |proc_arc| {
+    let dup3_in_proc = |proc_arc: &ProcessArc| {
         let mut proc = proc_arc.lock();
         if newfd >= proc.effective_fd_limit() {
             return Err(SyscallError::EBADF);
@@ -3727,6 +3713,7 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
             .ok_or(SyscallError::EBADF)?
             .try_clone_box()
             .map_err(|_| SyscallError::ENOMEM)?;
+        let cid = cloned.cap_id();
         let removed =
             match proc.replace_fd_charged_with_cloexec(newfd, cloned, flags & O_CLOEXEC != 0) {
                 Ok(removed) => removed,
@@ -3737,7 +3724,7 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
                 }
             };
 
-        if let Some(cid) = proc.get_fd(newfd).and_then(|d| d.cap_id()) {
+        if let Some(cid) = cid {
             proc.capability_increment_refcount(cid);
         }
 
@@ -3752,8 +3739,13 @@ pub(super) fn sys_dup3(oldfd: i32, newfd: i32, flags: i32) -> SyscallResult {
             None
         };
         Ok((removed, detach))
-    })
-    .ok_or(SyscallError::ESRCH)??;
+    };
+    let (old_fd_entry, detach_info) = if let Some(proc_arc) = entry_proc {
+        dup3_in_proc(proc_arc)?
+    } else {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        crate::process::with_process_ref(pid, dup3_in_proc).ok_or(SyscallError::ESRCH)??
+    };
     if let Some((tgid, wk, write_end)) = detach_info {
         crate::epoll::detach_watches_for_closed_fd(tgid, wk, write_end);
     }
@@ -4885,11 +4877,41 @@ pub(super) fn durability_callbacks() -> Result<VfsDurabilityCallbacks, SyscallEr
     get_vfs_durability_callbacks().ok_or(SyscallError::ENOSYS)
 }
 
+/// Leaf-safe fast `fsync`/`fdatasync` probe under the caller's PCB lock:
+/// resolves volatile in-memory files (`RamFs`) and invalid/O_PATH descriptors
+/// without `Arc::clone` or VFS callback dispatch; returns `None` for persistent
+/// filesystems so the caller releases the PCB lock before issuing the barrier.
+#[inline]
+fn try_fsync_fast_path(
+    fd: i32,
+    entry_proc: Option<&ProcessArc>,
+) -> Option<Result<usize, SyscallError>> {
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    let probe = |proc_arc: &ProcessArc| -> Option<Result<usize, SyscallError>> {
+        let proc = proc_arc.lock();
+        let Some(desc) = proc.get_fd(fd) else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        desc.try_fsync_fast().map(|r| r.map(|()| 0))
+    };
+    if let Some(proc_arc) = entry_proc {
+        probe(proc_arc)
+    } else {
+        let pid = current_pid()?;
+        crate::process::with_process_ref(pid, probe)?
+    }
+}
+
 /// fsync(2): returns 0 only after a device barrier the device can stand behind.
-pub(super) fn sys_fsync(fd: i32) -> SyscallResult {
+pub(super) fn sys_fsync(fd: i32, entry_proc: Option<&ProcessArc>) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1303); // sys_fsync entry
+    }
+    if let Some(res) = try_fsync_fast_path(fd, entry_proc) {
+        return res;
     }
     (durability_callbacks()?.fsync)(fd)?;
     Ok(0)
@@ -4897,10 +4919,13 @@ pub(super) fn sys_fsync(fd: i32) -> SyscallResult {
 
 /// fdatasync(2): identical to fsync under write-through, where metadata commits
 /// before write() returns.
-pub(super) fn sys_fdatasync(fd: i32) -> SyscallResult {
+pub(super) fn sys_fdatasync(fd: i32, entry_proc: Option<&ProcessArc>) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1304); // sys_fdatasync entry
+    }
+    if let Some(res) = try_fsync_fast_path(fd, entry_proc) {
+        return res;
     }
     (durability_callbacks()?.fsync)(fd)?;
     Ok(0)
@@ -4958,16 +4983,21 @@ pub(super) fn sys_fchmodat2(dirfd: i32, path: *const u8, mode: u32, flags: i32) 
     if path.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
     let ext = get_vfs_extended_callbacks()?;
-    (ext.chmod_at)(dirfd, path_str, mode, flags & AT_SYMLINK_NOFOLLOW != 0)?;
-    Ok(0)
+    with_user_path_str(path, |path_str| {
+        (ext.chmod_at)(dirfd, path_str, mode, flags & AT_SYMLINK_NOFOLLOW != 0)?;
+        Ok(0)
+    })
 }
 
 /// sys_umask - 设置文件创建掩码
-pub(super) fn sys_umask(mask: u32) -> SyscallResult {
-    let old = crate::set_current_umask((mask & 0o777) as u16).ok_or(SyscallError::ESRCH)?;
+pub(super) fn sys_umask(mask: u32, entry_proc: Option<&ProcessArc>) -> SyscallResult {
+    let masked = (mask & 0o777) as u16;
+    let old = if let Some(proc_arc) = entry_proc {
+        proc_arc.lock().fs.set_umask(masked)
+    } else {
+        crate::set_current_umask(masked).ok_or(SyscallError::ESRCH)?
+    };
     Ok(old as usize)
 }
 
@@ -5249,12 +5279,12 @@ pub(super) fn sys_unlinkat(dirfd: i32, path: *const u8, flags: i32) -> SyscallRe
     if path.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
     let must_dir = Some(flags & AT_REMOVEDIR != 0);
     let ext = get_vfs_extended_callbacks()?;
-    (ext.unlink_at)(dirfd, path_str, must_dir)?;
-    Ok(0)
+    with_user_path_str(path, |path_str| {
+        (ext.unlink_at)(dirfd, path_str, must_dir)?;
+        Ok(0)
+    })
 }
 
 /// symlinkat(266) - create symbolic link at (newdirfd, linkpath) pointing to target.
@@ -5291,6 +5321,22 @@ pub(super) fn sys_readlinkat(
         return Err(SyscallError::EINVAL);
     }
     let ext = get_vfs_extended_callbacks()?;
+    // Fast stack buffer for targets <= 256 bytes (zero heap allocation, zero
+    // 4 KiB memset, zero String allocation). If the returned length equals the
+    // stack capacity and the caller wants more bytes, fall back to `readlink_at`.
+    const SMALL_LINK_BUF: usize = 256;
+    let mut small = [0u8; SMALL_LINK_BUF];
+    let probe_len = bufsiz.min(SMALL_LINK_BUF);
+    let copied = with_user_path_str(path, |path_str| {
+        (ext.readlink_at_into)(dirfd, path_str, &mut small[..probe_len])
+    })?;
+    if copied < SMALL_LINK_BUF || bufsiz <= SMALL_LINK_BUF {
+        if copied > 0 {
+            crate::usercopy::copy_to_user_safe(buf, &small[..copied])
+                .map_err(|_| SyscallError::EFAULT)?;
+        }
+        return Ok(copied);
+    }
     let target = with_user_path_str(path, |path_str| (ext.readlink_at)(dirfd, path_str))?;
     let copy_len = target.len().min(bufsiz);
     if copy_len > 0 {
@@ -5364,22 +5410,22 @@ pub(super) fn sys_utimensat(
             parse_utime_spec(m_sec, m_nsec)?,
         )
     };
-    let path_owned = if path.is_null() {
-        None
-    } else {
-        let bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-        let s = core::str::from_utf8(&bytes).map_err(|_| SyscallError::EINVAL)?;
-        Some(try_str_to_string(s)?)
-    };
     let ext = get_vfs_extended_callbacks()?;
-    (ext.utimens_at)(
-        dirfd,
-        path_owned.as_deref(),
-        atime,
-        mtime,
-        flags & AT_SYMLINK_NOFOLLOW != 0,
-    )?;
-    Ok(0)
+    if path.is_null() {
+        (ext.utimens_at)(dirfd, None, atime, mtime, flags & AT_SYMLINK_NOFOLLOW != 0)?;
+        Ok(0)
+    } else {
+        with_user_path_str(path, |path_str| {
+            (ext.utimens_at)(
+                dirfd,
+                Some(path_str),
+                atime,
+                mtime,
+                flags & AT_SYMLINK_NOFOLLOW != 0,
+            )?;
+            Ok(0)
+        })
+    }
 }
 
 /// statfs(137) - get filesystem statistics by path (120-byte Linux struct statfs).
@@ -5387,10 +5433,8 @@ pub(super) fn sys_statfs(path: *const u8, buf: *mut u8) -> SyscallResult {
     if path.is_null() || buf.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let path_bytes = crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
-    let path_str = core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?;
     let ext = get_vfs_extended_callbacks()?;
-    let st = (ext.statfs)(path_str)?;
+    let st = with_user_path_str(path, |path_str| (ext.statfs)(path_str))?;
     let wire = st.to_le_bytes();
     crate::usercopy::copy_to_user_safe(buf, &wire).map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
