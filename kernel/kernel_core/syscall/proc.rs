@@ -3650,7 +3650,6 @@ where
                         let ev_code = child.ptrace_stop_event_code;
                         if !nowait {
                             child.ptrace_stop_pending = false;
-                            child.ptrace_stop_event_code = 0;
                         }
                         let kind = WaitEventKind::PtraceEvent {
                             sig,
@@ -4161,7 +4160,6 @@ where
                         let ev_code = child.ptrace_stop_event_code;
                         if !nowait {
                             child.ptrace_stop_pending = false;
-                            child.ptrace_stop_event_code = 0;
                         }
                         let kind = WaitEventKind::PtraceEvent {
                             sig,

@@ -2766,11 +2766,13 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         let injected_si = if sig.as_i32() == edited_signo {
                             ptrace_bytes_to_siginfo(sig, &t.ptrace_siginfo)
                         } else {
+                            let sender_ns_pid =
+                                translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
                             crate::signal::SigInfo {
                                 signo: sig.as_i32(),
                                 errno: 0,
                                 code: crate::signal::SI_USER,
-                                pid: caller_pid as i32,
+                                pid: sender_ns_pid as i32,
                                 uid: caller_euid_raw,
                                 value: 0,
                                 addr: 0,
@@ -2866,16 +2868,36 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         }
 
         PTRACE_KILL => {
-            {
-                let t = target_arc.lock();
+            let (needs_kick, fatal_post) = {
+                let mut t = target_arc.lock();
                 if t.tracer_pid != Some(caller_pid)
                     || t.tracer_generation != caller_gen
                     || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
                 {
                     return Err(SyscallError::ESRCH);
                 }
+                let t_pid = t.pid;
+                let t_gen = t.generation;
+                t.ptrace_stop_pending = false;
+                t.ptrace_stop_sig = 0;
+                t.ptrace_stop_event_code = 0;
+                t.ptrace_request_stop_sig = 0;
+                t.ptrace_injected_sig = None;
+                t.ptrace_injected_siginfo = None;
+                t.group_fatal = true;
+                t.term_sig = Signal::SIGKILL.as_u8();
+                let fatal = crate::process::request_process_exit_locked(
+                    &mut t,
+                    128 + 9,
+                    crate::get_ticks(),
+                );
+                let kick = crate::process::resume_ptrace_stop_locked(&mut t, t_pid, t_gen);
+                (kick, fatal)
+            };
+            let kicked_by_fatal = crate::process::finish_process_exit_request(fatal_post);
+            if needs_kick && !kicked_by_fatal {
+                let _ = crate::signal::kernel_kick_published();
             }
-            let _ = crate::signal::send_signal_kernel(target_global_pid, Signal::SIGKILL);
             Ok(0)
         }
 

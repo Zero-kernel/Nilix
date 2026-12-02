@@ -3704,9 +3704,7 @@ impl Vfs {
         let resolved =
             self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
         resolved.mount.clear_expire_mark();
-        if resolved.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
-        }
+        let _writer_guard = crate::path::MountWriterGuard::try_acquire(&resolved.mount)?;
         let stat = resolved.inode.stat()?;
         if stat.mode.is_dir() {
             return Err(FsError::IsDir);
@@ -3781,9 +3779,7 @@ impl Vfs {
             )
         })?;
         resolved.mount.clear_expire_mark();
-        if resolved.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
-        }
+        let _writer_guard = crate::path::MountWriterGuard::try_acquire(&resolved.mount)?;
         self.apply_chmod_on_inode(&context, &resolved.inode, mode)
     }
 
@@ -3793,9 +3789,10 @@ impl Vfs {
         if handle.flags().is_path() {
             return Err(FsError::BadFd);
         }
-        if handle.pinned_mount().is_some_and(|m| m.is_readonly()) {
-            return Err(FsError::ReadOnly);
-        }
+        let _writer_guard = match handle.pinned_mount() {
+            Some(m) => Some(crate::path::MountWriterGuard::try_acquire(m)?),
+            None => None,
+        };
         self.apply_chmod_on_inode(&context, handle.inode(), mode)
     }
 
@@ -3888,9 +3885,7 @@ impl Vfs {
             )
         })?;
         resolved.mount.clear_expire_mark();
-        if resolved.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
-        }
+        let _writer_guard = crate::path::MountWriterGuard::try_acquire(&resolved.mount)?;
         self.apply_chown_on_inode(&context, &resolved.inode, uid, gid)
     }
 
@@ -3900,9 +3895,10 @@ impl Vfs {
         if handle.flags().is_path() {
             return Err(FsError::BadFd);
         }
-        if handle.pinned_mount().is_some_and(|m| m.is_readonly()) {
-            return Err(FsError::ReadOnly);
-        }
+        let _writer_guard = match handle.pinned_mount() {
+            Some(m) => Some(crate::path::MountWriterGuard::try_acquire(m)?),
+            None => None,
+        };
         self.apply_chown_on_inode(&context, handle.inode(), uid, gid)
     }
 
@@ -3919,43 +3915,43 @@ impl Vfs {
             Some(path) => OperationContext::current_for_path(path)?,
             None => OperationContext::current()?,
         };
-        let inode: Arc<dyn Inode> = match name {
-            None => {
-                // Linux futimens: utimensat(fd, NULL, times, 0) operates on dirfd.
-                let handle = Self::fd_file_handle(&context, dirfd)?;
-                if handle.flags().is_path() {
-                    return Err(FsError::BadFd);
+        let (inode, _writer_guard): (Arc<dyn Inode>, Option<crate::path::MountWriterGuard>) =
+            match name {
+                None => {
+                    // Linux futimens: utimensat(fd, NULL, times, 0) operates on dirfd.
+                    let handle = Self::fd_file_handle(&context, dirfd)?;
+                    if handle.flags().is_path() {
+                        return Err(FsError::BadFd);
+                    }
+                    let guard = match handle.pinned_mount() {
+                        Some(m) => Some(crate::path::MountWriterGuard::try_acquire(m)?),
+                        None => None,
+                    };
+                    (handle.inode().clone(), guard)
                 }
-                if handle.pinned_mount().is_some_and(|m| m.is_readonly()) {
-                    return Err(FsError::ReadOnly);
+                Some(path_str) => {
+                    let base_handle = Self::dirfd_base_handle(&context, dirfd, path_str, false)?;
+                    let final_link = if nofollow {
+                        FinalLink::Return
+                    } else {
+                        FinalLink::Follow
+                    };
+                    let resolved = self.observe(&context, |view| {
+                        Self::resolve_target_in_view(
+                            &context,
+                            view,
+                            dirfd,
+                            base_handle.as_ref(),
+                            path_str,
+                            final_link,
+                            false,
+                        )
+                    })?;
+                    resolved.mount.clear_expire_mark();
+                    let guard = crate::path::MountWriterGuard::try_acquire(&resolved.mount)?;
+                    (resolved.inode, Some(guard))
                 }
-                handle.inode().clone()
-            }
-            Some(path_str) => {
-                let base_handle = Self::dirfd_base_handle(&context, dirfd, path_str, false)?;
-                let final_link = if nofollow {
-                    FinalLink::Return
-                } else {
-                    FinalLink::Follow
-                };
-                let resolved = self.observe(&context, |view| {
-                    Self::resolve_target_in_view(
-                        &context,
-                        view,
-                        dirfd,
-                        base_handle.as_ref(),
-                        path_str,
-                        final_link,
-                        false,
-                    )
-                })?;
-                resolved.mount.clear_expire_mark();
-                if resolved.mount.is_readonly() {
-                    return Err(FsError::ReadOnly);
-                }
-                resolved.inode
-            }
-        };
+            };
 
         let both_omit = matches!(atime, VfsUtimeSpec::Omit) && matches!(mtime, VfsUtimeSpec::Omit);
         if both_omit {
