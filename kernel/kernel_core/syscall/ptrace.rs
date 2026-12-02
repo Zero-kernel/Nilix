@@ -190,15 +190,19 @@ pub(crate) fn write_tracee_regs(
     let new_fs_base = new_regs.words[21];
     let new_gs_base = new_regs.words[22];
 
-    // Security & Linux x86-64 `putreg` ABI: validate segment selectors BEFORE
-    // mutating any register state, rejecting null or non-user CS/SS selectors
-    // (covers both `PTRACE_SETREGS` and `PTRACE_POKEUSER`).
+    // Security & Linux x86-64 `putreg` ABI: validate all segment selectors BEFORE
+    // mutating any register state, rejecting null/non-user CS/SS and unsupported
+    // non-zero DS/ES/FS/GS values (covers both `PTRACE_SETREGS` and `PTRACE_POKEUSER`).
     if new_cs == 0
         || new_ss == 0
         || (new_cs & 3) != 3
         || (new_ss & 3) != 3
         || new_cs != USER_CS
         || new_ss != USER_SS
+        || new_regs.words[23] != 0
+        || new_regs.words[24] != 0
+        || new_regs.words[25] != 0
+        || new_regs.words[26] != 0
     {
         return Err(SyscallError::EIO);
     }
@@ -3668,8 +3672,17 @@ mod wave4_ptrace_tests {
         let decoded = UserRegs::from_le_bytes(&wire);
         assert_eq!(decoded.words, regs.words);
 
-        // Reject null or non-user CS/SS BEFORE mutating any frame registers.
-        for &(slot, bad_sel) in &[(17usize, 0u64), (17, 0x08), (20, 0), (20, 0x10)] {
+        // Reject invalid CS/SS and unsupported non-zero DS/ES/FS/GS BEFORE mutating frame.
+        for &(slot, bad_sel) in &[
+            (17usize, 0u64),
+            (17, 0x08),
+            (20, 0),
+            (20, 0x10),
+            (23, 0x10),
+            (24, USER_SS),
+            (25, 0x10),
+            (26, USER_SS),
+        ] {
             let mut bad = decoded;
             bad.words[slot] = bad_sel;
             assert_eq!(

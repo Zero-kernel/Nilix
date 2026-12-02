@@ -6337,16 +6337,19 @@ pub(super) fn sys_waitid(
         } else {
             get_process(outcome.global_pid)
                 .map(|p| {
-                    let g = p.lock();
-                    let raw = g.shared_credentials().try_read().map(|c| c.uid);
-                    raw.and_then(|u| g.user_ns.map_uid_from_ns(u))
+                    let (child_user_ns, creds_arc) = {
+                        let g = p.lock();
+                        (Arc::clone(&g.user_ns), g.shared_credentials())
+                    };
+                    let raw = creds_arc.begin_authorization().read().uid;
+                    child_user_ns.map_uid_from_ns(raw)
                 })
                 .and_then(|kuid_opt| match (kuid_opt, &caller_user_ns) {
                     (Some(kuid), Some(uns)) => Some(uns.map_uid_to_ns(kuid).unwrap_or(65534)),
                     (Some(kuid), None) => Some(kuid),
-                    _ => None,
+                    (None, _) => Some(65534),
                 })
-                .unwrap_or(0)
+                .unwrap_or(65534)
         };
         let (si_code, si_status) = outcome.event.encode_waitid_code_status();
         write_siginfo(outcome.view_pid, uid, si_code, si_status)
