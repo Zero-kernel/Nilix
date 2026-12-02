@@ -2903,6 +2903,13 @@ fn deliver_exception_signal_on_return_inner(
             )
         };
 
+        let fatal_sigsegv = || -> ExceptionSignalOutcome {
+            let mut p = proc_arc.lock();
+            p.group_fatal = true;
+            p.term_sig = crate::signal::Signal::SIGSEGV.as_u8();
+            ExceptionSignalOutcome::Fatal(128 + 11)
+        };
+
         if let Some((rseq_addr, rseq_sig)) = rseq_info {
             #[cfg(not(any(test, feature = "host_harness")))]
             let cur_cpu = cpu_local::current_cpu_id() as u32;
@@ -2918,13 +2925,13 @@ fn deliver_exception_signal_on_return_inner(
                     proc_arc.lock().rseq_last_cpu = cur_cpu;
                 }
                 Err(()) => {
-                    return ExceptionSignalOutcome::Fatal(128 + 11);
+                    return fatal_sigsegv();
                 }
             }
         }
 
         let Some(new_rflags) = sanitize_irq_handler_rflags(interrupted_rflags) else {
-            return ExceptionSignalOutcome::Fatal(139);
+            return fatal_sigsegv();
         };
 
         let interrupted_ctx = crate::signal_frame::SavedUserContext {
@@ -2953,7 +2960,7 @@ fn deliver_exception_signal_on_return_inner(
             stack.layout_floor(target_rsp),
             skip_red_zone,
         ) else {
-            return ExceptionSignalOutcome::Fatal(139);
+            return fatal_sigsegv();
         };
 
         let mut frame_bytes = [0u8; crate::signal_frame::SIGFRAME_SIZE];
@@ -2970,19 +2977,19 @@ fn deliver_exception_signal_on_return_inner(
         )
         .is_err()
         {
-            return ExceptionSignalOutcome::Fatal(139);
+            return fatal_sigsegv();
         }
 
         let frame_base = layout.frame_base;
         if stack.needs_main_stack_backing(frame_base, crate::elf_loader::user_stack_mapped_floor())
         {
             if ensure_stack_backed(pid as ProcessId, frame_base as usize).is_err() {
-                return ExceptionSignalOutcome::Fatal(139);
+                return fatal_sigsegv();
             }
         }
 
         if copy_to_user(frame_base as *mut u8, &frame_bytes).is_err() {
-            return ExceptionSignalOutcome::Fatal(139);
+            return fatal_sigsegv();
         }
 
         let commit_res = {
