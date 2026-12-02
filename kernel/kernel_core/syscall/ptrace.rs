@@ -236,6 +236,11 @@ pub(crate) fn write_tracee_regs(
 /// Set or clear `RFLAGS.TF` (single-step trap flag) on a stopped tracee's
 /// verified user-mode frame. Never modifies kernel `proc.context`.
 fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), SyscallError> {
+    if !enable && !proc.ptrace_single_step {
+        // Only clear `RFLAGS.TF` when disarming a step owned by `PTRACE_SINGLESTEP`;
+        // preserve `TF` explicitly set via `PTRACE_SETREGS` when resuming with `PTRACE_CONT`.
+        return Ok(());
+    }
     if let Some((_, ref mut irq_rflags)) = proc.ptrace_irq_rip_rflags {
         if enable {
             *irq_rflags |= RFLAGS_TF;
@@ -1498,6 +1503,7 @@ pub(crate) fn maybe_commit_ptrace_interrupt_restart(
         return;
     }
     if installed_handler_frame
+        || (proc.ptrace_orig_rax as i64) < 0
         || proc
             .pending_kill
             .load(core::sync::atomic::Ordering::Acquire)

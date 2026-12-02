@@ -12907,6 +12907,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
                                     proc.saved_frame_owner = owner;
                                 }
                                 if !proc.ptrace_syscall_orig_valid
+                                    && proc.ptrace_irq_rip_rflags.is_none()
                                     && proc.saved_frame_ptr != 0
                                     && proc.saved_frame_owner == pid as u64
                                 {

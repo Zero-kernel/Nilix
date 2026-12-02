@@ -781,6 +781,7 @@ pub(super) fn sys_mount(
 
     const MS_MGC_MSK: u64 = 0xffff_0000;
     const MS_MGC_VAL: u64 = 0xc0ed_0000;
+    const MS_REMOUNT: u64 = 32;
     const MS_BIND: u64 = 4096;
     const MS_MOVE: u64 = 8192;
     const MS_PROPAGATION_MASK: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
@@ -790,12 +791,13 @@ pub(super) fn sys_mount(
         mountflags
     };
     // Linux `mount(2)` ignores `data` for bind mounts (including `MS_REMOUNT | MS_BIND`),
-    // moves (`MS_MOVE`), and propagation changes (`MS_PRIVATE`/`MS_UNBINDABLE`/etc.).
-    // Skip decoding/length validation for those modes so valid callers passing an
-    // unused or >512-byte option string are not spuriously rejected.
+    // moves (`MS_MOVE`), and propagation changes (`MS_PRIVATE`/`MS_UNBINDABLE`/etc.),
+    // and ignores `fstype` for all of those plus `MS_REMOUNT`. Skip decoding/length
+    // validation for ignored parameters so callers passing unused strings are not rejected.
     let mode_ignores_data = (effective_flags & (MS_BIND | MS_MOVE | MS_PROPAGATION_MASK)) != 0;
+    let mode_ignores_fstype = mode_ignores_data || (effective_flags & MS_REMOUNT) != 0;
 
-    let fstype = if fstype_ptr.is_null() {
+    let fstype = if fstype_ptr.is_null() || mode_ignores_fstype {
         None
     } else {
         copy_optional_user_cstr(fstype_ptr, &mut fstype_buf)?
