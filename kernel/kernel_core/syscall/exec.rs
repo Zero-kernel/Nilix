@@ -335,6 +335,7 @@ pub(super) fn begin_exec_handoff(
         // tracer and this thread's silent teardown does not detach or double-count.
         let ptrace_transfer = if let Some(tpid) = proc.tracer_pid {
             let transfer = crate::process::PtraceExecTransfer {
+                tracee_generation: proc.generation,
                 tracer_pid: tpid,
                 tracer_generation: proc.tracer_generation,
                 privileged_attach: proc.ptrace_privileged_attach,
@@ -356,6 +357,7 @@ pub(super) fn begin_exec_handoff(
             proc.ptrace_in_group_stop = false;
             proc.ptrace_listening = false;
             proc.ptrace_group_stop_sig = 0;
+            proc.ptrace_siginfo_valid = false;
             Some(transfer)
         } else {
             None
@@ -1515,6 +1517,7 @@ pub(super) fn exec_from_bytes(
                     self_ns_pid,
                     euid,
                 );
+                proc.ptrace_siginfo_valid = true;
             }
             // Otherwise (e.g. seized tracee without PTRACE_O_TRACEEXEC), leave
             // any outstanding PTRACE_INTERRUPT / request stop intact so the
@@ -1522,6 +1525,7 @@ pub(super) fn exec_from_bytes(
         } else {
             proc.ptrace_request_stop_sig = 0;
             proc.ptrace_stop_event_code = 0;
+            proc.ptrace_siginfo_valid = false;
         }
         // M0-6 poll/select: a live ppoll/pselect6 mask stash cannot survive the
         // address-space replacement (the syscall that set it is being replaced).

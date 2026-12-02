@@ -1110,6 +1110,7 @@ fn park_tracee_in_ptrace_stop(
         proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
         if let Some(si) = siginfo {
             proc.ptrace_siginfo = si;
+            proc.ptrace_siginfo_valid = true;
         }
         (tpid, proc.generation)
     };
@@ -1864,6 +1865,7 @@ fn park_ring3_interrupt_stop(
             proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
             if let Some(si_bytes) = sig_override_info {
                 proc.ptrace_siginfo = si_bytes;
+                proc.ptrace_siginfo_valid = true;
             }
             IrqStep::Park {
                 tracer_pid: tpid,
@@ -2599,6 +2601,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 let si =
                     make_ptrace_siginfo(Signal::SIGSTOP.as_u8(), sender_ns_pid, caller_euid_raw);
                 t.ptrace_siginfo = si;
+                t.ptrace_siginfo_valid = true;
                 // Always request a per-thread tracee-side ptrace stop so the
                 // tracee captures its exact current user registers. Wake both
                 // Blocked AND job-control Stopped tasks so a task parked in
@@ -2674,6 +2677,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                             sender_ns_pid,
                             caller_euid_raw,
                         );
+                        t.ptrace_siginfo_valid = true;
                         t.ptrace_request_stop_sig = stop_sig;
                         t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
                     }
@@ -2719,6 +2723,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_single_step = false;
                 t.ptrace_in_group_stop = false;
                 t.ptrace_stopped = false;
+                t.ptrace_siginfo_valid = false;
                 if t.stopped {
                     // Remain group-stopped inside `wait_for_job_control_resume`
                     // until `SIGCONT` (or `PTRACE_INTERRUPT`) triggers the next
@@ -2744,6 +2749,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         self_ns_pid,
                         euid,
                     );
+                    t.ptrace_siginfo_valid = true;
                     t.ptrace_request_stop_sig = trap;
                     t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
                     t.ptrace_listening = false;
@@ -2804,6 +2810,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 {
                     return Err(SyscallError::ESRCH);
                 }
+                if !t.ptrace_siginfo_valid {
+                    return Err(SyscallError::EINVAL);
+                }
                 t.ptrace_siginfo
             };
             copy_to_user(data as *mut u8, &siginfo)?;
@@ -2822,6 +2831,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 || !t.ptrace_stopped
             {
                 return Err(SyscallError::ESRCH);
+            }
+            if !t.ptrace_siginfo_valid {
+                return Err(SyscallError::EINVAL);
             }
             t.ptrace_siginfo = siginfo;
             Ok(0)
@@ -3026,6 +3038,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_in_group_stop = false;
                 t.ptrace_listening = false;
+                t.ptrace_siginfo_valid = false;
                 let mut fatal = crate::process::FatalExitPost::None;
                 if deliver_sig == Some(Signal::SIGKILL) {
                     // SIGKILL is process-wide (group-fatal).
@@ -3086,6 +3099,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_request_stop_sig = 0;
                 t.ptrace_in_group_stop = false;
                 t.ptrace_listening = false;
+                t.ptrace_siginfo_valid = false;
                 t.ptrace_injected_sig = None;
                 t.ptrace_injected_siginfo = None;
                 t.group_fatal = true;

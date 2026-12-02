@@ -4571,6 +4571,10 @@ pub struct Process {
     pub ptrace_irq_rip_rflags: Option<(u64, u64)>,
     /// Last 128-byte Linux `siginfo_t` for `PTRACE_GETSIGINFO`/`PTRACE_SETSIGINFO`.
     pub ptrace_siginfo: [u8; 128],
+    /// Whether `ptrace_siginfo` holds a valid siginfo payload for the current
+    /// stop (false for legacy `PTRACE_ATTACH`/`PTRACE_TRACEME` group stops,
+    /// where Linux returns `EINVAL` from `PTRACE_GETSIGINFO`/`PTRACE_SETSIGINFO`).
+    pub ptrace_siginfo_valid: bool,
     /// Transient in-flight handoff marker `(tracer_pid, tracer_gen)` held ONLY
     /// while `terminate_process` is enqueuing a non-child `PtraceExitReport`
     /// (before `teardown_done` is published) so concurrent `waitpid` does not
@@ -5681,6 +5685,7 @@ impl Process {
                 ptrace_stop_seq: _,
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
+                ptrace_siginfo_valid: _,
                 ptrace_exit_tracer: _,
                 exit_uid: _,
                 ptrace_injected_sig: _,
@@ -5841,6 +5846,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_stop_seq).write(0);
         addr_of_mut!((*dst).ptrace_irq_rip_rflags).write(None);
         addr_of_mut!((*dst).ptrace_siginfo).write([0u8; 128]);
+        addr_of_mut!((*dst).ptrace_siginfo_valid).write(false);
         addr_of_mut!((*dst).ptrace_exit_tracer).write(None);
         addr_of_mut!((*dst).exit_uid).write(0);
         addr_of_mut!((*dst).ptrace_injected_sig).write(None);
@@ -8649,6 +8655,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_stop_seq: _,
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
+                ptrace_siginfo_valid: _,
                 ptrace_exit_tracer: _,
                 exit_uid: _,
                 ptrace_injected_sig: _,
@@ -8806,6 +8813,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_stop_seq = 0;
         proc.ptrace_irq_rip_rflags = None;
         proc.ptrace_siginfo = [0u8; 128];
+        proc.ptrace_siginfo_valid = false;
         proc.ptrace_exit_tracer = None;
         proc.exit_uid = 0;
         proc.ptrace_injected_sig = None;
@@ -11149,6 +11157,7 @@ fn take_handoff_locked(proc: &mut Process) -> Option<Box<ExecHandoff>> {
 /// `tracer.ptrace_attached_count` exact through commit or abandonment.
 #[derive(Debug, Clone, Copy)]
 pub struct PtraceExecTransfer {
+    pub(crate) tracee_generation: u64,
     pub(crate) tracer_pid: ProcessId,
     pub(crate) tracer_generation: u64,
     pub(crate) privileged_attach: bool,
@@ -11224,9 +11233,11 @@ pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: Ptr
             && !matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
     });
     if tracer_alive {
+        let mut restored = false;
         if let Some(orig_arc) = get_process(original_tid) {
             let mut orig = orig_arc.lock();
-            if !orig.teardown_done.load(Ordering::Acquire)
+            if orig.generation == transfer.tracee_generation
+                && !orig.teardown_done.load(Ordering::Acquire)
                 && !matches!(orig.state, ProcessState::Zombie | ProcessState::Terminated)
                 && orig.tracer_pid.is_none()
             {
@@ -11236,12 +11247,61 @@ pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: Ptr
                 orig.ptrace_seized = transfer.seized;
                 orig.ptrace_options = transfer.options;
                 orig.ptrace_syscall_stop = transfer.syscall_stop;
-                return;
+                restored = true;
             }
+        }
+        if restored {
+            // Post-commit liveness re-check synchronized with tracer exit:
+            // if the tracer exited concurrently (after the pre-check and before
+            // or during our restore), detach here and honor `PTRACE_O_EXITKILL`.
+            let tracer_still_alive = get_process(transfer.tracer_pid).is_some_and(|tarc| {
+                let t = tarc.lock();
+                t.generation == transfer.tracer_generation
+                    && !t.teardown_done.load(Ordering::Acquire)
+                    && !matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+            });
+            if !tracer_still_alive {
+                let mut fatal = FatalExitPost::None;
+                if let Some(orig_arc) = get_process(original_tid) {
+                    let mut orig = orig_arc.lock();
+                    if orig.generation == transfer.tracee_generation
+                        && orig.tracer_pid == Some(transfer.tracer_pid)
+                        && orig.tracer_generation == transfer.tracer_generation
+                    {
+                        orig.tracer_pid = None;
+                        orig.tracer_generation = 0;
+                        orig.ptrace_privileged_attach = false;
+                        orig.ptrace_seized = false;
+                        orig.ptrace_options = 0;
+                        orig.ptrace_syscall_stop = false;
+                        orig.ptrace_in_group_stop = false;
+                        orig.ptrace_listening = false;
+                        orig.ptrace_group_stop_sig = 0;
+                        orig.ptrace_siginfo_valid = false;
+                        dec_active_ptrace_count();
+                        if (transfer.options & PTRACE_O_EXITKILL_BIT) != 0
+                            && !orig.teardown_done.load(Ordering::Acquire)
+                            && !matches!(
+                                orig.state,
+                                ProcessState::Zombie | ProcessState::Terminated
+                            )
+                        {
+                            orig.group_fatal = true;
+                            orig.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+                            fatal =
+                                request_process_exit_locked(&mut orig, 128 + 9, crate::get_ticks());
+                        }
+                    }
+                }
+                let _ = finish_process_exit_request(fatal);
+            }
+            bump_syscall_slow_event_seq();
+            return;
         }
     }
     // Original thread or tracer is no longer eligible: release the single
-    // attachment count owned by this transfer.
+    // attachment count owned by this transfer, and honor `PTRACE_O_EXITKILL`
+    // if the tracer already exited while the original tracee is still alive.
     if let Some(tarc) = get_process(transfer.tracer_pid) {
         let mut t = tarc.lock();
         if t.generation == transfer.tracer_generation && !t.teardown_done.load(Ordering::Acquire) {
@@ -11249,6 +11309,21 @@ pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: Ptr
         }
     }
     dec_active_ptrace_count();
+    if !tracer_alive && (transfer.options & PTRACE_O_EXITKILL_BIT) != 0 {
+        let mut fatal = FatalExitPost::None;
+        if let Some(orig_arc) = get_process(original_tid) {
+            let mut orig = orig_arc.lock();
+            if orig.generation == transfer.tracee_generation
+                && !orig.teardown_done.load(Ordering::Acquire)
+                && !matches!(orig.state, ProcessState::Zombie | ProcessState::Terminated)
+            {
+                orig.group_fatal = true;
+                orig.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+                fatal = request_process_exit_locked(&mut orig, 128 + 9, crate::get_ticks());
+            }
+        }
+        let _ = finish_process_exit_request(fatal);
+    }
 }
 
 /// Drop a handoff that will not run, giving back the fd-table owner count it
@@ -11546,11 +11621,15 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                     let old_tgen = proc.tracer_generation;
                     if old_tpid == transfer.tracer_pid && old_tgen == transfer.tracer_generation {
                         // Same tracer was attached to both leader and non-leader:
-                        // keep one attachment and merge exec'ing thread's options.
-                        proc.ptrace_options |= transfer.options;
-                        proc.ptrace_seized |= transfer.seized;
-                        proc.ptrace_syscall_stop |= transfer.syscall_stop;
-                        proc.ptrace_privileged_attach &= transfer.privileged_attach;
+                        // keep one attachment and preserve the exec'ing thread's
+                        // per-thread tracing mode and options (Linux `de_thread`).
+                        proc.ptrace_privileged_attach = transfer.privileged_attach;
+                        proc.ptrace_seized = transfer.seized;
+                        proc.ptrace_options = transfer.options;
+                        proc.ptrace_syscall_stop = transfer.syscall_stop;
+                        proc.ptrace_in_group_stop = false;
+                        proc.ptrace_listening = false;
+                        proc.ptrace_group_stop_sig = 0;
                         release_old_tracer =
                             Some((transfer.tracer_pid, transfer.tracer_generation));
                     } else {
@@ -12916,6 +12995,7 @@ pub fn resume_job_control_locked(
             self_ns_pid,
             euid,
         );
+        proc.ptrace_siginfo_valid = true;
         proc.ptrace_request_stop_sig = trap;
         proc.ptrace_stop_event_code = ev;
     }
@@ -17613,6 +17693,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_in_group_stop = false;
                 proc.ptrace_listening = false;
                 proc.ptrace_group_stop_sig = 0;
+                proc.ptrace_siginfo_valid = false;
                 if proc.ptrace_restart_deadline.take().is_some() {
                     dec_active_ptrace_restart_deadlines();
                 }
@@ -18627,26 +18708,40 @@ pub(crate) fn dec_active_ptrace_restart_deadlines() {
 /// a plain signal stop for legacy `PTRACE_ATTACH`/`PTRACE_TRACEME` tracers).
 pub(crate) fn queue_seized_group_stop_locked(proc: &mut Process, sig: u8) {
     if proc.tracer_pid.is_some() && !proc.ptrace_stopped {
-        let (ev, si_code) = if proc.ptrace_seized {
+        if proc.ptrace_seized {
             let ev: u8 = 128; // PTRACE_EVENT_STOP
-            (ev, ((ev as i32) << 8) | (sig as i32))
+            let self_ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                .unwrap_or(proc.tgid);
+            let euid = proc
+                .shared_credentials()
+                .try_read()
+                .map(|c| c.euid)
+                .unwrap_or(0);
+            proc.ptrace_siginfo = crate::syscall::make_ptrace_siginfo_with_code(
+                sig,
+                ((ev as i32) << 8) | (sig as i32),
+                self_ns_pid,
+                euid,
+            );
+            proc.ptrace_siginfo_valid = true;
+            proc.ptrace_request_stop_sig = sig;
+            proc.ptrace_stop_event_code = ev;
+            proc.ptrace_in_group_stop = true;
+            proc.ptrace_listening = false;
+            proc.ptrace_group_stop_sig = sig;
         } else {
-            (0u8, 0i32)
-        };
-        let self_ns_pid =
-            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(proc.tgid);
-        let euid = proc
-            .shared_credentials()
-            .try_read()
-            .map(|c| c.euid)
-            .unwrap_or(0);
-        proc.ptrace_siginfo =
-            crate::syscall::make_ptrace_siginfo_with_code(sig, si_code, self_ns_pid, euid);
-        proc.ptrace_request_stop_sig = sig;
-        proc.ptrace_stop_event_code = ev;
-        proc.ptrace_in_group_stop = proc.ptrace_seized;
-        proc.ptrace_listening = false;
-        proc.ptrace_group_stop_sig = sig;
+            // Legacy `PTRACE_ATTACH`/`PTRACE_TRACEME` group-stop: report the
+            // stopping signal with no `PTRACE_EVENT_STOP` code and mark siginfo
+            // unavailable so `PTRACE_GETSIGINFO` returns `EINVAL` per Linux
+            // `ptrace(2)`.
+            proc.ptrace_siginfo = [0u8; 128];
+            proc.ptrace_siginfo_valid = false;
+            proc.ptrace_request_stop_sig = sig;
+            proc.ptrace_stop_event_code = 0;
+            proc.ptrace_in_group_stop = false;
+            proc.ptrace_listening = false;
+            proc.ptrace_group_stop_sig = sig;
+        }
     }
 }
 
@@ -18778,6 +18873,7 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 proc.ptrace_in_group_stop = false;
                 proc.ptrace_listening = false;
                 proc.ptrace_group_stop_sig = 0;
+                proc.ptrace_siginfo_valid = false;
                 if proc.ptrace_restart_deadline.take().is_some() {
                     dec_active_ptrace_restart_deadlines();
                 }
