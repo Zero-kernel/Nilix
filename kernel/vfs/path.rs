@@ -47,8 +47,6 @@ pub(crate) const MOUNT_FLAG_NOEXEC: u64 = 8;
 pub(crate) const MOUNT_FLAG_NOSYMFOLLOW: u64 = 256;
 pub(crate) const MOUNT_FLAG_NOATIME: u64 = 1024;
 pub(crate) const MOUNT_FLAG_NODIRATIME: u64 = 2048;
-pub(crate) const MOUNT_FLAG_RELATIME: u64 = 1 << 21;
-pub(crate) const MOUNT_FLAG_LAZYTIME: u64 = 1 << 25;
 
 /// Persistent mount propagation mode stored on each `Mount`.
 pub(crate) const MOUNT_PROP_PRIVATE: u32 = 0;
@@ -1337,12 +1335,6 @@ pub(crate) fn render_mounts(
         }
         if (*flags & MOUNT_FLAG_NODIRATIME) != 0 {
             write!(&mut out, ",nodiratime").map_err(|_| FsError::NoMem)?;
-        }
-        if (*flags & MOUNT_FLAG_RELATIME) != 0 {
-            write!(&mut out, ",relatime").map_err(|_| FsError::NoMem)?;
-        }
-        if (*flags & MOUNT_FLAG_LAZYTIME) != 0 {
-            write!(&mut out, ",lazytime").map_err(|_| FsError::NoMem)?;
         }
         write!(&mut out, " 0 0\n").map_err(|_| FsError::NoMem)?;
     }

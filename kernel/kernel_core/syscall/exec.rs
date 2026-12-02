@@ -1410,8 +1410,15 @@ pub(super) fn exec_from_bytes(
                 };
                 let self_ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
                     .unwrap_or(proc.tgid);
-                proc.ptrace_siginfo = super::ptrace::make_ptrace_siginfo(
+                let exec_si_code = if trace_exec {
+                    ((super::ptrace::PTRACE_EVENT_EXEC as i32) << 8)
+                        | (crate::signal::Signal::SIGTRAP.as_u8() as i32)
+                } else {
+                    0x80 // SI_KERNEL
+                };
+                proc.ptrace_siginfo = super::ptrace::make_ptrace_siginfo_with_code(
                     crate::signal::Signal::SIGTRAP.as_u8(),
+                    exec_si_code,
                     self_ns_pid,
                     euid,
                 );

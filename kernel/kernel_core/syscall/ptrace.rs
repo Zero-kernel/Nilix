@@ -282,14 +282,27 @@ fn translate_pid_for_tracee_ns(
     }
 }
 
-/// Build a 128-byte Linux `siginfo_t` buffer for a synthetic ptrace stop signal.
-pub(crate) fn make_ptrace_siginfo(sig: u8, sender_pid: ProcessId, sender_uid: u32) -> [u8; 128] {
+/// Build a 128-byte Linux `siginfo_t` buffer for a synthetic ptrace stop signal
+/// with an explicit `si_code` (e.g., `SI_USER = 0`, `SIGTRAP`, `SIGTRAP | 0x80`,
+/// or `(PTRACE_EVENT_* << 8) | SIGTRAP`).
+pub(crate) fn make_ptrace_siginfo_with_code(
+    sig: u8,
+    si_code: i32,
+    sender_pid: ProcessId,
+    sender_uid: u32,
+) -> [u8; 128] {
     let mut buf = [0u8; 128];
     buf[0..4].copy_from_slice(&(sig as i32).to_le_bytes()); // si_signo
-    buf[8..12].copy_from_slice(&(0i32).to_le_bytes()); // si_code = SI_USER
+    buf[8..12].copy_from_slice(&si_code.to_le_bytes()); // si_code
     buf[16..20].copy_from_slice(&(sender_pid as i32).to_le_bytes()); // si_pid
     buf[20..24].copy_from_slice(&sender_uid.to_le_bytes()); // si_uid
     buf
+}
+
+/// Build a 128-byte Linux `siginfo_t` buffer for a synthetic ptrace stop signal
+/// with `si_code = SI_USER (0)`.
+pub(crate) fn make_ptrace_siginfo(sig: u8, sender_pid: ProcessId, sender_uid: u32) -> [u8; 128] {
+    make_ptrace_siginfo_with_code(sig, 0, sender_pid, sender_uid)
 }
 
 /// Build a 128-byte Linux `siginfo_t` buffer for a `SIGTRAP` trap (`TRAP_BRKPT`
@@ -1475,7 +1488,12 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
                 }
             }
         }
-        let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), self_ns_pid, euid);
+        let si = make_ptrace_siginfo_with_code(
+            Signal::SIGTRAP.as_u8(),
+            syscall_sig as i32,
+            self_ns_pid,
+            euid,
+        );
         if let Some(code) = park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
             return PtraceSyscallEntryOutcome::Fatal(code);
         }
@@ -1594,7 +1612,12 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(pid: ProcessId, ret_val: &mut i64) 
 
     if syscall_sig != 0 {
         let pre_ret = *ret_val;
-        let si = make_ptrace_siginfo(Signal::SIGTRAP.as_u8(), self_ns_pid, euid);
+        let si = make_ptrace_siginfo_with_code(
+            Signal::SIGTRAP.as_u8(),
+            syscall_sig as i32,
+            self_ns_pid,
+            euid,
+        );
         if let Some(code) = park_tracee_in_ptrace_stop(pid, syscall_sig, 0, Some(si)) {
             return Some(code);
         }
@@ -2486,8 +2509,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     if t.ptrace_request_stop_sig == 0 {
                         let sender_ns_pid =
                             translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
-                        t.ptrace_siginfo = make_ptrace_siginfo(
+                        t.ptrace_siginfo = make_ptrace_siginfo_with_code(
                             Signal::SIGTRAP.as_u8(),
+                            ((PTRACE_EVENT_STOP as i32) << 8) | (Signal::SIGTRAP.as_u8() as i32),
                             sender_ns_pid,
                             caller_euid_raw,
                         );

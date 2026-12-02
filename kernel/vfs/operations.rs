@@ -761,17 +761,21 @@ impl Vfs {
         const MS_MGC_VAL: u64 = 0xc0ed_0000;
 
         const MS_PROPAGATION_MASK: u64 = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
-        const MS_UNSUPPORTED_FLAGS: u64 =
-            MS_MANDLOCK | MS_POSIXACL | MS_I_VERSION | MS_SYNCHRONOUS | MS_DIRSYNC | MS_STRICTATIME;
+        const MS_UNSUPPORTED_FLAGS: u64 = MS_MANDLOCK
+            | MS_POSIXACL
+            | MS_I_VERSION
+            | MS_SYNCHRONOUS
+            | MS_DIRSYNC
+            | MS_STRICTATIME
+            | MS_RELATIME
+            | MS_LAZYTIME;
         const MS_PERSISTENT_MASK: u64 = MS_RDONLY
             | MS_NOSUID
             | MS_NODEV
             | MS_NOEXEC
             | MS_NOSYMFOLLOW
             | MS_NOATIME
-            | MS_NODIRATIME
-            | MS_RELATIME
-            | MS_LAZYTIME;
+            | MS_NODIRATIME;
         const MS_SUPPORTED_MASK: u64 = MS_PERSISTENT_MASK
             | MS_REMOUNT
             | MS_BIND
@@ -795,7 +799,7 @@ impl Vfs {
         if prop_bits.count_ones() > 1 {
             return Err(SyscallError::EINVAL);
         }
-        if (flags & MS_MOVE) != 0 && (flags & (MS_REMOUNT | MS_BIND)) != 0 {
+        if (flags & MS_MOVE) != 0 && (flags & (MS_REMOUNT | MS_BIND | MS_PROPAGATION_MASK)) != 0 {
             return Err(SyscallError::EINVAL);
         }
         if target.is_empty() {
@@ -842,6 +846,9 @@ impl Vfs {
         // Mode 1: MS_REMOUNT (atomically update persistent mount flags; refuse RW->RO
         // transition with EBUSY while any writable file description is open on the mount).
         if (flags & MS_REMOUNT) != 0 {
+            if prop_bits != 0 {
+                return Err(SyscallError::EINVAL);
+            }
             let mut remount_flags = flags & MS_PERSISTENT_MASK;
             if let Some(opts) = non_empty_data {
                 for tok in opts.split(',').filter(|t| !t.is_empty()) {
@@ -883,10 +890,8 @@ impl Vfs {
         }
 
         // Mode 2: MS_BIND (mount-root bind mount; refuses MS_UNBINDABLE sources).
+        // Linux `mount(2)` ignores the `data` option string on initial `MS_BIND`.
         if (flags & MS_BIND) != 0 {
-            if non_empty_data.is_some() {
-                return Err(SyscallError::EINVAL);
-            }
             if (flags & MS_REC) != 0 {
                 // Recursive bind-mount subtree cloning is not yet implemented;
                 // fail closed instead of silently publishing only the root mount.
@@ -960,7 +965,9 @@ impl Vfs {
         // Mode 3: Propagation-only change (persists MS_PRIVATE / MS_UNBINDABLE with
         // optional MS_REC; returns EOPNOTSUPP for unmodeled MS_SHARED / MS_SLAVE).
         if prop_bits != 0 && (flags & MS_MOVE) == 0 {
-            if non_empty_data.is_some() {
+            // Linux `do_change_type` rejects any flag outside the selected
+            // propagation mode, `MS_REC`, and `MS_SILENT`, and ignores `data`.
+            if (flags & !(prop_bits | MS_REC | MS_SILENT)) != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let new_prop = match prop_bits {
@@ -1023,10 +1030,8 @@ impl Vfs {
         }
 
         // Mode 4: MS_MOVE (atomically relocate a leaf mount point, preserving flags & propagation).
+        // Linux `mount(2)` ignores `data` for `MS_MOVE`.
         if (flags & MS_MOVE) != 0 {
-            if non_empty_data.is_some() {
-                return Err(SyscallError::EINVAL);
-            }
             let src_path = match source {
                 Some(s) if !s.is_empty() => s,
                 _ => return Err(SyscallError::ENOENT),
