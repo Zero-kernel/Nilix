@@ -22,6 +22,9 @@ pub(crate) struct OperationContext {
     pub umask: u16,
     pub uid: u32,
     pub gid: u32,
+    /// Effective `CAP_SYS_ADMIN` sampled from `authorization` so mount/umount
+    /// authority is tied to the exact credential snapshot verified by `revalidate()`.
+    pub has_cap_sys_admin: bool,
     pub groups: AdmittedVec<u32>,
     pub subject: lsm::ProcessCtx,
     /// `kernel_core::process::fs_ctx_mutation_seq()` snapshot captured under
@@ -209,8 +212,9 @@ impl OperationContext {
         snapshot_seq: u64,
         cwd_omitted: bool,
     ) -> Result<Self, FsError> {
-        let (uid, gid, groups, subject) = {
+        let (uid, gid, has_cap_sys_admin, groups, subject) = {
             let creds = authorization.read();
+            let has_cap_sys_admin = creds.has_cap(kernel_core::process::CAP_SYS_ADMIN);
             let is_root_user_ns = match &user_namespace {
                 None => true,
                 Some(ns) => ns.is_root(),
@@ -228,7 +232,7 @@ impl OperationContext {
                     }
                 }
                 let subject = lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, uid, gid);
-                (uid, gid, groups, subject)
+                (uid, gid, has_cap_sys_admin, groups, subject)
             } else {
                 let uns = user_namespace
                     .as_ref()
@@ -256,7 +260,7 @@ impl OperationContext {
                     uid,
                     gid,
                 );
-                (uid, gid, groups, subject)
+                (uid, gid, has_cap_sys_admin, groups, subject)
             }
         };
         if fs.root.is_none() || (!cwd_omitted && fs.cwd.is_none()) {
@@ -272,6 +276,7 @@ impl OperationContext {
             umask,
             uid,
             gid,
+            has_cap_sys_admin,
             groups,
             subject,
             snapshot_seq,
@@ -389,6 +394,7 @@ impl OperationContext {
             umask: 0,
             uid: 0,
             gid: 0,
+            has_cap_sys_admin: true,
             groups: AdmittedVec::new(HeapClass::Vfs),
             subject: lsm::ProcessCtx::new(0, 0, 0, 0, 0, 0),
             snapshot_seq: 0,

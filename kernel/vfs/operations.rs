@@ -844,7 +844,9 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
-        if !(context.user_namespace().is_root() && (context.uid == 0 || has_cap_admin)) {
+        if !(context.user_namespace().is_root()
+            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin))
+        {
             return Err(SyscallError::EPERM);
         }
 
@@ -893,7 +895,12 @@ impl Vfs {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         match tok {
                             "ro" => remount_flags |= MS_RDONLY,
-                            "rw" => remount_flags &= !MS_RDONLY,
+                            "rw" => {
+                                if (flags & MS_RDONLY) != 0 {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                remount_flags &= !MS_RDONLY;
+                            }
                             _ => return Err(SyscallError::EINVAL),
                         }
                     }
@@ -1239,6 +1246,9 @@ impl Vfs {
                         } else if tok == "ro" {
                             mount_flags |= MS_RDONLY;
                         } else if tok == "rw" {
+                            if (flags & MS_RDONLY) != 0 {
+                                return Err(SyscallError::EINVAL);
+                            }
                             mount_flags &= !MS_RDONLY;
                         } else {
                             return Err(SyscallError::EINVAL);
@@ -1352,7 +1362,9 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
-        if !(context.user_namespace().is_root() && (context.uid == 0 || has_cap_admin)) {
+        if !(context.user_namespace().is_root()
+            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin))
+        {
             return Err(SyscallError::EPERM);
         }
 
@@ -4511,6 +4523,7 @@ mod tests {
         );
         context.uid = uid;
         context.gid = uid;
+        context.has_cap_sys_admin = uid == 0;
         context.subject = LsmProcessCtx::new(100, 100, uid, uid, uid, uid);
         context
     }

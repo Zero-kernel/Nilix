@@ -770,9 +770,9 @@ pub(super) fn sys_mount(
     if target_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let has_cap_admin = current_has_mount_admin();
+    let has_obj_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
     let is_root = crate::current_is_host_root();
-    if !is_root && !has_cap_admin {
+    if !is_root && !has_obj_cap_admin && !current_has_mount_admin() {
         return Err(SyscallError::EPERM);
     }
 
@@ -815,7 +815,7 @@ pub(super) fn sys_mount(
     let cb = get_vfs_extended_callbacks()?;
     if source_ptr.is_null() {
         with_user_path_str(target_ptr, |target| {
-            (cb.mount)(None, target, fstype, mountflags, data, has_cap_admin)
+            (cb.mount)(None, target, fstype, mountflags, data, has_obj_cap_admin)
         })?;
     } else {
         with_user_path_str(source_ptr, |source| {
@@ -826,7 +826,7 @@ pub(super) fn sys_mount(
                     fstype,
                     mountflags,
                     data,
-                    has_cap_admin,
+                    has_obj_cap_admin,
                 )
             })
         })?;
@@ -839,14 +839,14 @@ pub(super) fn sys_umount2(target_ptr: *const u8, flags: u32) -> SyscallResult {
     if target_ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let has_cap_admin = current_has_mount_admin();
+    let has_obj_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
     let is_root = crate::current_is_host_root();
-    if !is_root && !has_cap_admin {
+    if !is_root && !has_obj_cap_admin && !current_has_mount_admin() {
         return Err(SyscallError::EPERM);
     }
     let cb = get_vfs_extended_callbacks()?;
     with_user_path_str(target_ptr, |target| {
-        (cb.umount2)(target, flags, has_cap_admin)
+        (cb.umount2)(target, flags, has_obj_cap_admin)
     })?;
     Ok(0)
 }
