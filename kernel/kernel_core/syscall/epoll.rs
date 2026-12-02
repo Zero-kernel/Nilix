@@ -405,6 +405,11 @@ fn epoll_wait_core(
         .ok_or(SyscallError::EINVAL)?;
     validate_user_ptr_mut(events_ptr, total_bytes)?;
 
+    // Consume any preserved `PTRACE_INTERRUPT` restart deadline once on entry
+    // before either immediate-ready fast path can return so ready events
+    // arriving during the stop never leave a stale deadline for a later wait.
+    let saved_restart_deadline = super::ptrace::take_ptrace_restart_deadline(pid, 232);
+
     // Immediate single-event fast path: avoid zero-initializing a 32-slot
     // stack array (512 B), skip `ACTIVE_EPOLL_WAITERS` RMW, and skip `get_ticks()`
     // when an event is ready now.
@@ -436,8 +441,7 @@ fn epoll_wait_core(
                         0
                     } else {
                         let fresh = crate::time::monotonic_ns().saturating_add(ns);
-                        super::ptrace::take_ptrace_restart_deadline(pid, 232)
-                            .map_or(fresh, |saved| saved.min(fresh))
+                        saved_restart_deadline.map_or(fresh, |saved| saved.min(fresh))
                     }
                 })
             });
@@ -545,8 +549,7 @@ fn epoll_wait_core(
                     0
                 } else {
                     let fresh = crate::time::monotonic_ns().saturating_add(ns);
-                    super::ptrace::take_ptrace_restart_deadline(pid, 232)
-                        .map_or(fresh, |saved| saved.min(fresh))
+                    saved_restart_deadline.map_or(fresh, |saved| saved.min(fresh))
                 }
             })
         });

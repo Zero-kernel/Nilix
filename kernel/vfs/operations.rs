@@ -2594,9 +2594,7 @@ impl Vfs {
                 Err(FsError::NotDir) => return Err(SyscallError::EACCES),
                 Err(e) => return Err(fs_error_to_syscall(e)),
             };
-            if handle.pinned_mount().is_none() {
-                (Arc::clone(&handle.inode), None, None, None)
-            } else {
+            if let Some(pinned_mount) = handle.pinned_mount() {
                 let (resolved, exec_handle) = self
                     .observe(&context, |view| {
                         let resolved = handle.resolved_path(view)?;
@@ -2606,12 +2604,17 @@ impl Vfs {
                         Ok((resolved, exec_handle))
                     })
                     .map_err(fs_error_to_syscall)?;
+                // Use the descriptor's own pinned mount (not `resolved.mount`,
+                // which substitutes the current namespace's clone by mount ID)
+                // so `noexec` and `nosuid` enforce the original mount's policy.
                 (
                     resolved.inode,
-                    Some(resolved.mount),
+                    Some(Arc::clone(pinned_mount)),
                     None,
                     Some(exec_handle as Arc<dyn kernel_core::fs_context::FsExecFileHandle>),
                 )
+            } else {
+                (Arc::clone(&handle.inode), None, None, None)
             }
         } else {
             let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)
