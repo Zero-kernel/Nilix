@@ -1257,7 +1257,7 @@ impl Vfs {
                 let guard = self.devfs.read();
                 guard.as_ref().cloned().ok_or(SyscallError::ENODEV)?
             }
-            "cgroup2" | "cgroup" => {
+            "cgroup2" => {
                 if non_empty_data.is_some() {
                     return Err(SyscallError::EINVAL);
                 }

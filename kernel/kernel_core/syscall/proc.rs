@@ -3610,6 +3610,7 @@ where
         let mut selected_zombie_pending = false;
         // `(child_pid, event, view_pid, is_ptrace_only, child_gen, uid)` —
         // `is_ptrace_only` is true for ptrace stops AND non-child ptrace exit reports (never reap).
+        let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
         let mut reported_child: Option<(
             ProcessId,
             WaitEventKind,
@@ -3710,6 +3711,8 @@ where
                         let ev_code = child.ptrace_stop_event_code;
                         if !nowait {
                             child.ptrace_stop_pending = false;
+                            claimed_ptrace_stop =
+                                Some((pid, parent_generation, child.ptrace_stop_seq));
                         }
                         let kind = WaitEventKind::PtraceEvent {
                             sig,
@@ -3790,9 +3793,18 @@ where
                             if let Some(c) = get_process(child_pid) {
                                 let mut cg = c.lock();
                                 if is_ptrace_stop {
-                                    cg.ptrace_stop_pending = true;
-                                    cg.ptrace_stop_sig = sig;
-                                } else {
+                                    if let Some((tpid, tgen, stop_seq)) = claimed_ptrace_stop {
+                                        if cg.generation == child_gen
+                                            && cg.ptrace_stopped
+                                            && cg.tracer_pid == Some(tpid)
+                                            && cg.tracer_generation == tgen
+                                            && cg.ptrace_stop_seq == stop_seq
+                                        {
+                                            cg.ptrace_stop_pending = true;
+                                            cg.ptrace_stop_sig = sig;
+                                        }
+                                    }
+                                } else if cg.generation == child_gen {
                                     cg.thread_group.record_stop_event(sig);
                                 }
                             }
@@ -3813,11 +3825,20 @@ where
                 } => {
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
-                            if let Some(c) = get_process(child_pid) {
-                                let mut cg = c.lock();
-                                cg.ptrace_stop_pending = true;
-                                cg.ptrace_stop_sig = sig;
-                                cg.ptrace_stop_event_code = ev_code;
+                            if let Some((tpid, tgen, stop_seq)) = claimed_ptrace_stop {
+                                if let Some(c) = get_process(child_pid) {
+                                    let mut cg = c.lock();
+                                    if cg.generation == child_gen
+                                        && cg.ptrace_stopped
+                                        && cg.tracer_pid == Some(tpid)
+                                        && cg.tracer_generation == tgen
+                                        && cg.ptrace_stop_seq == stop_seq
+                                    {
+                                        cg.ptrace_stop_pending = true;
+                                        cg.ptrace_stop_sig = sig;
+                                        cg.ptrace_stop_event_code = ev_code;
+                                    }
+                                }
                             }
                         }
                         let mut proc = parent.lock();
@@ -4060,6 +4081,7 @@ where
         // A candidate that becomes reapable without a report: poll for it.
         let mut transient = false;
         // (child, event, view pid, ptrace_owner, child_gen, cached_uid)
+        let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
         let mut found: Option<(
             ProcessId,
             WaitEventKind,
@@ -4220,6 +4242,7 @@ where
                         let ev_code = child.ptrace_stop_event_code;
                         if !nowait {
                             child.ptrace_stop_pending = false;
+                            claimed_ptrace_stop = Some((owner.0, owner.1, child.ptrace_stop_seq));
                         }
                         let kind = WaitEventKind::PtraceEvent {
                             sig,
@@ -4328,7 +4351,7 @@ where
         #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
         selective_wait_tests::group_wait_phase(selective_wait_tests::GroupWaitPhase::Scanned);
 
-        if let Some((child_pid, event, view_pid, ptrace_owner, _child_gen, _cached_uid)) = found {
+        if let Some((child_pid, event, view_pid, ptrace_owner, child_gen, _cached_uid)) = found {
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid,
@@ -4342,9 +4365,18 @@ where
                             if let Some(c) = get_process(child_pid) {
                                 let mut cg = c.lock();
                                 if ptrace_owner.is_some() {
-                                    cg.ptrace_stop_pending = true;
-                                    cg.ptrace_stop_sig = sig;
-                                } else {
+                                    if let Some((tpid, tgen, stop_seq)) = claimed_ptrace_stop {
+                                        if cg.generation == child_gen
+                                            && cg.ptrace_stopped
+                                            && cg.tracer_pid == Some(tpid)
+                                            && cg.tracer_generation == tgen
+                                            && cg.ptrace_stop_seq == stop_seq
+                                        {
+                                            cg.ptrace_stop_pending = true;
+                                            cg.ptrace_stop_sig = sig;
+                                        }
+                                    }
+                                } else if cg.generation == child_gen {
                                     cg.thread_group.record_stop_event(sig);
                                 }
                             }
@@ -4359,11 +4391,20 @@ where
                 } => {
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
-                            if let Some(c) = get_process(child_pid) {
-                                let mut cg = c.lock();
-                                cg.ptrace_stop_pending = true;
-                                cg.ptrace_stop_sig = sig;
-                                cg.ptrace_stop_event_code = ev_code;
+                            if let Some((tpid, tgen, stop_seq)) = claimed_ptrace_stop {
+                                if let Some(c) = get_process(child_pid) {
+                                    let mut cg = c.lock();
+                                    if cg.generation == child_gen
+                                        && cg.ptrace_stopped
+                                        && cg.tracer_pid == Some(tpid)
+                                        && cg.tracer_generation == tgen
+                                        && cg.ptrace_stop_seq == stop_seq
+                                    {
+                                        cg.ptrace_stop_pending = true;
+                                        cg.ptrace_stop_sig = sig;
+                                        cg.ptrace_stop_event_code = ev_code;
+                                    }
+                                }
                             }
                         }
                         return Err(e);

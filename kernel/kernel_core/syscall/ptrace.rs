@@ -1107,6 +1107,7 @@ fn park_tracee_in_ptrace_stop(
         proc.ptrace_stop_sig = sig;
         proc.ptrace_stop_event_code = event_code;
         proc.ptrace_stop_pending = true;
+        proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
         if let Some(si) = siginfo {
             proc.ptrace_siginfo = si;
         }
@@ -1191,6 +1192,7 @@ fn park_pending_ptrace_request_stop(
         proc.ptrace_stop_sig = req_sig;
         proc.ptrace_stop_event_code = req_ev;
         proc.ptrace_stop_pending = true;
+        proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
         (tpid, proc.generation)
     };
     notify_tracer_of_ptrace_event(tracer_pid, pid);
@@ -1859,6 +1861,7 @@ fn park_ring3_interrupt_stop(
             proc.ptrace_stop_sig = stop_sig;
             proc.ptrace_stop_event_code = stop_event;
             proc.ptrace_stop_pending = true;
+            proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
             if let Some(si_bytes) = sig_override_info {
                 proc.ptrace_siginfo = si_bytes;
             }

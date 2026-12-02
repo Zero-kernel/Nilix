@@ -450,7 +450,7 @@ pub(super) fn sys_futex(
         | LinuxFutexOp::WaitRequeuePi { timeout } => timeout,
         _ => None,
     };
-    let timeout_ns = if let Some(timeout_kind) = timeout_kind {
+    let raw_timeout_ns = if let Some(timeout_kind) = timeout_kind {
         // 读取 timespec（copy_from_user 通过异常表处理无效指针，无需重复页表遍历）
         let mut ts_bytes = [0u8; 16]; // sizeof(TimeSpec) = 16
         copy_from_user(&mut ts_bytes, timeout_ptr as *const u8)?;
@@ -469,28 +469,53 @@ pub(super) fn sys_futex(
         }
 
         // 转换为纳秒
-        let timeout_ns = (tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(tv_nsec as u64);
-        Some(match timeout_kind {
-            FutexTimeoutKind::Relative => timeout_ns,
+        Some(
+            (tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(tv_nsec as u64),
+        )
+    } else {
+        None
+    };
+
+    // Preserve the original monotonic deadline across `PTRACE_INTERRUPT`
+    // restarts (and in-wait ptrace stops) for relative timed futex waits.
+    let rel_deadline_mono: Option<u64> = match (timeout_kind, raw_timeout_ns) {
+        (Some(FutexTimeoutKind::Relative), Some(ns)) => Some(if ns == 0 {
+            0
+        } else {
+            let fresh = crate::time::monotonic_ns().saturating_add(ns);
+            current_pid()
+                .and_then(|pid| super::ptrace::take_ptrace_restart_deadline(pid, 202))
+                .map_or(fresh, |saved| saved.min(fresh))
+        }),
+        _ => None,
+    };
+    let use_realtime = (linux_op & 256) != 0 || (linux_op & !(128 | 256)) == 6;
+    let compute_remaining_timeout_ns = || -> Option<u64> {
+        match (timeout_kind, raw_timeout_ns) {
+            (Some(FutexTimeoutKind::Relative), Some(_)) => rel_deadline_mono.map(|dl| {
+                if dl == 0 {
+                    0
+                } else {
+                    dl.saturating_sub(crate::time::monotonic_ns())
+                }
+            }),
             // A deadline already passed becomes 0, which times out at once
             // (after the value check, as on Linux). N2.6b: honor
             // FUTEX_CLOCK_REALTIME (and FUTEX_LOCK_PI which is always realtime)
             // against wall-clock `realtime_ns()`, and monotonic ops against
             // `monotonic_ns()`.
-            FutexTimeoutKind::Absolute => {
-                let use_realtime = (linux_op & 256) != 0 || (linux_op & !(128 | 256)) == 6;
+            (Some(FutexTimeoutKind::Absolute), Some(abs_ns)) => {
                 let now_ns = if use_realtime {
                     crate::time::realtime_ns()
                 } else {
                     crate::time::monotonic_ns()
                 };
-                timeout_ns.saturating_sub(now_ns)
+                Some(abs_ns.saturating_sub(now_ns))
             }
-        })
-    } else {
-        None
+            _ => None,
+        }
     };
 
     // Fast EAGAIN on FUTEX_WAIT / FUTEX_WAIT_BITSET value mismatch (after
@@ -517,53 +542,92 @@ pub(super) fn sys_futex(
         }
     }
 
-    let call = match request {
-        LinuxFutexOp::Wait { bitset, .. } => FutexRequest::Wait {
-            expected: val,
-            current: current_value,
-            timeout_ns,
-            bitset,
-        },
-        LinuxFutexOp::Wake { bitset } => FutexRequest::Wake { count: val, bitset },
-        LinuxFutexOp::Requeue {
-            nr_requeue,
-            compare,
-        } => FutexRequest::Requeue {
-            nr_wake: val,
-            nr_requeue,
-            uaddr2,
-            compare: compare.then_some(val3),
-        },
-        LinuxFutexOp::WakeOp { nr_wake2, op } => FutexRequest::WakeOp {
-            nr_wake: val,
-            nr_wake2,
-            uaddr2,
-            op,
-        },
-        LinuxFutexOp::LockPi { .. } => FutexRequest::LockPi {
-            timeout_ns,
-            trylock: false,
-        },
-        LinuxFutexOp::TryLockPi => FutexRequest::LockPi {
-            timeout_ns: None,
-            trylock: true,
-        },
-        LinuxFutexOp::UnlockPi => FutexRequest::UnlockPi,
-        LinuxFutexOp::WaitRequeuePi { .. } => FutexRequest::WaitRequeuePi {
-            expected: val,
-            current: current_value,
-            timeout_ns,
-            uaddr2,
-        },
-        LinuxFutexOp::CmpRequeuePi { nr_requeue } => FutexRequest::CmpRequeuePi {
-            nr_requeue,
-            uaddr2,
-            expected: val3,
-        },
-    };
+    let is_blocking_wait = matches!(
+        request,
+        LinuxFutexOp::Wait { .. }
+            | LinuxFutexOp::LockPi { .. }
+            | LinuxFutexOp::WaitRequeuePi { .. }
+    );
+    loop {
+        let timeout_ns = compute_remaining_timeout_ns();
+        let call = match request {
+            LinuxFutexOp::Wait { bitset, .. } => FutexRequest::Wait {
+                expected: val,
+                current: current_value,
+                timeout_ns,
+                bitset,
+            },
+            LinuxFutexOp::Wake { bitset } => FutexRequest::Wake { count: val, bitset },
+            LinuxFutexOp::Requeue {
+                nr_requeue,
+                compare,
+            } => FutexRequest::Requeue {
+                nr_wake: val,
+                nr_requeue,
+                uaddr2,
+                compare: compare.then_some(val3),
+            },
+            LinuxFutexOp::WakeOp { nr_wake2, op } => FutexRequest::WakeOp {
+                nr_wake: val,
+                nr_wake2,
+                uaddr2,
+                op,
+            },
+            LinuxFutexOp::LockPi { .. } => FutexRequest::LockPi {
+                timeout_ns,
+                trylock: false,
+            },
+            LinuxFutexOp::TryLockPi => FutexRequest::LockPi {
+                timeout_ns: None,
+                trylock: true,
+            },
+            LinuxFutexOp::UnlockPi => FutexRequest::UnlockPi,
+            LinuxFutexOp::WaitRequeuePi { .. } => FutexRequest::WaitRequeuePi {
+                expected: val,
+                current: current_value,
+                timeout_ns,
+                uaddr2,
+            },
+            LinuxFutexOp::CmpRequeuePi { nr_requeue } => FutexRequest::CmpRequeuePi {
+                nr_requeue,
+                uaddr2,
+                expected: val3,
+            },
+        };
 
-    // 调用 IPC 模块的 futex 实现
-    futex_fn(uaddr, call)
+        match futex_fn(uaddr, call) {
+            Err(SyscallError::EINTR) if is_blocking_wait => {
+                if let Some(pid) = current_pid() {
+                    let act = super::ptrace::maybe_handle_ptrace_stop_in_wait(pid);
+                    if matches!(act, super::ptrace::WaitPtraceAction::ContinueWait)
+                        && !wait_should_abort(pid)
+                        && !crate::signal::has_deliverable_signal(pid)
+                    {
+                        if !writes_word {
+                            let mut value_bytes = [0u8; 4];
+                            copy_from_user(&mut value_bytes, uaddr as *const u8)?;
+                            current_value = u32::from_ne_bytes(value_bytes);
+                            if matches!(
+                                request,
+                                LinuxFutexOp::Wait { .. } | LinuxFutexOp::WaitRequeuePi { .. }
+                            ) && current_value != val
+                            {
+                                return Err(SyscallError::EAGAIN);
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(act, super::ptrace::WaitPtraceAction::AbortToSyscallExit) {
+                        if let Some(dl) = rel_deadline_mono.filter(|&d| d > 0) {
+                            super::ptrace::save_ptrace_restart_deadline(pid, 202, dl);
+                        }
+                    }
+                }
+                return Err(SyscallError::EINTR);
+            }
+            other => return other,
+        }
+    }
 }
 
 #[cfg(test)]

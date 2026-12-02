@@ -4561,6 +4561,10 @@ pub struct Process {
     pub ptrace_stopped: bool,
     /// Unconsumed ptrace stop latch reportable via `wait4`/`waitid`.
     pub ptrace_stop_pending: bool,
+    /// Monotonic per-tracee sequence bumped each time a new ptrace stop is
+    /// published so `wait4`/`waitid` `EFAULT` rollback never restores a stale
+    /// stop onto a resumed or newly-stopped tracee.
+    pub ptrace_stop_seq: u64,
     /// When parked at a Ring-3 `#DB` or IRQ stop, holds `(rip, rflags)`
     /// independently from `SyscallFrame.{rcx, r11}` so true user `RCX`/`R11`
     /// GPRs are preserved and editable via `PTRACE_GETREGS`/`PTRACE_SETREGS`.
@@ -5674,6 +5678,7 @@ impl Process {
                 ptrace_stop_sig: _,
                 ptrace_stopped: _,
                 ptrace_stop_pending: _,
+                ptrace_stop_seq: _,
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
                 ptrace_exit_tracer: _,
@@ -5833,6 +5838,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_stop_sig).write(0);
         addr_of_mut!((*dst).ptrace_stopped).write(false);
         addr_of_mut!((*dst).ptrace_stop_pending).write(false);
+        addr_of_mut!((*dst).ptrace_stop_seq).write(0);
         addr_of_mut!((*dst).ptrace_irq_rip_rflags).write(None);
         addr_of_mut!((*dst).ptrace_siginfo).write([0u8; 128]);
         addr_of_mut!((*dst).ptrace_exit_tracer).write(None);
@@ -8640,6 +8646,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_stop_sig: _,
                 ptrace_stopped: _,
                 ptrace_stop_pending: _,
+                ptrace_stop_seq: _,
                 ptrace_irq_rip_rflags: _,
                 ptrace_siginfo: _,
                 ptrace_exit_tracer: _,
@@ -8796,6 +8803,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_stop_sig = 0;
         proc.ptrace_stopped = false;
         proc.ptrace_stop_pending = false;
+        proc.ptrace_stop_seq = 0;
         proc.ptrace_irq_rip_rflags = None;
         proc.ptrace_siginfo = [0u8; 128];
         proc.ptrace_exit_tracer = None;
@@ -12807,6 +12815,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
                                 proc.ptrace_stop_sig = req_sig;
                                 proc.ptrace_stop_event_code = req_ev;
                                 proc.ptrace_stop_pending = true;
+                                proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
                                 proc.state = ProcessState::Stopped;
                                 notify_tracer = Some(tpid);
                             }
@@ -17594,6 +17603,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_stop_event_code = 0;
                 proc.ptrace_stopped = false;
                 proc.ptrace_stop_pending = false;
+                proc.ptrace_stop_seq = 0;
                 proc.ptrace_stop_sig = 0;
                 proc.ptrace_irq_rip_rflags = None;
                 proc.ptrace_injected_sig = None;
@@ -18611,12 +18621,18 @@ pub(crate) fn dec_active_ptrace_restart_deadlines() {
         });
 }
 
-/// Queue a `PTRACE_SEIZE` group-stop (`PTRACE_EVENT_STOP`) when a seized tracee
-/// enters job-control stop so `wait_for_job_control_resume` notifies the tracer
-/// and enables `PTRACE_LISTEN`.
+/// Queue a ptrace group-stop notification when a traced task enters job-control
+/// stop so `wait_for_job_control_resume` notifies the tracer (with
+/// `PTRACE_EVENT_STOP` + `PTRACE_LISTEN` support for `PTRACE_SEIZE` tracers, or
+/// a plain signal stop for legacy `PTRACE_ATTACH`/`PTRACE_TRACEME` tracers).
 pub(crate) fn queue_seized_group_stop_locked(proc: &mut Process, sig: u8) {
-    if proc.tracer_pid.is_some() && proc.ptrace_seized && !proc.ptrace_stopped {
-        let ev: u8 = 128; // PTRACE_EVENT_STOP
+    if proc.tracer_pid.is_some() && !proc.ptrace_stopped {
+        let (ev, si_code) = if proc.ptrace_seized {
+            let ev: u8 = 128; // PTRACE_EVENT_STOP
+            (ev, ((ev as i32) << 8) | (sig as i32))
+        } else {
+            (0u8, 0i32)
+        };
         let self_ns_pid =
             crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(proc.tgid);
         let euid = proc
@@ -18624,15 +18640,11 @@ pub(crate) fn queue_seized_group_stop_locked(proc: &mut Process, sig: u8) {
             .try_read()
             .map(|c| c.euid)
             .unwrap_or(0);
-        proc.ptrace_siginfo = crate::syscall::make_ptrace_siginfo_with_code(
-            sig,
-            ((ev as i32) << 8) | (sig as i32),
-            self_ns_pid,
-            euid,
-        );
+        proc.ptrace_siginfo =
+            crate::syscall::make_ptrace_siginfo_with_code(sig, si_code, self_ns_pid, euid);
         proc.ptrace_request_stop_sig = sig;
         proc.ptrace_stop_event_code = ev;
-        proc.ptrace_in_group_stop = true;
+        proc.ptrace_in_group_stop = proc.ptrace_seized;
         proc.ptrace_listening = false;
         proc.ptrace_group_stop_sig = sig;
     }
@@ -18754,6 +18766,7 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 proc.ptrace_request_stop_sig = 0;
                 proc.ptrace_stop_event_code = 0;
                 proc.ptrace_stop_pending = false;
+                proc.ptrace_stop_seq = 0;
                 proc.ptrace_stop_sig = 0;
                 // Keep `ptrace_irq_rip_rflags` intact so any `PTRACE_SETREGS`
                 // RIP/RFLAGS edits made at a breakpoint or IRQ stop are still
