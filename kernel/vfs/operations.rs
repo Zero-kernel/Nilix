@@ -545,6 +545,7 @@ impl Vfs {
             0,
             crate::path::MOUNT_PROP_PRIVATE,
             shared_fs_state,
+            None,
             &retirement,
         )
     }
@@ -582,10 +583,12 @@ impl Vfs {
             flags,
             propagation,
             None,
+            None,
             retirement,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_mount_with_optional_fs_state(
         &self,
         view: &mut MountView,
@@ -594,6 +597,7 @@ impl Vfs {
         flags: u64,
         propagation: u32,
         shared_fs_state: Option<Arc<crate::path::FsWriteState>>,
+        source: Option<Arc<crate::path::MountSource>>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<(), FsError> {
         if view.mounts.len() >= crate::mount_namespace::MAX_MOUNTS_PER_NS {
@@ -627,12 +631,21 @@ impl Vfs {
         if !fs.root_inode().is_dir() {
             return Err(FsError::NotDir);
         }
-        let mount = match shared_fs_state {
-            Some(fs_state) => {
-                Mount::try_new_with_fs_state(fs, covered, flags, propagation, fs_state, retirement)?
+        let fs_state = match shared_fs_state {
+            Some(fs_state) => fs_state,
+            None => {
+                crate::path::FsWriteState::try_new((flags & crate::path::MOUNT_FLAG_RDONLY) != 0)?
             }
-            None => Mount::try_new_with_attrs(fs, covered, flags, propagation, retirement)?,
         };
+        let mount = Mount::try_new_with_fs_state(
+            fs,
+            covered,
+            flags,
+            propagation,
+            fs_state,
+            source,
+            retirement,
+        )?;
         let id = mount.id;
         view.mounts
             .try_insert(id, mount)
@@ -1032,6 +1045,7 @@ impl Vfs {
                     bind_flags,
                     crate::path::MOUNT_PROP_PRIVATE,
                     Some(Arc::clone(&current_src.mount.state.fs_state)),
+                    current_src.mount.state.source.clone(),
                     &retirement,
                 )
                 .map_err(crate::manager::fs_error_to_syscall);
@@ -1280,6 +1294,14 @@ impl Vfs {
             _ => return Err(SyscallError::ENODEV),
         };
 
+        let mount_source = match source.filter(|s| !s.is_empty()) {
+            Some(s) => Some(
+                crate::path::MountSource::try_new(s)
+                    .map_err(crate::manager::fs_error_to_syscall)?,
+            ),
+            None => None,
+        };
+
         let topology = topology::write();
         let mutation = topology.context(&context);
         mutation
@@ -1309,6 +1331,7 @@ impl Vfs {
             mount_flags,
             crate::path::MOUNT_PROP_PRIVATE,
             shared_fs_state,
+            mount_source,
             &retirement,
         )
         .map_err(crate::manager::fs_error_to_syscall)
@@ -6900,11 +6923,12 @@ mod tests {
             Err(FsError::SymlinkLoop)
         ));
 
-        // Mountpoint with space and backslash renders octal-escaped in /proc/mounts.
+        // Mount source and mountpoint with space/backslash render preserved and
+        // octal-escaped in /proc/mounts.
         vfs.create_trusted("/m1/build cache\\dir", FileMode::directory(0o755))
             .expect("mkdir mountpoint with space and backslash");
         vfs.mount_syscall_with_context(
-            None,
+            Some("scratch src"),
             "/m1/build cache\\dir",
             Some("tmpfs"),
             0,
@@ -6919,8 +6943,8 @@ mod tests {
         assert!(
             mounts_text
                 .as_str()
-                .contains("tmpfs /m1/build\\040cache\\134dir tmpfs rw 0 0\n"),
-            "expected escaped mountpoint in /proc/mounts, got: {}",
+                .contains("scratch\\040src /m1/build\\040cache\\134dir tmpfs rw 0 0\n"),
+            "expected preserved escaped source and mountpoint in /proc/mounts, got: {}",
             mounts_text.as_str()
         );
         vfs.umount2_syscall_with_context("/m1/build cache\\dir", 0, true, opt_ctx())

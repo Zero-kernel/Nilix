@@ -6152,10 +6152,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             if base < end && region_end > addr {
                 if entry.is_file() && (prot & PROT_EXEC) != 0 {
                     let Some(fr) = mm.file_regions.get(&base) else {
-                        return Err(SyscallError::EPERM);
+                        return Err(SyscallError::EACCES);
                     };
                     if !fr.backing.allows_exec() {
-                        return Err(SyscallError::EPERM);
+                        return Err(SyscallError::EACCES);
                     }
                 }
                 if entry.is_shared() {

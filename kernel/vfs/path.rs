@@ -137,6 +137,31 @@ impl FsWriteState {
     }
 }
 
+/// Admitted, shareable mount source string preserved across bind mounts,
+/// `MS_MOVE`, `pivot_root`, and mount-namespace clones for `/proc/mounts`.
+pub(crate) struct MountSource {
+    text: mm::AdmittedString,
+    _charge: HeapCharge,
+}
+
+impl MountSource {
+    pub(crate) fn try_new(source: &str) -> Result<Arc<Self>, FsError> {
+        use core::fmt::Write;
+        let mut text = mm::AdmittedString::new(HeapClass::Vfs);
+        text.write_str(source).map_err(|_| FsError::NoMem)?;
+        Arc::try_new(Self {
+            text,
+            _charge: charge_arc::<Self>()?,
+        })
+        .map_err(|_| FsError::NoMem)
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
 /// Live per-namespace mount policy and busy/writer accounting.
 ///
 /// Shared across `MS_MOVE` and `pivot_root` representations of the same logical
@@ -158,19 +183,22 @@ pub(crate) struct MountState {
     pub writer_gate: AtomicU64,
     /// Superblock-wide read-only and writer gate shared across bind aliases.
     pub fs_state: Arc<FsWriteState>,
+    /// Optional mount source name supplied to `mount(2)` (`None` falls back to `fs_type`).
+    pub source: Option<Arc<MountSource>>,
     _charge: HeapCharge,
 }
 
 impl MountState {
     pub(crate) fn try_new(flags: u64, propagation: u32) -> Result<Arc<Self>, FsError> {
         let fs_state = FsWriteState::try_new((flags & MOUNT_FLAG_RDONLY) != 0)?;
-        Self::try_new_with_fs_state(flags, propagation, fs_state)
+        Self::try_new_with_fs_state(flags, propagation, fs_state, None)
     }
 
     pub(crate) fn try_new_with_fs_state(
         flags: u64,
         propagation: u32,
         fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
     ) -> Result<Arc<Self>, FsError> {
         let initial_gate = if (flags & MOUNT_FLAG_RDONLY) != 0 {
             WRITER_GATE_RDONLY
@@ -183,6 +211,7 @@ impl MountState {
             expire_marked: AtomicBool::new(false),
             writer_gate: AtomicU64::new(initial_gate),
             fs_state,
+            source,
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
@@ -232,12 +261,22 @@ impl Mount {
         flags: u64,
         propagation: u32,
         fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
         let id = NEXT_MOUNT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| FsError::NoSpace)?;
-        Self::try_represent_with_fs_state(id, fs, covered, flags, propagation, fs_state, retirement)
+        Self::try_represent_with_fs_state(
+            id,
+            fs,
+            covered,
+            flags,
+            propagation,
+            fs_state,
+            source,
+            retirement,
+        )
     }
 
     /// Preserve the mounted object's ID while replacing its immutable ancestry.
@@ -270,9 +309,10 @@ impl Mount {
         flags: u64,
         propagation: u32,
         fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
-        let state = MountState::try_new_with_fs_state(flags, propagation, fs_state)?;
+        let state = MountState::try_new_with_fs_state(flags, propagation, fs_state, source)?;
         Self::try_represent_with_state(id, fs, covered, state, retirement)
     }
 
@@ -833,6 +873,7 @@ impl NamespaceMountTable {
                     src_mount.flags(),
                     src_mount.propagation(),
                     Arc::clone(&src_mount.state.fs_state),
+                    src_mount.state.source.clone(),
                     retirement,
                 )?;
                 view.mounts
@@ -1382,7 +1423,7 @@ pub(crate) fn render_mounts(
 ) -> Result<mm::AdmittedString, FsError> {
     use core::fmt::Write;
     let root = handle_path(&context.fs.root, view)?;
-    let mut entries: AdmittedVec<(String, &'static str, bool, u64)> =
+    let mut entries: AdmittedVec<(String, Option<Arc<MountSource>>, &'static str, bool, u64)> =
         AdmittedVec::new(HeapClass::Procfs);
     entries
         .try_reserve(view.mounts.len())
@@ -1429,6 +1470,7 @@ pub(crate) fn render_mounts(
             entries
                 .try_push((
                     rendered,
+                    mount.state.source.clone(),
                     mount.fs.fs_type(),
                     mount.is_readonly(),
                     mount.flags(),
@@ -1441,8 +1483,13 @@ pub(crate) fn render_mounts(
     entries.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
 
     let mut out = mm::AdmittedString::new(HeapClass::Procfs);
-    for (target, fs_type, readonly, flags) in entries.iter() {
-        write_escaped_mount_field(&mut out, fs_type)?;
+    for (target, source, fs_type, readonly, flags) in entries.iter() {
+        let source_field = source
+            .as_deref()
+            .map(MountSource::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(*fs_type);
+        write_escaped_mount_field(&mut out, source_field)?;
         out.write_str(" ").map_err(|_| FsError::NoMem)?;
         write_escaped_mount_field(&mut out, target)?;
         out.write_str(" ").map_err(|_| FsError::NoMem)?;
