@@ -434,6 +434,9 @@ fn epoll_wait_core(
             if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
                 return Err(SyscallError::EINTR);
             }
+            if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                continue;
+            }
 
             let dl = *deadline_ns.get_or_insert_with(|| {
                 timeout_ns.map(|ns| {
@@ -468,7 +471,15 @@ fn epoll_wait_core(
                         })?;
                     return Ok(final_count);
                 }
-                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Interrupted => {
+                    if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid)
+                        && !wait_should_abort(pid)
+                        && !crate::signal::has_deliverable_signal(pid)
+                    {
+                        continue;
+                    }
+                    return Err(SyscallError::EINTR);
+                }
                 net::WaitOutcome::Closed => return Err(SyscallError::EBADF),
                 net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
             }
@@ -514,6 +525,9 @@ fn epoll_wait_core(
         if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
             return Err(SyscallError::EINTR);
         }
+        if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            continue;
+        }
 
         let dl = *deadline_ns.get_or_insert_with(|| {
             timeout_ns.map(|ns| {
@@ -550,7 +564,15 @@ fn epoll_wait_core(
                     })?;
                 return Ok(final_count);
             }
-            net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+            net::WaitOutcome::Interrupted => {
+                if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid)
+                    && !wait_should_abort(pid)
+                    && !crate::signal::has_deliverable_signal(pid)
+                {
+                    continue;
+                }
+                return Err(SyscallError::EINTR);
+            }
             net::WaitOutcome::Closed => return Err(SyscallError::EBADF),
             net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
         }

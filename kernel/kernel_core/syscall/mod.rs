@@ -188,9 +188,11 @@ pub use ptrace::{
 };
 pub(crate) use signal::reset_sigactions_for_exec;
 pub use signal::{
-    default_fxsave_area, run_exec_signal_safepoint_self_test, run_irq_signal_delivery_self_test,
-    run_sigframe_stack_locator_self_test, sanitize_fxsave_for_export,
-    try_deliver_forced_sigtrap_on_irq_return, try_deliver_signal_on_irq_return, IrqSignalRedirect,
+    default_fxsave_area, deliver_forced_sigtrap_on_exception_return,
+    deliver_ptrace_handler_on_exception_return, run_exec_signal_safepoint_self_test,
+    run_irq_signal_delivery_self_test, run_sigframe_stack_locator_self_test,
+    sanitize_fxsave_for_export, try_deliver_signal_on_irq_return, ExceptionSignalOutcome,
+    IrqSignalRedirect,
 };
 pub use socket::{
     check_socket_timeouts, drain_socket_waiter_cleanup, register_cgroup_port_hooks,

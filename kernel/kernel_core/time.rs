@@ -1214,6 +1214,7 @@ pub fn drain_deferred_process_timers() {
                             pid: t.timer_id,
                             uid: overrun as u32,
                             value: sival,
+                            addr: 0,
                         },
                     });
                     count += 1;
@@ -1229,6 +1230,7 @@ pub fn drain_deferred_process_timers() {
                             pid: t.timer_id,
                             uid: overrun as u32,
                             value: sival,
+                            addr: 0,
                         },
                     });
                     count += 1;

@@ -2942,6 +2942,12 @@ impl SharedAnonRegion {
         Some(f(&mut pages[..]))
     }
 
+    #[inline]
+    pub fn with_slots<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> T {
+        let mut pages = self.pages.lock();
+        f(&mut pages[..])
+    }
+
     pub fn resident_pages(&self) -> usize {
         self.pages
             .lock()

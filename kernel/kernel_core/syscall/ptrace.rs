@@ -6,20 +6,24 @@
 //! outside all PCB locks.
 
 use super::*;
-use crate::fork::{cow_flag, cow_readonly_flag, CowPageRelease, CowUniqueClaim, PAGE_REF_COUNT};
+use crate::cgroup::{FaultChargeError, FaultMemoryCharge};
+use crate::fork::{
+    cow_flag, cow_readonly_flag, CowPageRelease, CowUniqueClaim, SharedPage, PAGE_REF_COUNT,
+};
 use crate::process::{
     bump_syscall_slow_event_seq, current_pid, dec_active_ptrace_count, get_process,
     inc_active_ptrace_count, notify_tracer_of_ptrace_event, resume_job_control_locked,
-    try_mark_job_control_stopped_locked, Process, ProcessArc, ProcessId, ProcessState,
+    try_mark_job_control_stopped_locked, wait_should_abort, Process, ProcessArc, ProcessId,
+    ProcessState,
 };
-use crate::signal::Signal;
+use crate::signal::{Signal, TRAP_BRKPT, TRAP_TRACE};
 use crate::usercopy::MMAP_MIN_ADDR;
 use alloc::sync::Arc;
 use core::mem::size_of;
 use mm::memory::FrameAllocator;
 use mm::page_table::with_user_root_manager;
 use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame};
-use x86_64::VirtAddr;
+use x86_64::{PhysAddr, VirtAddr};
 
 // Linux x86-64 ptrace request constants.
 pub const PTRACE_TRACEME: i64 = 0;
@@ -257,10 +261,6 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
     }
 }
 
-/// Linux x86-64 `SIGTRAP` `si_code` values for hardware/software traps.
-const TRAP_BRKPT: i32 = 1;
-const TRAP_TRACE: i32 = 2;
-
 /// Build a 128-byte Linux `siginfo_t` buffer for a synthetic ptrace stop signal.
 pub(crate) fn make_ptrace_siginfo(sig: u8, sender_pid: ProcessId, sender_uid: u32) -> [u8; 128] {
     let mut buf = [0u8; 128];
@@ -271,52 +271,30 @@ pub(crate) fn make_ptrace_siginfo(sig: u8, sender_pid: ProcessId, sender_uid: u3
     buf
 }
 
-/// Build a 128-byte Linux `siginfo_t` buffer for a `SIGTRAP` trap (`TRAP_BRKPT` / `TRAP_TRACE`).
-fn make_ptrace_trap_siginfo(si_code: i32, pid: ProcessId, uid: u32) -> [u8; 128] {
+/// Build a 128-byte Linux `siginfo_t` buffer for a `SIGTRAP` trap (`TRAP_BRKPT`
+/// or `TRAP_TRACE`) encoding the architectural trap address in `_sigfault.si_addr`.
+fn make_ptrace_trap_siginfo(si_code: i32, trap_addr: u64) -> [u8; 128] {
     let mut buf = [0u8; 128];
-    buf[0..4].copy_from_slice(&(Signal::SIGTRAP.as_i32()).to_le_bytes());
-    buf[8..12].copy_from_slice(&si_code.to_le_bytes());
-    buf[16..20].copy_from_slice(&(pid as i32).to_le_bytes());
-    buf[20..24].copy_from_slice(&uid.to_le_bytes());
+    crate::signal::SigInfo::for_trap(si_code, trap_addr).write_wire_bytes(&mut buf);
     buf
 }
 
-/// Encode a kernel `SigInfo` (including `SI_QUEUE` and `si_value`) into the
-/// 128-byte Linux x86-64 `siginfo_t` representation exposed via `PTRACE_GETSIGINFO`.
+/// Encode a kernel `SigInfo` (including `SI_QUEUE`/`si_value` and `_sigfault.si_addr`)
+/// into the 128-byte Linux x86-64 `siginfo_t` representation exposed via `PTRACE_GETSIGINFO`.
 pub(crate) fn siginfo_to_ptrace_bytes(sig: Signal, si: &crate::signal::SigInfo) -> [u8; 128] {
+    let mut normalized = *si;
+    if normalized.signo == 0 {
+        normalized.signo = sig.as_i32();
+    }
     let mut buf = [0u8; 128];
-    let signo = if si.signo != 0 {
-        si.signo
-    } else {
-        sig.as_i32()
-    };
-    buf[0..4].copy_from_slice(&signo.to_le_bytes()); // si_signo (+0)
-    buf[4..8].copy_from_slice(&si.errno.to_le_bytes()); // si_errno (+4)
-    buf[8..12].copy_from_slice(&si.code.to_le_bytes()); // si_code  (+8)
-    buf[16..20].copy_from_slice(&si.pid.to_le_bytes()); // si_pid   (+16)
-    buf[20..24].copy_from_slice(&si.uid.to_le_bytes()); // si_uid   (+20)
-    buf[24..32].copy_from_slice(&si.value.to_le_bytes()); // si_value (+24)
+    normalized.write_wire_bytes(&mut buf);
     buf
 }
 
 /// Decode a 128-byte Linux x86-64 `siginfo_t` buffer (including any edits made
 /// via `PTRACE_SETSIGINFO`) back into a kernel `SigInfo` for handler delivery.
 pub(crate) fn ptrace_bytes_to_siginfo(sig: Signal, buf: &[u8; 128]) -> crate::signal::SigInfo {
-    let errno = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    let code = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-    let pid = i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-    let uid = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
-    let value = u64::from_le_bytes([
-        buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
-    ]);
-    crate::signal::SigInfo {
-        signo: sig.as_i32(),
-        errno,
-        code,
-        pid,
-        uid,
-        value,
-    }
+    crate::signal::SigInfo::from_wire_bytes(sig.as_i32(), buf)
 }
 
 /// Validate a user address range `[addr, addr + 8)` for `PTRACE_PEEK*`/`POKE*`.
@@ -330,7 +308,7 @@ fn validate_tracee_word_addr(addr: u64) -> Result<u64, SyscallError> {
 }
 
 /// Read an 8-byte word from a stopped tracee's address space.
-/// Follows canonical `Process -> MmState -> AS_PT_LOCKS` lock ordering.
+/// Follows canonical `Process -> MmState -> (SharedAnonRegion | AS_PT_LOCKS)` lock ordering.
 fn peek_tracee_word(
     target_arc: &ProcessArc,
     caller_pid: ProcessId,
@@ -352,17 +330,19 @@ fn peek_tracee_word(
             return Err(SyscallError::EIO);
         }
         let mm_guard = proc.mm.lock();
-        // SAFETY: `proc` and `proc.mm` locks pin `root_phys` alive; read-only walk.
-        let read_res = unsafe {
-            with_user_root_manager(root_phys, |mgr| -> Result<[u8; 8], SyscallError> {
-                let mut out = [0u8; 8];
-                let mut copied = 0usize;
-                while copied < 8 {
-                    let cur = addr + copied as u64;
-                    let page_base = (cur & !0xfff) as usize;
-                    let page = Page::containing_address(VirtAddr::new(cur));
-                    let page_off = (cur & 0xfff) as usize;
-                    let chunk = (8 - copied).min(4096 - page_off);
+        let mut out = [0u8; 8];
+        let mut copied = 0usize;
+        while copied < 8 {
+            let cur = addr + copied as u64;
+            let page_base = (cur & !0xfff) as usize;
+            let page = Page::containing_address(VirtAddr::new(cur));
+            let page_off = (cur & 0xfff) as usize;
+            let chunk = (8 - copied).min(4096 - page_off);
+
+            // Step 1: Try present leaf PTE under `AS_PT_LOCK`.
+            // SAFETY: `proc` and `proc.mm` locks pin `root_phys` alive; read-only walk.
+            let present_res = unsafe {
+                with_user_root_manager(root_phys, |mgr| -> Result<bool, SyscallError> {
                     match mgr.lookup_present_leaf_mut(page) {
                         Ok(leaf) => {
                             let flags = leaf.flags();
@@ -379,34 +359,73 @@ fn peek_tracee_word(
                             // lint-repr-c-copy: allow (raw byte slice over direct-mapped user page)
                             let src = core::slice::from_raw_parts(direct.as_ptr::<u8>(), chunk);
                             out[copied..copied + chunk].copy_from_slice(src);
+                            Ok(true)
                         }
-                        Err(_) => {
-                            // Valid demand-paged private anonymous VMA (`MMAP_REGION_FLAG_LAZY_ANON`,
-                            // non-PROT_NONE, non-transient): untouched pages read as zeroes without
-                            // allocating a physical frame.
-                            let is_lazy_zero =
-                                mm_guard.mmap_regions.iter().any(|(&start, entry)| {
-                                    let len = mmap_region_len(*entry);
-                                    let end = start.saturating_add(len);
-                                    let f = entry.flags();
-                                    page_base >= start
-                                        && page_base < end
-                                        && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
-                                        && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
-                                        && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
-                                });
-                            if !is_lazy_zero {
-                                return Err(SyscallError::EIO);
-                            }
+                        Err(_) => Ok(false),
+                    }
+                })
+            };
+            let was_present = present_res.ok_or(SyscallError::EIO)??;
+            if !was_present {
+                // Step 2 (outside `AS_PT_LOCK`): resolve nonresident `MAP_SHARED | MAP_ANONYMOUS`
+                // backing pages (reading from the shared physical frame if already materialized
+                // by a parent/sibling, or zeroes if untouched) and demand-paged private anon VMAs.
+                let shared_lookup = mm_guard
+                    .shared_regions
+                    .range(..=page_base)
+                    .next_back()
+                    .and_then(|(&region_base, region)| {
+                        let index = (page_base - region_base) / 0x1000;
+                        if index >= region.page_count {
+                            return None;
+                        }
+                        let entry = mm_guard.mmap_regions.get(&region_base).copied()?;
+                        if !entry.is_shared()
+                            || entry.is_prot_none()
+                            || entry.has_transient()
+                            || entry.len() != region.page_count * 0x1000
+                        {
+                            return None;
+                        }
+                        Some((Arc::clone(region), index))
+                    });
+                if let Some((region, index)) = shared_lookup {
+                    region.with_slots(|slots| -> Result<(), SyscallError> {
+                        if let Some(shared) = slots[index] {
+                            let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
+                            let direct = mm::try_phys_to_virt(phys, chunk as u64)
+                                .ok_or(SyscallError::EIO)?;
+                            // SAFETY: `region.pages` lock + `mm_guard` pin `shared.phys_addr` alive.
+                            // lint-repr-c-copy: allow (raw byte slice over direct-mapped shared page)
+                            let src = unsafe {
+                                core::slice::from_raw_parts(direct.as_ptr::<u8>(), chunk)
+                            };
+                            out[copied..copied + chunk].copy_from_slice(src);
+                        } else {
                             out[copied..copied + chunk].fill(0);
                         }
+                        Ok(())
+                    })?;
+                } else {
+                    let is_lazy_zero = mm_guard.mmap_regions.iter().any(|(&start, entry)| {
+                        let len = mmap_region_len(*entry);
+                        let end = start.saturating_add(len);
+                        let f = entry.flags();
+                        page_base >= start
+                            && page_base < end
+                            && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                            && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                            && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
+                    });
+                    if !is_lazy_zero {
+                        return Err(SyscallError::EIO);
                     }
-                    copied += chunk;
+                    out[copied..copied + chunk].fill(0);
                 }
-                Ok(out)
-            })
-        };
-        read_res.ok_or(SyscallError::EIO)??
+            }
+            copied += chunk;
+        }
+        out
     };
     Ok(u64::from_le_bytes(bytes))
 }
@@ -429,8 +448,10 @@ pub(crate) fn ptrace_cow_broken_flags(flags: PageTableFlags) -> PageTableFlags {
 }
 
 /// Write an 8-byte word into a stopped tracee's address space, breaking both
-/// writable and read-only private CoW frames when needed and refusing writes
-/// into shared read-only mappings.
+/// writable and read-only private CoW frames when needed, honoring concurrent
+/// `fork_in_progress` reservations, charging newly allocated page tables to the
+/// tracee's cgroup, resolving nonresident `MAP_SHARED | MAP_ANONYMOUS` backing
+/// pages, and refusing writes into shared read-only mappings.
 ///
 /// Safety: every replaced old frame keeps its `PAGE_REF_COUNT` reference alive
 /// until AFTER the cross-CPU TLB shootdown completes on EVERY exit path
@@ -449,281 +470,436 @@ fn poke_tracee_word(
     let mut deferred_release: [Option<(usize, PhysFrame)>; 2] = [None, None];
     let mut deferred_release_len = 0usize;
     let mut need_tlb_flush = false;
+    let mut written = 0usize;
 
-    let write_outcome: Result<(), SyscallError> = {
-        let proc = target_arc.lock();
-        if proc.tracer_pid != Some(caller_pid)
-            || proc.tracer_generation != caller_gen
-            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-            || !proc.ptrace_stopped
-        {
-            return Err(SyscallError::ESRCH);
-        }
-        let root_phys = proc.memory_space as u64;
-        let user_root_phys = proc.user_memory_space as u64;
-        if root_phys == 0 {
-            return Err(SyscallError::EIO);
-        }
-        let mut mm_guard = proc.mm.lock();
-        // SAFETY: `proc` and `proc.mm` locks pin `root_phys` alive; `with_user_root_manager_sync`
-        // keeps dual-root KPTI lower-half PML4 entries synchronized if a new table is linked.
-        let write_res = unsafe {
-            mm::page_table::with_user_root_manager_sync(
-                root_phys,
-                user_root_phys,
-                |mgr| -> (Result<(), SyscallError>, bool) {
-                    let mut written = 0usize;
-                    let mut pml4_modified = false;
-                    let mut frame_alloc = FrameAllocator::new();
-                    while written < 8 {
-                        let cur = addr + written as u64;
-                        let page_base = (cur & !0xfff) as usize;
-                        let page = Page::containing_address(VirtAddr::new(cur));
-                        let page_off = (cur & 0xfff) as usize;
-                        let chunk = (8 - written).min(4096 - page_off);
-                        let target_frame = match mgr.lookup_present_leaf_mut(page) {
-                            Ok(leaf) => {
-                                let flags = leaf.flags();
-                                if !flags.contains(
-                                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
-                                ) {
-                                    return (Err(SyscallError::EIO), pml4_modified);
-                                }
-                                let mut frame_out = leaf.frame();
+    enum ChunkOutcome {
+        Advanced(usize),
+        Retry,
+        Err(SyscallError),
+    }
 
-                                // Break BOTH writable-intent CoW (`cow_flag()`) and fork-shared
-                                // read-only private text CoW (`cow_readonly_flag()` alone).
-                                if flags.contains(cow_flag()) || flags.contains(cow_readonly_flag())
-                                {
-                                    let old_frame = frame_out;
-                                    let old_phys = old_frame.start_address().as_u64() as usize;
-                                    let new_flags = ptrace_cow_broken_flags(flags);
-                                    match PAGE_REF_COUNT.claim_unique(old_phys) {
-                                        CowUniqueClaim::Claimed => {
-                                            if leaf
-                                                .replace(old_frame, old_frame, new_flags)
-                                                .is_err()
-                                            {
-                                                let _ =
-                                                    PAGE_REF_COUNT.restore_unique_claim(old_phys);
-                                                return (Err(SyscallError::EIO), pml4_modified);
-                                            }
-                                            if !PAGE_REF_COUNT.finish_unique_claim(old_phys) {
-                                                let _ = mgr.replace_page(
-                                                    page, old_frame, old_frame, flags,
-                                                );
-                                                let _ =
-                                                    PAGE_REF_COUNT.restore_unique_claim(old_phys);
-                                                return (Err(SyscallError::EIO), pml4_modified);
-                                            }
-                                            need_tlb_flush = true;
+    let write_outcome: Result<(), SyscallError> = loop {
+        if written >= 8 {
+            break Ok(());
+        }
+        let step = 'step: {
+            let proc = target_arc.lock();
+            if proc.tracer_pid != Some(caller_pid)
+                || proc.tracer_generation != caller_gen
+                || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || !proc.ptrace_stopped
+            {
+                break 'step ChunkOutcome::Err(SyscallError::ESRCH);
+            }
+            let root_phys = proc.memory_space as u64;
+            let user_root_phys = proc.user_memory_space as u64;
+            let target_cgroup_id = proc.cgroup_id;
+            if root_phys == 0 {
+                break 'step ChunkOutcome::Err(SyscallError::EIO);
+            }
+            let mut mm_guard = proc.mm.lock();
+            // Honor any sibling thread's active `fork_inner` reservation before
+            // mutating page tables so a child can never inherit a present PTE
+            // paired with an `UNFAULTED` VMA snapshot.
+            if mm_guard.fork_in_progress {
+                ChunkOutcome::Retry
+            } else {
+                let cur = addr + written as u64;
+                let page_base = (cur & !0xfff) as usize;
+                let page = Page::containing_address(VirtAddr::new(cur));
+                let page_off = (cur & 0xfff) as usize;
+                let chunk = (8 - written).min(4096 - page_off);
+
+                enum PresentCheck {
+                    Handled,
+                    NotPresent,
+                    Err(SyscallError),
+                }
+
+                // Step 1: Fast path for already-present leaf PTE under `AS_PT_LOCK`.
+                let present_step = unsafe {
+                    mm::page_table::with_user_root_manager_sync(
+                        root_phys,
+                        user_root_phys,
+                        |mgr| -> (PresentCheck, bool) {
+                            let mut frame_alloc = FrameAllocator::new();
+                            let leaf = match mgr.lookup_present_leaf_mut(page) {
+                                Ok(leaf) => leaf,
+                                Err(_) => return (PresentCheck::NotPresent, false),
+                            };
+                            let flags = leaf.flags();
+                            if !flags
+                                .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                            {
+                                return (PresentCheck::Err(SyscallError::EIO), false);
+                            }
+                            let mut frame_out = leaf.frame();
+
+                            // Break BOTH writable-intent CoW (`cow_flag()`) and fork-shared
+                            // read-only private text CoW (`cow_readonly_flag()` alone).
+                            if flags.contains(cow_flag()) || flags.contains(cow_readonly_flag()) {
+                                let old_frame = frame_out;
+                                let old_phys = old_frame.start_address().as_u64() as usize;
+                                let new_flags = ptrace_cow_broken_flags(flags);
+                                match PAGE_REF_COUNT.claim_unique(old_phys) {
+                                    CowUniqueClaim::Claimed => {
+                                        if leaf.replace(old_frame, old_frame, new_flags).is_err() {
+                                            let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
+                                            return (PresentCheck::Err(SyscallError::EIO), false);
                                         }
-                                        CowUniqueClaim::Shared => {
-                                            let Some(new_frame) = frame_alloc.allocate_frame()
-                                            else {
-                                                return (Err(SyscallError::ENOMEM), pml4_modified);
-                                            };
-                                            let Some(old_v) = mm::try_phys_to_virt(
-                                                old_frame.start_address(),
-                                                4096,
-                                            ) else {
-                                                frame_alloc.deallocate_frame(new_frame);
-                                                return (Err(SyscallError::EIO), pml4_modified);
-                                            };
-                                            let Some(new_v) = mm::try_phys_to_virt(
-                                                new_frame.start_address(),
-                                                4096,
-                                            ) else {
-                                                frame_alloc.deallocate_frame(new_frame);
-                                                return (Err(SyscallError::EIO), pml4_modified);
-                                            };
-                                            // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
-                                            let src_page = core::slice::from_raw_parts(
-                                                old_v.as_ptr::<u8>(),
-                                                4096,
+                                        if !PAGE_REF_COUNT.finish_unique_claim(old_phys) {
+                                            let _ =
+                                                mgr.replace_page(page, old_frame, old_frame, flags);
+                                            let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
+                                            return (PresentCheck::Err(SyscallError::EIO), false);
+                                        }
+                                        need_tlb_flush = true;
+                                    }
+                                    CowUniqueClaim::Shared => {
+                                        let Some(new_frame) = frame_alloc.allocate_frame() else {
+                                            return (
+                                                PresentCheck::Err(SyscallError::ENOMEM),
+                                                false,
                                             );
-                                            // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
-                                            let dst_page = core::slice::from_raw_parts_mut(
+                                        };
+                                        let Some(old_v) =
+                                            mm::try_phys_to_virt(old_frame.start_address(), 4096)
+                                        else {
+                                            frame_alloc.deallocate_frame(new_frame);
+                                            return (PresentCheck::Err(SyscallError::EIO), false);
+                                        };
+                                        let Some(new_v) =
+                                            mm::try_phys_to_virt(new_frame.start_address(), 4096)
+                                        else {
+                                            frame_alloc.deallocate_frame(new_frame);
+                                            return (PresentCheck::Err(SyscallError::EIO), false);
+                                        };
+                                        // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
+                                        let src_page =
+                                            core::slice::from_raw_parts(old_v.as_ptr::<u8>(), 4096);
+                                        // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
+                                        let dst_page = core::slice::from_raw_parts_mut(
+                                            new_v.as_mut_ptr::<u8>(),
+                                            4096,
+                                        );
+                                        dst_page.copy_from_slice(src_page);
+                                        core::sync::atomic::compiler_fence(
+                                            core::sync::atomic::Ordering::Release,
+                                        );
+                                        if leaf.replace(old_frame, new_frame, new_flags).is_err() {
+                                            frame_alloc.deallocate_frame(new_frame);
+                                            return (PresentCheck::Err(SyscallError::EIO), false);
+                                        }
+                                        if deferred_release_len < deferred_release.len() {
+                                            deferred_release[deferred_release_len] =
+                                                Some((old_phys, old_frame));
+                                            deferred_release_len += 1;
+                                        }
+                                        frame_out = new_frame;
+                                        need_tlb_flush = true;
+                                    }
+                                    CowUniqueClaim::Invalid => {
+                                        return (PresentCheck::Err(SyscallError::EIO), false);
+                                    }
+                                }
+                            } else if !flags.contains(PageTableFlags::WRITABLE) {
+                                // Refuse writing through read-only shared mappings; allow private
+                                // read-only text pages (Linux FOLL_FORCE breakpoint semantics).
+                                let is_shared_ro =
+                                    mm_guard.mmap_regions.iter().any(|(&start, entry)| {
+                                        let len = mmap_region_len(*entry);
+                                        let end = start.saturating_add(len);
+                                        page_base >= start
+                                            && page_base < end
+                                            && (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
+                                    });
+                                if is_shared_ro {
+                                    return (PresentCheck::Err(SyscallError::EIO), false);
+                                }
+                            }
+
+                            let phys = frame_out.start_address() + page_off as u64;
+                            let Some(direct) = mm::try_phys_to_virt(phys, chunk as u64) else {
+                                return (PresentCheck::Err(SyscallError::EIO), false);
+                            };
+                            // lint-repr-c-copy: allow (raw byte slice over direct-mapped user page)
+                            let dst =
+                                core::slice::from_raw_parts_mut(direct.as_mut_ptr::<u8>(), chunk);
+                            dst.copy_from_slice(&bytes[written..written + chunk]);
+                            (PresentCheck::Handled, false)
+                        },
+                    )
+                };
+
+                match present_step {
+                    Some(PresentCheck::Handled) => ChunkOutcome::Advanced(chunk),
+                    Some(PresentCheck::Err(e)) => ChunkOutcome::Err(e),
+                    None => ChunkOutcome::Err(SyscallError::EIO),
+                    Some(PresentCheck::NotPresent) => {
+                        // Step 2 (outside `AS_PT_LOCK`, holding `Process -> MmState`):
+                        // (a) Nonresident `MAP_SHARED | MAP_ANONYMOUS` backing page.
+                        let shared_lookup = mm_guard
+                            .shared_regions
+                            .range(..=page_base)
+                            .next_back()
+                            .and_then(|(&region_base, region)| {
+                                let index = (page_base - region_base) / 0x1000;
+                                if index >= region.page_count {
+                                    return None;
+                                }
+                                let entry = mm_guard.mmap_regions.get(&region_base).copied()?;
+                                if !entry.is_shared()
+                                    || entry.is_prot_none()
+                                    || entry.has_transient()
+                                    || entry.len() != region.page_count * 0x1000
+                                {
+                                    return None;
+                                }
+                                let writable = entry.prot_write() && (region.prot & 2 != 0);
+                                Some((Arc::clone(region), index, writable))
+                            });
+                        if let Some((region, index, writable)) = shared_lookup {
+                            if !writable {
+                                ChunkOutcome::Err(SyscallError::EIO)
+                            } else {
+                                region.with_slots(|slots| {
+                                    if let Some(shared) = slots[index] {
+                                        let phys = PhysAddr::new(shared.phys_addr as u64)
+                                            + page_off as u64;
+                                        let Some(direct) = mm::try_phys_to_virt(phys, chunk as u64)
+                                        else {
+                                            return ChunkOutcome::Err(SyscallError::EIO);
+                                        };
+                                        // SAFETY: `region.pages` lock + `mm_guard` pin `shared.phys_addr`.
+                                        // lint-repr-c-copy: allow (raw byte slice over direct-mapped shared page)
+                                        let dst = unsafe {
+                                            core::slice::from_raw_parts_mut(
+                                                direct.as_mut_ptr::<u8>(),
+                                                chunk,
+                                            )
+                                        };
+                                        dst.copy_from_slice(&bytes[written..written + chunk]);
+                                        ChunkOutcome::Advanced(chunk)
+                                    } else {
+                                        // First touch of a shared anonymous page: hard-charge the
+                                        // 4 KiB data frame to the tracee's cgroup (matching
+                                        // `SharedAnonRegion::drop`'s uncharge on `page.owner`).
+                                        let charge = match FaultMemoryCharge::try_new(
+                                            target_cgroup_id,
+                                            4096,
+                                        ) {
+                                            Ok(c) => c,
+                                            Err(FaultChargeError::Contended) => {
+                                                return ChunkOutcome::Retry;
+                                            }
+                                            Err(
+                                                FaultChargeError::LimitExceeded
+                                                | FaultChargeError::Overflow,
+                                            ) => return ChunkOutcome::Err(SyscallError::ENOMEM),
+                                            Err(_) => return ChunkOutcome::Err(SyscallError::EIO),
+                                        };
+                                        let mut frame_alloc = FrameAllocator::new();
+                                        let Some(new_frame) = frame_alloc.allocate_frame() else {
+                                            return ChunkOutcome::Err(SyscallError::ENOMEM);
+                                        };
+                                        let Some(new_v) =
+                                            mm::try_phys_to_virt(new_frame.start_address(), 4096)
+                                        else {
+                                            frame_alloc.deallocate_frame(new_frame);
+                                            return ChunkOutcome::Err(SyscallError::EIO);
+                                        };
+                                        let phys_addr = new_frame.start_address().as_u64() as usize;
+                                        if PAGE_REF_COUNT.track_shared_frame(phys_addr).is_err() {
+                                            frame_alloc.deallocate_frame(new_frame);
+                                            return ChunkOutcome::Err(SyscallError::EIO);
+                                        }
+                                        // SAFETY: `new_v` covers the freshly allocated 4 KiB frame.
+                                        // lint-repr-c-copy: allow (zero-fill and write 4 KiB shared anon frame)
+                                        let page_slice = unsafe {
+                                            core::slice::from_raw_parts_mut(
                                                 new_v.as_mut_ptr::<u8>(),
                                                 4096,
-                                            );
-                                            dst_page.copy_from_slice(src_page);
-                                            core::sync::atomic::compiler_fence(
-                                                core::sync::atomic::Ordering::Release,
-                                            );
-                                            if leaf
-                                                .replace(old_frame, new_frame, new_flags)
-                                                .is_err()
-                                            {
-                                                frame_alloc.deallocate_frame(new_frame);
-                                                return (Err(SyscallError::EIO), pml4_modified);
-                                            }
-                                            // Retain the old frame's refcount until AFTER the cross-CPU
-                                            // TLB shootdown completes outside all locks.
-                                            if deferred_release_len < deferred_release.len() {
-                                                deferred_release[deferred_release_len] =
-                                                    Some((old_phys, old_frame));
-                                                deferred_release_len += 1;
-                                            }
-                                            frame_out = new_frame;
-                                            need_tlb_flush = true;
-                                        }
-                                        CowUniqueClaim::Invalid => {
-                                            return (Err(SyscallError::EIO), pml4_modified);
-                                        }
-                                    }
-                                } else if !flags.contains(PageTableFlags::WRITABLE) {
-                                    // Refuse writing through read-only shared mappings; allow private
-                                    // read-only text pages (Linux FOLL_FORCE breakpoint semantics).
-                                    let is_shared_ro =
-                                        mm_guard.mmap_regions.iter().any(|(&start, entry)| {
-                                            let len = mmap_region_len(*entry);
-                                            let end = start.saturating_add(len);
-                                            page_base >= start
-                                                && page_base < end
-                                                && (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
+                                            )
+                                        };
+                                        page_slice.fill(0);
+                                        page_slice[page_off..page_off + chunk]
+                                            .copy_from_slice(&bytes[written..written + chunk]);
+                                        slots[index] = Some(SharedPage {
+                                            phys_addr,
+                                            owner: target_cgroup_id,
                                         });
-                                    if is_shared_ro {
-                                        return (Err(SyscallError::EIO), pml4_modified);
+                                        charge.commit();
+                                        ChunkOutcome::Advanced(chunk)
                                     }
-                                }
-                                frame_out
+                                })
                             }
-                            Err(_) => {
-                                // Materialize a valid demand-paged private anonymous VMA
-                                // (`MMAP_REGION_FLAG_LAZY_ANON`, non-PROT_NONE, non-transient)
-                                // so debuggers can initialize untouched anonymous mappings.
-                                let lazy_vma =
-                                    mm_guard.mmap_regions.iter().find_map(|(&start, &entry)| {
-                                        let len = mmap_region_len(entry);
-                                        let end = start.saturating_add(len);
-                                        let f = entry.flags();
-                                        if page_base >= start
-                                            && page_base < end
-                                            && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
-                                            && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
-                                            && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK)
-                                                == 0
-                                        {
-                                            Some((start, len, f))
-                                        } else {
-                                            None
-                                        }
-                                    });
-                                let Some((vma_start, vma_len, vma_flags)) = lazy_vma else {
-                                    return (Err(SyscallError::EIO), pml4_modified);
-                                };
-                                let Some(new_frame) = frame_alloc.allocate_frame() else {
-                                    return (Err(SyscallError::ENOMEM), pml4_modified);
-                                };
-                                let Some(new_v) =
-                                    mm::try_phys_to_virt(new_frame.start_address(), 4096)
-                                else {
-                                    frame_alloc.deallocate_frame(new_frame);
-                                    return (Err(SyscallError::EIO), pml4_modified);
-                                };
-                                // lint-repr-c-copy: allow (zero-fill fresh 4 KiB anonymous frame)
-                                core::slice::from_raw_parts_mut(new_v.as_mut_ptr::<u8>(), 4096)
-                                    .fill(0);
-                                let mut pte_flags =
-                                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-                                if (vma_flags & super::memory::MMAP_REGION_FLAG_PROT_WRITE) != 0 {
-                                    pte_flags |= PageTableFlags::WRITABLE;
-                                }
-                                if (vma_flags & super::memory::MMAP_REGION_FLAG_PROT_EXEC) == 0 {
-                                    pte_flags |= PageTableFlags::NO_EXECUTE;
-                                }
-                                let mut table_pool: [Option<PhysFrame>; 3] = [None, None, None];
-                                for slot in table_pool.iter_mut() {
-                                    let Some(tf) = frame_alloc.allocate_frame() else {
-                                        for prev in table_pool.iter_mut().flatten() {
-                                            frame_alloc.deallocate_frame(*prev);
-                                        }
-                                        frame_alloc.deallocate_frame(new_frame);
-                                        return (Err(SyscallError::ENOMEM), pml4_modified);
-                                    };
-                                    if let Some(tv) = mm::try_phys_to_virt(tf.start_address(), 4096)
+                        } else {
+                            // (b) Materialize a valid demand-paged private anonymous VMA
+                            // (`MMAP_REGION_FLAG_LAZY_ANON`, non-PROT_NONE, non-transient),
+                            // charging any newly linked page-table frames to the tracee's
+                            // cgroup via `FaultMemoryCharge::try_new_soft_deferred`.
+                            let lazy_vma =
+                                mm_guard.mmap_regions.iter().find_map(|(&start, &entry)| {
+                                    let len = mmap_region_len(entry);
+                                    let end = start.saturating_add(len);
+                                    let f = entry.flags();
+                                    if page_base >= start
+                                        && page_base < end
+                                        && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                                        && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                                        && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
                                     {
-                                        // lint-repr-c-copy: allow (zero-fill fresh 4 KiB page-table frame)
+                                        Some((start, len, f))
+                                    } else {
+                                        None
+                                    }
+                                });
+                            let Some((vma_start, vma_len, vma_flags)) = lazy_vma else {
+                                break 'step ChunkOutcome::Err(SyscallError::EIO);
+                            };
+                            let mut charge =
+                                match FaultMemoryCharge::try_new_soft_deferred(target_cgroup_id) {
+                                    Ok(c) => c,
+                                    Err(FaultChargeError::Contended) => {
+                                        break 'step ChunkOutcome::Retry;
+                                    }
+                                    Err(
+                                        FaultChargeError::LimitExceeded
+                                        | FaultChargeError::Overflow,
+                                    ) => break 'step ChunkOutcome::Err(SyscallError::ENOMEM),
+                                    Err(_) => break 'step ChunkOutcome::Err(SyscallError::EIO),
+                                };
+                            let mut frame_alloc = FrameAllocator::new();
+                            let Some(new_frame) = frame_alloc.allocate_frame() else {
+                                break 'step ChunkOutcome::Err(SyscallError::ENOMEM);
+                            };
+                            let Some(new_v) = mm::try_phys_to_virt(new_frame.start_address(), 4096)
+                            else {
+                                frame_alloc.deallocate_frame(new_frame);
+                                break 'step ChunkOutcome::Err(SyscallError::EIO);
+                            };
+                            // SAFETY: `new_v` covers the freshly allocated 4 KiB frame.
+                            // lint-repr-c-copy: allow (zero-fill and initialize 4 KiB anon frame)
+                            let page_slice = unsafe {
+                                core::slice::from_raw_parts_mut(new_v.as_mut_ptr::<u8>(), 4096)
+                            };
+                            page_slice.fill(0);
+                            page_slice[page_off..page_off + chunk]
+                                .copy_from_slice(&bytes[written..written + chunk]);
+
+                            let mut pte_flags =
+                                PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+                            if (vma_flags & super::memory::MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+                                pte_flags |= PageTableFlags::WRITABLE;
+                            }
+                            if (vma_flags & super::memory::MMAP_REGION_FLAG_PROT_EXEC) == 0 {
+                                pte_flags |= PageTableFlags::NO_EXECUTE;
+                            }
+                            let mut table_pool: [Option<PhysFrame>; 3] = [None, None, None];
+                            let mut pool_err: Option<SyscallError> = None;
+                            for slot in table_pool.iter_mut() {
+                                let Some(tf) = frame_alloc.allocate_frame() else {
+                                    pool_err = Some(SyscallError::ENOMEM);
+                                    break;
+                                };
+                                if let Some(tv) = mm::try_phys_to_virt(tf.start_address(), 4096) {
+                                    // SAFETY: `tv` covers the freshly allocated 4 KiB table frame.
+                                    // lint-repr-c-copy: allow (zero-fill fresh 4 KiB page-table frame)
+                                    unsafe {
                                         core::slice::from_raw_parts_mut(
                                             tv.as_mut_ptr::<u8>(),
                                             4096,
                                         )
                                         .fill(0);
-                                    } else {
-                                        frame_alloc.deallocate_frame(tf);
-                                        for prev in table_pool.iter_mut().flatten() {
-                                            frame_alloc.deallocate_frame(*prev);
-                                        }
-                                        frame_alloc.deallocate_frame(new_frame);
-                                        return (Err(SyscallError::EIO), pml4_modified);
                                     }
                                     *slot = Some(tf);
-                                }
-                                let mut used_tables: [Option<PhysFrame>; 3] = [None, None, None];
-                                let map_res = mgr
-                                    .map_single_user_page_with_prezeroed_tables_no_flush(
-                                        page,
-                                        new_frame,
-                                        pte_flags,
-                                        &mut table_pool,
-                                        &mut used_tables,
-                                    );
-                                for slot in table_pool.iter_mut() {
-                                    if let Some(unused) = slot.take() {
-                                        frame_alloc.deallocate_frame(unused);
-                                    }
-                                }
-                                match map_res {
-                                    Ok((used_count, pml4_mod)) => {
-                                        pml4_modified |= pml4_mod;
-                                        mm_guard.lazy_anon_resident_bytes =
-                                            mm_guard.lazy_anon_resident_bytes.saturating_add(4096);
-                                        if used_count > 0 {
-                                            mm_guard.record_shared_fault_pt_charge(
-                                                &used_tables,
-                                                (used_count as u64).saturating_mul(4096),
-                                            );
-                                        }
-                                        if (vma_flags & super::memory::MMAP_REGION_FLAG_UNFAULTED)
-                                            != 0
-                                        {
-                                            let cleared = vma_flags
-                                                & !super::memory::MMAP_REGION_FLAG_UNFAULTED;
-                                            let _ = mm_guard.mmap_regions.try_insert(
-                                                vma_start,
-                                                super::memory::MmapEntry::from_len_flags(
-                                                    vma_len, cleared,
-                                                ),
-                                            );
-                                        }
-                                        need_tlb_flush = true;
-                                        new_frame
-                                    }
-                                    Err(_) => {
-                                        frame_alloc.deallocate_frame(new_frame);
-                                        return (Err(SyscallError::EIO), pml4_modified);
-                                    }
+                                } else {
+                                    frame_alloc.deallocate_frame(tf);
+                                    pool_err = Some(SyscallError::EIO);
+                                    break;
                                 }
                             }
-                        };
+                            if let Some(err) = pool_err {
+                                for prev in table_pool.iter_mut().flatten() {
+                                    frame_alloc.deallocate_frame(*prev);
+                                }
+                                frame_alloc.deallocate_frame(new_frame);
+                                break 'step ChunkOutcome::Err(err);
+                            }
 
-                        let phys = target_frame.start_address() + page_off as u64;
-                        let Some(direct) = mm::try_phys_to_virt(phys, chunk as u64) else {
-                            return (Err(SyscallError::EIO), pml4_modified);
-                        };
-                        // lint-repr-c-copy: allow (raw byte slice over direct-mapped user page)
-                        let dst = core::slice::from_raw_parts_mut(direct.as_mut_ptr::<u8>(), chunk);
-                        dst.copy_from_slice(&bytes[written..written + chunk]);
-                        written += chunk;
+                            let mut used_tables: [Option<PhysFrame>; 3] = [None, None, None];
+                            let map_res = unsafe {
+                                mm::page_table::with_user_root_manager_sync(
+                                    root_phys,
+                                    user_root_phys,
+                                    |mgr| match mgr
+                                        .map_single_user_page_with_prezeroed_tables_no_flush(
+                                            page,
+                                            new_frame,
+                                            pte_flags,
+                                            &mut table_pool,
+                                            &mut used_tables,
+                                        ) {
+                                        Ok((used_count, pml4_mod)) => (Ok(used_count), pml4_mod),
+                                        Err(_) => (Err(SyscallError::EIO), false),
+                                    },
+                                )
+                            };
+                            for slot in table_pool.iter_mut() {
+                                if let Some(unused) = slot.take() {
+                                    frame_alloc.deallocate_frame(unused);
+                                }
+                            }
+                            match map_res {
+                                Some(Ok(used_count)) => {
+                                    mm_guard.lazy_anon_resident_bytes =
+                                        mm_guard.lazy_anon_resident_bytes.saturating_add(4096);
+                                    let pt_bytes = (used_count as u64).saturating_mul(4096);
+                                    if pt_bytes > 0 {
+                                        let _ = charge.try_add_soft(pt_bytes);
+                                        let committed_pt_bytes = charge.charged_bytes();
+                                        mm_guard.record_shared_fault_pt_charge(
+                                            &used_tables,
+                                            committed_pt_bytes,
+                                        );
+                                    }
+                                    charge.commit();
+                                    if (vma_flags & super::memory::MMAP_REGION_FLAG_UNFAULTED) != 0
+                                    {
+                                        let cleared =
+                                            vma_flags & !super::memory::MMAP_REGION_FLAG_UNFAULTED;
+                                        let _ = mm_guard.mmap_regions.try_insert(
+                                            vma_start,
+                                            super::memory::MmapEntry::from_len_flags(
+                                                vma_len, cleared,
+                                            ),
+                                        );
+                                    }
+                                    need_tlb_flush = true;
+                                    ChunkOutcome::Advanced(chunk)
+                                }
+                                _ => {
+                                    frame_alloc.deallocate_frame(new_frame);
+                                    ChunkOutcome::Err(SyscallError::EIO)
+                                }
+                            }
+                        }
                     }
-                    (Ok(()), pml4_modified)
-                },
-            )
+                }
+            }
         };
-        match write_res {
-            Some(res) => res,
-            None => Err(SyscallError::EIO),
+
+        match step {
+            ChunkOutcome::Advanced(n) => {
+                written += n;
+            }
+            ChunkOutcome::Retry => {
+                if wait_should_abort(caller_pid) {
+                    break Err(SyscallError::EINTR);
+                }
+                crate::reschedule_if_needed();
+            }
+            ChunkOutcome::Err(e) => break Err(e),
         }
     };
 
@@ -903,6 +1079,40 @@ fn park_tracee_in_ptrace_stop(
     // All `Arc<Process>` handles are dropped before parking.
     notify_tracer_of_ptrace_event(tracer_pid, pid);
     crate::process::wait_for_ptrace_resume(pid, generation)
+}
+
+/// Acknowledge a pending per-thread `PTRACE_ATTACH` or `PTRACE_INTERRUPT` stop
+/// from an interruptible syscall wait loop (`rt_sigsuspend`, `rt_sigtimedwait`,
+/// `nanosleep`, `clock_nanosleep`, `poll`, `epoll_wait`, `wait4`, etc.).
+///
+/// Returns `true` when a ptrace stop was taken; callers then re-check
+/// `wait_should_abort` / `has_deliverable_signal` and resume waiting if the
+/// tracer continued without injecting a deliverable signal or kill.
+pub(crate) fn maybe_handle_ptrace_stop_in_wait(pid: ProcessId) -> bool {
+    if crate::process::active_ptrace_count() == 0 {
+        return false;
+    }
+    let (req_sig, req_ev) = {
+        let Some(proc_arc) = get_process(pid) else {
+            return false;
+        };
+        let mut proc = proc_arc.lock();
+        if proc.tracer_pid.is_none() || proc.ptrace_request_stop_sig == 0 {
+            return false;
+        }
+        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let sig = core::mem::take(&mut proc.ptrace_request_stop_sig);
+        let ev = core::mem::take(&mut proc.ptrace_stop_event_code);
+        (sig, ev)
+    };
+    let _ = park_tracee_in_ptrace_stop(pid, req_sig, req_ev, None);
+    true
 }
 
 /// Syscall-entry ptrace hook: records `orig_rax`, delivers any pending
@@ -1132,29 +1342,17 @@ fn park_ring3_interrupt_stop(
                 }
                 proc.ptrace_single_step = false;
                 *rflags &= !RFLAGS_TF;
-                let euid = proc
-                    .shared_credentials()
-                    .try_read()
-                    .map(|c| c.euid)
-                    .unwrap_or(0);
                 (
                     Signal::SIGTRAP.as_u8(),
                     0u8,
-                    Some(make_ptrace_trap_siginfo(TRAP_TRACE, pid, euid)),
+                    Some(make_ptrace_trap_siginfo(TRAP_TRACE, *rip)),
                 )
             }
-            Ring3TrapKind::Breakpoint => {
-                let euid = proc
-                    .shared_credentials()
-                    .try_read()
-                    .map(|c| c.euid)
-                    .unwrap_or(0);
-                (
-                    Signal::SIGTRAP.as_u8(),
-                    0u8,
-                    Some(make_ptrace_trap_siginfo(TRAP_BRKPT, pid, euid)),
-                )
-            }
+            Ring3TrapKind::Breakpoint => (
+                Signal::SIGTRAP.as_u8(),
+                0u8,
+                Some(make_ptrace_trap_siginfo(TRAP_BRKPT, *rip)),
+            ),
             Ring3TrapKind::TimerIrq => {
                 let req = core::mem::take(&mut proc.ptrace_request_stop_sig);
                 if req != 0 {
@@ -1325,6 +1523,15 @@ fn finish_ring3_injected_signal(
             // uncatchable like SIGKILL/SIGSTOP), keep it pending with its
             // preserved `siginfo` until unblocked rather than executing now.
             if (proc.blocked & !crate::signal::uncatchable_mask()) & deliver_sig.bit() != 0 {
+                // Requeue any blocked debugger substitution into the tracee's
+                // pending state so `rt_sigpending`/`rt_sigtimedwait` observe it
+                // and subsequent stops do not clobber it.
+                let si = proc
+                    .ptrace_injected_siginfo
+                    .take()
+                    .unwrap_or_else(|| crate::signal::SigInfo::default_for(deliver_sig));
+                proc.ptrace_injected_sig = None;
+                proc.requeue_ptrace_blocked_signal(deliver_sig, si);
                 PostAction::None
             } else {
                 let actions = *proc.sigactions.lock();
@@ -2164,7 +2371,6 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 let t_pid = t.pid;
                 let t_gen = t.generation;
                 set_tracee_single_step(&mut t, is_singlestep)?;
-                let stopped_sig = t.ptrace_stop_sig;
                 t.ptrace_stop_pending = false;
                 t.ptrace_stop_sig = 0;
                 t.ptrace_stop_event_code = 0;
@@ -2172,11 +2378,24 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 // Record any tracer-injected signal strictly on THIS thread
                 // (never process-directed `send_signal_kernel` which could pick
                 // a sibling thread). Preserve original or `PTRACE_SETSIGINFO`-edited
-                // `siginfo_t` when continuing the same signal; synthesize `SI_USER`
-                // when substituting a different signal. SIGKILL terminates immediately.
+                // `siginfo_t` when `deliver_sig` matches the edited `si_signo`;
+                // synthesize `SI_USER` otherwise. If the requested signal is
+                // currently blocked by the tracee, requeue it directly into
+                // `pending_signals`/`rt_sigqueue` (Linux `ptrace_signal` requeue)
+                // so `rt_sigpending`/`rt_sigtimedwait` observe it and later
+                // `PTRACE_CONT(0)` stops never drop it.
                 let mut fatal = crate::process::FatalExitPost::None;
-                t.ptrace_injected_sig = None;
-                t.ptrace_injected_siginfo = None;
+                if let Some(prev_sig) = t.ptrace_injected_sig.take() {
+                    let prev_si = t
+                        .ptrace_injected_siginfo
+                        .take()
+                        .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
+                    if (t.blocked & !crate::signal::uncatchable_mask()) & prev_sig.bit() != 0 {
+                        t.requeue_ptrace_blocked_signal(prev_sig, prev_si);
+                    }
+                } else {
+                    t.ptrace_injected_siginfo = None;
+                }
                 if let Some(sig) = deliver_sig {
                     if sig == Signal::SIGKILL {
                         // SIGKILL is process-wide (group-fatal).
@@ -2187,7 +2406,13 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                             crate::get_ticks(),
                         );
                     } else {
-                        let injected_si = if sig.as_u8() == stopped_sig {
+                        let edited_signo = i32::from_le_bytes([
+                            t.ptrace_siginfo[0],
+                            t.ptrace_siginfo[1],
+                            t.ptrace_siginfo[2],
+                            t.ptrace_siginfo[3],
+                        ]);
+                        let injected_si = if sig.as_i32() == edited_signo {
                             ptrace_bytes_to_siginfo(sig, &t.ptrace_siginfo)
                         } else {
                             crate::signal::SigInfo {
@@ -2197,13 +2422,18 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                                 pid: caller_pid as i32,
                                 uid: caller_euid_raw,
                                 value: 0,
+                                addr: 0,
                             }
                         };
-                        // Track the tracer-approved instance separately from
-                        // `pending_signals`/`RtSigQueue` so extra queued RT
-                        // instances are never double-consumed on delivery.
-                        t.ptrace_injected_sig = Some(sig);
-                        t.ptrace_injected_siginfo = Some(injected_si);
+                        if (t.blocked & !crate::signal::uncatchable_mask()) & sig.bit() != 0 {
+                            t.requeue_ptrace_blocked_signal(sig, injected_si);
+                        } else {
+                            // Track the tracer-approved unblocked instance separately
+                            // from `pending_signals`/`RtSigQueue` so extra queued RT
+                            // instances are never double-consumed on delivery.
+                            t.ptrace_injected_sig = Some(sig);
+                            t.ptrace_injected_siginfo = Some(injected_si);
+                        }
                     }
                 }
                 if is_detach {
@@ -2569,14 +2799,23 @@ mod wave4_ptrace_tests {
             pid: 77,
             uid: 1001,
             value: 0xdead_beef_cafe_babe,
+            addr: 0,
         };
         let raw = siginfo_to_ptrace_bytes(Signal::SIGUSR1, &queued);
         let roundtrip = ptrace_bytes_to_siginfo(Signal::SIGUSR1, &raw);
         assert_eq!(roundtrip, queued);
-        let brk = make_ptrace_trap_siginfo(TRAP_BRKPT, 99, 1000);
+        let brk = make_ptrace_trap_siginfo(TRAP_BRKPT, 0x0040_1234);
         assert_eq!(
             i32::from_le_bytes([brk[8], brk[9], brk[10], brk[11]]),
             TRAP_BRKPT
+        );
+        assert_eq!(
+            u64::from_le_bytes(brk[16..24].try_into().unwrap()),
+            0x0040_1234
+        );
+        assert_eq!(
+            ptrace_bytes_to_siginfo(Signal::SIGTRAP, &brk).addr,
+            0x0040_1234
         );
     }
 }

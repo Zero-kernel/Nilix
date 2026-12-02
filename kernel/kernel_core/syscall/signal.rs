@@ -814,9 +814,8 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
     let temp_mask = u64::from_ne_bytes(b);
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-
     let (old_mask, retarget) = {
+        let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
         let mut p = proc_arc.lock();
         let old = p.blocked;
         p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, temp_mask);
@@ -834,6 +833,9 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
         if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
             break;
         }
+        if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            continue;
+        }
         crate::reschedule_if_needed();
         debug_assert!(
             x86_64::instructions::interrupts::are_enabled(),
@@ -844,7 +846,7 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
         }
     }
 
-    let retarget_after = {
+    let retarget_after = if let Some(proc_arc) = get_process(pid) {
         let mut p = proc_arc.lock();
         if crate::signal::has_deliverable_signal_locked(&p) {
             p.poll_restore_blocked = Some(old_mask);
@@ -856,6 +858,8 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
             p.recalc_shared_signals(false)
                 .then(|| Arc::clone(&p.thread_group))
         }
+    } else {
+        None
     };
     if let Some(group) = retarget_after {
         crate::process::retarget_shared_signals(pid, &group);
@@ -920,18 +924,28 @@ pub(super) fn sys_rt_sigtimedwait(
     };
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let start = crate::time::get_ticks();
 
     loop {
         let outcome = {
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
             let mut proc = proc_arc.lock();
-            if let Some((sig, info)) = proc.take_pending_for_sigwait(these) {
+            if let Some(sig) = proc.ptrace_injected_sig.filter(|s| (these & s.bit()) != 0) {
+                proc.ptrace_injected_sig = None;
+                let info = proc
+                    .ptrace_injected_siginfo
+                    .take()
+                    .unwrap_or_else(|| crate::signal::SigInfo::default_for(sig));
+                Ok(Some((sig, info)))
+            } else if let Some((sig, info)) = proc.take_pending_for_sigwait(these) {
                 Ok(Some((sig, info)))
             } else {
                 let actions = proc.sigactions.lock();
+                let ptrace_bit = proc.ptrace_injected_sig.map_or(0, |s| s.bit());
                 let other_deliverable = crate::signal::select_for_delivery(
-                    proc.wait_pending_bits() & !these & !crate::signal::uncatchable_mask(),
+                    (proc.wait_pending_bits() | ptrace_bit)
+                        & !these
+                        & !crate::signal::uncatchable_mask(),
                     proc.blocked,
                     proc.in_signal_handler,
                     &actions,
@@ -961,6 +975,9 @@ pub(super) fn sys_rt_sigtimedwait(
 
         if wait_should_abort(pid) {
             return Err(SyscallError::EINTR);
+        }
+        if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            continue;
         }
 
         match timeout_ms {
@@ -2661,11 +2678,343 @@ pub fn try_deliver_signal_on_irq_return(
     )
 }
 
-/// Attempt to deliver a forced synchronous Ring-3 `SIGTRAP` (`TRAP_BRKPT`) to
-/// a user handler when an untraced process executes `int3`. Returns `None` if
-/// no unblocked `SIGTRAP` handler is installed (caller terminates with SIGTRAP).
+/// Outcome of synchronous Ring-3 exception (`#DB` / `#BP`) signal delivery
+/// executed in task context with IRQs enabled (blocking locks + lazy stack
+/// growth permitted, so transient contention never spuriously kills a handler
+/// or allows the next user instruction to run).
+pub enum ExceptionSignalOutcome {
+    /// Signal frame built on user stack (growing the stack if needed) and PCB
+    /// state committed; caller redirects the exception return frame to the handler.
+    Redirected(IrqSignalRedirect),
+    /// Confirmed fatal disposition (unhandled/blocked forced trap, default
+    /// Terminate, or unrecoverable stack/frame failure -> SIGSEGV).
+    Fatal(i32),
+    /// Nothing deliverable (e.g., pending kill, ignored/stopped, or nested handler).
+    NotDeliverable,
+}
+
+/// Blocking, stack-growing signal-delivery helper for synchronous Ring-3
+/// exception handlers (`#DB` and `#BP`) running in task context with IRQs
+/// enabled. Retries cleanly if a sibling concurrently mutates `sigactions` or
+/// `sigaltstack` between frame preparation and commit.
 #[allow(clippy::too_many_arguments)]
-pub fn try_deliver_forced_sigtrap_on_irq_return(
+fn deliver_exception_signal_on_return_inner(
+    pid: u64,
+    mut interrupted_rip: u64,
+    interrupted_rsp: u64,
+    interrupted_rflags: u64,
+    interrupted_rax: u64,
+    interrupted_rbx: u64,
+    interrupted_rcx: u64,
+    interrupted_rdx: u64,
+    interrupted_rsi: u64,
+    interrupted_rdi: u64,
+    interrupted_rbp: u64,
+    interrupted_r8: u64,
+    interrupted_r9: u64,
+    interrupted_r10: u64,
+    interrupted_r11: u64,
+    interrupted_r12: u64,
+    interrupted_r13: u64,
+    interrupted_r14: u64,
+    interrupted_r15: u64,
+    fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
+    forced_trap: Option<(crate::signal::Signal, crate::signal::SigInfo)>,
+) -> ExceptionSignalOutcome {
+    let Some(proc_arc) = get_process(pid as ProcessId) else {
+        return ExceptionSignalOutcome::NotDeliverable;
+    };
+
+    loop {
+        let (
+            sig,
+            siginfo,
+            altstack,
+            sa,
+            old_blocked,
+            generation,
+            target_rsp,
+            skip_red_zone,
+            stack,
+            rseq_info,
+            from_ptrace_inject,
+        ) = {
+            let mut proc_guard = proc_arc.lock();
+            if proc_guard
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+                || proc_guard.pid as u64 != pid
+                || matches!(
+                    proc_guard.state,
+                    ProcessState::Zombie | ProcessState::Terminated
+                )
+                || proc_guard.exec_in_progress
+            {
+                return ExceptionSignalOutcome::NotDeliverable;
+            }
+            let actions = *proc_guard.sigactions.lock();
+            let (sig, siginfo, from_ptrace_inject) = if let Some((trap_sig, trap_si)) = forced_trap
+            {
+                let idx = (trap_sig.as_u8() - 1) as usize;
+                let is_blocked =
+                    (proc_guard.blocked & !crate::signal::uncatchable_mask()) & trap_sig.bit() != 0;
+                if is_blocked || !actions[idx].is_handler() || proc_guard.in_signal_handler {
+                    return ExceptionSignalOutcome::Fatal(crate::signal::signal_exit_code(
+                        trap_sig,
+                    ));
+                }
+                (trap_sig, trap_si, false)
+            } else {
+                let Some(approved) = proc_guard.ptrace_injected_sig else {
+                    return ExceptionSignalOutcome::NotDeliverable;
+                };
+                let si = proc_guard
+                    .ptrace_injected_siginfo
+                    .unwrap_or_else(|| crate::signal::SigInfo::default_for(approved));
+                if (proc_guard.blocked & !crate::signal::uncatchable_mask()) & approved.bit() != 0 {
+                    proc_guard.ptrace_injected_sig = None;
+                    proc_guard.ptrace_injected_siginfo = None;
+                    proc_guard.requeue_ptrace_blocked_signal(approved, si);
+                    return ExceptionSignalOutcome::NotDeliverable;
+                }
+                match crate::signal::resolve_disposition(&actions, approved) {
+                    crate::signal::Disposition::Handler { .. } if !proc_guard.in_signal_handler => {
+                        (approved, si, true)
+                    }
+                    crate::signal::Disposition::Handler { .. } => {
+                        return ExceptionSignalOutcome::NotDeliverable;
+                    }
+                    crate::signal::Disposition::Default(crate::signal::SignalAction::Terminate) => {
+                        proc_guard.ptrace_injected_sig = None;
+                        proc_guard.ptrace_injected_siginfo = None;
+                        proc_guard.group_fatal = true;
+                        return ExceptionSignalOutcome::Fatal(crate::signal::signal_exit_code(
+                            approved,
+                        ));
+                    }
+                    crate::signal::Disposition::Ignored
+                    | crate::signal::Disposition::Default(
+                        crate::signal::SignalAction::Ignore
+                        | crate::signal::SignalAction::Continue
+                        | crate::signal::SignalAction::Stop,
+                    ) => {
+                        proc_guard.ptrace_injected_sig = None;
+                        proc_guard.ptrace_injected_siginfo = None;
+                        return ExceptionSignalOutcome::NotDeliverable;
+                    }
+                }
+            };
+            let index = (sig.as_u8() - 1) as usize;
+            let sa = actions[index];
+            let altstack = proc_guard.sigaltstack;
+            let (target_rsp, skip_red_zone, stack) =
+                if let Some(alt) = choose_altstack_target(interrupted_rsp, sa.flags, altstack) {
+                    alt
+                } else {
+                    let s = match main_sigframe_stack(interrupted_rsp) {
+                        Some(main) => main,
+                        None => {
+                            let mm = proc_guard.mm.lock();
+                            locate_sigframe_vma(interrupted_rsp, &mm.mmap_regions)
+                        }
+                    };
+                    (interrupted_rsp, true, s)
+                };
+            let rseq_info =
+                (proc_guard.rseq_addr != 0).then_some((proc_guard.rseq_addr, proc_guard.rseq_sig));
+            (
+                sig,
+                siginfo,
+                altstack,
+                sa,
+                proc_guard.blocked,
+                proc_guard.generation,
+                target_rsp,
+                skip_red_zone,
+                stack,
+                rseq_info,
+                from_ptrace_inject,
+            )
+        };
+
+        if let Some((rseq_addr, rseq_sig)) = rseq_info {
+            #[cfg(not(any(test, feature = "host_harness")))]
+            let cur_cpu = cpu_local::current_cpu_id() as u32;
+            #[cfg(any(test, feature = "host_harness"))]
+            let cur_cpu = 0u32;
+            match super::modern::rseq_fixup_user_ip(
+                rseq_addr,
+                rseq_sig,
+                cur_cpu,
+                &mut interrupted_rip,
+            ) {
+                Ok(_) => {
+                    proc_arc.lock().rseq_last_cpu = cur_cpu;
+                }
+                Err(()) => {
+                    return ExceptionSignalOutcome::Fatal(128 + 11);
+                }
+            }
+        }
+
+        let Some(new_rflags) = sanitize_irq_handler_rflags(interrupted_rflags) else {
+            return ExceptionSignalOutcome::Fatal(139);
+        };
+
+        let interrupted_ctx = crate::signal_frame::SavedUserContext {
+            rax: interrupted_rax,
+            rbx: interrupted_rbx,
+            rcx: interrupted_rcx,
+            rdx: interrupted_rdx,
+            rsi: interrupted_rsi,
+            rdi: interrupted_rdi,
+            rbp: interrupted_rbp,
+            rsp: interrupted_rsp,
+            r8: interrupted_r8,
+            r9: interrupted_r9,
+            r10: interrupted_r10,
+            r11: interrupted_r11,
+            r12: interrupted_r12,
+            r13: interrupted_r13,
+            r14: interrupted_r14,
+            r15: interrupted_r15,
+            rip: interrupted_rip,
+            rflags: interrupted_rflags,
+        };
+
+        let Ok(layout) = crate::signal_frame::compute_sigframe_layout_with_redzone(
+            target_rsp,
+            stack.layout_floor(target_rsp),
+            skip_red_zone,
+        ) else {
+            return ExceptionSignalOutcome::Fatal(139);
+        };
+
+        let mut frame_bytes = [0u8; crate::signal_frame::SIGFRAME_SIZE];
+        if crate::signal_frame::assemble_sigframe_full(
+            &layout,
+            &interrupted_ctx,
+            fpu_state,
+            &siginfo,
+            altstack.as_stack_t_fields(interrupted_rsp),
+            old_blocked,
+            sa.handler,
+            sa.restorer,
+            &mut frame_bytes,
+        )
+        .is_err()
+        {
+            return ExceptionSignalOutcome::Fatal(139);
+        }
+
+        let frame_base = layout.frame_base;
+        if stack.needs_main_stack_backing(frame_base, crate::elf_loader::user_stack_mapped_floor())
+        {
+            if ensure_stack_backed(pid as ProcessId, frame_base as usize).is_err() {
+                return ExceptionSignalOutcome::Fatal(139);
+            }
+        }
+
+        if copy_to_user(frame_base as *mut u8, &frame_bytes).is_err() {
+            return ExceptionSignalOutcome::Fatal(139);
+        }
+
+        let commit_res = {
+            let mut proc = proc_arc.lock();
+            if proc.pid as u64 != pid
+                || proc.generation != generation
+                || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || proc
+                    .pending_kill
+                    .load(core::sync::atomic::Ordering::Acquire)
+            {
+                return ExceptionSignalOutcome::NotDeliverable;
+            }
+            let index = (sig.as_u8() - 1) as usize;
+            let stack_still_matches = if let Some((_, _, alt_s)) =
+                choose_altstack_target(interrupted_rsp, sa.flags, proc.sigaltstack)
+            {
+                proc.sigaltstack == altstack && alt_s == stack
+            } else {
+                let cur_s = match main_sigframe_stack(interrupted_rsp) {
+                    Some(main) => main,
+                    None => {
+                        let mm = proc.mm.lock();
+                        locate_sigframe_vma(interrupted_rsp, &mm.mmap_regions)
+                    }
+                };
+                proc.sigaltstack == altstack && cur_s == stack
+            };
+            let sigactions = Arc::clone(&proc.sigactions);
+            let mut actions = sigactions.lock();
+            let pending_valid = if forced_trap.is_some() {
+                true
+            } else if from_ptrace_inject {
+                proc.ptrace_injected_sig == Some(sig)
+            } else {
+                false
+            };
+            let still_valid = !proc.in_signal_handler
+                && !proc.exec_in_progress
+                && pending_valid
+                && proc.blocked == old_blocked
+                && actions[index] == sa
+                && stack_still_matches;
+            if !still_valid {
+                drop(actions);
+                drop(proc);
+                drop(sigactions);
+                None
+            } else {
+                if from_ptrace_inject {
+                    proc.ptrace_injected_sig = None;
+                    proc.ptrace_injected_siginfo = None;
+                }
+                proc.saved_blocked = old_blocked;
+                let mut newmask = old_blocked | sa.mask;
+                if sa.flags & crate::signal::SA_NODEFER == 0 {
+                    newmask |= sig.bit();
+                }
+                proc.blocked = newmask & !crate::signal::uncatchable_mask();
+                proc.in_signal_handler = true;
+                crate::process::bump_syscall_slow_event_seq();
+                if sa.flags & crate::signal::SA_RESETHAND != 0 {
+                    actions[index] = crate::signal::SigAction::default_action();
+                    drop(actions);
+                    sigactions.note_mutation();
+                } else {
+                    drop(actions);
+                }
+                let retarget = proc
+                    .recalc_shared_signals(false)
+                    .then(|| Arc::clone(&proc.thread_group));
+                drop(proc);
+                drop(sigactions);
+                Some(retarget)
+            }
+        };
+
+        if let Some(retarget) = commit_res {
+            if let Some(group) = retarget {
+                crate::process::retarget_shared_signals(pid as ProcessId, &group);
+            }
+            return ExceptionSignalOutcome::Redirected(IrqSignalRedirect {
+                handler_rip: sa.handler,
+                handler_rsp: frame_base,
+                new_rflags,
+                rdi: sig.as_u8() as u64,
+                rsi: layout.siginfo_va,
+                rdx: layout.uc_va,
+            });
+        }
+        // Sibling concurrently mutated sigactions/sigaltstack before commit; retry.
+    }
+}
+
+/// Deliver a tracer-approved caught signal on return from a synchronous Ring-3
+/// `#DB` or `#BP` exception (blocking locks + lazy stack growth permitted).
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_ptrace_handler_on_exception_return(
     pid: u64,
     interrupted_rip: u64,
     interrupted_rsp: u64,
@@ -2686,16 +3035,61 @@ pub fn try_deliver_forced_sigtrap_on_irq_return(
     interrupted_r14: u64,
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
-) -> Option<IrqSignalRedirect> {
-    let siginfo = crate::signal::SigInfo {
-        signo: crate::signal::Signal::SIGTRAP.as_i32(),
-        errno: 0,
-        code: 1, // TRAP_BRKPT
-        pid: pid as i32,
-        uid: 0,
-        value: interrupted_rip,
-    };
-    try_deliver_signal_on_irq_return_inner(
+) -> ExceptionSignalOutcome {
+    deliver_exception_signal_on_return_inner(
+        pid,
+        interrupted_rip,
+        interrupted_rsp,
+        interrupted_rflags,
+        interrupted_rax,
+        interrupted_rbx,
+        interrupted_rcx,
+        interrupted_rdx,
+        interrupted_rsi,
+        interrupted_rdi,
+        interrupted_rbp,
+        interrupted_r8,
+        interrupted_r9,
+        interrupted_r10,
+        interrupted_r11,
+        interrupted_r12,
+        interrupted_r13,
+        interrupted_r14,
+        interrupted_r15,
+        fpu_state,
+        None,
+    )
+}
+
+/// Deliver a forced synchronous Ring-3 `SIGTRAP` (`TRAP_BRKPT`) with `si_addr =
+/// interrupted_rip` when an untraced process executes `int3` (blocking locks +
+/// lazy stack growth permitted; returns `Fatal(133)` only when no unblocked
+/// handler is installed, or `Fatal(139)` on unrecoverable stack/frame failure).
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_forced_sigtrap_on_exception_return(
+    pid: u64,
+    interrupted_rip: u64,
+    interrupted_rsp: u64,
+    interrupted_rflags: u64,
+    interrupted_rax: u64,
+    interrupted_rbx: u64,
+    interrupted_rcx: u64,
+    interrupted_rdx: u64,
+    interrupted_rsi: u64,
+    interrupted_rdi: u64,
+    interrupted_rbp: u64,
+    interrupted_r8: u64,
+    interrupted_r9: u64,
+    interrupted_r10: u64,
+    interrupted_r11: u64,
+    interrupted_r12: u64,
+    interrupted_r13: u64,
+    interrupted_r14: u64,
+    interrupted_r15: u64,
+    fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
+) -> ExceptionSignalOutcome {
+    let siginfo = crate::signal::SigInfo::for_trap(crate::signal::TRAP_BRKPT, interrupted_rip);
+    deliver_exception_signal_on_return_inner(
         pid,
         interrupted_rip,
         interrupted_rsp,
@@ -2745,6 +3139,7 @@ mod n2_6a_signal_tests {
                 pid: 42,
                 uid: 1000,
                 value: i as u64,
+                addr: 0,
             };
             assert!(q.push(info).is_ok(), "slot {i} must fit");
         }
@@ -2776,6 +3171,7 @@ mod n2_6a_signal_tests {
             pid: 1234,
             uid: 5678,
             value: 0xDEAD_BEEF_CAFE_BABE,
+            addr: 0,
         };
         let mut wire = [0xA5u8; 128];
         info.write_wire_bytes(&mut wire);
@@ -2950,6 +3346,7 @@ mod n2_6a_signal_tests {
             pid: 77,
             uid: 1000,
             value: 0x1122_3344_5566_7788,
+            addr: 0,
         };
         let mut buf = [0u8; crate::signal_frame::SIGFRAME_SIZE];
         crate::signal_frame::assemble_sigframe_full(
@@ -3066,6 +3463,7 @@ mod n2_6a_signal_tests {
                             pid: 11,
                             uid: 0,
                             value: val,
+                            addr: 0,
                         }),
                         true,
                     )

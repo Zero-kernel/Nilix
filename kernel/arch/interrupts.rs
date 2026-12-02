@@ -1398,7 +1398,8 @@ fn apply_paranoid_sig_redirect(
 
 /// Immediately deliver a tracer-approved caught signal on return from a Ring-3
 /// `#DB` or `#BP` exception so no subsequent user instruction executes before
-/// the signal handler runs.
+/// the signal handler runs. Runs in task context with IRQs temporarily enabled
+/// so lock contention and lazy user-stack growth are handled without deferral.
 fn deliver_approved_handler_on_exception_return(
     stack_frame: &mut InterruptStackFrameValue,
     gprs: &mut ParanoidGprFrame,
@@ -1410,7 +1411,8 @@ fn deliver_approved_handler_on_exception_return(
             irq_restore_fpu();
             state
         };
-        if let Some(redir) = kernel_core::syscall::try_deliver_signal_on_irq_return(
+        x86_64::instructions::interrupts::enable();
+        let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
             pid as u64,
             stack_frame.instruction_pointer.as_u64(),
             stack_frame.stack_pointer.as_u64(),
@@ -1431,8 +1433,16 @@ fn deliver_approved_handler_on_exception_return(
             gprs.r14,
             gprs.r15,
             &fpu_state,
-        ) {
-            apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+        );
+        x86_64::instructions::interrupts::disable();
+        match outcome {
+            kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+            }
+            kernel_core::syscall::ExceptionSignalOutcome::Fatal(code) => {
+                kernel_core::process::terminate_group_self_and_halt(pid, code);
+            }
+            kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {}
         }
     }
 }
@@ -1512,18 +1522,19 @@ extern "C" fn breakpoint_handler(
                 }
             }
         }
-        // Untraced Ring-3 `int3`: deliver SIGTRAP (`TRAP_BRKPT`) to a user
-        // handler if installed and unblocked, else terminate with SIGTRAP (128+5=133).
+        // Untraced Ring-3 `int3`: deliver SIGTRAP (`TRAP_BRKPT`) with `si_addr`
+        // to an unblocked user handler (blocking locks + stack growth allowed),
+        // terminating only on a confirmed fatal disposition or frame failure.
         if !handled_by_ptrace {
-            let mut delivered_handler = false;
-            if let Some(pid) = kernel_core::process::current_pid() {
+            let outcome = if let Some(pid) = kernel_core::process::current_pid() {
                 let fpu_state = unsafe {
                     irq_save_fpu();
                     let state = capture_irq_sigframe_fpu(pid);
                     irq_restore_fpu();
                     state
                 };
-                if let Some(redir) = kernel_core::syscall::try_deliver_forced_sigtrap_on_irq_return(
+                x86_64::instructions::interrupts::enable();
+                let res = kernel_core::syscall::deliver_forced_sigtrap_on_exception_return(
                     pid as u64,
                     stack_frame.instruction_pointer.as_u64(),
                     stack_frame.stack_pointer.as_u64(),
@@ -1544,13 +1555,22 @@ extern "C" fn breakpoint_handler(
                     gprs.r14,
                     gprs.r15,
                     &fpu_state,
-                ) {
+                );
+                x86_64::instructions::interrupts::disable();
+                res
+            } else {
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(133)
+            };
+            match outcome {
+                kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
-                    delivered_handler = true;
                 }
-            }
-            if !delivered_handler && handle_user_exception(stack_frame, 133) {
-                return;
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(code) => {
+                    if handle_user_exception(stack_frame, code) {
+                        return;
+                    }
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {}
             }
         }
     }

@@ -1100,9 +1100,11 @@ impl Vfs {
         let mut mount_flags = flags & MS_PERSISTENT_MASK;
         let fs: Arc<dyn FileSystem> = match fs_name {
             "tmpfs" | "ramfs" => {
-                let mut root_mode: u32 = 0o755;
-                let mut root_uid: u32 = 0;
-                let mut root_gid: u32 = 0;
+                // Linux `shmem_fill_super` defaults tmpfs root to mode 01777 and
+                // the mounter's filesystem UID/GID unless explicitly overridden.
+                let mut root_mode: u32 = if fs_name == "tmpfs" { 0o1777 } else { 0o755 };
+                let mut root_uid: u32 = if fs_name == "tmpfs" { context.uid } else { 0 };
+                let mut root_gid: u32 = if fs_name == "tmpfs" { context.gid } else { 0 };
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         if let Some(val) = tok.strip_prefix("mode=") {
@@ -6545,6 +6547,32 @@ mod tests {
             ),
             Err(SyscallError::EOPNOTSUPP)
         );
+
+        // 1b. Optionless tmpfs defaults to mode 01777 and mounter's UID/GID.
+        let mut nonroot_ctx = context_at(&vfs, "/", "/", 0);
+        nonroot_ctx.uid = 1000;
+        nonroot_ctx.gid = 2000;
+        vfs.mount_syscall_with_context(
+            None,
+            "/m2",
+            Some("tmpfs"),
+            0,
+            None,
+            true,
+            Some(nonroot_ctx),
+        )
+        .expect("mount optionless tmpfs");
+        let m2_default_stat = vfs
+            .lookup_using("/m2", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap()
+            .inode
+            .stat()
+            .unwrap();
+        assert_eq!(m2_default_stat.mode.perm, 0o1777);
+        assert_eq!(m2_default_stat.uid, 1000);
+        assert_eq!(m2_default_stat.gid, 2000);
+        vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx())
+            .expect("umount optionless tmpfs");
 
         // 2. tmpfs options (mode=0700, uid=1000, gid=1000) apply before publish.
         vfs.mount_syscall_with_context(

@@ -6712,6 +6712,9 @@ impl Process {
     /// tracer while keeping `self.stopped` intact until `SIGCONT`.
     #[inline]
     pub fn is_sched_stopped(&self) -> bool {
+        if self.pending_kill.load(Ordering::Acquire) {
+            return false;
+        }
         if self.ptrace_stopped {
             return true;
         }
@@ -7143,6 +7146,28 @@ impl Process {
         info: crate::signal::SigInfo,
     ) {
         if signal.is_realtime() || !self.rt_sigqueue.has_signal(signal) {
+            let _ = self.rt_sigqueue.push(info);
+        }
+        self.pending_signals.set(signal);
+    }
+
+    /// Wave 4: Requeue a blocked debugger signal substitution into the tracee's
+    /// thread-private pending set + `rt_sigqueue` (Linux `ptrace_signal` requeue),
+    /// exposing it to `rt_sigpending` / `rt_sigtimedwait` and preserving it across
+    /// subsequent stops while keeping distinct real-time instances separate.
+    pub(crate) fn requeue_ptrace_blocked_signal(
+        &mut self,
+        signal: crate::signal::Signal,
+        info: crate::signal::SigInfo,
+    ) {
+        if signal.is_realtime() {
+            if self.pending_signals.is_pending(signal) && !self.rt_sigqueue.has_signal(signal) {
+                let _ = self
+                    .rt_sigqueue
+                    .push(crate::signal::SigInfo::default_for(signal));
+            }
+            let _ = self.rt_sigqueue.push(info);
+        } else if !self.rt_sigqueue.has_signal(signal) {
             let _ = self.rt_sigqueue.push(info);
         }
         self.pending_signals.set(signal);
@@ -12269,7 +12294,7 @@ pub(crate) fn request_process_exit_locked(
     }
 
     let was_pending = proc.pending_kill.load(Ordering::Acquire);
-    let was_stopped = proc.stopped;
+    let was_stopped = proc.stopped || proc.ptrace_stopped;
 
     // Running and the Ready+on_cpu switch transient already own a CPU. Every
     // other *published* live state must become Ready in place; scheduler queues
@@ -12301,6 +12326,8 @@ pub(crate) fn request_process_exit_locked(
         proc.enter_ready_at(now_tick);
     }
     clear_stopped_locked(proc);
+    proc.ptrace_stopped = false;
+    proc.ptrace_stop_pending = false;
 
     if !was_pending || needs_ready || was_stopped {
         if let Some(queue) = crate::steal_hint::hint().queue_cpu(proc.pid) {
@@ -18156,10 +18183,18 @@ pub(crate) fn notify_parent_of_job_control_event(child_pid: ProcessId, _stopped:
         let Some(child_arc) = table.get(child_pid).and_then(Option::as_ref) else {
             return;
         };
-        let (tgid, ppid) = {
+        let (tgid, mut ppid) = {
             let child = child_arc.lock();
             (child.tgid, child.ppid)
         };
+        // Nonleader CLONE_THREAD tasks keep `ppid == 0`; resolve the thread
+        // group's natural parent via the group leader so group stops initiated
+        // by any traced member still send SIGCHLD and wake wait4(WUNTRACED).
+        if ppid == 0 && tgid != child_pid {
+            if let Some(leader_arc) = table.get(tgid).and_then(Option::as_ref) {
+                ppid = leader_arc.lock().ppid;
+            }
+        }
         if ppid == 0 {
             return;
         }

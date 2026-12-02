@@ -62,6 +62,9 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                 interrupted = true;
                 break;
             }
+            if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                continue;
+            }
         }
         // Allow other processes to run
         crate::reschedule_if_needed();
@@ -306,6 +309,9 @@ pub(super) fn sys_clock_nanosleep(
             if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
                 interrupted = true;
                 break;
+            }
+            if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                continue;
             }
         }
         crate::reschedule_if_needed();

@@ -382,9 +382,14 @@ pub fn assemble_sigframe_full(
     put_u32(&mut buf, SI_SIGNO, siginfo.signo as u32);
     put_u32(&mut buf, SI_ERRNO, siginfo.errno as u32);
     put_u32(&mut buf, SI_CODE, siginfo.code as u32);
-    put_u32(&mut buf, SI_PID, siginfo.pid as u32);
-    put_u32(&mut buf, SI_UID, siginfo.uid);
-    put_u64(&mut buf, SI_VALUE, siginfo.value);
+    if siginfo.is_sigfault_layout() {
+        // `_sifields._sigfault.si_addr` occupies bytes +16..+24.
+        put_u64(&mut buf, SI_PID, siginfo.addr);
+    } else {
+        put_u32(&mut buf, SI_PID, siginfo.pid as u32);
+        put_u32(&mut buf, SI_UID, siginfo.uid);
+        put_u64(&mut buf, SI_VALUE, siginfo.value);
+    }
 
     // fpstate: the 512-byte FXSAVE image.
     let o = OFF_FPSTATE as usize;

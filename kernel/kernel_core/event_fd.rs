@@ -1536,6 +1536,7 @@ mod tests {
             pid: 4242,
             uid: 1000,
             value: 0x1122_3344_5566_7788,
+            addr: 0,
         };
         let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
         encode_signalfd_siginfo(Signal::SIGUSR2, info, &mut wire);

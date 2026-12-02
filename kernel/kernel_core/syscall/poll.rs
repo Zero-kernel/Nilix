@@ -539,6 +539,9 @@ pub(super) fn poll_wait_loop(
         if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
             return Err(SyscallError::EINTR);
         }
+        if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            continue;
+        }
         let remaining_ns: Option<u64> = match timeout_ms {
             Some(0) => return Ok(0),
             Some(t) => {
@@ -588,7 +591,15 @@ pub(super) fn poll_wait_loop(
                     }
                     continue;
                 }
-                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Interrupted => {
+                    if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid)
+                        && !wait_should_abort(pid)
+                        && !crate::signal::has_deliverable_signal(pid)
+                    {
+                        continue;
+                    }
+                    return Err(SyscallError::EINTR);
+                }
                 net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
             }
         } else {

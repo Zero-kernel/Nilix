@@ -3062,6 +3062,27 @@ where
     )
 }
 
+/// True when `proc.ptrace_exit_reports` holds at least one unclaimed exit
+/// report matching this wait request's `target` and event mask (`opts.exited`).
+#[inline]
+fn has_matching_ptrace_exit_report(
+    proc: &crate::process::Process,
+    target: WaitTarget,
+    opts: WaitOptions,
+) -> bool {
+    if !opts.exited {
+        return false;
+    }
+    proc.ptrace_exit_reports.iter().any(|rep| {
+        !rep.claimed
+            && match target {
+                WaitTarget::Any => true,
+                WaitTarget::Pid(want) => rep.view_pid == want,
+                WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+            }
+    })
+}
+
 pub(super) fn wait_reap_core_opts<W>(
     target: WaitTarget,
     opts: WaitOptions,
@@ -3208,6 +3229,22 @@ where
             proc.enter_ready_at(crate::get_ticks());
             proc.waiting_child = None;
             return Err(SyscallError::EINTR);
+        }
+        if crate::process::active_ptrace_count() > 0 {
+            let has_ptrace_req = parent.lock().ptrace_request_stop_sig != 0;
+            if has_ptrace_req {
+                {
+                    let mut proc = parent.lock();
+                    proc.enter_ready_at(crate::get_ticks());
+                    proc.waiting_child = None;
+                }
+                if super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                        return Err(SyscallError::EINTR);
+                    }
+                    continue;
+                }
+            }
         }
         // GAP-5 slice 4 G1: reap exited non-leader threads before the scan. A
         // group is reportable only once its last thread is reaped, and on a
@@ -3453,9 +3490,9 @@ where
             if extra.is_empty() && child_list.as_slice().is_empty() {
                 let mut proc = parent.lock();
                 // Recheck `ptrace_exit_reports` under lock before returning ECHILD:
-                // a tracee may have finished enqueuing its exit report and clearing
-                // `ptrace_exit_tracer` between the pre-scan check and `collect_ptrace_tracees`.
-                if !proc.ptrace_exit_reports.is_empty() {
+                // only retry when an unclaimed exit report matches this request's
+                // target and event filter (`opts.exited`).
+                if has_matching_ptrace_exit_report(&proc, target, opts) {
                     drop(proc);
                     continue;
                 }
@@ -3807,7 +3844,7 @@ where
         }
         if !selected_exists {
             let mut proc = parent.lock();
-            if !proc.ptrace_exit_reports.is_empty() {
+            if has_matching_ptrace_exit_report(&proc, target, opts) {
                 drop(proc);
                 continue;
             }
