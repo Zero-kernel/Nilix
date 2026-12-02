@@ -668,3 +668,129 @@ pub(super) fn sys_move_net_device(device_idx: u32, target_netns_fd: i32) -> Sysc
 
     Ok(0)
 }
+
+/// Copy an optional NUL-terminated user string into a caller-supplied stack buffer.
+/// Returns `Ok(None)` when `ptr` is null; validates readability and returns `EFAULT`
+/// or `ENAMETOOLONG` on invalid/unterminated user strings.
+fn copy_optional_user_cstr<'a>(
+    ptr: *const u8,
+    buf: &'a mut [u8],
+) -> Result<Option<&'a str>, SyscallError> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    validate_user_ptr(ptr, 1)?;
+    let addr = ptr as usize;
+    let max_len = buf.len();
+    let mut len = 0usize;
+    while len < max_len {
+        let mut byte = [0u8; 1];
+        let cur = addr.checked_add(len).ok_or(SyscallError::EFAULT)?;
+        crate::usercopy::copy_from_user_safe(&mut byte, cur as *const u8)
+            .map_err(|_| SyscallError::EFAULT)?;
+        if byte[0] == 0 {
+            let s = core::str::from_utf8(&buf[..len]).map_err(|_| SyscallError::EINVAL)?;
+            return Ok(Some(s));
+        }
+        buf[len] = byte[0];
+        len += 1;
+    }
+    Err(SyscallError::ENAMETOOLONG)
+}
+
+/// Linux `mount(2)` (syscall 165): mount a filesystem, bind-mount, remount, move,
+/// or adjust mount propagation flags within the caller's mount namespace.
+pub(super) fn sys_mount(
+    source_ptr: *const u8,
+    target_ptr: *const u8,
+    fstype_ptr: *const u8,
+    mountflags: u64,
+    data_ptr: *const u8,
+) -> SyscallResult {
+    if target_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let is_root = crate::current_is_host_root();
+    if !is_root && !has_cap_admin {
+        return Err(SyscallError::EPERM);
+    }
+
+    let mut fstype_buf = [0u8; 64];
+    let mut data_buf = [0u8; 256];
+
+    let fstype = if fstype_ptr.is_null() {
+        None
+    } else {
+        copy_optional_user_cstr(fstype_ptr, &mut fstype_buf)?
+    };
+    let data = if data_ptr.is_null() {
+        None
+    } else {
+        // Validate non-null mount data pointer readability even if options are unused.
+        match copy_optional_user_cstr(data_ptr, &mut data_buf) {
+            Ok(opt) => opt,
+            Err(SyscallError::ENAMETOOLONG) => {
+                // Allow long mount option strings up to 4096 bytes (Linux page limit)
+                // by validating the remaining bytes for NUL termination.
+                let base = data_ptr as usize;
+                let mut i = data_buf.len();
+                let mut terminated = false;
+                while i < 4096 {
+                    let mut b = [0u8; 1];
+                    let cur = base.checked_add(i).ok_or(SyscallError::EFAULT)?;
+                    crate::usercopy::copy_from_user_safe(&mut b, cur as *const u8)
+                        .map_err(|_| SyscallError::EFAULT)?;
+                    if b[0] == 0 {
+                        terminated = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !terminated {
+                    return Err(SyscallError::EINVAL);
+                }
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    let cb = get_vfs_extended_callbacks()?;
+    if source_ptr.is_null() {
+        with_user_path_str(target_ptr, |target| {
+            (cb.mount)(None, target, fstype, mountflags, data, has_cap_admin)
+        })?;
+    } else {
+        with_user_path_str(source_ptr, |source| {
+            with_user_path_str(target_ptr, |target| {
+                (cb.mount)(
+                    Some(source),
+                    target,
+                    fstype,
+                    mountflags,
+                    data,
+                    has_cap_admin,
+                )
+            })
+        })?;
+    }
+    Ok(0)
+}
+
+/// Linux `umount2(2)` (syscall 166): unmount a filesystem from the caller's mount namespace.
+pub(super) fn sys_umount2(target_ptr: *const u8, flags: u32) -> SyscallResult {
+    if target_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let is_root = crate::current_is_host_root();
+    if !is_root && !has_cap_admin {
+        return Err(SyscallError::EPERM);
+    }
+    let cb = get_vfs_extended_callbacks()?;
+    with_user_path_str(target_ptr, |target| {
+        (cb.umount2)(target, flags, has_cap_admin)
+    })?;
+    Ok(0)
+}

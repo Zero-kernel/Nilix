@@ -650,6 +650,495 @@ impl Vfs {
         self.umount_using(name, self.trusted_context(ns)?)
     }
 
+    /// Linux `mount(2)` implementation covering virtual filesystem mounts
+    /// (`tmpfs`, `ramfs`, `proc`, `devtmpfs`, `devfs`, `cgroup2`, `cgroup`),
+    /// `MS_REMOUNT`, `MS_BIND` (mount-root bind), `MS_MOVE`, and propagation
+    /// flag validation (`MS_PRIVATE`/`MS_SHARED`/`MS_SLAVE`/`MS_UNBINDABLE`).
+    pub fn mount_syscall(
+        &self,
+        source: Option<&str>,
+        target: &str,
+        fstype: Option<&str>,
+        raw_flags: u64,
+        _data: Option<&str>,
+        has_cap_admin: bool,
+    ) -> Result<(), kernel_core::SyscallError> {
+        use kernel_core::SyscallError;
+
+        const MS_RDONLY: u64 = 1;
+        const MS_NOSUID: u64 = 2;
+        const MS_NODEV: u64 = 4;
+        const MS_NOEXEC: u64 = 8;
+        const MS_SYNCHRONOUS: u64 = 16;
+        const MS_REMOUNT: u64 = 32;
+        const MS_MANDLOCK: u64 = 64;
+        const MS_DIRSYNC: u64 = 128;
+        const MS_NOSYMFOLLOW: u64 = 256;
+        const MS_NOATIME: u64 = 1024;
+        const MS_NODIRATIME: u64 = 2048;
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        const MS_REC: u64 = 16384;
+        const MS_SILENT: u64 = 32768;
+        const MS_POSIXACL: u64 = 1 << 16;
+        const MS_UNBINDABLE: u64 = 1 << 17;
+        const MS_PRIVATE: u64 = 1 << 18;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+        const MS_RELATIME: u64 = 1 << 21;
+        const MS_I_VERSION: u64 = 1 << 23;
+        const MS_STRICTATIME: u64 = 1 << 24;
+        const MS_LAZYTIME: u64 = 1 << 25;
+        const MS_MGC_MSK: u64 = 0xffff_0000;
+        const MS_MGC_VAL: u64 = 0xc0ed_0000;
+
+        const MS_PROPAGATION_MASK: u64 = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
+        const MS_SUPPORTED_MASK: u64 = MS_RDONLY
+            | MS_NOSUID
+            | MS_NODEV
+            | MS_NOEXEC
+            | MS_SYNCHRONOUS
+            | MS_REMOUNT
+            | MS_MANDLOCK
+            | MS_DIRSYNC
+            | MS_NOSYMFOLLOW
+            | MS_NOATIME
+            | MS_NODIRATIME
+            | MS_BIND
+            | MS_MOVE
+            | MS_REC
+            | MS_SILENT
+            | MS_POSIXACL
+            | MS_PROPAGATION_MASK
+            | MS_RELATIME
+            | MS_I_VERSION
+            | MS_STRICTATIME
+            | MS_LAZYTIME;
+
+        let mut flags = raw_flags;
+        if (flags & MS_MGC_MSK) == MS_MGC_VAL {
+            flags &= !MS_MGC_MSK;
+        }
+        if (flags & !MS_SUPPORTED_MASK) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let prop_bits = flags & MS_PROPAGATION_MASK;
+        if prop_bits.count_ones() > 1 {
+            return Err(SyscallError::EINVAL);
+        }
+        if (flags & MS_MOVE) != 0 && (flags & (MS_REMOUNT | MS_BIND)) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if target.is_empty() {
+            return Err(SyscallError::ENOENT);
+        }
+
+        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        if !(context.user_namespace().is_root() && (context.uid == 0 || has_cap_admin)) {
+            return Err(SyscallError::EPERM);
+        }
+
+        let covered = self
+            .lookup_using(target, ResolveFlags::empty(), FinalLink::Follow, &context)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        if !covered.inode.is_dir() {
+            return Err(SyscallError::ENOTDIR);
+        }
+
+        lsm::hook_file_permission(&context.subject, covered.inode.ino(), 1)
+            .map_err(|_| SyscallError::EPERM)?;
+        let src_hash = source.map(hash_path).unwrap_or(0);
+        let fstype_hash = fstype.map(hash_path).unwrap_or(0);
+        lsm::hook_file_mount(
+            &context.subject,
+            src_hash,
+            hash_path(target),
+            fstype_hash,
+            flags,
+        )
+        .map_err(|_| SyscallError::EPERM)?;
+
+        let table = self
+            .ensure_namespace_table(context.mount_namespace())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let retirement = self
+            .retirement()
+            .map_err(crate::manager::fs_error_to_syscall)?;
+
+        // Mode 1: MS_REMOUNT (validate mountpoint & revalidate context).
+        if (flags & MS_REMOUNT) != 0 {
+            let _topology = topology::write();
+            let view = table.view.read();
+            context
+                .revalidate()
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let current = path::resolve(
+                &context,
+                &view,
+                target,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )
+            .and_then(|r| r.found())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+            if !current.same(&covered) {
+                return Err(SyscallError::EAGAIN);
+            }
+            if current.inode.ino() != current.mount.fs.root_inode().ino() {
+                return Err(SyscallError::EINVAL);
+            }
+            return Ok(());
+        }
+
+        // Mode 2: MS_BIND (mount-root bind mount).
+        if (flags & MS_BIND) != 0 {
+            let src_path = match source {
+                Some(s) if !s.is_empty() => s,
+                _ => return Err(SyscallError::ENOENT),
+            };
+            let src_resolved = self
+                .lookup_using(src_path, ResolveFlags::empty(), FinalLink::Follow, &context)
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            if !src_resolved.inode.is_dir() {
+                return Err(SyscallError::ENOTDIR);
+            }
+            let topology = topology::write();
+            let mutation = topology.context(&context);
+            mutation
+                .defer(&retirement)
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let mut view = table.view.write();
+            context
+                .revalidate()
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let current_src = path::resolve(
+                &context,
+                &view,
+                src_path,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )
+            .and_then(|r| r.found())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+            let current_dst = path::resolve(
+                &context,
+                &view,
+                target,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )
+            .and_then(|r| r.found())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+            if !current_src.same(&src_resolved) || !current_dst.same(&covered) {
+                return Err(SyscallError::EAGAIN);
+            }
+            if current_src.inode.ino() != current_src.mount.fs.root_inode().ino() {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            return self
+                .insert_mount(
+                    &mut view,
+                    Some(&current_dst),
+                    current_src.mount.fs.clone(),
+                    &retirement,
+                )
+                .map_err(crate::manager::fs_error_to_syscall);
+        }
+
+        // Mode 3: Propagation-only change (MS_PRIVATE / MS_SHARED / MS_SLAVE / MS_UNBINDABLE).
+        if prop_bits != 0 && (flags & MS_MOVE) == 0 {
+            let _topology = topology::read();
+            let view = table.view.read();
+            context
+                .revalidate()
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let current = path::resolve(
+                &context,
+                &view,
+                target,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )
+            .and_then(|r| r.found())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+            if !current.same(&covered) {
+                return Err(SyscallError::EAGAIN);
+            }
+            if current.inode.ino() != current.mount.fs.root_inode().ino() {
+                return Err(SyscallError::EINVAL);
+            }
+            return Ok(());
+        }
+
+        // Mode 4: MS_MOVE (atomically relocate a leaf mount point).
+        if (flags & MS_MOVE) != 0 {
+            let src_path = match source {
+                Some(s) if !s.is_empty() => s,
+                _ => return Err(SyscallError::ENOENT),
+            };
+            let src_resolved = self
+                .lookup_using(src_path, ResolveFlags::empty(), FinalLink::Follow, &context)
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let topology = topology::write();
+            let mutation = topology.context(&context);
+            mutation
+                .defer(&retirement)
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let old_mount = {
+                let mut view = table.view.write();
+                context
+                    .revalidate()
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let current_src = path::resolve(
+                    &context,
+                    &view,
+                    src_path,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                )
+                .and_then(|r| r.found())
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                let current_dst = path::resolve(
+                    &context,
+                    &view,
+                    target,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                )
+                .and_then(|r| r.found())
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                if !current_src.same(&src_resolved) || !current_dst.same(&covered) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                if Some(current_src.mount.id) == view.root
+                    || current_src.inode.ino() != current_src.mount.fs.root_inode().ino()
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+                // Reject moving a mount onto itself or inside its own subtree.
+                let mut cursor = Some(current_dst.mount.clone());
+                while let Some(m) = cursor {
+                    if m.id == current_src.mount.id {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    cursor = m.parent.as_ref().map(|e| Arc::clone(e));
+                }
+                // Reject moving a mount that still has submounts attached (preserves Edge graph).
+                if view
+                    .mounts
+                    .values()
+                    .any(|m| m.parent.as_ref().map(|p| p.id) == Some(current_src.mount.id))
+                {
+                    return Err(SyscallError::EBUSY);
+                }
+                // Reject if destination already has a mount covering it.
+                if view.mounts.values().any(|m| {
+                    m.parent_id == current_dst.mount.id
+                        && m.covered_fs_id == current_dst.inode.fs_id()
+                        && m.covered_ino == current_dst.inode.ino()
+                }) {
+                    return Err(SyscallError::EBUSY);
+                }
+                let replacement = Mount::try_represent(
+                    current_src.mount.id,
+                    current_src.mount.fs.clone(),
+                    Some(&current_dst),
+                    &retirement,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                let prev = view.mounts.remove(&current_src.mount.id);
+                if view
+                    .mounts
+                    .try_insert(current_src.mount.id, replacement)
+                    .is_err()
+                {
+                    if let Some(p) = prev {
+                        let _ = view.mounts.try_insert(p.id, p);
+                    }
+                    return Err(SyscallError::ENOMEM);
+                }
+                view.recompute_covered_bloom();
+                prev
+            };
+            drop(old_mount);
+            return Ok(());
+        }
+
+        // Mode 5: Standard filesystem mount.
+        let fs_name = match fstype {
+            Some(ft) if !ft.is_empty() => ft,
+            _ => return Err(SyscallError::EINVAL),
+        };
+        let fs: Arc<dyn FileSystem> = match fs_name {
+            "tmpfs" | "ramfs" => {
+                crate::ramfs::RamFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
+            }
+            "proc" => {
+                crate::procfs::ProcFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
+            }
+            "devtmpfs" | "devfs" => {
+                let guard = self.devfs.read();
+                guard.as_ref().cloned().ok_or(SyscallError::ENODEV)?
+            }
+            "cgroup2" | "cgroup" => {
+                crate::cgroupfs::CgroupFs::try_new().map_err(crate::manager::fs_error_to_syscall)?
+            }
+            _ => return Err(SyscallError::ENODEV),
+        };
+
+        let topology = topology::write();
+        let mutation = topology.context(&context);
+        mutation
+            .defer(&retirement)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let mut view = table.view.write();
+        context
+            .revalidate()
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let current = path::resolve(
+            &context,
+            &view,
+            target,
+            ResolveFlags::empty(),
+            FinalLink::Follow,
+            false,
+        )
+        .and_then(|r| r.found())
+        .map_err(crate::manager::fs_error_to_syscall)?;
+        if !current.same(&covered) {
+            return Err(SyscallError::EAGAIN);
+        }
+        self.insert_mount(&mut view, Some(&current), fs, &retirement)
+            .map_err(crate::manager::fs_error_to_syscall)
+    }
+
+    /// Linux `umount2(2)` implementation supporting `MNT_FORCE`, `MNT_DETACH`,
+    /// `MNT_EXPIRE`, and `UMOUNT_NOFOLLOW`.
+    pub fn umount2_syscall(
+        &self,
+        name: &str,
+        flags: u32,
+        has_cap_admin: bool,
+    ) -> Result<(), kernel_core::SyscallError> {
+        use kernel_core::SyscallError;
+
+        const MNT_FORCE: u32 = 1;
+        const MNT_DETACH: u32 = 2;
+        const MNT_EXPIRE: u32 = 4;
+        const UMOUNT_NOFOLLOW: u32 = 8;
+        const VALID_FLAGS: u32 = MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW;
+
+        if (flags & !VALID_FLAGS) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if (flags & MNT_EXPIRE) != 0 && (flags & (MNT_FORCE | MNT_DETACH)) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if name.is_empty() {
+            return Err(SyscallError::ENOENT);
+        }
+
+        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        if !(context.user_namespace().is_root() && (context.uid == 0 || has_cap_admin)) {
+            return Err(SyscallError::EPERM);
+        }
+
+        let final_link = if (flags & UMOUNT_NOFOLLOW) != 0 {
+            FinalLink::Return
+        } else {
+            FinalLink::Follow
+        };
+        let target = self
+            .lookup_using(name, ResolveFlags::empty(), final_link, &context)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        lsm::hook_file_umount(&context.subject, hash_path(name), flags as u64)
+            .map_err(|_| SyscallError::EPERM)?;
+
+        let table = self
+            .ensure_namespace_table(context.mount_namespace())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let removed_mounts = {
+            let _topology = topology::write();
+            let mut view = table.view.write();
+            context
+                .revalidate()
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let current = path::resolve(
+                &context,
+                &view,
+                name,
+                ResolveFlags::empty(),
+                final_link,
+                false,
+            )
+            .and_then(|r| r.found())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+            if !current.same(&target) {
+                return Err(SyscallError::EAGAIN);
+            }
+            if target.inode.ino() != target.mount.fs.root_inode().ino() {
+                return Err(SyscallError::EINVAL);
+            }
+            if Some(target.mount.id) == view.root {
+                return Err(SyscallError::EBUSY);
+            }
+
+            let mut to_remove: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            to_remove
+                .try_push(target.mount.id)
+                .map_err(|_| SyscallError::ENOMEM)?;
+
+            // Collect direct & transitive submounts.
+            let mut idx = 0usize;
+            while idx < to_remove.len() {
+                let parent_id = to_remove[idx];
+                idx += 1;
+                for m in view.mounts.values() {
+                    if m.parent.as_ref().map(|p| p.id) == Some(parent_id)
+                        && !to_remove.iter().any(|&id| id == m.id)
+                    {
+                        if (flags & MNT_DETACH) == 0 {
+                            return Err(SyscallError::EBUSY);
+                        }
+                        to_remove.try_push(m.id).map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+            }
+
+            // Flush all mounts BEFORE mutating view.mounts so durability failure leaves
+            // the mount table untouched.
+            for &mid in to_remove.iter() {
+                if let Some(m) = view.mounts.get(&mid) {
+                    match m.fs.shutdown_sync() {
+                        Ok(()) | Err(FsError::NotSupported) => {}
+                        Err(e) => return Err(crate::manager::fs_error_to_syscall(e)),
+                    }
+                }
+            }
+
+            let mut detached: mm::AdmittedVec<Arc<Mount>> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            detached
+                .try_reserve(to_remove.len())
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for &mid in to_remove.iter() {
+                if let Some(m) = view.mounts.remove(&mid) {
+                    let _ = detached.try_push(m);
+                }
+            }
+            view.recompute_covered_bloom();
+            detached
+        };
+        drop(removed_mounts);
+        Ok(())
+    }
+
     fn lookup_using(
         &self,
         name: &str,

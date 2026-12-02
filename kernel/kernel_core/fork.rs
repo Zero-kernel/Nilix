@@ -1994,7 +1994,7 @@ pub enum CowPageRelease {
 /// Result of trying to convert the only tracked COW mapping back to ordinary
 /// writable ownership without allocating a replacement frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CowUniqueClaim {
+pub(crate) enum CowUniqueClaim {
     Claimed,
     Shared,
     Invalid,
@@ -3217,7 +3217,7 @@ impl PhysicalPageRefCount {
         }
     }
 
-    fn claim_unique(&self, phys_addr: usize) -> CowUniqueClaim {
+    pub(crate) fn claim_unique(&self, phys_addr: usize) -> CowUniqueClaim {
         match Self::slot(phys_addr) {
             Some(slot) => Self::claim_unique_slot(slot),
             None => CowUniqueClaim::Invalid,
@@ -3226,7 +3226,7 @@ impl PhysicalPageRefCount {
 
     /// Undo a unique claim if the in-place PTE flag update unexpectedly fails.
     /// Failure indicates metadata corruption; the caller remains fail-closed.
-    fn restore_unique_claim(&self, phys_addr: usize) -> bool {
+    pub(crate) fn restore_unique_claim(&self, phys_addr: usize) -> bool {
         let Some(slot) = Self::slot(phys_addr) else {
             return false;
         };
@@ -3234,7 +3234,7 @@ impl PhysicalPageRefCount {
             .is_ok()
     }
 
-    fn finish_unique_claim(&self, phys_addr: usize) -> bool {
+    pub(crate) fn finish_unique_claim(&self, phys_addr: usize) -> bool {
         let Some(slot) = Self::slot(phys_addr) else {
             return false;
         };

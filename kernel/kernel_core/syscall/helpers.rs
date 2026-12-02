@@ -1768,6 +1768,11 @@ pub struct VfsExtendedCallbacks {
         bool,
         &crate::process::CredentialAuthorization,
     ) -> Result<PreparedVfsOpen, SyscallError>,
+    /// Wave 4: Linux `mount(2)` callback.
+    pub mount:
+        fn(Option<&str>, &str, Option<&str>, u64, Option<&str>, bool) -> Result<(), SyscallError>,
+    /// Wave 4: Linux `umount2(2)` callback.
+    pub umount2: fn(&str, u32, bool) -> Result<(), SyscallError>,
 }
 
 pub(super) static VFS_EXTENDED_CALLBACKS: spin::Once<VfsExtendedCallbacks> = spin::Once::new();

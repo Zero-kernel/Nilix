@@ -67,6 +67,7 @@ mod net_ioctl;
 mod ns;
 mod poll;
 mod proc;
+mod ptrace;
 mod sandbox;
 mod signal;
 mod socket;
@@ -100,6 +101,8 @@ use ns::*;
 use poll::*;
 #[allow(unused_imports)]
 use proc::*;
+#[allow(unused_imports)]
+use ptrace::*;
 #[allow(unused_imports)]
 use sandbox::*;
 #[allow(unused_imports)]
@@ -807,6 +810,16 @@ pub fn syscall_dispatcher(
             Sc::Unshare => sys_unshare(arg0 as u64),
             // F.1: setns for mount namespace
             Sc::Setns => sys_setns(arg0 as i32, arg1 as i32),
+            // Wave 4: mount, umount2, ptrace (P0)
+            Sc::Mount => sys_mount(
+                arg0 as *const u8,
+                arg1 as *const u8,
+                arg2 as *const u8,
+                arg3,
+                arg4 as *const u8,
+            ),
+            Sc::Umount2 => sys_umount2(arg0 as *const u8, arg1 as u32),
+            Sc::Ptrace => sys_ptrace(arg0 as i64, arg1 as i32, arg2, arg3),
 
             // 文件I/O
             Sc::Read => sys_read(
@@ -1811,6 +1824,7 @@ mod r190_11_dispatch_parity_tests {
             include_str!("epoll.rs"),
             include_str!("modern.rs"),
             include_str!("unix_sock.rs"),
+            include_str!("ptrace.rs"),
         ];
         let sig_priv = alloc::format!("\nfn {}(", handler);
         let sig_pub_super = alloc::format!("\npub(super) fn {}(", handler);
@@ -1950,7 +1964,7 @@ mod r190_11_dispatch_parity_tests {
         // fails here instead of silently lifting its fence (the census pins the
         // same family from the source text).
         let pinned: &[(&str, &[u64], &[u64])] =
-            &[("hook_ptrace", &[274, 438], &[101, 310, 311, 312])];
+            &[("hook_ptrace", &[101, 274, 438], &[310, 311, 312])];
         assert_eq!(
             lsm::PARTIALLY_WIRED_HOOKS.len(),
             pinned.len(),

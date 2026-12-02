@@ -2492,13 +2492,20 @@ pub(super) fn prepare_child_wait_checked(
     expected_child_events: Option<u64>,
     mut lookup: impl FnMut(ProcessId) -> Option<crate::process::ProcessArc>,
 ) -> Result<bool, SyscallError> {
+    let parent_gen = if crate::process::active_ptrace_count() > 0 {
+        Some(parent.lock().generation)
+    } else {
+        None
+    };
     let wake_pid = match target {
         WaitTarget::Any | WaitTarget::Pgid(_) => Some(0),
         WaitTarget::Pid(want) => children.iter().find_map(|&global| {
             let child = lookup(global)?;
             let child = child.lock();
-            (child.ppid == pid && child.wait_pid_in_namespace(namespace) == Some(want))
-                .then_some(global)
+            let owned = child.ppid == pid
+                || (child.tracer_pid == Some(pid)
+                    && parent_gen.is_some_and(|g| child.tracer_generation == g));
+            (owned && child.wait_pid_in_namespace(namespace) == Some(want)).then_some(global)
         }),
     };
     let mut proc = parent.lock();
@@ -3195,10 +3202,11 @@ where
                 }
             }
         }
-        let (child_list, parent_namespace, events_before_snapshot) = {
+        let (child_list, parent_namespace, events_before_snapshot, parent_generation) = {
             let mut proc = parent.lock();
+            let parent_gen = proc.generation;
             let events_before = proc.thread_group.child_events();
-            if proc.children.is_empty() {
+            if proc.children.is_empty() && crate::process::active_ptrace_count() == 0 {
                 if !proc.children_incomplete {
                     // ST-K3 FIX (W-1 Blocked-leak class): on iteration >= 2 a
                     // PREVIOUS iteration published Blocked and
@@ -3278,15 +3286,26 @@ where
                     return Err(SyscallError::ENOMEM);
                 }
                 drop(table);
-                (WaitChildList::Many(found), parent_ns, events_before)
+                (
+                    WaitChildList::Many(found),
+                    parent_ns,
+                    events_before,
+                    parent_gen,
+                )
             } else {
                 let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
                     .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
                 if let WaitTarget::Pid(want) = target {
-                    if Arc::ptr_eq(&parent_ns, &crate::pid_namespace::ROOT_PID_NAMESPACE)
+                    if crate::process::active_ptrace_count() == 0
+                        && Arc::ptr_eq(&parent_ns, &crate::pid_namespace::ROOT_PID_NAMESPACE)
                         && proc.children.contains(&want)
                     {
-                        (WaitChildList::Single([want]), parent_ns, events_before)
+                        (
+                            WaitChildList::Single([want]),
+                            parent_ns,
+                            events_before,
+                            parent_gen,
+                        )
                     } else {
                         let mut snapshot = Vec::new();
                         if snapshot.try_reserve_exact(proc.children.len()).is_err() {
@@ -3295,7 +3314,12 @@ where
                             return Err(SyscallError::ENOMEM);
                         }
                         snapshot.extend_from_slice(&proc.children);
-                        (WaitChildList::Many(snapshot), parent_ns, events_before)
+                        (
+                            WaitChildList::Many(snapshot),
+                            parent_ns,
+                            events_before,
+                            parent_gen,
+                        )
                     }
                 } else {
                     // Normal fast path: snapshot first; prepare_child_wait will
@@ -3310,9 +3334,49 @@ where
                         return Err(SyscallError::ENOMEM);
                     }
                     snapshot.extend_from_slice(&proc.children);
-                    (WaitChildList::Many(snapshot), parent_ns, events_before)
+                    (
+                        WaitChildList::Many(snapshot),
+                        parent_ns,
+                        events_before,
+                        parent_gen,
+                    )
                 }
             }
+        };
+
+        // Wave 4: When ptrace is active, merge any non-child tracees owned by
+        // this caller into the candidate list.
+        let child_list = if crate::process::active_ptrace_count() > 0 {
+            let extra = crate::process::collect_ptrace_tracees(
+                pid,
+                parent_generation,
+                child_list.as_slice(),
+            );
+            if extra.is_empty() && child_list.as_slice().is_empty() {
+                let mut proc = parent.lock();
+                proc.enter_ready_at(crate::get_ticks());
+                proc.waiting_child = None;
+                return Err(SyscallError::ECHILD);
+            }
+            if extra.is_empty() {
+                child_list
+            } else {
+                let mut merged = Vec::new();
+                if merged
+                    .try_reserve_exact(child_list.as_slice().len() + extra.len())
+                    .is_err()
+                {
+                    let mut proc = parent.lock();
+                    proc.enter_ready_at(crate::get_ticks());
+                    proc.waiting_child = None;
+                    return Err(SyscallError::ENOMEM);
+                }
+                merged.extend_from_slice(child_list.as_slice());
+                merged.extend_from_slice(extra.as_slice());
+                WaitChildList::Many(merged)
+            }
+        } else {
+            child_list
         };
 
         let prepared = prepare_child_wait_checked(
@@ -3328,16 +3392,18 @@ where
         // A selected zombie whose teardown/switch-out is still in flight: the
         // wake was genuine, only early (wake_reaper_after_switch follows).
         let mut selected_zombie_pending = false;
-        let mut reported_child: Option<(ProcessId, WaitEventKind, ProcessId)> = None;
+        let mut reported_child: Option<(ProcessId, WaitEventKind, ProcessId, bool)> = None;
         let mut stale_pids: vec::Vec<ProcessId> = vec::Vec::new();
 
         for child_pid in child_list.as_slice().iter() {
             match get_process(*child_pid) {
                 Some(child_proc) => {
-                    let child = child_proc.lock();
+                    let mut child = child_proc.lock();
+                    let is_ptraced_by_me = child.tracer_pid == Some(pid)
+                        && child.tracer_generation == parent_generation;
                     // GAP-5 G8 (review D2): an entry whose child now has another
-                    // parent (or whose pid was reused) is stale.
-                    if child.ppid != pid {
+                    // parent (or whose pid was reused) is stale unless traced by us.
+                    if child.ppid != pid && !is_ptraced_by_me {
                         if stale_pids.try_reserve(1).is_ok() {
                             stale_pids.push(*child_pid);
                         }
@@ -3368,6 +3434,7 @@ where
                     // is the last member. A lone zombie leader cannot gain
                     // members, so this stays true through cleanup_zombie.
                     if opts.exited
+                        && child.ppid == pid
                         && child.state == ProcessState::Zombie
                         && child
                             .teardown_done
@@ -3383,14 +3450,33 @@ where
                             *child_pid,
                             WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
                             view_pid,
+                            false,
                         ));
                         break;
                     }
-                    if opts.exited && child.state == ProcessState::Zombie {
+                    if opts.exited && child.ppid == pid && child.state == ProcessState::Zombie {
                         selected_zombie_pending = true;
+                    }
+                    // Wave 4: Always report ptrace stops to the tracer even without WUNTRACED.
+                    if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
+                        && is_ptraced_by_me
+                        && child.ptrace_stop_pending
+                    {
+                        let sig = if child.ptrace_stop_sig != 0 {
+                            child.ptrace_stop_sig
+                        } else {
+                            crate::signal::Signal::SIGTRAP.as_u8()
+                        };
+                        if !nowait {
+                            child.ptrace_stop_pending = false;
+                        }
+                        reported_child =
+                            Some((*child_pid, WaitEventKind::Stopped(sig), view_pid, true));
+                        break;
                     }
                     // N2.5: Report WUNTRACED / WSTOPPED and WCONTINUED on live child leaders.
                     if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
+                        && child.ppid == pid
                         && child.tgid == *child_pid
                     {
                         if opts.stopped {
@@ -3400,8 +3486,12 @@ where
                                 child.thread_group.take_stop_event()
                             };
                             if let Some(sig) = stop_sig {
-                                reported_child =
-                                    Some((*child_pid, WaitEventKind::Stopped(sig), view_pid));
+                                reported_child = Some((
+                                    *child_pid,
+                                    WaitEventKind::Stopped(sig),
+                                    view_pid,
+                                    false,
+                                ));
                                 break;
                             }
                         }
@@ -3413,7 +3503,7 @@ where
                             };
                             if cont {
                                 reported_child =
-                                    Some((*child_pid, WaitEventKind::Continued, view_pid));
+                                    Some((*child_pid, WaitEventKind::Continued, view_pid, false));
                                 break;
                             }
                         }
@@ -3430,7 +3520,7 @@ where
             }
         }
 
-        if let Some((child_pid, event, parent_view_pid)) = reported_child {
+        if let Some((child_pid, event, parent_view_pid, is_ptrace_stop)) = reported_child {
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid: parent_view_pid,
@@ -3442,7 +3532,13 @@ where
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             if let Some(c) = get_process(child_pid) {
-                                c.lock().thread_group.record_stop_event(sig);
+                                let mut cg = c.lock();
+                                if is_ptrace_stop {
+                                    cg.ptrace_stop_pending = true;
+                                    cg.ptrace_stop_sig = sig;
+                                } else {
+                                    cg.thread_group.record_stop_event(sig);
+                                }
                             }
                         }
                         let mut proc = parent.lock();

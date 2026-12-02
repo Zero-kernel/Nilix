@@ -4506,6 +4506,26 @@ pub struct Process {
     /// Born empty; not inherited on fork/clone; preserved across execve.
     pub rt_sigqueue: crate::signal::RtSigQueue,
 
+    /// Wave 4: Linux `ptrace(2)` attachment and stop state.
+    /// Born clean, NOT inherited on fork/clone (unless tracer-driven); cleared on detach/exit.
+    pub tracer_pid: Option<ProcessId>,
+    /// Generation of the attached tracer PCB (guards against PID reuse).
+    pub tracer_generation: u64,
+    /// Active `PTRACE_O_*` options bitmask.
+    pub ptrace_options: u32,
+    /// True when attached via `PTRACE_SEIZE` (enables `PTRACE_INTERRUPT`/`PTRACE_LISTEN`).
+    pub ptrace_seized: bool,
+    /// True when resumed via `PTRACE_SYSCALL` (stop on next syscall entry/exit).
+    pub ptrace_syscall_stop: bool,
+    /// Last ptrace event message returned by `PTRACE_GETEVENTMSG`.
+    pub ptrace_eventmsg: u64,
+    /// Signal number associated with the current ptrace stop.
+    pub ptrace_stop_sig: u8,
+    /// Unconsumed ptrace stop latch reportable via `wait4`/`waitid`.
+    pub ptrace_stop_pending: bool,
+    /// Last 128-byte Linux `siginfo_t` for `PTRACE_GETSIGINFO`/`PTRACE_SETSIGINFO`.
+    pub ptrace_siginfo: [u8; 128],
+
     /// 进程优先级（静态优先级）
     pub priority: Priority,
 
@@ -5569,6 +5589,15 @@ impl Process {
                 poll_restore_blocked: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
+                tracer_pid: _,
+                tracer_generation: _,
+                ptrace_options: _,
+                ptrace_seized: _,
+                ptrace_syscall_stop: _,
+                ptrace_eventmsg: _,
+                ptrace_stop_sig: _,
+                ptrace_stop_pending: _,
+                ptrace_siginfo: _,
                 priority: _,
                 dynamic_priority: _,
                 base_dynamic_priority: _,
@@ -5698,6 +5727,16 @@ impl Process {
         // N2.6a: alternate signal stack disabled and RT queue empty at birth.
         addr_of_mut!((*dst).sigaltstack).write(crate::signal::SigAltStack::disabled());
         addr_of_mut!((*dst).rt_sigqueue).write(crate::signal::RtSigQueue::new());
+        // Wave 4: ptrace state starts detached/clean.
+        addr_of_mut!((*dst).tracer_pid).write(None);
+        addr_of_mut!((*dst).tracer_generation).write(0);
+        addr_of_mut!((*dst).ptrace_options).write(0);
+        addr_of_mut!((*dst).ptrace_seized).write(false);
+        addr_of_mut!((*dst).ptrace_syscall_stop).write(false);
+        addr_of_mut!((*dst).ptrace_eventmsg).write(0);
+        addr_of_mut!((*dst).ptrace_stop_sig).write(0);
+        addr_of_mut!((*dst).ptrace_stop_pending).write(false);
+        addr_of_mut!((*dst).ptrace_siginfo).write([0u8; 128]);
         addr_of_mut!((*dst).priority).write(priority);
         addr_of_mut!((*dst).dynamic_priority).write(priority);
         addr_of_mut!((*dst).base_dynamic_priority).write(priority); // E.4 PI: starts same as dynamic_priority
@@ -8403,6 +8442,15 @@ fn try_pop_recycled_pcb_for_fork(
                 poll_restore_blocked: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
+                tracer_pid: _,
+                tracer_generation: _,
+                ptrace_options: _,
+                ptrace_seized: _,
+                ptrace_syscall_stop: _,
+                ptrace_eventmsg: _,
+                ptrace_stop_sig: _,
+                ptrace_stop_pending: _,
+                ptrace_siginfo: _,
                 priority: _,
                 dynamic_priority: _,
                 base_dynamic_priority: _,
@@ -8528,6 +8576,15 @@ fn try_pop_recycled_pcb_for_fork(
         proc.poll_restore_blocked = None;
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
         // rt_sigqueue already reset on park
+        proc.tracer_pid = None;
+        proc.tracer_generation = 0;
+        proc.ptrace_options = 0;
+        proc.ptrace_seized = false;
+        proc.ptrace_syscall_stop = false;
+        proc.ptrace_eventmsg = 0;
+        proc.ptrace_stop_sig = 0;
+        proc.ptrace_stop_pending = false;
+        proc.ptrace_siginfo = [0u8; 128];
         proc.priority = priority;
         proc.dynamic_priority = priority;
         proc.base_dynamic_priority = priority;
@@ -11728,6 +11785,7 @@ pub fn syscall_entry_prepare(
         || matches!(syscall_num, 15 | 59 | 322 | 517)
         || proc.in_signal_handler
         || proc.exec_handoff.is_some()
+        || proc.tracer_pid.is_some()
         || multi_member
         || has_custom_handler
     {
@@ -11773,6 +11831,7 @@ pub fn syscall_entry_prepare(
     let entry_clean = !multi_member
         && !exec_handoff
         && !proc.exec_in_progress
+        && proc.tracer_pid.is_none()
         && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
         && proc.rseq_addr == 0
         && proc.poll_restore_blocked.is_none()
@@ -11963,7 +12022,7 @@ pub fn syscall_entry_safe_point(
         return decision;
     }
     let multi_member = proc.thread_group.members() > 1;
-    if want_snapshot || proc.exec_handoff.is_some() || multi_member {
+    if want_snapshot || proc.exec_handoff.is_some() || proc.tracer_pid.is_some() || multi_member {
         let (frame_ptr, owner) = binding.unwrap_or((0, 0));
         proc.saved_frame_ptr = frame_ptr;
         proc.saved_frame_owner = owner;
@@ -16842,6 +16901,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: AdmittedMap<i32, FileDescriptor>;
         let vfork_parent: Option<ProcessId>;
+        let detached_tracer_pid: Option<ProcessId>;
         // RF184-1: Removed mmap_snapshot (allocation-free validation)
 
         {
@@ -16876,6 +16936,16 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             proc.exit_code = Some(exit_code);
             parent_pid = proc.ppid;
             vfork_parent = proc.vfork_parent.take();
+            detached_tracer_pid = proc.tracer_pid.take();
+            if detached_tracer_pid.is_some() {
+                proc.tracer_generation = 0;
+                proc.ptrace_options = 0;
+                proc.ptrace_seized = false;
+                proc.ptrace_syscall_stop = false;
+                proc.ptrace_stop_pending = false;
+                proc.ptrace_stop_sig = 0;
+                dec_active_ptrace_count();
+            }
             // R158-10 FIX: take() instead of clone()+clear() — avoids infallible alloc on exit.
             children_to_reparent =
                 core::mem::replace(&mut proc.children, AdmittedVec::new(HeapClass::CoreProcess));
@@ -17138,6 +17208,14 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // shutting down, so reaper selection is unchanged.
         if !children_to_reparent.is_empty() {
             reparent_orphans(&children_to_reparent, pid, &own_group);
+        }
+        // Wave 4: Detach any tracees owned by this exiting tracer (zero-alloc scan;
+        // skipped completely when no ptrace session is active anywhere in the kernel).
+        if active_ptrace_count() > 0 {
+            detach_ptrace_tracees_on_tracer_exit(pid, generation);
+        }
+        if let Some(tracer_pid) = detached_tracer_pid {
+            notify_tracer_of_ptrace_event(tracer_pid, pid);
         }
 
         // F.1: Detach from all namespaces
@@ -17725,6 +17803,127 @@ pub(crate) fn notify_parent_of_job_control_event(child_pid: ProcessId, _stopped:
     if wake_parent {
         let _ = crate::signal::kernel_kick_published();
     }
+}
+
+/// Wave 4: Global count of currently attached ptrace relationships.
+/// Fast-path guard so `terminate_process()` and `wait4()` incur zero overhead
+/// when no process is being traced.
+static ACTIVE_PTRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// `PTRACE_O_EXITKILL` option bit (Linux UAPI `1 << 20`).
+pub const PTRACE_O_EXITKILL_BIT: u32 = 0x0010_0000;
+
+#[inline]
+pub fn active_ptrace_count() -> usize {
+    ACTIVE_PTRACE_COUNT.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn inc_active_ptrace_count() {
+    let _ =
+        ACTIVE_PTRACE_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+}
+
+#[inline]
+pub(crate) fn dec_active_ptrace_count() {
+    let _ = ACTIVE_PTRACE_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        Some(n.saturating_sub(1))
+    });
+}
+
+/// Wake a tracer waiting in `wait4`/`waitid` and send `SIGCHLD` for a ptrace
+/// stop or tracee exit event. Must be called with no PCB locks held.
+pub(crate) fn notify_tracer_of_ptrace_event(tracer_pid: ProcessId, tracee_pid: ProcessId) {
+    let Some(tracer_arc) = get_process(tracer_pid) else {
+        return;
+    };
+    let _ = crate::signal::send_signal_kernel(tracer_pid, crate::signal::Signal::SIGCHLD);
+    let (mut wake_tracer, tracer_group, single_member) = {
+        let mut tracer_proc = tracer_arc.lock();
+        let (woke, group, single) = notify_parent_pcb_for_child_exit(
+            &mut tracer_proc,
+            tracee_pid,
+            crate::get_ticks(),
+            false,
+        );
+        (woke, group, single)
+    };
+    if !single_member {
+        wake_tracer |= wake_group_child_waiters(&tracer_group, tracee_pid);
+    }
+    if wake_tracer {
+        let _ = crate::signal::kernel_kick_published();
+    }
+}
+
+/// Detach every live tracee owned by `(tracer_pid, tracer_generation)` on tracer
+/// exit. Allocation-free, single table pass in canonical `PROCESS_TABLE -> Process`
+/// order, honoring `PTRACE_O_EXITKILL` and resuming ptrace-stopped tracees.
+fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation: u64) {
+    let now_tick = crate::get_ticks();
+    let mut fatal_post = FatalExitPost::None;
+    let mut needs_kick = false;
+    {
+        let table = PROCESS_TABLE.read();
+        for slot in table.iter() {
+            let Some(arc) = slot else {
+                continue;
+            };
+            let mut proc = arc.lock();
+            if proc.tracer_pid == Some(tracer_pid) && proc.tracer_generation == tracer_generation {
+                let tracee_pid = proc.pid;
+                let tracee_gen = proc.generation;
+                let opts = core::mem::take(&mut proc.ptrace_options);
+                proc.tracer_pid = None;
+                proc.tracer_generation = 0;
+                proc.ptrace_seized = false;
+                proc.ptrace_syscall_stop = false;
+                proc.ptrace_stop_pending = false;
+                proc.ptrace_stop_sig = 0;
+                dec_active_ptrace_count();
+                if (opts & PTRACE_O_EXITKILL_BIT) != 0 {
+                    // Signal 9 (SIGKILL) fatal exit encoding (128 + 9 = 137).
+                    fatal_post =
+                        fatal_post.merge(request_process_exit_locked(&mut proc, 128 + 9, now_tick));
+                } else if proc.stopped || proc.state == ProcessState::Stopped {
+                    needs_kick |= resume_job_control_locked(&mut proc, tracee_pid, tracee_gen);
+                }
+            }
+        }
+    }
+    bump_syscall_slow_event_seq();
+    let kicked_by_fatal = finish_process_exit_request(fatal_post);
+    if needs_kick && !kicked_by_fatal {
+        let _ = crate::signal::kernel_kick_published();
+    }
+}
+
+/// Collect PIDs of live tracees currently attached to `(tracer_pid, tracer_generation)`
+/// that are not already in the caller's natural `children` list (e.g., `PTRACE_ATTACH`
+/// to a non-child). Uses fallible `AdmittedVec` (`HeapClass::CoreProcess`).
+pub(crate) fn collect_ptrace_tracees(
+    tracer_pid: ProcessId,
+    tracer_generation: u64,
+    existing_children: &[ProcessId],
+) -> AdmittedVec<ProcessId> {
+    let mut out = AdmittedVec::new(HeapClass::CoreProcess);
+    if active_ptrace_count() == 0 {
+        return out;
+    }
+    let table = PROCESS_TABLE.read();
+    for slot in table.iter() {
+        let Some(arc) = slot else {
+            continue;
+        };
+        let proc = arc.lock();
+        if proc.tracer_pid == Some(tracer_pid)
+            && proc.tracer_generation == tracer_generation
+            && !existing_children.contains(&proc.pid)
+        {
+            let _ = out.try_push(proc.pid);
+        }
+    }
+    out
 }
 
 /// GAP-5 G8 (review D3): a child of a member of `group` became reportable.

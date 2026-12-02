@@ -1090,6 +1090,35 @@ where
     })
 }
 
+/// Build a temporary [`PageTableManager`] for an explicit non-boot user PML4
+/// physical root (`root_phys`) under its per-address-space page-table lock shard.
+///
+/// # Safety
+///
+/// The caller must keep the target address space alive and pinned (e.g., by
+/// holding its `Process`/`MmState` lock in canonical `Process -> MmState -> PT`
+/// order), and must only read or update existing 4 KiB leaf entries (never
+/// lower-half PML4 entries `pml4[0..256]` without KPTI mirroring).
+pub unsafe fn with_user_root_manager<T, F>(root_phys: u64, f: F) -> Option<T>
+where
+    F: FnOnce(&mut PageTableManager) -> T,
+{
+    let root = root_phys & PTE_ADDR_MASK;
+    if root == 0 || root != root_phys || is_boot_or_unregistered_root(root) {
+        return None;
+    }
+    let _pt_guard = lock_as_pt(root);
+    interrupts::without_interrupts(|| {
+        let mapper = OffsetPageTable::new(table_at(root), get_phys_offset());
+        let mut manager = PageTableManager {
+            mapper,
+            domain: PtDomain::UserAddressSpace,
+            root_phys: root,
+        };
+        Some(f(&mut manager))
+    })
+}
+
 /// Variant of [`with_current_manager`] where the closure returns `(T, pml4_modified)`
 /// and `sync_kpti_user_root` is skipped when `pml4_modified == false` (e.g.,
 /// single-page leaf unmap/prune that never writes `pml4[0..256]`).

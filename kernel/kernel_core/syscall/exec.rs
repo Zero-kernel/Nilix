@@ -1382,6 +1382,9 @@ pub(super) fn exec_from_bytes(
         // Keep the active task-owned kernel-stack frame. Exec replaces user
         // memory, but SYSRET and return-time signal delivery still consume it.
         proc.in_signal_handler = false;
+        // Wave 4: Clear any stale ptrace stop latch across image replacement.
+        proc.ptrace_stop_pending = false;
+        proc.ptrace_stop_sig = 0;
         // M0-6 poll/select: a live ppoll/pselect6 mask stash cannot survive the
         // address-space replacement (the syscall that set it is being replaced).
         proc.poll_restore_blocked = None;
