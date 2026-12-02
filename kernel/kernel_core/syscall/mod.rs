@@ -181,7 +181,7 @@ pub use memory::{
 };
 pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
-pub use ptrace::handle_ptrace_debug_trap;
+pub use ptrace::{handle_ptrace_debug_trap, handle_ptrace_irq_stop, PtraceTrapOutcome};
 pub(crate) use signal::reset_sigactions_for_exec;
 pub use signal::{
     default_fxsave_area, run_exec_signal_safepoint_self_test, run_irq_signal_delivery_self_test,
@@ -368,13 +368,13 @@ pub fn init() {
 /// 在返回前检查 NEED_RESCHED 标志，如果需要则执行调度。
 /// 这是 NEED_RESCHED 的主要消费点，确保时间片到期后能在返回用户态前触发调度。
 pub fn syscall_dispatcher(
-    syscall_num: u64,
-    arg0: u64,
-    arg1: u64,
-    arg2: u64,
-    arg3: u64,
-    arg4: u64,
-    arg5: u64,
+    mut syscall_num: u64,
+    mut arg0: u64,
+    mut arg1: u64,
+    mut arg2: u64,
+    mut arg3: u64,
+    mut arg4: u64,
+    mut arg5: u64,
 ) -> i64 {
     // Capture timestamp at syscall entry
     let timestamp = crate::time::get_ticks();
@@ -388,7 +388,7 @@ pub fn syscall_dispatcher(
     // We use take_pending_process_exit() (which atomically clears the flag) and
     // terminate_self_and_halt() so the thread actually dies rather than looping
     // on EINTR indefinitely.
-    let args = [arg0, arg1, arg2, arg3, arg4, arg5];
+    let mut args = [arg0, arg1, arg2, arg3, arg4, arg5];
     let mut exec_handoff = false;
     let mut entry_pid: Option<ProcessId> = None;
     let mut entry_tgid: ProcessId = 0;
@@ -415,6 +415,42 @@ pub fn syscall_dispatcher(
         // syscall is harmless (this task has no handler in its own table, so no frame
         // is ever built and the unset owner is never consulted).
         set_syscall_frame_owner(pid);
+        // Wave 4: Run ptrace syscall-entry stop (and any pending ATTACH/INTERRUPT
+        // stop) BEFORE seccomp, LSM, and dispatch — with zero `Arc<Process>` held —
+        // so tracer edits to `orig_rax` / arguments take full effect across seccomp,
+        // LSM, and dispatch, and fatal kills never strand a PCB reference.
+        if crate::process::active_ptrace_count() > 0 {
+            match ptrace::maybe_ptrace_syscall_entry_stop(pid, syscall_num) {
+                ptrace::PtraceSyscallEntryOutcome::Continue => {}
+                ptrace::PtraceSyscallEntryOutcome::Reload {
+                    syscall_num: new_nr,
+                    args: new_args,
+                } => {
+                    syscall_num = new_nr;
+                    args = new_args;
+                    arg0 = new_args[0];
+                    arg1 = new_args[1];
+                    arg2 = new_args[2];
+                    arg3 = new_args[3];
+                    arg4 = new_args[4];
+                    arg5 = new_args[5];
+                }
+                ptrace::PtraceSyscallEntryOutcome::Skip(mut ret_val) => {
+                    if let Some(exit_code) =
+                        ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val)
+                    {
+                        increment_counter(TraceCounter::SyscallExit, 1);
+                        terminate_self_and_halt(pid, exit_code);
+                    }
+                    increment_counter(TraceCounter::SyscallExit, 1);
+                    return ret_val;
+                }
+                ptrace::PtraceSyscallEntryOutcome::Fatal(exit_code) => {
+                    increment_counter(TraceCounter::SyscallExit, 1);
+                    terminate_self_and_halt(pid, exit_code);
+                }
+            }
+        }
         // M0 item 5 (1b-2): SNAPSHOT the live syscall-frame binding into the PCB so
         // a blocked-and-resumed return tail can republish it (`switch_context` zeroes
         // the per-CPU `frame_ptr` on a block, which would otherwise fail-close the
@@ -655,14 +691,6 @@ pub fn syscall_dispatcher(
     // strong count never stays pinned on the abandoned syscall stack.
     if seccomp::syscall_table::drops_entry_proc(syscall_num) {
         entry_proc = None;
-    }
-
-    // Wave 4: Ptrace syscall-entry stop (and pending ATTACH/INTERRUPT tracee-side
-    // safe-point stop) when at least one process is actively traced.
-    if crate::process::active_ptrace_count() > 0 {
-        if let Some(pid) = entry_pid {
-            ptrace::maybe_ptrace_syscall_entry_stop(pid, syscall_num);
-        }
     }
 
     use seccomp::syscall_table::DispatchedSyscall as Sc;
@@ -1575,7 +1603,10 @@ fn finish_syscall_tail(
         // Wave 4: Tracee-side safe-point ptrace stops (post-exec SIGTRAP /
         // PTRACE_EVENT_EXEC, pending ATTACH/INTERRUPT, and PTRACE_SYSCALL exit).
         if crate::process::active_ptrace_count() > 0 {
-            ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val);
+            if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val) {
+                increment_counter(TraceCounter::SyscallExit, 1);
+                terminate_self_and_halt(pid, exit_code);
+            }
         }
     } else {
         drop(entry_proc);

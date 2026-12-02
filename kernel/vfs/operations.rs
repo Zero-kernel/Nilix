@@ -383,7 +383,8 @@ impl Vfs {
             .parent()
             .map(|parent| self.ensure_namespace_table(&parent))
             .transpose()?;
-        let prepared = NamespaceMountTable::try_new(parent.as_deref())?;
+        let retirement = self.retirement()?;
+        let prepared = NamespaceMountTable::try_new(parent.as_deref(), &retirement)?;
         let mut registry = self.mount_tables.write();
         if let Some(table) = registry.get(&ns_id) {
             if is_root_ns {
@@ -1055,12 +1056,11 @@ impl Vfs {
                 }) {
                     return Err(SyscallError::EBUSY);
                 }
-                let replacement = Mount::try_represent_with_attrs(
+                let replacement = Mount::try_represent_with_state(
                     current_src.mount.id,
                     current_src.mount.fs.clone(),
                     Some(&current_dst),
-                    current_src.mount.flags(),
-                    current_src.mount.propagation(),
+                    Arc::clone(&current_src.mount.state),
                     &retirement,
                 )
                 .map_err(crate::manager::fs_error_to_syscall)?;
@@ -1289,14 +1289,16 @@ impl Vfs {
             }
 
             // Ordinary unmount (and MNT_EXPIRE) must reject mounts with active users
-            // (open file descriptions, process cwd/root, or live exec handles);
+            // (open file descriptions, process cwd/root, or live exec handles, including
+            // descriptors opened before MS_MOVE/pivot_root that still share `MountState`);
             // detaching an in-use mount is reserved for `MNT_DETACH`.
             if (flags & MNT_DETACH) == 0 {
                 let target_mount = view
                     .mounts
                     .get(&target_mount_id)
                     .ok_or(SyscallError::EINVAL)?;
-                if Arc::strong_count(target_mount) > 1 {
+                if Arc::strong_count(target_mount) > 1 || Arc::strong_count(&target_mount.state) > 1
+                {
                     target_mount.clear_expire_mark();
                     return Err(SyscallError::EBUSY);
                 }
@@ -6706,5 +6708,153 @@ mod tests {
         );
         vfs.umount2_syscall_with_context("/m1", MNT_EXPIRE, true, opt_ctx())
             .expect("second consecutive idle MNT_EXPIRE unmounts");
+
+        // 8. Child mount namespace clones isolate per-mount flags, propagation,
+        // and busy-umount refcounts from the parent namespace.
+        const MS_MOVE: u64 = 8192;
+        vfs.mount_syscall_with_context(
+            None,
+            "/m1",
+            Some("tmpfs"),
+            MS_NOEXEC,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("mount /m1 with MS_NOEXEC");
+        let bin2 = vfs
+            .create_trusted("/m1/app", FileMode::regular(0o755))
+            .unwrap();
+        bin2.write_at(0, b"\x7fELF-NS").unwrap();
+        drop(bin2);
+
+        let child_ns = MountNamespace::new_child(ROOT_MNT_NAMESPACE.clone()).unwrap();
+        vfs.materialize_namespace(&child_ns).unwrap();
+        let child_ctx = || vfs.trusted_context(&child_ns).unwrap();
+
+        // Child clears MS_NOEXEC and marks /m1 unbindable.
+        vfs.mount_syscall_with_context(
+            None,
+            "/m1",
+            None,
+            MS_REMOUNT,
+            None,
+            true,
+            Some(child_ctx()),
+        )
+        .expect("child remount clearing MS_NOEXEC");
+        vfs.mount_syscall_with_context(
+            None,
+            "/m1",
+            None,
+            MS_UNBINDABLE,
+            None,
+            true,
+            Some(child_ctx()),
+        )
+        .expect("child set MS_UNBINDABLE");
+
+        // Child can exec, but parent MUST still enforce MS_NOEXEC and stay private.
+        let (_, _, child_exec) = vfs
+            .read_exec_using_sink("/m1/app", child_ctx(), |_| Ok(()))
+            .expect("child cleared MS_NOEXEC");
+        drop(child_exec);
+        assert!(matches!(
+            vfs.read_exec_using_sink("/m1/app", root_ctx(), |_| Ok(())),
+            Err(SyscallError::EACCES)
+        ));
+        let parent_m1 = vfs
+            .lookup_using("/m1", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap();
+        assert!(!parent_m1.mount.is_unbindable());
+        drop(parent_m1);
+
+        // Parent's idle /m1 MUST unmount cleanly despite child_ns existing.
+        vfs.umount2_syscall_with_context("/m1", 0, true, opt_ctx())
+            .expect("parent idle mount must not be pinned by child namespace");
+        vfs.remove_namespace_id(child_ns.id());
+
+        // 9. MS_MOVE preserves live MountState (flags, active_writers, busy refcount)
+        // across pre-move open descriptors.
+        vfs.mount_syscall_with_context(None, "/m1", Some("tmpfs"), 0, None, true, opt_ctx())
+            .expect("mount /m1 RW");
+        let f_move = vfs
+            .create_trusted("/m1/data", FileMode::regular(0o644))
+            .unwrap();
+        f_move.write_at(0, b"before-move").unwrap();
+        drop(f_move);
+        let (pre_move_rw, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/m1/data",
+                OpenFlags::from_bits(OpenFlags::O_RDWR),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        vfs.mount_syscall_with_context(Some("/m1"), "/m2", None, MS_MOVE, None, true, opt_ctx())
+            .expect("MS_MOVE /m1 -> /m2");
+        // Pre-move writer MUST still block RW->RO remount and ordinary umount on /m2.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                None,
+                "/m2",
+                None,
+                MS_REMOUNT | MS_RDONLY,
+                None,
+                true,
+                opt_ctx(),
+            ),
+            Err(SyscallError::EBUSY)
+        );
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx()),
+            Err(SyscallError::EBUSY)
+        );
+        drop(pre_move_rw);
+
+        // Open a pre-remount FD, remount RO, and verify live flag visibility + busy check.
+        let (pre_ro_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/m2/data",
+                OpenFlags::from_bits(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        vfs.mount_syscall_with_context(
+            None,
+            "/m2",
+            None,
+            MS_REMOUNT | MS_RDONLY,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("remount /m2 RO after writers closed");
+        let handle = pre_ro_fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+        assert!(
+            handle.pinned_mount().is_some_and(|m| m.is_readonly()),
+            "existing descriptor must observe live MS_RDONLY after MS_MOVE + MS_REMOUNT"
+        );
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx()),
+            Err(SyscallError::EBUSY)
+        );
+        drop(pre_ro_fd);
+        vfs.umount2_syscall_with_context("/m2", 0, true, opt_ctx())
+            .expect("unmount /m2 after closing last descriptor");
     }
 }

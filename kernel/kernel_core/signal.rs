@@ -1382,6 +1382,7 @@ pub fn should_abort_pending_block(proc: &crate::process::Process) -> bool {
     proc.pending_kill
         .load(core::sync::atomic::Ordering::Acquire)
         || proc.exec_handoff.is_some()
+        || proc.ptrace_request_stop_sig != 0
         || signal_is_deliverable(
             proc.wait_pending_bits(),
             proc.blocked,

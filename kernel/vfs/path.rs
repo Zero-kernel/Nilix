@@ -50,6 +50,39 @@ pub(crate) const MOUNT_FLAG_NOSYMFOLLOW: u64 = 256;
 pub(crate) const MOUNT_PROP_PRIVATE: u32 = 0;
 pub(crate) const MOUNT_PROP_UNBINDABLE: u32 = 1;
 
+/// Live per-namespace mount policy and busy/writer accounting.
+///
+/// Shared across `MS_MOVE` and `pivot_root` representations of the same logical
+/// mount within a single namespace (so open FDs and handles always observe live
+/// remount flags and contribute to `active_writers` / busy-umount refcounts),
+/// while freshly instantiated when cloning a mount namespace so child namespaces
+/// cannot mutate a parent namespace's mount flags or pin it against unmount.
+pub(crate) struct MountState {
+    /// Persistent Linux `MS_*` mount flags (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`,
+    /// `MS_NOEXEC`, `MS_NOSYMFOLLOW`, etc.).
+    pub flags: AtomicU64,
+    /// Persistent mount propagation mode (`MOUNT_PROP_PRIVATE` or `MOUNT_PROP_UNBINDABLE`).
+    pub propagation: AtomicU32,
+    /// Two-step `MNT_EXPIRE` probe latch (cleared whenever a non-umount operation uses the mount).
+    pub expire_marked: AtomicBool,
+    /// Number of open writable file descriptions pinned to this mount (gates `MS_REMOUNT | MS_RDONLY`).
+    pub active_writers: AtomicUsize,
+    _charge: HeapCharge,
+}
+
+impl MountState {
+    pub(crate) fn try_new(flags: u64, propagation: u32) -> Result<Arc<Self>, FsError> {
+        Arc::try_new(Self {
+            flags: AtomicU64::new(flags),
+            propagation: AtomicU32::new(propagation),
+            expire_marked: AtomicBool::new(false),
+            active_writers: AtomicUsize::new(0),
+            _charge: charge_arc::<Self>()?,
+        })
+        .map_err(|_| FsError::NoMem)
+    }
+}
+
 pub(crate) struct Mount {
     pub id: u64,
     pub fs: Arc<dyn FileSystem>,
@@ -60,15 +93,8 @@ pub(crate) struct Mount {
     pub parent_id: u64,
     pub covered_fs_id: u64,
     pub covered_ino: u64,
-    /// Persistent Linux `MS_*` mount flags (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`,
-    /// `MS_NOEXEC`, `MS_NOSYMFOLLOW`, etc.).
-    pub flags: AtomicU64,
-    /// Persistent mount propagation mode (`MOUNT_PROP_PRIVATE` or `MOUNT_PROP_UNBINDABLE`).
-    pub propagation: AtomicU32,
-    /// Two-step `MNT_EXPIRE` probe latch (cleared whenever a non-umount operation uses the mount).
-    pub expire_marked: AtomicBool,
-    /// Number of open writable file descriptions pinned to this mount (gates `MS_REMOUNT | MS_RDONLY`).
-    pub active_writers: AtomicUsize,
+    /// Live per-namespace mount policy and writer/busy refcount state.
+    pub state: Arc<MountState>,
     _charge: HeapCharge,
 }
 
@@ -113,6 +139,20 @@ impl Mount {
         propagation: u32,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
+        let state = MountState::try_new(flags, propagation)?;
+        Self::try_represent_with_state(id, fs, covered, state, retirement)
+    }
+
+    /// Replace a mount's ancestry within the same namespace while sharing its
+    /// live `MountState` (flags, propagation, expire latch, active writers, and
+    /// busy-unmount strong refcount) with existing open descriptors/handles.
+    pub(crate) fn try_represent_with_state(
+        id: u64,
+        fs: Arc<dyn FileSystem>,
+        covered: Option<&ResolvedPath>,
+        state: Arc<MountState>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
         let (parent_id, covered_fs_id, covered_ino) = match covered {
             Some(path) => (path.mount.id, path.inode.fs_id(), path.inode.ino()),
             None => (0, 0, 0),
@@ -129,10 +169,7 @@ impl Mount {
             parent_id,
             covered_fs_id,
             covered_ino,
-            flags: AtomicU64::new(flags),
-            propagation: AtomicU32::new(propagation),
-            expire_marked: AtomicBool::new(false),
-            active_writers: AtomicUsize::new(0),
+            state,
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
@@ -140,69 +177,70 @@ impl Mount {
 
     #[inline]
     pub(crate) fn flags(&self) -> u64 {
-        self.flags.load(Ordering::Acquire)
+        self.state.flags.load(Ordering::Acquire)
     }
 
     #[inline]
     pub(crate) fn set_flags(&self, flags: u64) {
-        self.flags.store(flags, Ordering::Release);
+        self.state.flags.store(flags, Ordering::Release);
     }
 
     #[inline]
     pub(crate) fn is_readonly(&self) -> bool {
-        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_RDONLY) != 0
+        (self.state.flags.load(Ordering::Acquire) & MOUNT_FLAG_RDONLY) != 0
     }
 
     #[inline]
     pub(crate) fn is_nosuid(&self) -> bool {
-        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOSUID) != 0
+        (self.state.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOSUID) != 0
     }
 
     #[inline]
     pub(crate) fn is_nodev(&self) -> bool {
-        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_NODEV) != 0
+        (self.state.flags.load(Ordering::Acquire) & MOUNT_FLAG_NODEV) != 0
     }
 
     #[inline]
     pub(crate) fn is_noexec(&self) -> bool {
-        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOEXEC) != 0
+        (self.state.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOEXEC) != 0
     }
 
     #[inline]
     pub(crate) fn is_nosymfollow(&self) -> bool {
-        (self.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOSYMFOLLOW) != 0
+        (self.state.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOSYMFOLLOW) != 0
     }
 
     #[inline]
     pub(crate) fn propagation(&self) -> u32 {
-        self.propagation.load(Ordering::Acquire)
+        self.state.propagation.load(Ordering::Acquire)
     }
 
     #[inline]
     pub(crate) fn set_propagation(&self, prop: u32) {
-        self.propagation.store(prop, Ordering::Release);
+        self.state.propagation.store(prop, Ordering::Release);
     }
 
     #[inline]
     pub(crate) fn is_unbindable(&self) -> bool {
-        self.propagation.load(Ordering::Acquire) == MOUNT_PROP_UNBINDABLE
+        self.state.propagation.load(Ordering::Acquire) == MOUNT_PROP_UNBINDABLE
     }
 
     #[inline]
     pub(crate) fn clear_expire_mark(&self) {
-        if self.expire_marked.load(Ordering::Relaxed) {
-            self.expire_marked.store(false, Ordering::Release);
+        if self.state.expire_marked.load(Ordering::Relaxed) {
+            self.state.expire_marked.store(false, Ordering::Release);
         }
     }
 
     #[inline]
     pub(crate) fn try_mark_or_consume_expire(&self) -> bool {
-        self.expire_marked.swap(true, Ordering::AcqRel)
+        self.state.expire_marked.swap(true, Ordering::AcqRel)
     }
 
     #[inline]
     pub(crate) fn inc_active_writers(&self) {
         let _ = self
+            .state
             .active_writers
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
     }
@@ -210,6 +248,7 @@ impl Mount {
     #[inline]
     pub(crate) fn dec_active_writers(&self) {
         let _ = self
+            .state
             .active_writers
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 Some(n.saturating_sub(1))
@@ -218,7 +257,7 @@ impl Mount {
 
     #[inline]
     pub(crate) fn active_writers(&self) -> usize {
-        self.active_writers.load(Ordering::Acquire)
+        self.state.active_writers.load(Ordering::Acquire)
     }
 
     pub fn root(self: &Arc<Self>, epoch: u64) -> ResolvedPath {
@@ -350,12 +389,11 @@ impl MountView {
             .map_err(|_| FsError::NoMem)?;
         next.epoch = epoch;
         next.root = Some(new_root.mount.id);
-        let root = Mount::try_represent_with_attrs(
+        let root = Mount::try_represent_with_state(
             new_root.mount.id,
             new_root.mount.fs.clone(),
             None,
-            new_root.mount.flags(),
-            new_root.mount.propagation(),
+            Arc::clone(&new_root.mount.state),
             retirement,
         )?;
         next.mounts
@@ -386,12 +424,11 @@ impl MountView {
                     inode: covered,
                     epoch,
                 };
-                let replacement = Mount::try_represent_with_attrs(
+                let replacement = Mount::try_represent_with_state(
                     *id,
                     source.fs.clone(),
                     Some(&attachment),
-                    source.flags(),
-                    source.propagation(),
+                    Arc::clone(&source.state),
                     retirement,
                 )?;
                 next.mounts
@@ -415,17 +452,57 @@ pub(crate) struct NamespaceMountTable {
 }
 
 impl NamespaceMountTable {
-    pub fn try_new(parent: Option<&Self>) -> Result<Arc<Self>, FsError> {
+    pub fn try_new(
+        parent: Option<&Self>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
         let mut view = MountView::empty();
         if let Some(parent) = parent {
             let source = parent.view.read();
             view.mounts
                 .try_reserve(source.mounts.len())
                 .map_err(|_| FsError::NoMem)?;
-            for (id, mount) in source.mounts.iter() {
-                view.mounts
-                    .try_insert(*id, mount.clone())
-                    .map_err(|_| FsError::NoMem)?;
+            // Clone each mount with an isolated `MountState` (copying current
+            // flags and propagation while resetting writer/busy refcounts) and
+            // re-link parent edges inside the new namespace's own mount graph.
+            // Sharing `mount.fs` keeps the backing filesystem identical while
+            // ensuring remounts, propagation edits, and ordinary umounts stay
+            // isolated between parent and child mount namespaces.
+            while view.mounts.len() < source.mounts.len() {
+                let before = view.mounts.len();
+                for (id, src_mount) in source.mounts.iter() {
+                    if view.mounts.contains_key(id) {
+                        continue;
+                    }
+                    let attachment = match (src_mount.parent.as_ref(), src_mount.covered.as_ref()) {
+                        (None, _) => None,
+                        (Some(parent_edge), Some(covered_inode)) => {
+                            let Some(cloned_parent) = view.mounts.get(&parent_edge.id) else {
+                                continue;
+                            };
+                            Some(ResolvedPath {
+                                mount: cloned_parent.clone(),
+                                inode: covered_inode.clone(),
+                                epoch: source.epoch,
+                            })
+                        }
+                        (Some(_), None) => return Err(FsError::Invalid),
+                    };
+                    let cloned = Mount::try_represent_with_attrs(
+                        *id,
+                        src_mount.fs.clone(),
+                        attachment.as_ref(),
+                        src_mount.flags(),
+                        src_mount.propagation(),
+                        retirement,
+                    )?;
+                    view.mounts
+                        .try_insert(*id, cloned)
+                        .map_err(|_| FsError::NoMem)?;
+                }
+                if before == view.mounts.len() {
+                    return Err(FsError::Invalid);
+                }
             }
             view.root = source.root;
             view.epoch = source.epoch;

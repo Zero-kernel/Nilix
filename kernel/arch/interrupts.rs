@@ -1293,11 +1293,12 @@ extern "C" fn debug_handler(
         }
 
         // Wave 4: Turn a Ring-3 PTRACE_SINGLESTEP `#DB` trap into a waitable
-        // ptrace SIGTRAP stop before the tracee executes another instruction.
+        // ptrace SIGTRAP stop while preserving true user `RCX`/`R11` GPRs
+        // independently from hardware `RIP`/`RFLAGS`.
         if kernel_core::process::active_ptrace_count() > 0 {
             let mut frame = kernel_core::SyscallFrame {
                 rax: gprs.rax,
-                rcx: stack_frame.instruction_pointer.as_u64(),
+                rcx: gprs.rcx,
                 rdx: gprs.rdx,
                 rbx: gprs.rbx,
                 rsp: stack_frame.stack_pointer.as_u64(),
@@ -1307,36 +1308,47 @@ extern "C" fn debug_handler(
                 r8: gprs.r8,
                 r9: gprs.r9,
                 r10: gprs.r10,
-                r11: stack_frame.cpu_flags.bits(),
+                r11: gprs.r11,
                 r12: gprs.r12,
                 r13: gprs.r13,
                 r14: gprs.r14,
                 r15: gprs.r15,
             };
-            if kernel_core::syscall::handle_ptrace_debug_trap(&mut frame) {
-                gprs.rax = frame.rax;
-                gprs.rdx = frame.rdx;
-                gprs.rbx = frame.rbx;
-                gprs.rbp = frame.rbp;
-                gprs.rsi = frame.rsi;
-                gprs.rdi = frame.rdi;
-                gprs.r8 = frame.r8;
-                gprs.r9 = frame.r9;
-                gprs.r10 = frame.r10;
-                gprs.r12 = frame.r12;
-                gprs.r13 = frame.r13;
-                gprs.r14 = frame.r14;
-                gprs.r15 = frame.r15;
-                // Sanitize return RIP/RSP/RFLAGS before returning to Ring 3.
-                if frame.rcx < 0x0000_8000_0000_0000 {
-                    stack_frame.instruction_pointer = x86_64::VirtAddr::new(frame.rcx);
+            let mut rip = stack_frame.instruction_pointer.as_u64();
+            let mut rflags = stack_frame.cpu_flags.bits();
+            match kernel_core::syscall::handle_ptrace_debug_trap(&mut frame, &mut rip, &mut rflags)
+            {
+                kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+                kernel_core::syscall::PtraceTrapOutcome::Resumed => {
+                    gprs.rax = frame.rax;
+                    gprs.rcx = frame.rcx;
+                    gprs.rdx = frame.rdx;
+                    gprs.rbx = frame.rbx;
+                    gprs.rbp = frame.rbp;
+                    gprs.rsi = frame.rsi;
+                    gprs.rdi = frame.rdi;
+                    gprs.r8 = frame.r8;
+                    gprs.r9 = frame.r9;
+                    gprs.r10 = frame.r10;
+                    gprs.r11 = frame.r11;
+                    gprs.r12 = frame.r12;
+                    gprs.r13 = frame.r13;
+                    gprs.r14 = frame.r14;
+                    gprs.r15 = frame.r15;
+                    // Sanitize return RIP/RSP/RFLAGS before returning to Ring 3.
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
+                    if frame.rsp < 0x0000_8000_0000_0000 {
+                        stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
+                    }
+                    stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                        (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                    );
                 }
-                if frame.rsp < 0x0000_8000_0000_0000 {
-                    stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
+                kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
+                    kernel_core::process::terminate_self_and_halt(pid, code);
                 }
-                stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
-                    (frame.r11 & crate::syscall::RFLAGS_USER_MASK) | 0x202,
-                );
             }
         }
     }
@@ -2711,6 +2723,64 @@ extern "C" fn timer_interrupt_body(
         x86_interrupts::enable();
         debug_assert!(x86_interrupts::are_enabled());
         kernel_core::drain_requested_soft_progress();
+        // Wave 4: Deliver pending per-thread PTRACE_ATTACH / PTRACE_INTERRUPT
+        // stops to CPU-bound Ring-3 tracees at this safe CPL3 progress point
+        // (EOI/FPU done, irq_count == 0, IRQs enabled, no kernel locks held).
+        if kernel_core::process::active_ptrace_count() > 0 {
+            let mut frame = kernel_core::SyscallFrame {
+                rax: gpr.rax,
+                rcx: gpr.rcx,
+                rdx: gpr.rdx,
+                rbx: gpr.rbx,
+                rsp: stack_frame.stack_pointer.as_u64(),
+                rbp: gpr.rbp,
+                rsi: gpr.rsi,
+                rdi: gpr.rdi,
+                r8: gpr.r8,
+                r9: gpr.r9,
+                r10: gpr.r10,
+                r11: gpr.r11,
+                r12: gpr.r12,
+                r13: gpr.r13,
+                r14: gpr.r14,
+                r15: gpr.r15,
+            };
+            let mut rip = stack_frame.instruction_pointer.as_u64();
+            let mut rflags = stack_frame.cpu_flags.bits();
+            match kernel_core::syscall::handle_ptrace_irq_stop(&mut frame, &mut rip, &mut rflags) {
+                kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+                kernel_core::syscall::PtraceTrapOutcome::Resumed => {
+                    gpr.rax = frame.rax;
+                    gpr.rcx = frame.rcx;
+                    gpr.rdx = frame.rdx;
+                    gpr.rbx = frame.rbx;
+                    gpr.rbp = frame.rbp;
+                    gpr.rsi = frame.rsi;
+                    gpr.rdi = frame.rdi;
+                    gpr.r8 = frame.r8;
+                    gpr.r9 = frame.r9;
+                    gpr.r10 = frame.r10;
+                    gpr.r11 = frame.r11;
+                    gpr.r12 = frame.r12;
+                    gpr.r13 = frame.r13;
+                    gpr.r14 = frame.r14;
+                    gpr.r15 = frame.r15;
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
+                    if frame.rsp < 0x0000_8000_0000_0000 {
+                        stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
+                    }
+                    stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                        (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                    );
+                }
+                kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
+                    x86_interrupts::disable();
+                    kernel_core::process::terminate_self_and_halt(pid, code);
+                }
+            }
+        }
         x86_interrupts::disable();
         debug_assert!(!x86_interrupts::are_enabled());
     }

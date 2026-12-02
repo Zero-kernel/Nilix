@@ -3347,25 +3347,31 @@ where
             }
         };
 
-        // Wave 4: Check inline cached exit reports for non-child tracees whose
+        // Wave 4: Check queued exit reports for non-child tracees whose
         // natural parent already reaped their zombie before this tracer waited.
         if opts.exited && crate::process::active_ptrace_count() > 0 {
             let cached_match = {
-                let proc = parent.lock();
-                proc.ptrace_exit_reports
-                    .iter()
-                    .enumerate()
-                    .find_map(|(idx, slot)| {
-                        let rep = (*slot)?;
-                        let matched = match target {
-                            WaitTarget::Any => true,
-                            WaitTarget::Pid(want) => rep.view_pid == want,
-                            WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
-                        };
-                        matched.then_some((idx, rep))
-                    })
+                let mut proc = parent.lock();
+                proc.ptrace_exit_reports.iter_mut().find_map(|rep| {
+                    if rep.claimed {
+                        return None;
+                    }
+                    let matched = match target {
+                        WaitTarget::Any => true,
+                        WaitTarget::Pid(want) => rep.view_pid == want,
+                        WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                    };
+                    if matched {
+                        if !nowait {
+                            rep.claimed = true;
+                        }
+                        Some(*rep)
+                    } else {
+                        None
+                    }
+                })
             };
-            if let Some((slot_idx, rep)) = cached_match {
+            if let Some(rep) = cached_match {
                 let outcome = WaitOutcome {
                     global_pid: rep.global_pid,
                     view_pid: rep.view_pid,
@@ -3373,14 +3379,31 @@ where
                 };
                 if let Err(e) = publish(&outcome) {
                     let mut proc = parent.lock();
+                    if !nowait {
+                        if let Some(slot) = proc.ptrace_exit_reports.iter_mut().find(|r| {
+                            r.claimed
+                                && r.global_pid == rep.global_pid
+                                && r.view_pid == rep.view_pid
+                                && r.exit_code == rep.exit_code
+                        }) {
+                            slot.claimed = false;
+                        }
+                    }
                     proc.enter_ready_at(crate::get_ticks());
                     proc.waiting_child = None;
                     return Err(e);
                 }
                 let mut proc = parent.lock();
-                if !nowait && proc.ptrace_exit_reports[slot_idx] == Some(rep) {
-                    proc.ptrace_exit_reports[slot_idx] = None;
-                    crate::process::dec_active_ptrace_count();
+                if !nowait {
+                    if let Some(pos) = proc.ptrace_exit_reports.iter().position(|r| {
+                        r.claimed
+                            && r.global_pid == rep.global_pid
+                            && r.view_pid == rep.view_pid
+                            && r.exit_code == rep.exit_code
+                    }) {
+                        proc.ptrace_exit_reports.remove(pos);
+                        crate::process::dec_active_ptrace_count();
+                    }
                 }
                 proc.waiting_child = None;
                 proc.enter_ready_at(crate::get_ticks());
@@ -3542,13 +3565,9 @@ where
                             child.ptrace_stop_pending = false;
                             child.ptrace_stop_event_code = 0;
                         }
-                        let kind = if ev_code != 0 {
-                            WaitEventKind::PtraceEvent {
-                                sig,
-                                event: ev_code,
-                            }
-                        } else {
-                            WaitEventKind::Stopped(sig)
+                        let kind = WaitEventKind::PtraceEvent {
+                            sig,
+                            event: ev_code,
                         };
                         reported_child = Some((*child_pid, kind, view_pid, true));
                         break;
@@ -3903,40 +3922,41 @@ where
             ProcessId,
             Option<(ProcessId, u64)>,
         )> = None;
-        // Cached non-child ptrace exit report found on a member PCB.
-        let mut cached_report: Option<(ProcessId, usize, crate::process::PtraceExitReport)> = None;
+        // Cached non-child ptrace exit report claimed from a member PCB.
+        let mut cached_report: Option<(ProcessId, crate::process::PtraceExitReport)> = None;
         let ptrace_active = crate::process::active_ptrace_count() > 0;
         'scan: {
             let table = crate::process::PROCESS_TABLE.lock();
             for (slot_pid, slot) in table.iter().enumerate() {
                 let Some(arc) = slot else { continue };
-                let p = arc.lock();
+                let mut p = arc.lock();
                 if Arc::ptr_eq(&p.thread_group, group) {
+                    if opts.exited && ptrace_active && cached_report.is_none() {
+                        for rep in p.ptrace_exit_reports.iter_mut() {
+                            if rep.claimed {
+                                continue;
+                            }
+                            let matched = match target {
+                                WaitTarget::Any => true,
+                                WaitTarget::Pid(want) => rep.view_pid == want,
+                                WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                            };
+                            if matched {
+                                if !nowait {
+                                    rep.claimed = true;
+                                }
+                                cached_report = Some((slot_pid, *rep));
+                                break 'scan;
+                            }
+                        }
+                    }
                     if members.len() == members.capacity() {
                         // The group grew since the reserve; size again.
                         grew = true;
                         break 'scan;
                     }
                     members.push((slot_pid, p.generation));
-                    if opts.exited && ptrace_active && cached_report.is_none() {
-                        for (idx, rslot) in p.ptrace_exit_reports.iter().enumerate() {
-                            if let Some(rep) = *rslot {
-                                let matched = match target {
-                                    WaitTarget::Any => true,
-                                    WaitTarget::Pid(want) => rep.view_pid == want,
-                                    WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
-                                };
-                                if matched {
-                                    cached_report = Some((slot_pid, idx, rep));
-                                    break;
-                                }
-                            }
-                        }
-                    }
                 }
-            }
-            if cached_report.is_some() {
-                break 'scan;
             }
             for (child_pid, slot) in table.iter().enumerate() {
                 let Some(arc) = slot else { continue };
@@ -4063,13 +4083,9 @@ where
                             child.ptrace_stop_pending = false;
                             child.ptrace_stop_event_code = 0;
                         }
-                        let kind = if ev_code != 0 {
-                            WaitEventKind::PtraceEvent {
-                                sig,
-                                event: ev_code,
-                            }
-                        } else {
-                            WaitEventKind::Stopped(sig)
+                        let kind = WaitEventKind::PtraceEvent {
+                            sig,
+                            event: ev_code,
                         };
                         found = Some((child_pid, kind, view_pid, Some(owner)));
                         break;
@@ -4107,18 +4123,38 @@ where
         if grew {
             continue;
         }
-        if let Some((owner_pid, slot_idx, rep)) = cached_report {
+        if let Some((owner_pid, rep)) = cached_report {
             let outcome = WaitOutcome {
                 global_pid: rep.global_pid,
                 view_pid: rep.view_pid,
                 event: WaitEventKind::Exited(rep.exit_code),
             };
-            publish(&outcome)?;
+            if let Err(e) = publish(&outcome) {
+                if !nowait {
+                    if let Some(owner_arc) = get_process(owner_pid) {
+                        let mut owner = owner_arc.lock();
+                        if let Some(slot) = owner.ptrace_exit_reports.iter_mut().find(|r| {
+                            r.claimed
+                                && r.global_pid == rep.global_pid
+                                && r.view_pid == rep.view_pid
+                                && r.exit_code == rep.exit_code
+                        }) {
+                            slot.claimed = false;
+                        }
+                    }
+                }
+                return Err(e);
+            }
             if !nowait {
                 if let Some(owner_arc) = get_process(owner_pid) {
                     let mut owner = owner_arc.lock();
-                    if owner.ptrace_exit_reports[slot_idx] == Some(rep) {
-                        owner.ptrace_exit_reports[slot_idx] = None;
+                    if let Some(pos) = owner.ptrace_exit_reports.iter().position(|r| {
+                        r.claimed
+                            && r.global_pid == rep.global_pid
+                            && r.view_pid == rep.view_pid
+                            && r.exit_code == rep.exit_code
+                    }) {
+                        owner.ptrace_exit_reports.remove(pos);
                         crate::process::dec_active_ptrace_count();
                     }
                 }
