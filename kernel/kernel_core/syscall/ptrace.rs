@@ -2379,9 +2379,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 p.ptrace_stopped = false;
                 p.ptrace_stop_pending = false;
                 p.ptrace_stop_sig = 0;
-                p.ptrace_irq_rip_rflags = None;
-                p.ptrace_injected_sig = None;
-                p.ptrace_injected_siginfo = None;
+                // Preserve any in-flight `ptrace_irq_rip_rflags` or detach-injected
+                // signal payload until the tracee finishes consuming them.
                 inc_active_ptrace_count();
                 true
             }
@@ -2674,9 +2673,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             t.ptrace_single_step = false;
             t.ptrace_disarm_tf = false;
             t.ptrace_stop_event_code = 0;
-            t.ptrace_irq_rip_rflags = None;
-            t.ptrace_injected_sig = None;
-            t.ptrace_injected_siginfo = None;
+            // Preserve any pending `ptrace_irq_rip_rflags` or detach-approved
+            // signal payload from a prior tracer until the tracee consumes them.
             inc_active_ptrace_count();
             if !is_seize {
                 let sender_ns_pid = translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);

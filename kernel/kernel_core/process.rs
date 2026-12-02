@@ -19002,13 +19002,13 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                         if let Some((_, ref mut rf)) = proc.ptrace_irq_rip_rflags {
                             *rf &= !RFLAGS_TF_BIT;
                             cleared_in_frame = true;
-                        }
-                        if proc.ptrace_stopped
+                        } else if proc.ptrace_stopped
                             && proc.saved_frame_ptr != 0
                             && proc.saved_frame_owner == tracee_pid as u64
                         {
-                            // SAFETY: tracee is parked in ptrace stop with its own
-                            // live `SyscallFrame` pinned on its kernel stack.
+                            // SAFETY: tracee is parked in a syscall-entry/exit ptrace
+                            // stop (no `ptrace_irq_rip_rflags` overlay), so `r11` holds
+                            // user `RFLAGS` on its pinned kernel-stack `SyscallFrame`.
                             unsafe {
                                 (*(proc.saved_frame_ptr as *mut crate::syscall::SyscallFrame))
                                     .r11 &= !RFLAGS_TF_BIT;
