@@ -3496,11 +3496,19 @@ where
         // Wave 4: When ptrace is active, merge any non-child tracees owned by
         // this caller into the candidate list.
         let child_list = if crate::process::active_ptrace_count() > 0 {
-            let extra = crate::process::collect_ptrace_tracees(
+            let extra = match crate::process::collect_ptrace_tracees(
                 pid,
                 parent_generation,
                 child_list.as_slice(),
-            );
+            ) {
+                Ok(extra) => extra,
+                Err(()) => {
+                    let mut proc = parent.lock();
+                    proc.enter_ready_at(crate::get_ticks());
+                    proc.waiting_child = None;
+                    return Err(SyscallError::ENOMEM);
+                }
+            };
             if extra.is_empty() && child_list.as_slice().is_empty() {
                 let mut proc = parent.lock();
                 // Recheck `ptrace_exit_reports` under lock before returning ECHILD:

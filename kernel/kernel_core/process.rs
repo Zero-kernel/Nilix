@@ -18449,15 +18449,16 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
 
 /// Collect PIDs of live or exited non-child tracees currently attached to
 /// `(tracer_pid, tracer_generation)` that are not already in `existing_children`.
-/// Uses fallible `AdmittedVec` (`HeapClass::CoreProcess`).
+/// Uses fallible `AdmittedVec` (`HeapClass::CoreProcess`) and propagates
+/// admission failures (`Err(())`) so waiters never silently observe `ECHILD`.
 pub(crate) fn collect_ptrace_tracees(
     tracer_pid: ProcessId,
     tracer_generation: u64,
     existing_children: &[ProcessId],
-) -> AdmittedVec<ProcessId> {
+) -> Result<AdmittedVec<ProcessId>, ()> {
     let mut out = AdmittedVec::new(HeapClass::CoreProcess);
     if active_ptrace_count() == 0 {
-        return out;
+        return Ok(out);
     }
     let table = PROCESS_TABLE.read();
     for slot in table.iter() {
@@ -18469,10 +18470,10 @@ pub(crate) fn collect_ptrace_tracees(
             proc.tracer_pid == Some(tracer_pid) && proc.tracer_generation == tracer_generation;
         let owned_exited = proc.ptrace_exit_tracer == Some((tracer_pid, tracer_generation));
         if (owned_live || owned_exited) && !existing_children.contains(&proc.pid) {
-            let _ = out.try_push(proc.pid);
+            out.try_push(proc.pid).map_err(|_| ())?;
         }
     }
-    out
+    Ok(out)
 }
 
 /// GAP-5 G8 (review D3): a child of a member of `group` became reportable.

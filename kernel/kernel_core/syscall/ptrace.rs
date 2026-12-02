@@ -2024,7 +2024,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
     // ------------------------------------------------------------------------
     if request == PTRACE_TRACEME {
         let (
-            ppid,
+            own_ppid,
+            self_tgid,
             self_ctx,
             self_user_ns,
             self_mm_user_ns,
@@ -2039,9 +2040,6 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         ) = {
             let p = caller_arc.lock();
             if p.tracer_pid.is_some() {
-                return Err(SyscallError::EPERM);
-            }
-            if p.ppid == 0 || p.ppid == caller_pid {
                 return Err(SyscallError::EPERM);
             }
             let creds_arc = p.shared_credentials();
@@ -2061,6 +2059,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             drop(creds);
             (
                 p.ppid,
+                p.tgid,
                 lsm_process_ctx_from(&p)?,
                 user_ns,
                 mm_user_ns,
@@ -2074,6 +2073,16 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 cap_perm,
             )
         };
+        // Non-leader CLONE_THREAD tasks record `ppid == 0` and inherit their
+        // real parent from the thread-group leader (matching `sys_getppid`).
+        let ppid = if self_tgid != caller_pid {
+            get_process(self_tgid).map_or(own_ppid, |leader| leader.lock().ppid)
+        } else {
+            own_ppid
+        };
+        if ppid == 0 || ppid == caller_pid || ppid == self_tgid {
+            return Err(SyscallError::EPERM);
+        }
         let parent_arc = get_process(ppid).ok_or(SyscallError::EPERM)?;
         let (parent_gen, parent_ctx, privileged_attach) = {
             let mut parent = parent_arc.lock();
@@ -2192,9 +2201,17 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             priv2
         };
 
-        let attach_ok = {
+        let parent_still_matches = if self_tgid != caller_pid {
+            get_process(self_tgid).is_some_and(|leader| leader.lock().ppid == ppid)
+        } else {
+            true
+        };
+        let attach_ok = if !parent_still_matches {
+            false
+        } else {
             let mut p = caller_arc.lock();
-            if p.tracer_pid.is_some() || p.ppid != ppid {
+            let own_parent_ok = self_tgid != caller_pid || p.ppid == ppid;
+            if p.tracer_pid.is_some() || !own_parent_ok {
                 false
             } else {
                 p.tracer_pid = Some(ppid);

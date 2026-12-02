@@ -2264,6 +2264,7 @@ impl Vfs {
     pub fn readlink(&self, name: &str) -> Result<String, FsError> {
         let context = OperationContext::current()?;
         let path = self.lookup_using(name, ResolveFlags::empty(), FinalLink::Return, &context)?;
+        path.mount.clear_expire_mark();
         if !path.inode.is_symlink() {
             return Err(FsError::Invalid);
         }
@@ -3569,6 +3570,7 @@ impl Vfs {
             )?
             .found()
         })?;
+        path.mount.clear_expire_mark();
         if !path.inode.is_symlink() {
             return Err(FsError::Invalid);
         }
@@ -3611,6 +3613,7 @@ impl Vfs {
             )?
             .found()
         })?;
+        path.mount.clear_expire_mark();
         if !path.inode.is_symlink() {
             return Err(FsError::Invalid);
         }
@@ -4155,6 +4158,7 @@ impl Vfs {
         let context = OperationContext::current_for_path(name)?;
         let resolved =
             self.lookup_using(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
+        resolved.mount.clear_expire_mark();
         let mut stat = resolved.mount.fs.statfs()?;
         stat.f_flags |= resolved.mount.statfs_flags();
         Ok(stat)
