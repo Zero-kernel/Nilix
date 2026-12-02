@@ -16,7 +16,7 @@ use crate::process::{
     try_mark_job_control_stopped_locked, wait_should_abort, Process, ProcessArc, ProcessId,
     ProcessState,
 };
-use crate::signal::{Signal, TRAP_BRKPT, TRAP_TRACE};
+use crate::signal::{Signal, TRAP_TRACE};
 use crate::usercopy::MMAP_MIN_ADDR;
 use alloc::sync::Arc;
 use core::mem::size_of;
@@ -2153,13 +2153,24 @@ fn park_ring3_interrupt_stop(
                     None,
                 )
             }
-            Ring3TrapKind::Breakpoint => (
-                Signal::SIGTRAP.as_u8(),
-                0u8,
-                Some(make_ptrace_trap_siginfo(TRAP_BRKPT, *rip)),
-                true,
-                None,
-            ),
+            Ring3TrapKind::Breakpoint => {
+                // Linux x86-64 `#BP` (`int3`): `force_sig(SIGTRAP)` sends
+                // `si_code = SI_KERNEL` with a zeroed payload, while keeping
+                // the post-`int3` RIP in the register frame.
+                let si = crate::signal::SigInfo::from_sender(
+                    Signal::SIGTRAP,
+                    crate::signal::SI_KERNEL,
+                    0,
+                    0,
+                );
+                (
+                    Signal::SIGTRAP.as_u8(),
+                    0u8,
+                    Some(siginfo_to_ptrace_bytes(Signal::SIGTRAP, &si)),
+                    true,
+                    None,
+                )
+            }
             Ring3TrapKind::TimerIrq => {
                 if proc.ptrace_request_stop_sig != 0 {
                     if proc.ptrace_siginfo_uid_pending {
@@ -2478,7 +2489,8 @@ pub fn handle_ptrace_debug_trap(
 }
 
 /// Handle a Ring-3 `#BP` (`int3` software breakpoint) trap on a traced task,
-/// publishing `SIGTRAP` (`TRAP_BRKPT`) and its live user registers to the tracer.
+/// publishing `SIGTRAP` (`SI_KERNEL`, zero payload) and its live user registers
+/// to the tracer.
 pub fn handle_ptrace_breakpoint_trap(
     frame: &mut SyscallFrame,
     rip: &mut u64,
@@ -3903,10 +3915,10 @@ mod wave4_ptrace_tests {
         let raw = siginfo_to_ptrace_bytes(Signal::SIGUSR1, &queued);
         let roundtrip = ptrace_bytes_to_siginfo(Signal::SIGUSR1, &raw);
         assert_eq!(roundtrip, queued);
-        let brk = make_ptrace_trap_siginfo(TRAP_BRKPT, 0x0040_1234);
+        let brk = make_ptrace_trap_siginfo(crate::signal::TRAP_BRKPT, 0x0040_1234);
         assert_eq!(
             i32::from_le_bytes([brk[8], brk[9], brk[10], brk[11]]),
-            TRAP_BRKPT
+            crate::signal::TRAP_BRKPT
         );
         assert_eq!(
             u64::from_le_bytes(brk[16..24].try_into().unwrap()),
@@ -3916,6 +3928,18 @@ mod wave4_ptrace_tests {
             ptrace_bytes_to_siginfo(Signal::SIGTRAP, &brk).addr,
             0x0040_1234
         );
+        let int3_si =
+            crate::signal::SigInfo::from_sender(Signal::SIGTRAP, crate::signal::SI_KERNEL, 0, 0);
+        let int3_wire = siginfo_to_ptrace_bytes(Signal::SIGTRAP, &int3_si);
+        assert_eq!(
+            i32::from_le_bytes(int3_wire[0..4].try_into().unwrap()),
+            Signal::SIGTRAP.as_i32()
+        );
+        assert_eq!(
+            i32::from_le_bytes(int3_wire[8..12].try_into().unwrap()),
+            crate::signal::SI_KERNEL
+        );
+        assert!(int3_wire[16..].iter().all(|&b| b == 0));
 
         // Implicit tracer-exit detach during a signal-delivery stop preserves
         // the intercepted signal and its (possibly edited) siginfo, while

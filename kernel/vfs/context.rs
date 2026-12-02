@@ -22,6 +22,10 @@ pub(crate) struct OperationContext {
     pub umask: u16,
     pub uid: u32,
     pub gid: u32,
+    /// Filesystem UID/GID (`fsuid`/`fsgid`) mapped from `authorization` for
+    /// filesystem ownership defaults (e.g., `tmpfs`/`ramfs` root inode).
+    pub fsuid: u32,
+    pub fsgid: u32,
     /// Effective `CAP_SYS_ADMIN` sampled from `authorization` so mount/umount
     /// authority is tied to the exact credential snapshot verified by `revalidate()`.
     pub has_cap_sys_admin: bool,
@@ -212,7 +216,7 @@ impl OperationContext {
         snapshot_seq: u64,
         cwd_omitted: bool,
     ) -> Result<Self, FsError> {
-        let (uid, gid, has_cap_sys_admin, groups, subject) = {
+        let (uid, gid, fsuid, fsgid, has_cap_sys_admin, groups, subject) = {
             let creds = authorization.read();
             let has_cap_sys_admin = creds.has_cap(kernel_core::process::CAP_SYS_ADMIN);
             let is_root_user_ns = match &user_namespace {
@@ -222,6 +226,8 @@ impl OperationContext {
             if is_root_user_ns {
                 let uid = creds.euid;
                 let gid = creds.egid;
+                let fsuid = creds.fsuid;
+                let fsgid = creds.fsgid;
                 let mut groups = AdmittedVec::new(HeapClass::Vfs);
                 if !creds.supplementary_groups.is_empty() {
                     groups
@@ -232,7 +238,7 @@ impl OperationContext {
                     }
                 }
                 let subject = lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, uid, gid);
-                (uid, gid, has_cap_sys_admin, groups, subject)
+                (uid, gid, fsuid, fsgid, has_cap_sys_admin, groups, subject)
             } else {
                 let uns = user_namespace
                     .as_ref()
@@ -241,6 +247,8 @@ impl OperationContext {
                 let map_gid = |value| uns.map_gid_from_ns(value).ok_or(FsError::PermDenied);
                 let uid = map_uid(creds.euid)?;
                 let gid = map_gid(creds.egid)?;
+                let fsuid = map_uid(creds.fsuid)?;
+                let fsgid = map_gid(creds.fsgid)?;
                 let mut groups = AdmittedVec::new(HeapClass::Vfs);
                 if !creds.supplementary_groups.is_empty() {
                     groups
@@ -260,7 +268,7 @@ impl OperationContext {
                     uid,
                     gid,
                 );
-                (uid, gid, has_cap_sys_admin, groups, subject)
+                (uid, gid, fsuid, fsgid, has_cap_sys_admin, groups, subject)
             }
         };
         if fs.root.is_none() || (!cwd_omitted && fs.cwd.is_none()) {
@@ -276,6 +284,8 @@ impl OperationContext {
             umask,
             uid,
             gid,
+            fsuid,
+            fsgid,
             has_cap_sys_admin,
             groups,
             subject,
@@ -394,6 +404,8 @@ impl OperationContext {
             umask: 0,
             uid: 0,
             gid: 0,
+            fsuid: 0,
+            fsgid: 0,
             has_cap_sys_admin: true,
             groups: AdmittedVec::new(HeapClass::Vfs),
             subject: lsm::ProcessCtx::new(0, 0, 0, 0, 0, 0),

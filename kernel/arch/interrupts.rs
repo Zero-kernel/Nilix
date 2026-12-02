@@ -1529,7 +1529,7 @@ extern "C" fn breakpoint_handler(
                 }
             }
         }
-        // Untraced Ring-3 `int3`: deliver SIGTRAP (`TRAP_BRKPT`) with `si_addr`
+        // Untraced Ring-3 `int3`: deliver SIGTRAP (`SI_KERNEL`, zero payload)
         // to an unblocked user handler (blocking locks + stack growth allowed),
         // terminating only on a confirmed fatal disposition or frame failure.
         if !handled_by_ptrace {

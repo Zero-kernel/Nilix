@@ -3162,7 +3162,14 @@ pub fn deliver_forced_sigtrap_on_exception_return(
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
 ) -> ExceptionSignalOutcome {
-    let siginfo = crate::signal::SigInfo::for_trap(crate::signal::TRAP_BRKPT, interrupted_rip);
+    // Linux x86-64 `exc_int3` -> `do_trap(X86_TRAP_BP)` -> `force_sig(SIGTRAP)`:
+    // `si_code = SI_KERNEL` with zero payload, preserving post-`int3` RIP in the frame.
+    let siginfo = crate::signal::SigInfo::from_sender(
+        crate::signal::Signal::SIGTRAP,
+        crate::signal::SI_KERNEL,
+        0,
+        0,
+    );
     deliver_exception_signal_on_return_inner(
         pid,
         interrupted_rip,

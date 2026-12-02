@@ -1234,8 +1234,8 @@ impl Vfs {
                 // Linux `shmem_fill_super` / `ramfs_fill_super` default the root
                 // inode owner to the mounter's filesystem UID/GID unless overridden.
                 let mut root_mode: u32 = if fs_name == "tmpfs" { 0o1777 } else { 0o755 };
-                let mut root_uid: u32 = context.uid;
-                let mut root_gid: u32 = context.gid;
+                let mut root_uid: u32 = context.fsuid;
+                let mut root_gid: u32 = context.fsgid;
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         if let Some(val) = tok.strip_prefix("mode=") {
@@ -4618,6 +4618,8 @@ mod tests {
         );
         context.uid = uid;
         context.gid = uid;
+        context.fsuid = uid;
+        context.fsgid = uid;
         context.has_cap_sys_admin = uid == 0;
         context.subject = LsmProcessCtx::new(100, 100, uid, uid, uid, uid);
         context
@@ -6840,20 +6842,13 @@ mod tests {
             Err(SyscallError::EOPNOTSUPP)
         );
 
-        // 1b. Optionless tmpfs defaults to mode 01777 and mounter's UID/GID.
-        let mut nonroot_ctx = context_at(&vfs, "/", "/", 0);
-        nonroot_ctx.uid = 1000;
-        nonroot_ctx.gid = 2000;
-        vfs.mount_syscall_with_context(
-            None,
-            "/m2",
-            Some("tmpfs"),
-            0,
-            None,
-            true,
-            Some(nonroot_ctx),
-        )
-        .expect("mount optionless tmpfs");
+        // 1b. Optionless tmpfs defaults to mode 01777 and mounter's fsuid/fsgid
+        // even when effective UID/GID remain 0.
+        let mut fsid_ctx = context_at(&vfs, "/", "/", 0);
+        fsid_ctx.fsuid = 1000;
+        fsid_ctx.fsgid = 2000;
+        vfs.mount_syscall_with_context(None, "/m2", Some("tmpfs"), 0, None, true, Some(fsid_ctx))
+            .expect("mount optionless tmpfs");
         let m2_default_stat = vfs
             .lookup_using("/m2", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
             .unwrap()
