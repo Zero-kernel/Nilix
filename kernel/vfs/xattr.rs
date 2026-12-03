@@ -117,9 +117,58 @@ static XATTR_STORE: RwLock<XattrStore> = RwLock::new(XattrStore::new());
 /// unlink/drop paths skip acquiring `XATTR_STORE` when zero xattrs exist.
 static XATTR_ACTIVE_INODES: AtomicUsize = AtomicUsize::new(0);
 
-/// Remove all extended attributes associated with `(fs_id, ino)`.
+/// Wave 8: Bounded per-inode `file_getattr(468)` / `file_setattr(469)` extended
+/// fsxattr store (cleared automatically alongside xattrs on inode reclamation).
+const FILE_ATTR_MAX_INODES: usize = 4096;
+static FILE_ATTR_STORE: RwLock<AdmittedMap<(u64, u64), kernel_core::syscall::VfsFileAttr>> =
+    RwLock::new(AdmittedMap::new(HeapClass::Vfs));
+static FILE_ATTR_ACTIVE_INODES: AtomicUsize = AtomicUsize::new(0);
+
+/// Read per-inode extended file attributes (`file_getattr`).
+pub fn store_file_getattr(fs_id: u64, ino: u64) -> kernel_core::syscall::VfsFileAttr {
+    if FILE_ATTR_ACTIVE_INODES.load(Ordering::Relaxed) == 0 {
+        return kernel_core::syscall::VfsFileAttr::default();
+    }
+    FILE_ATTR_STORE
+        .read()
+        .get(&(fs_id, ino))
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Update per-inode extended file attributes (`file_setattr`).
+pub fn store_file_setattr(
+    fs_id: u64,
+    ino: u64,
+    attr: kernel_core::syscall::VfsFileAttr,
+) -> Result<(), SyscallError> {
+    let mut store = FILE_ATTR_STORE.write();
+    if attr.fa_xflags == 0 && attr.fa_extsize == 0 && attr.fa_projid == 0 && attr.fa_cowextsize == 0
+    {
+        if store.remove(&(fs_id, ino)).is_some() {
+            FILE_ATTR_ACTIVE_INODES.store(store.len(), Ordering::Release);
+        }
+        return Ok(());
+    }
+    if store.get(&(fs_id, ino)).is_none() && store.len() >= FILE_ATTR_MAX_INODES {
+        return Err(SyscallError::ENOSPC);
+    }
+    store
+        .try_insert((fs_id, ino), attr)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    FILE_ATTR_ACTIVE_INODES.store(store.len(), Ordering::Release);
+    Ok(())
+}
+
+/// Remove all extended attributes and extended file attributes associated with `(fs_id, ino)`.
 #[inline]
 pub fn purge_inode_xattrs(fs_id: u64, ino: u64) {
+    if FILE_ATTR_ACTIVE_INODES.load(Ordering::Relaxed) != 0 {
+        let mut attrs = FILE_ATTR_STORE.write();
+        if attrs.remove(&(fs_id, ino)).is_some() {
+            FILE_ATTR_ACTIVE_INODES.store(attrs.len(), Ordering::Release);
+        }
+    }
     if XATTR_ACTIVE_INODES.load(Ordering::Relaxed) == 0 {
         return;
     }

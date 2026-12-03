@@ -5540,6 +5540,590 @@ impl Vfs {
         Ok(())
     }
 
+    /// Wave 8: `fchroot(472)` - change root directory to an open directory FD.
+    pub fn fchroot(&self, fd: i32) -> Result<(), FsError> {
+        const CAP_SYS_CHROOT: u32 = 18;
+        let context = OperationContext::current()?;
+        let has_cap_chroot = context
+            .with_process(|process| {
+                let proc = process.lock();
+                let creds_arc = proc.shared_credentials();
+                let Ok(creds) = creds_arc.try_read().ok_or(()) else {
+                    return false;
+                };
+                proc.user_ns.is_root() && creds.has_cap(CAP_SYS_CHROOT)
+            })
+            .unwrap_or(false);
+        if !has_cap_chroot {
+            return Err(FsError::NotPermitted);
+        }
+        let handle = Self::fd_file_handle(&context, fd)?;
+        if handle.flags().is_path() {
+            return Err(FsError::BadFd);
+        }
+        let stat = handle.inode().stat()?;
+        if !stat.mode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if !context.permits(&stat, false, false, true) {
+            return Err(FsError::PermDenied);
+        }
+        lsm::hook_file_permission(&context.subject, stat.ino, 1)
+            .map_err(|_| FsError::PermDenied)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        let old = {
+            let _topology = topology::write();
+            let view = table.view.read();
+            context.revalidate()?;
+            let current = handle.resolved_path(&view)?;
+            if !context.permits(&current.inode.stat()?, false, false, true) {
+                return Err(FsError::PermDenied);
+            }
+            let dir_handle = current.directory_handle()?;
+            let mut replacement = context.fs.clone();
+            replacement.generation = replacement
+                .generation
+                .checked_add(1)
+                .ok_or(FsError::Again)?;
+            replacement.root = Some(dir_handle.clone());
+            if !path::is_beneath(
+                &path::handle_path(&context.fs.cwd, &view)?,
+                &current,
+                &view,
+                false,
+            )? {
+                replacement.cwd = Some(dir_handle);
+            }
+            let published = context
+                .with_process(|process| {
+                    let proc = process.lock();
+                    if !Arc::ptr_eq(&proc.mount_ns, context.mount_namespace())
+                        || !Arc::ptr_eq(&proc.user_ns, context.user_namespace())
+                        || !context
+                            .authorization
+                            .as_ref()
+                            .map(|auth| proc.credentials_match_authorization(auth))
+                            .unwrap_or(false)
+                    {
+                        Err(replacement)
+                    } else {
+                        proc.fs.replace_if_matches(&context.fs, replacement)
+                    }
+                })
+                .ok_or(FsError::PermDenied)?;
+            match published {
+                Ok(displaced) => displaced,
+                Err(rejected) => {
+                    drop(rejected);
+                    return Err(FsError::Again);
+                }
+            }
+        };
+        drop(old);
+        Ok(())
+    }
+
+    /// Wave 8: Resolve `(dirfd, path, follow, empty_path)` into a canonical
+    /// absolute path string within the caller's process root (used by `fspick`,
+    /// `open_tree(OPEN_TREE_CLONE)`, and `move_mount`).
+    pub fn resolve_mount_path_at(
+        &self,
+        dirfd: i32,
+        name: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+    ) -> Result<mm::AdmittedString, FsError> {
+        let context = OperationContext::current()?;
+        let path_str = name.unwrap_or("");
+        let base_handle = Self::target_base_handle(&context, dirfd, path_str, empty_path)?;
+        let final_link = if follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        self.observe(&context, |view| {
+            let resolved = Self::resolve_target_in_view(
+                &context,
+                view,
+                dirfd,
+                base_handle.as_ref(),
+                path_str,
+                final_link,
+                empty_path,
+            )?;
+            let root = path::handle_path(&context.fs.root, view)?;
+            let mut cur = resolved;
+            let mut parts: mm::AdmittedVec<mm::AdmittedString> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            for _ in 0..256 {
+                if cur.same(&root) {
+                    break;
+                }
+                let Some((up, comp, _)) = path::parent(&cur, &root, view, true, false)? else {
+                    break;
+                };
+                if !comp.is_empty() {
+                    let s = mm::AdmittedString::try_from_str(mm::HeapClass::Vfs, &comp)
+                        .map_err(|_| FsError::NoMem)?;
+                    parts.try_push(s).map_err(|_| FsError::NoMem)?;
+                }
+                if up.same(&cur) {
+                    break;
+                }
+                cur = up;
+            }
+            if parts.is_empty() {
+                return mm::AdmittedString::try_from_str(mm::HeapClass::Vfs, "/")
+                    .map_err(|_| FsError::NoMem);
+            }
+            let mut out = mm::AdmittedString::new(mm::HeapClass::Vfs);
+            for part in parts.as_slice().iter().rev() {
+                out.try_push_str("/").map_err(|_| FsError::NoMem)?;
+                out.try_push_str(part.as_str())
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            Ok(out)
+        })
+    }
+
+    /// Wave 8: `mount_setattr(442)` - update per-mount flags and propagation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_setattr_at(
+        &self,
+        dirfd: i32,
+        name: Option<&str>,
+        at_flags: u32,
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        recursive: bool,
+    ) -> Result<(), FsError> {
+        const AT_SYMLINK_NOFOLLOW_U32: u32 = 0x100;
+        const AT_EMPTY_PATH_U32: u32 = 0x1000;
+        const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+        const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+        const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+        const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+        const MOUNT_ATTR_NOATIME: u64 = 0x0000_0010;
+        const MOUNT_ATTR_STRICTATIME: u64 = 0x0000_0020;
+        const MOUNT_ATTR_NODIRATIME: u64 = 0x0000_0080;
+        const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x0020_0000;
+        const VALID_ATTRS: u64 = MOUNT_ATTR_RDONLY
+            | MOUNT_ATTR_NOSUID
+            | MOUNT_ATTR_NODEV
+            | MOUNT_ATTR_NOEXEC
+            | MOUNT_ATTR_NOATIME
+            | MOUNT_ATTR_STRICTATIME
+            | MOUNT_ATTR_NODIRATIME
+            | MOUNT_ATTR_NOSYMFOLLOW;
+        const MS_UNBINDABLE: u64 = 1 << 17;
+        const MS_PRIVATE: u64 = 1 << 18;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+
+        if (attr_set & !VALID_ATTRS) != 0 || (attr_clr & !VALID_ATTRS) != 0 {
+            return Err(FsError::Invalid);
+        }
+        let new_prop = match propagation {
+            0 => None,
+            MS_PRIVATE | MS_SLAVE | MS_SHARED => Some(crate::path::MOUNT_PROP_PRIVATE),
+            MS_UNBINDABLE => Some(crate::path::MOUNT_PROP_UNBINDABLE),
+            _ => return Err(FsError::Invalid),
+        };
+        let context = OperationContext::current()?;
+        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
+            return Err(FsError::NotPermitted);
+        }
+        let follow = (at_flags & AT_SYMLINK_NOFOLLOW_U32) == 0;
+        let empty_path = (at_flags & AT_EMPTY_PATH_U32) != 0;
+        let path_str = name.unwrap_or("");
+        let base_handle = Self::target_base_handle(&context, dirfd, path_str, empty_path)?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        let _topology = topology::write();
+        let view = table.view.read();
+        context.revalidate()?;
+        let resolved = Self::resolve_target_in_view(
+            &context,
+            &view,
+            dirfd,
+            base_handle.as_ref(),
+            path_str,
+            if follow {
+                FinalLink::Follow
+            } else {
+                FinalLink::Return
+            },
+            empty_path,
+        )?;
+        let map_attr_to_ms = |bits: u64| -> u64 {
+            let mut f = 0u64;
+            if (bits & MOUNT_ATTR_RDONLY) != 0 {
+                f |= crate::path::MOUNT_FLAG_RDONLY;
+            }
+            if (bits & MOUNT_ATTR_NOSUID) != 0 {
+                f |= crate::path::MOUNT_FLAG_NOSUID;
+            }
+            if (bits & MOUNT_ATTR_NODEV) != 0 {
+                f |= crate::path::MOUNT_FLAG_NODEV;
+            }
+            if (bits & MOUNT_ATTR_NOEXEC) != 0 {
+                f |= crate::path::MOUNT_FLAG_NOEXEC;
+            }
+            if (bits & MOUNT_ATTR_NOATIME) != 0 {
+                f |= crate::path::MOUNT_FLAG_NOATIME;
+            }
+            if (bits & MOUNT_ATTR_NODIRATIME) != 0 {
+                f |= crate::path::MOUNT_FLAG_NODIRATIME;
+            }
+            if (bits & MOUNT_ATTR_NOSYMFOLLOW) != 0 {
+                f |= crate::path::MOUNT_FLAG_NOSYMFOLLOW;
+            }
+            f
+        };
+        let ms_set = map_attr_to_ms(attr_set);
+        let ms_clr = map_attr_to_ms(attr_clr);
+        let target_ids = if recursive {
+            Self::collect_mount_subtree_ids(&view.mounts, resolved.mount.id)
+                .map_err(|_| FsError::NoMem)?
+        } else {
+            let mut single: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            single
+                .try_push(resolved.mount.id)
+                .map_err(|_| FsError::NoMem)?;
+            single
+        };
+        for &mid in target_ids.as_slice() {
+            if let Some(m) = view.mounts.get(&mid) {
+                let updated = (m.flags() & !ms_clr) | ms_set;
+                m.try_set_flags(updated, true)?;
+                if let Some(p) = new_prop {
+                    m.state
+                        .propagation
+                        .store(p, core::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Wave 8: `listmount(458)` - enumerate mount IDs in caller's mount namespace.
+    pub fn listmount_ns(
+        &self,
+        mnt_id: u64,
+        last_mnt_id: u64,
+        reverse: bool,
+        out: &mut [u64],
+    ) -> Result<usize, FsError> {
+        const LSMT_ROOT: u64 = u64::MAX;
+        let context = OperationContext::current()?;
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        let _topology = topology::read();
+        let view = table.view.read();
+        context.revalidate()?;
+
+        let target_parent = if mnt_id == LSMT_ROOT {
+            view.root.ok_or(FsError::NotFound)?
+        } else {
+            if !view.mounts.contains_key(&mnt_id) {
+                return Err(FsError::NotFound);
+            }
+            mnt_id
+        };
+
+        let mut ids: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        for (&id, m) in view.mounts.iter() {
+            let include = if mnt_id == LSMT_ROOT {
+                true
+            } else {
+                m.parent_id == target_parent && id != target_parent
+            };
+            if include {
+                ids.try_push(id).map_err(|_| FsError::NoMem)?;
+            }
+        }
+        if reverse {
+            ids.as_mut_slice().reverse();
+        }
+        let mut written = 0usize;
+        for &id in ids.as_slice() {
+            if last_mnt_id != 0 {
+                if reverse {
+                    if id >= last_mnt_id {
+                        continue;
+                    }
+                } else if id <= last_mnt_id {
+                    continue;
+                }
+            }
+            if written >= out.len() {
+                break;
+            }
+            out[written] = id;
+            written += 1;
+        }
+        Ok(written)
+    }
+
+    /// Wave 8: `statmount(457)` - populate Linux 512-byte `struct statmount` header
+    /// plus trailing NUL-terminated string buffer for `mnt_id` in caller's namespace.
+    pub fn statmount_ns(
+        &self,
+        mnt_id: u64,
+        req_mask: u64,
+        out: &mut [u8],
+    ) -> Result<usize, kernel_core::syscall::SyscallError> {
+        use kernel_core::syscall::SyscallError;
+        const STATMOUNT_HDR_SIZE: usize = 512;
+        const STATMOUNT_SB_BASIC: u64 = 0x0000_0001;
+        const STATMOUNT_MNT_BASIC: u64 = 0x0000_0002;
+        const STATMOUNT_MNT_ROOT: u64 = 0x0000_0008;
+        const STATMOUNT_MNT_POINT: u64 = 0x0000_0010;
+        const STATMOUNT_FS_TYPE: u64 = 0x0000_0020;
+        const STATMOUNT_MNT_NS_ID: u64 = 0x0000_0040;
+        const STATMOUNT_SB_SOURCE: u64 = 0x0000_0200;
+        const STATMOUNT_SUPPORTED_MASK: u64 = 0x0000_1000;
+        const SUPPORTED: u64 = STATMOUNT_SB_BASIC
+            | STATMOUNT_MNT_BASIC
+            | STATMOUNT_MNT_ROOT
+            | STATMOUNT_MNT_POINT
+            | STATMOUNT_FS_TYPE
+            | STATMOUNT_MNT_NS_ID
+            | STATMOUNT_SB_SOURCE
+            | STATMOUNT_SUPPORTED_MASK;
+
+        if out.len() < STATMOUNT_HDR_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        let table = self
+            .ensure_namespace_table(context.mount_namespace())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let _topology = topology::read();
+        let view = table.view.read();
+        context
+            .revalidate()
+            .map_err(crate::manager::fs_error_to_syscall)?;
+
+        let resolved_id = if mnt_id == u64::MAX {
+            view.root.ok_or(SyscallError::ENOENT)?
+        } else {
+            mnt_id
+        };
+        let mount = view.mounts.get(&resolved_id).ok_or(SyscallError::ENOENT)?;
+        let fs_type = mount.fs.fs_type();
+        let sb_source = mount
+            .state
+            .source
+            .as_ref()
+            .map(|s| s.as_str())
+            .unwrap_or(fs_type);
+        let root_path = path::handle_path(&context.fs.root, &view)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let mut mnt_point = mm::AdmittedString::new(mm::HeapClass::Vfs);
+        {
+            let mut cur = mount.root(view.epoch);
+            let mut parts: mm::AdmittedVec<mm::AdmittedString> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            for _ in 0..256 {
+                if cur.same(&root_path) {
+                    break;
+                }
+                let Ok(Some((up, comp, _))) = path::parent(&cur, &root_path, &view, true, false)
+                else {
+                    break;
+                };
+                if !comp.is_empty() {
+                    let s = mm::AdmittedString::try_from_str(mm::HeapClass::Vfs, &comp)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    parts.try_push(s).map_err(|_| SyscallError::ENOMEM)?;
+                }
+                if up.same(&cur) {
+                    break;
+                }
+                cur = up;
+            }
+            if parts.is_empty() {
+                mnt_point
+                    .try_push_str("/")
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            } else {
+                for p in parts.as_slice().iter().rev() {
+                    mnt_point
+                        .try_push_str("/")
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    mnt_point
+                        .try_push_str(p.as_str())
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
+        }
+
+        out[..STATMOUNT_HDR_SIZE].fill(0);
+        let mut str_cursor = 0usize;
+        let append_str =
+            |buf: &mut [u8], cursor: &mut usize, s: &str| -> Result<u32, SyscallError> {
+                let bytes = s.as_bytes();
+                let need = bytes.len().checked_add(1).ok_or(SyscallError::ENOMEM)?;
+                let start = STATMOUNT_HDR_SIZE + *cursor;
+                if start.checked_add(need).is_none_or(|e| e > buf.len()) {
+                    return Err(SyscallError::EOVERFLOW);
+                }
+                buf[start..start + bytes.len()].copy_from_slice(bytes);
+                buf[start + bytes.len()] = 0;
+                let off = *cursor as u32;
+                *cursor += need;
+                Ok(off)
+            };
+
+        let mut got_mask = 0u64;
+        if (req_mask & STATMOUNT_SB_BASIC) != 0 {
+            got_mask |= STATMOUNT_SB_BASIC;
+            let magic: u64 = match fs_type {
+                "ramfs" => 0x8584_58f6,
+                "tmpfs" => 0x0102_1994,
+                "ext2" => 0xef53,
+                "proc" | "procfs" => 0x9fa0,
+                "sysfs" => 0x6265_6572,
+                "cgroup2" => 0x6367_7270,
+                _ => 0x0102_1994,
+            };
+            let sb_flags: u32 = if mount.is_readonly() { 1 } else { 0 };
+            out[24..32].copy_from_slice(&magic.to_ne_bytes());
+            out[32..36].copy_from_slice(&sb_flags.to_ne_bytes());
+        }
+        if (req_mask & STATMOUNT_MNT_BASIC) != 0 {
+            got_mask |= STATMOUNT_MNT_BASIC;
+            let parent_id = if mount.parent_id == 0 {
+                mount.id
+            } else {
+                mount.parent_id
+            };
+            let mflags = mount.flags();
+            let mut mnt_attr = 0u64;
+            if (mflags & crate::path::MOUNT_FLAG_RDONLY) != 0 {
+                mnt_attr |= 0x1;
+            }
+            if (mflags & crate::path::MOUNT_FLAG_NOSUID) != 0 {
+                mnt_attr |= 0x2;
+            }
+            if (mflags & crate::path::MOUNT_FLAG_NODEV) != 0 {
+                mnt_attr |= 0x4;
+            }
+            if (mflags & crate::path::MOUNT_FLAG_NOEXEC) != 0 {
+                mnt_attr |= 0x8;
+            }
+            if (mflags & crate::path::MOUNT_FLAG_NOATIME) != 0 {
+                mnt_attr |= 0x10;
+            }
+            if (mflags & crate::path::MOUNT_FLAG_NODIRATIME) != 0 {
+                mnt_attr |= 0x80;
+            }
+            if (mflags & crate::path::MOUNT_FLAG_NOSYMFOLLOW) != 0 {
+                mnt_attr |= 0x0020_0000;
+            }
+            let prop_flag: u64 = if mount
+                .state
+                .propagation
+                .load(core::sync::atomic::Ordering::Acquire)
+                == crate::path::MOUNT_PROP_UNBINDABLE
+            {
+                1u64 << 17
+            } else {
+                1u64 << 18 // MS_PRIVATE
+            };
+            out[40..48].copy_from_slice(&mount.id.to_ne_bytes());
+            out[48..56].copy_from_slice(&parent_id.to_ne_bytes());
+            out[56..60].copy_from_slice(&(mount.id as u32).to_ne_bytes());
+            out[60..64].copy_from_slice(&(parent_id as u32).to_ne_bytes());
+            out[64..72].copy_from_slice(&mnt_attr.to_ne_bytes());
+            out[72..80].copy_from_slice(&prop_flag.to_ne_bytes());
+        }
+        if (req_mask & STATMOUNT_FS_TYPE) != 0 {
+            let off = append_str(out, &mut str_cursor, fs_type)?;
+            out[36..40].copy_from_slice(&off.to_ne_bytes());
+            got_mask |= STATMOUNT_FS_TYPE;
+        }
+        if (req_mask & STATMOUNT_MNT_ROOT) != 0 {
+            let off = append_str(out, &mut str_cursor, "/")?;
+            out[104..108].copy_from_slice(&off.to_ne_bytes());
+            got_mask |= STATMOUNT_MNT_ROOT;
+        }
+        if (req_mask & STATMOUNT_MNT_POINT) != 0 {
+            let off = append_str(out, &mut str_cursor, mnt_point.as_str())?;
+            out[108..112].copy_from_slice(&off.to_ne_bytes());
+            got_mask |= STATMOUNT_MNT_POINT;
+        }
+        if (req_mask & STATMOUNT_MNT_NS_ID) != 0 {
+            let ns_id = context.mount_namespace().id().raw();
+            out[112..120].copy_from_slice(&ns_id.to_ne_bytes());
+            got_mask |= STATMOUNT_MNT_NS_ID;
+        }
+        if (req_mask & STATMOUNT_SB_SOURCE) != 0 {
+            let off = append_str(out, &mut str_cursor, sb_source)?;
+            out[124..128].copy_from_slice(&off.to_ne_bytes());
+            got_mask |= STATMOUNT_SB_SOURCE;
+        }
+        if (req_mask & STATMOUNT_SUPPORTED_MASK) != 0 {
+            out[144..152].copy_from_slice(&SUPPORTED.to_ne_bytes());
+            got_mask |= STATMOUNT_SUPPORTED_MASK;
+        }
+
+        let total_size = STATMOUNT_HDR_SIZE + str_cursor;
+        out[0..4].copy_from_slice(&(total_size as u32).to_ne_bytes());
+        out[8..16].copy_from_slice(&got_mask.to_ne_bytes());
+        Ok(total_size)
+    }
+
+    /// Wave 8: `file_getattr(468)` - get extended fsxattr attributes on an inode.
+    pub fn file_getattr_at(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        at_flags: u32,
+    ) -> Result<kernel_core::syscall::VfsFileAttr, kernel_core::syscall::SyscallError> {
+        let follow = (at_flags & 0x100) == 0;
+        let empty_path = (at_flags & 0x1000) != 0;
+        let (resolved, stat, context) = self
+            .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, stat.ino, 4)
+                .map_err(|_| kernel_core::syscall::SyscallError::EACCES)?;
+        }
+        Ok(crate::xattr::store_file_getattr(
+            resolved.inode.fs_id(),
+            stat.ino,
+        ))
+    }
+
+    /// Wave 8: `file_setattr(469)` - set extended fsxattr attributes on an inode.
+    pub fn file_setattr_at(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        at_flags: u32,
+        attr: &kernel_core::syscall::VfsFileAttr,
+    ) -> Result<(), kernel_core::syscall::SyscallError> {
+        use kernel_core::syscall::SyscallError;
+        let follow = (at_flags & 0x100) == 0;
+        let empty_path = (at_flags & 0x1000) != 0;
+        let (resolved, stat, context) = self
+            .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        if resolved.mount.is_readonly() {
+            return Err(SyscallError::EROFS);
+        }
+        let is_admin = context.user_namespace().is_root() && context.has_cap_sys_admin;
+        if !is_admin && context.uid != stat.uid {
+            return Err(SyscallError::EPERM);
+        }
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, stat.ino, 2)
+                .map_err(|_| SyscallError::EACCES)?;
+        }
+        crate::xattr::store_file_setattr(resolved.inode.fs_id(), stat.ino, *attr)
+    }
+
     pub fn truncate_path(&self, name: &str, len: u64) -> Result<(), FsError> {
         let context = OperationContext::current()?;
         let resolved =

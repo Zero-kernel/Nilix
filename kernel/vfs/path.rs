@@ -1424,7 +1424,7 @@ fn cross_down(
 /// Return current parent/name, including the *covered object's current* ancestry
 /// at a mount root. Retained detached parents are usable for `..`, but getcwd
 /// demands every edge be attached and visible in the pinned namespace view.
-fn parent(
+pub(crate) fn parent(
     path: &ResolvedPath,
     boundary: &ResolvedPath,
     view: &MountView,

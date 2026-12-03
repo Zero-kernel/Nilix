@@ -65,6 +65,7 @@ mod helpers;
 mod ipc_sysv;
 mod memory;
 mod modern;
+mod modern_p2;
 mod net_ioctl;
 mod ns;
 mod poll;
@@ -103,6 +104,8 @@ use memory::*;
 #[allow(unused_imports)]
 use modern::*;
 #[allow(unused_imports)]
+use modern_p2::*;
+#[allow(unused_imports)]
 use ns::*;
 #[allow(unused_imports)]
 use poll::*;
@@ -126,8 +129,8 @@ use unix_sock::*;
 use xattr::*;
 
 pub use abi::{
-    run_linux_wire_abi_self_test, EventFdFile, FanotifyFile, InotifyFile, PidFdFile, SignalFdFile,
-    TimerFdFile, LINUX_DIRENT64_NAME_OFFSET,
+    run_linux_wire_abi_self_test, EventFdFile, FanotifyFile, FsContextFile, InotifyFile,
+    MountTreeFile, PidFdFile, SignalFdFile, TimerFdFile, LINUX_DIRENT64_NAME_OFFSET,
 };
 pub(crate) use abi::{SocketFile, UnixSocketFile};
 pub use cgroups::CgroupStatsBuf;
@@ -155,7 +158,7 @@ pub use helpers::{
     register_vfs_read_file_callback, register_vfs_readdir_callback, register_vfs_readlink_callback,
     register_vfs_rename_callback, register_vfs_shutdown_sync_callback, register_vfs_stat_callback,
     register_vfs_stat_nofollow_callback, register_vfs_symlink_callback,
-    register_vfs_truncate_callback, register_vfs_unlink_callback,
+    register_vfs_truncate_callback, register_vfs_unlink_callback, register_vfs_wave8_callbacks,
     register_vfs_xattr_notify_callbacks, run_authorized_cap_grant_audit_self_test,
     run_fd_publication_transaction_self_test, run_fileops_cap_id_self_test,
     run_fork_reconcile_refcount_self_test, run_saved_frame_binding_self_test,
@@ -167,16 +170,17 @@ pub use helpers::{
     GetSyscallFrameMutCallback, MountNsMaterializeCallback, MountNsMaterializeRollbackCallback,
     PipeCreateCallback, PreparedVfsOpen, SetFrameBindingCallback, SetFrameOwnerCallback,
     StagePendingTlsBasesCallback, SyscallFrame, VfsCreateCallback, VfsDirCopyout,
-    VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsLseekCallback, VfsOpenCallback,
+    VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsFileAttr, VfsLseekCallback, VfsOpenCallback,
     VfsOpenProcessSnapshot, VfsOpenWithResolveCallback, VfsPreadCallback, VfsPwriteCallback,
     VfsReadFileAtCallback, VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback,
     VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs, VfsStatNofollowCallback,
-    VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback, VfsUtimeSpec,
+    VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback, VfsUtimeSpec, VfsWave8Callbacks,
     VfsXattrNotifyCallbacks,
 };
 pub use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
 pub(crate) use helpers::{
-    get_vfs_xattr_notify_callbacks, stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES,
+    get_vfs_wave8_callbacks, get_vfs_xattr_notify_callbacks, stage_pending_tls_bases,
+    WAITER_REGISTRY_MAX_ENTRIES,
 };
 #[cfg(feature = "syscall_test")]
 pub use memory::{arm_populate_fault_probe, POPULATE_FAULT_PROBE_PAGES};
@@ -2982,6 +2986,104 @@ fn syscall_dispatcher_full(
             ),
             Sc::MqNotify => sys_mq_notify(arg0 as i32, arg1 as *const u8),
             Sc::MqGetsetattr => sys_mq_getsetattr(arg0 as i32, arg1 as *const u8, arg2 as *mut u8),
+            // Wave 8: New Mount API (428-433, 442, 457-458, 467), Futex2 (449, 454-456),
+            // and Modern VFS/NS/MM/Sched (440, 448, 451, 468-472)
+            Sc::OpenTree => sys_open_tree(arg0 as i32, arg1 as *const u8, arg2 as u32),
+            Sc::MoveMount => sys_move_mount(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as i32,
+                arg3 as *const u8,
+                arg4 as u32,
+            ),
+            Sc::Fsopen => sys_fsopen(arg0 as *const u8, arg1 as u32),
+            Sc::Fsconfig => sys_fsconfig(
+                arg0 as i32,
+                arg1 as u32,
+                arg2 as *const u8,
+                arg3 as *const u8,
+                arg4 as i32,
+            ),
+            Sc::Fsmount => sys_fsmount(arg0 as i32, arg1 as u32, arg2 as u32),
+            Sc::Fspick => sys_fspick(arg0 as i32, arg1 as *const u8, arg2 as u32),
+            Sc::ProcessMadvise => sys_process_madvise(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as usize,
+                arg3 as i32,
+                arg4 as u32,
+            ),
+            Sc::MountSetattr => sys_mount_setattr(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as u32,
+                arg3 as *const u8,
+                arg4 as usize,
+            ),
+            Sc::ProcessMrelease => sys_process_mrelease(arg0 as i32, arg1 as u32),
+            Sc::FutexWaitv => sys_futex_waitv(
+                arg0 as *const u8,
+                arg1 as u32,
+                arg2 as u32,
+                arg3 as *const u8,
+                arg4 as i32,
+            ),
+            Sc::Cachestat => {
+                sys_cachestat(arg0 as u32, arg1 as *const u8, arg2 as *mut u8, arg3 as u32)
+            }
+            Sc::FutexWake => sys_futex_wake(arg0 as usize, arg1, arg2 as i32, arg3 as u32),
+            Sc::FutexWait => sys_futex_wait(
+                arg0 as usize,
+                arg1,
+                arg2,
+                arg3 as u32,
+                arg4 as *const u8,
+                arg5 as i32,
+            ),
+            Sc::FutexRequeue => {
+                sys_futex_requeue(arg0 as *const u8, arg1 as u32, arg2 as i32, arg3 as i32)
+            }
+            Sc::Statmount => sys_statmount(
+                arg0 as *const u8,
+                arg1 as *mut u8,
+                arg2 as usize,
+                arg3 as u32,
+            ),
+            Sc::Listmount => sys_listmount(
+                arg0 as *const u8,
+                arg1 as *mut u64,
+                arg2 as usize,
+                arg3 as u32,
+            ),
+            Sc::OpenTreeAttr => sys_open_tree_attr(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as u32,
+                arg3 as *const u8,
+                arg4 as usize,
+            ),
+            Sc::FileGetattr => sys_file_getattr(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as *mut u8,
+                arg3 as usize,
+                arg4 as u32,
+            ),
+            Sc::FileSetattr => sys_file_setattr(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as *const u8,
+                arg3 as usize,
+                arg4 as u32,
+            ),
+            Sc::Listns => sys_listns(
+                arg0 as *const u8,
+                arg1 as *mut u64,
+                arg2 as usize,
+                arg3 as u32,
+            ),
+            Sc::RseqSliceYield => sys_rseq_slice_yield(),
+            Sc::Fchroot => sys_fchroot(arg0 as i32),
             Sc::Getdents64 => sys_getdents64(
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -4964,5 +5066,48 @@ mod wave5_syscall_tests {
 
         ipc_sysv::mq_release_handle(id);
         assert!(ipc_sysv::get_mq(id).is_none());
+    }
+
+    #[test]
+    fn wave8_syscall_table_and_abi_layouts() {
+        let wave8_nrs = [
+            428u64, 429, 430, 431, 432, 433, 440, 442, 448, 449, 451, 454, 455, 456, 457, 458, 467,
+            468, 469, 470, 471, 472,
+        ];
+        for nr in wave8_nrs {
+            let spec = seccomp::syscall_table::lookup(nr).expect("wave8 syscall registered");
+            assert_eq!(
+                spec.dispatch,
+                seccomp::syscall_table::DispatchStatus::Dispatched
+            );
+        }
+        assert_eq!(core::mem::size_of::<modern_p2::MountAttr>(), 32);
+        assert_eq!(core::mem::size_of::<modern_p2::MntIdReq>(), 32);
+        assert_eq!(core::mem::size_of::<modern_p2::CachestatRange>(), 16);
+        assert_eq!(core::mem::size_of::<modern_p2::Cachestat>(), 40);
+        assert_eq!(core::mem::size_of::<modern_p2::NsIdReq>(), 32);
+        assert_eq!(core::mem::size_of::<VfsFileAttr>(), 24);
+    }
+
+    #[test]
+    fn wave8_futex2_flags_and_fs_context_fileops() {
+        use crate::process::FileOps;
+
+        let u32_priv = futex::decode_futex2_flags(0x82).expect("u32 private");
+        assert_eq!(u32_priv.size_bytes, 4);
+        assert!(u32_priv.private);
+        let u8_shared = futex::decode_futex2_flags(0x00).expect("u8 shared");
+        assert_eq!(u8_shared.size_bytes, 1);
+        assert!(!u8_shared.private);
+        assert_eq!(futex::decode_futex2_flags(0x03), Err(SyscallError::EINVAL));
+        assert_eq!(futex::decode_futex2_flags(0x04), Err(SyscallError::EINVAL));
+        assert_eq!(futex::decode_futex2_flags(0x10), Err(SyscallError::EINVAL));
+
+        let fsc = FsContextFile::try_new("tmpfs", None).expect("FsContextFile");
+        assert_eq!(fsc.type_name(), "fs_context");
+        assert!(fsc.try_clone_box().is_ok());
+        let mt = MountTreeFile::try_new("tmpfs", "tmpfs", "", 0, false).expect("MountTreeFile");
+        assert_eq!(mt.type_name(), "mount_tree");
+        assert!(mt.try_clone_box().is_ok());
     }
 }
