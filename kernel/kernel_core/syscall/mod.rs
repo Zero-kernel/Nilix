@@ -381,6 +381,7 @@ pub fn init() {
 /// Keeps `syscall_dispatcher`'s entry frame minimal (no 184B `SyscallEntryState`,
 /// no 1 KiB 225-arm dispatch frame) while enforcing identical seqlock, LSM,
 /// audit, reschedule, and trace-counter invariants.
+#[cfg(not(feature = "kcov"))]
 #[inline(always)]
 fn try_dispatch_fast_leaf(
     syscall_num: u64,
@@ -579,6 +580,9 @@ pub fn syscall_dispatcher(
     // G.1: Count every syscall entry (per-CPU, lock-free, IRQ-safe)
     increment_counter(TraceCounter::SyscallEntry, 1);
 
+    // KCOV builds must traverse the full syscall handlers so `coverage::trace_pc`
+    // hooks (e.g. `sys_getpid_fast` edges 1110..1112) remain observable.
+    #[cfg(not(feature = "kcov"))]
     if let Some(ret) = try_dispatch_fast_leaf(syscall_num, arg0, arg1, arg2, arg3) {
         return ret;
     }
