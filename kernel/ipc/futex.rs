@@ -1942,6 +1942,181 @@ pub fn futex_wait(
     }
 }
 
+/// Wave 8: `futex_waitv(449)` — simultaneously register this task on every
+/// requested futex key before sleeping once on `entries[0]`'s queue.
+///
+/// Any `futex_wake` / `futex_wake_bitset` targeting ANY registered key wakes
+/// this task via `record.origin == entries[0].0` (even without changing the
+/// futex word), and cleanup identifies the exact woken waiter index while
+/// removing all remaining registrations.
+pub fn futex_waitv(
+    space: &FutexSpace,
+    entries: &[(usize, u32)],
+    timeout_ns: Option<u64>,
+) -> Result<usize, FutexError> {
+    if entries.is_empty() {
+        return Err(FutexError::InvalidOperation);
+    }
+    let pid = process::current_pid().ok_or(FutexError::NoProcess)?;
+    if pid > process::PID_MAX {
+        return Err(FutexError::NoProcess);
+    }
+    let record_pid = pid as u32;
+    let origin = entries[0].0;
+    let record = FutexWaiterRecord {
+        origin,
+        pid: record_pid,
+        bitset: u32::MAX,
+    };
+
+    let mut published: mm::AdmittedVec<(usize, FutexKey, FutexBucketRef)> =
+        mm::AdmittedVec::new(mm::HeapClass::Futex);
+    published
+        .try_reserve(entries.len())
+        .map_err(|_| FutexError::TooManyBuckets)?;
+
+    clear_wake_mark(pid);
+
+    let unwind_published = |published: &[(usize, FutexKey, FutexBucketRef)],
+                            origin_queue: Option<&FutexQueueRef>|
+     -> Option<usize> {
+        if let Some(q) = origin_queue {
+            let _ = q.cancel_wait();
+        }
+        let mut woken_idx: Option<usize> = None;
+        for (idx, key, bucket) in published {
+            let removed_here = {
+                let mut b = bucket.lock();
+                b.waiter_count = b.waiter_count.saturating_sub(1);
+                if let Some(pos) = b.record_position(record_pid) {
+                    b.waiters.remove_retaining_capacity(pos);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !removed_here && woken_idx.is_none() {
+                if wake_mark_is_set(pid) {
+                    woken_idx = Some(*idx);
+                } else if let Some((home_key, home)) = take_moved_record(key.0, record_pid) {
+                    cleanup_empty_bucket(home_key, &home);
+                } else {
+                    woken_idx = Some(*idx);
+                }
+            }
+            cleanup_empty_bucket(*key, bucket);
+        }
+        woken_idx
+    };
+
+    let mut origin_queue: Option<FutexQueueRef> = None;
+    for (idx, &(uaddr, expected)) in entries.iter().enumerate() {
+        if wake_mark_is_set(pid) {
+            let woken = unwind_published(published.as_slice(), origin_queue.as_ref());
+            return Ok(woken.unwrap_or(0));
+        }
+        let key: FutexKey = (space.id, uaddr);
+        // If duplicate uaddr appears in the waiter array, validate its expected
+        // value without inserting a second record for the same PID in one bucket.
+        if published.as_slice().iter().any(|(_, k, _)| *k == key) {
+            match LockedUserWord(uaddr).read() {
+                Ok(val) if val == expected => continue,
+                Ok(_) => {
+                    let woken = unwind_published(published.as_slice(), origin_queue.as_ref());
+                    if wake_mark_is_set(pid) {
+                        return Ok(woken.unwrap_or(0));
+                    }
+                    return Err(FutexError::WouldBlock);
+                }
+                Err(e) => {
+                    let _ = unwind_published(published.as_slice(), origin_queue.as_ref());
+                    return Err(e);
+                }
+            }
+        }
+        match publish_plain_waiter(key, space, record, expected) {
+            Ok((bucket, queue)) => {
+                if origin_queue.is_none() {
+                    origin_queue = Some(queue);
+                }
+                if published.try_push((idx, key, bucket)).is_err() {
+                    let _ = unwind_published(published.as_slice(), origin_queue.as_ref());
+                    return Err(FutexError::TooManyBuckets);
+                }
+            }
+            Err(err) => {
+                let woken = unwind_published(published.as_slice(), origin_queue.as_ref());
+                if wake_mark_is_set(pid) {
+                    return Ok(woken.unwrap_or(0));
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let queue = match origin_queue.as_ref() {
+        Some(q) => q,
+        None => return Err(FutexError::InvalidOperation),
+    };
+
+    let prepared = match queue.try_prepare_noalloc_with_timeout_after(timeout_ns, || {
+        if wake_mark_is_set(pid) {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }) {
+        Some(done) => Ok(done),
+        None => match FutexPreparePermit::acquire_unless(space.id, false, || {
+            if wake_mark_is_set(pid) {
+                Some(Err(()))
+            } else {
+                queue.try_prepare_noalloc_with_timeout_after(timeout_ns, || {
+                    if wake_mark_is_set(pid) {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }) {
+            Ok(PermitOrExisting::Existing(done)) => Ok(done),
+            Ok(PermitOrExisting::Permit(_permit)) => {
+                queue.try_prepare_with_timeout_after(timeout_ns, || {
+                    if wake_mark_is_set(pid) {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            Err(_) => Ok(Ok(PrepareWait::Immediate(WaitOutcome::ResourceExhausted))),
+        },
+    };
+    let outcome = match prepared {
+        Ok(Ok(PrepareWait::Armed(ticket))) => queue.finish_prepared(ticket),
+        Ok(Ok(PrepareWait::Immediate(outcome))) => outcome,
+        Ok(Err(())) => WaitOutcome::Woken,
+        Err(_) => WaitOutcome::ResourceExhausted,
+    };
+
+    let woken_idx = unwind_published(published.as_slice(), Some(queue));
+    if let Some(idx) = woken_idx {
+        return Ok(idx);
+    }
+    if wake_mark_is_set(pid) {
+        return Ok(0);
+    }
+
+    match outcome {
+        WaitOutcome::Woken => Ok(0),
+        WaitOutcome::TimedOut => Err(FutexError::TimedOut),
+        WaitOutcome::Closed | WaitOutcome::NoProcess => Err(FutexError::NoProcess),
+        WaitOutcome::Interrupted => Err(FutexError::Interrupted),
+        WaitOutcome::ResourceExhausted => Err(FutexError::TooManyBuckets),
+    }
+}
+
 enum PlainPublish {
     Published(FutexQueueRef),
     /// The waiter list needs larger backing; prepare it outside the bucket lock

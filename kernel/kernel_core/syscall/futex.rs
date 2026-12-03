@@ -69,6 +69,13 @@ pub enum FutexRequest {
         uaddr2: usize,
         expected: u32,
     },
+    /// Wave 8: `futex_waitv(449)` — simultaneously register on `entries[..len]`
+    /// before sleeping and return the index of the woken waiter.
+    WaitV {
+        entries: *const (usize, u32),
+        len: usize,
+        timeout_ns: Option<u64>,
+    },
 }
 
 /// The arithmetic half of a FUTEX_WAKE_OP word: `*uaddr2 = old OP oparg`.
@@ -621,6 +628,278 @@ pub(super) fn sys_futex(
                         if let Some(dl) = rel_deadline_mono.filter(|&d| d > 0) {
                             super::ptrace::save_ptrace_restart_deadline(pid, 202, dl);
                         }
+                    }
+                }
+                return Err(SyscallError::EINTR);
+            }
+            other => return other,
+        }
+    }
+}
+
+// ============================================================================
+// Wave 8: Linux 5.16 / 6.7 Futex2 Syscalls (449, 454, 455, 456)
+// ============================================================================
+
+const FUTEX_WAITV_MAX: usize = 128;
+const FUTEX2_SIZE_U32: u32 = 0x02;
+const FUTEX2_SIZE_MASK: u32 = 0x03;
+const FUTEX2_PRIVATE: u32 = 0x80;
+const FUTEX2_VALID_MASK: u32 = FUTEX2_SIZE_MASK | FUTEX2_PRIVATE;
+const FUTEX_WAIT_BITSET_OP: i32 = 9;
+const FUTEX_WAKE_BITSET_OP: i32 = 10;
+const FUTEX_CMP_REQUEUE_OP: i32 = 4;
+const FUTEX_PRIVATE_FLAG_OP: i32 = 128;
+const FUTEX_CLOCK_REALTIME_OP: i32 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FutexWaitv {
+    pub val: u64,
+    pub uaddr: u64,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Futex2Flags {
+    pub size_bytes: usize,
+    pub private: bool,
+}
+
+/// Validate Linux x86-64 futex2 flags. Upstream Linux x86-64 supports only
+/// `FUTEX2_SIZE_U32` (4-byte aligned 32-bit futex words) and optional
+/// `FUTEX2_PRIVATE`; sub-word sizes (`U8`, `U16`) and `U64` return `EINVAL`.
+pub(crate) fn decode_futex2_flags(flags: u32) -> Result<Futex2Flags, SyscallError> {
+    if (flags & !FUTEX2_VALID_MASK) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & FUTEX2_SIZE_MASK) != FUTEX2_SIZE_U32 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(Futex2Flags {
+        size_bytes: 4,
+        private: (flags & FUTEX2_PRIVATE) != 0,
+    })
+}
+
+fn validate_futex2_addr_and_val(
+    uaddr: u64,
+    val: u64,
+    f: Futex2Flags,
+) -> Result<usize, SyscallError> {
+    if uaddr == 0 || (uaddr as usize) % f.size_bytes != 0 || val > u32::MAX as u64 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(uaddr as usize)
+}
+
+fn read_futex_waitv_entry(base: *const u8, index: usize) -> Result<FutexWaitv, SyscallError> {
+    let ptr = (base as usize)
+        .checked_add(index.checked_mul(24).ok_or(SyscallError::EINVAL)?)
+        .ok_or(SyscallError::EFAULT)? as *const u8;
+    let mut raw = [0u8; 24];
+    copy_from_user(&mut raw, ptr)?;
+    Ok(FutexWaitv {
+        val: u64::from_ne_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]),
+        uaddr: u64::from_ne_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]),
+        flags: u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]),
+        reserved: u32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]),
+    })
+}
+
+fn validate_futex2_clockid(timeout: *const u8, clockid: i32) -> Result<i32, SyscallError> {
+    if timeout.is_null() {
+        return Ok(0);
+    }
+    match clockid {
+        0 => Ok(FUTEX_CLOCK_REALTIME_OP), // CLOCK_REALTIME
+        1 => Ok(0),                       // CLOCK_MONOTONIC
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+/// futex_wake(454) - Linux 6.7 sized futex wake with bitset mask.
+pub(super) fn sys_futex_wake(uaddr: usize, mask: u64, nr: i32, flags: u32) -> SyscallResult {
+    let f = decode_futex2_flags(flags)?;
+    if nr < 0 || mask == 0 || mask > u32::MAX as u64 {
+        return Err(SyscallError::EINVAL);
+    }
+    if uaddr == 0 || (uaddr % 4) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let op = FUTEX_WAKE_BITSET_OP | if f.private { FUTEX_PRIVATE_FLAG_OP } else { 0 };
+    sys_futex(uaddr, op, nr as u32, 0, 0, mask as u32)
+}
+
+/// futex_wait(455) - Linux 6.7 sized futex wait with bitset mask and absolute timespec.
+pub(super) fn sys_futex_wait(
+    uaddr: usize,
+    val: u64,
+    mask: u64,
+    flags: u32,
+    timeout: *const u8,
+    clockid: i32,
+) -> SyscallResult {
+    let f = decode_futex2_flags(flags)?;
+    if mask == 0 || mask > u32::MAX as u64 {
+        return Err(SyscallError::EINVAL);
+    }
+    let addr = validate_futex2_addr_and_val(uaddr as u64, val, f)?;
+    let clock_bit = validate_futex2_clockid(timeout, clockid)?;
+    let op = FUTEX_WAIT_BITSET_OP | clock_bit | if f.private { FUTEX_PRIVATE_FLAG_OP } else { 0 };
+    sys_futex(addr, op, val as u32, timeout as usize, 0, mask as u32)
+}
+
+/// futex_requeue(456) - Linux 6.7 sized futex cmp-requeue.
+pub(super) fn sys_futex_requeue(
+    waiters: *const u8,
+    flags: u32,
+    nr_wake: i32,
+    nr_requeue: i32,
+) -> SyscallResult {
+    if flags != 0 || nr_wake < 0 || nr_requeue < 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if waiters.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let w0 = read_futex_waitv_entry(waiters, 0)?;
+    let w1 = read_futex_waitv_entry(waiters, 1)?;
+    if w0.reserved != 0 || w1.reserved != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let f0 = decode_futex2_flags(w0.flags)?;
+    let f1 = decode_futex2_flags(w1.flags)?;
+    if f0.private != f1.private {
+        return Err(SyscallError::EINVAL);
+    }
+    let addr0 = validate_futex2_addr_and_val(w0.uaddr, w0.val, f0)?;
+    let addr1 = validate_futex2_addr_and_val(w1.uaddr, 0, f1)?;
+    let op = FUTEX_CMP_REQUEUE_OP | if f0.private { FUTEX_PRIVATE_FLAG_OP } else { 0 };
+    sys_futex(
+        addr0,
+        op,
+        nr_wake as u32,
+        nr_requeue as usize,
+        addr1,
+        w0.val as u32,
+    )
+}
+
+/// futex_waitv(449) - Linux 5.16 wait on up to 128 futexes simultaneously.
+///
+/// Registers the caller on every requested key before sleeping via
+/// `FutexRequest::WaitV` so a wake on any key (even without modifying the
+/// futex word) wakes the task and reports the woken waiter's index.
+pub(super) fn sys_futex_waitv(
+    waiters: *const u8,
+    nr_futexes: u32,
+    flags: u32,
+    timeout: *const u8,
+    clockid: i32,
+) -> SyscallResult {
+    if flags != 0 || nr_futexes == 0 || (nr_futexes as usize) > FUTEX_WAITV_MAX {
+        return Err(SyscallError::EINVAL);
+    }
+    if waiters.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let clock_bit = validate_futex2_clockid(timeout, clockid)?;
+    let n = nr_futexes as usize;
+    let mut entries: mm::AdmittedVec<(usize, u32)> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    entries.try_reserve(n).map_err(|_| SyscallError::ENOMEM)?;
+    let mut single_flags = FUTEX2_SIZE_U32;
+    for i in 0..n {
+        let w = read_futex_waitv_entry(waiters, i)?;
+        if w.reserved != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let f = decode_futex2_flags(w.flags)?;
+        let addr = validate_futex2_addr_and_val(w.uaddr, w.val, f)?;
+        if i == 0 && f.private {
+            single_flags |= FUTEX2_PRIVATE;
+        }
+        entries
+            .try_push((addr, w.val as u32))
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+
+    // Single-waiter fast path delegates directly to sys_futex (exact wakeup + ptrace restart).
+    if n == 1 {
+        let (addr, val) = entries.as_slice()[0];
+        sys_futex_wait(
+            addr,
+            val as u64,
+            FUTEX_BITSET_MATCH_ANY as u64,
+            single_flags,
+            timeout,
+            clockid,
+        )?;
+        return Ok(0);
+    }
+
+    // Parse optional absolute deadline for multi-waiter waitv.
+    let deadline_ns: Option<u64> = if !timeout.is_null() {
+        let mut ts_raw = [0u8; 16];
+        copy_from_user(&mut ts_raw, timeout)?;
+        let tv_sec = i64::from_ne_bytes([
+            ts_raw[0], ts_raw[1], ts_raw[2], ts_raw[3], ts_raw[4], ts_raw[5], ts_raw[6], ts_raw[7],
+        ]);
+        let tv_nsec = i64::from_ne_bytes([
+            ts_raw[8], ts_raw[9], ts_raw[10], ts_raw[11], ts_raw[12], ts_raw[13], ts_raw[14],
+            ts_raw[15],
+        ]);
+        if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+            return Err(SyscallError::EINVAL);
+        }
+        Some(
+            (tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(tv_nsec as u64),
+        )
+    } else {
+        None
+    };
+
+    let futex_fn = get_futex_callback().ok_or(SyscallError::ENOSYS)?;
+    let is_realtime = clock_bit == FUTEX_CLOCK_REALTIME_OP;
+    let slice = entries.as_slice();
+    loop {
+        let timeout_ns = if let Some(dl) = deadline_ns {
+            let now = if is_realtime {
+                crate::time::realtime_ns()
+            } else {
+                crate::time::monotonic_ns()
+            };
+            if now >= dl {
+                return Err(SyscallError::ETIMEDOUT);
+            }
+            Some(dl - now)
+        } else {
+            None
+        };
+
+        match futex_fn(
+            slice[0].0,
+            FutexRequest::WaitV {
+                entries: slice.as_ptr(),
+                len: slice.len(),
+                timeout_ns,
+            },
+        ) {
+            Err(SyscallError::EINTR) => {
+                if let Some(pid) = current_pid() {
+                    let act = super::ptrace::maybe_handle_ptrace_stop_in_wait(pid);
+                    if matches!(act, super::ptrace::WaitPtraceAction::ContinueWait)
+                        && !wait_should_abort(pid)
+                        && !crate::signal::has_deliverable_signal(pid)
+                    {
+                        continue;
                     }
                 }
                 return Err(SyscallError::EINTR);

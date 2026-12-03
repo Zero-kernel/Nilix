@@ -1985,6 +1985,75 @@ pub(crate) fn get_vfs_xattr_notify_callbacks(
     VFS_XATTR_NOTIFY_CALLBACKS.get().ok_or(SyscallError::ENOSYS)
 }
 
+/// Wave 8: Linux 6.17 `struct file_attr` (24 bytes, `FILE_ATTR_SIZE_VER0`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VfsFileAttr {
+    pub fa_xflags: u64,
+    pub fa_extsize: u32,
+    pub fa_nextents: u32,
+    pub fa_projid: u32,
+    pub fa_cowextsize: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<VfsFileAttr>() == 24);
+
+/// Wave 8: VFS callbacks for New Mount API (`mount_setattr`, `statmount`,
+/// `listmount`, `open_tree`/`fspick`/`move_mount`), `file_getattr`/`file_setattr`,
+/// and `fchroot`.
+pub struct VfsWave8Callbacks {
+    pub fchroot: fn(i32) -> Result<(), SyscallError>,
+    pub mount_setattr: fn(i32, Option<&str>, u32, u64, u64, u64, bool) -> Result<(), SyscallError>,
+    pub listmount: fn(u64, u64, bool, &mut [u64]) -> Result<usize, SyscallError>,
+    pub statmount: fn(u64, u64, &mut [u8]) -> Result<usize, SyscallError>,
+    pub file_getattr: fn(i32, Option<&str>, u32) -> Result<VfsFileAttr, SyscallError>,
+    pub file_setattr: fn(i32, Option<&str>, u32, &VfsFileAttr) -> Result<(), SyscallError>,
+    pub resolve_mount_path:
+        fn(i32, Option<&str>, bool, bool) -> Result<mm::AdmittedString, SyscallError>,
+    /// Capture a pinned detached mount tree snapshot at `open_tree(OPEN_TREE_CLONE)` time.
+    pub clone_mount_tree:
+        fn(
+            i32,
+            Option<&str>,
+            bool,
+            bool,
+            bool,
+        ) -> Result<alloc::sync::Arc<dyn core::any::Any + Send + Sync>, SyscallError>,
+    /// Attach a pinned detached mount tree onto `(to_dfd, to_path)` with optional attr override.
+    pub attach_mount_tree: fn(
+        &alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
+        i32,
+        Option<&str>,
+        bool,
+        bool,
+        Option<(u64, u64)>,
+    ) -> Result<(), SyscallError>,
+    /// Move an existing mount (and its subtree) from `(from_dfd, from_path)` to `(to_dfd, to_path)`.
+    pub move_mount_at: fn(
+        i32,
+        Option<&str>,
+        bool,
+        bool,
+        i32,
+        Option<&str>,
+        bool,
+        bool,
+    ) -> Result<(), SyscallError>,
+    /// Query page-cache residency statistics for an open regular file descriptor.
+    pub cachestat: fn(i32, u64, u64) -> Result<(u64, u64, u64, u64, u64), SyscallError>,
+}
+
+static VFS_WAVE8_CALLBACKS: spin::Once<VfsWave8Callbacks> = spin::Once::new();
+
+pub fn register_vfs_wave8_callbacks(cb: VfsWave8Callbacks) {
+    VFS_WAVE8_CALLBACKS.call_once(|| cb);
+}
+
+#[inline]
+pub(crate) fn get_vfs_wave8_callbacks() -> Result<&'static VfsWave8Callbacks, SyscallError> {
+    VFS_WAVE8_CALLBACKS.get().ok_or(SyscallError::ENOSYS)
+}
+
 /// Lock-free hot-path syscall callbacks (registered once at boot by `ipc::init`;
 /// read via single Acquire load on every pipe/read/write/close syscall).
 pub(super) static PIPE_CREATE_CALLBACK: spin::Once<PipeCreateCallback> = spin::Once::new();

@@ -1109,6 +1109,52 @@ pub fn register_syscall_callbacks() {
             open_fanotify_fd: |obj, event_f_flags| VFS.open_fanotify_event_fd(obj, event_f_flags),
         },
     );
+    kernel_core::syscall::register_vfs_wave8_callbacks(kernel_core::syscall::VfsWave8Callbacks {
+        fchroot: |fd| VFS.fchroot(fd).map_err(fs_error_to_syscall),
+        mount_setattr: |dirfd, path, at_flags, attr_set, attr_clr, prop, recursive| {
+            VFS.mount_setattr_at(dirfd, path, at_flags, attr_set, attr_clr, prop, recursive)
+                .map_err(fs_error_to_syscall)
+        },
+        listmount: |mnt_id, last_mnt_id, reverse, out| {
+            VFS.listmount_ns(mnt_id, last_mnt_id, reverse, out)
+                .map_err(fs_error_to_syscall)
+        },
+        statmount: |mnt_id, mask, out| VFS.statmount_ns(mnt_id, mask, out),
+        file_getattr: |dirfd, path, at_flags| VFS.file_getattr_at(dirfd, path, at_flags),
+        file_setattr: |dirfd, path, at_flags, attr| {
+            VFS.file_setattr_at(dirfd, path, at_flags, attr)
+        },
+        resolve_mount_path: |dirfd, path, follow, empty_path| {
+            VFS.resolve_mount_path_at(dirfd, path, follow, empty_path)
+                .map_err(fs_error_to_syscall)
+        },
+        clone_mount_tree: |dirfd, path, follow, empty_path, recursive| {
+            VFS.clone_mount_tree_at(dirfd, path, follow, empty_path, recursive)
+        },
+        attach_mount_tree: |pinned, to_dfd, to_path, to_follow, to_empty, attr_override| {
+            VFS.attach_mount_tree_at(pinned, to_dfd, to_path, to_follow, to_empty, attr_override)
+        },
+        move_mount_at: |from_dfd,
+                        from_path,
+                        from_follow,
+                        from_empty,
+                        to_dfd,
+                        to_path,
+                        to_follow,
+                        to_empty| {
+            VFS.move_mount_at(
+                from_dfd,
+                from_path,
+                from_follow,
+                from_empty,
+                to_dfd,
+                to_path,
+                to_follow,
+                to_empty,
+            )
+        },
+        cachestat: |fd, off, len| VFS.cachestat_fd(fd, off, len),
+    });
     kernel_core::syscall::register_vfs_fast_abs_callbacks(
         kernel_core::syscall::VfsFastAbsCallbacks {
             fast_stat_abs: |path, follow, euid, egid, event_seq| match VFS

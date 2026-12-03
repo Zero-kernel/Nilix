@@ -2503,3 +2503,208 @@ impl Drop for MqFile {
         crate::ipc_sysv::mq_release_handle(self.mq_id);
     }
 }
+
+// ============================================================================
+// Wave 8: New Mount API File Descriptors (`FsContextFile`, `MountTreeFile`)
+// ============================================================================
+
+/// Mutable configuration state behind an `fsopen(430)` / `fspick(433)` FD.
+pub struct FsContextState {
+    pub fs_type: mm::AdmittedString,
+    pub source: Option<mm::AdmittedString>,
+    pub options: mm::AdmittedString,
+    pub picked_target: Option<mm::AdmittedString>,
+    pub ms_flags: u64,
+    pub created: bool,
+    pub reconfigured: bool,
+}
+
+/// File descriptor returned by `fsopen(2)` and `fspick(2)`.
+pub struct FsContextFile {
+    pub state: alloc::sync::Arc<spin::Mutex<FsContextState>>,
+}
+
+impl FsContextFile {
+    pub fn try_new(fs_type: &str, picked_target: Option<&str>) -> Result<Self, SyscallError> {
+        let fs_s = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, fs_type)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let target_s = match picked_target {
+            Some(t) => Some(
+                mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, t)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            ),
+            None => None,
+        };
+        let state = alloc::sync::Arc::try_new(spin::Mutex::new(FsContextState {
+            fs_type: fs_s,
+            source: None,
+            options: mm::AdmittedString::new(mm::HeapClass::CoreProcess),
+            picked_target: target_s,
+            ms_flags: 0,
+            created: false,
+            reconfigured: false,
+        }))
+        .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(Self { state })
+    }
+}
+
+impl crate::process::FileOps for FsContextFile {
+    fn clone_box(&self) -> Result<FileDescriptor, ()> {
+        let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        Ok(prepared.finalize(Self {
+            state: alloc::sync::Arc::clone(&self.state),
+        }))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "fs_context"
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: alloc::sync::Arc::as_ptr(&self.state) as u64,
+            nlink: 1,
+            mode: 0o0600,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
+}
+
+/// Mutable state behind a detached mount descriptor returned by `fsmount(432)`,
+/// `open_tree(428)` (`OPEN_TREE_CLONE`), or `open_tree_attr(467)`.
+pub struct MountTreeState {
+    pub fs_type: mm::AdmittedString,
+    pub source: mm::AdmittedString,
+    pub options: mm::AdmittedString,
+    pub ms_flags: u64,
+    pub is_bind: bool,
+    pub attached: bool,
+    /// Pinned VFS mount tree snapshot captured at `open_tree(OPEN_TREE_CLONE)` time.
+    pub pinned_tree: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    /// Optional `(ms_clr, ms_set)` mount-attribute override from `open_tree_attr(467)`.
+    pub attr_override: Option<(u64, u64)>,
+}
+
+/// Detached mount FD consumed by `move_mount(429)`.
+pub struct MountTreeFile {
+    pub state: alloc::sync::Arc<spin::Mutex<MountTreeState>>,
+}
+
+impl MountTreeFile {
+    pub fn try_new(
+        fs_type: &str,
+        source: &str,
+        options: &str,
+        ms_flags: u64,
+        is_bind: bool,
+    ) -> Result<Self, SyscallError> {
+        Self::try_new_with_pinned(fs_type, source, options, ms_flags, is_bind, None)
+    }
+
+    pub fn try_new_with_pinned(
+        fs_type: &str,
+        source: &str,
+        options: &str,
+        ms_flags: u64,
+        is_bind: bool,
+        pinned_tree: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    ) -> Result<Self, SyscallError> {
+        let fs_s = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, fs_type)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let src_s = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, source)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let opt_s = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, options)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let state = alloc::sync::Arc::try_new(spin::Mutex::new(MountTreeState {
+            fs_type: fs_s,
+            source: src_s,
+            options: opt_s,
+            ms_flags,
+            is_bind,
+            attached: false,
+            pinned_tree,
+            attr_override: None,
+        }))
+        .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(Self { state })
+    }
+}
+
+impl crate::process::FileOps for MountTreeFile {
+    fn clone_box(&self) -> Result<FileDescriptor, ()> {
+        let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        Ok(prepared.finalize(Self {
+            state: alloc::sync::Arc::clone(&self.state),
+        }))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "mount_tree"
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: alloc::sync::Arc::as_ptr(&self.state) as u64,
+            nlink: 1,
+            mode: 0o040755,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
+}

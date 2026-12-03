@@ -59,7 +59,7 @@ pub use pipe::{
 pub use futex::{
     active_futex_count, cleanup_process_futexes, exit_robust_futexes, futex_cmp_requeue_pi,
     futex_drop_space, futex_lock_pi, futex_requeue, futex_unlock_pi, futex_wait,
-    futex_wait_requeue_pi, futex_wake, futex_wake_bitset, futex_wake_op,
+    futex_wait_requeue_pi, futex_waitv, futex_wake, futex_wake_bitset, futex_wake_op,
     run_robust_futex_self_test, FutexError, FutexSpace, FutexTable, PiCaller,
     FUTEX_BITSET_MATCH_ANY,
 };
@@ -999,6 +999,15 @@ fn futex_callback(
             }
             None => Err(FutexError::NoProcess),
         },
+        FutexRequest::WaitV {
+            entries,
+            len,
+            timeout_ns,
+        } => {
+            // lint-repr-c-copy: allow (caller-owned live slice of (usize, u32) for synchronous futex_op)
+            let slice = unsafe { core::slice::from_raw_parts(entries, len) };
+            futex_waitv(&space, slice, timeout_ns)
+        }
     };
     // The namespace reference the PI caller holds is dropped here, with no
     // lock held.
