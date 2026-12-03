@@ -1219,6 +1219,9 @@ fn fork_prepare_child_state(
         .map_err(|_| ForkError::MemoryAllocationFailed)?;
     child.pledge_state = parent.pledge_state.clone();
     child.landlock_domain = parent.landlock_domain.clone();
+    child.personality = parent.personality;
+    child.ioprio = parent.ioprio;
+    child.numa_mempolicy = parent.numa_mempolicy;
     child.spec_ctrl_flags.store(
         parent.spec_ctrl_flags.load(Ordering::Acquire),
         Ordering::Release,

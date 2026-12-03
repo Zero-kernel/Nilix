@@ -2610,6 +2610,10 @@ impl FileOps for PipeHandle {
         Some(self.pipe.id())
     }
 
+    fn open_file_identity(&self) -> usize {
+        (Arc::as_ptr(&self.pipe) as usize) ^ usize::from(self.end_type == PipeEndType::Read)
+    }
+
     fn pipe_is_read_end(&self) -> Option<bool> {
         Some(self.end_type == PipeEndType::Read)
     }

@@ -1154,6 +1154,7 @@ pub fn register_syscall_callbacks() {
             )
         },
         cachestat: |fd, off, len| VFS.cachestat_fd(fd, off, len),
+        readdir_legacy: vfs_readdir_legacy_callback,
     });
     kernel_core::syscall::register_vfs_fast_abs_callbacks(
         kernel_core::syscall::VfsFastAbsCallbacks {
@@ -1375,7 +1376,7 @@ fn vfs_readdir_callback(
 ) -> Result<usize, SyscallError> {
     use kernel_core::current_pid;
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
 
     // Get inode and the shared offset object (which pins `FileLifetime`) without
     // cloning `ProcessArc` or taking `PROCESS_TABLE`/`Process.lock()` when the
@@ -1540,6 +1541,112 @@ fn vfs_readdir_callback(
         estimated_bytes,
         copyout(user_dst, max_bytes, &entries),
     )
+}
+
+/// Wave 10: Legacy `getdents(78)` (`struct linux_dirent`) directory reader.
+///
+/// Record layout on x86-64:
+///   0..8:   d_ino (u64)
+///   8..16:  d_off (i64)
+///   16..18: d_reclen (u16, 8-byte aligned)
+///   18..:   d_name (NUL-terminated) + zero padding + d_type (u8 at reclen - 1)
+fn vfs_readdir_legacy_callback(
+    fd: i32,
+    max_bytes: usize,
+    user_dst: *mut u8,
+) -> Result<usize, SyscallError> {
+    let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
+    let (inode, shared_offset) = kernel_core::process::with_process_ref(pid, |process| {
+        let proc = process.lock();
+        let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        let file_handle = handle
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .ok_or(SyscallError::ENOTDIR)?;
+        if !file_handle.flags().allows_readdir() {
+            return Err(SyscallError::EBADF);
+        }
+        Ok((Arc::clone(&file_handle.inode), file_handle.offset.clone()))
+    })
+    .ok_or(SyscallError::ESRCH)??;
+
+    if !inode.is_dir() {
+        return Err(SyscallError::ENOTDIR);
+    }
+    if !lsm::is_permissive_noop() {
+        let dir_stat = inode.stat().map_err(fs_error_to_syscall)?;
+        let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
+        lsm::hook_file_permission(&context.subject, dir_stat.ino, 0x05)
+            .map_err(|_| SyscallError::EACCES)?;
+    }
+
+    let mut offset_guard = shared_offset.lock();
+    let mut offset = usize::try_from(*offset_guard).map_err(|_| SyscallError::EOVERFLOW)?;
+    let cap = max_bytes.min(64 * 1024);
+    let mut wire = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+    let mut last_next = offset;
+    let mut saw_entry = false;
+
+    loop {
+        match inode.readdir(offset) {
+            Ok(Some((next, entry))) => {
+                let next_cookie = i64::try_from(next).map_err(|_| SyscallError::EOVERFLOW)?;
+                let name_bytes = entry.name.as_bytes();
+                let raw_len = 18usize
+                    .checked_add(name_bytes.len())
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or(SyscallError::EINVAL)?;
+                let reclen = (raw_len + 7) & !7;
+                if reclen > u16::MAX as usize {
+                    return Err(SyscallError::EINVAL);
+                }
+                if wire.len().saturating_add(reclen) > cap {
+                    if !saw_entry {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    break;
+                }
+                let start = wire.len();
+                wire.try_reserve(reclen).map_err(|_| SyscallError::ENOMEM)?;
+                for _ in 0..reclen {
+                    wire.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
+                }
+                let rec = &mut wire.as_mut_slice()[start..start + reclen];
+                rec[0..8].copy_from_slice(&entry.ino.to_ne_bytes());
+                rec[8..16].copy_from_slice(&next_cookie.to_ne_bytes());
+                rec[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+                rec[18..18 + name_bytes.len()].copy_from_slice(name_bytes);
+                let dt: u8 = match entry.file_type {
+                    crate::types::FileType::Fifo => 1,
+                    crate::types::FileType::CharDevice => 2,
+                    crate::types::FileType::Directory => 4,
+                    crate::types::FileType::BlockDevice => 6,
+                    crate::types::FileType::Regular => 8,
+                    crate::types::FileType::Symlink => 10,
+                    crate::types::FileType::Socket => 12,
+                };
+                rec[reclen - 1] = dt;
+                saw_entry = true;
+                last_next = next;
+                offset = next;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if saw_entry {
+                    break;
+                }
+                return Err(fs_error_to_syscall(e));
+            }
+        }
+    }
+
+    if wire.is_empty() {
+        return Ok(0);
+    }
+    kernel_core::usercopy::copy_to_user_safe(user_dst, wire.as_slice())
+        .map_err(|_| SyscallError::EFAULT)?;
+    *offset_guard = last_next as u64;
+    Ok(wire.len())
 }
 
 #[cfg(test)]
