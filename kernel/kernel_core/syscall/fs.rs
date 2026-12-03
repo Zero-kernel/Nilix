@@ -959,6 +959,80 @@ pub(super) fn sys_read(
         coverage::trace_pc(1000); // sys_read entry
     }
 
+    // Fast compact path for common non-zero reads on pipes, regular files, and
+    // event/timer/signal FDs without constructing the large `RwFdLookup` enum.
+    if count > 0 && count <= MAX_RW_SIZE {
+        if let Some(fast) = try_classify_fast_rw_fd(fd, entry_proc)? {
+            validate_user_ptr_mut(buf, count)?;
+            match fast {
+                FastRwLookup::Direct(direct) => {
+                    #[cfg(feature = "kcov")]
+                    {
+                        coverage::trace_pc(1003);
+                    }
+                    const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
+                    const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
+                    const POSIX_READ_CHUNK_MAX_REQUEST: usize = 512 * 1024;
+                    let effective_count = if count > POSIX_READ_CHUNK_TRIGGER
+                        && count <= POSIX_READ_CHUNK_MAX_REQUEST
+                    {
+                        POSIX_READ_CHUNK_BYTES
+                    } else {
+                        count
+                    };
+                    if effective_count <= 64 {
+                        let mut small = [0u8; 64];
+                        let n = direct
+                            .read_with_commit(&mut small[..effective_count], &mut |bytes| {
+                                copy_to_user(buf, bytes)
+                            })?;
+                        return Ok(n.min(effective_count));
+                    }
+                    let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
+                    let n = direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| {
+                        copy_to_user(buf, bytes)
+                    })?;
+                    return Ok(n.min(effective_count));
+                }
+                FastRwLookup::EventFd { id, rights, cached } => {
+                    if !rights.contains(cap::CapRights::READ) {
+                        return Err(SyscallError::EACCES);
+                    }
+                    let efd = match cached {
+                        Some(arc) => arc,
+                        None => crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?,
+                    };
+                    let n = efd.read_with_commit(count, &mut |bytes| copy_to_user(buf, bytes))?;
+                    return Ok(n.min(count));
+                }
+                FastRwLookup::TimerFd { id, rights, cached } => {
+                    if !rights.contains(cap::CapRights::READ) {
+                        return Err(SyscallError::EACCES);
+                    }
+                    let tfd = match cached {
+                        Some(arc) => arc,
+                        None => crate::event_fd::get_timerfd(id).ok_or(SyscallError::EBADF)?,
+                    };
+                    let n = tfd.read_with_commit(count, &mut |bytes| copy_to_user(buf, bytes))?;
+                    return Ok(n.min(count));
+                }
+                FastRwLookup::SignalFd { id, rights, cached } => {
+                    if !rights.contains(cap::CapRights::READ) {
+                        return Err(SyscallError::EACCES);
+                    }
+                    let sfd = match cached {
+                        Some(arc) => arc,
+                        None => crate::event_fd::get_signalfd(id).ok_or(SyscallError::EBADF)?,
+                    };
+                    let n = sfd.read_with_commit_proc(count, entry_proc, &mut |bytes| {
+                        copy_to_user(buf, bytes)
+                    })?;
+                    return Ok(n.min(count));
+                }
+            }
+        }
+    }
+
     // Single-lock FD classification (Console vs Socket vs File/Pipe/EventFd)
     let fd_kind = classify_rw_fd_unified(fd, count, entry_proc, false)?;
 
@@ -1002,27 +1076,36 @@ pub(super) fn sys_read(
             );
         }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
-        RwFdLookup::EventFd { id, rights } => {
+        RwFdLookup::EventFd { id, rights, cached } => {
             if !rights.contains(cap::CapRights::READ) {
                 return Err(SyscallError::EACCES);
             }
-            let efd = crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?;
+            let efd = match cached {
+                Some(arc) => arc,
+                None => crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?,
+            };
             let n = efd.read_with_commit(count, &mut |bytes| copy_to_user(buf, bytes))?;
             return Ok(n.min(count));
         }
-        RwFdLookup::TimerFd { id, rights } => {
+        RwFdLookup::TimerFd { id, rights, cached } => {
             if !rights.contains(cap::CapRights::READ) {
                 return Err(SyscallError::EACCES);
             }
-            let tfd = crate::event_fd::get_timerfd(id).ok_or(SyscallError::EBADF)?;
+            let tfd = match cached {
+                Some(arc) => arc,
+                None => crate::event_fd::get_timerfd(id).ok_or(SyscallError::EBADF)?,
+            };
             let n = tfd.read_with_commit(count, &mut |bytes| copy_to_user(buf, bytes))?;
             return Ok(n.min(count));
         }
-        RwFdLookup::SignalFd { id, rights } => {
+        RwFdLookup::SignalFd { id, rights, cached } => {
             if !rights.contains(cap::CapRights::READ) {
                 return Err(SyscallError::EACCES);
             }
-            let sfd = crate::event_fd::get_signalfd(id).ok_or(SyscallError::EBADF)?;
+            let sfd = match cached {
+                Some(arc) => arc,
+                None => crate::event_fd::get_signalfd(id).ok_or(SyscallError::EBADF)?,
+            };
             let n = sfd
                 .read_with_commit_proc(count, entry_proc, &mut |bytes| copy_to_user(buf, bytes))?;
             return Ok(n.min(count));
@@ -1117,6 +1200,17 @@ pub(super) fn sys_read(
         } else {
             count
         };
+    if effective_count <= 64 {
+        let mut small = [0u8; 64];
+        let slice = &mut small[..effective_count];
+        let bytes_read = if let Some(direct) = direct_rw {
+            direct.read_with_commit(slice, &mut |bytes| copy_to_user(buf, bytes))?
+        } else {
+            let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
+            read_fn(fd, slice, &mut |bytes| copy_to_user(buf, bytes), entry_proc)?
+        };
+        return Ok(bytes_read.min(effective_count));
+    }
     let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
     let bytes_read = if let Some(direct) = direct_rw {
         direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| copy_to_user(buf, bytes))?
@@ -1161,6 +1255,55 @@ pub(super) fn sys_write(
         coverage::trace_pc(1010); // sys_write entry
     }
 
+    // Fast compact path for common non-zero writes on pipes, regular files, and
+    // eventfd without constructing the large `RwFdLookup` enum.
+    if count > 0 && count <= 64 * 1024 {
+        if let Some(fast) = try_classify_fast_rw_fd(fd, entry_proc)? {
+            validate_user_ptr(buf, count)?;
+            match fast {
+                FastRwLookup::Direct(direct) => {
+                    #[cfg(feature = "kcov")]
+                    {
+                        coverage::trace_pc(1013);
+                    }
+                    if count <= 64 {
+                        let mut small = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+                        crate::usercopy::copy_from_user_uninit(&mut small[..count], buf)
+                            .map_err(|_| SyscallError::EFAULT)?;
+                        // SAFETY: `copy_from_user_uninit` initialized all `count` bytes above.
+                        // lint-repr-c-copy: allow (initialized u8 byte slice)
+                        let slice = unsafe {
+                            core::slice::from_raw_parts(small.as_ptr().cast::<u8>(), count)
+                        };
+                        let n = direct.write(slice)?;
+                        return Ok(n.min(count));
+                    }
+                    let tmp = IoScratchBuffer::try_from_user(buf, count)?;
+                    let n = direct.write(tmp.as_slice())?;
+                    return Ok(n.min(count));
+                }
+                FastRwLookup::EventFd { id, rights, cached } => {
+                    if !rights.contains(cap::CapRights::WRITE) {
+                        return Err(SyscallError::EACCES);
+                    }
+                    if count < 8 {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let mut val_bytes = [0u8; 8];
+                    copy_from_user(&mut val_bytes, buf)?;
+                    let efd = match cached {
+                        Some(arc) => arc,
+                        None => crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?,
+                    };
+                    return efd.write(&val_bytes);
+                }
+                FastRwLookup::TimerFd { .. } | FastRwLookup::SignalFd { .. } => {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+        }
+    }
+
     // Single-lock FD classification (Console vs Socket vs File/Pipe/EventFd)
     let fd_kind = classify_rw_fd_unified(fd, count, entry_proc, true)?;
 
@@ -1197,7 +1340,7 @@ pub(super) fn sys_write(
             return sys_sendto_resolved(resolved, buf, count, 0, core::ptr::null(), 0);
         }
         RwFdLookup::Direct(direct) => (None, Some(direct)),
-        RwFdLookup::EventFd { id, rights } => {
+        RwFdLookup::EventFd { id, rights, cached } => {
             if !rights.contains(cap::CapRights::WRITE) {
                 return Err(SyscallError::EACCES);
             }
@@ -1206,7 +1349,10 @@ pub(super) fn sys_write(
             }
             let mut val_bytes = [0u8; 8];
             copy_from_user(&mut val_bytes, buf)?;
-            let efd = crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?;
+            let efd = match cached {
+                Some(arc) => arc,
+                None => crate::event_fd::get_eventfd(id).ok_or(SyscallError::EBADF)?,
+            };
             return efd.write(&val_bytes);
         }
         RwFdLookup::TimerFd { .. } | RwFdLookup::SignalFd { .. } | RwFdLookup::PidFd => {
@@ -1248,6 +1394,32 @@ pub(super) fn sys_write(
             }
         }
         return Ok(total_written);
+    }
+
+    // Fast small-stack path (<= 64 bytes, e.g. 1-byte pipe RTT) avoiding the
+    // 4 KiB `IoScratchBuffer` stack enum.
+    if count <= 64 && console.is_none() {
+        let mut small = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+        crate::usercopy::copy_from_user_uninit(&mut small[..count], buf)
+            .map_err(|_| SyscallError::EFAULT)?;
+        // SAFETY: `copy_from_user_uninit` initialized all `count` bytes above.
+        // lint-repr-c-copy: allow (initialized u8 byte slice)
+        let slice = unsafe { core::slice::from_raw_parts(small.as_ptr().cast::<u8>(), count) };
+        let bytes_written = if let Some(direct) = direct_rw {
+            #[cfg(feature = "kcov")]
+            {
+                coverage::trace_pc(1013);
+            }
+            direct.write(slice)?
+        } else {
+            #[cfg(feature = "kcov")]
+            {
+                coverage::trace_pc(1013);
+            }
+            let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
+            write_fn(fd, slice, entry_proc)?
+        };
+        return Ok(bytes_written.min(count));
     }
 
     // R180-10 FIX: keep aggregate admission through copyin and any blocking
@@ -5006,7 +5178,9 @@ pub(super) fn sys_umask(mask: u32, entry_proc: Option<&ProcessArc>) -> SyscallRe
     let old = if let Some(proc_arc) = entry_proc {
         proc_arc.lock().fs.set_umask(masked)
     } else {
-        crate::set_current_umask(masked).ok_or(SyscallError::ESRCH)?
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        crate::process::with_process_ref(pid, |p| p.lock().fs.set_umask(masked))
+            .ok_or(SyscallError::ESRCH)?
     };
     Ok(old as usize)
 }

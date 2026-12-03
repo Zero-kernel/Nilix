@@ -2277,15 +2277,125 @@ pub(super) enum SocketFdLookup {
     Resolved(ResolvedSocketFd),
 }
 
+/// Compact 40-byte fast-path lookup for non-socket `sys_read`/`sys_write` FDs
+/// (pipes, regular files, eventfd, timerfd, signalfd), avoiding allocating and
+/// moving the large `ResolvedSocketFd` enum on the kernel stack.
+pub(super) enum FastRwLookup {
+    Direct(crate::poll::OwnedDirectRw),
+    EventFd {
+        id: u64,
+        rights: cap::CapRights,
+        cached: Option<Arc<crate::event_fd::EventFdInstance>>,
+    },
+    TimerFd {
+        id: u64,
+        rights: cap::CapRights,
+        cached: Option<Arc<crate::event_fd::TimerFdInstance>>,
+    },
+    SignalFd {
+        id: u64,
+        rights: cap::CapRights,
+        cached: Option<Arc<crate::event_fd::SignalFdInstance>>,
+    },
+}
+
+/// Fast single-lock classifier for `count > 0 && count <= MAX_RW_SIZE`.
+/// Returns `Ok(Some(..))` for pipes, regular files, and event/timer/signal FDs;
+/// returns `Ok(None)` for console, sockets, pidfd, or fallback FDs.
+#[inline]
+pub(super) fn try_classify_fast_rw_fd(
+    fd: i32,
+    entry_proc: Option<&ProcessArc>,
+) -> Result<Option<FastRwLookup>, SyscallError> {
+    let probe = |process: &ProcessArc| -> Result<Option<FastRwLookup>, SyscallError> {
+        let proc = process.lock();
+        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        if let Some(direct) = fd_obj.direct_rw_arm() {
+            return Ok(Some(FastRwLookup::Direct(direct)));
+        }
+        let any = fd_obj.as_any();
+        if let Some(efd_file) = any.downcast_ref::<EventFdFile>() {
+            let efd_id = efd_file.eventfd_id;
+            let rights = proc
+                .capability_with_entry(efd_file.cap_id_val(), |entry| {
+                    if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_id) {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .map_err(|_| SyscallError::EBADF)??;
+            return Ok(Some(FastRwLookup::EventFd {
+                id: efd_id,
+                rights,
+                cached: efd_file.upgrade_cached(),
+            }));
+        }
+        if let Some(tfd_file) = any.downcast_ref::<TimerFdFile>() {
+            let tfd_id = tfd_file.timerfd_id;
+            let rights = proc
+                .capability_with_entry(tfd_file.cap_id_val(), |entry| {
+                    if !matches!(entry.object, cap::CapObject::TimerFd(id) if id == tfd_id) {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .map_err(|_| SyscallError::EBADF)??;
+            return Ok(Some(FastRwLookup::TimerFd {
+                id: tfd_id,
+                rights,
+                cached: tfd_file.upgrade_cached(),
+            }));
+        }
+        if let Some(sfd_file) = any.downcast_ref::<SignalFdFile>() {
+            let sfd_id = sfd_file.signalfd_id;
+            let rights = proc
+                .capability_with_entry(sfd_file.cap_id_val(), |entry| {
+                    if !matches!(entry.object, cap::CapObject::SignalFd(id) if id == sfd_id) {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .map_err(|_| SyscallError::EBADF)??;
+            return Ok(Some(FastRwLookup::SignalFd {
+                id: sfd_id,
+                rights,
+                cached: sfd_file.upgrade_cached(),
+            }));
+        }
+        Ok(None)
+    };
+    match entry_proc {
+        Some(p) => probe(p),
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, probe).ok_or(SyscallError::ESRCH)?
+        }
+    }
+}
+
 pub(super) enum RwFdLookup {
     Console(crate::process::ConsoleFile),
     Socket(ResolvedSocketFd),
     Direct(crate::poll::OwnedDirectRw),
-    EventFd { id: u64, rights: cap::CapRights },
-    TimerFd { id: u64, rights: cap::CapRights },
-    SignalFd { id: u64, rights: cap::CapRights },
+    EventFd {
+        id: u64,
+        rights: cap::CapRights,
+        cached: Option<Arc<crate::event_fd::EventFdInstance>>,
+    },
+    TimerFd {
+        id: u64,
+        rights: cap::CapRights,
+        cached: Option<Arc<crate::event_fd::TimerFdInstance>>,
+    },
+    SignalFd {
+        id: u64,
+        rights: cap::CapRights,
+        cached: Option<Arc<crate::event_fd::SignalFdInstance>>,
+    },
     PidFd,
-    Other { is_event_timer_signal: bool },
+    Other {
+        is_event_timer_signal: bool,
+    },
 }
 
 /// Single-lock FD classifier for `sys_read`/`sys_write`: distinguishes console,
@@ -2327,6 +2437,13 @@ pub(super) fn classify_rw_fd_unified(
     let classify_locked = |process: &ProcessArc| -> Result<ClassifyOutcome, SyscallError> {
         let proc = process.lock();
         let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        // Fast path: regular files & pipes implement `direct_rw_arm()`, skipping
+        // 7 rare `downcast_ref` TypeId checks on the hottest read/write paths.
+        if count > 0 && count <= MAX_RW_SIZE {
+            if let Some(direct) = fd_obj.direct_rw_arm() {
+                return Ok(ClassifyOutcome::Immediate(RwFdLookup::Direct(direct)));
+            }
+        }
         let any = fd_obj.as_any();
         if let Some(&console) = any.downcast_ref::<crate::process::ConsoleFile>() {
             return Ok(ClassifyOutcome::Immediate(RwFdLookup::Console(console)));
@@ -2338,41 +2455,50 @@ pub(super) fn classify_rw_fd_unified(
         }
         if let Some(efd_file) = any.downcast_ref::<EventFdFile>() {
             let efd_id = efd_file.eventfd_id;
-            let entry = proc
-                .capability_lookup(efd_file.cap_id_val())
-                .map_err(|_| SyscallError::EBADF)?;
-            if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_id) {
-                return Err(SyscallError::EBADF);
-            }
+            let rights = proc
+                .capability_with_entry(efd_file.cap_id_val(), |entry| {
+                    if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_id) {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .map_err(|_| SyscallError::EBADF)??;
             return Ok(ClassifyOutcome::Immediate(RwFdLookup::EventFd {
                 id: efd_id,
-                rights: entry.rights,
+                rights,
+                cached: efd_file.upgrade_cached(),
             }));
         }
         if let Some(tfd_file) = any.downcast_ref::<TimerFdFile>() {
             let tfd_id = tfd_file.timerfd_id;
-            let entry = proc
-                .capability_lookup(tfd_file.cap_id_val())
-                .map_err(|_| SyscallError::EBADF)?;
-            if !matches!(entry.object, cap::CapObject::TimerFd(id) if id == tfd_id) {
-                return Err(SyscallError::EBADF);
-            }
+            let rights = proc
+                .capability_with_entry(tfd_file.cap_id_val(), |entry| {
+                    if !matches!(entry.object, cap::CapObject::TimerFd(id) if id == tfd_id) {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .map_err(|_| SyscallError::EBADF)??;
             return Ok(ClassifyOutcome::Immediate(RwFdLookup::TimerFd {
                 id: tfd_id,
-                rights: entry.rights,
+                rights,
+                cached: tfd_file.upgrade_cached(),
             }));
         }
         if let Some(sfd_file) = any.downcast_ref::<SignalFdFile>() {
             let sfd_id = sfd_file.signalfd_id;
-            let entry = proc
-                .capability_lookup(sfd_file.cap_id_val())
-                .map_err(|_| SyscallError::EBADF)?;
-            if !matches!(entry.object, cap::CapObject::SignalFd(id) if id == sfd_id) {
-                return Err(SyscallError::EBADF);
-            }
+            let rights = proc
+                .capability_with_entry(sfd_file.cap_id_val(), |entry| {
+                    if !matches!(entry.object, cap::CapObject::SignalFd(id) if id == sfd_id) {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .map_err(|_| SyscallError::EBADF)??;
             return Ok(ClassifyOutcome::Immediate(RwFdLookup::SignalFd {
                 id: sfd_id,
-                rights: entry.rights,
+                rights,
+                cached: sfd_file.upgrade_cached(),
             }));
         }
         if let Some(pfd_file) = any.downcast_ref::<PidFdFile>() {

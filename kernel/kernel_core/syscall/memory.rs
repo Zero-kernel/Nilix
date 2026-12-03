@@ -2231,20 +2231,22 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
 
     // 获取当前进程
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    let mut proc = process.lock();
-    // D3-ARC-MM-SHARED: Clone mm Arc before dropping process lock for PT ops.
-    let mm_arc = Arc::clone(&proc.mm);
-
-    // 查询模式：返回当前 brk
+    // Fast zero-Arc-clone query path for `brk(0)` (avoids `PROCESS_TABLE` Arc::clone + MmState Arc::clone).
     if addr == 0 {
         #[cfg(feature = "kcov")]
         {
             coverage::trace_pc(1041); // sys_brk query path
         }
-        return Ok(mm_arc.lock().brk);
+        return crate::process::with_process_ref(pid, |p| p.lock().mm.lock().brk)
+            .ok_or(SyscallError::ESRCH);
     }
+
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    let mut proc = process.lock();
+    // D3-ARC-MM-SHARED: Clone mm Arc before dropping process lock for PT ops.
+    let mm_arc = Arc::clone(&proc.mm);
 
     // F.2 Cgroup: Cache cgroup_id for memory accounting
     let cgroup_id = proc.cgroup_id;

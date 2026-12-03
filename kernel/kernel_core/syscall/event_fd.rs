@@ -64,24 +64,29 @@ fn resolve_timerfd(
     required_rights: cap::CapRights,
 ) -> Result<Arc<TimerFdInstance>, SyscallError> {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let timerfd_id = {
+    let (timerfd_id, cached) = crate::process::with_process_ref(pid, |process| {
         let proc = process.lock();
         let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
         let Some(tfd_file) = fd_obj.as_any().downcast_ref::<TimerFdFile>() else {
             return Err(SyscallError::EINVAL);
         };
-        let entry = proc
-            .capability_lookup(tfd_file.cap_id_val())
-            .map_err(cap_error_to_syscall)?;
-        if !entry.rights.contains(required_rights) {
-            return Err(SyscallError::EACCES);
-        }
-        match entry.object {
-            cap::CapObject::TimerFd(id) if id == tfd_file.timerfd_id => id,
-            _ => return Err(SyscallError::EBADF),
-        }
-    };
+        let expected_id = tfd_file.timerfd_id;
+        proc.capability_with_entry(tfd_file.cap_id_val(), |entry| {
+            if !entry.rights.contains(required_rights) {
+                return Err(SyscallError::EACCES);
+            }
+            match entry.object {
+                cap::CapObject::TimerFd(id) if id == expected_id => Ok(()),
+                _ => Err(SyscallError::EBADF),
+            }
+        })
+        .map_err(cap_error_to_syscall)??;
+        Ok((expected_id, tfd_file.upgrade_cached()))
+    })
+    .ok_or(SyscallError::ESRCH)??;
+    if let Some(tfd) = cached {
+        return Ok(tfd);
+    }
     event_fd::get_timerfd(timerfd_id).ok_or(SyscallError::EBADF)
 }
 
@@ -130,7 +135,11 @@ pub(super) fn sys_eventfd2(initval: u32, flags: u32) -> SyscallResult {
         cap::CapFlags::empty(),
     );
     let grant = capability.install(cap_entry);
-    let desc = descriptor.finalize(EventFdFile::new(cap_id, efd.id));
+    let desc = descriptor.finalize(EventFdFile::new_with_cached(
+        cap_id,
+        efd.id,
+        Arc::downgrade(&efd),
+    ));
     let fd = match fd_reservation.install(desc) {
         Ok(fd) => fd,
         Err(_) => panic!("RF180-37: prepared eventfd FD publication invariant failed"),
@@ -183,7 +192,11 @@ pub(super) fn sys_timerfd_create(clockid: i32, flags: u32) -> SyscallResult {
         cap::CapFlags::empty(),
     );
     let grant = capability.install(cap_entry);
-    let desc = descriptor.finalize(TimerFdFile::new(cap_id, tfd.id));
+    let desc = descriptor.finalize(TimerFdFile::new_with_cached(
+        cap_id,
+        tfd.id,
+        Arc::downgrade(&tfd),
+    ));
     let fd = match fd_reservation.install(desc) {
         Ok(fd) => fd,
         Err(_) => panic!("RF180-37: prepared timerfd FD publication invariant failed"),
@@ -311,7 +324,11 @@ pub(super) fn sys_signalfd4(
         cap::CapFlags::empty(),
     );
     let grant = capability.install(cap_entry);
-    let desc = descriptor.finalize(SignalFdFile::new(cap_id, sfd.id));
+    let desc = descriptor.finalize(SignalFdFile::new_with_cached(
+        cap_id,
+        sfd.id,
+        Arc::downgrade(&sfd),
+    ));
     let new_fd = match fd_reservation.install(desc) {
         Ok(fd) => fd,
         Err(_) => panic!("RF180-37: prepared signalfd FD publication invariant failed"),

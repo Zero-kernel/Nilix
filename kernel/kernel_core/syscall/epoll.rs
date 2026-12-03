@@ -69,14 +69,13 @@ fn resolve_epoll_fd(
     resolve_epoll_fd_with_proc(epfd, required_rights, None)
 }
 
-/// Classify a watched target `fd` under ONE `Process` lock, returning
+/// Classify a watched target `fd` under an already-held `Process` lock, returning
 /// `(owner_tgid, WaitKey, EpollTarget)`. Rejects regular files/directories
 /// (`PollArm::AlwaysReady`) with `EPERM` per Linux `epoll_ctl(2)`.
-fn classify_epoll_target(
-    process: &ProcessArc,
+fn classify_epoll_target_locked(
+    proc: &crate::process::Process,
     target_fd: i32,
 ) -> Result<(ProcessId, WaitKey, EpollTarget), SyscallError> {
-    let proc = process.lock();
     let owner_tgid = proc.tgid;
     let fd_obj = proc.get_fd(target_fd).ok_or(SyscallError::EBADF)?;
 
@@ -345,37 +344,94 @@ pub(super) fn sys_epoll_create1(flags: u32) -> SyscallResult {
 }
 
 /// Linux `epoll_ctl(2)` (syscall 233).
+///
+/// Perf Phase 6: Resolves `epfd` and classifies `target_fd` under ONE `Process`
+/// lock (zero `Arc<Process>` clone, zero double `PROCESS_TABLE` lookup).
 pub(super) fn sys_epoll_ctl(
     epfd: i32,
     op: i32,
     target_fd: i32,
     event_ptr: *const u8,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    let ep = resolve_epoll_fd(epfd, cap::CapRights::WRITE)?;
-    if epfd == target_fd {
-        return Err(SyscallError::EINVAL);
-    }
+    let user_event = match op {
+        EPOLL_CTL_ADD | EPOLL_CTL_MOD => match read_epoll_event_from_user(event_ptr) {
+            Ok(ev) => Some(ev),
+            Err(err) => {
+                // Preserve Linux error precedence: invalid `epfd` or `epfd == target_fd`
+                // takes priority over `event_ptr` `EFAULT`.
+                let _ = resolve_epoll_fd_with_proc(epfd, cap::CapRights::WRITE, entry_proc)?;
+                if epfd == target_fd {
+                    return Err(SyscallError::EINVAL);
+                }
+                return Err(err);
+            }
+        },
+        EPOLL_CTL_DEL => None,
+        _ => {
+            // Preserve Linux error precedence: invalid `epfd` returns EBADF/EINVAL
+            // before rejecting unknown `op` with EINVAL.
+            let _ = resolve_epoll_fd_with_proc(epfd, cap::CapRights::WRITE, entry_proc)?;
+            return Err(SyscallError::EINVAL);
+        }
+    };
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let resolve_both = |process: &ProcessArc| {
+        let proc = process.lock();
+        // Drop the `FdRef` guard on `proc.files` before `classify_epoll_target_locked`
+        // calls `proc.get_fd(target_fd)` to avoid re-locking `proc.files`.
+        let (expected_id, cached_ep) = {
+            let ep_fd_obj = proc.get_fd(epfd).ok_or(SyscallError::EBADF)?;
+            let Some(ep_file) = ep_fd_obj.as_any().downcast_ref::<EpollFile>() else {
+                return Err(SyscallError::EINVAL);
+            };
+            let cap_id = ep_file.cap_id_val();
+            let expected_id = ep_file.epoll_id;
+            proc.capability_with_entry(cap_id, |entry| {
+                if !entry.rights.contains(cap::CapRights::WRITE) {
+                    return Err(SyscallError::EACCES);
+                }
+                match entry.object {
+                    cap::CapObject::Epoll(id) if id == expected_id => Ok(()),
+                    _ => Err(SyscallError::EBADF),
+                }
+            })
+            .map_err(cap_error_to_syscall)??;
+            (expected_id, ep_file.upgrade_cached())
+        };
+        if epfd == target_fd {
+            return Err(SyscallError::EINVAL);
+        }
+        let target_info = classify_epoll_target_locked(&proc, target_fd)?;
+        Ok((expected_id, cached_ep, target_info))
+    };
+
+    let (epoll_id, cached_ep, (owner_tgid, wait_key, target)) = match entry_proc {
+        Some(p) => resolve_both(p)?,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, resolve_both).ok_or(SyscallError::ESRCH)??
+        }
+    };
+    let ep = match cached_ep {
+        Some(ep) => ep,
+        None => epoll::get_epoll_instance(epoll_id).ok_or(SyscallError::EBADF)?,
+    };
 
     match op {
         EPOLL_CTL_ADD => {
-            let (events, data) = read_epoll_event_from_user(event_ptr)?;
-            let (owner_tgid, wait_key, target) = classify_epoll_target(&process, target_fd)?;
+            let (events, data) = user_event.expect("ADD parsed event");
             epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data)?;
             Ok(0)
         }
         EPOLL_CTL_MOD => {
-            let (events, data) = read_epoll_event_from_user(event_ptr)?;
-            let (_owner_tgid, wait_key, target) = classify_epoll_target(&process, target_fd)?;
+            let (events, data) = user_event.expect("MOD parsed event");
             let write_end = target.is_write_end();
             drop(target);
             epoll::epoll_ctl_mod(&ep, target_fd, wait_key, write_end, events, data)?;
             Ok(0)
         }
         EPOLL_CTL_DEL => {
-            let (_owner_tgid, wait_key, target) = classify_epoll_target(&process, target_fd)?;
             let write_end = target.is_write_end();
             drop(target);
             epoll::epoll_ctl_del(&ep, target_fd, wait_key, write_end)?;

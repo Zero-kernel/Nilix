@@ -556,6 +556,33 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
     // - 由 RDRAND/RDSEED 播种
     // - 定期重新播种
     // - 提供密码学安全的随机数
+    // Fast small-stack path (<= 64 bytes, e.g. UUID/cookie/32B key reads):
+    // avoids reserving a 4 KiB `IoScratchBuffer` stack frame.
+    if count <= 64 {
+        let mut small = [0u8; 64];
+        let slice = &mut small[..count];
+        match rng::fill_random(slice) {
+            Ok(()) => {}
+            Err(rng::RngError::FipsBlocked) => return Err(SyscallError::EPERM),
+            Err(rng::RngError::NotInitialized) => {
+                if flags & GRND_NONBLOCK != 0 {
+                    return Err(SyscallError::EAGAIN);
+                }
+                rng::init_global().map_err(|_| SyscallError::EAGAIN)?;
+                rng::fill_random(slice).map_err(|_| SyscallError::EIO)?
+            }
+            Err(_) if flags & GRND_NONBLOCK != 0 => return Err(SyscallError::EAGAIN),
+            Err(_) => return Err(SyscallError::EIO),
+        }
+        let copy_res = copy_to_user(buf, slice);
+        for b in slice.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        copy_res?;
+        return Ok(count);
+    }
+
     // R180-10 defense in depth: `IoScratchBuffer` uses a zero-heap 4 KiB stack
     // buffer for common <=4 KiB requests and falls back to the admitted heap
     // buffer for larger requests up to MAX_RW_SIZE.

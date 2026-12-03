@@ -651,8 +651,8 @@ pub(super) fn sys_rt_sigaction(
     }
 
     const SIGACTION_BYTES: usize = 32;
-    // Zero-lock fast path for pure query `rt_sigaction(sig, NULL, oldact, 8)`
-    // when the task's signal table has never been mutated (all entries are SIG_DFL).
+    // Zero-lock / zero-Arc-clone fast path for pure query `rt_sigaction(sig, NULL, oldact, 8)`.
+    let idx = (sig.as_u8() - 1) as usize;
     if act.is_null() {
         if let Some(cache) = fast_cache {
             if cache.all_sigactions_dfl {
@@ -663,9 +663,28 @@ pub(super) fn sys_rt_sigaction(
                 return Ok(0);
             }
         }
+        let read_old = |proc_arc: &ProcessArc| -> SigAction {
+            let proc = proc_arc.lock();
+            let act = proc.sigactions.lock()[idx];
+            act
+        };
+        let old = if let Some(proc_arc) = entry_proc {
+            read_old(proc_arc)
+        } else {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, read_old).ok_or(SyscallError::ESRCH)?
+        };
+        if !oldact.is_null() {
+            let mut b = [0u8; SIGACTION_BYTES];
+            b[0..8].copy_from_slice(&old.handler.to_ne_bytes());
+            b[8..16].copy_from_slice(&old.flags.to_ne_bytes());
+            b[16..24].copy_from_slice(&old.restorer.to_ne_bytes());
+            b[24..32].copy_from_slice(&old.mask.to_ne_bytes());
+            copy_to_user(oldact, &b)?;
+        }
+        return Ok(0);
     }
 
-    let idx = (sig.as_u8() - 1) as usize;
     let fallback;
     let proc_arc = match entry_proc {
         Some(arc) => arc,

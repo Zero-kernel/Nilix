@@ -12430,6 +12430,172 @@ impl core::fmt::Debug for SyscallEntryState {
     }
 }
 
+/// Compact fast-path cache snapshot for pure read-only leaf syscalls.
+/// Avoids materializing or copying the 184-byte `SyscallEntryState` enum on the
+/// hottest syscalls while validating the exact same per-CPU seqlock + `SYSCALL_SLOW_EVENT_SEQ`.
+#[derive(Clone, Copy)]
+pub struct FastLeafHit {
+    pub event_seq: u64,
+    pub ns_tgid: u64,
+    pub ns_tid: u64,
+    pub uid_gid: u64,
+    pub euid_egid: u64,
+    pub suid_sgid: u64,
+    pub ns_ppid_pgid: u64,
+    pub blocked: u64,
+    pub altstack_sp: u64,
+    pub altstack_size: u64,
+    pub meta_flags: u64,
+    pub cgroup_id: u64,
+    pub rlim_nofile_packed: u64,
+}
+
+impl FastLeafHit {
+    #[inline(always)]
+    pub fn creds(&self) -> CredentialIds {
+        CredentialIds {
+            uid: self.uid_gid as u32,
+            gid: (self.uid_gid >> 32) as u32,
+            euid: self.euid_egid as u32,
+            egid: (self.euid_egid >> 32) as u32,
+        }
+    }
+    #[inline(always)]
+    pub fn ns_ppid(&self) -> u32 {
+        self.ns_ppid_pgid as u32
+    }
+    #[inline(always)]
+    pub fn ns_pgid(&self) -> u32 {
+        (self.ns_ppid_pgid >> 32) as u32
+    }
+    #[inline(always)]
+    pub fn ns_sid(&self) -> u32 {
+        let (_, _, _, _, ns_sid) = unpack_meta_flags(self.meta_flags);
+        ns_sid
+    }
+    #[inline(always)]
+    pub fn nice(&self) -> i8 {
+        let (_, nice, _, _, _) = unpack_meta_flags(self.meta_flags);
+        nice
+    }
+    #[inline(always)]
+    pub fn to_ext_cache(&self) -> SyscallEntryFastCache {
+        let (altstack_flags, nice, all_sigactions_dfl, is_root_user_ns, ns_sid) =
+            unpack_meta_flags(self.meta_flags);
+        SyscallEntryFastCache {
+            suid: self.suid_sgid as u32,
+            sgid: (self.suid_sgid >> 32) as u32,
+            ns_ppid: self.ns_ppid_pgid as u32,
+            ns_pgid: (self.ns_ppid_pgid >> 32) as u32,
+            ns_sid,
+            blocked: self.blocked,
+            altstack_sp: self.altstack_sp,
+            altstack_size: self.altstack_size,
+            altstack_flags,
+            nice,
+            all_sigactions_dfl,
+            is_root_user_ns,
+            cgroup_id: self.cgroup_id,
+            rlim_nofile_cur: self.rlim_nofile_packed as u32,
+            rlim_nofile_max: (self.rlim_nofile_packed >> 32) as u32,
+        }
+    }
+}
+
+/// Lock-free per-CPU seqlock read for ultra-hot pure leaf syscalls.
+/// Only touches cache line 0 unless `need_line1` is true.
+#[inline(always)]
+pub fn try_read_fast_leaf_cache(pid: ProcessId, need_line1: bool) -> Option<FastLeafHit> {
+    #[cfg(target_os = "none")]
+    {
+        let cpu = cpu_local::current_cpu_id();
+        let slot = SYSCALL_ENTRY_CACHE.get(cpu)?;
+        let current_event_seq = syscall_slow_event_seq();
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            return None;
+        }
+        if slot.event_seq.load(Ordering::Relaxed) != current_event_seq
+            || slot.pid.load(Ordering::Relaxed) != pid as u64
+        {
+            return None;
+        }
+        let ns_tgid = slot.ns_tgid.load(Ordering::Relaxed);
+        let ns_tid = slot.ns_tid.load(Ordering::Relaxed);
+        let uid_gid = slot.uid_gid.load(Ordering::Relaxed);
+        let euid_egid = slot.euid_egid.load(Ordering::Relaxed);
+        let (
+            suid_sgid,
+            ns_ppid_pgid,
+            blocked,
+            altstack_sp,
+            altstack_size,
+            meta_flags,
+            cgroup_id,
+            rlim_nofile_packed,
+        ) = if need_line1 {
+            (
+                slot.suid_sgid.load(Ordering::Relaxed),
+                slot.ns_ppid_pgid.load(Ordering::Relaxed),
+                slot.blocked.load(Ordering::Relaxed),
+                slot.altstack_sp.load(Ordering::Relaxed),
+                slot.altstack_size.load(Ordering::Relaxed),
+                slot.meta_flags.load(Ordering::Relaxed),
+                slot.cgroup_id.load(Ordering::Relaxed),
+                slot.rlim_nofile_packed.load(Ordering::Relaxed),
+            )
+        } else {
+            (0, u64::MAX, 0, 0, 0, 0, 0, u64::MAX)
+        };
+        core::sync::atomic::fence(Ordering::Acquire);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        if slot.seq.load(Ordering::Relaxed) != s1 {
+            return None;
+        }
+        Some(FastLeafHit {
+            event_seq: current_event_seq,
+            ns_tgid,
+            ns_tid,
+            uid_gid,
+            euid_egid,
+            suid_sgid,
+            ns_ppid_pgid,
+            blocked,
+            altstack_sp,
+            altstack_size,
+            meta_flags,
+            cgroup_id,
+            rlim_nofile_packed,
+        })
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = (pid, need_line1);
+        None
+    }
+}
+
+/// Try the lock-free per-CPU syscall entry cache before taking any per-CPU
+/// frame-binding callbacks or `PROCESS_TABLE` / `PCB` locks.
+#[inline]
+pub fn try_syscall_entry_fast_cache(
+    pid: ProcessId,
+    syscall_num: u64,
+    args: &[u64; 6],
+) -> Option<SyscallEntryState> {
+    #[cfg(target_os = "none")]
+    {
+        if !matches!(syscall_num, 15 | 59 | 322 | 517) {
+            return try_read_syscall_entry_cache(pid, syscall_num, args);
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = (pid, syscall_num, args);
+    }
+    None
+}
+
 /// Consolidated syscall-entry path: consumes any posted fatal exit, snapshots
 /// the syscall-frame binding when needed, runs the atomic-gated seccomp/pledge
 /// evaluation, snapshots `(tgid, credentials)` for LSM, and resolves read-only
@@ -12527,6 +12693,7 @@ pub fn syscall_entry_prepare(
         && !exec_handoff
         && !proc.exec_in_progress
         && !is_traced
+        && proc.ptrace_restart_deadline.is_none()
         && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
         && proc.rseq_addr == 0
         && proc.poll_restore_blocked.is_none()
@@ -19209,6 +19376,7 @@ pub(crate) fn active_ptrace_restart_deadlines() -> usize {
 pub(crate) fn inc_active_ptrace_restart_deadlines() {
     // lint-fetch-add: allow (bounded by active tasks <= MAX_PROCESSES)
     ACTIVE_PTRACE_RESTART_DEADLINES.fetch_add(1, Ordering::AcqRel);
+    bump_syscall_slow_event_seq();
 }
 
 #[inline]

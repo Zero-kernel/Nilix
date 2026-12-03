@@ -369,8 +369,48 @@ pub struct EpollSub {
     has_weak: bool,
 }
 
-static EPOLL_SUBSCRIBERS: RwLock<AdmittedMap<WaitKey, AdmittedVec<EpollSub>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+const EPOLL_FAST_SUB_SLOTS: usize = 16;
+
+struct EpollSubTable {
+    /// Fixed `.bss` inline slots for single-subscriber wait keys (zero heap
+    /// allocation/free on `epoll_ctl(ADD)`/`epoll_ctl(DEL)`).
+    fast: [Option<(WaitKey, EpollSub)>; EPOLL_FAST_SUB_SLOTS],
+    /// Overflow map for keys with >1 distinct subscriber or when all 16 fast
+    /// slots are occupied. Invariant: any `WaitKey` lives in at most one of
+    /// `fast` or `overflow`.
+    overflow: AdmittedMap<WaitKey, AdmittedVec<EpollSub>>,
+}
+
+impl EpollSubTable {
+    const fn new() -> Self {
+        Self {
+            fast: [const { None }; EPOLL_FAST_SUB_SLOTS],
+            overflow: AdmittedMap::new(HeapClass::SocketObject),
+        }
+    }
+
+    #[inline]
+    fn get_slice(&self, key: &WaitKey) -> Option<&[EpollSub]> {
+        for slot in &self.fast {
+            if let Some((k, sub)) = slot.as_ref() {
+                if k == key {
+                    return Some(core::slice::from_ref(sub));
+                }
+            }
+        }
+        if !self.overflow.is_empty() {
+            return self.overflow.get(key).map(|v| v.as_slice());
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &WaitKey) -> bool {
+        self.get_slice(key).is_some()
+    }
+}
+
+static EPOLL_SUBSCRIBERS: RwLock<EpollSubTable> = RwLock::new(EpollSubTable::new());
 
 static ACTIVE_EPOLL_SUBS: AtomicUsize = AtomicUsize::new(0);
 /// Number of active nested-epoll subscriptions (`WaitKey::Epoll(_)`).
@@ -396,35 +436,66 @@ pub fn subscribe_epoll_with_weak(
 ) -> Result<(), SyscallError> {
     with_irq_disabled(|| {
         let mut table = EPOLL_SUBSCRIBERS.write();
-        if let Some(vec) = table.get_mut(&key) {
+
+        // 1. Check inline fast slots first.
+        let mut free_idx: Option<usize> = None;
+        let mut fast_match_idx: Option<usize> = None;
+        for (i, slot) in table.fast.iter_mut().enumerate() {
+            match slot {
+                Some((k, sub)) if *k == key => {
+                    if sub.epoll_id == epoll_id && sub.exclusive == exclusive {
+                        sub.ref_count = sub.ref_count.checked_add(1).ok_or(SyscallError::ENOMEM)?;
+                        return Ok(());
+                    }
+                    fast_match_idx = Some(i);
+                    break;
+                }
+                None if free_idx.is_none() => {
+                    free_idx = Some(i);
+                }
+                _ => {}
+            }
+        }
+
+        let new_sub = EpollSub {
+            epoll_id,
+            exclusive,
+            ref_count: 1,
+            ep,
+            has_weak,
+        };
+
+        if let Some(idx) = fast_match_idx {
+            // Second distinct subscriber on the same key: promote both to overflow.
+            let mut vec = AdmittedVec::new(HeapClass::SocketObject);
+            let existing = table.fast[idx].as_ref().unwrap().1.clone();
+            vec.try_push(existing).map_err(|_| SyscallError::ENOMEM)?;
+            vec.try_push(new_sub).map_err(|_| SyscallError::ENOMEM)?;
+            table
+                .overflow
+                .try_insert(key, vec)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            table.fast[idx] = None;
+        } else if let Some(vec) = table.overflow.get_mut(&key) {
             for sub in vec.as_mut_slice() {
                 if sub.epoll_id == epoll_id && sub.exclusive == exclusive {
                     sub.ref_count = sub.ref_count.checked_add(1).ok_or(SyscallError::ENOMEM)?;
                     return Ok(());
                 }
             }
-            vec.try_push(EpollSub {
-                epoll_id,
-                exclusive,
-                ref_count: 1,
-                ep,
-                has_weak,
-            })
-            .map_err(|_| SyscallError::ENOMEM)?;
+            vec.try_push(new_sub).map_err(|_| SyscallError::ENOMEM)?;
+        } else if let Some(idx) = free_idx {
+            // Common 1-subscriber case: zero heap allocation.
+            table.fast[idx] = Some((key, new_sub));
         } else {
             let mut vec = AdmittedVec::new(HeapClass::SocketObject);
-            vec.try_push(EpollSub {
-                epoll_id,
-                exclusive,
-                ref_count: 1,
-                ep,
-                has_weak,
-            })
-            .map_err(|_| SyscallError::ENOMEM)?;
+            vec.try_push(new_sub).map_err(|_| SyscallError::ENOMEM)?;
             table
+                .overflow
                 .try_insert(key, vec)
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
+
         let _ = ACTIVE_EPOLL_SUBS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
         if matches!(key, WaitKey::Epoll(_)) {
@@ -439,23 +510,47 @@ pub fn subscribe_epoll_with_weak(
 pub fn unsubscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) {
     let (removed_sub, removed_vec) = with_irq_disabled(|| {
         let mut table = EPOLL_SUBSCRIBERS.write();
-        let mut remove_key = false;
         let mut removed_sub = None;
-        if let Some(vec) = table.get_mut(&key) {
-            if let Some(pos) = vec
-                .as_slice()
-                .iter()
-                .position(|s| s.epoll_id == epoll_id && s.exclusive == exclusive)
-            {
-                let sub = &mut vec.as_mut_slice()[pos];
-                if sub.ref_count > 1 {
-                    sub.ref_count -= 1;
-                } else {
-                    removed_sub = vec.remove(pos);
+        let mut found_in_fast = false;
+
+        for slot in &mut table.fast {
+            let matches_key = slot.as_ref().is_some_and(|(k, _)| *k == key);
+            if matches_key {
+                found_in_fast = true;
+                let matches_sub = slot
+                    .as_ref()
+                    .is_some_and(|(_, s)| s.epoll_id == epoll_id && s.exclusive == exclusive);
+                if matches_sub {
+                    if let Some((_, sub)) = slot.as_mut() {
+                        if sub.ref_count > 1 {
+                            sub.ref_count -= 1;
+                            break;
+                        }
+                    }
+                    removed_sub = slot.take().map(|(_, s)| s);
                 }
+                break;
             }
-            if vec.is_empty() {
-                remove_key = true;
+        }
+
+        let mut remove_key = false;
+        if !found_in_fast && !table.overflow.is_empty() {
+            if let Some(vec) = table.overflow.get_mut(&key) {
+                if let Some(pos) = vec
+                    .as_slice()
+                    .iter()
+                    .position(|s| s.epoll_id == epoll_id && s.exclusive == exclusive)
+                {
+                    let sub = &mut vec.as_mut_slice()[pos];
+                    if sub.ref_count > 1 {
+                        sub.ref_count -= 1;
+                    } else {
+                        removed_sub = vec.remove(pos);
+                    }
+                }
+                if vec.is_empty() {
+                    remove_key = true;
+                }
             }
         }
         if removed_sub.is_some() {
@@ -466,7 +561,11 @@ pub fn unsubscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) {
                 debug_assert!(prev_nested > 0, "NESTED_EPOLL_SUBS underflow");
             }
         }
-        let removed_vec = if remove_key { table.remove(&key) } else { None };
+        let removed_vec = if remove_key {
+            table.overflow.remove(&key)
+        } else {
+            None
+        };
         (removed_sub, removed_vec)
     });
     drop(removed_sub);
@@ -539,8 +638,7 @@ pub fn notify_wait_key(key: WaitKey) {
 
         with_irq_disabled(|| {
             let table = EPOLL_SUBSCRIBERS.read();
-            if let Some(vec) = table.get(&key) {
-                let slice = vec.as_slice();
+            if let Some(slice) = table.get_slice(&key) {
                 if slice.len() > FAST_SUB_CAP {
                     overflow = true;
                 } else {
@@ -598,8 +696,8 @@ pub fn notify_wait_key(key: WaitKey) {
 
             with_irq_disabled(|| {
                 let table = EPOLL_SUBSCRIBERS.read();
-                if let Some(vec) = table.get(&cur_key) {
-                    for s in vec.as_slice() {
+                if let Some(slice) = table.get_slice(&cur_key) {
+                    for s in slice {
                         if sub_len < MAX_WAKE_BATCH {
                             subs[sub_len] = (s.epoll_id, s.exclusive);
                             sub_len += 1;
@@ -721,8 +819,8 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
                 let Some(table) = EPOLL_SUBSCRIBERS.try_read() else {
                     return false;
                 };
-                if let Some(vec) = table.get(&cur_key) {
-                    for s in vec.as_slice() {
+                if let Some(slice) = table.get_slice(&cur_key) {
+                    for s in slice {
                         if sub_len < MAX_WAKE_BATCH {
                             subs[sub_len] = (s.epoll_id, s.exclusive);
                             sub_len += 1;

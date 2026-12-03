@@ -377,7 +377,217 @@ pub fn init() {
 ///
 /// 在返回前检查 NEED_RESCHED 标志，如果需要则执行调度。
 /// 这是 NEED_RESCHED 的主要消费点，确保时间片到期后能在返回用户态前触发调度。
+/// Ultra-compact fast path for pure read-only leaf syscalls on clean cached tasks.
+/// Keeps `syscall_dispatcher`'s entry frame minimal (no 184B `SyscallEntryState`,
+/// no 1 KiB 225-arm dispatch frame) while enforcing identical seqlock, LSM,
+/// audit, reschedule, and trace-counter invariants.
+#[inline(always)]
+fn try_dispatch_fast_leaf(
+    syscall_num: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+) -> Option<i64> {
+    if !matches!(
+        syscall_num,
+        14 | 39
+            | 63
+            | 96
+            | 97
+            | 99
+            | 102
+            | 104
+            | 107
+            | 108
+            | 110
+            | 111
+            | 118
+            | 120
+            | 121
+            | 124
+            | 127
+            | 131
+            | 140
+            | 186
+            | 228
+            | 229
+            | 302
+            | 309
+            | 318
+            | 324
+    ) {
+        return None;
+    }
+    if !lsm::is_permissive_noop() || audit::should_audit_syscall(syscall_num, arg0, arg2, 0) {
+        return None;
+    }
+    let pid = crate::process::current_pid()?;
+    let need_line1 = matches!(
+        syscall_num,
+        14 | 97 | 99 | 110 | 111 | 118 | 120 | 121 | 124 | 127 | 131 | 140 | 302
+    );
+    let hit = crate::process::try_read_fast_leaf_cache(pid, need_line1)?;
+    let ret: i64 = match syscall_num {
+        39 if hit.ns_tgid != 0 => hit.ns_tgid as i64,
+        186 if hit.ns_tid != 0 => hit.ns_tid as i64,
+        102 => (hit.uid_gid as u32) as i64,
+        104 => ((hit.uid_gid >> 32) as u32) as i64,
+        107 => (hit.euid_egid as u32) as i64,
+        108 => ((hit.euid_egid >> 32) as u32) as i64,
+        110 if hit.ns_ppid() != u32::MAX => hit.ns_ppid() as i64,
+        111 if hit.ns_pgid() != u32::MAX => hit.ns_pgid() as i64,
+        121 if arg0 == 0 && hit.ns_pgid() != u32::MAX => hit.ns_pgid() as i64,
+        124 if arg0 == 0 && hit.ns_sid() != u32::MAX => hit.ns_sid() as i64,
+        140 if arg0 == 0 && arg1 == 0 => (20i32 - hit.nice() as i32) as i64,
+        324 if arg0 == 0 && arg1 == 0 => match sys_membarrier(0, 0, arg2 as i32) {
+            Ok(v) => v as i64,
+            Err(_) => return None,
+        },
+        228 => match sys_clock_gettime(arg0 as i32, arg1 as *mut TimeSpec) {
+            Ok(v) => v as i64,
+            Err(_) => return None,
+        },
+        229 => match sys_clock_getres(arg0 as i32, arg1 as *mut TimeSpec) {
+            Ok(v) => v as i64,
+            Err(_) => return None,
+        },
+        96 => match sys_gettimeofday(arg0 as *mut TimeVal, arg1 as usize) {
+            Ok(v) => v as i64,
+            Err(_) => return None,
+        },
+        309 => match sys_getcpu(arg0 as *mut u32, arg1 as *mut u32, arg2 as usize) {
+            Ok(v) => v as i64,
+            Err(_) => return None,
+        },
+        63 => match sys_uname(arg0 as *mut UtsName) {
+            Ok(v) => v as i64,
+            Err(_) => return None,
+        },
+        99 => {
+            let ext = hit.to_ext_cache();
+            match sys_sysinfo(arg0 as *mut u8, Some(&ext)) {
+                Ok(v) => v as i64,
+                Err(_) => return None,
+            }
+        }
+        14 if arg1 == 0 => {
+            let ext = hit.to_ext_cache();
+            match sys_rt_sigprocmask(
+                arg0 as i32,
+                core::ptr::null(),
+                arg2 as *mut u8,
+                arg3 as usize,
+                None,
+                Some(&ext),
+            ) {
+                Ok(v) => v as i64,
+                Err(_) => return None,
+            }
+        }
+        127 => {
+            let ext = hit.to_ext_cache();
+            match sys_rt_sigpending(arg0 as *mut u8, arg1 as usize, None, Some(&ext)) {
+                Ok(v) => v as i64,
+                Err(_) => return None,
+            }
+        }
+        131 if arg0 == 0 => {
+            let ext = hit.to_ext_cache();
+            match sys_sigaltstack(core::ptr::null(), arg1 as *mut u8, None, Some(&ext)) {
+                Ok(v) => v as i64,
+                Err(_) => return None,
+            }
+        }
+        118 => {
+            let ext = hit.to_ext_cache();
+            match sys_getresuid(
+                arg0 as *mut u32,
+                arg1 as *mut u32,
+                arg2 as *mut u32,
+                Some(hit.creds()),
+                Some(&ext),
+            ) {
+                Ok(v) => v as i64,
+                Err(_) => return None,
+            }
+        }
+        120 => {
+            let ext = hit.to_ext_cache();
+            match sys_getresgid(
+                arg0 as *mut u32,
+                arg1 as *mut u32,
+                arg2 as *mut u32,
+                Some(hit.creds()),
+                Some(&ext),
+            ) {
+                Ok(v) => v as i64,
+                Err(_) => return None,
+            }
+        }
+        97 => {
+            let ext = hit.to_ext_cache();
+            match sys_getrlimit(arg0 as u32, arg1 as *mut u8, None, Some(&ext)) {
+                Ok(v) => v as i64,
+                Err(_) => return None,
+            }
+        }
+        302 if arg0 == 0 && arg2 == 0 => {
+            let ext = hit.to_ext_cache();
+            match sys_prlimit64(
+                0,
+                arg1 as u32,
+                core::ptr::null(),
+                arg3 as *mut u8,
+                None,
+                Some(&ext),
+            ) {
+                Ok(v) => v as i64,
+                Err(_) => return None,
+            }
+        }
+        318 if arg1 <= 64 && arg2 == 0 => match sys_getrandom(arg0 as *mut u8, arg1 as usize, 0) {
+            Ok(v) => v as i64,
+            Err(_) => return None,
+        },
+        _ => return None,
+    };
+    if crate::process::syscall_slow_event_seq() != hit.event_seq {
+        return Some(finish_syscall_tail_raw(
+            ret,
+            false,
+            None,
+            None,
+            false,
+            hit.event_seq,
+        ));
+    }
+    crate::scheduler_hook::reschedule_if_needed_syscall_return();
+    increment_counter(TraceCounter::SyscallExit, 1);
+    Some(ret)
+}
+
 pub fn syscall_dispatcher(
+    syscall_num: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+) -> i64 {
+    // G.1: Count every syscall entry (per-CPU, lock-free, IRQ-safe)
+    increment_counter(TraceCounter::SyscallEntry, 1);
+
+    if let Some(ret) = try_dispatch_fast_leaf(syscall_num, arg0, arg1, arg2, arg3) {
+        return ret;
+    }
+
+    syscall_dispatcher_full(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
+}
+
+#[inline(never)]
+fn syscall_dispatcher_full(
     mut syscall_num: u64,
     mut arg0: u64,
     mut arg1: u64,
@@ -386,12 +596,6 @@ pub fn syscall_dispatcher(
     mut arg4: u64,
     mut arg5: u64,
 ) -> i64 {
-    // Capture timestamp at syscall entry
-    let timestamp = crate::time::get_ticks();
-
-    // G.1: Count every syscall entry (per-CPU, lock-free, IRQ-safe)
-    increment_counter(TraceCounter::SyscallEntry, 1);
-
     // R154-I1 FIX: Early-exit if this thread is marked for death by exit_group().
     // Without this, a pending_kill thread can execute one full syscall before the
     // flag is consumed at the normal syscall-return check point.
@@ -409,165 +613,180 @@ pub fn syscall_dispatcher(
     let mut entry_event_seq: u64 = 0;
     let mut entry_proc: Option<ProcessArc> = None;
 
-    // Issue #109 §4.1: Consolidate syscall_entry_safe_point + atomic-gated
-    // seccomp/pledge evaluation + LSM (tgid, credentials) snapshot + read-only
-    // getpid/gettid namespace ID resolution into ONE PROCESS_TABLE + PCB lock.
+    // Issue #109 §4.1 + Perf Phase 6: Check the lock-free per-CPU syscall entry
+    // cache BEFORE invoking per-CPU frame-owner / frame-binding callbacks. A
+    // clean single-threaded cached hit has no custom signal handlers, no ptrace,
+    // and is not exec/sigreturn, so clean-tail syscalls never consult
+    // `frame_owner_pid` or `saved_frame_ptr`.
     let verdict = if let Some(pid) = crate::process::current_pid() {
         entry_pid = Some(pid);
-        // M0 item 5: record this task as the owner of the current syscall frame, so
-        // the MUTABLE frame accessor used by signal-handler delivery at the return
-        // tail can reject a stale cross-task `frame_ptr` (defense-in-depth + the
-        // invariant the future preemptive-IRQ slice relies on). Exec and raw-image
-        // spawn also need this binding to redirect SYSRET into the replacement
-        // image, even when no signal handler exists. A handler for THIS task is always
-        // installed by a PRIOR rt_sigaction syscall (so the hint is already set at a
-        // later syscall's entry); a cross-process install that trips the hint mid-
-        // syscall is harmless (this task has no handler in its own table, so no frame
-        // is ever built and the unset owner is never consulted).
-        set_syscall_frame_owner(pid);
-        // Capture and validate the current CPU's syscall-frame binding BEFORE
-        // any ptrace syscall-entry stop (which can switch CPUs or let the tracer
-        // run on this CPU, clearing the per-CPU slot via `switch_context`).
-        let (entry_fp, entry_owner) = current_syscall_frame_binding();
-        let binding =
-            is_valid_frame_binding(entry_fp, entry_owner, pid).then_some((entry_fp, entry_owner));
-        // M0 item 5 (1b-2): SNAPSHOT the live syscall-frame binding into the PCB so
-        // a blocked-and-resumed return tail can republish it (`switch_context` zeroes
-        // the per-CPU `frame_ptr` on a block, which would otherwise fail-close the
-        // delivery accessor and defer the handler to the NEXT syscall). The exec
-        // front-ends can also block while loading, so capture their binding here.
-        //
-        // Unrelated tasks stay on the lock-free per-CPU syscall entry cache even
-        // while a debugger is attached to another process: `attach`/`traceme`
-        // bumps `SYSCALL_SLOW_EVENT_SEQ` and `syscall_entry_prepare` snapshots the
-        // frame binding and sets `is_traced = true` strictly for traced tasks.
-        let want_snapshot = matches!(syscall_num, 15 | 59 | 322 | 517);
-        let (prepared_verdict, was_traced) = match crate::process::syscall_entry_prepare(
-            pid,
-            syscall_num,
-            &args,
-            binding,
-            want_snapshot,
-        ) {
-            crate::process::SyscallEntryState::Exit(exit_code) => {
-                increment_counter(TraceCounter::SyscallExit, 1);
-                terminate_self_and_halt(pid, exit_code);
+        if let Some(crate::process::SyscallEntryState::Ready {
+            proc_arc,
+            exec_handoff: handoff,
+            verdict,
+            tgid,
+            creds,
+            fast_ns_id: ns_id,
+            fast_cache: entry_fast_cache,
+            fast_clean_tail: clean_tail,
+            entry_event_seq: event_seq,
+            is_traced: false,
+        }) = crate::process::try_syscall_entry_fast_cache(pid, syscall_num, &args)
+        {
+            if !clean_tail {
+                set_syscall_frame_owner(pid);
             }
-            crate::process::SyscallEntryState::MissingProcess => {
-                (seccomp::SeccompVerdict::kill(0), false)
-            }
-            crate::process::SyscallEntryState::Ready {
-                proc_arc,
-                exec_handoff: handoff,
-                verdict,
-                tgid,
-                creds,
-                fast_ns_id: ns_id,
-                fast_cache: entry_fast_cache,
-                fast_clean_tail: clean_tail,
-                entry_event_seq: event_seq,
-                is_traced,
-            } => {
-                entry_proc = proc_arc;
-                exec_handoff = handoff;
-                entry_tgid = tgid;
-                entry_creds = creds;
-                fast_ns_id = ns_id;
-                fast_cache = entry_fast_cache;
-                fast_clean_tail = clean_tail;
-                entry_event_seq = event_seq;
-                (verdict, is_traced)
-            }
-        };
-        // Wave 4: For traced tasks only, run ptrace syscall-entry stop (and any
-        // pending ATTACH/INTERRUPT stop) BEFORE seccomp, LSM, and dispatch — with
-        // zero `Arc<Process>` held — and re-prepare if the tracer edited regs.
-        if was_traced {
-            drop(entry_proc.take());
-            match ptrace::maybe_ptrace_syscall_entry_stop(pid, syscall_num) {
-                ptrace::PtraceSyscallEntryOutcome::Continue => {
-                    if let Some((fp, owner)) = binding {
-                        publish_syscall_frame_binding(fp, owner);
-                    }
-                    entry_proc = get_process(pid);
-                    prepared_verdict
-                }
-                ptrace::PtraceSyscallEntryOutcome::Reload {
-                    syscall_num: new_nr,
-                    args: new_args,
-                } => {
-                    syscall_num = new_nr;
-                    args = new_args;
-                    arg0 = new_args[0];
-                    arg1 = new_args[1];
-                    arg2 = new_args[2];
-                    arg3 = new_args[3];
-                    arg4 = new_args[4];
-                    arg5 = new_args[5];
-                    if let Some((fp, owner)) = binding {
-                        publish_syscall_frame_binding(fp, owner);
-                    }
-                    match crate::process::syscall_entry_prepare(
-                        pid,
-                        syscall_num,
-                        &args,
-                        binding,
-                        true,
-                    ) {
-                        crate::process::SyscallEntryState::Exit(exit_code) => {
-                            increment_counter(TraceCounter::SyscallExit, 1);
-                            terminate_self_and_halt(pid, exit_code);
-                        }
-                        crate::process::SyscallEntryState::MissingProcess => {
-                            seccomp::SeccompVerdict::kill(0)
-                        }
-                        crate::process::SyscallEntryState::Ready {
-                            proc_arc,
-                            exec_handoff: handoff,
-                            verdict,
-                            tgid,
-                            creds,
-                            fast_ns_id: ns_id,
-                            fast_cache: entry_fast_cache,
-                            fast_clean_tail: clean_tail,
-                            entry_event_seq: event_seq,
-                            ..
-                        } => {
-                            entry_proc = proc_arc;
-                            exec_handoff = handoff;
-                            entry_tgid = tgid;
-                            entry_creds = creds;
-                            fast_ns_id = ns_id;
-                            fast_cache = entry_fast_cache;
-                            fast_clean_tail = clean_tail;
-                            entry_event_seq = event_seq;
-                            verdict
-                        }
-                    }
-                }
-                ptrace::PtraceSyscallEntryOutcome::Skip(ret_val) => {
-                    if let Some((fp, owner)) = binding {
-                        publish_syscall_frame_binding(fp, owner);
-                    }
-                    // Route skipped syscalls through the common return safe point
-                    // so pending signals, exit stops, rescheduling, and rseq run
-                    // identically to dispatched syscalls with the tracer's RAX.
-                    return finish_syscall_tail_raw(
-                        ret_val,
-                        false,
-                        None,
-                        None,
-                        false,
-                        entry_event_seq,
-                    );
-                }
-                ptrace::PtraceSyscallEntryOutcome::Fatal(exit_code) => {
+            entry_proc = proc_arc;
+            exec_handoff = handoff;
+            entry_tgid = tgid;
+            entry_creds = creds;
+            fast_ns_id = ns_id;
+            fast_cache = entry_fast_cache;
+            fast_clean_tail = clean_tail;
+            entry_event_seq = event_seq;
+            verdict
+        } else {
+            // M0 item 5: record this task as the owner of the current syscall frame, so
+            // the MUTABLE frame accessor used by signal-handler delivery at the return
+            // tail can reject a stale cross-task `frame_ptr` (defense-in-depth + the
+            // invariant the future preemptive-IRQ slice relies on). Exec and raw-image
+            // spawn also need this binding to redirect SYSRET into the replacement
+            // image, even when no signal handler exists.
+            set_syscall_frame_owner(pid);
+            // Capture and validate the current CPU's syscall-frame binding BEFORE
+            // any ptrace syscall-entry stop (which can switch CPUs or let the tracer
+            // run on this CPU, clearing the per-CPU slot via `switch_context`).
+            let (entry_fp, entry_owner) = current_syscall_frame_binding();
+            let binding = is_valid_frame_binding(entry_fp, entry_owner, pid)
+                .then_some((entry_fp, entry_owner));
+            let want_snapshot = matches!(syscall_num, 15 | 59 | 322 | 517);
+            let (prepared_verdict, was_traced) = match crate::process::syscall_entry_prepare(
+                pid,
+                syscall_num,
+                &args,
+                binding,
+                want_snapshot,
+            ) {
+                crate::process::SyscallEntryState::Exit(exit_code) => {
                     increment_counter(TraceCounter::SyscallExit, 1);
                     terminate_self_and_halt(pid, exit_code);
                 }
+                crate::process::SyscallEntryState::MissingProcess => {
+                    (seccomp::SeccompVerdict::kill(0), false)
+                }
+                crate::process::SyscallEntryState::Ready {
+                    proc_arc,
+                    exec_handoff: handoff,
+                    verdict,
+                    tgid,
+                    creds,
+                    fast_ns_id: ns_id,
+                    fast_cache: entry_fast_cache,
+                    fast_clean_tail: clean_tail,
+                    entry_event_seq: event_seq,
+                    is_traced,
+                } => {
+                    entry_proc = proc_arc;
+                    exec_handoff = handoff;
+                    entry_tgid = tgid;
+                    entry_creds = creds;
+                    fast_ns_id = ns_id;
+                    fast_cache = entry_fast_cache;
+                    fast_clean_tail = clean_tail;
+                    entry_event_seq = event_seq;
+                    (verdict, is_traced)
+                }
+            };
+            // Wave 4: For traced tasks only, run ptrace syscall-entry stop (and any
+            // pending ATTACH/INTERRUPT stop) BEFORE seccomp, LSM, and dispatch — with
+            // zero `Arc<Process>` held — and re-prepare if the tracer edited regs.
+            if was_traced {
+                drop(entry_proc.take());
+                match ptrace::maybe_ptrace_syscall_entry_stop(pid, syscall_num) {
+                    ptrace::PtraceSyscallEntryOutcome::Continue => {
+                        if let Some((fp, owner)) = binding {
+                            publish_syscall_frame_binding(fp, owner);
+                        }
+                        entry_proc = get_process(pid);
+                        prepared_verdict
+                    }
+                    ptrace::PtraceSyscallEntryOutcome::Reload {
+                        syscall_num: new_nr,
+                        args: new_args,
+                    } => {
+                        syscall_num = new_nr;
+                        args = new_args;
+                        arg0 = new_args[0];
+                        arg1 = new_args[1];
+                        arg2 = new_args[2];
+                        arg3 = new_args[3];
+                        arg4 = new_args[4];
+                        arg5 = new_args[5];
+                        if let Some((fp, owner)) = binding {
+                            publish_syscall_frame_binding(fp, owner);
+                        }
+                        match crate::process::syscall_entry_prepare(
+                            pid,
+                            syscall_num,
+                            &args,
+                            binding,
+                            true,
+                        ) {
+                            crate::process::SyscallEntryState::Exit(exit_code) => {
+                                increment_counter(TraceCounter::SyscallExit, 1);
+                                terminate_self_and_halt(pid, exit_code);
+                            }
+                            crate::process::SyscallEntryState::MissingProcess => {
+                                seccomp::SeccompVerdict::kill(0)
+                            }
+                            crate::process::SyscallEntryState::Ready {
+                                proc_arc,
+                                exec_handoff: handoff,
+                                verdict,
+                                tgid,
+                                creds,
+                                fast_ns_id: ns_id,
+                                fast_cache: entry_fast_cache,
+                                fast_clean_tail: clean_tail,
+                                entry_event_seq: event_seq,
+                                ..
+                            } => {
+                                entry_proc = proc_arc;
+                                exec_handoff = handoff;
+                                entry_tgid = tgid;
+                                entry_creds = creds;
+                                fast_ns_id = ns_id;
+                                fast_cache = entry_fast_cache;
+                                fast_clean_tail = clean_tail;
+                                entry_event_seq = event_seq;
+                                verdict
+                            }
+                        }
+                    }
+                    ptrace::PtraceSyscallEntryOutcome::Skip(ret_val) => {
+                        if let Some((fp, owner)) = binding {
+                            publish_syscall_frame_binding(fp, owner);
+                        }
+                        // Route skipped syscalls through the common return safe point
+                        // so pending signals, exit stops, rescheduling, and rseq run
+                        // identically to dispatched syscalls with the tracer's RAX.
+                        return finish_syscall_tail_raw(
+                            ret_val,
+                            false,
+                            None,
+                            None,
+                            false,
+                            entry_event_seq,
+                        );
+                    }
+                    ptrace::PtraceSyscallEntryOutcome::Fatal(exit_code) => {
+                        increment_counter(TraceCounter::SyscallExit, 1);
+                        terminate_self_and_halt(pid, exit_code);
+                    }
+                }
+            } else {
+                prepared_verdict
             }
-        } else {
-            prepared_verdict
         }
     } else {
         seccomp::SeccompVerdict::kill(0)
@@ -598,7 +817,7 @@ pub fn syscall_dispatcher(
                     creds.gid,
                     syscall_num,
                     &verdict,
-                    timestamp,
+                    crate::time::get_ticks(),
                 );
             }
 
@@ -629,7 +848,7 @@ pub fn syscall_dispatcher(
                     creds.gid,
                     syscall_num,
                     &verdict,
-                    timestamp,
+                    crate::time::get_ticks(),
                 );
             }
 
@@ -649,7 +868,7 @@ pub fn syscall_dispatcher(
                         creds.gid,
                         syscall_num,
                         &verdict,
-                        timestamp,
+                        crate::time::get_ticks(),
                     );
                 }
             }
@@ -666,7 +885,7 @@ pub fn syscall_dispatcher(
                         creds.gid,
                         syscall_num,
                         &verdict,
-                        timestamp,
+                        crate::time::get_ticks(),
                     );
                 }
             }
@@ -677,35 +896,12 @@ pub fn syscall_dispatcher(
         }
     }
 
-    // LSM hook: check syscall entry with security policy
-    // Build context from the single-lock entry snapshot; on missing credentials,
-    // fail closed with EPERM (R184-U01-1 / R192-5 / TD-LSM-1).
-    let lsm_creds = entry_creds.map(|c| lsm::Credentials {
-        uid: c.uid,
-        gid: c.gid,
-        euid: c.euid,
-        egid: c.egid,
-    });
-    let lsm_ctx = lsm::SyscallCtx::from_snapshot(
-        entry_pid.unwrap_or(0),
-        entry_tgid,
-        entry_pid.and(lsm_creds),
-        syscall_num,
-        &args,
-    );
-    // R192-5 / TD-LSM-1 FIX: the R142-4 `debug_assert!(lsm_ctx.is_some())` that
-    // stood here called a missing context a kernel bug, but `from_current`
-    // returns None whenever a sibling thread holds the shared credentials for
-    // writing (`try_read`), so a debug kernel panicked on a legitimate race.
-    // The R184 arm below is the contract: fail closed, never panic.
-    let lsm_ctx = match lsm_ctx {
-        Some(ctx) => ctx,
-        None => {
-            // R184-U01-1 FIX: a missing security context is an internal
-            // consistency failure, never an implicit allow.  `from_current`
-            // may legitimately fail while another CPU updates credentials;
-            // dispatching in that window would bypass every MAC hook.  Fail
-            // closed.
+    // Fail closed if security context credentials could not be snapshotted
+    // (R184-U01-1 / R192-5 / TD-LSM-1). Defer materializing the 96-byte
+    // `lsm::SyscallCtx` when LSM is in permissive-noop mode.
+    let (audit_pid, audit_creds) = match (entry_pid, entry_creds) {
+        (Some(pid), Some(creds)) => (pid, creds),
+        _ => {
             increment_counter(TraceCounter::SyscallDenied, 1);
             let subject = get_audit_subject();
             let _ = audit::emit_lsm_denial(
@@ -714,26 +910,51 @@ pub fn syscall_dispatcher(
                 "syscall_context",
                 audit::AuditLsmReason::Internal,
                 SyscallError::EPERM as i32,
-                timestamp,
+                crate::time::get_ticks(),
             );
             let ret = SyscallError::EPERM.as_i64();
             return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
         }
     };
-    // GAP-5 exec step 2: the handed-over exec runs its own LSM exec hook.
-    let enter_verdict = if exec_handoff || lsm::is_permissive_noop() {
-        Ok(())
+    let lsm_ctx = if !exec_handoff && !lsm::is_permissive_noop() {
+        let lsm_ctx = lsm::SyscallCtx::from_snapshot(
+            audit_pid,
+            entry_tgid,
+            Some(lsm::Credentials {
+                uid: audit_creds.uid,
+                gid: audit_creds.gid,
+                euid: audit_creds.euid,
+                egid: audit_creds.egid,
+            }),
+            syscall_num,
+            &args,
+        );
+        let ctx = match lsm_ctx {
+            Some(ctx) => ctx,
+            None => {
+                increment_counter(TraceCounter::SyscallDenied, 1);
+                let ret = SyscallError::EPERM.as_i64();
+                return finish_syscall_tail_raw(
+                    ret,
+                    false,
+                    None,
+                    entry_proc,
+                    false,
+                    entry_event_seq,
+                );
+            }
+        };
+        if let Err(err) = lsm::hook_syscall_enter(&ctx) {
+            increment_counter(TraceCounter::SyscallDenied, 1);
+            let errno = lsm_error_to_syscall(err);
+            let ret = errno.as_i64();
+            let _ = lsm::hook_syscall_exit(&ctx, ret as isize);
+            return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
+        }
+        Some(ctx)
     } else {
-        lsm::hook_syscall_enter(&lsm_ctx)
+        None
     };
-    if let Err(err) = enter_verdict {
-        increment_counter(TraceCounter::SyscallDenied, 1);
-        // LSM denied the syscall - call exit hook and return error
-        let errno = lsm_error_to_syscall(err);
-        let ret = errno.as_i64();
-        let _ = lsm::hook_syscall_exit(&lsm_ctx, ret as isize);
-        return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
-    }
 
     // GAP-5 exec step 2: the exec a non-leader handed to this leader replaces
     // the call. Release `entry_proc` first because `run_exec_handoff()` can
@@ -744,8 +965,9 @@ pub fn syscall_dispatcher(
         return finish_syscall(
             syscall_num,
             &args,
-            timestamp,
-            &lsm_ctx,
+            audit_pid,
+            audit_creds,
+            None,
             result,
             false,
             None,
@@ -1405,7 +1627,13 @@ pub fn syscall_dispatcher(
             // N4.2: epoll* (Linux x86_64 ABI)
             Sc::EpollCreate => sys_epoll_create(arg0 as i32),
             Sc::EpollCreate1 => sys_epoll_create1(arg0 as u32),
-            Sc::EpollCtl => sys_epoll_ctl(arg0 as i32, arg1 as i32, arg2 as i32, arg3 as *const u8),
+            Sc::EpollCtl => sys_epoll_ctl(
+                arg0 as i32,
+                arg1 as i32,
+                arg2 as i32,
+                arg3 as *const u8,
+                entry_proc.as_ref(),
+            ),
             Sc::EpollWait => sys_epoll_wait(
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -1491,8 +1719,9 @@ pub fn syscall_dispatcher(
     finish_syscall(
         syscall_num,
         &args,
-        timestamp,
-        &lsm_ctx,
+        audit_pid,
+        audit_creds,
+        lsm_ctx.as_ref(),
         result,
         true,
         entry_proc,
@@ -1510,8 +1739,9 @@ pub fn syscall_dispatcher(
 fn finish_syscall(
     syscall_num: u64,
     args: &[u64; 6],
-    timestamp: u64,
-    lsm_ctx: &lsm::SyscallCtx,
+    audit_pid: ProcessId,
+    audit_creds: crate::process::CredentialIds,
+    lsm_ctx: Option<&lsm::SyscallCtx>,
     result: SyscallResult,
     dispatched: bool,
     entry_proc: Option<ProcessArc>,
@@ -1519,7 +1749,7 @@ fn finish_syscall(
     entry_event_seq: u64,
 ) -> i64 {
     if dispatched {
-        audit_syscall_exit(syscall_num, args, timestamp, lsm_ctx, &result);
+        audit_syscall_exit(syscall_num, args, audit_pid, audit_creds, lsm_ctx, &result);
     }
     let voluntary_yield = dispatched && syscall_num == 24 && result.is_ok();
     let restart_nr = (dispatched
@@ -1541,13 +1771,14 @@ fn finish_syscall(
 fn audit_syscall_exit(
     syscall_num: u64,
     args: &[u64; 6],
-    timestamp: u64,
-    lsm_ctx: &lsm::SyscallCtx,
+    audit_pid: ProcessId,
+    audit_creds: crate::process::CredentialIds,
+    lsm_ctx: Option<&lsm::SyscallCtx>,
     result: &SyscallResult,
 ) {
     // Emit audit event via the in-place per-CPU fast path (single Acquire check
     // on AUDIT_ACTIVE, single CPU-ID lookup, zero intermediate 128B stack copy,
-    // and reusing the subject identity already captured in `lsm_ctx`).
+    // and lazy `get_ticks()` only when an audit event is actually emitted).
     let (outcome, errno) = match result {
         Ok(_) => (AuditOutcome::Success, 0),
         Err(e) => (AuditOutcome::Error, e.as_i64() as i32),
@@ -1563,20 +1794,20 @@ fn audit_syscall_exit(
             zero_arg,
             outcome,
             errno,
-            lsm_ctx.pid as u32,
-            lsm_ctx.euid,
-            lsm_ctx.egid,
-            timestamp,
+            audit_pid as u32,
+            audit_creds.euid,
+            audit_creds.egid,
+            crate::time::get_ticks(),
         );
     }
 
     // LSM hook: notify security policy of syscall exit
-    if !lsm::is_permissive_noop() {
+    if let Some(ctx) = lsm_ctx {
         let ret = match result {
             Ok(val) => *val as isize,
             Err(e) => e.as_i64() as isize,
         };
-        let _ = lsm::hook_syscall_exit(lsm_ctx, ret);
+        let _ = lsm::hook_syscall_exit(ctx, ret);
     }
 }
 
@@ -1619,10 +1850,7 @@ fn finish_syscall_tail_raw(
     fast_clean_tail: bool,
     entry_event_seq: u64,
 ) -> i64 {
-    if fast_clean_tail
-        && crate::process::active_ptrace_restart_deadlines() == 0
-        && crate::process::syscall_slow_event_seq() == entry_event_seq
-    {
+    if fast_clean_tail && crate::process::syscall_slow_event_seq() == entry_event_seq {
         drop(entry_proc);
         crate::scheduler_hook::reschedule_if_needed_syscall_return();
         increment_counter(TraceCounter::SyscallExit, 1);

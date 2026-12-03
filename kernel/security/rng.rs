@@ -603,75 +603,182 @@ impl ChaCha20Rng {
 
     /// Fill buffer with random bytes
     ///
-    /// R109-3 FIX: Adjusted for fast-key-erasure output size (32 bytes per
-    /// refill instead of 64, since the first 32 bytes are consumed for rekeying).
+    /// R109-3 + Perf Phase 6: Per-request Fast-Key-Erasure (FKE) construction
+    /// matching Linux `crng_fast_key_erasure`. For requests exceeding the
+    /// 32-byte buffered remainder, block 0 immediately rekeys `self.state[4..12]`
+    /// (preserving strict backtracking resistance) and outputs 32 bytes directly,
+    /// while blocks 1..=255 (up to 16 KiB per key) emit 64 full bytes per
+    /// ChaCha20 block straight into `out` before a single volatile wipe + fence.
     pub fn fill_bytes(&mut self, out: &mut [u8]) {
         let mut remaining = out.len();
         let mut offset = 0;
 
-        while remaining > 0 {
-            if self.available == 0 {
-                self.refill();
-            }
-
+        if remaining > 0 && self.available > 0 {
             let to_copy = remaining.min(self.available);
             let buf_start = Self::OUTPUT_BYTES_PER_REFILL - self.available;
-
             out[offset..offset + to_copy]
                 .copy_from_slice(&self.buffer[buf_start..buf_start + to_copy]);
-
             self.available -= to_copy;
             remaining -= to_copy;
             offset += to_copy;
             self.bytes_generated += to_copy as u64;
         }
+
+        if remaining == 0 {
+            return;
+        }
+
+        if remaining <= Self::OUTPUT_BYTES_PER_REFILL {
+            self.refill();
+            out[offset..offset + remaining].copy_from_slice(&self.buffer[..remaining]);
+            self.available -= remaining;
+            self.bytes_generated += remaining as u64;
+            return;
+        }
+
+        // Large request fast path (> 32 bytes): per-chunk FKE (up to 255
+        // full 64-byte blocks = 16,352 bytes per rekey).
+        let mut block_state = [0u32; 16];
+        let mut out_block = [0u32; 16];
+
+        while remaining > 0 {
+            block_state = self.state;
+            block_state[12] = 0;
+
+            // Block 0: words 0..8 immediately overwrite the live RNG key;
+            // words 8..16 emit 32 output bytes directly into `out`.
+            out_block = Self::chacha20_block(&block_state);
+            self.state[4..12].copy_from_slice(&out_block[..8]);
+            self.state[12] = 0;
+
+            let take0 = remaining.min(32);
+            Self::write_words_to_bytes(&out_block[8..16], &mut out[offset..offset + take0]);
+            offset += take0;
+            remaining -= take0;
+            self.bytes_generated += take0 as u64;
+
+            // Subsequent blocks under the ephemeral key (never persisted in `self.state`):
+            // emit 64 bytes per ChaCha20 block directly into `out`.
+            let mut counter: u32 = 1;
+            while remaining > 0 && counter <= 255 {
+                block_state[12] = counter;
+                out_block = Self::chacha20_block(&block_state);
+                let take = remaining.min(64);
+                Self::write_words_to_bytes(&out_block, &mut out[offset..offset + take]);
+                offset += take;
+                remaining -= take;
+                self.bytes_generated += take as u64;
+                counter += 1;
+            }
+        }
+
+        // No ephemeral-key bytes remain buffered in `self.buffer`.
+        self.available = 0;
+
+        // Defense-in-depth: wipe ephemeral key and block output once per request.
+        for w in block_state.iter_mut() {
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        for w in out_block.iter_mut() {
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Write little-endian `u32` words into `dst` (up to `words.len() * 4` bytes).
+    #[inline(always)]
+    fn write_words_to_bytes(words: &[u32], dst: &mut [u8]) {
+        let full_words = dst.len() / 4;
+        for (i, &w) in words[..full_words].iter().enumerate() {
+            let off = i * 4;
+            dst[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let rem = dst.len() & 3;
+        if rem != 0 {
+            let tail = words[full_words].to_le_bytes();
+            let off = full_words * 4;
+            dst[off..off + rem].copy_from_slice(&tail[..rem]);
+        }
+    }
+
+    /// Register-local 20-round ChaCha20 block function (zero array bounds checks).
+    #[inline(always)]
+    fn chacha20_block(state: &[u32; 16]) -> [u32; 16] {
+        let mut x0 = state[0];
+        let mut x1 = state[1];
+        let mut x2 = state[2];
+        let mut x3 = state[3];
+        let mut x4 = state[4];
+        let mut x5 = state[5];
+        let mut x6 = state[6];
+        let mut x7 = state[7];
+        let mut x8 = state[8];
+        let mut x9 = state[9];
+        let mut x10 = state[10];
+        let mut x11 = state[11];
+        let mut x12 = state[12];
+        let mut x13 = state[13];
+        let mut x14 = state[14];
+        let mut x15 = state[15];
+
+        macro_rules! qr {
+            ($a:ident, $b:ident, $c:ident, $d:ident) => {
+                $a = $a.wrapping_add($b);
+                $d = ($d ^ $a).rotate_left(16);
+                $c = $c.wrapping_add($d);
+                $b = ($b ^ $c).rotate_left(12);
+                $a = $a.wrapping_add($b);
+                $d = ($d ^ $a).rotate_left(8);
+                $c = $c.wrapping_add($d);
+                $b = ($b ^ $c).rotate_left(7);
+            };
+        }
+
+        for _ in 0..10 {
+            qr!(x0, x4, x8, x12);
+            qr!(x1, x5, x9, x13);
+            qr!(x2, x6, x10, x14);
+            qr!(x3, x7, x11, x15);
+            qr!(x0, x5, x10, x15);
+            qr!(x1, x6, x11, x12);
+            qr!(x2, x7, x8, x13);
+            qr!(x3, x4, x9, x14);
+        }
+
+        [
+            x0.wrapping_add(state[0]),
+            x1.wrapping_add(state[1]),
+            x2.wrapping_add(state[2]),
+            x3.wrapping_add(state[3]),
+            x4.wrapping_add(state[4]),
+            x5.wrapping_add(state[5]),
+            x6.wrapping_add(state[6]),
+            x7.wrapping_add(state[7]),
+            x8.wrapping_add(state[8]),
+            x9.wrapping_add(state[9]),
+            x10.wrapping_add(state[10]),
+            x11.wrapping_add(state[11]),
+            x12.wrapping_add(state[12]),
+            x13.wrapping_add(state[13]),
+            x14.wrapping_add(state[14]),
+            x15.wrapping_add(state[15]),
+        ]
     }
 
     /// Refill the output buffer with a new ChaCha20 block
     ///
     /// R109-3 FIX: Fast-Key-Erasure (FKE) construction for backtracking resistance.
-    ///
-    /// Each refill generates a 64-byte ChaCha20 block.  The first 32 bytes
-    /// (output words 0-7) are used to immediately rekey the internal state
-    /// (overwriting the 8 key words state[4..12]).  The remaining 32 bytes
-    /// (output words 8-15) are placed in `self.buffer[0..32]` as usable output.
-    /// The block counter is then reset to 0 for the new key.
-    ///
-    /// This ensures that even if the RNG state is disclosed after a refill,
-    /// the attacker cannot compute previous outputs (the old key has been
-    /// overwritten with cryptographically derived material).
     fn refill(&mut self) {
-        let mut working = self.state;
-
-        // 20 rounds (10 double rounds)
-        for _ in 0..10 {
-            // Column rounds
-            Self::quarter_round(&mut working, 0, 4, 8, 12);
-            Self::quarter_round(&mut working, 1, 5, 9, 13);
-            Self::quarter_round(&mut working, 2, 6, 10, 14);
-            Self::quarter_round(&mut working, 3, 7, 11, 15);
-
-            // Diagonal rounds
-            Self::quarter_round(&mut working, 0, 5, 10, 15);
-            Self::quarter_round(&mut working, 1, 6, 11, 12);
-            Self::quarter_round(&mut working, 2, 7, 8, 13);
-            Self::quarter_round(&mut working, 3, 4, 9, 14);
-        }
-
-        // Add original state
-        for i in 0..16 {
-            working[i] = working[i].wrapping_add(self.state[i]);
-        }
+        let mut working = Self::chacha20_block(&self.state);
 
         // FKE rekeying: use words 0-7 (32 bytes) as the new key
-        for i in 0..8 {
-            self.state[4 + i] = working[i];
-        }
+        self.state[4..12].copy_from_slice(&working[..8]);
 
         // FKE output: serialize words 8-15 (32 bytes) into the output buffer
-        for (i, word) in working[8..16].iter().enumerate() {
-            self.buffer[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-        }
+        Self::write_words_to_bytes(
+            &working[8..16],
+            &mut self.buffer[..Self::OUTPUT_BYTES_PER_REFILL],
+        );
 
         // Reset counter for the new key (FKE construction requirement)
         self.state[12] = 0;

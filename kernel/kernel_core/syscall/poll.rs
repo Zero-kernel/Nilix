@@ -1293,14 +1293,69 @@ fn try_select_single_word_fast(
         return Ok(None);
     }
 
-    let mut buf = [const {
-        PollEntry {
-            fd: -1,
-            events: 0,
+    if active == 0 {
+        if timeout_ms != Some(0) {
+            return Ok(None);
+        }
+        crate::usercopy::copy_to_user_u64_opt_triple(readfds, 0, writefds, 0, exceptfds, 0)
+            .map_err(|_| SyscallError::EFAULT)?;
+        return Ok(Some((0, true)));
+    }
+
+    if active == 1 {
+        let bit = combined.trailing_zeros() as usize;
+        let mask = 1u64 << bit;
+        let mut events = 0i16;
+        if (rw & mask) != 0 {
+            events |= crate::poll::POLLIN;
+        }
+        if (ww & mask) != 0 {
+            events |= crate::poll::POLLOUT;
+        }
+        if (ew & mask) != 0 {
+            events |= crate::poll::POLLPRI;
+        }
+        let mut single = [PollEntry {
+            fd: bit as i32,
+            events,
             revents: 0,
             kind: FdKind::Skip,
+        }];
+        let ready = poll_scan_with_proc(pid, entry_proc, &mut single)?;
+        if single[0].revents & crate::poll::POLLNVAL != 0 {
+            return Err(SyscallError::EBADF);
         }
-    }; FAST_SLOTS];
+        if ready == 0 && timeout_ms != Some(0) {
+            return Ok(None);
+        }
+        let (rd, wr, ex) = crate::poll::select_bits(single[0].revents);
+        let mut orw = 0u64;
+        let mut oww = 0u64;
+        let mut oew = 0u64;
+        let mut total = 0usize;
+        if rd && (rw & mask) != 0 {
+            orw = mask;
+            total += 1;
+        }
+        if wr && (ww & mask) != 0 {
+            oww = mask;
+            total += 1;
+        }
+        if ex && (ew & mask) != 0 {
+            oew = mask;
+            total += 1;
+        }
+        crate::usercopy::copy_to_user_u64_opt_triple(readfds, orw, writefds, oww, exceptfds, oew)
+            .map_err(|_| SyscallError::EFAULT)?;
+        return Ok(Some((total, true)));
+    }
+
+    let mut buf = core::array::from_fn::<PollEntry, FAST_SLOTS, _>(|_| PollEntry {
+        fd: -1,
+        events: 0,
+        revents: 0,
+        kind: FdKind::Skip,
+    });
     let mut len = 0usize;
     while combined != 0 {
         let bit = combined.trailing_zeros() as usize;
