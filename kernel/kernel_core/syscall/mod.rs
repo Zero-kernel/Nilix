@@ -77,6 +77,7 @@ mod socket;
 mod sys;
 mod time;
 mod unix_sock;
+mod wave9_p2;
 mod xattr;
 
 #[allow(unused_imports)]
@@ -125,6 +126,8 @@ use sys::*;
 use time::*;
 #[allow(unused_imports)]
 use unix_sock::*;
+#[allow(unused_imports)]
+use wave9_p2::*;
 #[allow(unused_imports)]
 use xattr::*;
 
@@ -223,6 +226,7 @@ pub use socket::{
 };
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
+pub use wave9_p2::LandlockDomain;
 
 /// R130-1 FIX: Maximum number of mmap regions per process.
 ///
@@ -3084,6 +3088,47 @@ fn syscall_dispatcher_full(
             ),
             Sc::RseqSliceYield => sys_rseq_slice_yield(),
             Sc::Fchroot => sys_fchroot(arg0 as i32),
+            // Wave 9: Remaining 15 P2 syscalls (100% P2 complete -> 322/386)
+            Sc::PerfEventOpen => sys_perf_event_open(
+                arg0 as *const u8,
+                arg1 as i32,
+                arg2 as i32,
+                arg3 as i32,
+                arg4,
+            ),
+            Sc::Bpf => sys_bpf(arg0 as i32, arg1 as *mut u8, arg2 as u32),
+            Sc::Userfaultfd => sys_userfaultfd(arg0 as u32),
+            Sc::IoUringSetup => sys_io_uring_setup(arg0 as u32, arg1 as *mut u8),
+            Sc::IoUringEnter => sys_io_uring_enter(
+                arg0 as u32,
+                arg1 as u32,
+                arg2 as u32,
+                arg3 as u32,
+                arg4 as *const u8,
+                arg5 as usize,
+            ),
+            Sc::IoUringRegister => {
+                sys_io_uring_register(arg0 as u32, arg1 as u32, arg2 as *mut u8, arg3 as u32)
+            }
+            Sc::LandlockCreateRuleset => {
+                sys_landlock_create_ruleset(arg0 as *const u8, arg1 as usize, arg2 as u32)
+            }
+            Sc::LandlockAddRule => {
+                sys_landlock_add_rule(arg0 as i32, arg1 as u32, arg2 as *const u8, arg3 as u32)
+            }
+            Sc::LandlockRestrictSelf => sys_landlock_restrict_self(arg0 as i32, arg1 as u32),
+            Sc::MemfdSecret => sys_memfd_secret(arg0 as u32),
+            Sc::MapShadowStack => sys_map_shadow_stack(arg0 as usize, arg1 as usize, arg2 as u32),
+            Sc::LsmGetSelfAttr => {
+                sys_lsm_get_self_attr(arg0 as u32, arg1 as *mut u8, arg2 as *mut u32, arg3 as u32)
+            }
+            Sc::LsmSetSelfAttr => {
+                sys_lsm_set_self_attr(arg0 as u32, arg1 as *const u8, arg2 as u32, arg3 as u32)
+            }
+            Sc::LsmListModules => {
+                sys_lsm_list_modules(arg0 as *mut u64, arg1 as *mut u32, arg2 as u32)
+            }
+            Sc::Mseal => sys_mseal(arg0 as usize, arg1 as usize, arg2),
             Sc::Getdents64 => sys_getdents64(
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -5112,5 +5157,88 @@ mod wave5_syscall_tests {
         let mt = MountTreeFile::try_new("tmpfs", "tmpfs", "", 0, false).expect("MountTreeFile");
         assert_eq!(mt.type_name(), "mount_tree");
         assert!(mt.try_clone_box().is_ok());
+    }
+
+    #[test]
+    fn wave9_syscall_table_and_abi_layouts() {
+        let wave9_nrs = [
+            298u64, 321, 323, 425, 426, 427, 444, 445, 446, 447, 453, 459, 460, 461, 462,
+        ];
+        for nr in wave9_nrs {
+            let spec = seccomp::syscall_table::lookup(nr).expect("wave9 syscall registered");
+            assert_eq!(
+                spec.dispatch,
+                seccomp::syscall_table::DispatchStatus::Dispatched
+            );
+        }
+        assert_eq!(core::mem::size_of::<wave9_p2::IoUringParams>(), 120);
+        assert_eq!(core::mem::size_of::<wave9_p2::IoUringSqe>(), 64);
+        assert_eq!(core::mem::size_of::<wave9_p2::IoUringCqe>(), 16);
+        assert_eq!(core::mem::size_of::<wave9_p2::LsmCtx>(), 32);
+        assert_eq!(core::mem::size_of::<wave9_p2::UffdioApi>(), 24);
+        assert_eq!(core::mem::size_of::<wave9_p2::UffdioRegister>(), 32);
+        assert_eq!(core::mem::size_of::<wave9_p2::UffdioCopy>(), 40);
+        assert_eq!(core::mem::size_of::<wave9_p2::BpfAttrBuf>(), 168);
+    }
+
+    #[test]
+    fn wave9_mseal_interval_coalescing_and_overlap_checks() {
+        let mut mm = crate::process::MmState::new(0x1000_0000);
+        assert!(!mm.is_range_sealed(0x2000, 0x4000));
+        mm.seal_range(0x2000, 0x4000)
+            .expect("seal [0x2000, 0x4000)");
+        assert!(mm.is_range_sealed(0x2000, 0x3000));
+        assert!(mm.is_range_sealed(0x1000, 0x2001));
+        assert!(mm.is_range_sealed(0x3fff, 0x5000));
+        assert!(!mm.is_range_sealed(0x1000, 0x2000));
+        assert!(!mm.is_range_sealed(0x4000, 0x5000));
+        // Coalesce adjacent interval [0x4000, 0x6000) into [0x2000, 0x6000)
+        mm.seal_range(0x4000, 0x6000).expect("coalesce adjacent");
+        assert_eq!(mm.sealed_ranges.len(), 1);
+        assert!(mm.is_range_sealed(0x5000, 0x6000));
+    }
+
+    #[test]
+    fn wave9_ebpf_verifier_and_landlock_domain_rules() {
+        // Valid 2-insn program: mov64 r0, 0; exit
+        let valid_prog = [
+            [0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x95, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        assert_eq!(wave9_p2::verify_ebpf_program(&valid_prog), Ok(()));
+        // Reject missing exit
+        assert_eq!(
+            wave9_p2::verify_ebpf_program(&valid_prog[..1]),
+            Err(SyscallError::EACCES)
+        );
+        // Reject backward jump (potential infinite loop)
+        let loop_prog = [
+            [0x05, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00],
+            [0x95, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        assert_eq!(
+            wave9_p2::verify_ebpf_program(&loop_prog),
+            Err(SyscallError::EACCES)
+        );
+
+        let mut net_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        net_rules
+            .try_push(wave9_p2::LandlockNetRule {
+                port: 443,
+                allowed_access: 2,
+            })
+            .unwrap();
+        let dom = LandlockDomain {
+            parent: None,
+            depth: 1,
+            layer: wave9_p2::LandlockLayer {
+                handled_access_fs: 0,
+                handled_access_net: 2,
+                path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                net_rules,
+            },
+        };
+        assert!(dom.permits_net_port(443, 2));
+        assert!(!dom.permits_net_port(80, 2));
     }
 }

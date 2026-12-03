@@ -1077,6 +1077,21 @@ fn fork_prepare_child_state(
         // (zero heap allocation/deallocation per fork/reap).
         let child_elf_segments = parent_mm.elf_segments.clone();
 
+        let mut child_sealed_ranges = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
+        let sealed_ok = {
+            let mut ok = true;
+            for (&s, &e) in parent_mm.sealed_ranges.iter() {
+                if child_sealed_ranges.try_insert(s, e).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        };
+        if !sealed_ok {
+            drop(parent_mm);
+            return Err(ForkError::MemoryAllocationFailed);
+        }
         let mut child_mm = crate::process::MmState {
             // next-phase #11 / R165-14 (CLOSED, was AD-02 tech-debt): the
             // child's region map is now a `FallibleOrderedMap`, adopted in
@@ -1094,6 +1109,7 @@ fn fork_prepare_child_state(
             mmap_regions: child_mmap_regions,
             shared_regions: child_shared_regions,
             file_regions: child_file_regions,
+            sealed_ranges: child_sealed_ranges,
             elf_segments: child_elf_segments,
 
             brk_start: parent_mm.brk_start,
@@ -1202,6 +1218,7 @@ fn fork_prepare_child_state(
         .try_clone()
         .map_err(|_| ForkError::MemoryAllocationFailed)?;
     child.pledge_state = parent.pledge_state.clone();
+    child.landlock_domain = parent.landlock_domain.clone();
     child.spec_ctrl_flags.store(
         parent.spec_ctrl_flags.load(Ordering::Acquire),
         Ordering::Release,
@@ -3021,6 +3038,126 @@ impl SharedAnonPages {
             .iter()
             .filter(|slot| slot.is_some())
             .count()
+    }
+
+    /// Wave 9: Eagerly materialize and zero-fill every backing page of a
+    /// `SharedAnonPages` object (used by `io_uring` SQ/CQ rings and SQE arrays).
+    pub fn ensure_all_pages_allocated(&self, owner: crate::cgroup::CgroupId) -> Result<(), ()> {
+        let mut pages = self.pages.lock();
+        let mut allocator = FrameAllocator::new();
+        for slot in pages.iter_mut() {
+            if slot.is_some() {
+                continue;
+            }
+            let charge =
+                crate::cgroup::FaultMemoryCharge::try_new(owner, 0x1000).map_err(|_| ())?;
+            let frame = allocator.allocate_frame().ok_or(())?;
+            let phys_addr = frame.start_address().as_u64() as usize;
+            if PAGE_REF_COUNT.track_shared_frame(phys_addr).is_err() {
+                allocator.deallocate_frame(frame);
+                return Err(());
+            }
+            let virt = mm::page_table::phys_to_virt(frame.start_address());
+            // lint-repr-c-copy: allow (zero-fill freshly allocated 4 KiB shared anon frame)
+            let page_slice =
+                unsafe { core::slice::from_raw_parts_mut(virt.as_mut_ptr::<u8>(), 4096) };
+            page_slice.fill(0);
+            *slot = Some(SharedPage { phys_addr, owner });
+            charge.commit();
+        }
+        Ok(())
+    }
+
+    /// Wave 9: Read bytes from materialized shared backing pages at `offset`.
+    pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), ()> {
+        let total = self.page_count.checked_mul(0x1000).ok_or(())?;
+        let end = offset.checked_add(dst.len()).ok_or(())?;
+        if end > total {
+            return Err(());
+        }
+        let pages = self.pages.lock();
+        let mut done = 0usize;
+        while done < dst.len() {
+            let pos = offset + done;
+            let pg_idx = pos / 0x1000;
+            let pg_off = pos % 0x1000;
+            let chunk = (0x1000 - pg_off).min(dst.len() - done);
+            let Some(page) = pages.get(pg_idx).copied().flatten() else {
+                return Err(());
+            };
+            let virt = mm::page_table::phys_to_virt(PhysAddr::new(page.phys_addr as u64));
+            // lint-repr-c-copy: allow (reading byte slice from pinned 4 KiB shared frame)
+            let src =
+                unsafe { core::slice::from_raw_parts(virt.as_ptr::<u8>().add(pg_off), chunk) };
+            dst[done..done + chunk].copy_from_slice(src);
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Wave 9: Write bytes into materialized shared backing pages at `offset`.
+    pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), ()> {
+        let total = self.page_count.checked_mul(0x1000).ok_or(())?;
+        let end = offset.checked_add(src.len()).ok_or(())?;
+        if end > total {
+            return Err(());
+        }
+        let pages = self.pages.lock();
+        let mut done = 0usize;
+        while done < src.len() {
+            let pos = offset + done;
+            let pg_idx = pos / 0x1000;
+            let pg_off = pos % 0x1000;
+            let chunk = (0x1000 - pg_off).min(src.len() - done);
+            let Some(page) = pages.get(pg_idx).copied().flatten() else {
+                return Err(());
+            };
+            let virt = mm::page_table::phys_to_virt(PhysAddr::new(page.phys_addr as u64));
+            // lint-repr-c-copy: allow (writing byte slice into pinned 4 KiB shared frame)
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(virt.as_mut_ptr::<u8>().add(pg_off), chunk)
+            };
+            dst.copy_from_slice(&src[done..done + chunk]);
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Wave 9: Atomic Acquire load of a 4-byte aligned `u32` inside shared backing pages.
+    pub fn load_u32_acquire(&self, offset: usize) -> Option<u32> {
+        if (offset & 3) != 0 {
+            return None;
+        }
+        let total = self.page_count.checked_mul(0x1000)?;
+        if offset.checked_add(4)? > total {
+            return None;
+        }
+        let pages = self.pages.lock();
+        let page = pages.get(offset / 0x1000).copied().flatten()?;
+        let virt = mm::page_table::phys_to_virt(PhysAddr::new(page.phys_addr as u64));
+        let ptr = unsafe { virt.as_ptr::<u8>().add(offset % 0x1000).cast::<AtomicU32>() };
+        Some(unsafe { (*ptr).load(Ordering::Acquire) })
+    }
+
+    /// Wave 9: Atomic Release store of a 4-byte aligned `u32` inside shared backing pages.
+    pub fn store_u32_release(&self, offset: usize, val: u32) -> bool {
+        if (offset & 3) != 0 {
+            return false;
+        }
+        let Some(total) = self.page_count.checked_mul(0x1000) else {
+            return false;
+        };
+        if offset.checked_add(4).is_none_or(|e| e > total) {
+            return false;
+        }
+        let pages = self.pages.lock();
+        let Some(page) = pages.get(offset / 0x1000).copied().flatten() else {
+            return false;
+        };
+        let virt = mm::page_table::phys_to_virt(PhysAddr::new(page.phys_addr as u64));
+        let ptr = unsafe { virt.as_ptr::<u8>().add(offset % 0x1000).cast::<AtomicU32>() };
+        unsafe { (*ptr).store(val, Ordering::Release) };
+        true
     }
 }
 

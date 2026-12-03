@@ -225,7 +225,7 @@ pub(super) fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: i32) -> SyscallResul
         fixed,
         remap,
         backing,
-        attach_token,
+        Some(attach_token),
     )
 }
 

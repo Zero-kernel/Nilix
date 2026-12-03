@@ -4569,7 +4569,7 @@ pub(crate) fn mmap_attach_shared_backing(
     fixed: bool,
     remap: bool,
     backing: Arc<crate::fork::SharedAnonPages>,
-    attach_token: crate::ipc_sysv::ShmAttachToken,
+    attach_token: Option<crate::ipc_sysv::ShmAttachToken>,
 ) -> Result<usize, SyscallError> {
     if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
         return Err(SyscallError::EACCES);
@@ -4635,13 +4635,17 @@ pub(crate) fn mmap_attach_shared_backing(
         }
     };
 
-    let shm_id = attach_token.shm_id().ok_or(SyscallError::EINVAL)?;
-    let region =
-        crate::fork::SharedAnonRegion::try_new_from_backing(base, prot, backing, Some(shm_id))
-            .map_err(|_| SyscallError::ENOMEM)?;
+    let shm_id = match attach_token.as_ref() {
+        Some(tok) => Some(tok.shm_id().ok_or(SyscallError::EINVAL)?),
+        None => None,
+    };
+    let region = crate::fork::SharedAnonRegion::try_new_from_backing(base, prot, backing, shm_id)
+        .map_err(|_| SyscallError::ENOMEM)?;
     // Transfer single nattch ownership from `attach_token` to `region`: any
     // subsequent failure drops `region` and calls `shm_on_detach` exactly once.
-    let _ = attach_token.disarm();
+    if let Some(tok) = attach_token {
+        let _ = tok.disarm();
+    }
     mm.reserve_shared_fault_pt(Some((base, length_aligned)))
         .map_err(|_| SyscallError::ENOMEM)?;
 
@@ -4775,6 +4779,34 @@ pub(super) fn sys_mmap(
     // N3.2b: Resolve file backing OUTSIDE `Process`/`MmState` locks so inode
     // stat, LSM permission checks, and fallible Arc allocation never run under
     // PCB lock.
+    // Wave 9: Check for `io_uring` shared ring/SQE mmap before regular VFS files.
+    if is_file && fd >= 0 {
+        let uring_backing = {
+            let proc = held_proc.as_ref().expect("held_proc initialized");
+            super::wave9_p2::try_io_uring_mmap_backing(
+                proc,
+                fd,
+                offset as u64,
+                length_aligned,
+                is_shared,
+                prot,
+            )
+        };
+        if let Some(res) = uring_backing {
+            drop(held_proc);
+            let backing = res?;
+            return mmap_attach_shared_backing(
+                addr,
+                length_aligned,
+                prot,
+                shape.fixed || shape.exact,
+                shape.fixed && !shape.exact,
+                backing,
+                None,
+            );
+        }
+    }
+
     let file_region = if is_file {
         let file_offset = validate_file_mmap_offset(offset, length_aligned)?;
         if fd < 0 {
@@ -5541,6 +5573,13 @@ pub(super) fn sys_munmap(
             return Err(SyscallError::EAGAIN);
         }
 
+        // Wave 9: `mseal(462)` forbids unmapping any sealed interval.
+        if let Some(end) = addr.checked_add(length_aligned) {
+            if mm.is_range_sealed(addr, end) {
+                return Err(SyscallError::EPERM);
+            }
+        }
+
         // 检查该区域是否在 mmap 记录中（单次 BTreeMap 查找并就地标记 PENDING_UNMAP）
         let recorded_len_with_flags = *mm.mmap_regions.get(&addr).ok_or(SyscallError::EINVAL)?;
 
@@ -6281,6 +6320,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 if mm.fork_in_progress {
                     return Some(Err(SyscallError::EAGAIN));
                 }
+                if mm.is_range_sealed(addr, addr.saturating_add(0x1000)) {
+                    return Some(Err(SyscallError::EPERM));
+                }
                 let slot = mm.mmap_regions.get_mut(&addr)?;
                 if mmap_region_len(*slot) != 0x1000
                     || slot.is_shared()
@@ -6357,6 +6399,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
 
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
+        }
+        if mm.is_range_sealed(addr, end) {
+            return Err(SyscallError::EPERM);
         }
 
         // ST-K2-P2 + N3.2c + N4.4: First validate every overlapping shared VMA
@@ -7696,6 +7741,11 @@ pub(super) fn sys_mremap(
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
         }
+        if let Some(old_end) = old_base.checked_add(old_len) {
+            if mm.is_range_sealed(old_base, old_end) {
+                return Err(SyscallError::EPERM);
+            }
+        }
 
         let entry = *mm.mmap_regions.get(&old_base).ok_or(SyscallError::EINVAL)?;
 
@@ -8929,6 +8979,9 @@ fn evict_map_fixed_overlaps(
         let proc = process.lock();
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
+        if mm.is_range_sealed(base, end) {
+            return Err(SyscallError::EPERM);
+        }
 
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
@@ -9282,6 +9335,9 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
             if mm.fork_in_progress {
                 return Some(Err(SyscallError::EAGAIN));
             }
+            if mm.is_range_sealed(addr, end) {
+                return Some(Err(SyscallError::EPERM));
+            }
             let entry = *mm.mmap_regions.get(&addr)?;
             if mmap_region_len(entry) != 0x1000
                 || entry.is_shared()
@@ -9353,6 +9409,9 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
             return Err(SyscallError::EAGAIN);
         }
         verify_vma_coverage(&mm, addr, end)?;
+        if matches!(advice, MADV_DONTNEED | MADV_FREE) && mm.is_range_sealed(addr, end) {
+            return Err(SyscallError::EPERM);
+        }
 
         // Check lock/shared/file restrictions across all overlapping VMAs before mutating.
         let mut check_vma = |entry: MmapEntry| -> Result<(), SyscallError> {
@@ -9888,6 +9947,37 @@ pub(super) fn sys_munlock(addr: usize, len: usize) -> SyscallResult {
         }
     }
     mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(unlocked);
+    Ok(0)
+}
+
+/// Wave 9: `mseal(462)` - permanently seal virtual memory mappings against
+/// `munmap`, `mprotect`, `mremap`, `MAP_FIXED`, and destructive `madvise`.
+pub(super) fn sys_mseal(addr: usize, len: usize, flags: u64) -> SyscallResult {
+    if flags != 0 || (addr & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let len_aligned = len.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
+    let end = addr
+        .checked_add(len_aligned)
+        .filter(|&e| e <= USER_SPACE_TOP)
+        .ok_or(SyscallError::ENOMEM)?;
+    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+    if addr < win_end && end > win_start {
+        return Err(SyscallError::ENOMEM);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = process.lock();
+    let mm_arc = Arc::clone(&proc.mm);
+    let mut mm = mm_arc.lock();
+    if mm.fork_in_progress {
+        return Err(SyscallError::EAGAIN);
+    }
+    verify_vma_coverage(&mm, addr, end)?;
+    mm.seal_range(addr, end)?;
     Ok(0)
 }
 
