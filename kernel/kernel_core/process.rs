@@ -761,6 +761,74 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Leaf-safe fast path for `fstatfs(2)` under `Process.lock()`.
+    fn try_statfs_fast(&self) -> Option<Result<crate::syscall::VfsStatFs, SyscallError>> {
+        None
+    }
+
+    /// Leaf-safe fast path for `pread64(2)` into an uninitialized caller stack
+    /// buffer under `Process.lock()` (pure in-memory `RamFsInode` only; never
+    /// blocks or touches `PROCESS_TABLE`).
+    /// Leaf-safe fast path for `read(2)` / `readv(2)` directly into caller-staged
+    /// uninitialized memory under `FilesTable` lock (pure in-memory `RamFsInode`
+    /// only). Returns `Some(Ok((bytes_read, old_offset)))` after advancing the
+    /// open-file offset; if `copy_to_user` subsequently faults, the caller invokes
+    /// [`try_rollback_read_offset`] with `old_offset`.
+    fn try_read_fast_uninit(
+        &self,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        None
+    }
+
+    /// Roll back an offset advanced by [`try_read_fast_uninit`] on user-copy `EFAULT`.
+    fn try_rollback_read_offset(&self, _old_offset: u64) {}
+
+    fn try_pread_fast_uninit(
+        &self,
+        _offset: u64,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<usize, SyscallError>> {
+        None
+    }
+
+    /// Leaf-safe fast path for `pwrite64(2)` / `pwritev(2)` / `pwritev2(2)` from
+    /// a caller-staged buffer under `FilesTable` lock (pure in-memory `RamFsInode`
+    /// only). When `noappend` is true (`RWF_NOAPPEND`), ignores `O_APPEND`.
+    fn try_pwrite_fast(
+        &self,
+        _offset: u64,
+        _data: &[u8],
+        _noappend: bool,
+    ) -> Option<Result<usize, SyscallError>> {
+        None
+    }
+
+    /// Leaf-safe fast path for `write(2)` / `writev(2)` from a caller-staged
+    /// buffer under `FilesTable` lock (pure in-memory `RamFsInode` only).
+    fn try_write_fast(&self, _data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        None
+    }
+
+    /// True iff `direct_rw_arm()` returns a strictly non-blocking leaf-safe
+    /// in-memory regular file (never pipes, sockets, consoles, or FIFOs).
+    fn is_leaf_safe_direct_rw(&self) -> bool {
+        false
+    }
+
+    /// Leaf-safe fast path for `ftruncate(2)` under `FilesTable` lock (pure
+    /// in-memory `RamFsInode` under permissive LSM).
+    fn try_ftruncate_fast(&self, _len: u64) -> Option<Result<(), SyscallError>> {
+        None
+    }
+
+    /// Zero-Arc-clone readiness probe under `FilesTable` lock for `poll`/`select`.
+    /// Returns `Some(revents)` when readiness can be computed lock-safely without
+    /// cloning a `PollArm` owner.
+    fn try_poll_ready_fast(&self, _events: u16) -> Option<u16> {
+        None
+    }
+
     /// M0-6 poll/select: classify this fd for a non-consuming readiness probe.
     ///
     /// Called under the Process lock by the poll/select classify pass; the returned
@@ -3402,18 +3470,17 @@ impl Default for FilesTable {
 /// GAP-5 slice 3 step 3: a descriptor borrowed from a locked fd table. It
 /// holds the table lock until dropped.
 pub struct FdRef<'a> {
-    files: spin::MutexGuard<'a, FdState>,
-    fd: i32,
+    _files: spin::MutexGuard<'a, FdState>,
+    ptr: *const FileDescriptor,
 }
 
 impl core::ops::Deref for FdRef<'_> {
     type Target = FileDescriptor;
 
+    #[inline(always)]
     fn deref(&self) -> &FileDescriptor {
-        self.files
-            .fd_table
-            .get(&self.fd)
-            .expect("FdRef outlived its locked descriptor")
+        // SAFETY: `ptr` points into `_files.fd_table` while `_files` holds the exclusive lock.
+        unsafe { &*self.ptr }
     }
 }
 
@@ -3953,6 +4020,248 @@ impl FdState {
         self.commit_reserved_fd(fd, desc);
         Ok(fd)
     }
+
+    /// Fast direct lookup inside an already-locked `FdState`.
+    #[inline(always)]
+    pub(crate) fn get_fd_direct(&self, fd: i32) -> Option<&FileDescriptor> {
+        if fd < 0 || self.fd_is_reserved(fd) {
+            return None;
+        }
+        self.fd_table.get(&fd)
+    }
+
+    /// Single-lock fast `dup(oldfd)` for both cap-free and cap-bearing descriptors
+    /// under `FilesTable -> CapTable` lock order (no `Process.lock()`).
+    #[inline]
+    pub(crate) fn dup_fast(
+        &mut self,
+        oldfd: i32,
+        limit: i32,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<i32, SyscallError> {
+        let src = match self.get_fd_direct(oldfd) {
+            Some(d) => d,
+            None => return Err(SyscallError::EBADF),
+        };
+        let cloned = match src.try_clone_box() {
+            Ok(d) => d,
+            Err(()) => return Err(SyscallError::ENOMEM),
+        };
+        let cid = cloned.cap_id();
+        if self.charge_cgroup != 0 {
+            return match self.allocate_fd_from_with_cloexec(cloned, 0, false, limit) {
+                Ok(fd) => {
+                    if let Some(cid) = cid {
+                        let _ = cap_table.increment_refcount(cid);
+                    }
+                    Ok(fd)
+                }
+                Err(rejected) => {
+                    *rejected_out = Some(rejected);
+                    Err(SyscallError::EMFILE)
+                }
+            };
+        }
+        let upper = limit.min(MAX_FD);
+        let chosen = if self.fd_reservations_charged_count == 0 {
+            let mut cand = 0i32;
+            for &k in self.fd_table.keys() {
+                if k == cand {
+                    cand += 1;
+                } else if k > cand {
+                    break;
+                }
+            }
+            (cand < upper).then_some(cand)
+        } else {
+            let mut found = None;
+            for fd in 0..upper {
+                if !self.fd_is_reserved(fd) && !self.fd_table.contains_key(&fd) {
+                    found = Some(fd);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(fd) = chosen else {
+            *rejected_out = Some(cloned);
+            return Err(SyscallError::EMFILE);
+        };
+        let additional = self
+            .pending_fd_reservations()
+            .and_then(|n| n.checked_add(1));
+        let Some(additional) = additional else {
+            *rejected_out = Some(cloned);
+            return Err(SyscallError::ENOMEM);
+        };
+        if self.fd_table.len().saturating_add(additional) > self.fd_table.capacity()
+            && self.fd_table.ensure_capacity_for(additional).is_err()
+        {
+            *rejected_out = Some(cloned);
+            return Err(SyscallError::ENOMEM);
+        }
+        let Some(next_charged) = self.fds_charged_count.checked_add(1) else {
+            *rejected_out = Some(cloned);
+            return Err(SyscallError::ENOMEM);
+        };
+        if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(fd, cloned) {
+            *rejected_out = Some(rejected);
+            return Err(SyscallError::EMFILE);
+        }
+        self.fds_charged_count = next_charged;
+        if let Some(cid) = cid {
+            let _ = cap_table.increment_refcount(cid);
+        }
+        Ok(fd)
+    }
+
+    /// Single-lock fast `dup2`/`dup3` for both cap-free and cap-bearing descriptors
+    /// when `newfd` is not currently occupied and cgroup is root (0). Returns `None`
+    /// only when displacement/cgroup/reserved handling requires the PCB-locked path.
+    #[inline]
+    pub(crate) fn dup2_or_3_fast(
+        &mut self,
+        oldfd: i32,
+        newfd: i32,
+        cloexec: bool,
+        limit: i32,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Option<Result<i32, SyscallError>> {
+        if newfd >= limit
+            || self.charge_cgroup != 0
+            || (self.fd_reservations_charged_count != 0 && self.fd_is_reserved(newfd))
+        {
+            return None;
+        }
+        if self.fd_table.contains_key(&newfd) {
+            return None;
+        }
+        let src = match self.get_fd_direct(oldfd) {
+            Some(d) => d,
+            None => return Some(Err(SyscallError::EBADF)),
+        };
+        let cloned = match src.try_clone_box() {
+            Ok(d) => d,
+            Err(()) => return Some(Err(SyscallError::ENOMEM)),
+        };
+        let cid = cloned.cap_id();
+        let additional = self
+            .pending_fd_reservations()
+            .and_then(|n| n.checked_add(1));
+        let Some(additional) = additional else {
+            *rejected_out = Some(cloned);
+            return Some(Err(SyscallError::ENOMEM));
+        };
+        if self.fd_table.len().saturating_add(additional) > self.fd_table.capacity()
+            && self.fd_table.ensure_capacity_for(additional).is_err()
+        {
+            *rejected_out = Some(cloned);
+            return Some(Err(SyscallError::ENOMEM));
+        }
+        let Some(next_charged) = self.fds_charged_count.checked_add(1) else {
+            *rejected_out = Some(cloned);
+            return Some(Err(SyscallError::ENOMEM));
+        };
+        if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(newfd, cloned) {
+            *rejected_out = Some(rejected);
+            return Some(Err(SyscallError::EMFILE));
+        }
+        if cloexec {
+            let _ = self.cloexec_fds.insert_reserved(newfd);
+        }
+        self.fds_charged_count = next_charged;
+        if let Some(cid) = cid {
+            let _ = cap_table.increment_refcount(cid);
+        }
+        Some(Ok(newfd))
+    }
+
+    /// Single-lock fast `close(fd)` for both cap-free and cap-bearing descriptors
+    /// when no epoll instances are active. Retains map capacity while non-empty so
+    /// tight `dup`/`open`/`close` loops avoid repeated heap admission churn.
+    #[inline]
+    pub(crate) fn remove_fd_fast(
+        &mut self,
+        fd: i32,
+        cap_table: &CapTable,
+    ) -> Result<FileDescriptor, SyscallError> {
+        if fd < 0 || (self.fd_reservations_charged_count != 0 && self.fd_is_reserved(fd)) {
+            return Err(SyscallError::EBADF);
+        }
+        if !self.cloexec_fds.is_empty() {
+            let _ = self.cloexec_fds.remove_retaining_capacity(&fd);
+        }
+        let removed = if self.fd_table.len() > 1 {
+            self.fd_table.remove_retaining_capacity(&fd)
+        } else {
+            self.remove_fd_entry_preserving_reservations(fd)
+        };
+        if let Some(desc) = removed {
+            decrement_fd_cap(cap_table, desc.as_ref());
+            if self.charge_cgroup != 0 {
+                crate::cgroup::uncharge_fds(self.charge_cgroup, 1);
+            }
+            self.fds_charged_count = self.fds_charged_count.saturating_sub(1);
+            Ok(desc)
+        } else {
+            Err(SyscallError::EBADF)
+        }
+    }
+
+    /// Single-lock fast FD allocation for capability-free descriptors (e.g.,
+    /// RamFS regular files from `open`/`openat`/`openat2`) without taking `Process.lock()`.
+    #[inline]
+    pub(crate) fn allocate_fd_no_cap_fast(
+        &mut self,
+        fd_obj: FileDescriptor,
+        cloexec: bool,
+        limit: i32,
+    ) -> Result<i32, FileDescriptor> {
+        if self.charge_cgroup != 0 {
+            return self.allocate_fd_from_with_cloexec(fd_obj, 0, cloexec, limit);
+        }
+        let upper = limit.min(MAX_FD);
+        let mut chosen = None;
+        for fd in 0..upper {
+            if !self.fd_is_reserved(fd) && !self.fd_table.contains_key(&fd) {
+                chosen = Some(fd);
+                break;
+            }
+        }
+        let Some(fd) = chosen else {
+            return Err(fd_obj);
+        };
+        let Some(additional) = self
+            .pending_fd_reservations()
+            .and_then(|n| n.checked_add(1))
+        else {
+            return Err(fd_obj);
+        };
+        if self.fd_table.ensure_capacity_for(additional).is_err() {
+            return Err(fd_obj);
+        }
+        if cloexec && !self.cloexec_fds.contains(&fd) {
+            let Some(cloexec_add) = self.pending_cloexec_reservations().checked_add(1) else {
+                return Err(fd_obj);
+            };
+            if self.cloexec_fds.ensure_capacity_for(cloexec_add).is_err() {
+                return Err(fd_obj);
+            }
+        }
+        let Some(next_charged) = self.fds_charged_count.checked_add(1) else {
+            return Err(fd_obj);
+        };
+        if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(fd, fd_obj) {
+            return Err(rejected);
+        }
+        if cloexec && !self.cloexec_fds.contains(&fd) {
+            let _ = self.cloexec_fds.insert_reserved(fd);
+        }
+        self.fds_charged_count = next_charged;
+        Ok(fd)
+    }
 }
 
 /// GAP-5 slice 4 G1: state shared by every task of one thread group. The `Arc`
@@ -4245,6 +4554,34 @@ impl ThreadGroup {
         self.shared_pending.fetch_and(!bit, Ordering::AcqRel) & bit != 0
     }
 
+    /// Queue a process-directed signal that the caller has already verified is
+    /// strictly blocked (non-deliverable, non-uncatchable, non-traced, single-threaded
+    /// target). Bumps `BLOCKED_SIGNAL_SEQ` (invalidating only `rt_sigpending` cache)
+    /// rather than `SYSCALL_SLOW_EVENT_SEQ`, keeping `signalfd` read loops on the
+    /// Tier-1 fast path.
+    pub(crate) fn queue_shared_info_for_blocked(
+        &self,
+        signal: crate::signal::Signal,
+        info: Option<crate::signal::SigInfo>,
+        fail_on_full: bool,
+    ) -> Result<(), crate::signal::SignalError> {
+        let mut q = self.shared_rt_sigqueue.lock();
+        if let Some(si) = info {
+            if signal.is_realtime() {
+                if q.push(si).is_err() && fail_on_full {
+                    return Err(crate::signal::SignalError::QueueFull);
+                }
+            } else if (self.shared_pending.load(Ordering::Acquire) & signal.bit()) == 0
+                && !q.has_signal(signal)
+            {
+                let _ = q.push(si);
+            }
+        }
+        self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
+        bump_blocked_signal_seq();
+        Ok(())
+    }
+
     /// N2.6a: enqueue a process-directed signal with optional `SigInfo` payload.
     /// Real-time signals (`32..=64`) queue FIFO up to `MAX_QUEUED_RT_SIGNALS`;
     /// standard signals store a single coalesced payload if not already pending.
@@ -4269,6 +4606,31 @@ impl ThreadGroup {
         self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
         bump_syscall_slow_event_seq();
         Ok(())
+    }
+
+    /// Fast single-lock claim of the lowest pending shared signal matching `mask`,
+    /// returning `(signal, siginfo, more_matching)` for zero-PCB-lock `signalfd` reads.
+    #[inline]
+    pub(crate) fn claim_lowest_shared_with_info(
+        &self,
+        mask: u64,
+    ) -> Option<(crate::signal::Signal, crate::signal::SigInfo, bool)> {
+        if (self.shared_pending.load(Ordering::Acquire) & mask) == 0 {
+            return None;
+        }
+        let mut q = self.shared_rt_sigqueue.lock();
+        let pending = self.shared_pending.load(Ordering::Acquire);
+        let sig = crate::signal::select_lowest_deliverable(pending & mask)?;
+        let info = q
+            .pop(sig)
+            .unwrap_or_else(|| crate::signal::SigInfo::default_for(sig));
+        let after = if !q.has_signal(sig) {
+            let prev = self.shared_pending.fetch_and(!sig.bit(), Ordering::AcqRel);
+            prev & !sig.bit()
+        } else {
+            pending
+        };
+        Some((sig, info, (after & mask) != 0))
     }
 
     /// N2.6a: claim one instance of `signal` (and its oldest queued `SigInfo`,
@@ -6068,6 +6430,33 @@ impl Process {
         self.reserve_fd_from_with_cloexec(0, cloexec)
     }
 
+    /// Reserve a pair of numeric FD slots under a single `FilesTable` lock
+    /// (used by `pipe`/`pipe2` and `socketpair` to halve FD-table lock traffic).
+    pub fn reserve_fd_pair_with_cloexec(&mut self, cloexec: bool) -> Option<(i32, i32)> {
+        let limit = self.effective_fd_limit();
+        let mut files = self.files.lock();
+        let fd0 = files.reserve_fd_from_with_cloexec(0, cloexec, limit)?;
+        let Some(fd1) = files.reserve_fd_from_with_cloexec(fd0.saturating_add(1), cloexec, limit)
+        else {
+            let _ = files.cancel_fd_reservation(fd0);
+            return None;
+        };
+        Some((fd0, fd1))
+    }
+
+    /// Publish a reserved FD pair under a single `FilesTable` lock.
+    pub fn install_reserved_fd_pair(
+        &mut self,
+        fd0: i32,
+        desc0: FileDescriptor,
+        fd1: i32,
+        desc1: FileDescriptor,
+    ) {
+        let mut files = self.files.lock();
+        files.commit_reserved_fd(fd0, desc0);
+        files.commit_reserved_fd(fd1, desc1);
+    }
+
     fn initialize_standard_fds(&mut self) -> Result<(), ProcessCreateError> {
         let limit = self.effective_fd_limit();
         self.files.lock().initialize_standard_fds(limit)
@@ -6161,11 +6550,15 @@ impl Process {
     /// drop it before calling any other fd method on this task (the lock is
     /// not reentrant); clone the descriptor (`try_clone_box`) to keep it.
     pub fn get_fd(&self, fd: i32) -> Option<FdRef<'_>> {
-        let files = self.files.lock();
-        if fd < 0 || files.fd_is_reserved(fd) || !files.fd_table.contains_key(&fd) {
+        if fd < 0 {
             return None;
         }
-        Some(FdRef { files, fd })
+        let files = self.files.lock();
+        if files.fd_is_reserved(fd) {
+            return None;
+        }
+        let ptr: *const FileDescriptor = files.fd_table.get(&fd)?;
+        Some(FdRef { _files: files, ptr })
     }
 
     /// 移除并返回指定 fd 的描述符
@@ -7302,9 +7695,23 @@ impl Process {
         let mut candidates = self.pending_bits_with_ptrace() & mask;
         while let Some(sig) = crate::signal::select_lowest_deliverable(candidates) {
             candidates &= !sig.bit();
-            if (self.pending_bits() & sig.bit()) != 0 && self.claim_pending(sig) {
+            if self.pending_signals.is_pending(sig) {
                 let info = self.consume_own_pending(sig);
                 return Some((sig, info));
+            }
+            if (self.thread_group.shared_pending() & sig.bit()) != 0 {
+                if let Some(info) = self.thread_group.claim_shared_with_info(sig) {
+                    if (self.thread_group.shared_pending() & sig.bit()) == 0 {
+                        self.shared_chosen &= !sig.bit();
+                    }
+                    if self.ptrace_deferred_sig.is_some() {
+                        self.drain_ptrace_deferred_signal();
+                    }
+                    return Some((
+                        sig,
+                        info.unwrap_or_else(|| crate::signal::SigInfo::default_for(sig)),
+                    ));
+                }
             }
             if self.ptrace_injected_sig == Some(sig) {
                 let info = self
@@ -7850,12 +8257,27 @@ pub(crate) fn note_process_table_insert_locked() {
     LIVE_PROCESS_COUNT.store(next, Ordering::Release);
 }
 
+/// Monotonic counter incremented ONLY when a `ProcessArc` slot transitions from
+/// `Some(_)` to `None` inside `PROCESS_TABLE.lock()`. Unlike
+/// `SYSCALL_SLOW_EVENT_SEQ`, signals/sigactions/fd-ops do NOT bump this counter,
+/// allowing `CURRENT_TASK_PROC_CACHE` to remain valid across signal-handler
+/// delivery, `rt_sigreturn`, and anonymous page faults.
+static PROCESS_LIFETIME_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline(always)]
+pub(crate) fn process_lifetime_seq() -> u64 {
+    PROCESS_LIFETIME_SEQ.load(Ordering::Acquire)
+}
+
 /// Caller must hold `PROCESS_TABLE.lock()` and have just transitioned a slot
 /// from `Some(_)` to `None`.
 #[inline]
 pub(crate) fn note_process_table_remove_locked() {
     let next = LIVE_PROCESS_COUNT.load(Ordering::Relaxed).saturating_sub(1);
     LIVE_PROCESS_COUNT.store(next, Ordering::Release);
+    // lint-fetch-add: allow (monotonic u64 lifetime epoch; never wraps in practice)
+    PROCESS_LIFETIME_SEQ.fetch_add(1, Ordering::AcqRel);
+    bump_syscall_slow_event_seq();
 }
 
 /// 全局进程表
@@ -8254,10 +8676,24 @@ static KPTI_CR3_UPDATE: Once<KptiCr3UpdateCallback> = Once::new();
 /// while syscall code holds the per-CPU Mutex, the ISR would deadlock trying
 /// to acquire the same non-reentrant spinlock on the same CPU.
 ///
+#[repr(align(64))]
+struct CurrentPidSlot {
+    pid: AtomicUsize,
+}
+
+impl CurrentPidSlot {
+    const fn new() -> Self {
+        Self {
+            pid: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Per-CPU current running PID stored in fixed `.bss` (zero `CpuLocal` indirection).
 /// Encoding: 0 = no current process, N > 0 = ProcessId N.
 /// PID 0 is never assigned, so 0 is a safe sentinel.
-static CURRENT_PID: cpu_local::CpuLocal<AtomicUsize> =
-    cpu_local::CpuLocal::new(|| AtomicUsize::new(0));
+static CURRENT_PID: [CurrentPidSlot; cpu_local::MAX_CPUS] =
+    [const { CurrentPidSlot::new() }; cpu_local::MAX_CPUS];
 
 /// Raw pointer to the coverage mutex owned by the task currently executing on
 /// each CPU. A fixed array keeps the recorder hot path allocation-free.
@@ -8288,9 +8724,7 @@ fn current_kcov_slot(cpu_id: usize) -> Option<&'static AtomicPtr<Mutex<coverage:
 /// would lazily `Box::new_uninit_slice` the CpuLocal slab while the heap lock may be
 /// held, deadlocking in IRQ (the R151-5 class). Call on the BSP before `start_aps()`;
 /// the single global `Once` covers every CPU.
-pub fn force_init_current_pid() {
-    CURRENT_PID.force_init();
-}
+pub fn force_init_current_pid() {}
 
 /// R106-11 (P0-4): Next PID allocation hint for circular scan.
 ///
@@ -9940,13 +10374,21 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
 ///
 /// R91-1 FIX: Lock-free atomic load. Safe to call from any context including
 /// IRQ handlers (timer ISR profiler sampling) without deadlock risk.
-pub fn current_pid() -> Option<ProcessId> {
-    let raw = CURRENT_PID.with(|pid| pid.load(Ordering::Relaxed));
+/// Fast per-CPU `current_pid` lookup using a caller-supplied CPU index.
+#[inline(always)]
+pub fn current_pid_on_cpu(cpu: usize) -> Option<ProcessId> {
+    let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
+    let raw = CURRENT_PID[idx].pid.load(Ordering::Relaxed);
     if raw == 0 {
         None
     } else {
         Some(raw)
     }
+}
+
+#[inline]
+pub fn current_pid() -> Option<ProcessId> {
+    current_pid_on_cpu(cpu_local::current_cpu_id())
 }
 
 /// Non-blocking current-task KCOV access failure.
@@ -11949,6 +12391,23 @@ struct SyscallSlowEventSeq(AtomicU64);
 
 static SYSCALL_SLOW_EVENT_SEQ: SyscallSlowEventSeq = SyscallSlowEventSeq(AtomicU64::new(1));
 
+/// Monotonic epoch bumped whenever a strictly blocked (non-deliverable) signal
+/// is queued without bumping `SYSCALL_SLOW_EVENT_SEQ`. Checked by cached
+/// `rt_sigpending(127)` fast paths so they never observe stale zero masks while
+/// `kill(self, blocked) + read(signalfd)` stays on the Tier-1 fast path.
+static BLOCKED_SIGNAL_SEQ: SyscallSlowEventSeq = SyscallSlowEventSeq(AtomicU64::new(1));
+
+#[inline]
+pub fn bump_blocked_signal_seq() {
+    // Monotonic invalidation sequence for cached rt_sigpending, never an identity. lint-fetch-add: allow
+    BLOCKED_SIGNAL_SEQ.0.fetch_add(1, Ordering::SeqCst);
+}
+
+#[inline]
+pub fn blocked_signal_seq() -> u64 {
+    BLOCKED_SIGNAL_SEQ.0.load(Ordering::SeqCst)
+}
+
 /// Advance the global syscall slow-event epoch (`SeqCst`).
 #[inline]
 pub fn bump_syscall_slow_event_seq() {
@@ -12088,19 +12547,43 @@ pub struct SyscallEntryFastCache {
     pub all_sigactions_dfl: bool,
     /// True iff `proc.user_ns.is_root()` (identity UID/GID mapping for `stat`/`fstat`/`lstat`).
     pub is_root_user_ns: bool,
+    /// True iff `credentials.supplementary_groups.is_empty()`.
+    pub groups_empty: bool,
+    /// True iff root mount_ns + root user_ns + default root/cwd + empty groups.
+    pub root_abs_fast: bool,
     pub cgroup_id: u64,
     /// Cached `RLIMIT_NOFILE` `(rlim_cur, rlim_max)` when both `< u32::MAX` (`u32::MAX` = uncached).
     pub rlim_nofile_cur: u32,
     pub rlim_nofile_max: u32,
 }
 
-/// 128-byte (2 cache lines, 64-byte aligned) per-CPU seqlock cache for clean
+/// Cache line 2 payload for `SyscallEntryCacheSlot` (extended read-only leaf queries
+/// plus non-owning current-task `OwnerCpuMutex<Process>` pointer).
+#[derive(Clone, Copy)]
+struct SyscallEntryLine2 {
+    brk_current: u64,
+    cap_effective: u64,
+    cap_permitted: u64,
+    cap_inheritable: u64,
+    comm_lo: u64,
+    comm_hi: u64,
+    allowed_cpus: u64,
+    proc_mutex_ptr: usize,
+    files_table_ptr: usize,
+    cap_table_ptr: usize,
+    fs_ctx_ptr: usize,
+    thread_group_ptr: usize,
+    net_ns_id: u64,
+}
+
+/// 192-byte (3 cache lines, 64-byte aligned) per-CPU seqlock cache for clean
 /// single-threaded tasks (no seccomp/pledge filters, no custom signal handlers,
 /// no pending signals/kill/rseq/exec_handoff/poll_restore_blocked).
 ///
 /// Cache line 0 holds core identity & credentials (read on every syscall).
-/// Cache line 1 holds extended read-only query fields (read ONLY for the
-/// specific syscalls in `syscall_needs_extended_entry_cache`).
+/// Cache line 1 holds extended read-only query fields (read ONLY for `need_line1`).
+/// Cache line 2 holds `brk(0)`, capabilities, task `comm`, CPU affinity, and
+/// the non-owning `OwnerCpuMutex<Process>` pointer (read ONLY for `need_line2`).
 ///
 /// Writers run ONLY on the owning CPU under `interrupts::without_interrupts`
 /// (on a cache miss), so two writers can never race. Readers perform a lock-free
@@ -12126,9 +12609,25 @@ struct SyscallEntryCacheSlot {
     meta_flags: AtomicU64,
     cgroup_id: AtomicU64,
     rlim_nofile_packed: AtomicU64,
+    // Cache line 2 (64 bytes)
+    brk_current: AtomicU64,
+    cap_effective: AtomicU64,
+    cap_permitted: AtomicU64,
+    cap_inheritable: AtomicU64,
+    comm_lo: AtomicU64,
+    comm_hi: AtomicU64,
+    allowed_cpus: AtomicU64,
+    proc_mutex_ptr: AtomicUsize,
+    // Cache line 3 (64 bytes)
+    files_table_ptr: AtomicUsize,
+    cap_table_ptr: AtomicUsize,
+    fs_ctx_ptr: AtomicUsize,
+    thread_group_ptr: AtomicUsize,
+    net_ns_id: AtomicU64,
+    blocked_sig_seq: AtomicU64,
 }
 
-const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 128);
+const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 256);
 
 impl SyscallEntryCacheSlot {
     const fn new() -> Self {
@@ -12149,6 +12648,20 @@ impl SyscallEntryCacheSlot {
             meta_flags: AtomicU64::new(0),
             cgroup_id: AtomicU64::new(0),
             rlim_nofile_packed: AtomicU64::new(u64::MAX),
+            brk_current: AtomicU64::new(0),
+            cap_effective: AtomicU64::new(0),
+            cap_permitted: AtomicU64::new(0),
+            cap_inheritable: AtomicU64::new(0),
+            comm_lo: AtomicU64::new(0),
+            comm_hi: AtomicU64::new(0),
+            allowed_cpus: AtomicU64::new(0),
+            proc_mutex_ptr: AtomicUsize::new(0),
+            files_table_ptr: AtomicUsize::new(0),
+            cap_table_ptr: AtomicUsize::new(0),
+            fs_ctx_ptr: AtomicUsize::new(0),
+            thread_group_ptr: AtomicUsize::new(0),
+            net_ns_id: AtomicU64::new(0),
+            blocked_sig_seq: AtomicU64::new(0),
         }
     }
 }
@@ -12156,7 +12669,49 @@ impl SyscallEntryCacheSlot {
 static SYSCALL_ENTRY_CACHE: [SyscallEntryCacheSlot; cpu_local::MAX_CPUS] =
     [const { SyscallEntryCacheSlot::new() }; cpu_local::MAX_CPUS];
 
-const NS_SID_PACKED_SENTINEL: u64 = 0x3f_ffff;
+/// Per-CPU non-owning `OwnerCpuMutex<Process>` pointer cache invalidated ONLY
+/// when a process is removed from `PROCESS_TABLE` (`PROCESS_LIFETIME_SEQ`).
+/// Remains valid across custom signal handlers, `rt_sigreturn`, and `#PF`.
+#[repr(align(64))]
+struct CurrentTaskProcSlot {
+    seq: AtomicU64,
+    lifetime_seq: AtomicU64,
+    pid: AtomicU64,
+    proc_mutex_ptr: AtomicUsize,
+}
+
+impl CurrentTaskProcSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            lifetime_seq: AtomicU64::new(0),
+            pid: AtomicU64::new(u64::MAX),
+            proc_mutex_ptr: AtomicUsize::new(0),
+        }
+    }
+}
+
+static CURRENT_TASK_PROC_CACHE: [CurrentTaskProcSlot; cpu_local::MAX_CPUS] =
+    [const { CurrentTaskProcSlot::new() }; cpu_local::MAX_CPUS];
+
+#[cfg(target_os = "none")]
+#[inline]
+fn populate_current_task_proc_cache(lifetime_seq: u64, pid: ProcessId, proc_mutex_ptr: usize) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu = cpu_local::current_cpu_id();
+        if let Some(slot) = CURRENT_TASK_PROC_CACHE.get(cpu) {
+            let s = slot.seq.load(Ordering::Relaxed);
+            slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Release);
+            slot.lifetime_seq.store(lifetime_seq, Ordering::Relaxed);
+            slot.pid.store(pid as u64, Ordering::Relaxed);
+            slot.proc_mutex_ptr.store(proc_mutex_ptr, Ordering::Relaxed);
+            slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        }
+    });
+}
+
+const NS_SID_PACKED_SENTINEL: u64 = 0xf_ffff;
 
 #[inline]
 fn pack_meta_flags(
@@ -12165,6 +12720,8 @@ fn pack_meta_flags(
     all_sigactions_dfl: bool,
     is_root_user_ns: bool,
     ns_sid: u32,
+    root_abs_fast: bool,
+    groups_empty: bool,
 ) -> u64 {
     let packed_sid = if (ns_sid as u64) < NS_SID_PACKED_SENTINEL {
         ns_sid as u64
@@ -12176,10 +12733,12 @@ fn pack_meta_flags(
         | ((all_sigactions_dfl as u64) << 40)
         | ((is_root_user_ns as u64) << 41)
         | (packed_sid << 42)
+        | ((root_abs_fast as u64) << 62)
+        | ((groups_empty as u64) << 63)
 }
 
 #[inline]
-fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32) {
+fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool) {
     let altstack_flags = packed as u32;
     let nice = ((packed >> 32) as u8) as i8;
     let all_sigactions_dfl = ((packed >> 40) & 1) != 0;
@@ -12190,23 +12749,27 @@ fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32) {
     } else {
         raw_sid as u32
     };
+    let root_abs_fast = ((packed >> 62) & 1) != 0;
+    let groups_empty = (packed >> 63) != 0;
     (
         altstack_flags,
         nice,
         all_sigactions_dfl,
         is_root_user_ns,
         ns_sid,
+        root_abs_fast,
+        groups_empty,
     )
 }
 
 #[cfg(target_os = "none")]
 #[inline]
 fn try_read_syscall_entry_cache(
+    cpu: usize,
     pid: ProcessId,
     syscall_num: u64,
     args: &[u64; 6],
 ) -> Option<SyscallEntryState> {
-    let cpu = cpu_local::current_cpu_id();
     let slot = SYSCALL_ENTRY_CACHE.get(cpu)?;
     let current_event_seq = syscall_slow_event_seq();
     let s1 = slot.seq.load(Ordering::Acquire);
@@ -12216,6 +12779,9 @@ fn try_read_syscall_entry_cache(
     let cached_event_seq = slot.event_seq.load(Ordering::Relaxed);
     let cached_pid = slot.pid.load(Ordering::Relaxed);
     if cached_event_seq != current_event_seq || cached_pid != pid as u64 {
+        return None;
+    }
+    if syscall_num == 127 && slot.blocked_sig_seq.load(Ordering::Relaxed) != blocked_signal_seq() {
         return None;
     }
     let cached_tgid = slot.tgid.load(Ordering::Relaxed);
@@ -12233,8 +12799,15 @@ fn try_read_syscall_entry_cache(
         let meta_flags = slot.meta_flags.load(Ordering::Relaxed);
         let cgroup_id = slot.cgroup_id.load(Ordering::Relaxed);
         let rlim_nofile_packed = slot.rlim_nofile_packed.load(Ordering::Relaxed);
-        let (altstack_flags, nice, all_sigactions_dfl, is_root_user_ns, ns_sid) =
-            unpack_meta_flags(meta_flags);
+        let (
+            altstack_flags,
+            nice,
+            all_sigactions_dfl,
+            is_root_user_ns,
+            ns_sid,
+            root_abs_fast,
+            groups_empty,
+        ) = unpack_meta_flags(meta_flags);
         Some(SyscallEntryFastCache {
             suid: suid_sgid as u32,
             sgid: (suid_sgid >> 32) as u32,
@@ -12248,6 +12821,8 @@ fn try_read_syscall_entry_cache(
             nice,
             all_sigactions_dfl,
             is_root_user_ns,
+            groups_empty,
+            root_abs_fast,
             cgroup_id,
             rlim_nofile_cur: rlim_nofile_packed as u32,
             rlim_nofile_max: (rlim_nofile_packed >> 32) as u32,
@@ -12297,6 +12872,7 @@ fn try_read_syscall_entry_cache(
 
 #[cfg(target_os = "none")]
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn populate_syscall_entry_cache(
     event_seq: u64,
     pid: ProcessId,
@@ -12305,6 +12881,7 @@ fn populate_syscall_entry_cache(
     ns_tid: usize,
     creds: CredentialIds,
     ext: SyscallEntryFastCache,
+    line2: SyscallEntryLine2,
 ) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let cpu = cpu_local::current_cpu_id();
@@ -12347,6 +12924,8 @@ fn populate_syscall_entry_cache(
                     ext.all_sigactions_dfl,
                     ext.is_root_user_ns,
                     ext.ns_sid,
+                    ext.root_abs_fast,
+                    ext.groups_empty,
                 ),
                 Ordering::Relaxed,
             );
@@ -12355,6 +12934,29 @@ fn populate_syscall_entry_cache(
                 (ext.rlim_nofile_cur as u64) | ((ext.rlim_nofile_max as u64) << 32),
                 Ordering::Relaxed,
             );
+            slot.brk_current.store(line2.brk_current, Ordering::Relaxed);
+            slot.cap_effective
+                .store(line2.cap_effective, Ordering::Relaxed);
+            slot.cap_permitted
+                .store(line2.cap_permitted, Ordering::Relaxed);
+            slot.cap_inheritable
+                .store(line2.cap_inheritable, Ordering::Relaxed);
+            slot.comm_lo.store(line2.comm_lo, Ordering::Relaxed);
+            slot.comm_hi.store(line2.comm_hi, Ordering::Relaxed);
+            slot.allowed_cpus
+                .store(line2.allowed_cpus, Ordering::Relaxed);
+            slot.proc_mutex_ptr
+                .store(line2.proc_mutex_ptr, Ordering::Relaxed);
+            slot.files_table_ptr
+                .store(line2.files_table_ptr, Ordering::Relaxed);
+            slot.cap_table_ptr
+                .store(line2.cap_table_ptr, Ordering::Relaxed);
+            slot.fs_ctx_ptr.store(line2.fs_ctx_ptr, Ordering::Relaxed);
+            slot.thread_group_ptr
+                .store(line2.thread_group_ptr, Ordering::Relaxed);
+            slot.net_ns_id.store(line2.net_ns_id, Ordering::Relaxed);
+            slot.blocked_sig_seq
+                .store(blocked_signal_seq(), Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -12430,85 +13032,443 @@ impl core::fmt::Debug for SyscallEntryState {
     }
 }
 
-/// Compact fast-path cache snapshot for pure read-only leaf syscalls.
-/// Avoids materializing or copying the 184-byte `SyscallEntryState` enum on the
-/// hottest syscalls while validating the exact same per-CPU seqlock + `SYSCALL_SLOW_EVENT_SEQ`.
+/// Thin 24-byte register-passed handle to the current CPU's validated
+/// `SyscallEntryCacheSlot`. Reads ONLY the exact cache field(s) needed by the
+/// matched fast-leaf syscall without materializing a 168-byte snapshot on stack.
 #[derive(Clone, Copy)]
-pub struct FastLeafHit {
+pub struct FastLeafSlot {
+    #[cfg(target_os = "none")]
+    slot: &'static SyscallEntryCacheSlot,
+    #[cfg(target_os = "none")]
+    seq: u64,
     pub event_seq: u64,
-    pub ns_tgid: u64,
-    pub ns_tid: u64,
-    pub uid_gid: u64,
-    pub euid_egid: u64,
-    pub suid_sgid: u64,
-    pub ns_ppid_pgid: u64,
-    pub blocked: u64,
-    pub altstack_sp: u64,
-    pub altstack_size: u64,
-    pub meta_flags: u64,
-    pub cgroup_id: u64,
-    pub rlim_nofile_packed: u64,
 }
 
-impl FastLeafHit {
+impl FastLeafSlot {
+    #[inline(always)]
+    pub fn verify_seqlock(&self) -> bool {
+        #[cfg(target_os = "none")]
+        {
+            core::sync::atomic::compiler_fence(Ordering::Acquire);
+            self.slot.seq.load(Ordering::Relaxed) == self.seq
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub fn tgid(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.tgid.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn ns_tgid(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.ns_tgid.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn ns_tid(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.ns_tid.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn uid_gid(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.uid_gid.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn euid_egid(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.euid_egid.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
     #[inline(always)]
     pub fn creds(&self) -> CredentialIds {
+        let uid_gid = self.uid_gid();
+        let euid_egid = self.euid_egid();
         CredentialIds {
-            uid: self.uid_gid as u32,
-            gid: (self.uid_gid >> 32) as u32,
-            euid: self.euid_egid as u32,
-            egid: (self.euid_egid >> 32) as u32,
+            uid: uid_gid as u32,
+            gid: (uid_gid >> 32) as u32,
+            euid: euid_egid as u32,
+            egid: (euid_egid >> 32) as u32,
         }
     }
+
     #[inline(always)]
     pub fn ns_ppid(&self) -> u32 {
-        self.ns_ppid_pgid as u32
+        #[cfg(target_os = "none")]
+        {
+            self.slot.ns_ppid_pgid.load(Ordering::Relaxed) as u32
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            u32::MAX
+        }
     }
+
     #[inline(always)]
     pub fn ns_pgid(&self) -> u32 {
-        (self.ns_ppid_pgid >> 32) as u32
+        #[cfg(target_os = "none")]
+        {
+            (self.slot.ns_ppid_pgid.load(Ordering::Relaxed) >> 32) as u32
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            u32::MAX
+        }
     }
+
+    #[inline(always)]
+    pub fn meta_flags(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.meta_flags.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
     #[inline(always)]
     pub fn ns_sid(&self) -> u32 {
-        let (_, _, _, _, ns_sid) = unpack_meta_flags(self.meta_flags);
+        let (_, _, _, _, ns_sid, _, _) = unpack_meta_flags(self.meta_flags());
         ns_sid
     }
+
     #[inline(always)]
     pub fn nice(&self) -> i8 {
-        let (_, nice, _, _, _) = unpack_meta_flags(self.meta_flags);
-        nice
+        ((self.meta_flags() >> 32) as u8) as i8
     }
+
+    #[inline(always)]
+    pub fn all_sigactions_dfl(&self) -> bool {
+        ((self.meta_flags() >> 40) & 1) != 0
+    }
+
+    #[inline(always)]
+    pub fn is_root_user_ns(&self) -> bool {
+        ((self.meta_flags() >> 41) & 1) != 0
+    }
+
+    #[inline(always)]
+    pub fn root_abs_fast(&self) -> bool {
+        ((self.meta_flags() >> 62) & 1) != 0
+    }
+
+    #[inline(always)]
+    pub fn groups_empty(&self) -> bool {
+        (self.meta_flags() >> 63) != 0
+    }
+
+    #[inline(always)]
+    pub fn blocked(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.blocked.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn altstack(&self) -> (u64, u64, u32) {
+        #[cfg(target_os = "none")]
+        {
+            (
+                self.slot.altstack_sp.load(Ordering::Relaxed),
+                self.slot.altstack_size.load(Ordering::Relaxed),
+                self.slot.meta_flags.load(Ordering::Relaxed) as u32,
+            )
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            (0, 0, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub fn brk_current(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.brk_current.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn caps(&self) -> (u64, u64, u64) {
+        #[cfg(target_os = "none")]
+        {
+            (
+                self.slot.cap_effective.load(Ordering::Relaxed),
+                self.slot.cap_permitted.load(Ordering::Relaxed),
+                self.slot.cap_inheritable.load(Ordering::Relaxed),
+            )
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            (0, 0, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub fn comm_words(&self) -> (u64, u64) {
+        #[cfg(target_os = "none")]
+        {
+            (
+                self.slot.comm_lo.load(Ordering::Relaxed),
+                self.slot.comm_hi.load(Ordering::Relaxed),
+            )
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            (0, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub fn allowed_cpus(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.allowed_cpus.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn rlim_nofile_cur(&self) -> u32 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.rlim_nofile_packed.load(Ordering::Relaxed) as u32
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            u32::MAX
+        }
+    }
+
+    #[inline(always)]
+    pub fn rlim_nofile_packed(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.rlim_nofile_packed.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            u64::MAX
+        }
+    }
+
+    #[inline(always)]
+    pub fn suid_sgid(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.suid_sgid.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn fs_ctx_ptr(&self) -> usize {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.fs_ctx_ptr.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn files_table_ptr(&self) -> usize {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.files_table_ptr.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn cap_table_ptr(&self) -> usize {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.cap_table_ptr.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn thread_group_ptr(&self) -> usize {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.thread_group_ptr.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn net_ns_id(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.net_ns_id.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn cgroup_id(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.cgroup_id.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn blocked_sig_seq(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.blocked_sig_seq.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
     #[inline(always)]
     pub fn to_ext_cache(&self) -> SyscallEntryFastCache {
-        let (altstack_flags, nice, all_sigactions_dfl, is_root_user_ns, ns_sid) =
-            unpack_meta_flags(self.meta_flags);
-        SyscallEntryFastCache {
-            suid: self.suid_sgid as u32,
-            sgid: (self.suid_sgid >> 32) as u32,
-            ns_ppid: self.ns_ppid_pgid as u32,
-            ns_pgid: (self.ns_ppid_pgid >> 32) as u32,
-            ns_sid,
-            blocked: self.blocked,
-            altstack_sp: self.altstack_sp,
-            altstack_size: self.altstack_size,
-            altstack_flags,
-            nice,
-            all_sigactions_dfl,
-            is_root_user_ns,
-            cgroup_id: self.cgroup_id,
-            rlim_nofile_cur: self.rlim_nofile_packed as u32,
-            rlim_nofile_max: (self.rlim_nofile_packed >> 32) as u32,
+        #[cfg(target_os = "none")]
+        {
+            let suid_sgid = self.slot.suid_sgid.load(Ordering::Relaxed);
+            let ns_ppid_pgid = self.slot.ns_ppid_pgid.load(Ordering::Relaxed);
+            let meta_flags = self.slot.meta_flags.load(Ordering::Relaxed);
+            let rlim_nofile_packed = self.slot.rlim_nofile_packed.load(Ordering::Relaxed);
+            let (
+                altstack_flags,
+                nice,
+                all_sigactions_dfl,
+                is_root_user_ns,
+                ns_sid,
+                root_abs_fast,
+                groups_empty,
+            ) = unpack_meta_flags(meta_flags);
+            SyscallEntryFastCache {
+                suid: suid_sgid as u32,
+                sgid: (suid_sgid >> 32) as u32,
+                ns_ppid: ns_ppid_pgid as u32,
+                ns_pgid: (ns_ppid_pgid >> 32) as u32,
+                ns_sid,
+                blocked: self.slot.blocked.load(Ordering::Relaxed),
+                altstack_sp: self.slot.altstack_sp.load(Ordering::Relaxed),
+                altstack_size: self.slot.altstack_size.load(Ordering::Relaxed),
+                altstack_flags,
+                nice,
+                all_sigactions_dfl,
+                is_root_user_ns,
+                groups_empty,
+                root_abs_fast,
+                cgroup_id: self.slot.cgroup_id.load(Ordering::Relaxed),
+                rlim_nofile_cur: rlim_nofile_packed as u32,
+                rlim_nofile_max: (rlim_nofile_packed >> 32) as u32,
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            SyscallEntryFastCache {
+                suid: 0,
+                sgid: 0,
+                ns_ppid: u32::MAX,
+                ns_pgid: u32::MAX,
+                ns_sid: u32::MAX,
+                blocked: 0,
+                altstack_sp: 0,
+                altstack_size: 0,
+                altstack_flags: 0,
+                nice: 0,
+                all_sigactions_dfl: false,
+                is_root_user_ns: false,
+                groups_empty: false,
+                root_abs_fast: false,
+                cgroup_id: 0,
+                rlim_nofile_cur: u32::MAX,
+                rlim_nofile_max: u32::MAX,
+            }
         }
     }
 }
 
-/// Lock-free per-CPU seqlock read for ultra-hot pure leaf syscalls.
-/// Only touches cache line 0 unless `need_line1` is true.
+/// Lock-free per-CPU seqlock check for ultra-hot pure leaf syscalls using a
+/// caller-supplied CPU index. Touches only cache line 0 header words until a
+/// matched syscall reads its specific field(s).
 #[inline(always)]
-pub fn try_read_fast_leaf_cache(pid: ProcessId, need_line1: bool) -> Option<FastLeafHit> {
+pub fn try_borrow_fast_leaf_slot_on_cpu(cpu: usize, pid: ProcessId) -> Option<FastLeafSlot> {
     #[cfg(target_os = "none")]
     {
-        let cpu = cpu_local::current_cpu_id();
         let slot = SYSCALL_ENTRY_CACHE.get(cpu)?;
         let current_event_seq = syscall_slow_event_seq();
         let s1 = slot.seq.load(Ordering::Acquire);
@@ -12520,65 +13480,275 @@ pub fn try_read_fast_leaf_cache(pid: ProcessId, need_line1: bool) -> Option<Fast
         {
             return None;
         }
-        let ns_tgid = slot.ns_tgid.load(Ordering::Relaxed);
-        let ns_tid = slot.ns_tid.load(Ordering::Relaxed);
-        let uid_gid = slot.uid_gid.load(Ordering::Relaxed);
-        let euid_egid = slot.euid_egid.load(Ordering::Relaxed);
-        let (
-            suid_sgid,
-            ns_ppid_pgid,
-            blocked,
-            altstack_sp,
-            altstack_size,
-            meta_flags,
-            cgroup_id,
-            rlim_nofile_packed,
-        ) = if need_line1 {
-            (
-                slot.suid_sgid.load(Ordering::Relaxed),
-                slot.ns_ppid_pgid.load(Ordering::Relaxed),
-                slot.blocked.load(Ordering::Relaxed),
-                slot.altstack_sp.load(Ordering::Relaxed),
-                slot.altstack_size.load(Ordering::Relaxed),
-                slot.meta_flags.load(Ordering::Relaxed),
-                slot.cgroup_id.load(Ordering::Relaxed),
-                slot.rlim_nofile_packed.load(Ordering::Relaxed),
-            )
-        } else {
-            (0, u64::MAX, 0, 0, 0, 0, 0, u64::MAX)
-        };
-        core::sync::atomic::fence(Ordering::Acquire);
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        if slot.seq.load(Ordering::Relaxed) != s1 {
-            return None;
-        }
-        Some(FastLeafHit {
+        Some(FastLeafSlot {
+            slot,
+            seq: s1,
             event_seq: current_event_seq,
-            ns_tgid,
-            ns_tid,
-            uid_gid,
-            euid_egid,
-            suid_sgid,
-            ns_ppid_pgid,
-            blocked,
-            altstack_sp,
-            altstack_size,
-            meta_flags,
-            cgroup_id,
-            rlim_nofile_packed,
         })
     }
     #[cfg(not(target_os = "none"))]
     {
-        let _ = (pid, need_line1);
+        let _ = (cpu, pid);
         None
     }
+}
+
+/// Lock-free per-CPU shortcut to lock the currently executing task's `Process`
+/// directly via the cached `OwnerCpuMutex<Process>` pointer without acquiring
+/// the global `PROCESS_TABLE` RwLock.
+///
+/// Safety: On bare-metal (`target_os = "none"`), Ring-0 execution is strictly
+/// non-preemptible and a task cannot be removed from `PROCESS_TABLE` while
+/// actively executing a syscall on this CPU (`note_process_table_remove_locked`
+/// also bumps `SYSCALL_SLOW_EVENT_SEQ`). Falls back to `with_process_ref` on
+/// any cache miss or in `host_harness`.
+/// Lock-free per-CPU shortcut to lock ONLY the current task's `FilesTable`
+/// directly via the cached `FilesTable` pointer without acquiring either
+/// `PROCESS_TABLE` or `Process.lock()`.
+///
+/// Lock order: `FilesTable` is strictly a leaf under `Process` (`PCB -> files`),
+/// so taking only `files` (and never taking `PCB` or `PROCESS_TABLE` inside `f`)
+/// preserves the canonical lock hierarchy.
+#[inline]
+pub fn with_current_files_locked_on_cpu<R>(
+    cpu: usize,
+    pid: ProcessId,
+    f: impl FnOnce(&mut FdState) -> R,
+) -> Option<R> {
+    #[cfg(target_os = "none")]
+    {
+        if let Some(slot) = SYSCALL_ENTRY_CACHE.get(cpu) {
+            let current_event_seq = syscall_slow_event_seq();
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if (s1 & 1) == 0
+                && slot.event_seq.load(Ordering::Relaxed) == current_event_seq
+                && slot.pid.load(Ordering::Relaxed) == pid as u64
+            {
+                let ptr = slot.files_table_ptr.load(Ordering::Relaxed);
+                core::sync::atomic::fence(Ordering::Acquire);
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                if ptr != 0 && slot.seq.load(Ordering::Relaxed) == s1 {
+                    let table = unsafe { &*(ptr as *const FilesTable) };
+                    let mut guard = table.lock();
+                    return Some(f(&mut guard));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = (cpu, pid, f);
+    None
+}
+
+/// Lock ONLY the current task's `FilesTable` and expose its `&CapTable` and
+/// `net_ns_id` without acquiring `PROCESS_TABLE` or `Process.lock()`.
+///
+/// Lock order: `FilesTable -> CapTable` strictly obeys canonical `PCB -> files -> cap_table`.
+#[inline]
+pub fn with_current_files_and_cap_locked_on_cpu<R>(
+    cpu: usize,
+    pid: ProcessId,
+    f: impl FnOnce(&mut FdState, &CapTable, cap::NamespaceId) -> R,
+) -> Option<R> {
+    #[cfg(target_os = "none")]
+    {
+        if let Some(slot) = SYSCALL_ENTRY_CACHE.get(cpu) {
+            let current_event_seq = syscall_slow_event_seq();
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if (s1 & 1) == 0
+                && slot.event_seq.load(Ordering::Relaxed) == current_event_seq
+                && slot.pid.load(Ordering::Relaxed) == pid as u64
+            {
+                let fptr = slot.files_table_ptr.load(Ordering::Relaxed);
+                let cptr = slot.cap_table_ptr.load(Ordering::Relaxed);
+                let ns_id = slot.net_ns_id.load(Ordering::Relaxed);
+                core::sync::atomic::fence(Ordering::Acquire);
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                if fptr != 0 && cptr != 0 && slot.seq.load(Ordering::Relaxed) == s1 {
+                    let table = unsafe { &*(fptr as *const FilesTable) };
+                    let cap_table = unsafe { &*(cptr as *const CapTable) };
+                    let mut guard = table.lock();
+                    return Some(f(&mut guard, cap_table, cap::NamespaceId(ns_id)));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = (cpu, pid, f);
+    None
+}
+
+/// Cross-crate helper: look up `fd` under ONLY the current task's `FilesTable`
+/// lock (no `PROCESS_TABLE.read()` or `Process.lock()`). Returns `None` on cache miss.
+#[inline]
+pub fn with_current_fd_direct<R>(
+    pid: ProcessId,
+    fd: i32,
+    f: impl FnOnce(Option<&dyn FileOps>) -> R,
+) -> Option<R> {
+    with_current_files_locked_on_cpu(cpu_local::current_cpu_id(), pid, |files| {
+        f(files.get_fd_direct(fd).map(|d| d.as_ref()))
+    })
+}
+
+#[inline]
+pub fn with_current_process_locked<R>(
+    pid: ProcessId,
+    f: impl FnOnce(&mut Process) -> R,
+) -> Option<R> {
+    with_current_process_locked_on_cpu(cpu_local::current_cpu_id(), pid, f)
+}
+
+/// Directly lock pre-validated `(files_ptr, cap_ptr)` pointers borrowed from
+/// `FastLeafSlot`, avoiding a second per-CPU seqlock check on Tier-1 FD syscalls.
+///
+/// # Safety
+/// `files_ptr` and `cap_ptr` must be non-zero pointers read from the current
+/// CPU's `FastLeafSlot` and confirmed via `slot.verify_seqlock()`.
+#[inline(always)]
+pub unsafe fn with_files_and_cap_ptrs_locked<R>(
+    files_ptr: usize,
+    cap_ptr: usize,
+    f: impl FnOnce(&mut FdState, &CapTable) -> R,
+) -> R {
+    let table = &*(files_ptr as *const FilesTable);
+    let cap_table = &*(cap_ptr as *const CapTable);
+    let mut guard = table.lock();
+    f(&mut guard, cap_table)
+}
+
+/// Directly lock a pre-validated `files_ptr` borrowed from `FastLeafSlot`.
+///
+/// # Safety
+/// `files_ptr` must be a non-zero pointer read from the current CPU's
+/// `FastLeafSlot` and confirmed via `slot.verify_seqlock()`.
+#[inline(always)]
+pub unsafe fn with_files_ptr_locked<R>(files_ptr: usize, f: impl FnOnce(&mut FdState) -> R) -> R {
+    let table = &*(files_ptr as *const FilesTable);
+    let mut guard = table.lock();
+    f(&mut guard)
+}
+
+/// Non-blocking `try_lock` on the current task's `Process` via
+/// `CURRENT_TASK_PROC_CACHE` (used by `#PF` handlers to avoid `PROCESS_TABLE.read()`
+/// and `Arc::clone`/`Arc::drop`).
+///
+/// Returns:
+/// - `Ok(Some(r))` if cache hit and `try_lock()` succeeded
+/// - `Ok(None)` if cache hit and `try_lock()` contended (caller should report PCB contention)
+/// - `Err(())` on cache miss (caller should fall back to `try_get_process`)
+#[inline]
+pub fn with_current_task_proc_try_locked_on_cpu<R>(
+    cpu: usize,
+    pid: ProcessId,
+    f: impl FnOnce(&Process) -> R,
+) -> Result<Option<R>, ()> {
+    #[cfg(target_os = "none")]
+    {
+        if let Some(slot) = CURRENT_TASK_PROC_CACHE.get(cpu) {
+            let current_lifetime = process_lifetime_seq();
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if (s1 & 1) == 0
+                && slot.lifetime_seq.load(Ordering::Relaxed) == current_lifetime
+                && slot.pid.load(Ordering::Relaxed) == pid as u64
+            {
+                let ptr = slot.proc_mutex_ptr.load(Ordering::Relaxed);
+                core::sync::atomic::fence(Ordering::Acquire);
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                if ptr != 0 && slot.seq.load(Ordering::Relaxed) == s1 {
+                    let mutex =
+                        unsafe { &*(ptr as *const crate::owner_lock::OwnerCpuMutex<Process>) };
+                    return match mutex.try_lock() {
+                        Some(guard) => Ok(Some(f(&guard))),
+                        None => Ok(None),
+                    };
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = (cpu, pid, f);
+    Err(())
+}
+
+/// Lock the current task's `Process` via `CURRENT_TASK_PROC_CACHE` ONLY (returns
+/// `None` on cache miss without touching `PROCESS_TABLE`).
+#[inline]
+pub fn try_with_current_task_proc_locked_on_cpu<R>(
+    cpu: usize,
+    pid: ProcessId,
+    f: impl FnOnce(&mut Process) -> R,
+) -> Option<R> {
+    #[cfg(target_os = "none")]
+    {
+        if let Some(slot) = CURRENT_TASK_PROC_CACHE.get(cpu) {
+            let current_lifetime = process_lifetime_seq();
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if (s1 & 1) == 0
+                && slot.lifetime_seq.load(Ordering::Relaxed) == current_lifetime
+                && slot.pid.load(Ordering::Relaxed) == pid as u64
+            {
+                let ptr = slot.proc_mutex_ptr.load(Ordering::Relaxed);
+                core::sync::atomic::fence(Ordering::Acquire);
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                if ptr != 0 && slot.seq.load(Ordering::Relaxed) == s1 {
+                    let mutex =
+                        unsafe { &*(ptr as *const crate::owner_lock::OwnerCpuMutex<Process>) };
+                    let mut guard = mutex.lock();
+                    return Some(f(&mut guard));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = (cpu, pid, f);
+    None
+}
+
+#[inline]
+pub fn with_current_process_locked_on_cpu<R>(
+    cpu: usize,
+    pid: ProcessId,
+    f: impl FnOnce(&mut Process) -> R,
+) -> Option<R> {
+    #[cfg(target_os = "none")]
+    {
+        if let Some(slot) = CURRENT_TASK_PROC_CACHE.get(cpu) {
+            let current_lifetime = process_lifetime_seq();
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if (s1 & 1) == 0
+                && slot.lifetime_seq.load(Ordering::Relaxed) == current_lifetime
+                && slot.pid.load(Ordering::Relaxed) == pid as u64
+            {
+                let ptr = slot.proc_mutex_ptr.load(Ordering::Relaxed);
+                core::sync::atomic::fence(Ordering::Acquire);
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                if ptr != 0 && slot.seq.load(Ordering::Relaxed) == s1 {
+                    // SAFETY: `pid` is the task currently executing Ring-0 on `cpu`;
+                    // its `Arc<OwnerCpuMutex<Process>>` remains pinned in `PROCESS_TABLE`
+                    // while executing on this CPU, and any table removal bumps
+                    // `PROCESS_LIFETIME_SEQ`.
+                    let mutex =
+                        unsafe { &*(ptr as *const crate::owner_lock::OwnerCpuMutex<Process>) };
+                    let mut guard = mutex.lock();
+                    return Some(f(&mut guard));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = cpu;
+    with_process_ref(pid, |proc_arc| {
+        let mut guard = proc_arc.lock();
+        f(&mut guard)
+    })
 }
 
 /// Try the lock-free per-CPU syscall entry cache before taking any per-CPU
 /// frame-binding callbacks or `PROCESS_TABLE` / `PCB` locks.
 #[inline]
-pub fn try_syscall_entry_fast_cache(
+pub fn try_syscall_entry_fast_cache_on_cpu(
+    cpu: usize,
     pid: ProcessId,
     syscall_num: u64,
     args: &[u64; 6],
@@ -12586,12 +13756,12 @@ pub fn try_syscall_entry_fast_cache(
     #[cfg(target_os = "none")]
     {
         if !matches!(syscall_num, 15 | 59 | 322 | 517) {
-            return try_read_syscall_entry_cache(pid, syscall_num, args);
+            return try_read_syscall_entry_cache(cpu, pid, syscall_num, args);
         }
     }
     #[cfg(not(target_os = "none"))]
     {
-        let _ = (pid, syscall_num, args);
+        let _ = (cpu, pid, syscall_num, args);
     }
     None
 }
@@ -12611,7 +13781,8 @@ pub fn syscall_entry_prepare(
 ) -> SyscallEntryState {
     #[cfg(target_os = "none")]
     if !want_snapshot && !matches!(syscall_num, 15 | 59 | 322 | 517) {
-        if let Some(hit) = try_read_syscall_entry_cache(pid, syscall_num, args) {
+        let cpu = cpu_local::current_cpu_id();
+        if let Some(hit) = try_read_syscall_entry_cache(cpu, pid, syscall_num, args) {
             return hit;
         }
     }
@@ -12623,6 +13794,11 @@ pub fn syscall_entry_prepare(
     let Some(Some(proc_ref)) = table.get(pid) else {
         return SyscallEntryState::MissingProcess;
     };
+    #[cfg(target_os = "none")]
+    {
+        let entry_lifetime_seq = process_lifetime_seq();
+        populate_current_task_proc_cache(entry_lifetime_seq, pid, Arc::as_ptr(proc_ref) as usize);
+    }
     let mut proc = proc_ref.lock();
     // Snapshot `SYSCALL_SLOW_EVENT_SEQ` under `proc.lock()` BEFORE inspecting
     // any task state so any concurrent writer (signal, kill, exec_handoff,
@@ -12658,7 +13834,7 @@ pub fn syscall_entry_prepare(
         evaluate_seccomp_locked(&proc, syscall_num, args)
     };
     let tgid = proc.tgid;
-    let (creds, suid_sgid) = match proc.credentials.try_read() {
+    let (creds, creds_extra) = match proc.credentials.try_read() {
         Some(c) => (
             Some(CredentialIds {
                 uid: c.uid,
@@ -12666,7 +13842,14 @@ pub fn syscall_entry_prepare(
                 euid: c.euid,
                 egid: c.egid,
             }),
-            Some((c.suid, c.sgid)),
+            Some((
+                c.suid,
+                c.sgid,
+                c.cap_effective,
+                c.cap_permitted,
+                c.cap_inheritable,
+                c.supplementary_groups.is_empty(),
+            )),
         ),
         None => (None, None),
     };
@@ -12702,13 +13885,19 @@ pub fn syscall_entry_prepare(
 
     let can_cache = entry_clean
         && no_pending_signals
+        && Arc::strong_count(&proc.files) == 1
         && !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
         && !has_custom_handler
         && !proc.in_signal_handler;
 
     let cache_base = if can_cache {
-        match (creds, suid_sgid, ns_tgid_opt, ns_tid_opt) {
-            (Some(c), Some((suid, sgid)), Some(ntgid), Some(ntid)) if ntgid != 0 && ntid != 0 => {
+        match (creds, creds_extra, ns_tgid_opt, ns_tid_opt) {
+            (
+                Some(c),
+                Some((suid, sgid, cap_effective, cap_permitted, cap_inheritable, groups_empty)),
+                Some(ntgid),
+                Some(ntid),
+            ) if ntgid != 0 && ntid != 0 => {
                 let own_ppid = proc.ppid;
                 let global_pgid = proc.thread_group.pgid();
                 let global_sid = proc.thread_group.sid();
@@ -12739,6 +13928,37 @@ pub fn syscall_entry_prepare(
                     }
                     _ => u32::MAX,
                 };
+                let brk_current = if Arc::strong_count(&proc.mm) == 1 {
+                    proc.mm.try_lock().map(|m| m.brk as u64).unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut comm_bytes = [0u8; 16];
+                let name_bytes = proc.name.as_bytes();
+                let n = name_bytes.len().min(15);
+                comm_bytes[..n].copy_from_slice(&name_bytes[..n]);
+                let comm_lo = u64::from_ne_bytes(comm_bytes[0..8].try_into().unwrap());
+                let comm_hi = u64::from_ne_bytes(comm_bytes[8..16].try_into().unwrap());
+                let line2 = SyscallEntryLine2 {
+                    brk_current,
+                    cap_effective,
+                    cap_permitted,
+                    cap_inheritable,
+                    comm_lo,
+                    comm_hi,
+                    allowed_cpus: proc.allowed_cpus,
+                    proc_mutex_ptr: Arc::as_ptr(proc_ref) as usize,
+                    files_table_ptr: Arc::as_ptr(&proc.files) as usize,
+                    cap_table_ptr: Arc::as_ptr(&proc.cap_table) as usize,
+                    fs_ctx_ptr: Arc::as_ptr(&proc.fs) as usize,
+                    thread_group_ptr: Arc::as_ptr(&proc.thread_group) as usize,
+                    net_ns_id: proc.net_ns.id().0,
+                };
+                let is_root_user_ns = proc.user_ns.is_root();
+                let root_abs_fast = is_root_user_ns
+                    && groups_empty
+                    && proc.mount_ns.id() == crate::mount_namespace::ROOT_MNT_NAMESPACE.id()
+                    && proc.fs.has_default_root_and_cwd();
                 let ext = SyscallEntryFastCache {
                     suid,
                     sgid,
@@ -12751,12 +13971,14 @@ pub fn syscall_entry_prepare(
                     altstack_flags: proc.sigaltstack.flags,
                     nice: proc.nice.clamp(-20, 19) as i8,
                     all_sigactions_dfl: !proc.sigactions.was_mutated(),
-                    is_root_user_ns: proc.user_ns.is_root(),
+                    is_root_user_ns,
+                    groups_empty,
+                    root_abs_fast,
                     cgroup_id: proc.cgroup_id,
                     rlim_nofile_cur,
                     rlim_nofile_max,
                 };
-                Some((c, ntgid, ntid, own_ppid, owning_ns, ext))
+                Some((c, ntgid, ntid, own_ppid, owning_ns, ext, line2))
             }
             _ => None,
         }
@@ -12769,35 +13991,36 @@ pub fn syscall_entry_prepare(
         drop(proc);
         // Resolve `ns_ppid` while `PROCESS_TABLE.read()` is still held (after dropping
         // `proc`, so lock order remains strictly `PROCESS_TABLE -> single PCB`).
-        let cache_payload = cache_base.map(|(c, ntgid, ntid, own_ppid, owning_ns, mut ext)| {
-            if own_ppid != 0 {
-                let parent_global = match table.get(own_ppid).and_then(|s| s.as_ref()) {
-                    Some(parent_arc) => parent_arc.lock().tgid,
-                    None => own_ppid,
-                };
-                ext.ns_ppid = match &owning_ns {
-                    None if parent_global < u32::MAX as usize => parent_global as u32,
-                    Some(ns) if ns.is_root() && parent_global < u32::MAX as usize => {
-                        parent_global as u32
-                    }
-                    Some(ns) => ns
-                        .lookup_ns_pid(parent_global)
-                        .and_then(|id| (id < u32::MAX as usize).then_some(id as u32))
-                        .unwrap_or(u32::MAX),
-                    _ => u32::MAX,
-                };
-            }
-            (c, ntgid, ntid, ext)
-        });
+        let cache_payload =
+            cache_base.map(|(c, ntgid, ntid, own_ppid, owning_ns, mut ext, line2)| {
+                if own_ppid != 0 {
+                    let parent_global = match table.get(own_ppid).and_then(|s| s.as_ref()) {
+                        Some(parent_arc) => parent_arc.lock().tgid,
+                        None => own_ppid,
+                    };
+                    ext.ns_ppid = match &owning_ns {
+                        None if parent_global < u32::MAX as usize => parent_global as u32,
+                        Some(ns) if ns.is_root() && parent_global < u32::MAX as usize => {
+                            parent_global as u32
+                        }
+                        Some(ns) => ns
+                            .lookup_ns_pid(parent_global)
+                            .and_then(|id| (id < u32::MAX as usize).then_some(id as u32))
+                            .unwrap_or(u32::MAX),
+                        _ => u32::MAX,
+                    };
+                }
+                (c, ntgid, ntid, ext, line2)
+            });
         drop(table);
         let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
-            cache_payload.as_ref().map(|(_, _, _, ext)| *ext)
+            cache_payload.as_ref().map(|(_, _, _, ext, _)| *ext)
         } else {
             None
         };
         #[cfg(target_os = "none")]
-        if let Some((c, ntgid, ntid, ext)) = cache_payload {
-            populate_syscall_entry_cache(entry_event_seq, pid, tgid, ntgid, ntid, c, ext);
+        if let Some((c, ntgid, ntid, ext, line2)) = cache_payload {
+            populate_syscall_entry_cache(entry_event_seq, pid, tgid, ntgid, ntid, c, ext, line2);
         }
         return SyscallEntryState::Ready {
             proc_arc: None,
@@ -12821,7 +14044,7 @@ pub fn syscall_entry_prepare(
         (multi_member && proc.recalc_shared_signals(false)).then(|| Arc::clone(&proc.thread_group));
     let proc_arc = Arc::clone(proc_ref);
     drop(proc);
-    let cache_payload = cache_base.map(|(c, ntgid, ntid, own_ppid, owning_ns, mut ext)| {
+    let cache_payload = cache_base.map(|(c, ntgid, ntid, own_ppid, owning_ns, mut ext, line2)| {
         if own_ppid != 0 {
             let parent_global = match table.get(own_ppid).and_then(|s| s.as_ref()) {
                 Some(parent_arc) => parent_arc.lock().tgid,
@@ -12839,20 +14062,20 @@ pub fn syscall_entry_prepare(
                 _ => u32::MAX,
             };
         }
-        (c, ntgid, ntid, ext)
+        (c, ntgid, ntid, ext, line2)
     });
     drop(table);
     if let Some(group) = retarget {
         retarget_shared_signals(pid, &group);
     }
     let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
-        cache_payload.as_ref().map(|(_, _, _, ext)| *ext)
+        cache_payload.as_ref().map(|(_, _, _, ext, _)| *ext)
     } else {
         None
     };
     #[cfg(target_os = "none")]
-    if let Some((c, ntgid, ntid, ext)) = cache_payload {
-        populate_syscall_entry_cache(entry_event_seq, pid, tgid, ntgid, ntid, c, ext);
+    if let Some((c, ntgid, ntid, ext, line2)) = cache_payload {
+        populate_syscall_entry_cache(entry_event_seq, pid, tgid, ntgid, ntid, c, ext, line2);
     }
     SyscallEntryState::Ready {
         proc_arc: Some(proc_arc),
@@ -13682,7 +14905,9 @@ pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
 /// same CPU's IRQ handler. No cross-CPU visibility is needed.
 pub fn set_current_pid(pid: Option<ProcessId>) {
     let raw = pid.unwrap_or(0);
-    CURRENT_PID.with(|current| current.store(raw, Ordering::Relaxed));
+    let cpu = cpu_local::current_cpu_id();
+    let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
+    CURRENT_PID[idx].pid.store(raw, Ordering::Relaxed);
 }
 
 // ========== 进程凭证访问 (DAC支持) ==========
@@ -18520,6 +19745,15 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     })
                 })
             };
+
+            // Perf Phase 7: For a self-exiting non-leader CLONE_VM thread, switch
+            // this CPU off the shared CR3 STRICTLY BEFORE waking the joining parent
+            // via `clear_child_tid` futex. This ensures `TRACKED_CR3[this_cpu]` is
+            // already `boot_cr3` when the woken parent immediately calls `munmap`
+            // on the exited thread's stack, avoiding an unnecessary SMP TLB shootdown IPI.
+            if tgid != pid && current_pid() == Some(pid) {
+                activate_memory_space(0, Some(0));
+            }
 
             if cleared {
                 // 唤醒等待在 clear_child_tid 地址上的 futex

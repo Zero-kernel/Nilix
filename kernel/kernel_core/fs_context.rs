@@ -27,6 +27,10 @@ pub struct FsContextState {
 
 static INITIAL_DIRECTORY: spin::RwLock<Option<Arc<dyn FsDirectoryHandle>>> =
     spin::RwLock::new(None);
+/// Raw data pointer of `INITIAL_DIRECTORY` so `FsContextHandle::has_default_root_and_cwd`
+/// can verify the default root without acquiring `INITIAL_DIRECTORY.read()`.
+static INITIAL_DIRECTORY_DATA_PTR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 pub struct FsCallbacks {
     pub access: fn(&str, i32) -> Result<(), crate::SyscallError>,
@@ -62,7 +66,10 @@ pub fn callbacks() -> Result<&'static FsCallbacks, crate::SyscallError> {
 pub fn install_initial_directory(directory: Arc<dyn FsDirectoryHandle>) {
     let mut guard = INITIAL_DIRECTORY.write();
     assert!(guard.is_none(), "initial filesystem root replaced");
+    let data_ptr = Arc::as_ptr(&directory) as *const () as usize;
     *guard = Some(directory);
+    INITIAL_DIRECTORY_DATA_PTR.store(data_ptr, core::sync::atomic::Ordering::Release);
+    crate::process::bump_syscall_slow_event_seq();
 }
 
 /// Atomically rebind `INITIAL_DIRECTORY` when `pivot_root` redirects the root
@@ -74,7 +81,11 @@ pub fn rebind_initial_directory_if(
 ) -> Option<Arc<dyn FsDirectoryHandle>> {
     let mut guard = INITIAL_DIRECTORY.write();
     if guard.as_ref().is_some_and(should_rebind) {
-        guard.replace(replacement)
+        let data_ptr = Arc::as_ptr(&replacement) as *const () as usize;
+        let old = guard.replace(replacement);
+        INITIAL_DIRECTORY_DATA_PTR.store(data_ptr, core::sync::atomic::Ordering::Release);
+        crate::process::bump_syscall_slow_event_seq();
+        old
     } else {
         None
     }
@@ -132,80 +143,98 @@ impl core::fmt::Debug for FsContextState {
     }
 }
 
-struct FsShared {
-    state: FsContextState,
-    umask: u16,
-}
-
 /// GAP-5 slice 2: the root/cwd/umask bundle as an explicit handle. Shared by
 /// `Arc` under CLONE_FS, deep-copied otherwise. Lock order PCB -> handle
 /// (leaf); nothing is acquired while the handle is held and no IRQ path
 /// touches it. Displaced directory handles are returned to the caller so their
 /// final drop never runs under the handle lock.
 pub struct FsContextHandle {
-    inner: spin::Mutex<FsShared>,
+    umask: core::sync::atomic::AtomicU16,
+    inner: spin::Mutex<FsContextState>,
 }
 
 impl FsContextHandle {
     pub fn new(state: FsContextState, umask: u16) -> Self {
         Self {
-            inner: spin::Mutex::new(FsShared { state, umask }),
+            umask: core::sync::atomic::AtomicU16::new(umask),
+            inner: spin::Mutex::new(state),
         }
+    }
+
+    /// True when this process uses the namespace's initial `/` root handle and
+    /// has a bound `cwd`, allowing root-namespace absolute-path fast lookups.
+    #[inline]
+    pub fn has_default_root_and_cwd(&self) -> bool {
+        let init_ptr = INITIAL_DIRECTORY_DATA_PTR.load(core::sync::atomic::Ordering::Acquire);
+        if init_ptr == 0 {
+            return false;
+        }
+        let state = self.inner.lock();
+        state.cwd.is_some()
+            && state
+                .root
+                .as_ref()
+                .is_some_and(|r| Arc::as_ptr(r) as *const () as usize == init_ptr)
     }
 
     /// Coherent root/cwd/umask snapshot for one operation.
     pub fn snapshot(&self) -> (FsContextState, u16) {
-        let shared = self.inner.lock();
-        (shared.state.clone(), shared.umask)
+        let state = self.inner.lock().clone();
+        let umask = self.umask.load(core::sync::atomic::Ordering::Acquire);
+        (state, umask)
     }
 
     /// Coherent snapshot for `open()`: when `!need_cwd` (absolute pathname),
     /// verifies `cwd.is_some()` without cloning `cwd`'s `Arc`, returning
     /// `(state, umask, cwd_omitted)`.
     pub fn snapshot_for_open(&self, need_cwd: bool) -> (FsContextState, u16, bool) {
-        let shared = self.inner.lock();
-        if !need_cwd && shared.state.cwd.is_some() {
-            let state = FsContextState {
-                root: shared.state.root.clone(),
+        let state = self.inner.lock();
+        let umask = self.umask.load(core::sync::atomic::Ordering::Acquire);
+        if !need_cwd && state.cwd.is_some() {
+            let out = FsContextState {
+                root: state.root.clone(),
                 cwd: None,
-                generation: shared.state.generation,
+                generation: state.generation,
             };
-            (state, shared.umask, true)
+            (out, umask, true)
         } else {
-            (shared.state.clone(), shared.umask, false)
+            (state.clone(), umask, false)
         }
     }
 
     /// Compare only `generation` and `root` when `cwd` was omitted for an
     /// absolute-path snapshot.
     pub fn matches_root(&self, previous: &FsContextState) -> bool {
-        let shared = self.inner.lock();
-        let same_root = match (&shared.state.root, &previous.root) {
+        let state = self.inner.lock();
+        let same_root = match (&state.root, &previous.root) {
             (Some(l), Some(r)) => Arc::ptr_eq(l, r),
             (None, None) => true,
             _ => false,
         };
-        shared.state.generation == previous.generation && same_root && shared.state.cwd.is_some()
+        state.generation == previous.generation && same_root && state.cwd.is_some()
     }
 
     pub fn state(&self) -> FsContextState {
-        self.inner.lock().state.clone()
+        self.inner.lock().clone()
     }
 
+    #[inline]
     pub fn umask(&self) -> u16 {
-        self.inner.lock().umask
+        self.umask.load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// Install `umask`, returning the previous value.
+    #[inline]
     pub fn set_umask(&self, umask: u16) -> u16 {
-        let mut shared = self.inner.lock();
-        let prev = core::mem::replace(&mut shared.umask, umask);
-        crate::process::bump_fs_ctx_mutation_seq();
+        let prev = self.umask.swap(umask, core::sync::atomic::Ordering::AcqRel);
+        if prev != umask {
+            crate::process::bump_fs_ctx_mutation_seq();
+        }
         prev
     }
 
     pub fn matches(&self, previous: &FsContextState) -> bool {
-        self.inner.lock().state.matches(previous)
+        self.inner.lock().matches(previous)
     }
 
     /// Publish `replacement` only if the bindings still equal `expected`. The
@@ -217,20 +246,22 @@ impl FsContextHandle {
         expected: &FsContextState,
         replacement: FsContextState,
     ) -> Result<FsContextState, FsContextState> {
-        let mut shared = self.inner.lock();
-        if !shared.state.matches(expected) {
+        let mut state = self.inner.lock();
+        if !state.matches(expected) {
             return Err(replacement);
         }
-        let prev = core::mem::replace(&mut shared.state, replacement);
+        let prev = core::mem::replace(&mut *state, replacement);
         crate::process::bump_fs_ctx_mutation_seq();
+        crate::process::bump_syscall_slow_event_seq();
         Ok(prev)
     }
 
     /// Unconditional publication (boot and hosted fixtures).
     pub fn replace(&self, replacement: FsContextState) -> FsContextState {
-        let mut shared = self.inner.lock();
-        let prev = core::mem::replace(&mut shared.state, replacement);
+        let mut state = self.inner.lock();
+        let prev = core::mem::replace(&mut *state, replacement);
         crate::process::bump_fs_ctx_mutation_seq();
+        crate::process::bump_syscall_slow_event_seq();
         prev
     }
 
@@ -246,24 +277,25 @@ impl FsContextHandle {
         Option<Arc<dyn FsDirectoryHandle>>,
         Option<Arc<dyn FsDirectoryHandle>>,
     ) {
-        let mut shared = self.inner.lock();
-        let rebind_root = shared.state.root.as_ref().is_some_and(&should_rebind);
-        let rebind_cwd = shared.state.cwd.as_ref().is_some_and(&should_rebind);
+        let mut state = self.inner.lock();
+        let rebind_root = state.root.as_ref().is_some_and(&should_rebind);
+        let rebind_cwd = state.cwd.as_ref().is_some_and(&should_rebind);
         if !rebind_root && !rebind_cwd {
             return (None, None);
         }
         let old_root = if rebind_root {
-            shared.state.root.replace(Arc::clone(replacement))
+            state.root.replace(Arc::clone(replacement))
         } else {
             None
         };
         let old_cwd = if rebind_cwd {
-            shared.state.cwd.replace(Arc::clone(replacement))
+            state.cwd.replace(Arc::clone(replacement))
         } else {
             None
         };
-        shared.state.generation = shared.state.generation.wrapping_add(1);
+        state.generation = state.generation.wrapping_add(1);
         crate::process::bump_fs_ctx_mutation_seq();
+        crate::process::bump_syscall_slow_event_seq();
         (old_root, old_cwd)
     }
 
@@ -271,9 +303,10 @@ impl FsContextHandle {
     /// default `0o022` before parking this handle in the PCB recycle pool.
     pub fn clear_for_recycle(&self) {
         let displaced = {
-            let mut shared = self.inner.lock();
-            shared.umask = 0o022;
-            let prev = core::mem::replace(&mut shared.state, FsContextState::empty());
+            let mut state = self.inner.lock();
+            self.umask
+                .store(0o022, core::sync::atomic::Ordering::Release);
+            let prev = core::mem::replace(&mut *state, FsContextState::empty());
             crate::process::bump_fs_ctx_mutation_seq();
             prev
         };
@@ -286,12 +319,14 @@ impl FsContextHandle {
         if core::ptr::eq(self, source) {
             return;
         }
-        let (state, umask) = source.snapshot();
+        let (new_state, umask) = source.snapshot();
         let displaced = {
-            let mut shared = self.inner.lock();
-            shared.umask = umask;
-            let prev = core::mem::replace(&mut shared.state, state);
+            let mut state = self.inner.lock();
+            self.umask
+                .store(umask, core::sync::atomic::Ordering::Release);
+            let prev = core::mem::replace(&mut *state, new_state);
             crate::process::bump_fs_ctx_mutation_seq();
+            crate::process::bump_syscall_slow_event_seq();
             prev
         };
         drop(displaced);

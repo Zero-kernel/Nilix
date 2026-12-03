@@ -218,6 +218,19 @@ enum OwnedDirectRwInner {
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
         write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        try_read_nonblock_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [core::mem::MaybeUninit<u8>],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
+        try_write_nonblock: unsafe fn(
+            *const (),
+            bool,
+            &[u8],
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
         drop_owner: unsafe fn(*const (), bool),
     },
     Inline {
@@ -225,6 +238,11 @@ enum OwnedDirectRwInner {
         read_commit: unsafe fn(
             *const u8,
             &mut [u8],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError>,
+        read_uninit_commit: unsafe fn(
+            *const u8,
+            &mut [core::mem::MaybeUninit<u8>],
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
         write: unsafe fn(*const u8, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
@@ -262,6 +280,19 @@ impl OwnedDirectRw {
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
         write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        try_read_nonblock_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [core::mem::MaybeUninit<u8>],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
+        try_write_nonblock: unsafe fn(
+            *const (),
+            bool,
+            &[u8],
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
         drop_owner: unsafe fn(*const (), bool),
     ) -> Self {
         debug_assert!(!ptr.is_null());
@@ -271,6 +302,8 @@ impl OwnedDirectRw {
                 is_write_end,
                 read_commit,
                 write,
+                try_read_nonblock_commit,
+                try_write_nonblock,
                 drop_owner,
             },
         }
@@ -293,6 +326,14 @@ impl OwnedDirectRw {
         ) -> Result<usize, crate::syscall::SyscallError> {
             let this = &*(raw as *const T);
             this.read_with_commit(buf, copyout)
+        }
+        unsafe fn read_uninit_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &mut [core::mem::MaybeUninit<u8>],
+            copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.read_uninit_with_commit(buf, copyout)
         }
         unsafe fn write_trampoline<T: DirectRwInline>(
             raw: *const u8,
@@ -329,6 +370,7 @@ impl OwnedDirectRw {
             inner: OwnedDirectRwInner::Inline {
                 buf,
                 read_commit: read_trampoline::<T>,
+                read_uninit_commit: read_uninit_trampoline::<T>,
                 write: write_trampoline::<T>,
                 pread: pread_trampoline::<T>,
                 pwrite: pwrite_trampoline::<T>,
@@ -359,6 +401,33 @@ impl OwnedDirectRw {
     }
 
     #[inline]
+    pub fn read_uninit_with_commit(
+        &self,
+        buf: &mut [core::mem::MaybeUninit<u8>],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
+                read_commit,
+                ..
+            } => unsafe {
+                // SAFETY: zero-initialize before exposing `&mut [u8]` to pipe/raw readers.
+                core::ptr::write_bytes(buf.as_mut_ptr().cast::<u8>(), 0, buf.len());
+                let slice =
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len());
+                read_commit(*ptr, *is_write_end, slice, copyout)
+            },
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                read_uninit_commit,
+                ..
+            } => unsafe { read_uninit_commit(storage.as_ptr().cast::<u8>(), buf, copyout) },
+        }
+    }
+
+    #[inline]
     pub fn write(&self, buf: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
         match &self.inner {
             OwnedDirectRwInner::Raw {
@@ -372,6 +441,39 @@ impl OwnedDirectRw {
                 write,
                 ..
             } => unsafe { write(storage.as_ptr().cast::<u8>(), buf) },
+        }
+    }
+
+    #[inline]
+    pub fn try_read_nonblock_commit(
+        &self,
+        buf: &mut [core::mem::MaybeUninit<u8>],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Option<Result<usize, crate::syscall::SyscallError>> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
+                try_read_nonblock_commit,
+                ..
+            } => unsafe { try_read_nonblock_commit(*ptr, *is_write_end, buf, copyout) },
+            OwnedDirectRwInner::Inline { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn try_write_nonblock(
+        &self,
+        buf: &[u8],
+    ) -> Option<Result<usize, crate::syscall::SyscallError>> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
+                try_write_nonblock,
+                ..
+            } => unsafe { try_write_nonblock(*ptr, *is_write_end, buf) },
+            OwnedDirectRwInner::Inline { .. } => None,
         }
     }
 
@@ -421,6 +523,18 @@ pub trait DirectRwInline {
         buf: &mut [u8],
         copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
     ) -> Result<usize, crate::syscall::SyscallError>;
+
+    fn read_uninit_with_commit(
+        &self,
+        buf: &mut [core::mem::MaybeUninit<u8>],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        unsafe {
+            core::ptr::write_bytes(buf.as_mut_ptr().cast::<u8>(), 0, buf.len());
+            let slice = core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len());
+            self.read_with_commit(slice, copyout)
+        }
+    }
 
     fn write(&self, buf: &[u8]) -> Result<usize, crate::syscall::SyscallError>;
 

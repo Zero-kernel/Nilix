@@ -1972,9 +1972,10 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
     // Release builds trace only faults that do not resolve; see
     // `trace_unresolved_page_fault`.
 
+    let cpu = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(cpu_local::current_cpu_id);
     INTERRUPT_STATS.page_fault.fetch_add(1, Ordering::Relaxed);
     // G.1: Track page faults in per-CPU observability counters
-    increment_counter(TraceCounter::PageFaults, 1);
+    trace::increment_counter_on_cpu(cpu, TraceCounter::PageFaults, 1);
 
     // 获取导致缺页的地址
     let fault_addr = fault_addr_raw as usize;
@@ -2067,7 +2068,7 @@ extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrameValue, raw
     // non-present access reaches this arm. Contention retries through IRETQ,
     // matching the COW fault contract.
     if !error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION) {
-        if let Some(pid) = kernel_core::process::current_pid() {
+        if let Some(pid) = kernel_core::process::current_pid_on_cpu(cpu) {
             let allow_private_demand = error_code.contains(PageFaultErrorCode::USER_MODE)
                 || kernel_core::usercopy::is_in_usercopy();
             match unsafe {

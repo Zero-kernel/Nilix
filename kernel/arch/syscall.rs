@@ -1183,9 +1183,84 @@ extern "C" fn syscall_get_kernel_rsp0() -> u64 {
     gdt::get_kernel_stack().as_u64()
 }
 
+#[cold]
+#[inline(never)]
+extern "C" fn syscall_return_pending_iretq_cold(ret: i64) -> i64 {
+    if let Some((user_rip, user_rflags, frame_ptr)) =
+        kernel_core::syscall::take_current_syscall_iretq()
+    {
+        // SAFETY: still executing on this task's syscall kernel stack with the
+        // task-owned `SyscallFrame` pointer carried across any reschedule
+        // (unlike `gs:[PERCPU_FRAME_PTR_OFFSET]`, which `switch_context` clears
+        // on voluntary yield/preemption). Returning via `IRETQ` restores all 15
+        // GPRs (including independent RCX and R11) plus RIP and RFLAGS without
+        // touching `syscall_entry_stub`'s static layout.
+        unsafe {
+            syscall_return_via_iretq(ret as u64, user_rip, user_rflags, frame_ptr);
+        }
+    }
+    syscall_return_check_tf_inline(ret)
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn syscall_return_tf_iretq_cold(ret: i64, fp: u64) -> i64 {
+    unsafe {
+        let f = &*(fp as *const SyscallFrame);
+        syscall_return_via_iretq(ret as u64, f.rcx, f.r11, fp);
+    }
+}
+
+#[inline(always)]
+fn syscall_return_check_tf_inline(ret: i64) -> i64 {
+    // Also route any outgoing syscall frame with `RFLAGS.TF` set (e.g. user-set
+    // TF via `popfq; syscall` without a ptrace overlay) through `IRETQ` so x86-64
+    // steps one user instruction before `#DB` instead of trapping immediately at
+    // the return RIP on `SYSRETQ`.
+    let fp: u64;
+    unsafe {
+        asm!(
+            "mov {fp}, qword ptr gs:[{off_fp}]",
+            fp = out(reg) fp,
+            off_fp = const PERCPU_FRAME_PTR_OFFSET,
+            options(nostack, readonly, preserves_flags),
+        );
+        if fp != 0 && ((*(fp as *const SyscallFrame)).r11 & 0x100u64) != 0 {
+            return syscall_return_tf_iretq_cold(ret, fp);
+        }
+    }
+    ret
+}
+
+#[inline(never)]
+extern "C" fn syscall_dispatcher_bridge_slow(
+    syscall_num: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+) -> i64 {
+    let ret = kernel_core::syscall::syscall_dispatcher_tier1_or_full(
+        syscall_num,
+        arg0,
+        arg1,
+        arg2,
+        arg3,
+        arg4,
+        arg5,
+    );
+    if kernel_core::process::has_pending_syscall_iretq() {
+        return syscall_return_pending_iretq_cold(ret);
+    }
+    syscall_return_check_tf_inline(ret)
+}
+
 /// 系统调用分发器桥接
 ///
-/// 将 C ABI 调用转发到 Rust 的 syscall_dispatcher
+/// 将 C ABI 调用转发到 Rust 的 syscall_dispatcher；Tier-0 零调用叶子系统调用
+/// 以零压栈/零栈帧内联返回，其余系统调用通过同 ABI 尾调用 `jmp` 进入慢路径。
 ///
 /// # Safety
 ///
@@ -1200,43 +1275,13 @@ extern "C" fn syscall_dispatcher_bridge(
     arg4: u64,
     arg5: u64,
 ) -> i64 {
-    let ret =
-        kernel_core::syscall::syscall_dispatcher(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5);
-    if kernel_core::process::has_pending_syscall_iretq() {
-        if let Some((user_rip, user_rflags, frame_ptr)) =
-            kernel_core::syscall::take_current_syscall_iretq()
-        {
-            // SAFETY: still executing on this task's syscall kernel stack with the
-            // task-owned `SyscallFrame` pointer carried across any reschedule
-            // (unlike `gs:[PERCPU_FRAME_PTR_OFFSET]`, which `switch_context` clears
-            // on voluntary yield/preemption). Returning via `IRETQ` restores all 15
-            // GPRs (including independent RCX and R11) plus RIP and RFLAGS without
-            // touching `syscall_entry_stub`'s static layout.
-            unsafe {
-                syscall_return_via_iretq(ret as u64, user_rip, user_rflags, frame_ptr);
-            }
+    if let Some(ret) = kernel_core::syscall::try_dispatch_tier0_leaf(syscall_num, arg0, arg1) {
+        if kernel_core::process::has_pending_syscall_iretq() {
+            return syscall_return_pending_iretq_cold(ret);
         }
+        return syscall_return_check_tf_inline(ret);
     }
-    // Also route any outgoing syscall frame with `RFLAGS.TF` set (e.g. user-set
-    // TF via `popfq; syscall` without a ptrace overlay) through `IRETQ` so x86-64
-    // steps one user instruction before `#DB` instead of trapping immediately at
-    // the return RIP on `SYSRETQ`.
-    unsafe {
-        let fp: u64;
-        asm!(
-            "mov {fp}, qword ptr gs:[{off_fp}]",
-            fp = out(reg) fp,
-            off_fp = const PERCPU_FRAME_PTR_OFFSET,
-            options(nostack, readonly, preserves_flags),
-        );
-        if fp != 0 {
-            let f = &*(fp as *const SyscallFrame);
-            if (f.r11 & 0x100u64) != 0 {
-                syscall_return_via_iretq(ret as u64, f.rcx, f.r11, fp);
-            }
-        }
-    }
-    ret
+    syscall_dispatcher_bridge_slow(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
 }
 
 /// Slow-path syscall return via `IRETQ` when a tracer (or `rt_sigreturn`) set
@@ -1346,6 +1391,55 @@ unsafe extern "C" fn syscall_iretq_trampoline(
     );
 }
 
+/// Register-preserving fast trampoline for loading TSS RSP0 on syscall entry.
+///
+/// Kept outside `syscall_entry_stub` so `syscall_entry_stub` preserves the exact
+/// closed branch set verified by `mitigation_check.py`. On the hot path
+/// (`dr_dirty == 0 && kernel_rsp0 != 0`), returns `gs:[PERCPU_KERNEL_RSP0_OFFSET]`
+/// in `rax` without touching any other user GPR or spilling to the scratch stack.
+/// On the cold path (early boot or after `#DB`), preserves all caller-saved user
+/// GPRs and delegates to `syscall_get_kernel_rsp0` for fail-closed DR scrubbing
+/// and TSS fallback.
+#[unsafe(naked)]
+#[no_mangle]
+extern "C" fn syscall_get_kernel_rsp0_preserve() -> u64 {
+    core::arch::naked_asm!(
+        "cmp qword ptr gs:[{percpu_dr_dirty}], 0",
+        "jne 2f",
+        "mov rax, qword ptr gs:[{percpu_kernel_rsp0}]",
+        "test rax, rax",
+        "jz 2f",
+        "ret",
+        "2:",
+        // Scratch stack was 16B-aligned before `call`; `call` pushed an 8B
+        // return address, so `sub rsp, 8` + 8 pushes (64B) restores 16B
+        // alignment before calling `syscall_get_kernel_rsp0`.
+        "sub rsp, 8",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push rcx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "call {get_rsp0}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rcx",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "add rsp, 8",
+        "ret",
+        percpu_dr_dirty = const PERCPU_DR_DIRTY_OFFSET,
+        percpu_kernel_rsp0 = const PERCPU_KERNEL_RSP0_OFFSET,
+        get_rsp0 = sym syscall_get_kernel_rsp0,
+    );
+}
+
 // ============================================================================
 // 系统调用入口点
 // ============================================================================
@@ -1445,47 +1539,22 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "mov qword ptr gs:[{percpu_user_rsp}], rsp",   // 保存用户 RSP 到 per-CPU 暂存区
 
         // ========================================
-        // 阶段 2: 切换到临时栈
+        // 阶段 2: 切换到临时栈（mitigation_check 校验的 10 指令入口序言）
         // ========================================
         // R67-8 FIX: Load this CPU's pre-computed scratch stack top via GS
         "mov rsp, qword ptr gs:[{percpu_scratch_top}]", // 使用 per-CPU 临时栈
         "cld",                                      // 清除方向标志
 
         // ========================================
-        // 阶段 3: 保存用户寄存器到临时栈
+        // 阶段 3 & 4: 单次写入内核栈 SyscallFrame（零临时栈双拷贝）
         // ========================================
-        "sub rsp, {frame_size}",                    // 分配帧空间
-
-        "mov [rsp + {off_rax}], rax",               // 系统调用号
-        "mov [rsp + {off_rcx}], rcx",               // 用户 RIP
-        "mov [rsp + {off_rdx}], rdx",               // arg2
-        "mov [rsp + {off_rbx}], rbx",               // callee-saved
-
-        // R67-8 FIX: 从 per-CPU GS 区读取保存的用户 RSP
-        "mov rax, qword ptr gs:[{percpu_user_rsp}]",
-        "mov [rsp + {off_rsp}], rax",               // 用户 RSP
-
-        "mov [rsp + {off_rbp}], rbp",               // callee-saved
-        "mov [rsp + {off_rsi}], rsi",               // arg1
-        "mov [rsp + {off_rdi}], rdi",               // arg0
-        "mov [rsp + {off_r8}], r8",                 // arg4
-        "mov [rsp + {off_r9}], r9",                 // arg5
-        "mov [rsp + {off_r10}], r10",               // arg3
-        "mov [rsp + {off_r11}], r11",               // 用户 RFLAGS
-        "mov [rsp + {off_r12}], r12",               // callee-saved
-        "mov [rsp + {off_r13}], r13",               // callee-saved
-        "mov [rsp + {off_r14}], r14",               // callee-saved
-        "mov [rsp + {off_r15}], r15",               // callee-saved
-
-        // ========================================
-        // 阶段 4: 切换到内核栈
-        // ========================================
-        "mov r12, rsp",                             // r12 = 临时栈上的帧指针
+        // Save only RAX (syscall_num) into the per-CPU KPTI scratch slot while
+        // switching CR3 and loading TSS RSP0; all 16 user GPRs are written ONCE
+        // directly into the kernel-stack SyscallFrame below.
+        "mov qword ptr gs:[{percpu_kpti_tmp}], rax",
 
         // H.3 KPTI: Switch to kernel CR3 before touching per-task kernel data.
         //
-        // At this point user registers are saved to the scratch frame and GS points
-        // to this CPU's SyscallPerCpu.  We can safely clobber RAX (already saved).
         // If kpti_kernel_cr3 == kpti_user_cr3 (KPTI disabled), the compare-and-skip
         // avoids the expensive `mov cr3` entirely.
         "mov rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
@@ -1494,8 +1563,10 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "mov cr3, rax",
         "1:",
 
-        // 获取内核栈顶（TSS RSP0）- 栈已 16B 对齐无需额外调整
-        "call {get_rsp0}",                          // 返回值在 rax
+        // 获取内核栈顶（TSS RSP0）- 调用保寄存器快路径 trampoline，避免
+        // 在 `syscall_entry_stub` 内引入额外分支（保持 mitigation_check 闭集）
+        // 且热路径不向临时栈保存/恢复任何用户寄存器。
+        "call {get_rsp0_preserve}",                 // 返回值在 rax，保留 rdi/rsi/rdx/rcx/r8-r11
         "mov rsp, rax",                             // 切换到内核栈
 
         // Z-1 fix + N3.5: 在内核栈上分配 64B 对齐的 FPU/XSAVE 保存区与通用寄存器帧
@@ -1503,50 +1574,41 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         //   [TSS RSP0]        <- 内核栈顶（向下对齐到 64B 满足 XSAVE64/XRSTOR64）
         //   [FPU save area]   <- 832 字节（13 * 64），64B 对齐
         //   [syscall frame]   <- 128 字节（2 * 64），64B 对齐
-        "and rsp, -64",                             // N3.5: 保证 r13 严格 64B 对齐
+        "and rsp, -64",                             // N3.5: 保证 64B 对齐
         "sub rsp, {fpu_save_size}",                 // 832B FPU/XSAVE 保存区
         "sub rsp, {frame_size}",                    // 128B 通用寄存器帧
-        // Perf Phase 6: Unroll the 16-qword scratch->kernel frame copy into
-        // straight-line loads/stores (0 branches; avoids `rep movsq` microcode
-        // startup and eliminates 7 store-to-load argument reloads before `call`).
-        "mov rax, [r12 + {off_rcx}]",
-        "mov rbx, [r12 + {off_rbx}]",
-        "mov rcx, [r12 + {off_rsp}]",
-        "mov rdx, [r12 + {off_rbp}]",
-        "mov rsi, [r12 + {off_r11}]",
-        "mov rdi, [r12 + {off_r12}]",
-        "mov r8,  [r12 + {off_r13}]",
-        "mov r9,  [r12 + {off_r14}]",
-        "mov r10, [r12 + {off_r15}]",
-        "mov [rsp + {off_rcx}], rax",
-        "mov [rsp + {off_rbx}], rbx",
-        "mov [rsp + {off_rsp}], rcx",
-        "mov [rsp + {off_rbp}], rdx",
-        "mov [rsp + {off_r11}], rsi",
-        "mov [rsp + {off_r12}], rdi",
-        "mov [rsp + {off_r13}], r8",
-        "mov [rsp + {off_r14}], r9",
-        "mov [rsp + {off_r15}], r10",
 
-        // Load the 7 syscall arguments straight into the System V AMD64 ABI
-        // registers for `syscall_dispatcher_bridge(num, a0, a1, a2, a3, a4, a5)`
-        // while writing them into the kernel-stack `SyscallFrame`.
-        "mov rdi, [r12 + {off_rax}]",               // syscall_num (原 RAX)
-        "mov rsi, [r12 + {off_rdi}]",               // arg0 (原 RDI)
-        "mov rdx, [r12 + {off_rsi}]",               // arg1 (原 RSI)
-        "mov rcx, [r12 + {off_rdx}]",               // arg2 (原 RDX)
-        "mov r8,  [r12 + {off_r10}]",               // arg3 (原 R10，不是 RCX)
-        "mov r9,  [r12 + {off_r8}]",                // arg4 (原 R8)
-        "mov r10, [r12 + {off_r9}]",                // arg5 (原 R9)
-        "mov [rsp + {off_rax}], rdi",
-        "mov [rsp + {off_rdi}], rsi",
-        "mov [rsp + {off_rsi}], rdx",
-        "mov [rsp + {off_rdx}], rcx",
-        "mov [rsp + {off_r10}], r8",
-        "mov [rsp + {off_r8}],  r9",
-        "mov [rsp + {off_r9}],  r10",
+        // Save all 16 user registers ONCE directly into the kernel-stack SyscallFrame.
+        "mov [rsp + {off_rcx}], rcx",               // 用户 RIP
+        "mov [rsp + {off_rdx}], rdx",               // arg2
+        "mov [rsp + {off_rbx}], rbx",               // callee-saved
+        "mov [rsp + {off_rbp}], rbp",               // callee-saved
+        "mov [rsp + {off_rsi}], rsi",               // arg1
+        "mov [rsp + {off_rdi}], rdi",               // arg0
+        "mov [rsp + {off_r8}],  r8",                // arg4
+        "mov [rsp + {off_r9}],  r9",                // arg5
+        "mov [rsp + {off_r10}], r10",               // arg3
+        "mov [rsp + {off_r11}], r11",               // 用户 RFLAGS
+        "mov [rsp + {off_r12}], r12",               // callee-saved
+        "mov [rsp + {off_r13}], r13",               // callee-saved
+        "mov [rsp + {off_r14}], r14",               // callee-saved
+        "mov [rsp + {off_r15}], r15",               // callee-saved
+        "mov rax, qword ptr gs:[{percpu_user_rsp}]",
+        "mov [rsp + {off_rsp}], rax",               // 用户 RSP
+        "mov rax, qword ptr gs:[{percpu_kpti_tmp}]",
+        "mov [rsp + {off_rax}], rax",               // 系统调用号
 
+        // Shift live user registers directly into System V AMD64 ABI arguments for
+        // `syscall_dispatcher_bridge(num, a0, a1, a2, a3, a4, a5)`.
         "mov r12, rsp",                             // r12 = 内核栈帧指针（保留用于恢复）
+        "mov rcx, rdx",                             // arg2 (原 RDX) -> RCX
+        "mov rdx, rsi",                             // arg1 (原 RSI) -> RDX
+        "mov rsi, rdi",                             // arg0 (原 RDI) -> RSI
+        "mov rdi, rax",                             // syscall_num (原 RAX) -> RDI
+        "mov rax, r10",                             // tmp = arg3 (原 R10)
+        "mov r10, r9",                              // arg5 (原 R9) -> R10 (stack push)
+        "mov r9,  r8",                              // arg4 (原 R8) -> R9
+        "mov r8,  rax",                             // arg3 (原 R10) -> R8
 
         // On-demand syscall FPU materialization: the kernel is built soft-float
         // (`-mmx,-sse,+soft-float`), `switch_context`/`irq` preserve live FPU across
@@ -1761,7 +1823,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         off_r13 = const OFF_R13,
         off_r14 = const OFF_R14,
         off_r15 = const OFF_R15,
-        get_rsp0 = sym syscall_get_kernel_rsp0,
+        get_rsp0_preserve = sym syscall_get_kernel_rsp0_preserve,
         dispatcher = sym syscall_dispatcher_bridge,
         bad_return = sym syscall_bad_return,
     );

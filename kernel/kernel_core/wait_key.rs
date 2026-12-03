@@ -592,6 +592,14 @@ pub fn has_active_watchers() -> bool {
 ///
 /// Acquires zero locks and performs zero shared writes when no `poll`/`select`
 /// or `epoll` waiters are active.
+/// Lock-free check for whether any `poll`/`select` waiter or `epoll` subscriber
+/// is currently registered anywhere in the kernel.
+#[inline]
+pub fn has_active_waiters() -> bool {
+    ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0
+        || ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0
+}
+
 pub fn notify_wait_key(key: WaitKey) {
     let poll_active = ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0;
     let epoll_active = ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0;

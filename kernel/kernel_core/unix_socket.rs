@@ -433,24 +433,27 @@ const UNIX_STREAM_RING_CAP: usize = 64 * 1024;
 /// on cache-line-isolated SPSC ring indices, while `close`, `shutdown`,
 /// `SO_PASSCRED`, `SCM_RIGHTS`, and `begin_unix_recv` cleanly quiesce the ring
 /// before falling back to `inner.lock()`.
-const FAST_CONNECTED: u8 = 1 << 0;
-const FAST_RING_READY: u8 = 1 << 1;
-const FAST_SLOW_PATH: u8 = 1 << 2;
-const FAST_SHUT_RD: u8 = 1 << 3;
-const FAST_SHUT_WR: u8 = 1 << 4;
-const FAST_PEER_EOF: u8 = 1 << 5;
-const FAST_PEER_EPIPE: u8 = 1 << 6;
-const FAST_CLOSED: u8 = 1 << 7;
+const FAST_CONNECTED: u16 = 1 << 0;
+const FAST_RING_READY: u16 = 1 << 1;
+const FAST_SLOW_PATH: u16 = 1 << 2;
+const FAST_SHUT_RD: u16 = 1 << 3;
+const FAST_SHUT_WR: u16 = 1 << 4;
+const FAST_PEER_EOF: u16 = 1 << 5;
+const FAST_PEER_EPIPE: u16 = 1 << 6;
+const FAST_CLOSED: u16 = 1 << 7;
+const FAST_DGRAM_RETARGETED: u16 = 1 << 8;
 
 #[repr(align(64))]
 struct PaddedTxState {
     tail: AtomicUsize,
+    msg_tail: AtomicUsize,
     tx_busy: AtomicBool,
 }
 
 #[repr(align(64))]
 struct PaddedRxState {
     head: AtomicUsize,
+    msg_head: AtomicUsize,
     rx_busy: AtomicBool,
 }
 
@@ -490,10 +493,12 @@ impl UnixRingStorage {
             cap,
             tx: PaddedTxState {
                 tail: AtomicUsize::new(0),
+                msg_tail: AtomicUsize::new(0),
                 tx_busy: AtomicBool::new(false),
             },
             rx: PaddedRxState {
                 head: AtomicUsize::new(0),
+                msg_head: AtomicUsize::new(0),
                 rx_busy: AtomicBool::new(false),
             },
             backing: core::cell::UnsafeCell::new(Some(buf)),
@@ -504,6 +509,13 @@ impl UnixRingStorage {
     fn len(&self) -> usize {
         let tail = self.tx.tail.load(Ordering::Acquire);
         let head = self.rx.head.load(Ordering::Acquire);
+        tail.wrapping_sub(head)
+    }
+
+    #[inline]
+    fn msg_len(&self) -> usize {
+        let tail = self.tx.msg_tail.load(Ordering::Acquire);
+        let head = self.rx.msg_head.load(Ordering::Acquire);
         tail.wrapping_sub(head)
     }
 
@@ -525,12 +537,17 @@ impl UnixRingStorage {
         self.base_ptr.add(start)
     }
 
-    /// Drain all currently buffered bytes into a freshly admitted `AdmittedVec`.
+    /// Copy all currently buffered bytes into a freshly admitted `AdmittedVec`
+    /// WITHOUT advancing `rx.head` / `rx.msg_head`. Caller must invoke
+    /// [`commit_drain_head`] only after all fallible destination allocations
+    /// succeed so an `ENOMEM` never loses queued data.
     ///
     /// # Safety
     /// Caller must hold exclusive quiesced access (`FAST_SLOW_PATH` or
     /// `FAST_CLOSED` set and `!tx_busy && !rx_busy`, under `inner.lock()`).
-    unsafe fn drain_to_admitted_vec(&self) -> Result<AdmittedVec<u8>, SyscallError> {
+    unsafe fn copy_to_admitted_vec_no_advance(
+        &self,
+    ) -> Result<(AdmittedVec<u8>, usize), SyscallError> {
         let head = self.rx.head.load(Ordering::Acquire);
         let tail = self.tx.tail.load(Ordering::Acquire);
         let n = tail.wrapping_sub(head);
@@ -546,9 +563,20 @@ impl UnixRingStorage {
             if second > 0 {
                 dst[first..n].copy_from_slice(self.read_slice(0, second));
             }
-            self.rx.head.store(tail, Ordering::Release);
         }
-        Ok(out)
+        Ok((out, tail))
+    }
+
+    /// Commit a prior [`copy_to_admitted_vec_no_advance`] drain by advancing
+    /// both `rx.msg_head` and `rx.head` to match the quiesced producer counters.
+    ///
+    /// # Safety
+    /// Same exclusive quiesced preconditions as [`copy_to_admitted_vec_no_advance`].
+    unsafe fn commit_drain_head(&self, tail: usize) {
+        self.rx
+            .msg_head
+            .store(self.tx.msg_tail.load(Ordering::Acquire), Ordering::Release);
+        self.rx.head.store(tail, Ordering::Release);
     }
 
     /// Release the 64 KiB `HeapClass::SocketPayload` backing on socket close.
@@ -557,9 +585,7 @@ impl UnixRingStorage {
     /// Caller must have published `FAST_CLOSED` (`SeqCst`) and waited for both
     /// `tx.tx_busy` and `rx.rx_busy` to become `false` (`SeqCst`).
     unsafe fn take_backing(&self) -> Option<AdmittedVec<u8>> {
-        self.rx
-            .head
-            .store(self.tx.tail.load(Ordering::Acquire), Ordering::Release);
+        self.commit_drain_head(self.tx.tail.load(Ordering::Acquire));
         (*self.backing.get()).take()
     }
 }
@@ -650,7 +676,7 @@ pub struct UnixSocketState {
     lsm_local_hash: AtomicU64,
     lsm_remote_hash: AtomicU64,
     /// Lock-free SPSC fast-path state bitmask (`FAST_*`).
-    fast_flags: core::sync::atomic::AtomicU8,
+    fast_flags: core::sync::atomic::AtomicU16,
     /// Immutable-once-set connected peer weak handle for `SOCK_STREAM` fast path.
     fast_peer: spin::Once<alloc::sync::Weak<UnixSocketState>>,
     /// Lazily initialized cache-line-isolated SPSC ring buffer for plain
@@ -692,7 +718,7 @@ impl UnixSocketState {
             pending_error: AtomicI32::new(0),
             lsm_local_hash: AtomicU64::new(UnixBoundAddr::Unbound.lsm_hash()),
             lsm_remote_hash: AtomicU64::new(UnixBoundAddr::Unbound.lsm_hash()),
-            fast_flags: core::sync::atomic::AtomicU8::new(0),
+            fast_flags: core::sync::atomic::AtomicU16::new(0),
             fast_peer: spin::Once::new(),
             ring: spin::Once::new(),
             rx_wait: net::WaitQueue::new(HeapClass::SocketObject),
@@ -710,17 +736,22 @@ impl UnixSocketState {
     }
 
     #[inline]
+    fn ring_msg_len(&self) -> usize {
+        self.ring.get().map_or(0, |r| r.msg_len())
+    }
+
+    #[inline]
     fn total_queued_bytes(&self, inner: &UnixInner) -> usize {
         inner.queued_bytes.saturating_add(self.stream_ring_len())
     }
 
     #[inline]
-    fn set_fast_bits(&self, bits: u8) {
+    fn set_fast_bits(&self, bits: u16) {
         self.fast_flags.fetch_or(bits, Ordering::SeqCst);
     }
 
     #[inline]
-    fn clear_fast_bits(&self, bits: u8) {
+    fn clear_fast_bits(&self, bits: u16) {
         self.fast_flags.fetch_and(!bits, Ordering::SeqCst);
     }
 
@@ -760,6 +791,88 @@ impl UnixSocketState {
         if n == 0 {
             return Ok(());
         }
+        if self.ty == UnixSockType::Dgram {
+            // Unpack framed `[len: u32 LE][payload: len bytes]` datagrams from the
+            // SPSC ring back into individual `UnixMessage` entries so slow-path
+            // `recvmsg`/`MSG_PEEK`/`SO_PASSCRED` preserve exact message boundaries.
+            // Copy without advancing `rx.head` until all allocations and pushes
+            // succeed so an `ENOMEM` never loses queued datagrams.
+            let (raw, tail) = unsafe { ring.copy_to_admitted_vec_no_advance()? };
+            let slice = raw.as_slice();
+            let mut pos = 0usize;
+            let mut count = 0usize;
+            while pos + 4 <= slice.len() {
+                let mlen = u32::from_le_bytes([
+                    slice[pos],
+                    slice[pos + 1],
+                    slice[pos + 2],
+                    slice[pos + 3],
+                ]) as usize;
+                pos += 4;
+                if pos + mlen > slice.len() {
+                    break;
+                }
+                pos += mlen;
+                count += 1;
+            }
+            if count == 0 {
+                unsafe { ring.commit_drain_head(tail) };
+                return Ok(());
+            }
+            let reserve_need = inner.staged_slots.saturating_add(count);
+            inner
+                .rx_queue
+                .try_reserve(reserve_need)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut msgs: AdmittedVec<UnixMessage> = AdmittedVec::new(HeapClass::SocketPayload);
+            msgs.try_reserve(count).map_err(|_| SyscallError::ENOMEM)?;
+            let mut cursor = 0usize;
+            let mut total_payload = 0usize;
+            while cursor + 4 <= slice.len() {
+                let mlen = u32::from_le_bytes([
+                    slice[cursor],
+                    slice[cursor + 1],
+                    slice[cursor + 2],
+                    slice[cursor + 3],
+                ]) as usize;
+                cursor += 4;
+                if cursor + mlen > slice.len() {
+                    break;
+                }
+                let payload = AdmittedVec::try_copy_from_slice(
+                    HeapClass::SocketPayload,
+                    &slice[cursor..cursor + mlen],
+                )
+                .map_err(|_| SyscallError::ENOMEM)?;
+                cursor += mlen;
+                total_payload = total_payload.saturating_add(mlen);
+                let _ = msgs.try_push(UnixMessage {
+                    data: payload,
+                    offset: 0,
+                    sender_addr: inner.peer_addr,
+                    sender_cred: inner.peer_cred.unwrap_or_default(),
+                    rights: AdmittedVec::new(HeapClass::SocketPayload),
+                });
+            }
+            if push_front {
+                while let Some(msg) = msgs.pop() {
+                    inner
+                        .rx_queue
+                        .try_push_front(msg)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            } else {
+                for msg in msgs.into_iter() {
+                    inner
+                        .rx_queue
+                        .try_push_back(msg)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
+            inner.queued_bytes = inner.queued_bytes.saturating_add(total_payload);
+            unsafe { ring.commit_drain_head(tail) };
+            return Ok(());
+        }
         let reserve_need = inner.staged_slots.saturating_add(1);
         inner
             .rx_queue
@@ -767,7 +880,7 @@ impl UnixSocketState {
             .map_err(|_| SyscallError::ENOMEM)?;
         // SAFETY: Caller set `FAST_SLOW_PATH` (`SeqCst`), waited until
         // `!tx_busy && !rx_busy`, and holds `self.inner.lock()`.
-        let data = unsafe { ring.drain_to_admitted_vec()? };
+        let (data, tail) = unsafe { ring.copy_to_admitted_vec_no_advance()? };
         let msg = UnixMessage {
             data,
             offset: 0,
@@ -782,6 +895,7 @@ impl UnixSocketState {
         };
         pushed.map_err(|_| SyscallError::ENOMEM)?;
         inner.queued_bytes = inner.queued_bytes.saturating_add(n);
+        unsafe { ring.commit_drain_head(tail) };
         Ok(())
     }
 
@@ -1000,7 +1114,11 @@ impl UnixSocketState {
                     if let Some(peer) = get_unix_socket(pid) {
                         let p = peer.inner.lock();
                         p.state != UnixConnState::Closed
-                            && p.rx_queue.len().saturating_add(p.staged_slots) < UNIX_MAX_QUEUE_MSGS
+                            && p.rx_queue
+                                .len()
+                                .saturating_add(p.staged_slots)
+                                .saturating_add(peer.ring_msg_len())
+                                < UNIX_MAX_QUEUE_MSGS
                             && peer.total_queued_bytes(&p) < peer.rcvbuf() as usize
                     } else {
                         true
@@ -1157,7 +1275,7 @@ pub fn create_unix_socketpair(
         inner0.peer_weak = Some(Arc::downgrade(&sock1));
         inner0.peer_cred = Some(cred);
     }
-    if ty == UnixSockType::Stream {
+    if matches!(ty, UnixSockType::Stream | UnixSockType::Dgram) {
         sock0.fast_peer.call_once(|| Arc::downgrade(&sock1));
         sock0.set_fast_bits(FAST_CONNECTED);
     }
@@ -1168,7 +1286,7 @@ pub fn create_unix_socketpair(
         inner1.peer_weak = Some(Arc::downgrade(&sock0));
         inner1.peer_cred = Some(cred);
     }
-    if ty == UnixSockType::Stream {
+    if matches!(ty, UnixSockType::Stream | UnixSockType::Dgram) {
         sock1.fast_peer.call_once(|| Arc::downgrade(&sock0));
         sock1.set_fast_bits(FAST_CONNECTED);
     }
@@ -1230,6 +1348,11 @@ pub fn bind_unix_pathname(
         inner.bound = UnixBoundAddr::Pathname { key, path };
         sock.lsm_local_hash
             .store(inner.bound.lsm_hash(), Ordering::Release);
+        if sock.ty == UnixSockType::Dgram {
+            // Bound datagram endpoints must record their sender address on each
+            // datagram so `recvfrom` sees the bound address instead of `Unbound`.
+            sock.set_fast_bits(FAST_DGRAM_RETARGETED);
+        }
     }
     Ok(())
 }
@@ -1259,6 +1382,11 @@ pub fn bind_unix_abstract(
         inner.bound = UnixBoundAddr::Abstract(name);
         sock.lsm_local_hash
             .store(inner.bound.lsm_hash(), Ordering::Release);
+        if sock.ty == UnixSockType::Dgram {
+            // Bound datagram endpoints must record their sender address on each
+            // datagram so `recvfrom` sees the bound address instead of `Unbound`.
+            sock.set_fast_bits(FAST_DGRAM_RETARGETED);
+        }
     }
     Ok(())
 }
@@ -1324,6 +1452,8 @@ pub fn disconnect_unix_dgram(sock: &Arc<UnixSocketState>) -> Result<(), SyscallE
     inner.peer_closed = false;
     inner.peer_shut_wr = false;
     inner.peer_shut_rd = false;
+    sock.set_fast_bits(FAST_DGRAM_RETARGETED);
+    sock.clear_fast_bits(FAST_CONNECTED);
     Ok(())
 }
 
@@ -1369,6 +1499,7 @@ pub fn connect_unix(
         c.peer_closed = false;
         c.peer_shut_wr = false;
         c.peer_shut_rd = false;
+        client.set_fast_bits(FAST_DGRAM_RETARGETED);
         return Ok(());
     }
 
@@ -1547,7 +1678,7 @@ pub fn shutdown_unix(sock: &Arc<UnixSocketState>, how: i32) -> Result<(), Syscal
             return Err(SyscallError::EBADF);
         }
         inner.shut_flags |= bits;
-        let mut fast = 0u8;
+        let mut fast = 0u16;
         if (bits & SHUT_RD_BIT) != 0 {
             fast |= FAST_SHUT_RD;
         }
@@ -1916,7 +2047,11 @@ pub fn send_unix_message(
                     } else {
                         let rcvbuf = target.rcvbuf() as usize;
                         let total_queued = target.total_queued_bytes(&t);
-                        let effective_msgs = t.rx_queue.len().saturating_add(t.staged_slots);
+                        let effective_msgs = t
+                            .rx_queue
+                            .len()
+                            .saturating_add(t.staged_slots)
+                            .saturating_add(target.ring_msg_len());
                         let has_room = effective_msgs < UNIX_MAX_QUEUE_MSGS
                             && (total_queued == 0
                                 || total_queued.saturating_add(payload_len) <= rcvbuf);
@@ -1934,6 +2069,18 @@ pub fn send_unix_message(
                             } else if target.flush_stream_ring_locked(&mut t, false).is_err() {
                                 target.sync_slow_flag(&t);
                                 TryPushOutcome::Err(SyscallError::ENOMEM)
+                            } else if {
+                                // Re-check byte and message limits AFTER quiescing and
+                                // flushing the ring so a concurrent fast-path writer
+                                // cannot push us past `UNIX_MAX_QUEUE_MSGS` or `rcvbuf`.
+                                let post_msgs = t.rx_queue.len().saturating_add(t.staged_slots);
+                                let post_bytes = t.queued_bytes;
+                                !(post_msgs < UNIX_MAX_QUEUE_MSGS
+                                    && (post_bytes == 0
+                                        || post_bytes.saturating_add(payload_len) <= rcvbuf))
+                            } {
+                                target.sync_slow_flag(&t);
+                                TryPushOutcome::Err(SyscallError::EAGAIN)
                             } else if t.rx_queue.try_reserve(reserve_need).is_err() {
                                 target.sync_slow_flag(&t);
                                 // Preserve exact rollback/remainder capacity for any
@@ -2452,6 +2599,326 @@ where
             net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
         }
     }
+}
+
+/// Fast lock-free SPSC, zero-alloc, zero-intermediate-copy connected `SOCK_DGRAM`
+/// write (`socketpair(AF_UNIX, SOCK_DGRAM)` without `SCM_RIGHTS` or `SO_PASSCRED`).
+///
+/// Frames each datagram as `[len: u32 LE][payload: len bytes]` inside the peer's
+/// `UnixRingStorage`, preserving exact message boundaries while eliminating the
+/// per-datagram `AdmittedVec` heap alloc/free, `UNIX_TABLE.read()`, and `inner`
+/// mutex acquisitions on steady-state datagram RTTs.
+#[inline(never)]
+pub fn send_unix_dgram_direct<F>(
+    sender: &Arc<UnixSocketState>,
+    len: usize,
+    timeout_ns: Option<u64>,
+    mut copy_in_fn: F,
+) -> Result<Option<usize>, SyscallError>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+{
+    if sender.ty != UnixSockType::Dgram {
+        return Ok(None);
+    }
+    if len > UNIX_MAX_MSG_BYTES {
+        return Err(SyscallError::EMSGSIZE);
+    }
+    let rec_len = match len.checked_add(4) {
+        Some(n) if n <= UNIX_STREAM_RING_CAP => n,
+        _ => return Ok(None),
+    };
+
+    let sflags = sender.fast_flags.load(Ordering::Acquire);
+    if (sflags & FAST_CLOSED) != 0 {
+        return Err(SyscallError::EBADF);
+    }
+    if (sflags & FAST_SHUT_WR) != 0 {
+        return Err(SyscallError::EPIPE);
+    }
+    if (sflags & FAST_DGRAM_RETARGETED) != 0 || (sflags & FAST_CONNECTED) == 0 {
+        return Ok(None);
+    }
+    if (sflags & FAST_PEER_EPIPE) != 0 {
+        return Err(SyscallError::EPIPE);
+    }
+
+    let Some(target) = sender.fast_peer.get().and_then(|w| w.upgrade()) else {
+        return Err(SyscallError::EPIPE);
+    };
+    if target.ty != UnixSockType::Dgram {
+        return Ok(None);
+    }
+
+    struct TxBusyGuard<'a> {
+        ring: &'a UnixRingStorage,
+    }
+    impl Drop for TxBusyGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.ring.tx.tx_busy.store(false, Ordering::Release);
+        }
+    }
+
+    let ring = {
+        let tflags = target.fast_flags.load(Ordering::Acquire);
+        if (tflags & (FAST_CLOSED | FAST_SHUT_RD)) != 0 {
+            return Err(SyscallError::EPIPE);
+        }
+        if (tflags & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) != 0 || target.passcred() {
+            return Ok(None);
+        }
+        if (tflags & FAST_RING_READY) != 0 {
+            target.ring.get().expect("FAST_RING_READY implies ring")
+        } else {
+            target.ensure_ring_initialized()?
+        }
+    };
+
+    if ring
+        .tx
+        .tx_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let tx_guard = TxBusyGuard { ring };
+
+    // Dekker re-check AFTER publishing `tx_busy = true` (`SeqCst`).
+    let sflags2 = sender.fast_flags.load(Ordering::SeqCst);
+    if (sflags2 & FAST_DGRAM_RETARGETED) != 0 || (sflags2 & FAST_CONNECTED) == 0 {
+        drop(tx_guard);
+        return Ok(None);
+    }
+    let tflags2 = target.fast_flags.load(Ordering::SeqCst);
+    if (tflags2 & (FAST_CLOSED | FAST_SHUT_RD)) != 0 {
+        drop(tx_guard);
+        return Err(SyscallError::EPIPE);
+    }
+    if (tflags2 & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) != 0 {
+        drop(tx_guard);
+        return Ok(None);
+    }
+
+    let tail = ring.tx.tail.load(Ordering::Relaxed);
+    let head = ring.rx.head.load(Ordering::Acquire);
+    let msg_tail = ring.tx.msg_tail.load(Ordering::Relaxed);
+    let msg_head = ring.rx.msg_head.load(Ordering::Acquire);
+    let used = tail.wrapping_sub(head);
+    let rcvbuf = target.rcvbuf.load(Ordering::Relaxed) as usize;
+    let eff_cap = ring.cap.min(rcvbuf);
+    let avail = eff_cap.saturating_sub(used);
+
+    if avail < rec_len || msg_tail.wrapping_sub(msg_head) >= UNIX_MAX_QUEUE_MSGS {
+        drop(tx_guard);
+        // If the ring is empty and only the 4-byte ring header / ring capacity
+        // rejected a payload that the queue path would admit (e.g. `len >= rcvbuf`),
+        // fall back to the queue path instead of returning spurious `EAGAIN`.
+        if used == 0 && avail < rec_len {
+            return Ok(None);
+        }
+        if timeout_ns == Some(0) {
+            return Err(SyscallError::EAGAIN);
+        }
+        return Ok(None);
+    }
+
+    let hdr = (len as u32).to_le_bytes();
+    let mask = ring.cap - 1;
+    let copy_res = (|| {
+        // Write 4-byte LE length prefix (handles wraparound cleanly).
+        let hdr_off = tail & mask;
+        if hdr_off + 4 <= ring.cap {
+            // SAFETY: `tx_busy == true`, Dekker verified live ring, span disjoint from reader.
+            let dst = unsafe { core::slice::from_raw_parts_mut(ring.write_ptr(hdr_off, 4), 4) };
+            dst.copy_from_slice(&hdr);
+        } else {
+            for (i, &b) in hdr.iter().enumerate() {
+                let p = (tail.wrapping_add(i)) & mask;
+                unsafe { *ring.write_ptr(p, 1) = b };
+            }
+        }
+        if len > 0 {
+            let pay_off = tail.wrapping_add(4) & mask;
+            let first = len.min(ring.cap - pay_off);
+            let second = len - first;
+            let dst1 =
+                unsafe { core::slice::from_raw_parts_mut(ring.write_ptr(pay_off, first), first) };
+            copy_in_fn(0, dst1)?;
+            if second > 0 {
+                let dst2 =
+                    unsafe { core::slice::from_raw_parts_mut(ring.write_ptr(0, second), second) };
+                copy_in_fn(first, dst2)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        drop(tx_guard);
+        return Err(err);
+    }
+
+    ring.tx
+        .msg_tail
+        .store(msg_tail.wrapping_add(1), Ordering::Release);
+    ring.tx
+        .tail
+        .store(tail.wrapping_add(rec_len), Ordering::SeqCst);
+    drop(tx_guard);
+    if target.rx_wait.has_waiters() {
+        target.rx_wait.wake_one();
+    }
+    if crate::wait_key::has_active_watchers() {
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(target.id));
+    }
+    Ok(Some(len))
+}
+
+/// Fast lock-free SPSC, zero-alloc, zero-intermediate-copy connected `SOCK_DGRAM`
+/// receive (no `MSG_PEEK`, no `src_addr`, no `SO_PASSCRED`).
+///
+/// Reads one framed `[msg_len: u32 LE][payload: msg_len bytes]` datagram from
+/// `sock.ring`, copies `min(msg_len, max_len)` directly to userspace, and
+/// advances `head` past the full datagram (truncating excess bytes per POSIX).
+#[inline(never)]
+pub fn recv_unix_dgram_fast<F>(
+    sock: &Arc<UnixSocketState>,
+    max_len: usize,
+    timeout_ns: Option<u64>,
+    mut commit_fn: F,
+) -> Result<Option<usize>, SyscallError>
+where
+    F: FnMut(usize, &[u8]) -> Result<(), SyscallError>,
+{
+    if sock.ty != UnixSockType::Dgram || sock.passcred() {
+        return Ok(None);
+    }
+
+    struct RxBusyGuard<'a> {
+        ring: &'a UnixRingStorage,
+    }
+    impl Drop for RxBusyGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.ring.rx.rx_busy.store(false, Ordering::Release);
+        }
+    }
+
+    let flags = sock.fast_flags.load(Ordering::Acquire);
+    if (flags & FAST_CLOSED) != 0 {
+        return Err(SyscallError::EBADF);
+    }
+    if (flags & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) != 0 || (flags & FAST_CONNECTED) == 0 {
+        return Ok(None);
+    }
+    let Some(ring) = sock.ring.get() else {
+        if (flags & (FAST_SHUT_RD | FAST_PEER_EOF)) != 0 {
+            return Ok(Some(0));
+        }
+        if timeout_ns == Some(0) {
+            return Err(SyscallError::EAGAIN);
+        }
+        return Ok(None);
+    };
+
+    if ring
+        .rx
+        .rx_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let rx_guard = RxBusyGuard { ring };
+
+    // Dekker re-check AFTER publishing `rx_busy = true` (`SeqCst`).
+    let flags2 = sock.fast_flags.load(Ordering::SeqCst);
+    if (flags2 & FAST_CLOSED) != 0 {
+        drop(rx_guard);
+        return Err(SyscallError::EBADF);
+    }
+    if (flags2 & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) != 0 {
+        drop(rx_guard);
+        return Ok(None);
+    }
+
+    let head = ring.rx.head.load(Ordering::Relaxed);
+    let tail = ring.tx.tail.load(Ordering::Acquire);
+    let avail = tail.wrapping_sub(head);
+    if avail < 4 {
+        drop(rx_guard);
+        if avail == 0 {
+            let eof_flags = sock.fast_flags.load(Ordering::SeqCst);
+            if (eof_flags & (FAST_SHUT_RD | FAST_PEER_EOF)) != 0 {
+                return Ok(Some(0));
+            }
+            if timeout_ns == Some(0) {
+                return Err(SyscallError::EAGAIN);
+            }
+        }
+        return Ok(None);
+    }
+
+    let mask = ring.cap - 1;
+    let hdr_off = head & mask;
+    let mut hdr = [0u8; 4];
+    if hdr_off + 4 <= ring.cap {
+        hdr.copy_from_slice(unsafe { ring.read_slice(hdr_off, 4) });
+    } else {
+        for (i, slot) in hdr.iter_mut().enumerate() {
+            let p = (head.wrapping_add(i)) & mask;
+            *slot = unsafe { ring.read_slice(p, 1)[0] };
+        }
+    }
+    let msg_len = u32::from_le_bytes(hdr) as usize;
+    let rec_len = match msg_len.checked_add(4) {
+        Some(n) if n <= avail => n,
+        _ => {
+            drop(rx_guard);
+            return Ok(None);
+        }
+    };
+    let take = max_len.min(msg_len);
+    if take > 0 {
+        let pay_off = head.wrapping_add(4) & mask;
+        let first = take.min(ring.cap - pay_off);
+        let second = take - first;
+        let copy_res = (|| {
+            let s1 = unsafe { ring.read_slice(pay_off, first) };
+            commit_fn(0, s1)?;
+            if second > 0 {
+                let s2 = unsafe { ring.read_slice(0, second) };
+                commit_fn(first, s2)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = copy_res {
+            drop(rx_guard);
+            if sock.rx_wait.has_waiters() {
+                sock.rx_wait.wake_one();
+            }
+            return Err(err);
+        }
+    }
+
+    let msg_head = ring.rx.msg_head.load(Ordering::Relaxed);
+    ring.rx
+        .msg_head
+        .store(msg_head.wrapping_add(1), Ordering::Release);
+    ring.rx
+        .head
+        .store(head.wrapping_add(rec_len), Ordering::SeqCst);
+    drop(rx_guard);
+    if sock.tx_wait.has_waiters() {
+        sock.tx_wait.wake_all();
+    }
+    if crate::wait_key::has_active_watchers() {
+        if let Some(peer) = sock.fast_peer.get().and_then(|w| w.upgrade()) {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
+        }
+    }
+    Ok(Some(take))
 }
 
 /// Stage a receive from `sock` without holding any lock across usercopy or FD

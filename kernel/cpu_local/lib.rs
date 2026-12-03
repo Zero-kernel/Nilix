@@ -1382,10 +1382,14 @@ fn lapic_cpu_lookup() -> CurrentCpuLookup {
     CurrentCpuLookup::Unregistered(apic_id)
 }
 
-/// Production CPU identification through the registered LAPIC-to-logical map.
+/// Cold fallback for `current_cpu_id()` before `GsBase` identity is active or
+/// when `gs:[GS_CPU_ID_OFFSET]` fails closed. Outlined so hot callers only
+/// inline the 4-instruction `GsBase` fast path without spilling registers for
+/// `rdpid`/`rdtscp`/`rdmsr`/panic formatting.
 #[cfg(not(feature = "host_harness"))]
-#[inline]
-fn current_cpu_id_impl() -> usize {
+#[cold]
+#[inline(never)]
+fn current_cpu_id_slow() -> usize {
     match current_cpu_lookup() {
         CurrentCpuLookup::Registered(cpu_id) => cpu_id,
         CurrentCpuLookup::Unregistered(apic_id) => {
@@ -1402,6 +1406,58 @@ fn current_cpu_id_impl() -> usize {
             0
         }
     }
+}
+
+/// Pure inline `GsBase` CPU-ID lookup with ZERO cold function calls.
+///
+/// Used by Tier-0 syscall dispatch so LLVM can emit a zero-spill, zero-frame
+/// leaf fast path and tail-call into Tier-1/full dispatch on any miss.
+#[inline(always)]
+pub fn try_current_cpu_id_gs_fast() -> Option<usize> {
+    #[cfg(not(feature = "host_harness"))]
+    {
+        if identity_method() == IdentityMethod::GsBase {
+            return identity_value_cpu(read_gs_encoded_cpu_id());
+        }
+        None
+    }
+    #[cfg(feature = "host_harness")]
+    {
+        Some(0)
+    }
+}
+
+/// Pure inline `GsBase` `&'static PerCpuData` lookup with ZERO cold function calls.
+#[inline(always)]
+pub fn try_current_cpu_gs_fast() -> Option<&'static PerCpuData> {
+    #[cfg(not(feature = "host_harness"))]
+    {
+        if identity_method() == IdentityMethod::GsBase {
+            let ptr = read_gs_per_cpu_data_ptr();
+            if !ptr.is_null() {
+                // SAFETY: `publish_gs_identity` verified `gs:[GS_PER_CPU_DATA_PTR_OFFSET]`
+                // equals `PER_CPU_DATA.get_cpu(cpu_id)` (immortal heap-allocated slot).
+                return Some(unsafe { &*ptr });
+            }
+        }
+        None
+    }
+    #[cfg(feature = "host_harness")]
+    {
+        PER_CPU_DATA.get_cpu(0)
+    }
+}
+
+/// Production CPU identification through the registered LAPIC-to-logical map.
+#[cfg(not(feature = "host_harness"))]
+#[inline]
+fn current_cpu_id_impl() -> usize {
+    if identity_method() == IdentityMethod::GsBase {
+        if let Some(cpu_id) = identity_value_cpu(read_gs_encoded_cpu_id()) {
+            return cpu_id;
+        }
+    }
+    current_cpu_id_slow()
 }
 
 /// Register the LAPIC ID to CPU index mapping.
@@ -1549,6 +1605,14 @@ pub fn clear_cpu_sched_pending_flag(cpu_id: usize, bit: u8) {
 ///     // Safe to reschedule
 /// }
 /// ```
+#[cold]
+#[inline(never)]
+fn current_cpu_slow() -> &'static PerCpuData {
+    PER_CPU_DATA
+        .get_cpu(current_cpu_id())
+        .expect("current CPU slot out of range")
+}
+
 #[inline]
 pub fn current_cpu() -> &'static PerCpuData {
     #[cfg(not(feature = "host_harness"))]
@@ -1560,9 +1624,7 @@ pub fn current_cpu() -> &'static PerCpuData {
             return unsafe { &*ptr };
         }
     }
-    PER_CPU_DATA
-        .get_cpu(current_cpu_id())
-        .expect("current CPU slot out of range")
+    current_cpu_slow()
 }
 
 /// Allocation-free guard for the IRQ-return deferred callback drain.

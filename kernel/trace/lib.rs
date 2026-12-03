@@ -90,7 +90,8 @@ pub mod watchdog;
 
 // Re-export public API
 pub use counters::{
-    counter_name, increment_counter, reset_counter, snapshot_counters, CpuCounterSnapshot,
+    counter_name, increment_counter, increment_counter_on_cpu,
+    increment_syscall_entry_and_exit_on_cpu, reset_counter, snapshot_counters, CpuCounterSnapshot,
     TraceCounter, TraceCounterSnapshot, TRACE_COUNTER_COUNT,
 };
 pub use profiler::{

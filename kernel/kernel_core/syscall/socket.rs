@@ -2303,17 +2303,69 @@ pub(super) enum FastRwLookup {
 /// Returns `Ok(Some(..))` for pipes, regular files, and event/timer/signal FDs;
 /// returns `Ok(None)` for console, sockets, pidfd, or fallback FDs.
 #[inline]
-pub(super) fn try_classify_fast_rw_fd(
+/// Single-lock FD classifier for `sys_read`/`sys_write` that keeps the fast
+/// path (`Direct`, `EventFd`, `TimerFd`, `SignalFd`) on a compact 40-byte
+/// `FastRwLookup` return value without ever taking the PCB/FD lock twice on
+/// sockets, consoles, or other descriptors.
+///
+/// - When `Ok(Some(fast))` is returned, `slow_out` is left uninitialized.
+/// - When `Ok(None)` is returned, `slow_out` has been initialized with the
+///   resolved `RwFdLookup` under the same single `Process` lock.
+pub(super) fn classify_rw_fd_fast_or_slow(
     fd: i32,
+    count: usize,
+    fast_max_count: usize,
     entry_proc: Option<&ProcessArc>,
+    need_unix_cred: bool,
+    slow_out: &mut core::mem::MaybeUninit<RwFdLookup>,
 ) -> Result<Option<FastRwLookup>, SyscallError> {
-    let probe = |process: &ProcessArc| -> Result<Option<FastRwLookup>, SyscallError> {
-        let proc = process.lock();
-        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-        if let Some(direct) = fd_obj.direct_rw_arm() {
-            return Ok(Some(FastRwLookup::Direct(direct)));
-        }
+    enum RawRwKind {
+        Inet {
+            cap_id: cap::CapId,
+            socket_id: u64,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+        },
+        Unix {
+            cap_id: cap::CapId,
+            unix_id: u64,
+            cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+            cred: crate::unix_socket::UnixPeerCred,
+            ns_euid: u32,
+            ns_egid: u32,
+            non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+        },
+    }
+
+    enum Step {
+        Fast(FastRwLookup),
+        SlowImmediate,
+        SlowSocket(RawRwKind),
+    }
+
+    #[inline(never)]
+    fn classify_slow_locked(
+        proc: &crate::process::Process,
+        fd_obj: &crate::process::FileDescriptor,
+        count: usize,
+        need_unix_cred: bool,
+        slow_out: &mut core::mem::MaybeUninit<RwFdLookup>,
+    ) -> Result<Step, SyscallError> {
         let any = fd_obj.as_any();
+        if let Some(&console) = any.downcast_ref::<crate::process::ConsoleFile>() {
+            slow_out.write(RwFdLookup::Console(console));
+            return Ok(Step::SlowImmediate);
+        }
+        if count > MAX_RW_SIZE {
+            slow_out.write(RwFdLookup::Other {
+                is_event_timer_signal: false,
+            });
+            return Ok(Step::SlowImmediate);
+        }
         if let Some(efd_file) = any.downcast_ref::<EventFdFile>() {
             let efd_id = efd_file.eventfd_id;
             let rights = proc
@@ -2324,11 +2376,12 @@ pub(super) fn try_classify_fast_rw_fd(
                     Ok(entry.rights)
                 })
                 .map_err(|_| SyscallError::EBADF)??;
-            return Ok(Some(FastRwLookup::EventFd {
+            slow_out.write(RwFdLookup::EventFd {
                 id: efd_id,
                 rights,
                 cached: efd_file.upgrade_cached(),
-            }));
+            });
+            return Ok(Step::SlowImmediate);
         }
         if let Some(tfd_file) = any.downcast_ref::<TimerFdFile>() {
             let tfd_id = tfd_file.timerfd_id;
@@ -2340,11 +2393,12 @@ pub(super) fn try_classify_fast_rw_fd(
                     Ok(entry.rights)
                 })
                 .map_err(|_| SyscallError::EBADF)??;
-            return Ok(Some(FastRwLookup::TimerFd {
+            slow_out.write(RwFdLookup::TimerFd {
                 id: tfd_id,
                 rights,
                 cached: tfd_file.upgrade_cached(),
-            }));
+            });
+            return Ok(Step::SlowImmediate);
         }
         if let Some(sfd_file) = any.downcast_ref::<SignalFdFile>() {
             let sfd_id = sfd_file.signalfd_id;
@@ -2356,19 +2410,230 @@ pub(super) fn try_classify_fast_rw_fd(
                     Ok(entry.rights)
                 })
                 .map_err(|_| SyscallError::EBADF)??;
-            return Ok(Some(FastRwLookup::SignalFd {
+            slow_out.write(RwFdLookup::SignalFd {
                 id: sfd_id,
                 rights,
                 cached: sfd_file.upgrade_cached(),
+            });
+            return Ok(Step::SlowImmediate);
+        }
+        if any.downcast_ref::<PidFdFile>().is_some() {
+            slow_out.write(RwFdLookup::PidFd);
+            return Ok(Step::SlowImmediate);
+        }
+        if let Some(sock_file) = any.downcast_ref::<SocketFile>() {
+            let cap_id = sock_file.cap_id_val();
+            let socket_id = sock_file.socket_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let caller_ns_id = proc.net_ns.id();
+            let ctx = lsm_process_ctx_from(proc)?;
+            return Ok(Step::SlowSocket(RawRwKind::Inet {
+                cap_id,
+                socket_id,
+                entry,
+                caller_ns_id,
+                ctx,
             }));
         }
-        Ok(None)
+        if let Some(unix_file) = any.downcast_ref::<UnixSocketFile>() {
+            let cap_id = unix_file.cap_id_val();
+            let unix_id = unix_file.unix_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let caller_ns_id = proc.net_ns.id();
+            let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+            let ctx = lsm_process_ctx_from_credentials(proc, &creds);
+            let ns_euid = creds.euid;
+            let ns_egid = creds.egid;
+            drop(creds);
+            let cached_sock = unix_file.cached_sock_upgrade();
+            let (cred, non_root_user_ns) = if !need_unix_cred {
+                (crate::unix_socket::UnixPeerCred::default(), None)
+            } else if proc.user_ns.is_root() {
+                (
+                    crate::unix_socket::UnixPeerCred {
+                        host_tgid: proc.tgid,
+                        host_uid: Some(ns_euid),
+                        host_gid: Some(ns_egid),
+                    },
+                    None,
+                )
+            } else {
+                (
+                    crate::unix_socket::UnixPeerCred {
+                        host_tgid: proc.tgid,
+                        host_uid: None,
+                        host_gid: None,
+                    },
+                    Some(proc.user_ns.clone()),
+                )
+            };
+            return Ok(Step::SlowSocket(RawRwKind::Unix {
+                cap_id,
+                unix_id,
+                cached_sock,
+                entry,
+                caller_ns_id,
+                ctx,
+                cred,
+                ns_euid,
+                ns_egid,
+                non_root_user_ns,
+            }));
+        }
+        if let Some(direct) = fd_obj.direct_rw_arm() {
+            slow_out.write(RwFdLookup::Direct(direct));
+        } else {
+            slow_out.write(RwFdLookup::Other {
+                is_event_timer_signal: false,
+            });
+        }
+        Ok(Step::SlowImmediate)
+    }
+
+    let allow_fast = count > 0 && count <= fast_max_count;
+    let mut probe_proc = |proc: &crate::process::Process| -> Result<Step, SyscallError> {
+        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        if allow_fast {
+            if let Some(direct) = fd_obj.direct_rw_arm() {
+                return Ok(Step::Fast(FastRwLookup::Direct(direct)));
+            }
+            let any = fd_obj.as_any();
+            if let Some(efd_file) = any.downcast_ref::<EventFdFile>() {
+                let efd_id = efd_file.eventfd_id;
+                let rights = proc
+                    .capability_with_entry(efd_file.cap_id_val(), |entry| {
+                        if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_id) {
+                            return Err(SyscallError::EBADF);
+                        }
+                        Ok(entry.rights)
+                    })
+                    .map_err(|_| SyscallError::EBADF)??;
+                return Ok(Step::Fast(FastRwLookup::EventFd {
+                    id: efd_id,
+                    rights,
+                    cached: efd_file.upgrade_cached(),
+                }));
+            }
+            if let Some(tfd_file) = any.downcast_ref::<TimerFdFile>() {
+                let tfd_id = tfd_file.timerfd_id;
+                let rights = proc
+                    .capability_with_entry(tfd_file.cap_id_val(), |entry| {
+                        if !matches!(entry.object, cap::CapObject::TimerFd(id) if id == tfd_id) {
+                            return Err(SyscallError::EBADF);
+                        }
+                        Ok(entry.rights)
+                    })
+                    .map_err(|_| SyscallError::EBADF)??;
+                return Ok(Step::Fast(FastRwLookup::TimerFd {
+                    id: tfd_id,
+                    rights,
+                    cached: tfd_file.upgrade_cached(),
+                }));
+            }
+            if let Some(sfd_file) = any.downcast_ref::<SignalFdFile>() {
+                let sfd_id = sfd_file.signalfd_id;
+                let rights = proc
+                    .capability_with_entry(sfd_file.cap_id_val(), |entry| {
+                        if !matches!(entry.object, cap::CapObject::SignalFd(id) if id == sfd_id) {
+                            return Err(SyscallError::EBADF);
+                        }
+                        Ok(entry.rights)
+                    })
+                    .map_err(|_| SyscallError::EBADF)??;
+                return Ok(Step::Fast(FastRwLookup::SignalFd {
+                    id: sfd_id,
+                    rights,
+                    cached: sfd_file.upgrade_cached(),
+                }));
+            }
+        }
+        classify_slow_locked(proc, &fd_obj, count, need_unix_cred, slow_out)
     };
-    match entry_proc {
-        Some(p) => probe(p),
+
+    let step = match entry_proc {
+        Some(p) => {
+            let proc = p.lock();
+            probe_proc(&proc)?
+        }
         None => {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            crate::process::with_process_ref(pid, probe).ok_or(SyscallError::ESRCH)?
+            let cpu = cpu_local::current_cpu_id();
+            let pid = crate::process::current_pid_on_cpu(cpu).ok_or(SyscallError::ESRCH)?;
+            crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| probe_proc(proc))
+                .ok_or(SyscallError::ESRCH)??
+        }
+    };
+
+    match step {
+        Step::Fast(fast) => Ok(Some(fast)),
+        Step::SlowImmediate => Ok(None),
+        Step::SlowSocket(RawRwKind::Inet {
+            cap_id,
+            socket_id,
+            entry,
+            caller_ns_id,
+            ctx,
+        }) => {
+            let socket = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            let nonblock = (socket.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            slow_out.write(RwFdLookup::Socket(ResolvedSocketFd::Inet {
+                cap_id,
+                entry,
+                socket,
+                nonblock,
+                ctx,
+            }));
+            Ok(None)
+        }
+        Step::SlowSocket(RawRwKind::Unix {
+            cap_id,
+            unix_id,
+            cached_sock,
+            entry,
+            caller_ns_id,
+            ctx,
+            mut cred,
+            ns_euid,
+            ns_egid,
+            non_root_user_ns,
+        }) => {
+            let sock = match cached_sock {
+                Some(s) => s,
+                None => crate::unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?,
+            };
+            if sock.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            let nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+            if let Some(user_ns) = non_root_user_ns {
+                cred.host_uid = user_ns.map_uid_from_ns(ns_euid);
+                cred.host_gid = user_ns.map_gid_from_ns(ns_egid);
+            }
+            slow_out.write(RwFdLookup::Socket(ResolvedSocketFd::Unix {
+                cap_id,
+                entry,
+                sock,
+                nonblock,
+                ctx,
+                cred,
+            }));
+            Ok(None)
         }
     }
 }
@@ -4090,8 +4355,7 @@ fn resolve_socket_meta_fd(
     }
 
     let want_lsm = need_lsm_ctx && !lsm::is_permissive_noop();
-    let resolve_locked = |process: &ProcessArc| -> Result<RawMeta, SyscallError> {
-        let proc = process.lock();
+    let resolve_locked_proc = |proc: &crate::process::Process| -> Result<RawMeta, SyscallError> {
         let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
         let any = fd_obj.as_any();
         if let Some(unix_file) = any.downcast_ref::<UnixSocketFile>() {
@@ -4146,10 +4410,70 @@ fn resolve_socket_meta_fd(
     };
 
     let raw = match entry_proc {
-        Some(p) => resolve_locked(p)?,
+        Some(p) => {
+            let proc = p.lock();
+            resolve_locked_proc(&proc)?
+        }
         None => {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            crate::process::with_process_ref(pid, resolve_locked).ok_or(SyscallError::ESRCH)??
+            let cpu = cpu_local::current_cpu_id();
+            let pid = crate::process::current_pid_on_cpu(cpu).ok_or(SyscallError::ESRCH)?;
+            let fast = if !want_lsm {
+                crate::process::with_current_files_and_cap_locked_on_cpu(
+                    cpu,
+                    pid,
+                    |files, cap_table, caller_ns_id| {
+                        let fd_obj = files.get_fd_direct(fd).ok_or(SyscallError::EBADF)?;
+                        let any = fd_obj.as_any();
+                        if let Some(unix_file) = any.downcast_ref::<UnixSocketFile>() {
+                            let cap_id = unix_file.cap_id_val();
+                            let unix_id = unix_file.unix_id;
+                            cap_table
+                                .with_entry(cap_id, |entry| match &entry.object {
+                                    cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {
+                                        Ok(())
+                                    }
+                                    _ => Err(SyscallError::ENOTSOCK),
+                                })
+                                .map_err(cap_error_to_syscall)??;
+                            Ok(RawMeta::Unix {
+                                cap_id,
+                                unix_id,
+                                cached_sock: unix_file.cached_sock_upgrade(),
+                                caller_ns_id,
+                                lsm_ctx: None,
+                            })
+                        } else if let Some(sock_file) = any.downcast_ref::<SocketFile>() {
+                            let cap_id = sock_file.cap_id_val();
+                            let socket_id = sock_file.socket_id;
+                            cap_table
+                                .with_entry(cap_id, |entry| match &entry.object {
+                                    cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {
+                                        Ok(())
+                                    }
+                                    _ => Err(SyscallError::ENOTSOCK),
+                                })
+                                .map_err(cap_error_to_syscall)??;
+                            Ok(RawMeta::Inet {
+                                cap_id,
+                                socket_id,
+                                caller_ns_id,
+                                lsm_ctx: None,
+                            })
+                        } else {
+                            Err(SyscallError::ENOTSOCK)
+                        }
+                    },
+                )
+            } else {
+                None
+            };
+            match fast {
+                Some(res) => res?,
+                None => crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+                    resolve_locked_proc(proc)
+                })
+                .ok_or(SyscallError::ESRCH)??,
+            }
         }
     };
 

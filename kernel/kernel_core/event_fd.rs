@@ -80,6 +80,8 @@ pub const SIGNALFD_SIGINFO_SIZE: usize = 128;
 struct EventFdInner {
     count: u64,
     closed: bool,
+    rx_waiters: u32,
+    tx_waiters: u32,
 }
 
 /// Core kernel object for one `eventfd(2)` instance.
@@ -94,6 +96,55 @@ pub struct EventFdInstance {
     tx_wait: net::WaitQueue,
     inner: Mutex<EventFdInner>,
     _arc_charge: HeapCharge,
+}
+
+struct BlockingWaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> BlockingWaiterGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        // lint-fetch-add: allow (bounded active blocking waiter count <= max live tasks)
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for BlockingWaiterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct EventFdInnerWaiterGuard<'a> {
+    inner: &'a Mutex<EventFdInner>,
+    is_rx: bool,
+}
+
+impl<'a> EventFdInnerWaiterGuard<'a> {
+    #[inline]
+    fn enter(inner: &'a Mutex<EventFdInner>, is_rx: bool) -> Self {
+        let mut g = inner.lock();
+        if is_rx {
+            g.rx_waiters = g.rx_waiters.saturating_add(1);
+        } else {
+            g.tx_waiters = g.tx_waiters.saturating_add(1);
+        }
+        drop(g);
+        Self { inner, is_rx }
+    }
+}
+
+impl Drop for EventFdInnerWaiterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let mut g = self.inner.lock();
+        if self.is_rx {
+            g.rx_waiters = g.rx_waiters.saturating_sub(1);
+        } else {
+            g.tx_waiters = g.tx_waiters.saturating_sub(1);
+        }
+    }
 }
 
 impl EventFdInstance {
@@ -119,6 +170,8 @@ impl EventFdInstance {
             inner: Mutex::new(EventFdInner {
                 count: initval as u64,
                 closed: false,
+                rx_waiters: 0,
+                tx_waiters: 0,
             }),
             _arc_charge: charge,
         })
@@ -188,6 +241,113 @@ impl EventFdInstance {
         }
     }
 
+    /// Non-blocking fast-leaf `read(2)` on an `eventfd`. Returns `None` only
+    /// when `count == 0` and `!self.is_nonblock()` (must sleep via full path).
+    #[inline]
+    pub fn try_read_nonblock_with_commit(
+        &self,
+        buf_len: usize,
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Option<Result<usize, SyscallError>> {
+        if buf_len < 8 {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        let claimed = {
+            let mut g = self.inner.lock();
+            if g.closed {
+                return Some(Err(SyscallError::EBADF));
+            }
+            if g.count > 0 {
+                let (val, remaining) = if self.semaphore {
+                    g.count -= 1;
+                    (1u64, g.count)
+                } else {
+                    let v = g.count;
+                    g.count = 0;
+                    (v, 0u64)
+                };
+                Some((val, remaining, g.rx_waiters != 0, g.tx_waiters != 0))
+            } else {
+                None
+            }
+        };
+        let Some((val, remaining, has_rx_waiters, has_tx_waiters)) = claimed else {
+            if self.is_nonblock() {
+                return Some(Err(SyscallError::EAGAIN));
+            }
+            return None;
+        };
+        let bytes = val.to_ne_bytes();
+        if let Err(err) = copyout(&bytes) {
+            {
+                let mut g = self.inner.lock();
+                if !g.closed {
+                    g.count = g.count.saturating_add(val).min(u64::MAX - 1);
+                }
+            }
+            self.bump_rx_seq();
+            self.rx_wait.wake_all();
+            wait_key::notify_wait_key(WaitKey::EventFd(self.id));
+            return Some(Err(err));
+        }
+        if remaining > 0 && has_rx_waiters {
+            self.bump_rx_seq();
+            self.rx_wait.wake_one();
+        }
+        if has_tx_waiters {
+            self.bump_tx_seq();
+            self.tx_wait.wake_all();
+        }
+        if wait_key::has_active_waiters() {
+            wait_key::notify_wait_key(WaitKey::EventFd(self.id));
+        }
+        Some(Ok(8))
+    }
+
+    /// Non-blocking fast-leaf `write(2)` on an `eventfd`. Returns `None` only
+    /// when the counter would overflow and `!self.is_nonblock()`.
+    #[inline]
+    pub fn try_write_nonblock(&self, buf: &[u8]) -> Option<Result<usize, SyscallError>> {
+        if buf.len() < 8 {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        let add = u64::from_ne_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        if add == u64::MAX {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        let added = {
+            let mut g = self.inner.lock();
+            if g.closed {
+                return Some(Err(SyscallError::EBADF));
+            }
+            let max_room = (u64::MAX - 1).saturating_sub(g.count);
+            if add <= max_room {
+                g.count += add;
+                Some(g.rx_waiters != 0)
+            } else {
+                None
+            }
+        };
+        if let Some(has_rx_waiters) = added {
+            if add > 0 {
+                if has_rx_waiters {
+                    self.bump_rx_seq();
+                    self.rx_wait.wake_all();
+                }
+                if wait_key::has_active_waiters() {
+                    wait_key::notify_wait_key(WaitKey::EventFd(self.id));
+                }
+            }
+            return Some(Ok(8));
+        }
+        if self.is_nonblock() {
+            return Some(Err(SyscallError::EAGAIN));
+        }
+        None
+    }
+
     /// Linux `read(2)` on an `eventfd`: reads an 8-byte `u64` counter value,
     /// rolling back on `copyout` error (`EFAULT`) so events are never lost.
     pub fn read_with_commit(
@@ -199,6 +359,7 @@ impl EventFdInstance {
             return Err(SyscallError::EINVAL);
         }
 
+        let _rx_guard = EventFdInnerWaiterGuard::enter(&self.inner, true);
         loop {
             let seq = self.rx_seq.load(Ordering::SeqCst);
             let claimed = {
@@ -288,6 +449,7 @@ impl EventFdInstance {
             return Err(SyscallError::EINVAL);
         }
 
+        let _tx_guard = EventFdInnerWaiterGuard::enter(&self.inner, false);
         loop {
             let seq = self.tx_seq.load(Ordering::SeqCst);
             let added = {
@@ -1004,6 +1166,111 @@ impl SignalFdInstance {
         }
     }
 
+    /// Zero-PCB-lock fast non-blocking single-record `read(2)` on a `signalfd`
+    /// when the caller holds a validated `FastLeafSlot` (guaranteeing empty
+    /// per-thread `pending_signals` and `ptrace_pending_bits`). Pops directly
+    /// from the task's `ThreadGroup` shared queue.
+    #[inline]
+    pub fn try_read_one_shared_direct_with_commit(
+        &self,
+        tg: &crate::process::ThreadGroup,
+        buf_len: usize,
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Option<Result<usize, SyscallError>> {
+        if buf_len < SIGNALFD_SIGINFO_SIZE {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        if buf_len >= SIGNALFD_SIGINFO_SIZE * 2 {
+            return None;
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Some(Err(SyscallError::EBADF));
+        }
+        let mask = self.mask();
+        let Some((sig, info, more_matching)) = tg.claim_lowest_shared_with_info(mask) else {
+            if self.is_nonblock() {
+                return Some(Err(SyscallError::EAGAIN));
+            }
+            return None;
+        };
+        let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
+        encode_signalfd_siginfo(sig, info, &mut wire);
+        if let Err(err) = copyout(&wire) {
+            let _ = tg.queue_shared_info_for_blocked(sig, Some(info), false);
+            self.bump_notify_seq();
+            self.wait_q.wake_all();
+            wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+            return Some(Err(err));
+        }
+        if more_matching {
+            self.bump_notify_seq();
+            self.wait_q.wake_one();
+            wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+        }
+        Some(Ok(SIGNALFD_SIGINFO_SIZE))
+    }
+
+    /// Fast non-blocking single-record `read(2)` on a `signalfd` (`buf_len` in
+    /// `128..256`, the canonical `read(sfd, &ssi, sizeof(ssi))` case). Avoids
+    /// initializing an 8-element `SigInfo` batch and avoids `PROCESS_TABLE.read()`
+    /// via `with_current_process_locked_on_cpu`. Returns `None` when blocking is needed.
+    #[inline]
+    pub fn try_read_one_nonblock_with_commit(
+        &self,
+        cpu: usize,
+        pid: crate::process::ProcessId,
+        buf_len: usize,
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Option<Result<usize, SyscallError>> {
+        if buf_len < SIGNALFD_SIGINFO_SIZE {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        if buf_len >= SIGNALFD_SIGINFO_SIZE * 2 {
+            return None;
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Some(Err(SyscallError::EBADF));
+        }
+        let mask = self.mask();
+        let popped = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+            if let Some((sig, info)) = proc.take_pending_for_sigwait(mask) {
+                let more = (proc.pending_bits_with_ptrace() & mask) != 0;
+                Some((sig, info, more))
+            } else {
+                None
+            }
+        })?;
+        let Some((sig, info, more_matching)) = popped else {
+            if self.is_nonblock() {
+                return Some(Err(SyscallError::EAGAIN));
+            }
+            return None;
+        };
+        let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
+        encode_signalfd_siginfo(sig, info, &mut wire);
+        if let Err(err) = copyout(&wire) {
+            if crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+                proc.requeue_signalfd_rollback(sig, info);
+            })
+            .is_none()
+            {
+                if let Some(proc_arc) = get_process(pid) {
+                    proc_arc.lock().requeue_signalfd_rollback(sig, info);
+                }
+            }
+            self.bump_notify_seq();
+            self.wait_q.wake_all();
+            wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+            return Some(Err(err));
+        }
+        if more_matching {
+            self.bump_notify_seq();
+            self.wait_q.wake_one();
+            wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+        }
+        Some(Ok(SIGNALFD_SIGINFO_SIZE))
+    }
+
     /// Linux `read(2)` on a `signalfd`: dequeues 1..N matching pending signals
     /// from the calling thread/group into 128-byte `signalfd_siginfo` structs,
     /// rolling back on `EFAULT` so signals are never lost.
@@ -1038,6 +1305,38 @@ impl SignalFdInstance {
         const MAX_BATCH: usize = 8;
         let max_records = (buf_len / SIGNALFD_SIGINFO_SIZE).min(MAX_BATCH);
 
+        // Fast single-record non-blocking check (avoids initializing an 8-element
+        // `[(Signal, SigInfo); 8]` array on the common 128B `signalfd` read).
+        if max_records == 1 && !self.closed.load(Ordering::Acquire) {
+            let mask = self.mask();
+            let popped = {
+                let mut proc = proc_arc.lock();
+                proc.take_pending_for_sigwait(mask)
+                    .map(|(sig, info)| (sig, info, (proc.pending_bits_with_ptrace() & mask) != 0))
+            };
+            if let Some((sig, info, more_matching)) = popped {
+                let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
+                encode_signalfd_siginfo(sig, info, &mut wire);
+                if let Err(err) = copyout(&wire) {
+                    proc_arc.lock().requeue_signalfd_rollback(sig, info);
+                    self.bump_notify_seq();
+                    self.wait_q.wake_all();
+                    wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+                    return Err(err);
+                }
+                if more_matching {
+                    self.bump_notify_seq();
+                    self.wait_q.wake_one();
+                    wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+                }
+                return Ok(SIGNALFD_SIGINFO_SIZE);
+            }
+            if self.is_nonblock() {
+                return Err(SyscallError::EAGAIN);
+            }
+        }
+
+        let _sfd_guard = BlockingWaiterGuard::enter(&SIGNALFD_BLOCKING_WAITERS);
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return Err(SyscallError::EBADF);
@@ -1164,6 +1463,7 @@ static SIGNALFD_TABLE: RwLock<AdmittedMap<u64, Arc<SignalFdInstance>>> =
     RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
 static NEXT_SIGNALFD_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SIGNALFDS: AtomicUsize = AtomicUsize::new(0);
+static SIGNALFD_BLOCKING_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 pub fn has_active_signalfds() -> bool {
@@ -1225,22 +1525,54 @@ pub fn notify_signalfds_for_signal(signal: Signal) {
     if !has_active_signalfds() {
         return;
     }
+    if SIGNALFD_BLOCKING_WAITERS.load(Ordering::Acquire) == 0 && !wait_key::has_active_waiters() {
+        return;
+    }
     let bit = signal.bit();
-    let mut matched = [0u64; SIGNALFD_MAX_INSTANCES];
-    let mut n = 0usize;
+    let mut wake_ids = [0u64; 16];
+    let mut wake_n = 0usize;
+    let mut overflow = false;
     {
         let table = SIGNALFD_TABLE.read();
         for (&id, sfd) in table.iter() {
-            if (sfd.mask() & bit) != 0 && n < matched.len() {
-                matched[n] = id;
-                n += 1;
+            if (sfd.mask() & bit) != 0 {
+                sfd.bump_notify_seq();
+                if sfd.wait_q.has_waiters() || wait_key::has_active_waiters() {
+                    if wake_n < wake_ids.len() {
+                        wake_ids[wake_n] = id;
+                        wake_n += 1;
+                    } else {
+                        overflow = true;
+                    }
+                }
             }
         }
     }
-    for &id in &matched[..n] {
+    if overflow {
+        let mut all_matched = [0u64; SIGNALFD_MAX_INSTANCES];
+        let mut all_n = 0usize;
+        {
+            let table = SIGNALFD_TABLE.read();
+            for (&id, sfd) in table.iter() {
+                if (sfd.mask() & bit) != 0 && all_n < all_matched.len() {
+                    all_matched[all_n] = id;
+                    all_n += 1;
+                }
+            }
+        }
+        for &id in &all_matched[..all_n] {
+            if let Some(sfd) = get_signalfd(id) {
+                sfd.wait_q.wake_all();
+            }
+            wait_key::notify_wait_key(WaitKey::SignalFd(id));
+        }
+        return;
+    }
+    for &id in &wake_ids[..wake_n] {
         if let Some(sfd) = get_signalfd(id) {
-            sfd.bump_notify_seq();
-            sfd.wait_q.wake_all();
+            if sfd.wait_q.has_waiters() {
+                sfd.wait_q.wake_all();
+            }
         }
         wait_key::notify_wait_key(WaitKey::SignalFd(id));
     }

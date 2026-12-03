@@ -3997,6 +3997,20 @@ impl Scheduler {
     /// Checks if preemption is allowed (irq_count and preempt_count must be zero).
     /// If not preemptible, defers the reschedule by setting need_resched flag.
     ///
+    /// Lock-free check for fast-leaf `sched_yield(2)`: returns `true` iff this
+    /// CPU is running a task with no other local runnable peer and no pending
+    /// scheduler bookkeeping that requires entering `reschedule_now`.
+    #[inline]
+    pub fn can_fast_voluntary_yield_noop(local_cpu: usize) -> bool {
+        interrupts::are_enabled()
+            && !Self::cpu_is_idle(local_cpu)
+            && Self::published_queue_len(local_cpu) <= 1
+            && !BALANCE_DUE.load(Ordering::Relaxed)
+            && PENDING_PREV_ON_CPU.with(|s| s.pid.load(Ordering::Acquire) == 0)
+            && !PENDING_AFFINITY_MIGRATE.with(|slot| slot.pending.load(Ordering::Acquire))
+            && !kernel_core::wait_kick::has_pending_wake_kicks(local_cpu)
+    }
+
     /// **警告**: 此函数可能不会返回（如果发生上下文切换）
     pub fn reschedule_now(force: bool, origin: kernel_core::ReschedOrigin) {
         let is_voluntary_yield = origin == kernel_core::ReschedOrigin::VoluntaryYield;
@@ -5437,6 +5451,9 @@ pub fn init() {
 
     // 注册重调度回调，让系统调用返回时能触发调度
     kernel_core::register_resched_callback(Scheduler::reschedule_now);
+    kernel_core::scheduler_hook::register_fast_voluntary_yield_noop_callback(
+        Scheduler::can_fast_voluntary_yield_noop,
+    );
 
     // 注册信号恢复回调，让 SIGCONT 能正确恢复暂停的进程
     kernel_core::register_resume_callback(Scheduler::resume_stopped);

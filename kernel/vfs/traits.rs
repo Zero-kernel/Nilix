@@ -378,7 +378,7 @@ pub trait Inode: Send + Sync {
     fn readdir_dirent64_batch(
         &self,
         _start_offset: usize,
-        _dst: &mut [u8],
+        _dst: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<(usize, usize), FsError>> {
         None
     }
@@ -410,6 +410,37 @@ pub trait Inode: Send + Sync {
     ) -> Result<usize, FsError> {
         let count = self.read_at(offset, buf)?.min(buf.len());
         commit(&buf[..count])?;
+        Ok(count)
+    }
+
+    /// Zero-prezeroing read into an uninitialized staging slice. Default zero-fills
+    /// and delegates to `read_at`; pure in-memory filesystems (`RamFsInode`) copy
+    /// directly without paying a 4 KiB `memset(0)` on every read.
+    fn read_at_uninit(
+        &self,
+        offset: u64,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Result<usize, FsError> {
+        // SAFETY: zero-initialize before exposing `&mut [u8]` to generic implementations.
+        unsafe {
+            core::ptr::write_bytes(dst.as_mut_ptr().cast::<u8>(), 0, dst.len());
+            let slice = core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len());
+            self.read_at(offset, slice)
+        }
+    }
+
+    fn read_at_uninit_with_commit(
+        &self,
+        offset: u64,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+    ) -> Result<usize, FsError> {
+        let count = self.read_at_uninit(offset, dst)?.min(dst.len());
+        if count > 0 {
+            // SAFETY: `read_at_uninit` initialized the first `count` bytes.
+            let slice = unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), count) };
+            commit(slice)?;
+        }
         Ok(count)
     }
 
@@ -1713,6 +1744,77 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         Ok(count)
     }
 
+    fn read_uninit_with_commit(
+        &self,
+        buf: &mut [core::mem::MaybeUninit<u8>],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        if !self.seekable && self.inode.is_dir() {
+            return Err(SyscallError::EISDIR);
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_readable() {
+            return Err(SyscallError::EBADF);
+        }
+        let mut offset = self.offset.lock();
+        let mut commit_error = None;
+        let mut committed_len = None;
+        let mut committed_next_offset = None;
+        let staging_capacity = buf.len();
+        let mut commit = |bytes: &[u8]| {
+            if committed_len.is_some() {
+                return Err(FsError::Io);
+            }
+            if bytes.len() > staging_capacity {
+                commit_error = Some(SyscallError::EIO);
+                return Err(FsError::Io);
+            }
+            let advance = match u64::try_from(bytes.len()) {
+                Ok(advance) => advance,
+                Err(_) => {
+                    commit_error = Some(SyscallError::EOVERFLOW);
+                    return Err(FsError::Io);
+                }
+            };
+            let next_offset = match offset.checked_add(advance) {
+                Some(next) => next,
+                None => {
+                    commit_error = Some(SyscallError::EOVERFLOW);
+                    return Err(FsError::Io);
+                }
+            };
+            match copyout(bytes) {
+                Ok(()) => {
+                    committed_len = Some(bytes.len());
+                    committed_next_offset = Some(next_offset);
+                    Ok(())
+                }
+                Err(error) => {
+                    commit_error = Some(error);
+                    Err(FsError::Io)
+                }
+            }
+        };
+        let count_result = self
+            .inode
+            .read_at_uninit_with_commit(*offset, buf, &mut commit);
+        drop(commit);
+        if let Some(error) = commit_error {
+            return Err(error);
+        }
+        let count = match (count_result, committed_len) {
+            (Ok(0), None) => 0,
+            (Ok(_), Some(committed)) | (Err(_), Some(committed)) => committed.min(buf.len()),
+            (Ok(_), None) => return Err(SyscallError::from(FsError::Io)),
+            (Err(error), None) => return Err(SyscallError::from(error)),
+        };
+        if let Some(next_offset) = committed_next_offset {
+            *offset = next_offset;
+        }
+        Ok(count)
+    }
+
     fn write(&self, buf: &[u8]) -> Result<usize, SyscallError> {
         if self.inode.is_dir() {
             return Err(SyscallError::EISDIR);
@@ -2001,6 +2103,238 @@ impl FileOps for FileHandle {
                 .map_err(SyscallError::from)
                 .and_then(VfsStat::try_from),
         )
+    }
+
+    fn try_statfs_fast(&self) -> Option<Result<kernel_core::syscall::VfsStatFs, SyscallError>> {
+        if self.flags.is_path() || !self.inode.stat_is_leaf_safe() {
+            return None;
+        }
+        let mut st = match self.filesystem().statfs() {
+            Ok(st) => st,
+            Err(e) => return Some(Err(e.into())),
+        };
+        if let Some(mount) = self.pinned_mount() {
+            st.f_flags |= mount.statfs_flags();
+        }
+        Some(Ok(kernel_core::syscall::VfsStatFs {
+            f_type: st.f_type,
+            f_bsize: st.f_bsize,
+            f_blocks: st.f_blocks,
+            f_bfree: st.f_bfree,
+            f_bavail: st.f_bavail,
+            f_files: st.f_files,
+            f_ffree: st.f_ffree,
+            f_fsid: st.f_fsid,
+            f_namelen: st.f_namelen,
+            f_frsize: st.f_frsize,
+            f_flags: st.f_flags,
+        }))
+    }
+
+    fn try_read_fast_uninit(
+        &self,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        if !self.inode.stat_is_leaf_safe()
+            || self.flags.is_path()
+            || self.offset.fifo_end().is_some()
+            || self.offset.has_pending_context()
+        {
+            return None;
+        }
+        if self.is_dir {
+            return Some(Err(SyscallError::EISDIR));
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_readable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        let mut offset = self.offset.lock();
+        let old_offset = *offset;
+        match self.inode.read_at_uninit(old_offset, dst) {
+            Ok(n) => {
+                if n > dst.len() {
+                    return Some(Err(SyscallError::EIO));
+                }
+                if self.seekable {
+                    let Some(next) = old_offset.checked_add(n as u64) else {
+                        return Some(Err(SyscallError::EOVERFLOW));
+                    };
+                    *offset = next;
+                }
+                Some(Ok((n, old_offset)))
+            }
+            Err(e) => Some(Err(SyscallError::from(e))),
+        }
+    }
+
+    fn try_rollback_read_offset(&self, old_offset: u64) {
+        if self.seekable {
+            *self.offset.lock() = old_offset;
+        }
+    }
+
+    fn try_pread_fast_uninit(
+        &self,
+        offset: u64,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<usize, SyscallError>> {
+        if !self.inode.stat_is_leaf_safe()
+            || self.flags.is_path()
+            || self.offset.fifo_end().is_some()
+            || self.offset.has_pending_context()
+        {
+            return None;
+        }
+        if self.is_dir {
+            return Some(Err(SyscallError::EISDIR));
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_readable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.seekable {
+            return Some(Err(SyscallError::ESPIPE));
+        }
+        Some(
+            self.inode
+                .read_at_uninit(offset, dst)
+                .map_err(SyscallError::from)
+                .and_then(|n| {
+                    if n > dst.len() {
+                        Err(SyscallError::EIO)
+                    } else {
+                        Ok(n)
+                    }
+                }),
+        )
+    }
+
+    fn try_pwrite_fast(
+        &self,
+        offset: u64,
+        data: &[u8],
+        noappend: bool,
+    ) -> Option<Result<usize, SyscallError>> {
+        if !self.inode.stat_is_leaf_safe()
+            || self.flags.is_path()
+            || self.offset.fifo_end().is_some()
+            || self.offset.has_pending_context()
+        {
+            return None;
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.is_special {
+            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+                if m.is_readonly() {
+                    return Some(Err(SyscallError::EROFS));
+                }
+            }
+        }
+        if !self.seekable {
+            return Some(Err(SyscallError::ESPIPE));
+        }
+        let res = if cur_flags.is_append() && !noappend {
+            self.inode.append_write(data).map(|(c, _)| c)
+        } else {
+            self.inode.write_at(offset, data)
+        };
+        Some(res.map_err(SyscallError::from))
+    }
+
+    fn is_leaf_safe_direct_rw(&self) -> bool {
+        self.inode.stat_is_leaf_safe()
+            && !self.flags.is_path()
+            && self.offset.fifo_end().is_none()
+            && !self.offset.has_pending_context()
+    }
+
+    fn try_ftruncate_fast(&self, len: u64) -> Option<Result<(), SyscallError>> {
+        if !self.inode.stat_is_leaf_safe()
+            || !lsm::is_permissive_noop()
+            || self.flags.is_path()
+            || self.offset.fifo_end().is_some()
+            || self.offset.has_pending_context()
+        {
+            return None;
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        if !self.is_special {
+            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+                if m.is_readonly() {
+                    return Some(Err(SyscallError::EROFS));
+                }
+            }
+        }
+        Some(self.inode.truncate(len).map_err(SyscallError::from))
+    }
+
+    fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
+        if self.offset.fifo_end().is_some()
+            || self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
+            || self.inode.as_any().is::<crate::devfs::TtyDevInode>()
+        {
+            return None;
+        }
+        // Ordinary regular files / directories are always ready for POLLIN | POLLOUT.
+        Some(events & 0x0145) // POLLIN(1) | POLLOUT(4) | POLLRDNORM(0x40) | POLLWRNORM(0x100)
+    }
+
+    fn try_write_fast(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        if !self.inode.stat_is_leaf_safe()
+            || self.flags.is_path()
+            || self.offset.fifo_end().is_some()
+            || self.offset.has_pending_context()
+        {
+            return None;
+        }
+        if self.is_dir {
+            return Some(Err(SyscallError::EISDIR));
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.is_special {
+            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+                if m.is_readonly() {
+                    return Some(Err(SyscallError::EROFS));
+                }
+            }
+        }
+        let mut offset = self.offset.lock();
+        if cur_flags.is_append() {
+            match self.inode.append_write(data) {
+                Ok((written, final_offset)) => {
+                    if self.seekable {
+                        *offset = final_offset;
+                    }
+                    return Some(Ok(written));
+                }
+                Err(e) => return Some(Err(SyscallError::from(e))),
+            }
+        }
+        let write_pos = *offset;
+        match self.inode.write_at(write_pos, data) {
+            Ok(written) => {
+                if self.seekable {
+                    *offset = write_pos.saturating_add(written as u64);
+                }
+                Some(Ok(written))
+            }
+            Err(e) => Some(Err(SyscallError::from(e))),
+        }
     }
 
     fn mmap_backing(

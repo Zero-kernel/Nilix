@@ -435,7 +435,34 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         );
     }
 
+    crate::process::bump_syscall_slow_event_seq();
     Ok(0)
+}
+
+/// Lock-free `sched_getaffinity(0, cpusetsize, mask)` fast path using the
+/// cached `allowed_cpus` from `SYSCALL_ENTRY_CACHE`.
+#[inline]
+pub(super) fn sys_sched_getaffinity_self_fast(
+    cpusetsize: usize,
+    mask: *mut u8,
+    allowed_cpus: u64,
+) -> SyscallResult {
+    use core::mem::size_of;
+    if mask.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    if cpusetsize < size_of::<u64>() {
+        return Err(SyscallError::EINVAL);
+    }
+    let usable = usable_cpu_mask();
+    let affinity = if allowed_cpus == 0 {
+        usable
+    } else {
+        allowed_cpus & usable
+    };
+    crate::usercopy::copy_to_user_safe(mask, &affinity.to_ne_bytes())
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(size_of::<u64>())
 }
 
 /// sys_sched_getaffinity - Get CPU affinity mask for a process
@@ -559,7 +586,11 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
     // Fast small-stack path (<= 64 bytes, e.g. UUID/cookie/32B key reads):
     // avoids reserving a 4 KiB `IoScratchBuffer` stack frame.
     if count <= 64 {
-        let mut small = [0u8; 64];
+        let mut small_words = [0u64; 8];
+        // SAFETY: `[u64; 8]` is 64 initialized bytes, 8-byte aligned.
+        // lint-repr-c-copy: allow (raw initialized byte buffer, no struct padding)
+        let small =
+            unsafe { core::slice::from_raw_parts_mut(small_words.as_mut_ptr().cast::<u8>(), 64) };
         let slice = &mut small[..count];
         match rng::fill_random(slice) {
             Ok(()) => {}
@@ -575,8 +606,9 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
             Err(_) => return Err(SyscallError::EIO),
         }
         let copy_res = copy_to_user(buf, slice);
-        for b in slice.iter_mut() {
-            unsafe { core::ptr::write_volatile(b, 0) };
+        let words_to_wipe = (count + 7) / 8;
+        for w in &mut small_words[..words_to_wipe] {
+            unsafe { core::ptr::write_volatile(w, 0) };
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         copy_res?;

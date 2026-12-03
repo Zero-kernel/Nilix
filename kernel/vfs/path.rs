@@ -1589,6 +1589,274 @@ pub(crate) fn render_cwd(context: &OperationContext, view: &MountView) -> Result
     render_directory(&cwd, &root, view)
 }
 
+/// Zero-heap `getcwd(2)` renderer: writes the NUL-free path bytes into `dst`
+/// (returning the byte length) by walking backwards from `cwd` to `root` inside
+/// a stack scratch buffer.
+pub(crate) fn render_cwd_into(
+    fs: &FsContextState,
+    view: &MountView,
+    dst: &mut [u8],
+) -> Result<usize, FsError> {
+    let root = handle_path(&fs.root, view)?;
+    let cwd = handle_path(&fs.cwd, view)?;
+    if cwd.same(&root) {
+        if dst.is_empty() {
+            return Err(FsError::NameTooLong);
+        }
+        dst[0] = b'/';
+        return Ok(1);
+    }
+    let mut scratch = [0u8; 4096];
+    let mut write_pos = scratch.len();
+    let mut path = cwd;
+    for _ in 0..MAX_ANCESTORS {
+        if path.same(&root) {
+            let len = scratch.len() - write_pos;
+            if len == 0 {
+                if dst.is_empty() {
+                    return Err(FsError::NameTooLong);
+                }
+                dst[0] = b'/';
+                return Ok(1);
+            }
+            if len > dst.len() {
+                return Err(FsError::NameTooLong);
+            }
+            dst[..len].copy_from_slice(&scratch[write_pos..]);
+            return Ok(len);
+        }
+        let Some((up, name, _)) = parent(&path, &root, view, true, false)? else {
+            return Err(FsError::NotFound);
+        };
+        if !name.is_empty() {
+            let bytes = name.as_bytes();
+            let need = bytes.len() + 1;
+            if need > write_pos {
+                return Err(FsError::NameTooLong);
+            }
+            write_pos -= bytes.len();
+            scratch[write_pos..write_pos + bytes.len()].copy_from_slice(bytes);
+            write_pos -= 1;
+            scratch[write_pos] = b'/';
+        }
+        if up.same(&path) {
+            return Err(FsError::Invalid);
+        }
+        path = up;
+    }
+    Err(FsError::NameTooLong)
+}
+
+/// Zero-`OperationContext` fast-path resolver for absolute paths in the root
+/// mount namespace with default root, root user_ns, empty supplementary groups,
+/// and permissive no-op LSM.
+///
+/// Returns `Ok(None)` whenever symlink traversal or `..` requires the full
+/// `resolve_at` state machine.
+pub(crate) fn resolve_abs_root_fast(
+    view: &MountView,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+) -> Result<Option<ResolvedPath>, FsError> {
+    resolve_abs_root_fast_tracked(view, input, final_link, euid, egid)
+        .map(|opt| opt.map(|(resolved, _)| resolved))
+}
+
+/// Like [`resolve_abs_root_fast`], additionally returning `true` iff every
+/// visited mount (root and every mount crossing) belonged to a static
+/// VFS-serialized filesystem (`ramfs` / `ext2`) whose entries are safe to cache
+/// in `OPEN_PATH_CACHE`.
+pub(crate) fn resolve_abs_root_fast_tracked(
+    view: &MountView,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+) -> Result<Option<(ResolvedPath, bool)>, FsError> {
+    if !input.starts_with('/') {
+        return Ok(None);
+    }
+    validate_path(input)?;
+    let mut current = view.root_path()?;
+    current.mount.clear_expire_mark();
+    let mut all_static = is_static_topology_fs(&current.mount.fs);
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut cursor = 0usize;
+    let bloom_valid = view.mounts.len() > 1 && view.covered_bloom_count == view.mounts.len();
+    let has_submounts = view.mounts.len() > 1;
+
+    loop {
+        while cursor < len && bytes[cursor] == b'/' {
+            cursor += 1;
+        }
+        if cursor == len {
+            if bytes[len - 1] == b'/' && !current.inode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            return Ok(Some((current, all_static)));
+        }
+        let mut end = cursor;
+        while end < len && bytes[end] != b'/' {
+            end += 1;
+        }
+        let component = &input[cursor..end];
+        if component.len() > 255 {
+            return Err(FsError::NameTooLong);
+        }
+        if !current.inode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if euid != 0 {
+            let dac = current.inode.dac_meta()?;
+            if !crate::manager::permission_bits_allow_dac(
+                euid,
+                egid,
+                &[],
+                dac.perm,
+                dac.uid,
+                dac.gid,
+                false,
+                false,
+                true,
+            ) {
+                return Err(FsError::PermDenied);
+            }
+        }
+        if component == "." {
+            cursor = end;
+            continue;
+        }
+        if component == ".." {
+            return Ok(None);
+        }
+        let inode = current.mount.fs.lookup(&current.inode, component)?;
+        if inode.fs_id() != current.mount.fs.fs_id() {
+            return Err(FsError::CrossDev);
+        }
+        let mut next_rest = end;
+        while next_rest < len && bytes[next_rest] == b'/' {
+            next_rest += 1;
+        }
+        let is_last = next_rest == len;
+        let trailing_slash = is_last && end < len;
+        if inode.is_symlink() {
+            if is_last && !trailing_slash && matches!(final_link, FinalLink::Return) {
+                current.inode = inode;
+                current.epoch = view.epoch;
+                return Ok(Some((current, all_static)));
+            }
+            return Ok(None);
+        }
+        current.inode = inode;
+        current.epoch = view.epoch;
+        if has_submounts && current.inode.is_dir() {
+            let cur_ino = current.inode.ino();
+            if !bloom_valid || (view.covered_ino_bloom & (1u64 << (cur_ino & 63))) != 0 {
+                for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+                    let cur_ino = current.inode.ino();
+                    if bloom_valid && (view.covered_ino_bloom & (1u64 << (cur_ino & 63))) == 0 {
+                        break;
+                    }
+                    let cur_mount_id = current.mount.id;
+                    let cur_fs_id = current.inode.fs_id();
+                    let crossing = view.mounts.values().find(|mount| {
+                        mount.parent_id == cur_mount_id
+                            && mount.covered_fs_id == cur_fs_id
+                            && mount.covered_ino == cur_ino
+                            && mount.covered.is_some()
+                    });
+                    let Some(mount) = crossing else {
+                        break;
+                    };
+                    if euid != 0 {
+                        let dac = current.inode.dac_meta()?;
+                        if !crate::manager::permission_bits_allow_dac(
+                            euid,
+                            egid,
+                            &[],
+                            dac.perm,
+                            dac.uid,
+                            dac.gid,
+                            false,
+                            false,
+                            true,
+                        ) {
+                            return Err(FsError::PermDenied);
+                        }
+                    }
+                    mount.clear_expire_mark();
+                    current = mount.root(view.epoch);
+                    all_static &= is_static_topology_fs(&current.mount.fs);
+                }
+            }
+        }
+        cursor = end;
+    }
+}
+
+/// Zero-heap parent+leaf resolver for simple absolute paths in the root mount
+/// namespace. Returns `Ok(None)` whenever relative/`.`/`..`/symlink/edge cases
+/// require the full `resolve_parent_at` state machine.
+pub(crate) fn resolve_parent_abs_root_fast<'a>(
+    view: &MountView,
+    input: &'a str,
+    euid: u32,
+    egid: u32,
+) -> Result<Option<(ResolvedPath, &'a str, bool)>, FsError> {
+    if !input.starts_with('/') {
+        return Ok(None);
+    }
+    validate_path(input)?;
+    let bytes = input.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end == 0 {
+        return Ok(None);
+    }
+    let trailing = end < bytes.len();
+    let mut slash = end;
+    while slash > 0 && bytes[slash - 1] != b'/' {
+        slash -= 1;
+    }
+    let leaf = &input[slash..end];
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return Ok(None);
+    }
+    if leaf.len() > 255 {
+        return Err(FsError::NameTooLong);
+    }
+    let parent_str = if slash <= 1 { "/" } else { &input[..slash] };
+    let Some(parent) = resolve_abs_root_fast(view, parent_str, FinalLink::Follow, euid, egid)?
+    else {
+        return Ok(None);
+    };
+    if !parent.inode.is_dir() {
+        return Err(FsError::NotDir);
+    }
+    if euid != 0 {
+        let dac = parent.inode.dac_meta()?;
+        if !crate::manager::permission_bits_allow_dac(
+            euid,
+            egid,
+            &[],
+            dac.perm,
+            dac.uid,
+            dac.gid,
+            false,
+            false,
+            true,
+        ) {
+            return Err(FsError::PermDenied);
+        }
+    }
+    Ok(Some((parent, leaf, trailing)))
+}
+
 /// Encode spaces, tabs, newlines, and backslashes using standard Linux
 /// `/proc/mounts` (`mangle_path` / `getmntent`) octal escapes.
 fn write_escaped_mount_field(out: &mut mm::AdmittedString, value: &str) -> Result<(), FsError> {

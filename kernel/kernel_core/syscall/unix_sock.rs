@@ -645,6 +645,112 @@ fn parse_sendmsg_control(
 // Syscall Implementations
 // ============================================================================
 
+/// Single-PCB-lock fast path for `socket(AF_UNIX, type, protocol)` on cached
+/// root-user-ns tasks when LSM is permissive-noop. Eliminates 2 `PROCESS_TABLE`
+/// reads and 5 redundant `Process.lock()` acquisitions while preserving exact
+/// capability-table admission, FD reservation, and audit invariants.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_unix_socket_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: ProcessId,
+    creds: crate::process::CredentialIds,
+    net_ns_id_raw: u64,
+    type_: i32,
+    protocol: i32,
+) -> Option<SyscallResult> {
+    if !lsm::is_permissive_noop() {
+        return None;
+    }
+    let raw_ty = type_ as u32;
+    let cloexec = (raw_ty & SOCK_CLOEXEC) != 0;
+    let nonblock = (raw_ty & SOCK_NONBLOCK) != 0;
+    let clean_ty = raw_ty & !(SOCK_CLOEXEC | SOCK_NONBLOCK);
+    let ty = match UnixSockType::from_raw(clean_ty) {
+        Some(t) => t,
+        None => return Some(Err(SyscallError::EPROTOTYPE)),
+    };
+    if protocol != 0 {
+        return Some(Err(SyscallError::EPROTONOSUPPORT));
+    }
+
+    let descriptor = match crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject) {
+        Ok(d) => d,
+        Err(()) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let creator_ctx = lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, creds.euid, creds.egid);
+    let creator_cred = UnixPeerCred {
+        host_tgid: tgid,
+        host_uid: Some(creds.euid),
+        host_gid: Some(creds.egid),
+    };
+    let socket = match unix_socket::create_unix_socket(
+        ty,
+        cap::NamespaceId::new(net_ns_id_raw),
+        creator_ctx,
+        creator_cred,
+    ) {
+        Ok(s) => s,
+        Err(e) => return Some(Err(e)),
+    };
+    if nonblock {
+        socket.set_file_status_flags(crate::process::FILE_STATUS_NONBLOCK);
+    }
+
+    let rights = unix_default_rights(ty);
+    let cap_entry = cap::CapEntry::with_flags(
+        cap::CapObject::UnixSocket(cap::Socket::new(socket.id, socket.net_ns_id.raw())),
+        rights,
+        cap::CapFlags::empty(),
+    );
+    let mut descriptor = Some(descriptor);
+    let mut cap_entry = Some(cap_entry);
+    let installed = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let credentials = proc.shared_credentials();
+        let authorization = credentials
+            .try_begin_authorization()
+            .ok_or(SyscallError::EAGAIN)?;
+        let fd = proc
+            .reserve_fd_with_cloexec(cloexec)
+            .ok_or(SyscallError::EMFILE)?;
+        let cap_authority = proc.capability_table_authority();
+        let capability =
+            match prepare_cap_allocation_authorized(proc, &cap_authority, authorization) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = proc.cancel_fd_reservation(fd);
+                    return Err(e);
+                }
+            };
+        let cap_id = capability.cap_id();
+        let grant = capability.install(cap_entry.take().expect("unix cap_entry"));
+        let desc = descriptor
+            .take()
+            .expect("unix descriptor")
+            .finalize(UnixSocketFile::new_with_sock(cap_id, &socket));
+        if proc.install_reserved_fd(fd, desc).is_err() {
+            panic!("RF180-37: prepared AF_UNIX FD publication invariant failed");
+        }
+        let audited_cap_id = grant.audit();
+        debug_assert_eq!(cap_id, audited_cap_id);
+        Ok(fd as usize)
+    });
+    match installed {
+        Some(Ok(fd)) => Some(Ok(fd)),
+        Some(Err(e)) => {
+            unix_socket::close_unix_socket(socket.id);
+            drop(socket);
+            Some(Err(e))
+        }
+        None => {
+            unix_socket::close_unix_socket(socket.id);
+            drop(socket);
+            None
+        }
+    }
+}
+
 /// Create an `AF_UNIX` socket (`socket(AF_UNIX, type, protocol)`).
 pub(super) fn sys_unix_socket(type_: i32, protocol: i32) -> SyscallResult {
     let raw_ty = type_ as u32;
@@ -1105,6 +1211,23 @@ pub(super) fn sys_unix_sendto_resolved(
                 return Err(e);
             }
         }
+    } else if sock.ty == UnixSockType::Dgram && explicit_target.is_none() {
+        if len > 0 {
+            validate_user_ptr(buf, len)?;
+        }
+        match unix_socket::send_unix_dgram_direct(&sock, len, timeout, |off, dst| {
+            let src = unsafe { buf.add(off) };
+            copy_from_user(dst, src)
+        }) {
+            Ok(Some(n)) => return Ok(n),
+            Ok(None) => {}
+            Err(e) => {
+                if matches!(e, SyscallError::EPIPE) {
+                    maybe_deliver_sigpipe(flags);
+                }
+                return Err(e);
+            }
+        }
     }
 
     // Single-allocation path for DGRAM/SEQPACKET and fallback stream sends.
@@ -1263,6 +1386,13 @@ pub(super) fn sys_unix_recvfrom_resolved(
         })? {
             return Ok(n);
         }
+    } else if sock.ty == UnixSockType::Dgram && !is_peek && src_addr.is_null() {
+        if let Some(n) = unix_socket::recv_unix_dgram_fast(&sock, len, timeout, |off, slice| {
+            let dst = unsafe { buf.add(off) };
+            copy_to_user(dst, slice)
+        })? {
+            return Ok(n);
+        }
     }
 
     let staged = unix_socket::begin_unix_recv(&sock, len, is_peek, timeout)?;
@@ -1287,6 +1417,170 @@ pub(super) fn sys_unix_recvfrom_resolved(
             unix_socket::rollback_unix_recv(&sock, staged);
             Err(e)
         }
+    }
+}
+
+/// Tier-1 fast-leaf connected `AF_UNIX` (`SOCK_STREAM` / `SOCK_DGRAM`) non-blocking
+/// send (`sendto(fd, buf, len, flags, NULL, 0)` or `write(fd, buf, len)`).
+///
+/// Resolves `UnixSocketFile` + `CapRights::WRITE` under ONE `FilesTable` lock
+/// without `Process.lock()`, `PROCESS_TABLE.read()`, or `UNIX_TABLE.read()`,
+/// then copies directly from userspace into the peer's lock-free SPSC ring.
+/// Returns `None` whenever blocking, `EPIPE` (SIGPIPE delivery), `AF_INET`,
+/// non-connected, `SO_PASSCRED`, or slow-path `rx_queue` fallback is needed.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_sendto_unix_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fd: i32,
+    buf: *const u8,
+    len: usize,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 || (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 || len > UNIX_MAX_MSG_BYTES {
+        return None;
+    }
+    let resolved = crate::process::with_current_files_and_cap_locked_on_cpu(
+        cpu,
+        pid,
+        |files, cap_table, net_ns_id| {
+            let fd_ref = files.get_fd_direct(fd)?;
+            let usf = fd_ref.as_any().downcast_ref::<UnixSocketFile>()?;
+            let unix_id = usf.unix_id;
+            let cap_id = usf.cap_id_val();
+            let rights = cap_table
+                .with_entry(cap_id, |entry| {
+                    if !matches!(&entry.object, cap::CapObject::UnixSocket(h) if h.socket_id == unix_id)
+                    {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .ok()?
+                .ok()?;
+            if !rights.allows(cap::CapRights::WRITE) {
+                return Some(Err(SyscallError::EACCES));
+            }
+            let sock = usf.cached_sock_upgrade()?;
+            if sock.net_ns_id != net_ns_id {
+                return None;
+            }
+            Some(Ok(sock))
+        },
+    )??;
+    let sock = match resolved {
+        Ok(s) => s,
+        Err(e) => return Some(Err(e)),
+    };
+    if len > 0 {
+        if let Err(e) = validate_user_ptr(buf, len) {
+            return Some(Err(e));
+        }
+    }
+    let nonblock = (sock.file_status_flags() & 0o4000) != 0 || (flags & MSG_DONTWAIT) != 0;
+    let res = match sock.ty {
+        UnixSockType::Stream => unix_socket::send_unix_stream_direct(
+            &sock,
+            len,
+            UnixPeerCred::default(),
+            Some(0),
+            |off, dst| {
+                let src = unsafe { buf.add(off) };
+                copy_from_user(dst, src)
+            },
+        ),
+        UnixSockType::Dgram => {
+            unix_socket::send_unix_dgram_direct(&sock, len, Some(0), |off, dst| {
+                let src = unsafe { buf.add(off) };
+                copy_from_user(dst, src)
+            })
+        }
+        UnixSockType::SeqPacket => return None,
+    };
+    match res {
+        Ok(Some(n)) => Some(Ok(n)),
+        Ok(None) => None,
+        Err(SyscallError::EAGAIN) if !nonblock => None,
+        // EPIPE needs SIGPIPE delivery unless MSG_NOSIGNAL is set.
+        Err(SyscallError::EPIPE) if (flags & MSG_NOSIGNAL) == 0 => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Tier-1 fast-leaf connected `AF_UNIX` (`SOCK_STREAM` / `SOCK_DGRAM`) non-blocking
+/// receive (`recvfrom(fd, buf, len, flags, NULL, NULL)` or `read(fd, buf, len)`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_recvfrom_unix_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fd: i32,
+    buf: *mut u8,
+    len: usize,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if fd < 0 || (flags & !MSG_DONTWAIT) != 0 || len > MAX_RW_SIZE {
+        return None;
+    }
+    let resolved = crate::process::with_current_files_and_cap_locked_on_cpu(
+        cpu,
+        pid,
+        |files, cap_table, net_ns_id| {
+            let fd_ref = files.get_fd_direct(fd)?;
+            let usf = fd_ref.as_any().downcast_ref::<UnixSocketFile>()?;
+            let unix_id = usf.unix_id;
+            let cap_id = usf.cap_id_val();
+            let rights = cap_table
+                .with_entry(cap_id, |entry| {
+                    if !matches!(&entry.object, cap::CapObject::UnixSocket(h) if h.socket_id == unix_id)
+                    {
+                        return Err(SyscallError::EBADF);
+                    }
+                    Ok(entry.rights)
+                })
+                .ok()?
+                .ok()?;
+            if !rights.allows(cap::CapRights::READ) {
+                return Some(Err(SyscallError::EACCES));
+            }
+            let sock = usf.cached_sock_upgrade()?;
+            if sock.net_ns_id != net_ns_id {
+                return None;
+            }
+            Some(Ok(sock))
+        },
+    )??;
+    let sock = match resolved {
+        Ok(s) => s,
+        Err(e) => return Some(Err(e)),
+    };
+    if len > 0 {
+        if let Err(e) = validate_user_ptr_mut(buf, len) {
+            return Some(Err(e));
+        }
+    }
+    let nonblock = (sock.file_status_flags() & 0o4000) != 0 || (flags & MSG_DONTWAIT) != 0;
+    let res = match sock.ty {
+        UnixSockType::Stream if len > 0 => {
+            unix_socket::recv_unix_stream_fast(&sock, len, Some(0), |off, slice| {
+                let dst = unsafe { buf.add(off) };
+                copy_to_user(dst, slice)
+            })
+        }
+        UnixSockType::Dgram => {
+            unix_socket::recv_unix_dgram_fast(&sock, len, Some(0), |off, slice| {
+                let dst = unsafe { buf.add(off) };
+                copy_to_user(dst, slice)
+            })
+        }
+        _ => return None,
+    };
+    match res {
+        Ok(Some(n)) => Some(Ok(n)),
+        Ok(None) => None,
+        Err(SyscallError::EAGAIN) if !nonblock => None,
+        Err(e) => Some(Err(e)),
     }
 }
 

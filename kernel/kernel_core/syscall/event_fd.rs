@@ -63,27 +63,53 @@ fn resolve_timerfd(
     fd: i32,
     required_rights: cap::CapRights,
 ) -> Result<Arc<TimerFdInstance>, SyscallError> {
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (timerfd_id, cached) = crate::process::with_process_ref(pid, |process| {
-        let proc = process.lock();
-        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-        let Some(tfd_file) = fd_obj.as_any().downcast_ref::<TimerFdFile>() else {
-            return Err(SyscallError::EINVAL);
-        };
-        let expected_id = tfd_file.timerfd_id;
-        proc.capability_with_entry(tfd_file.cap_id_val(), |entry| {
-            if !entry.rights.contains(required_rights) {
-                return Err(SyscallError::EACCES);
-            }
-            match entry.object {
-                cap::CapObject::TimerFd(id) if id == expected_id => Ok(()),
-                _ => Err(SyscallError::EBADF),
-            }
+    let cpu = cpu_local::current_cpu_id();
+    let pid = crate::process::current_pid_on_cpu(cpu).ok_or(SyscallError::ESRCH)?;
+    let fast = crate::process::with_current_files_and_cap_locked_on_cpu(
+        cpu,
+        pid,
+        |files, cap_table, _ns| {
+            let fd_obj = files.get_fd_direct(fd).ok_or(SyscallError::EBADF)?;
+            let Some(tfd_file) = fd_obj.as_any().downcast_ref::<TimerFdFile>() else {
+                return Err(SyscallError::EINVAL);
+            };
+            let expected_id = tfd_file.timerfd_id;
+            cap_table
+                .with_entry(tfd_file.cap_id_val(), |entry| {
+                    if !entry.rights.contains(required_rights) {
+                        return Err(SyscallError::EACCES);
+                    }
+                    match entry.object {
+                        cap::CapObject::TimerFd(id) if id == expected_id => Ok(()),
+                        _ => Err(SyscallError::EBADF),
+                    }
+                })
+                .map_err(cap_error_to_syscall)??;
+            Ok((expected_id, tfd_file.upgrade_cached()))
+        },
+    );
+    let (timerfd_id, cached) = match fast {
+        Some(res) => res?,
+        None => crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+            let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            let Some(tfd_file) = fd_obj.as_any().downcast_ref::<TimerFdFile>() else {
+                return Err(SyscallError::EINVAL);
+            };
+            let expected_id = tfd_file.timerfd_id;
+            proc.capability_with_entry(tfd_file.cap_id_val(), |entry| {
+                if !entry.rights.contains(required_rights) {
+                    return Err(SyscallError::EACCES);
+                }
+                match entry.object {
+                    cap::CapObject::TimerFd(id) if id == expected_id => Ok(()),
+                    _ => Err(SyscallError::EBADF),
+                }
+            })
+            .map_err(cap_error_to_syscall)??;
+            Ok((expected_id, tfd_file.upgrade_cached()))
         })
-        .map_err(cap_error_to_syscall)??;
-        Ok((expected_id, tfd_file.upgrade_cached()))
-    })
-    .ok_or(SyscallError::ESRCH)??;
+        .ok_or(SyscallError::ESRCH)??,
+    };
     if let Some(tfd) = cached {
         return Ok(tfd);
     }

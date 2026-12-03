@@ -84,6 +84,45 @@ static RESCHED_CB: Once<ReschedCallback> = Once::new();
 /// after `init_syscall_percpu` (avoids arch ↔ kernel_core crate cycle).
 static KERNEL_GS_ASSERT: Once<fn()> = Once::new();
 
+/// Fast lock-free predicate registered by `sched` proving that a voluntary
+/// `sched_yield()` on `cpu` is a strict no-op (non-idle CPU, `published_queue_len <= 1`,
+/// no pending prev/affinity/balance/wake-kick work).
+static FAST_VOLUNTARY_YIELD_NOOP_CB: Once<fn(usize) -> bool> = Once::new();
+
+/// Register the fast-leaf voluntary-yield no-op check (call once from sched init).
+pub fn register_fast_voluntary_yield_noop_callback(cb: fn(usize) -> bool) {
+    let _ = FAST_VOLUNTARY_YIELD_NOOP_CB.call_once(|| cb);
+}
+
+#[inline]
+pub fn can_fast_voluntary_yield_noop(cpu: usize) -> bool {
+    FAST_VOLUNTARY_YIELD_NOOP_CB.get().is_some_and(|cb| cb(cpu))
+}
+
+/// Lock-free check for whether the syscall-return deferred-work & reschedule
+/// path has zero pending work on the current CPU.
+#[inline(always)]
+pub fn syscall_return_is_idle() -> bool {
+    let per_cpu = current_cpu();
+    DEFERRED_WORK_BITS.0.load(Ordering::Acquire) == 0
+        && !per_cpu.need_resched.load(Ordering::Acquire)
+        && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
+        && !net::has_pending_port_uncharges_fast()
+}
+
+/// Zero-call `GsBase` variant of [`syscall_return_is_idle`] for Tier-0 leaf
+/// dispatch (returns `false` before `GsBase` identity is active).
+#[inline(always)]
+pub fn syscall_return_is_idle_gs_fast() -> bool {
+    let Some(per_cpu) = cpu_local::try_current_cpu_gs_fast() else {
+        return false;
+    };
+    DEFERRED_WORK_BITS.0.load(Ordering::Acquire) == 0
+        && !per_cpu.need_resched.load(Ordering::Acquire)
+        && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
+        && !net::has_pending_port_uncharges_fast()
+}
+
 /// Register the P1-A kernel-GS entry-state checker (call once from arch init).
 pub fn register_kernel_gs_assert(f: fn()) {
     let _ = KERNEL_GS_ASSERT.call_once(|| f);
@@ -374,13 +413,13 @@ pub fn on_scheduler_tick() {
 /// deferred-work bits, zero per-CPU reschedule/housekeeping flags, and zero
 /// pending port uncharges exist, returns immediately without touching
 /// `wait_kick`, `CpuLocal`, or the indirect `RESCHED_CB` scheduler callback.
-#[inline]
+#[inline(always)]
 pub fn reschedule_if_needed_syscall_return() {
     let per_cpu = current_cpu();
     if DEFERRED_WORK_BITS.0.load(Ordering::Acquire) == 0
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
-        && !net::socket_table().has_pending_port_uncharges()
+        && !net::has_pending_port_uncharges_fast()
     {
         return;
     }
@@ -461,6 +500,8 @@ fn resolve_resched_dispatch(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<ReschedOrigin>) {
     // R169-5 FIX (D1-CGROUP-IRQ-L5): This is the full process-context
     // deferred-work drain — it performs BLOCKING Level-8 (sockets/tcp_conns

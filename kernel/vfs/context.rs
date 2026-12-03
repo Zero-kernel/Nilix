@@ -88,8 +88,7 @@ impl OperationContext {
         let pid = current_pid().ok_or(FsError::PermDenied)?;
         let root_mnt_ns_id = kernel_core::ROOT_MNT_NAMESPACE.id();
         let (credentials, namespace, user_namespace, fs, umask, cwd_omitted, tgid, seq0) =
-            kernel_core::process::with_process_ref(pid, |process| {
-                let proc = process.lock();
+            kernel_core::process::with_current_process_locked(pid, |proc| {
                 let seq0 = kernel_core::process::fs_ctx_mutation_seq();
                 let (fs, umask, cwd_omitted) = proc.fs.snapshot_for_open(need_cwd);
                 let mount_ns = if proc.mount_ns.id() == root_mnt_ns_id {

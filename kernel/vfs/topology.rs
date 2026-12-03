@@ -16,10 +16,20 @@ static TOPOLOGY: RwLock<()> = RwLock::new(());
 /// sequence observed under two `topology::read()` guards proves zero VFS
 /// structural or metadata mutations occurred in the interval.
 static TOPOLOGY_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Monotonic VFS structural/directory-permission version counter for
+/// `OPEN_PATH_CACHE`. Unlike `TOPOLOGY_SEQ`, non-directory inode metadata
+/// updates (e.g., regular-file `chmod`) do not alter path resolution or
+/// directory search bits, so cached path lookups stay valid across them.
+static STRUCTURAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 pub(crate) fn sequence() -> u64 {
     TOPOLOGY_SEQ.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn structural_sequence() -> u64 {
+    STRUCTURAL_SEQ.load(Ordering::Acquire)
 }
 
 pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
@@ -28,6 +38,7 @@ pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
 
 pub(crate) struct WriteGuard {
     lock: Option<RwLockWriteGuard<'static, ()>>,
+    structural: bool,
     deferred: Mutex<[Option<(usize, Arc<dyn DeferredDrain>)>; 8]>,
 }
 
@@ -35,12 +46,30 @@ pub(crate) fn write() -> WriteGuard {
     let lock = TOPOLOGY.write();
     // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+    // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+    STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
     // Invalidate all per-CPU open-path cache entries while holding the exclusive
     // topology write lock (zero readers active, and before unlink/umount removes
     // any live directory/mount reference so cached Arcs never drop the last ref).
     crate::manager::operations::clear_open_path_cache();
     WriteGuard {
         lock: Some(lock),
+        structural: true,
+        deferred: Mutex::new(core::array::from_fn(|_| None)),
+    }
+}
+
+/// Exclusive VFS write transaction for inode metadata mutations (`chmod`) that
+/// bumps `TOPOLOGY_SEQ` (preserving `observe -> revalidate` consistency) without
+/// flushing `OPEN_PATH_CACHE` unless `mark_structural()` is called (e.g. when
+/// mutating a directory's permission bits).
+pub(crate) fn write_inode_metadata() -> WriteGuard {
+    let lock = TOPOLOGY.write();
+    // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+    TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+    WriteGuard {
+        lock: Some(lock),
+        structural: false,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
 }
@@ -75,6 +104,17 @@ impl WriteGuard {
             gid,
         }
     }
+
+    /// Upgrade an inode-metadata write guard to structural (flushing `OPEN_PATH_CACHE`
+    /// and bumping `STRUCTURAL_SEQ`), used when `chmod` targets a directory.
+    pub(crate) fn mark_structural(&mut self) {
+        if !self.structural {
+            self.structural = true;
+            // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+            STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+            crate::manager::operations::clear_open_path_cache();
+        }
+    }
 }
 
 impl Drop for WriteGuard {
@@ -82,6 +122,10 @@ impl Drop for WriteGuard {
         if let Some(lock) = self.lock.take() {
             // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
             TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+            if self.structural {
+                // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+                STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+            }
             drop(lock);
         }
         for owner in self.deferred.get_mut().iter_mut() {
