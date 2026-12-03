@@ -2995,8 +2995,9 @@ extern "C" fn timer_interrupt_body(
         x86_interrupts::disable();
         debug_assert!(!x86_interrupts::are_enabled());
         // If the tracer approved a caught signal during this timer-IRQ stop,
-        // build the user signal frame immediately using the preserved/edited
-        // `siginfo_t` so execution jumps straight to the handler on IRETQ.
+        // build the user signal frame immediately via the stack-growing task-context
+        // path (matching `#DB`/`#BP` stops) so a CPU-bound tracee whose frame
+        // extends below the committed stack floor never loops deferring delivery.
         if ptrace_deliver_handler {
             if let Some(pid) = kernel_core::process::current_pid() {
                 if let Some((
@@ -3026,18 +3027,30 @@ extern "C" fn timer_interrupt_body(
                         irq_restore_fpu();
                         state
                     };
-                    if let Some(redir) = kernel_core::syscall::try_deliver_signal_on_irq_return(
+                    x86_interrupts::enable();
+                    let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
                         pid as u64, rip, rsp, rflags, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9,
                         r10, r11, r12, r13, r14, r15, &fpu_state,
-                    ) {
-                        gpr.rax = 0;
-                        gpr.rdi = redir.rdi;
-                        gpr.rsi = redir.rsi;
-                        gpr.rdx = redir.rdx;
-                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(redir.handler_rip);
-                        stack_frame.stack_pointer = x86_64::VirtAddr::new(redir.handler_rsp);
-                        stack_frame.cpu_flags =
-                            x86_64::registers::rflags::RFlags::from_bits_truncate(redir.new_rflags);
+                    );
+                    x86_interrupts::disable();
+                    match outcome {
+                        kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                            gpr.rax = 0;
+                            gpr.rdi = redir.rdi;
+                            gpr.rsi = redir.rsi;
+                            gpr.rdx = redir.rdx;
+                            stack_frame.instruction_pointer =
+                                x86_64::VirtAddr::new(redir.handler_rip);
+                            stack_frame.stack_pointer = x86_64::VirtAddr::new(redir.handler_rsp);
+                            stack_frame.cpu_flags =
+                                x86_64::registers::rflags::RFlags::from_bits_truncate(
+                                    redir.new_rflags,
+                                );
+                        }
+                        kernel_core::syscall::ExceptionSignalOutcome::Fatal(code) => {
+                            kernel_core::process::terminate_group_self_and_halt(pid, code);
+                        }
+                        kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {}
                     }
                 }
             }
