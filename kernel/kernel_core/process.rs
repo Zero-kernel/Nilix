@@ -2434,6 +2434,10 @@ pub struct MmState {
     /// Cloned on `fork()` and split in lockstep with `mmap_regions`.
     pub file_regions: mm::AdmittedMap<usize, FileMmapRegion>,
 
+    /// Wave 9: `mseal(462)` sealed virtual-address intervals `[start, end)` keyed by
+    /// `start`. Inherited across `fork()` and cleared on `execve()`.
+    pub sealed_ranges: mm::AdmittedMap<usize, usize>,
+
     /// N3.3: Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
     /// segments (main executable + optional `PT_INTERP` dynamic linker), shared
     /// via `Arc` across `fork()` so RELRO `mprotect` visibility requires zero
@@ -2684,12 +2688,71 @@ pub struct MmState {
 }
 
 impl MmState {
+    /// Wave 9: Check if any byte in `[start, end)` overlaps a sealed range (`mseal(462)`).
+    #[inline]
+    pub fn is_range_sealed(&self, start: usize, end: usize) -> bool {
+        if self.sealed_ranges.is_empty() || start >= end {
+            return false;
+        }
+        if let Some((_, &prev_end)) = self.sealed_ranges.range(..start).next_back() {
+            if prev_end > start {
+                return true;
+            }
+        }
+        if let Some((&next_start, _)) = self.sealed_ranges.range(start..end).next() {
+            if next_start < end {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Wave 9: Record `[start, end)` as sealed, coalescing adjacent/overlapping intervals.
+    pub fn seal_range(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if start >= end {
+            return Ok(());
+        }
+        let mut merged_start = start;
+        let mut merged_end = end;
+        if let Some((&ps, &pe)) = self.sealed_ranges.range(..=start).next_back() {
+            if pe >= start {
+                merged_start = ps;
+                merged_end = merged_end.max(pe);
+            }
+        }
+        let mut to_remove: mm::AdmittedVec<usize> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        for (&s, &e) in self.sealed_ranges.range(merged_start..=merged_end) {
+            if s <= merged_end {
+                merged_end = merged_end.max(e);
+                to_remove
+                    .try_push(s)
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        if to_remove.is_empty() && self.sealed_ranges.len() >= 1024 {
+            return Err(crate::syscall::SyscallError::ENOMEM);
+        }
+        for &k in to_remove.as_slice() {
+            let _ = self.sealed_ranges.remove(&k);
+        }
+        self.sealed_ranges
+            .try_insert(merged_start, merged_end)
+            .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        Ok(())
+    }
+
     pub fn new(next_mmap_addr: usize) -> Self {
         Self {
             // R186-4 FIX: Initialize with CoreProcess HeapClass for admission control
             mmap_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             shared_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             elf_segments: None,
             brk_start: 0,
             brk: 0,
@@ -5395,6 +5458,9 @@ pub struct Process {
     /// 如果设置，表示进程使用 OpenBSD 风格的 pledge 沙箱
     pub pledge_state: Option<PledgeState>,
 
+    /// Wave 9: Landlock unprivileged sandboxing domain stack (inherited across fork/clone/exec).
+    pub landlock_domain: Option<Arc<crate::syscall::LandlockDomain>>,
+
     /// R26-3: 标记当前是否正在安装 seccomp 过滤器
     /// 在安装期间拒绝创建新线程，防止 TSYNC 竞态绕过
     pub seccomp_installing: bool,
@@ -6174,6 +6240,7 @@ impl Process {
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
                 pledge_state: _,
+                landlock_domain: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
                 spec_ctrl_flags: _,
@@ -6373,6 +6440,7 @@ impl Process {
         // Seccomp/Pledge 沙箱 (默认无限制)
         addr_of_mut!((*dst).seccomp_state).write(SeccompState::new());
         addr_of_mut!((*dst).pledge_state).write(None);
+        addr_of_mut!((*dst).landlock_domain).write(None);
         // R26-3: seccomp 安装状态标志
         addr_of_mut!((*dst).seccomp_installing).write(false);
         // Issue #109 §4.1: no seccomp/pledge filters installed at birth.
@@ -9000,6 +9068,7 @@ fn try_recycle_reaped_pcb(
             proc.pi_boost_reservation = None;
             proc.seccomp_state = SeccompState::new();
             proc.pledge_state = None;
+            proc.landlock_domain = None;
             proc.rt_sigqueue = crate::signal::RtSigQueue::new();
             #[cfg(feature = "kcov")]
             {
@@ -9320,6 +9389,7 @@ fn try_pop_recycled_pcb_for_fork(
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
                 pledge_state: _,
+                landlock_domain: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
                 spec_ctrl_flags: _,

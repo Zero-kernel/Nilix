@@ -2973,6 +2973,10 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
     if let Some(res) = super::net_ioctl::try_socket_ioctl(fd, cmd, arg) {
         return res;
     }
+    // Wave 9: Dispatch userfaultfd (`UFFDIO_*`) and perf_event (`PERF_EVENT_IOC_*`) ioctls.
+    if let Some(res) = super::wave9_p2::try_wave9_ioctl(fd, cmd, arg) {
+        return res;
+    }
 
     // N4.6: Generic file-descriptor ioctls valid on sockets, pipes, and regular fds.
     const FIONBIO: u64 = 0x5421; // Set/clear O_NONBLOCK

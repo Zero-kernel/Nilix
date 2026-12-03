@@ -1751,6 +1751,7 @@ pub(super) fn sys_clone(
         child.inherit_sched_from(&parent);
         child.seccomp_state = parent_seccomp_state;
         child.pledge_state = parent_pledge_state;
+        child.landlock_domain = parent.landlock_domain.clone();
         child.spec_ctrl_flags.store(
             parent
                 .spec_ctrl_flags
