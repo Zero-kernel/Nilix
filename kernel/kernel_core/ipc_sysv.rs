@@ -297,8 +297,9 @@ fn check_ipc_dac(
     has_cap_ipc_owner: bool,
     want_read: bool,
     want_write: bool,
+    want_exec: bool,
 ) -> Result<(), SyscallError> {
-    if euid == 0 || has_cap_ipc_owner {
+    if has_cap_ipc_owner {
         return Ok(());
     }
     let shift = if euid == perm.uid || euid == perm.cuid {
@@ -315,15 +316,45 @@ fn check_ipc_dac(
     if want_write && (bits & 0o2) == 0 {
         return Err(SyscallError::EACCES);
     }
+    if want_exec && (bits & 0o1) == 0 {
+        return Err(SyscallError::EACCES);
+    }
     Ok(())
 }
 
 #[inline]
 fn check_ipc_owner(perm: &IpcPerm, euid: u32, has_cap_sys_admin: bool) -> Result<(), SyscallError> {
-    if euid == 0 || has_cap_sys_admin || euid == perm.uid || euid == perm.cuid {
+    if has_cap_sys_admin || euid == perm.uid || euid == perm.cuid {
         Ok(())
     } else {
         Err(SyscallError::EPERM)
+    }
+}
+
+/// RAII token representing one incremented `shm_nattch` reference from
+/// `shm_prepare_attach`. Call [`Self::disarm`] strictly when transferring
+/// ownership to a `SharedAnonRegion` (whose `Drop` calls `shm_on_detach`).
+pub struct ShmAttachToken {
+    shm_id: Option<i32>,
+}
+
+impl ShmAttachToken {
+    #[inline]
+    pub fn shm_id(&self) -> Option<i32> {
+        self.shm_id
+    }
+
+    #[inline]
+    pub fn disarm(mut self) -> Option<i32> {
+        self.shm_id.take()
+    }
+}
+
+impl Drop for ShmAttachToken {
+    fn drop(&mut self) {
+        if let Some(id) = self.shm_id.take() {
+            shm_on_detach(id);
+        }
     }
 }
 
@@ -372,23 +403,28 @@ pub fn shm_get(
     let mode_bits = (shmflg as u32) & 0o777;
 
     if key != IPC_PRIVATE {
-        let existing_id = SHM_KEYS.read().get(&(ipc_ns_id, key)).copied();
-        if let Some(id) = existing_id {
+        let table = SHM_TABLE.read();
+        let keys = SHM_KEYS.read();
+        if let Some(&id) = keys.get(&(ipc_ns_id, key)) {
             if create && excl {
                 return Err(SyscallError::EEXIST);
             }
-            let seg = SHM_TABLE
-                .read()
-                .get(&id)
-                .cloned()
-                .ok_or(SyscallError::ENOENT)?;
+            let seg = table.get(&id).cloned().ok_or(SyscallError::ENOENT)?;
             let inner = seg.inner.lock();
             if size > inner.segsz {
                 return Err(SyscallError::EINVAL);
             }
             let want_r = (mode_bits & 0o444) != 0;
             let want_w = (mode_bits & 0o222) != 0;
-            check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, want_r, want_w)?;
+            check_ipc_dac(
+                &inner.perm,
+                euid,
+                egid,
+                has_cap_ipc_owner,
+                want_r,
+                want_w,
+                false,
+            )?;
             return Ok(id);
         }
         if !create {
@@ -453,6 +489,17 @@ pub fn shm_get(
                 if size > inner.segsz {
                     return Err(SyscallError::EINVAL);
                 }
+                let want_r = (mode_bits & 0o444) != 0;
+                let want_w = (mode_bits & 0o222) != 0;
+                check_ipc_dac(
+                    &inner.perm,
+                    euid,
+                    egid,
+                    has_cap_ipc_owner,
+                    want_r,
+                    want_w,
+                    false,
+                )?;
                 return Ok(existing_id);
             }
         }
@@ -473,18 +520,24 @@ pub fn shm_get(
     Ok(id)
 }
 
-/// Validate DAC permissions and return `(aligned_len, backing)` for `shmat(2)`.
-/// Increments `nattch` optimistically; caller must call `shm_on_detach` if
-/// mapping fails before installing the `SharedAnonRegion`.
+/// Validate DAC permissions and return `(aligned_len, backing, attach_token)` for `shmat(2)`.
+/// The returned [`ShmAttachToken`] owns the single `nattch` increment and
+/// transfers it to `SharedAnonRegion` on mapping commit, guaranteeing exactly
+/// one decrement on any error or detach path.
+#[allow(clippy::too_many_arguments)]
 pub fn shm_prepare_attach(
     ipc_ns_id: u64,
     shmid: i32,
     rdonly: bool,
+    want_exec: bool,
     pid: i32,
     euid: u32,
     egid: u32,
     has_cap_ipc_owner: bool,
-) -> Result<(usize, Arc<SharedAnonPages>), SyscallError> {
+) -> Result<(usize, Arc<SharedAnonPages>, ShmAttachToken), SyscallError> {
+    if want_exec && !rdonly {
+        return Err(SyscallError::EACCES);
+    }
     let seg = SHM_TABLE
         .read()
         .get(&shmid)
@@ -494,12 +547,26 @@ pub fn shm_prepare_attach(
     if inner.ipc_ns_id != ipc_ns_id {
         return Err(SyscallError::EINVAL);
     }
-    check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, !rdonly)?;
+    check_ipc_dac(
+        &inner.perm,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+        true,
+        !rdonly,
+        want_exec,
+    )?;
     let aligned_len = (inner.segsz + 0xfff) & !0xfff;
     inner.nattch = inner.nattch.saturating_add(1);
     inner.atime = now_unix_sec();
     inner.lpid = pid;
-    Ok((aligned_len, Arc::clone(&inner.backing)))
+    Ok((
+        aligned_len,
+        Arc::clone(&inner.backing),
+        ShmAttachToken {
+            shm_id: Some(shmid),
+        },
+    ))
 }
 
 /// Called from `fork()` when a child inherits an attached SysV SHM mapping.
@@ -553,7 +620,15 @@ pub fn shm_stat(
     if inner.ipc_ns_id != ipc_ns_id {
         return Err(SyscallError::EINVAL);
     }
-    check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, false)?;
+    check_ipc_dac(
+        &inner.perm,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+        true,
+        false,
+        false,
+    )?;
     Ok(ShmidDs {
         shm_perm: inner.perm,
         shm_segsz: inner.segsz,
@@ -714,23 +789,28 @@ pub fn sem_get(
     let mode_bits = (semflg as u32) & 0o777;
 
     if key != IPC_PRIVATE {
-        let existing_id = SEM_KEYS.read().get(&(ipc_ns_id, key)).copied();
-        if let Some(id) = existing_id {
+        let table = SEM_TABLE.read();
+        let keys = SEM_KEYS.read();
+        if let Some(&id) = keys.get(&(ipc_ns_id, key)) {
             if create && excl {
                 return Err(SyscallError::EEXIST);
             }
-            let arr = SEM_TABLE
-                .read()
-                .get(&id)
-                .cloned()
-                .ok_or(SyscallError::ENOENT)?;
+            let arr = table.get(&id).cloned().ok_or(SyscallError::ENOENT)?;
             let inner = arr.inner.lock();
             if nsems > 0 && (nsems as usize) > inner.sems.len() {
                 return Err(SyscallError::EINVAL);
             }
             let want_r = (mode_bits & 0o444) != 0;
             let want_w = (mode_bits & 0o222) != 0;
-            check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, want_r, want_w)?;
+            check_ipc_dac(
+                &inner.perm,
+                euid,
+                egid,
+                has_cap_ipc_owner,
+                want_r,
+                want_w,
+                false,
+            )?;
             return Ok(id);
         }
         if !create {
@@ -787,7 +867,24 @@ pub fn sem_get(
             if create && excl {
                 return Err(SyscallError::EEXIST);
             }
-            return Ok(existing_id);
+            if let Some(arr) = table.get(&existing_id) {
+                let inner = arr.inner.lock();
+                if nsems > 0 && (nsems as usize) > inner.sems.len() {
+                    return Err(SyscallError::EINVAL);
+                }
+                let want_r = (mode_bits & 0o444) != 0;
+                let want_w = (mode_bits & 0o222) != 0;
+                check_ipc_dac(
+                    &inner.perm,
+                    euid,
+                    egid,
+                    has_cap_ipc_owner,
+                    want_r,
+                    want_w,
+                    false,
+                )?;
+                return Ok(existing_id);
+            }
         }
     }
     if table.len() >= SEM_MAX_ARRAYS {
@@ -851,6 +948,7 @@ pub fn sem_timedop(
                 has_cap_ipc_owner,
                 need_read,
                 need_write,
+                false,
             )?;
 
             let nsems = inner.sems.len();
@@ -893,35 +991,61 @@ pub fn sem_timedop(
             }
 
             if can_apply {
-                // Validate/record SEM_UNDO adjustments before committing values.
-                let has_undo = ops
-                    .iter()
-                    .any(|op| (op.sem_flg & SEM_UNDO) != 0 && op.sem_op != 0);
-                if has_undo {
+                // Stage and validate ALL SEM_UNDO deltas atomically BEFORE
+                // mutating SEM_UNDO_TABLE or semaphore values.
+                let mut staged_undo: [(u16, i32); SEM_MAX_OPS] = [(0, 0); SEM_MAX_OPS];
+                let mut staged_len = 0usize;
+                for op in ops {
+                    if (op.sem_flg & SEM_UNDO) != 0 && op.sem_op != 0 {
+                        if let Some(slot) = staged_undo[..staged_len]
+                            .iter_mut()
+                            .find(|(num, _)| *num == op.sem_num)
+                        {
+                            slot.1 = slot.1.saturating_sub(op.sem_op as i32);
+                        } else {
+                            staged_undo[staged_len] = (op.sem_num, -(op.sem_op as i32));
+                            staged_len += 1;
+                        }
+                    }
+                }
+                if staged_len > 0 {
                     let mut undo = SEM_UNDO_TABLE.lock();
-                    for op in ops {
-                        if (op.sem_flg & SEM_UNDO) != 0 && op.sem_op != 0 {
-                            let key = (tgid, semid, op.sem_num);
-                            let cur = undo.get(&key).copied().unwrap_or(0);
-                            let next_adj = cur - (op.sem_op as i32);
-                            if !(-SEM_VMX..=SEM_VMX).contains(&next_adj) {
-                                return Err(SyscallError::ERANGE);
+                    let mut final_vals: [(u16, i32, bool); SEM_MAX_OPS] =
+                        [(0, 0, false); SEM_MAX_OPS];
+                    let mut new_keys = 0usize;
+                    for (i, &(sem_num, delta)) in staged_undo[..staged_len].iter().enumerate() {
+                        let key = (tgid, semid, sem_num);
+                        let cur_opt = undo.get(&key).copied();
+                        let cur = cur_opt.unwrap_or(0);
+                        let next_adj = cur.saturating_add(delta);
+                        if !(-SEM_VMX..=SEM_VMX).contains(&next_adj) {
+                            return Err(SyscallError::ERANGE);
+                        }
+                        let existed = cur_opt.is_some();
+                        if !existed && next_adj != 0 {
+                            new_keys += 1;
+                        }
+                        final_vals[i] = (sem_num, next_adj, existed);
+                    }
+                    if new_keys > 0 {
+                        undo.try_reserve(new_keys)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                    // All validations and reservations succeeded: commit atomically.
+                    for &(sem_num, next_adj, existed) in &final_vals[..staged_len] {
+                        let key = (tgid, semid, sem_num);
+                        if next_adj == 0 {
+                            if undo.remove(&key).is_some() {
+                                SEM_UNDO_ACTIVE.fetch_sub(1, Ordering::Release);
                             }
-                            if next_adj == 0 {
-                                if undo.remove(&key).is_some() {
-                                    SEM_UNDO_ACTIVE.fetch_sub(1, Ordering::Release);
-                                }
-                            } else {
-                                let existed = undo.get(&key).is_some();
-                                undo.try_insert(key, next_adj)
-                                    .map_err(|_| SyscallError::ENOMEM)?;
-                                if !existed {
-                                    let _ = SEM_UNDO_ACTIVE.fetch_update(
-                                        Ordering::AcqRel,
-                                        Ordering::Relaxed,
-                                        |v| v.checked_add(1),
-                                    );
-                                }
+                        } else {
+                            let _ = undo.try_insert(key, next_adj);
+                            if !existed {
+                                let _ = SEM_UNDO_ACTIVE.fetch_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Relaxed,
+                                    |v| v.checked_add(1),
+                                );
                             }
                         }
                     }
@@ -1061,6 +1185,28 @@ fn exit_sem_undo_slow(tgid: usize) {
     }
 }
 
+fn clear_sem_undo_entries(semid: i32, sem_num_filter: Option<u16>) {
+    if SEM_UNDO_ACTIVE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut undo = SEM_UNDO_TABLE.lock();
+    let mut to_remove: AdmittedVec<(usize, i32, u16)> = AdmittedVec::new(HeapClass::CoreProcess);
+    for (&(t, sid, snum), _) in undo.iter() {
+        if sid == semid && sem_num_filter.is_none_or(|f| f == snum) {
+            let _ = to_remove.try_push((t, sid, snum));
+        }
+    }
+    let mut removed = 0usize;
+    for &k in to_remove.as_slice() {
+        if undo.remove(&k).is_some() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        SEM_UNDO_ACTIVE.fetch_sub(removed, Ordering::Release);
+    }
+}
+
 pub fn sem_ctl_stat(
     ipc_ns_id: u64,
     semid: i32,
@@ -1077,7 +1223,15 @@ pub fn sem_ctl_stat(
     if inner.ipc_ns_id != ipc_ns_id || inner.removed {
         return Err(SyscallError::EINVAL);
     }
-    check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, false)?;
+    check_ipc_dac(
+        &inner.perm,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+        true,
+        false,
+        false,
+    )?;
     Ok(SemidDs {
         sem_perm: inner.perm,
         sem_otime: inner.otime,
@@ -1191,26 +1345,67 @@ pub fn sem_ctl_single(
         }
         match cmd {
             GETVAL => {
-                check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, false)?;
+                check_ipc_dac(
+                    &inner.perm,
+                    euid,
+                    egid,
+                    has_cap_ipc_owner,
+                    true,
+                    false,
+                    false,
+                )?;
                 (inner.sems.as_slice()[idx].val as usize, false)
             }
             GETPID => {
-                check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, false)?;
+                check_ipc_dac(
+                    &inner.perm,
+                    euid,
+                    egid,
+                    has_cap_ipc_owner,
+                    true,
+                    false,
+                    false,
+                )?;
                 (inner.sems.as_slice()[idx].pid as usize, false)
             }
             GETNCNT => {
-                check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, false)?;
+                check_ipc_dac(
+                    &inner.perm,
+                    euid,
+                    egid,
+                    has_cap_ipc_owner,
+                    true,
+                    false,
+                    false,
+                )?;
                 (inner.sems.as_slice()[idx].ncnt as usize, false)
             }
             GETZCNT => {
-                check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, false)?;
+                check_ipc_dac(
+                    &inner.perm,
+                    euid,
+                    egid,
+                    has_cap_ipc_owner,
+                    true,
+                    false,
+                    false,
+                )?;
                 (inner.sems.as_slice()[idx].zcnt as usize, false)
             }
             SETVAL => {
-                check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, false, true)?;
+                check_ipc_dac(
+                    &inner.perm,
+                    euid,
+                    egid,
+                    has_cap_ipc_owner,
+                    false,
+                    true,
+                    false,
+                )?;
                 if !(0..=SEM_VMX).contains(&setval) {
                     return Err(SyscallError::ERANGE);
                 }
+                clear_sem_undo_entries(semid, Some(semnum as u16));
                 inner.sems.as_mut_slice()[idx].val = setval;
                 inner.sems.as_mut_slice()[idx].pid = pid;
                 inner.ctime = now_unix_sec();
@@ -1241,7 +1436,15 @@ pub fn sem_ctl_getall(
     if inner.ipc_ns_id != ipc_ns_id || inner.removed {
         return Err(SyscallError::EINVAL);
     }
-    check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, false)?;
+    check_ipc_dac(
+        &inner.perm,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+        true,
+        false,
+        false,
+    )?;
     let mut out: AdmittedVec<u16> = AdmittedVec::new(HeapClass::CoreProcess);
     out.try_reserve(inner.sems.len())
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -1271,7 +1474,15 @@ pub fn sem_ctl_setall(
         if inner.ipc_ns_id != ipc_ns_id || inner.removed {
             return Err(SyscallError::EINVAL);
         }
-        check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, false, true)?;
+        check_ipc_dac(
+            &inner.perm,
+            euid,
+            egid,
+            has_cap_ipc_owner,
+            false,
+            true,
+            false,
+        )?;
         if vals.len() != inner.sems.len() {
             return Err(SyscallError::EINVAL);
         }
@@ -1280,6 +1491,7 @@ pub fn sem_ctl_setall(
                 return Err(SyscallError::ERANGE);
             }
         }
+        clear_sem_undo_entries(semid, None);
         for (s, &v) in inner.sems.as_mut_slice().iter_mut().zip(vals.iter()) {
             s.val = v as i32;
             s.pid = pid;
@@ -1386,20 +1598,25 @@ pub fn msg_get(
     let mode_bits = (msgflg as u32) & 0o777;
 
     if key != IPC_PRIVATE {
-        let existing_id = MSG_KEYS.read().get(&(ipc_ns_id, key)).copied();
-        if let Some(id) = existing_id {
+        let table = MSG_TABLE.read();
+        let keys = MSG_KEYS.read();
+        if let Some(&id) = keys.get(&(ipc_ns_id, key)) {
             if create && excl {
                 return Err(SyscallError::EEXIST);
             }
-            let q = MSG_TABLE
-                .read()
-                .get(&id)
-                .cloned()
-                .ok_or(SyscallError::ENOENT)?;
+            let q = table.get(&id).cloned().ok_or(SyscallError::ENOENT)?;
             let inner = q.inner.lock();
             let want_r = (mode_bits & 0o444) != 0;
             let want_w = (mode_bits & 0o222) != 0;
-            check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, want_r, want_w)?;
+            check_ipc_dac(
+                &inner.perm,
+                euid,
+                egid,
+                has_cap_ipc_owner,
+                want_r,
+                want_w,
+                false,
+            )?;
             return Ok(id);
         }
         if !create {
@@ -1451,7 +1668,21 @@ pub fn msg_get(
             if create && excl {
                 return Err(SyscallError::EEXIST);
             }
-            return Ok(existing_id);
+            if let Some(existing_q) = table.get(&existing_id) {
+                let inner = existing_q.inner.lock();
+                let want_r = (mode_bits & 0o444) != 0;
+                let want_w = (mode_bits & 0o222) != 0;
+                check_ipc_dac(
+                    &inner.perm,
+                    euid,
+                    egid,
+                    has_cap_ipc_owner,
+                    want_r,
+                    want_w,
+                    false,
+                )?;
+                return Ok(existing_id);
+            }
         }
     }
     if table.len() >= MSG_MAX_QUEUES {
@@ -1507,7 +1738,15 @@ pub fn msg_send(
             if inner.ipc_ns_id != ipc_ns_id {
                 return Err(SyscallError::EINVAL);
             }
-            check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, false, true)?;
+            check_ipc_dac(
+                &inner.perm,
+                euid,
+                egid,
+                has_cap_ipc_owner,
+                false,
+                true,
+                false,
+            )?;
             let fits = inner.cbytes.saturating_add(payload.len()) <= inner.qbytes
                 && inner.msgs.len() < 1024;
             if fits {
@@ -1570,7 +1809,15 @@ pub fn msg_recv(
             if inner.ipc_ns_id != ipc_ns_id {
                 return Err(SyscallError::EINVAL);
             }
-            check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, false)?;
+            check_ipc_dac(
+                &inner.perm,
+                euid,
+                egid,
+                has_cap_ipc_owner,
+                true,
+                false,
+                false,
+            )?;
 
             let found_idx: Option<usize> = if copy_mode {
                 if msgtyp < 0 {
@@ -1654,7 +1901,15 @@ pub fn msg_ctl_stat(
     if inner.ipc_ns_id != ipc_ns_id || inner.removed {
         return Err(SyscallError::EINVAL);
     }
-    check_ipc_dac(&inner.perm, euid, egid, has_cap_ipc_owner, true, false)?;
+    check_ipc_dac(
+        &inner.perm,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+        true,
+        false,
+        false,
+    )?;
     Ok(MsqidDs {
         msg_perm: inner.perm,
         msg_stime: inner.stime,
@@ -1688,7 +1943,7 @@ pub fn msg_ctl_set(
     }
     check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
     let new_qbytes = ds.msg_qbytes as usize;
-    if new_qbytes > MSG_DEFAULT_QBYTES && !has_cap_sys_admin && euid != 0 {
+    if new_qbytes > MSG_DEFAULT_QBYTES && !has_cap_sys_admin {
         return Err(SyscallError::EPERM);
     }
     if new_qbytes > MSG_HARD_QBYTES {
@@ -1855,10 +2110,11 @@ fn check_mq_dac(
     mode: u32,
     euid: u32,
     egid: u32,
+    has_cap_dac_override: bool,
     want_read: bool,
     want_write: bool,
 ) -> Result<(), SyscallError> {
-    if euid == 0 {
+    if has_cap_dac_override {
         return Ok(());
     }
     let shift = if euid == uid {
@@ -1878,15 +2134,49 @@ fn check_mq_dac(
     Ok(())
 }
 
+fn open_existing_mq_locked(
+    table: &AdmittedMap<u64, Arc<PosixMq>>,
+    existing_id: u64,
+    create: bool,
+    excl: bool,
+    euid: u32,
+    egid: u32,
+    has_cap_dac_override: bool,
+    want_read: bool,
+    want_write: bool,
+) -> Result<u64, SyscallError> {
+    if create && excl {
+        return Err(SyscallError::EEXIST);
+    }
+    let mq = table.get(&existing_id).ok_or(SyscallError::ENOENT)?;
+    let inner = mq.inner.lock();
+    check_mq_dac(
+        inner.uid,
+        inner.gid,
+        inner.mode,
+        euid,
+        egid,
+        has_cap_dac_override,
+        want_read,
+        want_write,
+    )?;
+    let _ = mq
+        .open_handles
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+    Ok(existing_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mq_open(
     ipc_ns_id: u64,
     name: &str,
     oflag: u32,
     mode: u32,
+    umask: u32,
     attr: Option<MqAttr>,
     euid: u32,
     egid: u32,
+    has_cap_dac_override: bool,
 ) -> Result<u64, SyscallError> {
     let clean = validate_mq_name(name)?;
     let accmode = oflag & O_ACCMODE_MQ;
@@ -1903,23 +2193,23 @@ pub fn mq_open(
             .map_err(|_| SyscallError::ENOMEM)?,
     );
 
-    if let Some(&existing_id) = MQ_NAMES.read().get(&(ipc_ns_id, name_key)) {
-        if create && excl {
-            return Err(SyscallError::EEXIST);
+    // Canonical registry lock order everywhere: MQ_TABLE -> MQ_NAMES.
+    {
+        let table = MQ_TABLE.read();
+        let names = MQ_NAMES.read();
+        if let Some(&existing_id) = names.get(&(ipc_ns_id, name_key)) {
+            return open_existing_mq_locked(
+                &table,
+                existing_id,
+                create,
+                excl,
+                euid,
+                egid,
+                has_cap_dac_override,
+                want_read,
+                want_write,
+            );
         }
-        let mq = MQ_TABLE
-            .read()
-            .get(&existing_id)
-            .cloned()
-            .ok_or(SyscallError::ENOENT)?;
-        let inner = mq.inner.lock();
-        check_mq_dac(
-            inner.uid, inner.gid, inner.mode, euid, egid, want_read, want_write,
-        )?;
-        let _ = mq
-            .open_handles
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
-        return Ok(existing_id);
     }
 
     if !create {
@@ -1946,6 +2236,7 @@ pub fn mq_open(
         .commit()
         .map_err(|_| SyscallError::ENOMEM)?;
 
+    let effective_mode = (mode & !umask) & 0o777;
     let mq = Arc::try_new(PosixMq {
         id,
         rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
@@ -1956,7 +2247,7 @@ pub fn mq_open(
             ipc_ns_id,
             uid: euid,
             gid: egid,
-            mode: mode & 0o777,
+            mode: effective_mode,
             maxmsg,
             msgsize,
             msgs: AdmittedVec::new(HeapClass::CoreProcess),
@@ -1976,16 +2267,17 @@ pub fn mq_open(
     let mut table = MQ_TABLE.write();
     let mut names = MQ_NAMES.write();
     if let Some(&existing_id) = names.get(&(ipc_ns_id, name_key2)) {
-        if create && excl {
-            return Err(SyscallError::EEXIST);
-        }
-        if let Some(existing_mq) = table.get(&existing_id) {
-            let _ =
-                existing_mq
-                    .open_handles
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
-            return Ok(existing_id);
-        }
+        return open_existing_mq_locked(
+            &table,
+            existing_id,
+            create,
+            excl,
+            euid,
+            egid,
+            has_cap_dac_override,
+            want_read,
+            want_write,
+        );
     }
     if table.len() >= MQ_MAX_QUEUES {
         return Err(SyscallError::ENFILE);
@@ -2008,7 +2300,12 @@ pub fn mq_open(
     Ok(id)
 }
 
-pub fn mq_unlink(ipc_ns_id: u64, name: &str) -> Result<(), SyscallError> {
+pub fn mq_unlink(
+    ipc_ns_id: u64,
+    name: &str,
+    euid: u32,
+    has_cap_sys_admin: bool,
+) -> Result<(), SyscallError> {
     let clean = validate_mq_name(name)?;
     let name_key = MqNameKey(
         AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
@@ -2017,8 +2314,21 @@ pub fn mq_unlink(ipc_ns_id: u64, name: &str) -> Result<(), SyscallError> {
     let mut table = MQ_TABLE.write();
     let mut names = MQ_NAMES.write();
     let id = names
-        .remove(&(ipc_ns_id, name_key))
+        .get(&(ipc_ns_id, name_key))
+        .copied()
         .ok_or(SyscallError::ENOENT)?;
+    // Enforce mqueue sticky-bit ownership authorization BEFORE unlinking the name.
+    if let Some(mq) = table.get(&id) {
+        let inner = mq.inner.lock();
+        if !has_cap_sys_admin && inner.uid != euid {
+            return Err(SyscallError::EPERM);
+        }
+    }
+    let name_key_rm = MqNameKey(
+        AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
+            .map_err(|_| SyscallError::ENOMEM)?,
+    );
+    names.remove(&(ipc_ns_id, name_key_rm));
     if let Some(mq) = table.get(&id) {
         let mut inner = mq.inner.lock();
         inner.unlinked = true;

@@ -48,17 +48,23 @@ fn copy_to_user_struct<T: Copy>(user_dst: *mut u8, val: &T) -> Result<(), Syscal
     copy_to_user(user_dst, src)
 }
 
+const CAP_DAC_OVERRIDE_IPC: u32 = 1;
 const CAP_IPC_OWNER: u32 = 15;
 const CAP_SYS_ADMIN_IPC: u32 = 21;
+const OVERFLOW_ID: u32 = 65534;
 
 struct CallerIpcAuth {
     pid: usize,
     tgid: usize,
     ipc_ns_id: u64,
+    /// Host-mapped effective UID/GID (common identity space across user_ns).
     euid: u32,
     egid: u32,
+    umask: u32,
+    has_cap_dac_override: bool,
     has_cap_ipc_owner: bool,
     has_cap_sys_admin: bool,
+    user_ns: alloc::sync::Arc<crate::user_namespace::UserNamespace>,
     lsm_ctx: lsm::ProcessCtx,
 }
 
@@ -70,18 +76,47 @@ fn current_ipc_auth() -> Result<CallerIpcAuth, SyscallError> {
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
         let lsm_ctx = lsm_process_ctx_from_credentials(&proc, &creds);
         let root_ns = proc.user_ns.is_root();
+        let host_euid = proc
+            .user_ns
+            .map_uid_from_ns(creds.euid)
+            .unwrap_or(OVERFLOW_ID);
+        let host_egid = proc
+            .user_ns
+            .map_gid_from_ns(creds.egid)
+            .unwrap_or(OVERFLOW_ID);
         Ok(CallerIpcAuth {
             pid,
             tgid: proc.tgid,
             ipc_ns_id: proc.ipc_ns.id().raw(),
-            euid: creds.euid,
-            egid: creds.egid,
+            euid: host_euid,
+            egid: host_egid,
+            umask: proc.fs.umask() as u32,
+            has_cap_dac_override: root_ns && creds.has_cap(CAP_DAC_OVERRIDE_IPC),
             has_cap_ipc_owner: root_ns && creds.has_cap(CAP_IPC_OWNER),
             has_cap_sys_admin: root_ns && creds.has_cap(CAP_SYS_ADMIN_IPC),
+            user_ns: alloc::sync::Arc::clone(&proc.user_ns),
             lsm_ctx,
         })
     })
     .ok_or(SyscallError::ESRCH)?
+}
+
+#[inline]
+fn map_perm_to_ns(perm: &mut ipc_sysv::IpcPerm, ns: &crate::user_namespace::UserNamespace) {
+    perm.uid = ns.map_uid_to_ns(perm.uid).unwrap_or(OVERFLOW_ID);
+    perm.gid = ns.map_gid_to_ns(perm.gid).unwrap_or(OVERFLOW_ID);
+    perm.cuid = ns.map_uid_to_ns(perm.cuid).unwrap_or(OVERFLOW_ID);
+    perm.cgid = ns.map_gid_to_ns(perm.cgid).unwrap_or(OVERFLOW_ID);
+}
+
+#[inline]
+fn map_perm_from_ns(
+    perm: &mut ipc_sysv::IpcPerm,
+    ns: &crate::user_namespace::UserNamespace,
+) -> Result<(), SyscallError> {
+    perm.uid = ns.map_uid_from_ns(perm.uid).ok_or(SyscallError::EINVAL)?;
+    perm.gid = ns.map_gid_from_ns(perm.gid).ok_or(SyscallError::EINVAL)?;
+    Ok(())
 }
 
 fn copy_user_timespec_rel_ns(ts_ptr: *const u8) -> Result<Option<u64>, SyscallError> {
@@ -167,33 +202,31 @@ pub(super) fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: i32) -> SyscallResul
         prot |= PROT_WRITE;
     }
     if exec {
+        if !rdonly {
+            return Err(SyscallError::EACCES);
+        }
         prot |= PROT_EXEC;
     }
 
-    let (aligned_len, backing) = ipc_sysv::shm_prepare_attach(
+    let (aligned_len, backing, attach_token) = ipc_sysv::shm_prepare_attach(
         auth.ipc_ns_id,
         shmid,
         rdonly,
+        exec,
         auth.tgid as i32,
         auth.euid,
         auth.egid,
         auth.has_cap_ipc_owner,
     )?;
-    match super::memory::mmap_attach_shared_backing(
+    super::memory::mmap_attach_shared_backing(
         effective_addr,
         aligned_len,
         prot,
         fixed,
         remap,
         backing,
-        shmid,
-    ) {
-        Ok(base) => Ok(base),
-        Err(err) => {
-            ipc_sysv::shm_on_detach(shmid);
-            Err(err)
-        }
-    }
+        attach_token,
+    )
 }
 
 /// shmctl(31) - System V shared memory control operations.
@@ -208,13 +241,14 @@ pub(super) fn sys_shmctl(shmid: i32, cmd: i32, buf: *mut u8) -> SyscallResult {
             if buf.is_null() {
                 return Err(SyscallError::EFAULT);
             }
-            let ds = ipc_sysv::shm_stat(
+            let mut ds = ipc_sysv::shm_stat(
                 auth.ipc_ns_id,
                 shmid,
                 auth.euid,
                 auth.egid,
                 auth.has_cap_ipc_owner || raw_cmd == SHM_STAT_ANY,
             )?;
+            map_perm_to_ns(&mut ds.shm_perm, &auth.user_ns);
             // lint-repr-c-copy: allow (ShmidDs is 112B Linux ABI struct with zeroed padding)
             copy_to_user_struct(buf, &ds)?;
             if raw_cmd == SHM_STAT || raw_cmd == SHM_STAT_ANY {
@@ -228,7 +262,8 @@ pub(super) fn sys_shmctl(shmid: i32, cmd: i32, buf: *mut u8) -> SyscallResult {
                 return Err(SyscallError::EFAULT);
             }
             // lint-repr-c-copy: allow (ShmidDs is 112B Linux ABI struct)
-            let ds: ShmidDs = copy_from_user_struct(buf)?;
+            let mut ds: ShmidDs = copy_from_user_struct(buf)?;
+            map_perm_from_ns(&mut ds.shm_perm, &auth.user_ns)?;
             ipc_sysv::shm_set(
                 auth.ipc_ns_id,
                 shmid,
@@ -358,13 +393,14 @@ pub(super) fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> Sysca
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
-            let ds = ipc_sysv::sem_ctl_stat(
+            let mut ds = ipc_sysv::sem_ctl_stat(
                 auth.ipc_ns_id,
                 semid,
                 auth.euid,
                 auth.egid,
                 auth.has_cap_ipc_owner || raw_cmd == SEM_STAT_ANY,
             )?;
+            map_perm_to_ns(&mut ds.sem_perm, &auth.user_ns);
             // lint-repr-c-copy: allow (SemidDs is 104B Linux ABI struct)
             copy_to_user_struct(arg as *mut u8, &ds)?;
             if raw_cmd == SEM_STAT || raw_cmd == SEM_STAT_ANY {
@@ -378,7 +414,8 @@ pub(super) fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> Sysca
                 return Err(SyscallError::EFAULT);
             }
             // lint-repr-c-copy: allow (SemidDs is 104B Linux ABI struct)
-            let ds: SemidDs = copy_from_user_struct(arg as *const u8)?;
+            let mut ds: SemidDs = copy_from_user_struct(arg as *const u8)?;
+            map_perm_from_ns(&mut ds.sem_perm, &auth.user_ns)?;
             ipc_sysv::sem_ctl_set(
                 auth.ipc_ns_id,
                 semid,
@@ -573,13 +610,14 @@ pub(super) fn sys_msgctl(msqid: i32, cmd: i32, buf: *mut u8) -> SyscallResult {
             if buf.is_null() {
                 return Err(SyscallError::EFAULT);
             }
-            let ds = ipc_sysv::msg_ctl_stat(
+            let mut ds = ipc_sysv::msg_ctl_stat(
                 auth.ipc_ns_id,
                 msqid,
                 auth.euid,
                 auth.egid,
                 auth.has_cap_ipc_owner || raw_cmd == MSG_STAT_ANY,
             )?;
+            map_perm_to_ns(&mut ds.msg_perm, &auth.user_ns);
             // lint-repr-c-copy: allow (MsqidDs is 120B Linux ABI struct)
             copy_to_user_struct(buf, &ds)?;
             if raw_cmd == MSG_STAT || raw_cmd == MSG_STAT_ANY {
@@ -593,7 +631,8 @@ pub(super) fn sys_msgctl(msqid: i32, cmd: i32, buf: *mut u8) -> SyscallResult {
                 return Err(SyscallError::EFAULT);
             }
             // lint-repr-c-copy: allow (MsqidDs is 120B Linux ABI struct)
-            let ds: MsqidDs = copy_from_user_struct(buf)?;
+            let mut ds: MsqidDs = copy_from_user_struct(buf)?;
+            map_perm_from_ns(&mut ds.msg_perm, &auth.user_ns)?;
             ipc_sysv::msg_ctl_set(
                 auth.ipc_ns_id,
                 msqid,
@@ -689,9 +728,11 @@ pub(super) fn sys_mq_open(
             name_str,
             oflag_u32,
             mode,
+            auth.umask,
             parsed_attr,
             auth.euid,
             auth.egid,
+            auth.has_cap_dac_override,
         )
     })?;
 
@@ -711,7 +752,7 @@ pub(super) fn sys_mq_unlink(name: *const u8) -> SyscallResult {
     let ipc_ctx = lsm::IpcCtx::new(0, 0);
     lsm::hook_ipc_send(&auth.lsm_ctx, &ipc_ctx).map_err(lsm_error_to_syscall)?;
     with_user_path_str(name, |name_str| {
-        ipc_sysv::mq_unlink(auth.ipc_ns_id, name_str)
+        ipc_sysv::mq_unlink(auth.ipc_ns_id, name_str, auth.euid, auth.has_cap_sys_admin)
     })?;
     Ok(0)
 }

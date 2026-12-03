@@ -4569,8 +4569,11 @@ pub(crate) fn mmap_attach_shared_backing(
     fixed: bool,
     remap: bool,
     backing: Arc<crate::fork::SharedAnonPages>,
-    shm_id: i32,
+    attach_token: crate::ipc_sysv::ShmAttachToken,
 ) -> Result<usize, SyscallError> {
+    if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
+        return Err(SyscallError::EACCES);
+    }
     if length_aligned == 0 || (length_aligned & 0xfff) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -4632,9 +4635,13 @@ pub(crate) fn mmap_attach_shared_backing(
         }
     };
 
+    let shm_id = attach_token.shm_id().ok_or(SyscallError::EINVAL)?;
     let region =
         crate::fork::SharedAnonRegion::try_new_from_backing(base, prot, backing, Some(shm_id))
             .map_err(|_| SyscallError::ENOMEM)?;
+    // Transfer single nattch ownership from `attach_token` to `region`: any
+    // subsequent failure drops `region` and calls `shm_on_detach` exactly once.
+    let _ = attach_token.disarm();
     mm.reserve_shared_fault_pt(Some((base, length_aligned)))
         .map_err(|_| SyscallError::ENOMEM)?;
 

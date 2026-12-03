@@ -4713,13 +4713,24 @@ mod wave5_syscall_tests {
             ),
             Err(SyscallError::EEXIST)
         );
-        // Unprivileged foreign UID must fail DAC.
+        // Unprivileged foreign UID (even numeric 0 without CAP_IPC_OWNER) must fail DAC.
         assert_eq!(
-            ipc_sysv::shm_stat(ns, id, 2000, 2000, false).err(),
+            ipc_sysv::shm_stat(ns, id, 0, 0, false).err(),
             Some(SyscallError::EACCES)
         );
-        let (len, _backing) = ipc_sysv::shm_prepare_attach(ns, id, false, 100, 1000, 1000, false)
-            .expect("prepare attach");
+        // W^X: writable + executable attachment must be rejected.
+        assert_eq!(
+            ipc_sysv::shm_prepare_attach(ns, id, false, true, 100, 1000, 1000, false).err(),
+            Some(SyscallError::EACCES)
+        );
+        // Read-only executable attachment without exec bit on mode 0600 must be rejected.
+        assert_eq!(
+            ipc_sysv::shm_prepare_attach(ns, id, true, true, 100, 1000, 1000, false).err(),
+            Some(SyscallError::EACCES)
+        );
+        let (len, _backing, attach_token) =
+            ipc_sysv::shm_prepare_attach(ns, id, false, false, 100, 1000, 1000, false)
+                .expect("prepare attach");
         assert_eq!(len, 4096);
         let ds = ipc_sysv::shm_stat(ns, id, 1000, 1000, false).expect("shm_stat");
         assert_eq!(ds.shm_nattch, 1);
@@ -4727,8 +4738,8 @@ mod wave5_syscall_tests {
         // Mark RMID while attached: segment stays alive until detach.
         ipc_sysv::shm_rmid(ns, id, 1000, false).expect("shm_rmid");
         assert!(ipc_sysv::shm_stat(ns, id, 1000, 1000, false).is_ok());
-        // Detaching last attachment reaps the segment.
-        ipc_sysv::shm_on_detach(id);
+        // Dropping the RAII attach_token decrements nattch exactly once and reaps.
+        drop(attach_token);
         assert_eq!(
             ipc_sysv::shm_stat(ns, id, 1000, 1000, false).err(),
             Some(SyscallError::EINVAL)
@@ -4788,6 +4799,16 @@ mod wave5_syscall_tests {
         assert_eq!(
             ipc_sysv::sem_ctl_single(ns, semid, 0, ipc_sysv::GETVAL, 0, 42, 1000, 1000, false),
             Ok(2)
+        );
+        // SETVAL must clear pending SEM_UNDO so a subsequent exit does not mutate the reset value.
+        ipc_sysv::sem_timedop(ns, semid, &undo_ops, None, 9998, 1000, 1000, false)
+            .expect("semop undo 2");
+        ipc_sysv::sem_ctl_single(ns, semid, 0, ipc_sysv::SETVAL, 5, 42, 1000, 1000, false)
+            .expect("SETVAL reset");
+        ipc_sysv::exit_sem_undo(9998);
+        assert_eq!(
+            ipc_sysv::sem_ctl_single(ns, semid, 0, ipc_sysv::GETVAL, 0, 42, 1000, 1000, false),
+            Ok(5)
         );
         ipc_sysv::sem_ctl_rmid(ns, semid, 1000, false).expect("sem_rmid");
     }
@@ -4875,7 +4896,8 @@ mod wave5_syscall_tests {
             ns,
             "/wave7_test_mq",
             ipc_sysv::O_RDWR_MQ | ipc_sysv::O_CREAT_MQ | ipc_sysv::O_EXCL_MQ,
-            0o600,
+            0o666,
+            0o077, // umask strips group/other bits -> effective 0600
             Some(ipc_sysv::MqAttr {
                 mq_flags: 0,
                 mq_maxmsg: 4,
@@ -4885,25 +4907,47 @@ mod wave5_syscall_tests {
             }),
             1000,
             1000,
+            false,
         )
         .expect("mq_open");
-        let mq = ipc_sysv::get_mq(id).expect("get_mq");
-        mq.timedsend(b"low", 1, true, None).expect("send low");
-        mq.timedsend(b"high", 10, true, None).expect("send high");
-        mq.timedsend(b"mid", 5, true, None).expect("send mid");
-        assert!(mq.poll_status(true, true).readable);
-
-        // Unlink removes name lookup while existing open handle still works.
-        ipc_sysv::mq_unlink(ns, "/wave7_test_mq").expect("mq_unlink");
+        // Foreign user (even numeric 0 without CAP_DAC_OVERRIDE/CAP_SYS_ADMIN) is rejected.
         assert_eq!(
             ipc_sysv::mq_open(
                 ns,
                 "/wave7_test_mq",
                 ipc_sysv::O_RDONLY_MQ,
                 0,
+                0,
+                None,
+                0,
+                0,
+                false,
+            ),
+            Err(SyscallError::EACCES)
+        );
+        assert_eq!(
+            ipc_sysv::mq_unlink(ns, "/wave7_test_mq", 2000, false),
+            Err(SyscallError::EPERM)
+        );
+        let mq = ipc_sysv::get_mq(id).expect("get_mq");
+        mq.timedsend(b"low", 1, true, None).expect("send low");
+        mq.timedsend(b"high", 10, true, None).expect("send high");
+        mq.timedsend(b"mid", 5, true, None).expect("send mid");
+        assert!(mq.poll_status(true, true).readable);
+
+        // Unlink by owner removes name lookup while existing open handle still works.
+        ipc_sysv::mq_unlink(ns, "/wave7_test_mq", 1000, false).expect("mq_unlink");
+        assert_eq!(
+            ipc_sysv::mq_open(
+                ns,
+                "/wave7_test_mq",
+                ipc_sysv::O_RDONLY_MQ,
+                0,
+                0,
                 None,
                 1000,
-                1000
+                1000,
+                false,
             ),
             Err(SyscallError::ENOENT)
         );
