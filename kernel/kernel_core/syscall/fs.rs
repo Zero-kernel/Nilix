@@ -5315,26 +5315,35 @@ pub(super) fn sys_fadvise64(fd: i32, _offset: i64, len: i64, advice: i32) -> Sys
     if len < 0 || !(0..=POSIX_FADV_NOREUSE).contains(&advice) {
         return Err(SyscallError::EINVAL);
     }
+    enum FadviseStep {
+        Done(Result<VfsStat, SyscallError>),
+        Slow(crate::process::FileDescriptor),
+    }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let check = crate::process::with_process_ref(pid, |process| -> Result<(), SyscallError> {
-        let proc = process.lock();
-        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-        if fd_obj.as_any().is::<SocketFile>()
-            || fd_obj.as_any().is::<UnixSocketFile>()
-            || fd_obj.direct_rw_arm().is_some()
-        {
-            return Err(SyscallError::ESPIPE);
-        }
-        if let Some(Ok(st)) = fd_obj.try_stat_fast() {
-            let ftype = st.mode & S_IFMT;
-            if ftype == S_IFIFO || ftype == S_IFSOCK {
+    let step =
+        crate::process::with_process_ref(pid, |process| -> Result<FadviseStep, SyscallError> {
+            let proc = process.lock();
+            let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            if fd_obj.as_any().is::<SocketFile>() || fd_obj.as_any().is::<UnixSocketFile>() {
                 return Err(SyscallError::ESPIPE);
             }
-        }
-        Ok(())
-    })
-    .ok_or(SyscallError::ESRCH)?;
-    check?;
+            if let Some(res) = fd_obj.try_stat_fast() {
+                Ok(FadviseStep::Done(res))
+            } else {
+                Ok(FadviseStep::Slow(
+                    fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?,
+                ))
+            }
+        })
+        .ok_or(SyscallError::ESRCH)??;
+    let st = match step {
+        FadviseStep::Done(res) => res?,
+        FadviseStep::Slow(file_ops) => file_ops.stat()?,
+    };
+    let ftype = st.mode & S_IFMT;
+    if ftype == S_IFIFO || ftype == S_IFSOCK {
+        return Err(SyscallError::ESPIPE);
+    }
     Ok(0)
 }
 
@@ -5351,31 +5360,42 @@ pub(super) fn sys_readahead(fd: i32, offset: i64, _count: usize) -> SyscallResul
     if offset < 0 {
         return Err(SyscallError::EINVAL);
     }
+    enum ReadaheadStep {
+        Done(Result<VfsStat, SyscallError>),
+        Slow(crate::process::FileDescriptor),
+    }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let check = crate::process::with_process_ref(pid, |process| -> Result<(), SyscallError> {
-        let proc = process.lock();
-        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-        if let Ok(flags) = fd_obj.status_flags() {
-            if (flags & O_ACCMODE) == O_WRONLY_U32 {
-                return Err(SyscallError::EBADF);
+    let step =
+        crate::process::with_process_ref(pid, |process| -> Result<ReadaheadStep, SyscallError> {
+            let proc = process.lock();
+            let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+            if let Ok(flags) = fd_obj.status_flags() {
+                if (flags & O_ACCMODE) == O_WRONLY_U32 {
+                    return Err(SyscallError::EBADF);
+                }
             }
-        }
-        if fd_obj.as_any().is::<SocketFile>()
-            || fd_obj.as_any().is::<UnixSocketFile>()
-            || fd_obj.as_any().is::<crate::process::ConsoleFile>()
-            || fd_obj.direct_rw_arm().is_some()
-        {
-            return Err(SyscallError::EINVAL);
-        }
-        match fd_obj.try_stat_fast() {
-            Some(Ok(st)) if (st.mode & S_IFMT) == S_IFREG => Ok(()),
-            Some(Ok(_)) => Err(SyscallError::EINVAL),
-            Some(Err(e)) => Err(e),
-            None => Err(SyscallError::EINVAL),
-        }
-    })
-    .ok_or(SyscallError::ESRCH)?;
-    check?;
+            if fd_obj.as_any().is::<SocketFile>()
+                || fd_obj.as_any().is::<UnixSocketFile>()
+                || fd_obj.as_any().is::<crate::process::ConsoleFile>()
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            if let Some(res) = fd_obj.try_stat_fast() {
+                Ok(ReadaheadStep::Done(res))
+            } else {
+                Ok(ReadaheadStep::Slow(
+                    fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?,
+                ))
+            }
+        })
+        .ok_or(SyscallError::ESRCH)??;
+    let st = match step {
+        ReadaheadStep::Done(res) => res?,
+        ReadaheadStep::Slow(file_ops) => file_ops.stat()?,
+    };
+    if (st.mode & S_IFMT) != S_IFREG {
+        return Err(SyscallError::EINVAL);
+    }
     Ok(0)
 }
 

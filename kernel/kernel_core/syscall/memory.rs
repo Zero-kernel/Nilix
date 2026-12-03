@@ -9618,13 +9618,69 @@ pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallRe
     if end > USER_SPACE_TOP {
         return Err(SyscallError::ENOMEM);
     }
-    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
-    if addr < win_end && end > win_start {
-        return Err(SyscallError::ENOMEM);
-    }
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    let page_covered_by_mm = |mm: &crate::process::MmState, va: usize| -> bool {
+        if mm.vvar_va != 0 && va == mm.vvar_va {
+            return true;
+        }
+        if mm.vdso_va != 0 && va == mm.vdso_va {
+            return true;
+        }
+        if mm.brk_start != 0 && mm.brk > mm.brk_start {
+            let brk_end = (mm.brk.saturating_add(0xfff)) & !0xfff;
+            if va >= (mm.brk_start & !0xfff) && va < brk_end {
+                return true;
+            }
+        }
+        if let Some((&start, &entry)) = mm.mmap_regions.range(..=va).next_back() {
+            let len = mmap_region_len(entry);
+            if va < start.saturating_add(len) {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Phase 1: Validate full range coverage before writing any bytes to `vec`
+    // so an unmapped hole / guard page fails atomically with `ENOMEM`, while
+    // permitting live user stack, ELF segments, brk, vDSO, and mmap regions.
+    {
+        let proc = process.lock();
+        let root_phys = proc.memory_space as u64;
+        if root_phys == 0 {
+            return Err(SyscallError::ENOMEM);
+        }
+        let mm = proc.mm.lock();
+        let checked = unsafe {
+            mm::page_table::with_user_root_manager(root_phys, |mgr| -> Result<(), SyscallError> {
+                for i in 0..pages {
+                    let va = addr + (i << 12);
+                    let page = x86_64::structures::paging::Page::containing_address(
+                        x86_64::VirtAddr::new(va as u64),
+                    );
+                    let present_user = matches!(
+                        mgr.lookup_present_leaf_mut(page),
+                        Ok(leaf)
+                            if leaf.flags().contains(
+                                PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
+                            )
+                    );
+                    if !present_user && !page_covered_by_mm(&mm, va) {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                }
+                Ok(())
+            })
+        };
+        match checked {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e),
+            None => return Err(SyscallError::ENOMEM),
+        }
+    }
 
     let mut page_idx = 0usize;
     let mut chunk_buf = [0u8; 256];
@@ -9636,11 +9692,8 @@ pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallRe
             if root_phys == 0 {
                 return Err(SyscallError::ENOMEM);
             }
-            let mm = proc.mm.lock();
-            if page_idx == 0 {
-                verify_vma_coverage(&mm, addr, end)?;
-            }
-            // SAFETY: `proc` and `mm` locks pin `root_phys` alive; read-only walk.
+            let _mm = proc.mm.lock();
+            // SAFETY: `proc` and `_mm` locks pin `root_phys` alive; read-only walk.
             let walked = unsafe {
                 mm::page_table::with_user_root_manager(root_phys, |mgr| {
                     for (i, slot) in chunk_buf.iter_mut().take(chunk).enumerate() {

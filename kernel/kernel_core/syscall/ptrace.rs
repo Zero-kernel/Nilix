@@ -3829,8 +3829,11 @@ pub(super) fn validate_remote_user_span(addr: usize, len: usize) -> Result<(), S
 
 /// Read up to `out.len()` bytes from `target_arc` at `remote_addr`, returning
 /// the number of bytes read (may be partial if a later page faults).
+#[allow(clippy::too_many_arguments)]
 fn read_remote_vm_chunk(
     target_arc: &ProcessArc,
+    expected_mm_ptr: usize,
+    expected_root_phys: u64,
     remote_addr: usize,
     out: &mut [u8],
     caller_has_ptrace: bool,
@@ -3848,8 +3851,11 @@ fn read_remote_vm_chunk(
         return Err(SyscallError::ESRCH);
     }
     let root_phys = proc.memory_space as u64;
-    if root_phys == 0 {
-        return Err(SyscallError::EFAULT);
+    if root_phys == 0
+        || root_phys != expected_root_phys
+        || Arc::as_ptr(&proc.mm) as usize != expected_mm_ptr
+    {
+        return Err(SyscallError::ESRCH);
     }
     let mm_guard = proc.mm.lock();
     if !is_self {
@@ -3973,8 +3979,11 @@ fn read_remote_vm_chunk(
 /// Write up to `src.len()` bytes into `target_arc` at `remote_addr`, respecting
 /// user write permissions, breaking writable CoW safely, and flushing TLB before
 /// dropping any replaced CoW frame.
+#[allow(clippy::too_many_arguments)]
 fn write_remote_vm_chunk(
     target_arc: &ProcessArc,
+    expected_mm_ptr: usize,
+    expected_root_phys: u64,
     caller_pid: ProcessId,
     remote_addr: usize,
     src: &[u8],
@@ -4006,8 +4015,11 @@ fn write_remote_vm_chunk(
             let root_phys = proc.memory_space as u64;
             let user_root_phys = proc.user_memory_space as u64;
             let target_cgroup_id = proc.cgroup_id;
-            if root_phys == 0 {
-                break 'step StepRes::Err(SyscallError::EFAULT);
+            if root_phys == 0
+                || root_phys != expected_root_phys
+                || Arc::as_ptr(&proc.mm) as usize != expected_mm_ptr
+            {
+                break 'step StepRes::Err(SyscallError::ESRCH);
             }
             let mut mm_guard = proc.mm.lock();
             if !is_self {
@@ -4482,8 +4494,8 @@ where
     let target_arc = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
     let is_self = target_global_pid == caller_pid;
 
-    if !is_self {
-        let (target_ctx, dac_ok) = {
+    let (expected_mm_ptr, expected_root_phys) = if !is_self {
+        let (target_ctx, dac_ok, mm_ptr, root_phys) = {
             let t = target_arc.lock();
             if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
                 return Err(SyscallError::ESRCH);
@@ -4505,6 +4517,8 @@ where
                 )
             };
             let target_ctx = lsm_process_ctx_from(&t)?;
+            let mm_ptr = Arc::as_ptr(&t.mm) as usize;
+            let root_phys = t.memory_space as u64;
             let (mm_dumpable, mm_user_ns) = {
                 let mm = t.mm.lock();
                 (mm.dumpable, Arc::clone(&mm.user_ns))
@@ -4534,14 +4548,24 @@ where
                 t.user_ns.map_gid_from_ns(sgid),
                 cap_permitted,
             );
-            (target_ctx, ok)
+            (target_ctx, ok, mm_ptr, root_phys)
         };
         if !dac_ok {
             return Err(SyscallError::EPERM);
         }
         let caller_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm_check(&caller_ctx, &target_ctx)?;
-    }
+        (mm_ptr, root_phys)
+    } else {
+        let t = target_arc.lock();
+        if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
+            return Err(SyscallError::ESRCH);
+        }
+        if t.memory_space == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        (Arc::as_ptr(&t.mm) as usize, t.memory_space as u64)
+    };
 
     if local_iovs.is_empty() || remote_iovs.is_empty() {
         return Ok(0);
@@ -4592,6 +4616,8 @@ where
         if !is_write {
             let n = match read_remote_vm_chunk(
                 &target_arc,
+                expected_mm_ptr,
+                expected_root_phys,
                 r_addr,
                 &mut bounce[..chunk],
                 has_cap_sys_ptrace,
@@ -4626,6 +4652,8 @@ where
             }
             let n = match write_remote_vm_chunk(
                 &target_arc,
+                expected_mm_ptr,
+                expected_root_phys,
                 caller_pid,
                 r_addr,
                 &bounce[..chunk],

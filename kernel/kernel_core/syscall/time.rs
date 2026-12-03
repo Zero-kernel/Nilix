@@ -299,7 +299,7 @@ pub(super) fn sys_clock_settime(clockid: i32, tp: *const TimeSpec) -> SyscallRes
     if !caller_has_root_cap(CAP_SYS_TIME)? {
         return Err(SyscallError::EPERM);
     }
-    crate::time::set_wall_clock_ns(target_ns);
+    crate::time::set_wall_clock_ns(target_ns).map_err(|()| SyscallError::EINVAL)?;
     Ok(0)
 }
 
@@ -341,7 +341,7 @@ pub(super) fn sys_settimeofday(tv: *const TimeVal, tz: *const u8) -> SyscallResu
         return Err(SyscallError::EPERM);
     }
     if let Some(target_ns) = parsed_tv {
-        crate::time::set_wall_clock_ns(target_ns);
+        crate::time::set_wall_clock_ns(target_ns).map_err(|()| SyscallError::EINVAL)?;
     }
     Ok(0)
 }

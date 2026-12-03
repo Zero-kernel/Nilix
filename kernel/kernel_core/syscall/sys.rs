@@ -894,9 +894,7 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             Ok(0)
         }
         LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => {
-            if let Ok(cb) = super::fs::durability_callbacks() {
-                let _ = (cb.sync)();
-            }
+            super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
                 drivers::vga_buffer::flush_serial_for_shutdown();
@@ -919,9 +917,7 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             Ok(0)
         }
         LINUX_REBOOT_CMD_POWER_OFF | LINUX_REBOOT_CMD_HALT => {
-            if let Ok(cb) = super::fs::durability_callbacks() {
-                let _ = (cb.sync)();
-            }
+            super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
                 drivers::vga_buffer::flush_serial_for_shutdown();

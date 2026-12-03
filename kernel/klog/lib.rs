@@ -158,8 +158,10 @@ struct KlogRingInner {
     buf: [u8; KLOG_RING_CAP],
     /// Monotonic total bytes ever written.
     write_pos: u64,
-    /// Monotonic read cursor for `SYSLOG_ACTION_READ` / `SIZE_UNREAD`.
+    /// Monotonic streaming read cursor for `SYSLOG_ACTION_READ` / `SIZE_UNREAD`.
     read_pos: u64,
+    /// Monotonic snapshot clear position for `SYSLOG_ACTION_READ_ALL` / `READ_CLEAR` / `CLEAR`.
+    clear_pos: u64,
     /// Saved `LOG_MIN_LEVEL` before `SYSLOG_ACTION_CONSOLE_OFF`.
     saved_console_level: Option<u8>,
 }
@@ -178,6 +180,7 @@ static KLOG_RING: KlogRing = KlogRing {
         buf: [0u8; KLOG_RING_CAP],
         write_pos: 0,
         read_pos: 0,
+        clear_pos: 0,
         saved_console_level: None,
     }),
 };
@@ -235,6 +238,9 @@ impl KlogRingInner {
         if self.read_pos < oldest {
             self.read_pos = oldest;
         }
+        if self.clear_pos < oldest {
+            self.clear_pos = oldest;
+        }
     }
 
     fn copy_range(&self, start: u64, dst: &mut [u8]) -> usize {
@@ -273,26 +279,28 @@ pub fn syslog_read_unread(dst: &mut [u8]) -> usize {
     })
 }
 
-/// Read up to the most recent `dst.len()` bytes from the ring buffer
+/// Read up to the most recent `dst.len()` uncleared bytes from the ring buffer
 /// (`SYSLOG_ACTION_READ_ALL` / `SYSLOG_ACTION_READ_CLEAR`).
 pub fn syslog_read_all(dst: &mut [u8], clear: bool) -> usize {
     KLOG_RING.with_lock(|inner| {
         let oldest = inner.write_pos.saturating_sub(KLOG_RING_CAP as u64);
-        let total = inner.write_pos.saturating_sub(oldest) as usize;
+        let floor = oldest.max(inner.clear_pos);
+        let total = inner.write_pos.saturating_sub(floor) as usize;
         let take = total.min(dst.len());
         let start = inner.write_pos.saturating_sub(take as u64);
         let n = inner.copy_range(start, &mut dst[..take]);
         if clear {
-            inner.read_pos = inner.write_pos;
+            inner.clear_pos = inner.write_pos;
         }
         n
     })
 }
 
-/// Clear the unread cursor (`SYSLOG_ACTION_CLEAR`).
+/// Clear the snapshot ring cursor (`SYSLOG_ACTION_CLEAR`), leaving the
+/// independent streaming `read_pos` cursor undisturbed.
 pub fn syslog_clear() {
     KLOG_RING.with_lock(|inner| {
-        inner.read_pos = inner.write_pos;
+        inner.clear_pos = inner.write_pos;
     });
 }
 

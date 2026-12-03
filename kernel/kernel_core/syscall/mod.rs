@@ -4164,17 +4164,27 @@ mod wave5_syscall_tests {
 
     #[test]
     fn wave5_klog_ring_read_clear_and_wraparound() {
+        // Drain streaming cursor and snapshot clear cursor independently.
+        let mut drain = [0u8; 1024];
+        while klog::syslog_read_unread(&mut drain) > 0 {}
         klog::syslog_clear();
         assert_eq!(klog::syslog_size_unread(), 0);
+        assert_eq!(klog::syslog_read_all(&mut drain, false), 0);
+
         klog::ring_write_bytes(b"wave5-hello");
         assert!(klog::syslog_size_unread() >= b"wave5-hello".len());
         let mut buf = [0u8; 64];
+        // CLEAR hides snapshot reads without disturbing streaming unread cursor.
+        klog::syslog_clear();
+        assert_eq!(klog::syslog_read_all(&mut buf, false), 0);
+        assert!(klog::syslog_size_unread() >= b"wave5-hello".len());
         let n = klog::syslog_read_unread(&mut buf);
         assert!(n >= b"wave5-hello".len());
         assert!(buf[..n].ends_with(b"wave5-hello"));
         assert_eq!(klog::syslog_size_unread(), 0);
 
-        // Verify wraparound preserves the newest KLOG_RING_CAP bytes.
+        // Verify wraparound preserves the newest KLOG_RING_CAP bytes and READ_CLEAR
+        // clears subsequent READ_ALL snapshots.
         let chunk = [b'X'; 512];
         for _ in 0..((klog::KLOG_RING_CAP / 512) + 4) {
             klog::ring_write_bytes(&chunk);
@@ -4184,7 +4194,7 @@ mod wave5_syscall_tests {
         let mut tail = [0u8; 4];
         assert_eq!(klog::syslog_read_all(&mut tail, true), 4);
         assert_eq!(&tail, b"TAIL");
-        assert_eq!(klog::syslog_size_unread(), 0);
+        assert_eq!(klog::syslog_read_all(&mut tail, false), 0);
         assert!(!klog::syslog_set_console_level(0));
         assert!(!klog::syslog_set_console_level(9));
     }
