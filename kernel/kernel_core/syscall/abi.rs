@@ -1966,3 +1966,377 @@ pub struct CloneArgs {
 
 const _: () = assert!(core::mem::size_of::<CloneArgs>() == 88);
 const _: () = assert!(core::mem::align_of::<CloneArgs>() == 8);
+
+// ============================================================================
+// Wave 6: InotifyFile & FanotifyFile (FileOps + OwnedPollProbe + OwnedDirectRw)
+// ============================================================================
+
+/// File descriptor wrapper for an `inotify(7)` instance.
+pub struct InotifyFile {
+    pub inotify_id: u64,
+}
+
+impl Clone for InotifyFile {
+    fn clone(&self) -> Self {
+        Self {
+            inotify_id: self.inotify_id,
+        }
+    }
+}
+
+impl InotifyFile {
+    pub fn new_detached(inotify_id: u64) -> Self {
+        Self { inotify_id }
+    }
+}
+
+impl crate::process::FileOps for InotifyFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let inst = crate::fs_notify::get_inotify(self.inotify_id).ok_or(SyscallError::EBADF)?;
+        Ok(inst.status_flags())
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let inst = crate::fs_notify::get_inotify(self.inotify_id).ok_or(SyscallError::EBADF)?;
+        inst.set_nonblock((flags & 0o4000) != 0);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        if let Some(inst) = crate::fs_notify::get_inotify(self.inotify_id) {
+            inst.increment_refcount();
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "InotifyFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        use crate::fs_notify::InotifyInstance;
+        let Some(inst) = crate::fs_notify::get_inotify(self.inotify_id) else {
+            return crate::poll::PollArm::AlwaysReady;
+        };
+        unsafe fn poll_read(ptr: *const ()) -> crate::poll::PollStatus {
+            (*(ptr as *const InotifyInstance)).poll_status()
+        }
+        unsafe fn poll_write(_ptr: *const ()) -> crate::poll::PollStatus {
+            crate::poll::PollStatus::default()
+        }
+        unsafe fn clone_owner(ptr: *const ()) -> *const () {
+            let p = ptr as *const InotifyInstance;
+            alloc::sync::Arc::increment_strong_count(p);
+            ptr
+        }
+        unsafe fn drop_owner(ptr: *const ()) {
+            drop(alloc::sync::Arc::from_raw(ptr as *const InotifyInstance));
+        }
+        let raw = alloc::sync::Arc::into_raw(inst) as *const ();
+        let probe = unsafe {
+            crate::poll::OwnedPollProbe::from_raw_owned(
+                raw,
+                poll_read,
+                poll_write,
+                clone_owner,
+                drop_owner,
+            )
+        };
+        crate::poll::PollArm::Dyn {
+            probe,
+            write_end: false,
+            wait_key: Some(crate::wait_key::WaitKey::Inotify(self.inotify_id)),
+        }
+    }
+
+    fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+        use crate::fs_notify::InotifyInstance;
+        let inst = crate::fs_notify::get_inotify(self.inotify_id)?;
+        unsafe fn read_commit(
+            ptr: *const (),
+            _is_write: bool,
+            buf: &mut [u8],
+            commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+        ) -> Result<usize, SyscallError> {
+            (*(ptr as *const InotifyInstance)).read_with_commit(buf.len(), commit)
+        }
+        unsafe fn write_fn(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &[u8],
+        ) -> Result<usize, SyscallError> {
+            Err(SyscallError::EINVAL)
+        }
+        unsafe fn try_read_nb(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &mut [core::mem::MaybeUninit<u8>],
+            _commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+        ) -> Option<Result<usize, SyscallError>> {
+            None
+        }
+        unsafe fn try_write_nb(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &[u8],
+        ) -> Option<Result<usize, SyscallError>> {
+            Some(Err(SyscallError::EINVAL))
+        }
+        unsafe fn drop_owner(ptr: *const (), _is_write: bool) {
+            drop(alloc::sync::Arc::from_raw(ptr as *const InotifyInstance));
+        }
+        let raw = alloc::sync::Arc::into_raw(inst) as *const ();
+        Some(unsafe {
+            crate::poll::OwnedDirectRw::from_raw_owned(
+                raw,
+                false,
+                read_commit,
+                write_fn,
+                try_read_nb,
+                try_write_nb,
+                drop_owner,
+            )
+        })
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.inotify_id,
+            nlink: 1,
+            mode: 0o0600,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
+}
+
+impl Drop for InotifyFile {
+    fn drop(&mut self) {
+        if let Some(inst) = crate::fs_notify::get_inotify(self.inotify_id) {
+            if inst.decrement_refcount() == 0 {
+                crate::fs_notify::close_inotify(self.inotify_id);
+            }
+        }
+    }
+}
+
+/// File descriptor wrapper for a `fanotify(7)` group.
+pub struct FanotifyFile {
+    pub fanotify_id: u64,
+}
+
+impl Clone for FanotifyFile {
+    fn clone(&self) -> Self {
+        Self {
+            fanotify_id: self.fanotify_id,
+        }
+    }
+}
+
+impl FanotifyFile {
+    pub fn new_detached(fanotify_id: u64) -> Self {
+        Self { fanotify_id }
+    }
+}
+
+impl crate::process::FileOps for FanotifyFile {
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let inst = crate::fs_notify::get_fanotify(self.fanotify_id).ok_or(SyscallError::EBADF)?;
+        Ok(inst.status_flags())
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        let inst = crate::fs_notify::get_fanotify(self.fanotify_id).ok_or(SyscallError::EBADF)?;
+        inst.set_nonblock((flags & 0o4000) != 0);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+        let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        if let Some(inst) = crate::fs_notify::get_fanotify(self.fanotify_id) {
+            inst.increment_refcount();
+        }
+        Ok(prepared.finalize(self.clone()))
+    }
+
+    fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
+        self.try_clone_box()
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "FanotifyFile"
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        use crate::fs_notify::FanotifyInstance;
+        let Some(inst) = crate::fs_notify::get_fanotify(self.fanotify_id) else {
+            return crate::poll::PollArm::AlwaysReady;
+        };
+        unsafe fn poll_read(ptr: *const ()) -> crate::poll::PollStatus {
+            (*(ptr as *const FanotifyInstance)).poll_status()
+        }
+        unsafe fn poll_write(_ptr: *const ()) -> crate::poll::PollStatus {
+            crate::poll::PollStatus::default()
+        }
+        unsafe fn clone_owner(ptr: *const ()) -> *const () {
+            let p = ptr as *const FanotifyInstance;
+            alloc::sync::Arc::increment_strong_count(p);
+            ptr
+        }
+        unsafe fn drop_owner(ptr: *const ()) {
+            drop(alloc::sync::Arc::from_raw(ptr as *const FanotifyInstance));
+        }
+        let raw = alloc::sync::Arc::into_raw(inst) as *const ();
+        let probe = unsafe {
+            crate::poll::OwnedPollProbe::from_raw_owned(
+                raw,
+                poll_read,
+                poll_write,
+                clone_owner,
+                drop_owner,
+            )
+        };
+        crate::poll::PollArm::Dyn {
+            probe,
+            write_end: false,
+            wait_key: Some(crate::wait_key::WaitKey::Fanotify(self.fanotify_id)),
+        }
+    }
+
+    fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+        use crate::fs_notify::FanotifyInstance;
+        let inst = crate::fs_notify::get_fanotify(self.fanotify_id)?;
+        unsafe fn read_commit(
+            ptr: *const (),
+            _is_write: bool,
+            buf: &mut [u8],
+            commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+        ) -> Result<usize, SyscallError> {
+            (*(ptr as *const FanotifyInstance)).read_with_commit(buf.len(), commit)
+        }
+        unsafe fn write_fn(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &[u8],
+        ) -> Result<usize, SyscallError> {
+            Err(SyscallError::EINVAL)
+        }
+        unsafe fn try_read_nb(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &mut [core::mem::MaybeUninit<u8>],
+            _commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+        ) -> Option<Result<usize, SyscallError>> {
+            None
+        }
+        unsafe fn try_write_nb(
+            _ptr: *const (),
+            _is_write: bool,
+            _buf: &[u8],
+        ) -> Option<Result<usize, SyscallError>> {
+            Some(Err(SyscallError::EINVAL))
+        }
+        unsafe fn drop_owner(ptr: *const (), _is_write: bool) {
+            drop(alloc::sync::Arc::from_raw(ptr as *const FanotifyInstance));
+        }
+        let raw = alloc::sync::Arc::into_raw(inst) as *const ();
+        Some(unsafe {
+            crate::poll::OwnedDirectRw::from_raw_owned(
+                raw,
+                false,
+                read_commit,
+                write_fn,
+                try_read_nb,
+                try_write_nb,
+                drop_owner,
+            )
+        })
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.fanotify_id,
+            nlink: 1,
+            mode: 0o0600,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
+}
+
+impl Drop for FanotifyFile {
+    fn drop(&mut self) {
+        if let Some(inst) = crate::fs_notify::get_fanotify(self.fanotify_id) {
+            if inst.decrement_refcount() == 0 {
+                crate::fs_notify::close_fanotify(self.fanotify_id);
+            }
+        }
+    }
+}

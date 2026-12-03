@@ -3289,10 +3289,29 @@ impl Vfs {
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
-        current
+        let fs_id = current.inode.fs_id();
+        let parent_ino = current.inode.ino();
+        let created = current
             .mount
             .fs
-            .create(&current.inode, &current_name, mode, &mutation)
+            .create(&current.inode, &current_name, mode, &mutation)?;
+        let child_ino = created.ino();
+        drop(view);
+        drop(mutation);
+        drop(topology);
+        let mut mask = kernel_core::fs_notify::IN_CREATE;
+        if mode.is_dir() {
+            mask |= kernel_core::fs_notify::IN_ISDIR;
+        }
+        kernel_core::fs_notify::emit_vfs_event(
+            fs_id,
+            child_ino,
+            Some(parent_ino),
+            mask,
+            0,
+            Some(&current_name),
+        );
+        Ok(created)
     }
     pub fn create(&self, name: &str, mode: FileMode) -> Result<Arc<dyn Inode>, FsError> {
         self.create_using(name, mode, OperationContext::current_for_path(name)?)
@@ -3461,7 +3480,12 @@ impl Vfs {
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
+        let fs_id = current.inode.fs_id();
+        let parent_ino = current.inode.ino();
         let victim_ino = current_victim.ino();
+        let victim_stat = current_victim.stat().ok();
+        let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
+        let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
         drop(current_victim);
         current.mount.fs.unlink(
             &current.inode,
@@ -3471,6 +3495,34 @@ impl Vfs {
             &mutation,
         )?;
         self.notify_exec_handles_unlinked(&current, &current_name);
+        drop(view);
+        drop(mutation);
+        drop(topology);
+        if last_link {
+            crate::xattr::purge_inode_xattrs(fs_id, victim_ino);
+        }
+        let mut mask = kernel_core::fs_notify::IN_DELETE;
+        if victim_is_dir {
+            mask |= kernel_core::fs_notify::IN_ISDIR;
+        }
+        kernel_core::fs_notify::emit_vfs_event(
+            fs_id,
+            victim_ino,
+            Some(parent_ino),
+            mask,
+            0,
+            Some(&current_name),
+        );
+        if last_link {
+            kernel_core::fs_notify::emit_vfs_event(
+                fs_id,
+                victim_ino,
+                None,
+                kernel_core::fs_notify::IN_DELETE_SELF,
+                0,
+                None,
+            );
+        }
         Ok(())
     }
     pub fn unlink(&self, name: &str, must_dir: Option<bool>) -> Result<(), FsError> {
@@ -3586,6 +3638,11 @@ impl Vfs {
         let same_inode_noop = current_dest.as_ref().is_some_and(|dest_inode| {
             dest_inode.fs_id() == current_source.fs_id() && dest_inode.ino() == current_source.ino()
         });
+        let fs_id = current_source.fs_id();
+        let src_ino = current_source.ino();
+        let src_is_dir = current_source.is_dir();
+        let old_parent_ino = current_old.inode.ino();
+        let new_parent_ino = current_new.inode.ino();
         if !same_inode_noop {
             self.notify_exec_handles_renamed(
                 &current_old,
@@ -3593,6 +3650,41 @@ impl Vfs {
                 &current_new,
                 &prepared_exec_name,
                 &current_source,
+            );
+        }
+        drop(view);
+        drop(mutation);
+        drop(topology);
+        if !same_inode_noop {
+            let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
+            let dir_bit = if src_is_dir {
+                kernel_core::fs_notify::IN_ISDIR
+            } else {
+                0
+            };
+            kernel_core::fs_notify::emit_vfs_event(
+                fs_id,
+                src_ino,
+                Some(old_parent_ino),
+                kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                cookie,
+                Some(&current_old_name),
+            );
+            kernel_core::fs_notify::emit_vfs_event(
+                fs_id,
+                src_ino,
+                Some(new_parent_ino),
+                kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                cookie,
+                Some(&current_new_name),
+            );
+            kernel_core::fs_notify::emit_vfs_event(
+                fs_id,
+                src_ino,
+                None,
+                kernel_core::fs_notify::IN_MOVE_SELF,
+                0,
+                None,
             );
         }
         Ok(())
@@ -4298,6 +4390,228 @@ impl Vfs {
         Ok((stat, resolved.mount.id))
     }
 
+    /// Wave 6: Resolve `(dirfd, path_opt, at_flags)` to `(ResolvedPath, Stat, OperationContext)`
+    /// for `xattr` and `inotify`/`fanotify` watch registration.
+    fn resolve_xattr_or_watch_target(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+    ) -> Result<(ResolvedPath, Stat, OperationContext), FsError> {
+        let name = path.unwrap_or("");
+        let context = OperationContext::current_for_path(name)?;
+        let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)?;
+        let final_link = if follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        let resolved = self.observe(&context, |view| {
+            Self::resolve_target_in_view(
+                &context,
+                view,
+                dirfd,
+                base_handle.as_ref(),
+                name,
+                final_link,
+                empty_path,
+            )
+        })?;
+        resolved.mount.clear_expire_mark();
+        let stat = resolved.inode.stat()?;
+        Ok((resolved, stat, context))
+    }
+
+    /// Wave 6: Resolve a watch target for `inotify_add_watch(2)` / `fanotify_mark(2)`.
+    pub fn resolve_watch_target(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+    ) -> Result<(u64, u64, bool), FsError> {
+        let (resolved, stat, context) =
+            self.resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)?;
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, stat.ino, 0)
+                .map_err(|_| FsError::PermDenied)?;
+        }
+        Ok((resolved.inode.fs_id(), stat.ino, stat.mode.is_dir()))
+    }
+
+    /// Wave 6: `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
+    pub fn xattr_set_at(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        at_flags: i32,
+        name: &str,
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), kernel_core::syscall::SyscallError> {
+        use crate::xattr::{classify_xattr_name, store_setxattr, XattrNamespace};
+        use kernel_core::syscall::SyscallError;
+
+        let ns = classify_xattr_name(name)?;
+        let follow = (at_flags & 0x100) == 0;
+        let empty_path = (at_flags & 0x1000) != 0;
+        let (resolved, stat, context) = self
+            .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        if resolved.mount.is_readonly() {
+            return Err(SyscallError::EROFS);
+        }
+        let is_root_admin = context.user_namespace().is_root() && context.has_cap_sys_admin;
+        match ns {
+            XattrNamespace::Trusted | XattrNamespace::Security | XattrNamespace::System => {
+                if !is_root_admin {
+                    return Err(SyscallError::EPERM);
+                }
+            }
+            XattrNamespace::User => {
+                if !(stat.mode.is_file() || stat.mode.is_dir()) {
+                    return Err(SyscallError::EPERM);
+                }
+                if !context.permits(&stat, false, true, false) {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+        }
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, stat.ino, 2)
+                .map_err(|_| SyscallError::EACCES)?;
+        }
+        store_setxattr(resolved.inode.fs_id(), stat.ino, name, value, flags)?;
+        kernel_core::fs_notify::emit_vfs_event(
+            resolved.inode.fs_id(),
+            stat.ino,
+            None,
+            kernel_core::fs_notify::IN_ATTRIB,
+            0,
+            None,
+        );
+        Ok(())
+    }
+
+    /// Wave 6: `getxattr` / `lgetxattr` / `fgetxattr` / `getxattrat`.
+    pub fn xattr_get_at(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        at_flags: i32,
+        name: &str,
+        dst: Option<&mut [u8]>,
+    ) -> Result<usize, kernel_core::syscall::SyscallError> {
+        use crate::xattr::{classify_xattr_name, store_getxattr, XattrNamespace};
+        use kernel_core::syscall::SyscallError;
+
+        let ns = classify_xattr_name(name)?;
+        let follow = (at_flags & 0x100) == 0;
+        let empty_path = (at_flags & 0x1000) != 0;
+        let (resolved, stat, context) = self
+            .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let is_root_admin = context.user_namespace().is_root() && context.has_cap_sys_admin;
+        match ns {
+            XattrNamespace::Trusted => {
+                if !is_root_admin {
+                    return Err(SyscallError::ENODATA);
+                }
+            }
+            XattrNamespace::User => {
+                if !(stat.mode.is_file() || stat.mode.is_dir()) {
+                    return Err(SyscallError::ENODATA);
+                }
+                if !context.permits(&stat, true, false, false) {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+            XattrNamespace::Security | XattrNamespace::System => {}
+        }
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, stat.ino, 4)
+                .map_err(|_| SyscallError::EACCES)?;
+        }
+        store_getxattr(resolved.inode.fs_id(), stat.ino, name, dst)
+    }
+
+    /// Wave 6: `listxattr` / `llistxattr` / `flistxattr` / `listxattrat`.
+    pub fn xattr_list_at(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        at_flags: i32,
+        dst: Option<&mut [u8]>,
+    ) -> Result<usize, kernel_core::syscall::SyscallError> {
+        use crate::xattr::store_listxattr;
+        use kernel_core::syscall::SyscallError;
+
+        let follow = (at_flags & 0x100) == 0;
+        let empty_path = (at_flags & 0x1000) != 0;
+        let (resolved, stat, context) = self
+            .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, stat.ino, 4)
+                .map_err(|_| SyscallError::EACCES)?;
+        }
+        let include_trusted = context.user_namespace().is_root() && context.has_cap_sys_admin;
+        store_listxattr(resolved.inode.fs_id(), stat.ino, include_trusted, dst)
+    }
+
+    /// Wave 6: `removexattr` / `lremovexattr` / `fremovexattr` / `removexattrat`.
+    pub fn xattr_remove_at(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        at_flags: i32,
+        name: &str,
+    ) -> Result<(), kernel_core::syscall::SyscallError> {
+        use crate::xattr::{classify_xattr_name, store_removexattr, XattrNamespace};
+        use kernel_core::syscall::SyscallError;
+
+        let ns = classify_xattr_name(name)?;
+        let follow = (at_flags & 0x100) == 0;
+        let empty_path = (at_flags & 0x1000) != 0;
+        let (resolved, stat, context) = self
+            .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        if resolved.mount.is_readonly() {
+            return Err(SyscallError::EROFS);
+        }
+        let is_root_admin = context.user_namespace().is_root() && context.has_cap_sys_admin;
+        match ns {
+            XattrNamespace::Trusted | XattrNamespace::Security | XattrNamespace::System => {
+                if !is_root_admin {
+                    return Err(SyscallError::EPERM);
+                }
+            }
+            XattrNamespace::User => {
+                if !(stat.mode.is_file() || stat.mode.is_dir()) {
+                    return Err(SyscallError::EPERM);
+                }
+                if !context.permits(&stat, false, true, false) {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+        }
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, stat.ino, 2)
+                .map_err(|_| SyscallError::EACCES)?;
+        }
+        store_removexattr(resolved.inode.fs_id(), stat.ino, name)?;
+        kernel_core::fs_notify::emit_vfs_event(
+            resolved.inode.fs_id(),
+            stat.ino,
+            None,
+            kernel_core::fs_notify::IN_ATTRIB,
+            0,
+            None,
+        );
+        Ok(())
+    }
+
     /// N4.1: Resolve a pathname `AF_UNIX` target inode, verify `S_IFSOCK`, and
     /// enforce full Linux DAC write permission (host-mapped UID/GID +
     /// supplementary groups) plus LSM file permission on that exact inode.
@@ -4462,10 +4776,29 @@ impl Vfs {
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
-        current
+        let fs_id = current.inode.fs_id();
+        let parent_ino = current.inode.ino();
+        let created = current
             .mount
             .fs
-            .create(&current.inode, &current_name, mode, &mutation)
+            .create(&current.inode, &current_name, mode, &mutation)?;
+        let child_ino = created.ino();
+        drop(view);
+        drop(mutation);
+        drop(topology);
+        let mut mask = kernel_core::fs_notify::IN_CREATE;
+        if mode.is_dir() {
+            mask |= kernel_core::fs_notify::IN_ISDIR;
+        }
+        kernel_core::fs_notify::emit_vfs_event(
+            fs_id,
+            child_ino,
+            Some(parent_ino),
+            mask,
+            0,
+            Some(&current_name),
+        );
+        Ok(created)
     }
 
     pub fn unlink_at(
@@ -4530,7 +4863,12 @@ impl Vfs {
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
+        let fs_id = current.inode.fs_id();
+        let parent_ino = current.inode.ino();
         let victim_ino = current_victim.ino();
+        let victim_stat = current_victim.stat().ok();
+        let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
+        let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
         drop(current_victim);
         current.mount.fs.unlink(
             &current.inode,
@@ -4540,6 +4878,34 @@ impl Vfs {
             &mutation,
         )?;
         self.notify_exec_handles_unlinked(&current, &current_name);
+        drop(view);
+        drop(mutation);
+        drop(topology);
+        if last_link {
+            crate::xattr::purge_inode_xattrs(fs_id, victim_ino);
+        }
+        let mut mask = kernel_core::fs_notify::IN_DELETE;
+        if victim_is_dir {
+            mask |= kernel_core::fs_notify::IN_ISDIR;
+        }
+        kernel_core::fs_notify::emit_vfs_event(
+            fs_id,
+            victim_ino,
+            Some(parent_ino),
+            mask,
+            0,
+            Some(&current_name),
+        );
+        if last_link {
+            kernel_core::fs_notify::emit_vfs_event(
+                fs_id,
+                victim_ino,
+                None,
+                kernel_core::fs_notify::IN_DELETE_SELF,
+                0,
+                None,
+            );
+        }
         Ok(())
     }
 
@@ -4663,6 +5029,11 @@ impl Vfs {
         let same_inode_noop = current_dest.as_ref().is_some_and(|dest_inode| {
             dest_inode.fs_id() == current_source.fs_id() && dest_inode.ino() == current_source.ino()
         });
+        let fs_id = current_source.fs_id();
+        let src_ino = current_source.ino();
+        let src_is_dir = current_source.is_dir();
+        let old_parent_ino = current_old.inode.ino();
+        let new_parent_ino = current_new.inode.ino();
         if !same_inode_noop {
             self.notify_exec_handles_renamed(
                 &current_old,
@@ -4670,6 +5041,41 @@ impl Vfs {
                 &current_new,
                 &prepared_exec_name,
                 &current_source,
+            );
+        }
+        drop(view);
+        drop(mutation);
+        drop(topology);
+        if !same_inode_noop {
+            let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
+            let dir_bit = if src_is_dir {
+                kernel_core::fs_notify::IN_ISDIR
+            } else {
+                0
+            };
+            kernel_core::fs_notify::emit_vfs_event(
+                fs_id,
+                src_ino,
+                Some(old_parent_ino),
+                kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                cookie,
+                Some(&current_old_name),
+            );
+            kernel_core::fs_notify::emit_vfs_event(
+                fs_id,
+                src_ino,
+                Some(new_parent_ino),
+                kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                cookie,
+                Some(&current_new_name),
+            );
+            kernel_core::fs_notify::emit_vfs_event(
+                fs_id,
+                src_ino,
+                None,
+                kernel_core::fs_notify::IN_MOVE_SELF,
+                0,
+                None,
             );
         }
         Ok(())

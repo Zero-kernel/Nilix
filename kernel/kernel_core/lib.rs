@@ -77,6 +77,7 @@ pub mod event_fd;
 pub mod fork;
 pub mod fpu;
 pub mod fs_context;
+pub mod fs_notify;
 pub mod ipc_namespace;
 pub mod kstack_flush;
 #[cfg(feature = "mitigation_probe")]

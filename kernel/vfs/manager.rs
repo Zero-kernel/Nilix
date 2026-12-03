@@ -1090,6 +1090,24 @@ pub fn register_syscall_callbacks() {
         },
     );
 
+    kernel_core::syscall::register_vfs_xattr_notify_callbacks(
+        kernel_core::syscall::VfsXattrNotifyCallbacks {
+            setxattr: |dirfd, path, at_flags, name, value, flags| {
+                VFS.xattr_set_at(dirfd, path, at_flags, name, value, flags)
+            },
+            getxattr: |dirfd, path, at_flags, name, dst| {
+                VFS.xattr_get_at(dirfd, path, at_flags, name, dst)
+            },
+            listxattr: |dirfd, path, at_flags, dst| VFS.xattr_list_at(dirfd, path, at_flags, dst),
+            removexattr: |dirfd, path, at_flags, name| {
+                VFS.xattr_remove_at(dirfd, path, at_flags, name)
+            },
+            resolve_watch_target: |dirfd, path, follow, empty_path| {
+                VFS.resolve_watch_target(dirfd, path, follow, empty_path)
+                    .map_err(fs_error_to_syscall)
+            },
+        },
+    );
     kernel_core::syscall::register_vfs_fast_abs_callbacks(
         kernel_core::syscall::VfsFastAbsCallbacks {
             fast_stat_abs: |path, follow, euid, egid, event_seq| match VFS

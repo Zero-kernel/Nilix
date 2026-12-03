@@ -59,6 +59,7 @@ mod epoll;
 mod event_fd;
 mod exec;
 mod fs;
+mod fs_notify;
 mod futex;
 mod helpers;
 mod memory;
@@ -74,6 +75,7 @@ mod socket;
 mod sys;
 mod time;
 mod unix_sock;
+mod xattr;
 
 #[allow(unused_imports)]
 use abi::*;
@@ -87,6 +89,8 @@ use event_fd::*;
 use exec::*;
 #[allow(unused_imports)]
 use fs::*;
+#[allow(unused_imports)]
+use fs_notify::*;
 #[allow(unused_imports)]
 use futex::*;
 #[allow(unused_imports)]
@@ -115,10 +119,12 @@ use sys::*;
 use time::*;
 #[allow(unused_imports)]
 use unix_sock::*;
+#[allow(unused_imports)]
+use xattr::*;
 
 pub use abi::{
-    run_linux_wire_abi_self_test, EventFdFile, PidFdFile, SignalFdFile, TimerFdFile,
-    LINUX_DIRENT64_NAME_OFFSET,
+    run_linux_wire_abi_self_test, EventFdFile, FanotifyFile, InotifyFile, PidFdFile, SignalFdFile,
+    TimerFdFile, LINUX_DIRENT64_NAME_OFFSET,
 };
 pub(crate) use abi::{SocketFile, UnixSocketFile};
 pub use cgroups::CgroupStatsBuf;
@@ -146,22 +152,23 @@ pub use helpers::{
     register_vfs_rename_callback, register_vfs_shutdown_sync_callback, register_vfs_stat_callback,
     register_vfs_stat_nofollow_callback, register_vfs_symlink_callback,
     register_vfs_truncate_callback, register_vfs_unlink_callback,
-    run_authorized_cap_grant_audit_self_test, run_fd_publication_transaction_self_test,
-    run_fileops_cap_id_self_test, run_fork_reconcile_refcount_self_test,
-    run_saved_frame_binding_self_test, run_transient_io_admission_self_test,
-    set_futex_active_buckets, set_syscall_frame_owner, test_is_mount_ns_callback_registered,
-    wake_stdin_waiters, with_current_syscall_frame, with_current_syscall_frame_and_fpu,
-    with_current_syscall_frame_mut, AuthorizedCapGrant, AuthorizedCapReservation, DirEntry,
-    ExecReadResult, FdCloseCallback, FdReadCallback, FdWriteCallback, FileType, FutexCallback,
-    GetFrameBindingCallback, GetSyscallFrameCallback, GetSyscallFrameMutCallback,
-    MountNsMaterializeCallback, MountNsMaterializeRollbackCallback, PipeCreateCallback,
-    PreparedVfsOpen, SetFrameBindingCallback, SetFrameOwnerCallback, StagePendingTlsBasesCallback,
-    SyscallFrame, VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks, VfsFastAbsCallbacks,
-    VfsLseekCallback, VfsOpenCallback, VfsOpenProcessSnapshot, VfsOpenWithResolveCallback,
-    VfsPreadCallback, VfsPwriteCallback, VfsReadFileAtCallback, VfsReadFileCallback,
-    VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat, VfsStatCallback,
-    VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
-    VfsUtimeSpec,
+    register_vfs_xattr_notify_callbacks, run_authorized_cap_grant_audit_self_test,
+    run_fd_publication_transaction_self_test, run_fileops_cap_id_self_test,
+    run_fork_reconcile_refcount_self_test, run_saved_frame_binding_self_test,
+    run_transient_io_admission_self_test, set_futex_active_buckets, set_syscall_frame_owner,
+    test_is_mount_ns_callback_registered, wake_stdin_waiters, with_current_syscall_frame,
+    with_current_syscall_frame_and_fpu, with_current_syscall_frame_mut, AuthorizedCapGrant,
+    AuthorizedCapReservation, DirEntry, ExecReadResult, FdCloseCallback, FdReadCallback,
+    FdWriteCallback, FileType, FutexCallback, GetFrameBindingCallback, GetSyscallFrameCallback,
+    GetSyscallFrameMutCallback, MountNsMaterializeCallback, MountNsMaterializeRollbackCallback,
+    PipeCreateCallback, PreparedVfsOpen, SetFrameBindingCallback, SetFrameOwnerCallback,
+    StagePendingTlsBasesCallback, SyscallFrame, VfsCreateCallback, VfsDirCopyout,
+    VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsLseekCallback, VfsOpenCallback,
+    VfsOpenProcessSnapshot, VfsOpenWithResolveCallback, VfsPreadCallback, VfsPwriteCallback,
+    VfsReadFileAtCallback, VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback,
+    VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs, VfsStatNofollowCallback,
+    VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback, VfsUtimeSpec,
+    VfsXattrNotifyCallbacks,
 };
 pub use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
 pub(crate) use helpers::{stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES};
@@ -346,6 +353,8 @@ pub enum SyscallError {
     EDEADLK = -35,     // GAP-5 PI parity: FUTEX_LOCK_PI on a lock the caller owns
     // R104-4: Arithmetic overflow (POSIX value 75)
     EOVERFLOW = -75, // 值溢出 (value too large for data type)
+    // Wave 6: Extended attributes (Linux ENODATA / ENOATTR = 61)
+    ENODATA = -61, // 无可用扩展属性数据
 }
 
 impl SyscallError {
@@ -2827,6 +2836,96 @@ fn syscall_dispatcher_full(
             Sc::Creat => sys_creat(arg0 as *const u8, arg1 as u32, entry_proc.as_ref()),
             Sc::Fadvise64 => sys_fadvise64(arg0 as i32, arg1 as i64, arg2 as i64, arg3 as i32),
             Sc::Readahead => sys_readahead(arg0 as i32, arg1 as i64, arg2 as usize),
+            // Wave 6: Extended attributes (188-199, 463-466)
+            Sc::Setxattr => sys_setxattr(
+                arg0 as *const u8,
+                arg1 as *const u8,
+                arg2 as *const u8,
+                arg3 as usize,
+                arg4 as u32,
+            ),
+            Sc::Lsetxattr => sys_lsetxattr(
+                arg0 as *const u8,
+                arg1 as *const u8,
+                arg2 as *const u8,
+                arg3 as usize,
+                arg4 as u32,
+            ),
+            Sc::Fsetxattr => sys_fsetxattr(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as *const u8,
+                arg3 as usize,
+                arg4 as u32,
+            ),
+            Sc::Getxattr => sys_getxattr(
+                arg0 as *const u8,
+                arg1 as *const u8,
+                arg2 as *mut u8,
+                arg3 as usize,
+            ),
+            Sc::Lgetxattr => sys_lgetxattr(
+                arg0 as *const u8,
+                arg1 as *const u8,
+                arg2 as *mut u8,
+                arg3 as usize,
+            ),
+            Sc::Fgetxattr => sys_fgetxattr(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as *mut u8,
+                arg3 as usize,
+            ),
+            Sc::Listxattr => sys_listxattr(arg0 as *const u8, arg1 as *mut u8, arg2 as usize),
+            Sc::Llistxattr => sys_llistxattr(arg0 as *const u8, arg1 as *mut u8, arg2 as usize),
+            Sc::Flistxattr => sys_flistxattr(arg0 as i32, arg1 as *mut u8, arg2 as usize),
+            Sc::Removexattr => sys_removexattr(arg0 as *const u8, arg1 as *const u8),
+            Sc::Lremovexattr => sys_lremovexattr(arg0 as *const u8, arg1 as *const u8),
+            Sc::Fremovexattr => sys_fremovexattr(arg0 as i32, arg1 as *const u8),
+            Sc::Setxattrat => sys_setxattrat(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as u32,
+                arg3 as *const u8,
+                arg4 as *const u8,
+                arg5 as usize,
+            ),
+            Sc::Getxattrat => sys_getxattrat(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as u32,
+                arg3 as *const u8,
+                arg4 as *const u8,
+                arg5 as usize,
+            ),
+            Sc::Listxattrat => sys_listxattrat(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as u32,
+                arg3 as *mut u8,
+                arg4 as usize,
+            ),
+            Sc::Removexattrat => sys_removexattrat(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as u32,
+                arg3 as *const u8,
+            ),
+            // Wave 6: inotify (253-255, 294) and fanotify (300-301)
+            Sc::InotifyInit => sys_inotify_init(),
+            Sc::InotifyInit1 => sys_inotify_init1(arg0 as i32),
+            Sc::InotifyAddWatch => {
+                sys_inotify_add_watch(arg0 as i32, arg1 as *const u8, arg2 as u32)
+            }
+            Sc::InotifyRmWatch => sys_inotify_rm_watch(arg0 as i32, arg1 as i32),
+            Sc::FanotifyInit => sys_fanotify_init(arg0 as u32, arg1 as u32),
+            Sc::FanotifyMark => sys_fanotify_mark(
+                arg0 as i32,
+                arg1 as u32,
+                arg2,
+                arg3 as i32,
+                arg4 as *const u8,
+            ),
             Sc::Getdents64 => sys_getdents64(
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -4241,5 +4340,149 @@ mod wave5_syscall_tests {
             time::timeval_pair_to_ns(0, 1_000_000),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn wave6_all_22_syscalls_dispatched_in_table() {
+        use seccomp::syscall_table::{lookup, DispatchStatus, DispatchedSyscall};
+        let expected: &[(u64, &str)] = &[
+            (188, "setxattr"),
+            (189, "lsetxattr"),
+            (190, "fsetxattr"),
+            (191, "getxattr"),
+            (192, "lgetxattr"),
+            (193, "fgetxattr"),
+            (194, "listxattr"),
+            (195, "llistxattr"),
+            (196, "flistxattr"),
+            (197, "removexattr"),
+            (198, "lremovexattr"),
+            (199, "fremovexattr"),
+            (253, "inotify_init"),
+            (254, "inotify_add_watch"),
+            (255, "inotify_rm_watch"),
+            (294, "inotify_init1"),
+            (300, "fanotify_init"),
+            (301, "fanotify_mark"),
+            (463, "setxattrat"),
+            (464, "getxattrat"),
+            (465, "listxattrat"),
+            (466, "removexattrat"),
+        ];
+        for &(nr, name) in expected {
+            let spec = lookup(nr).unwrap_or_else(|| panic!("missing syscall {nr} ({name})"));
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.dispatch, DispatchStatus::Dispatched);
+            assert!(DispatchedSyscall::from_nr(nr).is_some());
+        }
+    }
+
+    #[test]
+    fn wave6_inotify_watch_event_read_and_rm_ignored() {
+        use crate::fs_notify;
+        let id = fs_notify::create_inotify(fs_notify::IN_NONBLOCK).expect("create inotify");
+        let inst = fs_notify::get_inotify(id).expect("lookup inotify");
+        let wd = inst
+            .add_watch(77, 100, fs_notify::IN_CREATE | fs_notify::IN_MODIFY)
+            .expect("add watch");
+        assert!(wd > 0);
+        // Duplicate with IN_MASK_CREATE fails with EEXIST.
+        assert_eq!(
+            inst.add_watch(77, 100, fs_notify::IN_CREATE | fs_notify::IN_MASK_CREATE),
+            Err(SyscallError::EEXIST)
+        );
+        // Emit create event under watched parent directory inode 100.
+        fs_notify::emit_vfs_event(77, 101, Some(100), fs_notify::IN_CREATE, 0, Some("hi.txt"));
+        assert!(inst.poll_status().readable);
+        let mut received = [0u8; 64];
+        let mut got_len = 0usize;
+        let n = inst
+            .read_with_commit(received.len(), |bytes| {
+                got_len = bytes.len();
+                received[..bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .expect("read inotify event");
+        assert_eq!(n, got_len);
+        assert!(n >= 24);
+        assert_eq!(i32::from_ne_bytes(received[0..4].try_into().unwrap()), wd);
+        assert_eq!(
+            u32::from_ne_bytes(received[4..8].try_into().unwrap()),
+            fs_notify::IN_CREATE
+        );
+        let name_len = u32::from_ne_bytes(received[12..16].try_into().unwrap()) as usize;
+        assert!(name_len >= 7 && name_len % 4 == 0);
+        assert_eq!(&received[16..22], b"hi.txt");
+        assert_eq!(received[22], 0);
+
+        // rm_watch emits IN_IGNORED.
+        inst.rm_watch(wd).expect("rm watch");
+        let mut ign = [0u8; 32];
+        let n2 = inst
+            .read_with_commit(ign.len(), |bytes| {
+                ign[..bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .expect("read IN_IGNORED");
+        assert_eq!(n2, fs_notify::INOTIFY_EVENT_HDR_SIZE);
+        assert_eq!(
+            u32::from_ne_bytes(ign[4..8].try_into().unwrap()),
+            fs_notify::IN_IGNORED
+        );
+        fs_notify::close_inotify(id);
+    }
+
+    #[test]
+    fn wave6_fanotify_mark_event_read_and_flush() {
+        use crate::fs_notify;
+        let id = fs_notify::create_fanotify(fs_notify::FAN_NONBLOCK, 0).expect("create fanotify");
+        let inst = fs_notify::get_fanotify(id).expect("lookup fanotify");
+        inst.apply_mark(fs_notify::FAN_MARK_ADD, fs_notify::FAN_MODIFY, 88, 200)
+            .expect("add mark");
+        fs_notify::emit_vfs_event(88, 200, None, fs_notify::IN_MODIFY, 0, None);
+        assert!(inst.poll_status().readable);
+        let mut raw = [0u8; 48];
+        let n = inst
+            .read_with_commit(raw.len(), |bytes| {
+                raw[..bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .expect("read fanotify");
+        assert_eq!(n, fs_notify::FANOTIFY_METADATA_SIZE);
+        assert_eq!(u32::from_ne_bytes(raw[0..4].try_into().unwrap()), 24);
+        assert_eq!(raw[4], fs_notify::FANOTIFY_METADATA_VERSION);
+        assert_eq!(
+            u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+            fs_notify::FAN_MODIFY
+        );
+        inst.apply_mark(fs_notify::FAN_MARK_FLUSH, 0, 0, 0)
+            .expect("flush marks");
+        fs_notify::close_fanotify(id);
+    }
+
+    #[test]
+    fn wave6_inotify_efault_rollback_preserves_events() {
+        use crate::fs_notify;
+        let id = fs_notify::create_inotify(fs_notify::IN_NONBLOCK).expect("create inotify");
+        let inst = fs_notify::get_inotify(id).expect("lookup inotify");
+        let wd = inst
+            .add_watch(99, 300, fs_notify::IN_ATTRIB)
+            .expect("watch");
+        fs_notify::emit_vfs_event(99, 300, None, fs_notify::IN_ATTRIB, 0, None);
+        assert_eq!(
+            inst.read_with_commit(64, |_| Err(SyscallError::EFAULT)),
+            Err(SyscallError::EFAULT)
+        );
+        // Event must still be queued after EFAULT rollback.
+        let mut out = [0u8; 32];
+        let n = inst
+            .read_with_commit(out.len(), |bytes| {
+                out[..bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .expect("retry after rollback");
+        assert_eq!(n, fs_notify::INOTIFY_EVENT_HDR_SIZE);
+        assert_eq!(i32::from_ne_bytes(out[0..4].try_into().unwrap()), wd);
+        fs_notify::close_inotify(id);
     }
 }
