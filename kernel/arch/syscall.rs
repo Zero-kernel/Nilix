@@ -1506,10 +1506,45 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "and rsp, -64",                             // N3.5: 保证 r13 严格 64B 对齐
         "sub rsp, {fpu_save_size}",                 // 832B FPU/XSAVE 保存区
         "sub rsp, {frame_size}",                    // 128B 通用寄存器帧
-        "mov rdi, rsp",                             // dst = 内核栈帧
-        "mov rsi, r12",                             // src = 临时栈帧
-        "mov rcx, {frame_qwords}",                  // count
-        "rep movsq",                                // 复制帧
+        // Perf Phase 6: Unroll the 16-qword scratch->kernel frame copy into
+        // straight-line loads/stores (0 branches; avoids `rep movsq` microcode
+        // startup and eliminates 7 store-to-load argument reloads before `call`).
+        "mov rax, [r12 + {off_rcx}]",
+        "mov rbx, [r12 + {off_rbx}]",
+        "mov rcx, [r12 + {off_rsp}]",
+        "mov rdx, [r12 + {off_rbp}]",
+        "mov rsi, [r12 + {off_r11}]",
+        "mov rdi, [r12 + {off_r12}]",
+        "mov r8,  [r12 + {off_r13}]",
+        "mov r9,  [r12 + {off_r14}]",
+        "mov r10, [r12 + {off_r15}]",
+        "mov [rsp + {off_rcx}], rax",
+        "mov [rsp + {off_rbx}], rbx",
+        "mov [rsp + {off_rsp}], rcx",
+        "mov [rsp + {off_rbp}], rdx",
+        "mov [rsp + {off_r11}], rsi",
+        "mov [rsp + {off_r12}], rdi",
+        "mov [rsp + {off_r13}], r8",
+        "mov [rsp + {off_r14}], r9",
+        "mov [rsp + {off_r15}], r10",
+
+        // Load the 7 syscall arguments straight into the System V AMD64 ABI
+        // registers for `syscall_dispatcher_bridge(num, a0, a1, a2, a3, a4, a5)`
+        // while writing them into the kernel-stack `SyscallFrame`.
+        "mov rdi, [r12 + {off_rax}]",               // syscall_num (原 RAX)
+        "mov rsi, [r12 + {off_rdi}]",               // arg0 (原 RDI)
+        "mov rdx, [r12 + {off_rsi}]",               // arg1 (原 RSI)
+        "mov rcx, [r12 + {off_rdx}]",               // arg2 (原 RDX)
+        "mov r8,  [r12 + {off_r10}]",               // arg3 (原 R10，不是 RCX)
+        "mov r9,  [r12 + {off_r8}]",                // arg4 (原 R8)
+        "mov r10, [r12 + {off_r9}]",                // arg5 (原 R9)
+        "mov [rsp + {off_rax}], rdi",
+        "mov [rsp + {off_rdi}], rsi",
+        "mov [rsp + {off_rsi}], rdx",
+        "mov [rsp + {off_rdx}], rcx",
+        "mov [rsp + {off_r10}], r8",
+        "mov [rsp + {off_r8}],  r9",
+        "mov [rsp + {off_r9}],  r10",
 
         "mov r12, rsp",                             // r12 = 内核栈帧指针（保留用于恢复）
 
@@ -1531,19 +1566,12 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
 
         "sti",                                      // 启用中断
 
-        "mov rdi, [r12 + {off_rax}]",               // syscall_num (原 RAX)
-        "mov rsi, [r12 + {off_rdi}]",               // arg0 (原 RDI)
-        "mov rdx, [r12 + {off_rsi}]",               // arg1 (原 RSI)
-        "mov rcx, [r12 + {off_rdx}]",               // arg2 (原 RDX)
-        "mov r8,  [r12 + {off_r10}]",               // arg3 (原 R10，不是 RCX)
-        "mov r9,  [r12 + {off_r8}]",                // arg4 (原 R8)
-
         // Z-2 fix: 栈对齐修复
         // 当前 RSP 是 16B 对齐（frame 和 FPU 区都是 16 的倍数）
         // System V ABI: call 前 RSP 必须 16B 对齐（call 后入口 RSP+8 是 16B 对齐）
         // 需要 sub 8 + push = 16B，保持对齐
         "sub rsp, 8",                               // 对齐填充
-        "push qword ptr [r12 + {off_r9}]",          // arg5 (原 R9)
+        "push r10",                                 // arg5 (原 R9)
 
         "call {dispatcher}",                        // 调用分发器
 
@@ -1711,7 +1739,6 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // R67-11 FIX: Error code for nested syscall rejection (-EBUSY = -16)
         nested_err = const SYSCALL_NESTED_ERROR,
         frame_size = const SYSCALL_FRAME_SIZE,
-        frame_qwords = const SYSCALL_FRAME_QWORDS,
         fpu_save_size = const FPU_SAVE_AREA_SIZE,
         // R67-9 FIX: RFLAGS mask to clear privileged bits
         // R192-6 FIX: the named clear set; the old literal ~0x1D3000 kept NT/VM.

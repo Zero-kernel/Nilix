@@ -21,6 +21,14 @@ EXPECTED = {
     "put_u64": bytes.fromhex("488937"),
     "cmpxchg_u32": bytes.fromhex("f00fb117"),
     "copy_bytes": bytes.fromhex("f3a4"),
+    "copy_small_ld8": bytes.fromhex("488b06"),
+    "copy_small_st8": bytes.fromhex("488907"),
+    "copy_small_ld4": bytes.fromhex("8b06"),
+    "copy_small_st4": bytes.fromhex("8907"),
+    "copy_small_ld2": bytes.fromhex("0fb706"),
+    "copy_small_st2": bytes.fromhex("668907"),
+    "copy_small_ld1": bytes.fromhex("8a06"),
+    "copy_small_st1": bytes.fromhex("8807"),
 }
 def nofault_bindings(source):
     """Read the handler's binding list instead of maintaining a second list."""

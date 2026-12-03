@@ -1275,9 +1275,10 @@ impl Drop for EpollFile {
 pub struct EventFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub eventfd_id: u64,
+    cached: alloc::sync::Weak<crate::event_fd::EventFdInstance>,
 }
 
-const _: () = assert!(core::mem::size_of::<EventFdFile>() == 16);
+const _: () = assert!(core::mem::size_of::<EventFdFile>() == 24);
 
 impl Clone for EventFdFile {
     fn clone(&self) -> Self {
@@ -1286,22 +1287,38 @@ impl Clone for EventFdFile {
                 self.cap_id.load(core::sync::atomic::Ordering::Acquire),
             ),
             eventfd_id: self.eventfd_id,
+            cached: self.cached.clone(),
         }
     }
 }
 
 impl EventFdFile {
     pub fn new(cap_id: cap::CapId, eventfd_id: u64) -> Self {
+        Self::new_with_cached(cap_id, eventfd_id, alloc::sync::Weak::new())
+    }
+
+    pub fn new_with_cached(
+        cap_id: cap::CapId,
+        eventfd_id: u64,
+        cached: alloc::sync::Weak<crate::event_fd::EventFdInstance>,
+    ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
             eventfd_id,
+            cached,
         }
+    }
+
+    #[inline]
+    pub fn upgrade_cached(&self) -> Option<alloc::sync::Arc<crate::event_fd::EventFdInstance>> {
+        self.cached.upgrade()
     }
 
     pub fn new_detached(eventfd_id: u64) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
             eventfd_id,
+            cached: alloc::sync::Weak::new(),
         }
     }
 
@@ -1422,9 +1439,10 @@ impl Drop for EventFdFile {
 pub struct TimerFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub timerfd_id: u64,
+    cached: alloc::sync::Weak<crate::event_fd::TimerFdInstance>,
 }
 
-const _: () = assert!(core::mem::size_of::<TimerFdFile>() == 16);
+const _: () = assert!(core::mem::size_of::<TimerFdFile>() == 24);
 
 impl Clone for TimerFdFile {
     fn clone(&self) -> Self {
@@ -1433,22 +1451,38 @@ impl Clone for TimerFdFile {
                 self.cap_id.load(core::sync::atomic::Ordering::Acquire),
             ),
             timerfd_id: self.timerfd_id,
+            cached: self.cached.clone(),
         }
     }
 }
 
 impl TimerFdFile {
     pub fn new(cap_id: cap::CapId, timerfd_id: u64) -> Self {
+        Self::new_with_cached(cap_id, timerfd_id, alloc::sync::Weak::new())
+    }
+
+    pub fn new_with_cached(
+        cap_id: cap::CapId,
+        timerfd_id: u64,
+        cached: alloc::sync::Weak<crate::event_fd::TimerFdInstance>,
+    ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
             timerfd_id,
+            cached,
         }
+    }
+
+    #[inline]
+    pub fn upgrade_cached(&self) -> Option<alloc::sync::Arc<crate::event_fd::TimerFdInstance>> {
+        self.cached.upgrade()
     }
 
     pub fn new_detached(timerfd_id: u64) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
             timerfd_id,
+            cached: alloc::sync::Weak::new(),
         }
     }
 
@@ -1569,9 +1603,10 @@ impl Drop for TimerFdFile {
 pub struct SignalFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub signalfd_id: u64,
+    cached: alloc::sync::Weak<crate::event_fd::SignalFdInstance>,
 }
 
-const _: () = assert!(core::mem::size_of::<SignalFdFile>() == 16);
+const _: () = assert!(core::mem::size_of::<SignalFdFile>() == 24);
 
 impl Clone for SignalFdFile {
     fn clone(&self) -> Self {
@@ -1580,22 +1615,38 @@ impl Clone for SignalFdFile {
                 self.cap_id.load(core::sync::atomic::Ordering::Acquire),
             ),
             signalfd_id: self.signalfd_id,
+            cached: self.cached.clone(),
         }
     }
 }
 
 impl SignalFdFile {
     pub fn new(cap_id: cap::CapId, signalfd_id: u64) -> Self {
+        Self::new_with_cached(cap_id, signalfd_id, alloc::sync::Weak::new())
+    }
+
+    pub fn new_with_cached(
+        cap_id: cap::CapId,
+        signalfd_id: u64,
+        cached: alloc::sync::Weak<crate::event_fd::SignalFdInstance>,
+    ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
             signalfd_id,
+            cached,
         }
+    }
+
+    #[inline]
+    pub fn upgrade_cached(&self) -> Option<alloc::sync::Arc<crate::event_fd::SignalFdInstance>> {
+        self.cached.upgrade()
     }
 
     pub fn new_detached(signalfd_id: u64) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
             signalfd_id,
+            cached: alloc::sync::Weak::new(),
         }
     }
 

@@ -5669,7 +5669,7 @@ pub(super) fn sys_getgroups(
     if size < 0 {
         return Err(SyscallError::EINVAL);
     }
-    let mut gids = [0u32; crate::process::NGROUPS_MAX];
+    let mut gids = [core::mem::MaybeUninit::<u32>::uninit(); crate::process::NGROUPS_MAX];
     let mut read_from_proc = |proc_arc: &ProcessArc| -> Result<usize, SyscallError> {
         let proc = proc_arc.lock();
         let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
@@ -5678,7 +5678,12 @@ pub(super) fn sys_getgroups(
             .len()
             .min(crate::process::NGROUPS_MAX);
         if size != 0 && (size as usize) >= count && count > 0 {
-            gids[..count].copy_from_slice(&creds.supplementary_groups[..count]);
+            for (dst, &gid) in gids[..count]
+                .iter_mut()
+                .zip(creds.supplementary_groups[..count].iter())
+            {
+                dst.write(gid);
+            }
         }
         Ok(count)
     };
