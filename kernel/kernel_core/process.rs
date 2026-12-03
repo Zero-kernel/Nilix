@@ -2453,6 +2453,10 @@ pub struct MmState {
     /// Inherited across `fork()` and cleared on `execve()`.
     pub mbind_policies: mm::AdmittedVec<(usize, usize, u32)>,
 
+    /// Wave 11: Linux AIO contexts (`io_setup(206)` / `io_destroy(207)`).
+    /// Shared across `CLONE_VM` threads, NOT inherited across `fork()`, torn down on `execve()`/exit.
+    pub aio_contexts: mm::AdmittedVec<(u64, Arc<spin::Mutex<crate::syscall::AioContext>>)>,
+
     /// N3.3: Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
     /// segments (main executable + optional `PT_INTERP` dynamic linker), shared
     /// via `Arc` across `fork()` so RELRO `mprotect` visibility requires zero
@@ -2769,6 +2773,7 @@ impl MmState {
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             elf_segments: None,
             brk_start: 0,
             brk: 0,
