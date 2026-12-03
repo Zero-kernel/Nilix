@@ -98,6 +98,7 @@ pub mod ramfs;
 mod topology;
 pub mod traits;
 pub mod types;
+pub mod xattr;
 
 // Re-exports for convenience
 pub use cgroupfs::CgroupFs;

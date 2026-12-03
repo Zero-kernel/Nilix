@@ -63,6 +63,10 @@ pub enum WaitKey {
     PidFd(u64),
     /// BSD `flock(2)` inode contention wait key (keyed by hashed `(fs_id, ino)`).
     Flock(u64),
+    /// Wave 6: `inotify(7)` instance readiness (keyed by `InotifyInstance::id`).
+    Inotify(u64),
+    /// Wave 6: `fanotify(7)` instance readiness (keyed by `FanotifyInstance::id`).
+    Fanotify(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -84,6 +88,8 @@ impl WaitKey {
             Self::SignalFd(id) => (10, id),
             Self::PidFd(id) => (12, id),
             Self::Flock(id) => (11, id),
+            Self::Inotify(id) => (13, id),
+            Self::Fanotify(id) => (14, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };
