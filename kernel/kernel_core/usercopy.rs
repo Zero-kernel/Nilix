@@ -1438,20 +1438,22 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         let _scope = UserCopyScope::enter_fast(src_base, len, false).ok_or(())?;
         match len {
             1 => {
-                if unsafe { __zero_os_usercopy_get_u8(dst.as_mut_ptr(), src) } != 0 {
+                if unsafe { __zero_os_usercopy_get_u8(dst.as_mut_ptr(), src_base as *const u8) }
+                    != 0
+                {
                     return Err(());
                 }
             }
             4 => {
                 let mut val = 0u32;
-                if unsafe { __zero_os_usercopy_get_u32(&mut val, src as *const u32) } != 0 {
+                if unsafe { __zero_os_usercopy_get_u32(&mut val, src_base as *const u32) } != 0 {
                     return Err(());
                 }
                 dst.copy_from_slice(&val.to_ne_bytes());
             }
             8 => {
                 let mut val = 0u64;
-                if unsafe { __zero_os_usercopy_get_u64(&mut val, src as *const u64) } != 0 {
+                if unsafe { __zero_os_usercopy_get_u64(&mut val, src_base as *const u64) } != 0 {
                     return Err(());
                 }
                 dst.copy_from_slice(&val.to_ne_bytes());
@@ -1459,7 +1461,7 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
             16 => {
                 let mut lo = 0u64;
                 let mut hi = 0u64;
-                if unsafe { __zero_os_usercopy_get_u64(&mut lo, src as *const u64) } != 0 {
+                if unsafe { __zero_os_usercopy_get_u64(&mut lo, src_base as *const u64) } != 0 {
                     return Err(());
                 }
                 if unsafe {
@@ -1472,7 +1474,10 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
                 dst[8..16].copy_from_slice(&hi.to_ne_bytes());
             }
             _ => {
-                if unsafe { __zero_os_usercopy_copy_small(dst.as_mut_ptr(), src, len) } != 0 {
+                if unsafe {
+                    __zero_os_usercopy_copy_small(dst.as_mut_ptr(), src_base as *const u8, len)
+                } != 0
+                {
                     return Err(());
                 }
             }
@@ -1538,13 +1543,13 @@ pub fn copy_from_user_uninit(
         let _scope = UserCopyScope::enter_fast(src_base, len, false).ok_or(())?;
         match len {
             1 => {
-                if unsafe { __zero_os_usercopy_get_u8(dst_ptr, src) } != 0 {
+                if unsafe { __zero_os_usercopy_get_u8(dst_ptr, src_base as *const u8) } != 0 {
                     return Err(());
                 }
             }
             4 => {
                 let mut val = 0u32;
-                if unsafe { __zero_os_usercopy_get_u32(&mut val, src as *const u32) } != 0 {
+                if unsafe { __zero_os_usercopy_get_u32(&mut val, src_base as *const u32) } != 0 {
                     return Err(());
                 }
                 // lint-repr-c-copy: allow (4-byte u32 to_ne_bytes copy, zero padding)
@@ -1554,7 +1559,7 @@ pub fn copy_from_user_uninit(
             }
             8 => {
                 let mut val = 0u64;
-                if unsafe { __zero_os_usercopy_get_u64(&mut val, src as *const u64) } != 0 {
+                if unsafe { __zero_os_usercopy_get_u64(&mut val, src_base as *const u64) } != 0 {
                     return Err(());
                 }
                 // lint-repr-c-copy: allow (8-byte u64 to_ne_bytes copy, zero padding)
@@ -1563,7 +1568,9 @@ pub fn copy_from_user_uninit(
                 }
             }
             _ => {
-                if unsafe { __zero_os_usercopy_copy_small(dst_ptr, src, len) } != 0 {
+                if unsafe { __zero_os_usercopy_copy_small(dst_ptr, src_base as *const u8, len) }
+                    != 0
+                {
                     return Err(());
                 }
             }
@@ -1637,13 +1644,13 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
         let _scope = UserCopyScope::enter_fast(dst_base, len, false).ok_or(())?;
         match len {
             1 => {
-                if unsafe { __zero_os_usercopy_put_u8(dst, src[0]) } != 0 {
+                if unsafe { __zero_os_usercopy_put_u8(dst_base as *mut u8, src[0]) } != 0 {
                     return Err(());
                 }
             }
             4 => {
                 let val = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
-                if unsafe { __zero_os_usercopy_put_u32(dst as *mut u32, val) } != 0 {
+                if unsafe { __zero_os_usercopy_put_u32(dst_base as *mut u32, val) } != 0 {
                     return Err(());
                 }
             }
@@ -1651,7 +1658,7 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
                 let val = u64::from_ne_bytes([
                     src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
                 ]);
-                if unsafe { __zero_os_usercopy_put_u64(dst as *mut u64, val) } != 0 {
+                if unsafe { __zero_os_usercopy_put_u64(dst_base as *mut u64, val) } != 0 {
                     return Err(());
                 }
             }
@@ -1662,7 +1669,7 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
                 let hi = u64::from_ne_bytes([
                     src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
                 ]);
-                if unsafe { __zero_os_usercopy_put_u64(dst as *mut u64, lo) } != 0 {
+                if unsafe { __zero_os_usercopy_put_u64(dst_base as *mut u64, lo) } != 0 {
                     return Err(());
                 }
                 if unsafe { __zero_os_usercopy_put_u64(dst_base.wrapping_add(8) as *mut u64, hi) }
@@ -1672,7 +1679,9 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
                 }
             }
             _ => {
-                if unsafe { __zero_os_usercopy_copy_small(dst, src.as_ptr(), len) } != 0 {
+                if unsafe { __zero_os_usercopy_copy_small(dst_base as *mut u8, src.as_ptr(), len) }
+                    != 0
+                {
                     return Err(());
                 }
             }
