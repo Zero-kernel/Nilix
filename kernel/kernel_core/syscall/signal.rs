@@ -1267,7 +1267,10 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
 
     // Restore the interrupted register state into the live frame + the sanitized
     // fpstate into the exit-path FXSAVE area.
-    let divergent_rcx_r11 = restored.rcx != restored.rip || restored.r11 != restored.rflags;
+    const RFLAGS_TF: u64 = 1 << 8;
+    let divergent_rcx_r11 = restored.rcx != restored.rip
+        || restored.r11 != restored.rflags
+        || (restored.rflags & RFLAGS_TF) != 0;
     let committed_fp = with_current_syscall_frame_mut(pid, |frame, fx| {
         frame.rax = restored.rax;
         frame.rbx = restored.rbx;

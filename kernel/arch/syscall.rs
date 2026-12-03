@@ -1217,6 +1217,25 @@ extern "C" fn syscall_dispatcher_bridge(
             }
         }
     }
+    // Also route any outgoing syscall frame with `RFLAGS.TF` set (e.g. user-set
+    // TF via `popfq; syscall` without a ptrace overlay) through `IRETQ` so x86-64
+    // steps one user instruction before `#DB` instead of trapping immediately at
+    // the return RIP on `SYSRETQ`.
+    unsafe {
+        let fp: u64;
+        asm!(
+            "mov {fp}, qword ptr gs:[{off_fp}]",
+            fp = out(reg) fp,
+            off_fp = const PERCPU_FRAME_PTR_OFFSET,
+            options(nostack, readonly, preserves_flags),
+        );
+        if fp != 0 {
+            let f = &*(fp as *const SyscallFrame);
+            if (f.r11 & 0x100u64) != 0 {
+                syscall_return_via_iretq(ret as u64, f.rcx, f.r11, fp);
+            }
+        }
+    }
     ret
 }
 

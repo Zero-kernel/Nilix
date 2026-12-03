@@ -258,11 +258,13 @@ pub(crate) fn write_tracee_regs(
         *ov_rflags = safe_rflags;
         f.rcx = new_rcx;
         f.r11 = new_r11;
-    } else if new_rcx != new_rip || new_r11 != safe_rflags {
-        // Syscall stop where tracer edited RCX/R11 independently from RIP/RFLAGS:
-        // promote to a `Syscall` overlay carrying the task-owned frame pointer so
-        // immediate reads observe all four values and syscall exit returns via
-        // `IRETQ` even if a final reschedule clears the per-CPU frame pointer.
+    } else if new_rcx != new_rip || new_r11 != safe_rflags || (safe_rflags & RFLAGS_TF) != 0 {
+        // Syscall stop where tracer edited RCX/R11 independently from RIP/RFLAGS,
+        // or set `RFLAGS.TF` (which requires `IRETQ` so x86-64 executes one user
+        // instruction before `#DB` instead of trapping immediately at `RIP` on
+        // `SYSRETQ`): promote to a `Syscall` overlay carrying the task-owned frame
+        // pointer so immediate reads observe all four values and syscall exit
+        // returns via `IRETQ` even across reschedules.
         f.rcx = new_rcx;
         f.r11 = new_r11;
         proc.ptrace_irq_rip_rflags
@@ -288,16 +290,28 @@ pub(crate) fn write_tracee_regs(
 fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), SyscallError> {
     if !enable {
         proc.ptrace_single_step = false;
-        if !proc.ptrace_forced_tf {
-            return Ok(());
+        if proc.ptrace_forced_tf {
+            proc.ptrace_forced_tf = false;
+            if let Some((_, ov_rflags)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
+                *ov_rflags &= !RFLAGS_TF;
+            } else if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
+                // SAFETY: validated inside tracee's kernel stack under PCB lock.
+                unsafe {
+                    (*frame_ptr).r11 &= !RFLAGS_TF;
+                }
+            }
         }
-        proc.ptrace_forced_tf = false;
-        if let Some((_, ov_rflags)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
-            *ov_rflags &= !RFLAGS_TF;
-        } else if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
-            // SAFETY: validated inside tracee's kernel stack under PCB lock.
-            unsafe {
-                (*frame_ptr).r11 &= !RFLAGS_TF;
+        // If `RFLAGS.TF` remains set on an ordinary syscall frame (e.g. user-owned
+        // `TF` preserved across `PTRACE_CONT`), still select `IRETQ` so x86-64
+        // executes the next user instruction before raising `#DB`.
+        if proc.ptrace_irq_rip_rflags.is_none() {
+            if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
+                // SAFETY: validated inside tracee's kernel stack under PCB lock.
+                let (rip, rflags) = unsafe { ((*frame_ptr).rcx, (*frame_ptr).r11) };
+                if (rflags & RFLAGS_TF) != 0 {
+                    proc.ptrace_irq_rip_rflags
+                        .set_syscall(rip, rflags, frame_ptr as u64);
+                }
             }
         }
         return Ok(());
@@ -312,11 +326,18 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
         Ok(())
     } else if let Some(frame_ptr) = tracee_saved_frame_mut(proc) {
         // SAFETY: validated inside tracee's kernel stack under PCB lock.
-        let f = unsafe { &mut *frame_ptr };
-        if (f.r11 & RFLAGS_TF) == 0 {
-            f.r11 |= RFLAGS_TF;
+        let f = unsafe { &*frame_ptr };
+        let new_rflags = if (f.r11 & RFLAGS_TF) == 0 {
             proc.ptrace_forced_tf = true;
-        }
+            f.r11 | RFLAGS_TF
+        } else {
+            f.r11
+        };
+        // x86-64 `SYSRETQ` raises `#DB` immediately at `RIP` before executing
+        // the next instruction when `TF=1`, whereas `IRETQ` steps one user
+        // instruction first. Promote every `TF=1` syscall exit to `IRETQ`.
+        proc.ptrace_irq_rip_rflags
+            .set_syscall(f.rcx, new_rflags, frame_ptr as u64);
         proc.ptrace_single_step = true;
         Ok(())
     } else {
@@ -3996,24 +4017,43 @@ mod wave4_ptrace_tests {
         };
         bind_test_user_frame(&mut proc, &mut frame);
         set_tracee_single_step(&mut proc, true).expect("set TF on live frame");
-        assert_ne!(frame.r11 & RFLAGS_TF, 0);
+        assert!(
+            proc.ptrace_irq_rip_rflags.is_syscall(),
+            "SINGLESTEP on syscall frame must select IRETQ return path"
+        );
+        assert_ne!(
+            proc.ptrace_irq_rip_rflags.rip_rflags().unwrap().1 & RFLAGS_TF,
+            0
+        );
         assert!(proc.ptrace_single_step);
         assert!(
             proc.ptrace_forced_tf,
             "SINGLESTEP introducing TF must mark ptrace_forced_tf"
         );
         set_tracee_single_step(&mut proc, false).expect("clear TF on live frame");
-        assert_eq!(frame.r11 & RFLAGS_TF, 0);
+        assert_eq!(
+            proc.ptrace_irq_rip_rflags.rip_rflags().unwrap().1 & RFLAGS_TF,
+            0
+        );
         assert!(!proc.ptrace_single_step);
         assert!(!proc.ptrace_forced_tf);
+        proc.ptrace_irq_rip_rflags.clear();
 
         // Pre-existing TF (e.g. set via PTRACE_SETREGS before PTRACE_SINGLESTEP)
-        // MUST NOT be marked forced and MUST stay set when disarming single-step.
+        // MUST NOT be marked forced and MUST stay set (on the IRETQ overlay)
+        // when disarming single-step.
         let mut with_tf = read_tracee_regs(&proc).expect("readbase");
         with_tf.words[18] |= RFLAGS_TF;
         with_tf.words[6] = with_tf.words[18];
         write_tracee_regs(&mut proc, &with_tf).expect("SETREGS TF=1");
-        assert_ne!(frame.r11 & RFLAGS_TF, 0);
+        assert!(
+            proc.ptrace_irq_rip_rflags.is_syscall(),
+            "SETREGS with TF=1 must select IRETQ return path even when RCX==RIP and R11==RFLAGS"
+        );
+        assert_ne!(
+            proc.ptrace_irq_rip_rflags.rip_rflags().unwrap().1 & RFLAGS_TF,
+            0
+        );
         assert!(!proc.ptrace_forced_tf);
         set_tracee_single_step(&mut proc, true).expect("SINGLESTEP with TF already set");
         assert!(proc.ptrace_single_step);
@@ -4024,10 +4064,11 @@ mod wave4_ptrace_tests {
         set_tracee_single_step(&mut proc, false).expect("CONT after SINGLESTEP");
         assert!(!proc.ptrace_single_step);
         assert_ne!(
-            frame.r11 & RFLAGS_TF,
+            proc.ptrace_irq_rip_rflags.rip_rflags().unwrap().1 & RFLAGS_TF,
             0,
             "pre-existing TF must remain set for GETREGS and subsequent CONT"
         );
+        proc.ptrace_irq_rip_rflags.clear();
         frame.r11 = RFLAGS_BASE;
 
         // At a syscall-exit stop, PTRACE_POKEUSER on RCX (slot 11) and R11 (slot 6)
