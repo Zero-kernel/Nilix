@@ -213,6 +213,10 @@ pub const MINSIGSTKSZ: usize = 2048;
 /// (matches POSIX `_POSIX_SIGQUEUE_MAX = 32`, zero heap allocation on delivery).
 pub const MAX_QUEUED_RT_SIGNALS: usize = 32;
 
+/// Linux x86-64 `SIGTRAP` `si_code` values for hardware/software traps.
+pub const TRAP_BRKPT: i32 = 1;
+pub const TRAP_TRACE: i32 = 2;
+
 /// Compact kernel representation of a signal's `siginfo_t` payload.
 /// `signo == 0` marks an empty slot in [`RtSigQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +227,10 @@ pub struct SigInfo {
     pub pid: i32,
     pub uid: u32,
     pub value: u64,
+    /// Faulting / trap instruction address (`_sifields._sigfault.si_addr`,
+    /// bytes `16..24` of Linux x86-64 `siginfo_t`) for synchronous fault/trap
+    /// signals (`SIGTRAP` with `TRAP_BRKPT`/`TRAP_TRACE`, etc.).
+    pub addr: u64,
 }
 
 impl SigInfo {
@@ -234,6 +242,7 @@ impl SigInfo {
         pid: 0,
         uid: 0,
         value: 0,
+        addr: 0,
     };
 
     /// Minimal `SI_USER` metadata for a signal with no explicitly queued payload.
@@ -246,6 +255,7 @@ impl SigInfo {
             pid: 0,
             uid: 0,
             value: 0,
+            addr: 0,
         }
     }
 
@@ -259,6 +269,7 @@ impl SigInfo {
             pid: 0,
             uid: 0,
             value: 0,
+            addr: 0,
         }
     }
 
@@ -272,7 +283,31 @@ impl SigInfo {
             pid,
             uid,
             value: 0,
+            addr: 0,
         }
+    }
+
+    /// Construct `_sigfault` metadata for a synchronous `SIGTRAP` (`TRAP_BRKPT`
+    /// or `TRAP_TRACE`) carrying the architectural trap address in `si_addr`.
+    #[inline]
+    pub const fn for_trap(code: i32, trap_addr: u64) -> Self {
+        Self {
+            signo: Signal::SIGTRAP.0 as i32,
+            errno: 0,
+            code,
+            pid: 0,
+            uid: 0,
+            value: 0,
+            addr: trap_addr,
+        }
+    }
+
+    /// True when this record uses the Linux `_sigfault` union layout
+    /// (`si_addr` at bytes `16..24`) instead of `_rt`/`_kill` (`si_pid`/`si_uid`/`si_value`).
+    #[inline]
+    pub const fn is_sigfault_layout(&self) -> bool {
+        self.signo == Signal::SIGTRAP.0 as i32
+            && (self.code == TRAP_BRKPT || self.code == TRAP_TRACE)
     }
 
     /// Serialize into a 128-byte Linux x86_64 `siginfo_t` wire buffer.
@@ -283,9 +318,13 @@ impl SigInfo {
         out[4..8].copy_from_slice(&self.errno.to_ne_bytes());
         out[8..12].copy_from_slice(&self.code.to_ne_bytes());
         // Bytes 12..16: 4-byte alignment pad before `_sifields` on x86_64.
-        out[16..20].copy_from_slice(&self.pid.to_ne_bytes());
-        out[20..24].copy_from_slice(&self.uid.to_ne_bytes());
-        out[24..32].copy_from_slice(&self.value.to_ne_bytes());
+        if self.is_sigfault_layout() {
+            out[16..24].copy_from_slice(&self.addr.to_ne_bytes());
+        } else {
+            out[16..20].copy_from_slice(&self.pid.to_ne_bytes());
+            out[20..24].copy_from_slice(&self.uid.to_ne_bytes());
+            out[24..32].copy_from_slice(&self.value.to_ne_bytes());
+        }
     }
 
     /// Parse a user-supplied 128-byte `siginfo_t` wire buffer for
@@ -307,13 +346,28 @@ impl SigInfo {
                 bytes[o + 7],
             ])
         };
-        Self {
-            signo: sig,
-            errno: rd_i32(4),
-            code: rd_i32(8),
-            pid: rd_i32(16),
-            uid: rd_u32(20),
-            value: rd_u64(24),
+        let errno = rd_i32(4);
+        let code = rd_i32(8);
+        if sig == Signal::SIGTRAP.0 as i32 && (code == TRAP_BRKPT || code == TRAP_TRACE) {
+            Self {
+                signo: sig,
+                errno,
+                code,
+                pid: 0,
+                uid: 0,
+                value: 0,
+                addr: rd_u64(16),
+            }
+        } else {
+            Self {
+                signo: sig,
+                errno,
+                code,
+                pid: rd_i32(16),
+                uid: rd_u32(20),
+                value: rd_u64(24),
+                addr: 0,
+            }
         }
     }
 }
@@ -1064,6 +1118,10 @@ pub fn any_handler_installed() -> bool {
 pub(crate) enum DeliveryMode {
     HandlerOnly,
     AnyActionable,
+    /// Select any unblocked pending signal (including `SIG_IGN` and default-ignore),
+    /// used before ptrace signal-delivery stops so debuggers observe ignored signals
+    /// before their disposition is applied.
+    AnyUnblocked,
 }
 
 /// Select real work without allowing an inert low bit to starve another signal.
@@ -1079,6 +1137,9 @@ pub(crate) fn select_for_delivery(
     let mut candidates = pending & !(blocked & !uncatchable_mask());
     while let Some(signal) = select_lowest_deliverable(candidates) {
         candidates &= !signal.bit();
+        if matches!(mode, DeliveryMode::AnyUnblocked) {
+            return Some(signal);
+        }
         match resolve_disposition(sigactions, signal) {
             Disposition::Handler { .. } if !in_handler => return Some(signal),
             Disposition::Default(SignalAction::Terminate | SignalAction::Stop)
@@ -1314,6 +1375,24 @@ fn signal_is_deliverable(
 /// GAP-5 G7 (review D3): this is the wait-abort check, so group signals count
 /// only for the member chosen for them (`wait_pending_bits`); the others would
 /// return a spurious EINTR for a signal another member takes.
+/// True when a traced thread has at least one unblocked pending signal (including
+/// external `SIGSTOP` and `SIG_IGN` signals) awaiting a ptrace signal-delivery stop.
+#[inline]
+pub(crate) fn has_ptrace_stop_signal_locked(proc: &crate::process::Process) -> bool {
+    if proc.tracer_pid.is_none() {
+        return false;
+    }
+    let actions = proc.sigactions.lock();
+    select_for_delivery(
+        proc.wait_pending_bits(),
+        proc.blocked,
+        proc.in_signal_handler,
+        &actions,
+        DeliveryMode::AnyUnblocked,
+    )
+    .is_some()
+}
+
 pub fn has_deliverable_signal(pid: ProcessId) -> bool {
     let arc = match process::get_process(pid) {
         Some(a) => a,
@@ -1321,12 +1400,24 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
     };
     let proc = arc.lock();
     let actions = proc.sigactions.lock();
-    signal_is_deliverable(
-        proc.wait_pending_bits(),
+    let ptrace_bit = proc.ptrace_pending_bits();
+    if signal_is_deliverable(
+        proc.wait_pending_bits() | ptrace_bit,
         proc.blocked,
         proc.in_signal_handler,
         &actions,
-    )
+    ) {
+        return true;
+    }
+    proc.tracer_pid.is_some()
+        && select_for_delivery(
+            proc.wait_pending_bits(),
+            proc.blocked,
+            proc.in_signal_handler,
+            &actions,
+            DeliveryMode::AnyUnblocked,
+        )
+        .is_some()
 }
 
 /// Check actionable catchable signals through an already-held PCB guard.
@@ -1358,12 +1449,25 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
 ///
 /// See [`has_deliverable_signal`] for the self-locking variant when no guard is held.
 pub fn has_deliverable_signal_locked(proc: &crate::process::Process) -> bool {
-    signal_is_deliverable(
-        proc.pending_bits(),
+    let actions = proc.sigactions.lock();
+    let ptrace_bit = proc.ptrace_pending_bits();
+    if signal_is_deliverable(
+        proc.pending_bits() | ptrace_bit,
         proc.blocked,
         proc.in_signal_handler,
-        &proc.sigactions.lock(),
-    )
+        &actions,
+    ) {
+        return true;
+    }
+    proc.tracer_pid.is_some()
+        && select_for_delivery(
+            proc.pending_bits(),
+            proc.blocked,
+            proc.in_signal_handler,
+            &actions,
+            DeliveryMode::AnyUnblocked,
+        )
+        .is_some()
 }
 
 /// M0-5 sub-slice 1b: should a task ABOUT to publish Blocked bail instead? True if a kill is
@@ -1379,15 +1483,33 @@ pub fn has_deliverable_signal_locked(proc: &crate::process::Process) -> bool {
 /// loop-top check and this commit-time check does not wake a running leader,
 /// so without it the leader could commit `Blocked` and hold up the exec.
 pub fn should_abort_pending_block(proc: &crate::process::Process) -> bool {
-    proc.pending_kill
+    if proc
+        .pending_kill
         .load(core::sync::atomic::Ordering::Acquire)
         || proc.exec_handoff.is_some()
-        || signal_is_deliverable(
+        || proc.ptrace_request_stop_sig != 0
+    {
+        return true;
+    }
+    let actions = proc.sigactions.lock();
+    let ptrace_bit = proc.ptrace_pending_bits();
+    if signal_is_deliverable(
+        proc.wait_pending_bits() | ptrace_bit,
+        proc.blocked,
+        proc.in_signal_handler,
+        &actions,
+    ) {
+        return true;
+    }
+    proc.tracer_pid.is_some()
+        && select_for_delivery(
             proc.wait_pending_bits(),
             proc.blocked,
             proc.in_signal_handler,
-            &proc.sigactions.lock(),
+            &actions,
+            DeliveryMode::AnyUnblocked,
         )
+        .is_some()
 }
 
 /// Signal-related errors
@@ -2059,9 +2181,37 @@ fn send_signal_inner_with_arc(
                     needs_kick = true;
                 }
             }
+            Disposition::Ignored if proc.tracer_pid.is_some() && signal != Signal::SIGKILL => {
+                // Wave 4 (Linux ptrace(2)): Ignored signals still stop a traced
+                // thread for debugger observation/substitution before disposition
+                // is applied. Retain pending and wake if unblocked.
+                if (proc.blocked & signal.bit() == 0 || uncatchable_mask() & signal.bit() != 0)
+                    && proc.state == ProcessState::Blocked
+                    && !proc.stopped
+                    && !proc.ptrace_stopped
+                {
+                    proc.enter_ready_at(crate::get_ticks());
+                    needs_kick = true;
+                }
+            }
             Disposition::Ignored => {
                 // Explicitly ignored — drop it.
                 proc.discard_pending(signal);
+            }
+            Disposition::Default(_)
+                if proc.tracer_pid.is_some()
+                    && signal != Signal::SIGKILL
+                    && (proc.blocked & signal.bit() == 0
+                        || uncatchable_mask() & signal.bit() != 0) =>
+            {
+                // Wave 4: Traced thread receiving an unblocked non-SIGKILL signal
+                // MUST stop for ptrace signal-delivery-stop BEFORE applying its
+                // default Terminate/Stop disposition, allowing the debugger to
+                // observe, modify, or suppress the signal.
+                if proc.state == ProcessState::Blocked && !proc.stopped && !proc.ptrace_stopped {
+                    proc.enter_ready_at(crate::get_ticks());
+                    needs_kick = true;
+                }
             }
             Disposition::Default(_)
                 if proc.blocked & signal.bit() != 0 && uncatchable_mask() & signal.bit() == 0 =>
@@ -2081,6 +2231,9 @@ fn send_signal_inner_with_arc(
                     // GAP-5 slice 4 G2: a fatal default action is process-wide;
                     // this task's teardown ends the rest of its group.
                     proc.group_fatal = true;
+                    if proc.tracer_pid.is_some() && proc.term_sig == 0 {
+                        proc.term_sig = signal.as_u8();
+                    }
                 }
                 SignalAction::Stop => {
                     // R98-1 FIX: Job-control stop is orthogonal to scheduler state.

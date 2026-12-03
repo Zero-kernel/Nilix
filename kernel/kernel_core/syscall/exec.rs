@@ -256,7 +256,10 @@ pub(super) enum ExecEntry {
     /// admission (held until the exec returns, or handed to the leader).
     Caller(mm::TransientPeakGuard),
     /// The group leader running an exec a non-leader handed it.
-    Handoff,
+    Handoff {
+        former_tid: ProcessId,
+        former_tid_in_tracer_ns: Option<ProcessId>,
+    },
 }
 
 /// GAP-5 exec step 2, the exec'ing non-leader T (design: "Non-leader exec
@@ -327,6 +330,48 @@ pub(super) fn begin_exec_handoff(
             proc.files.lock().add_owner();
             Arc::clone(&proc.files)
         });
+        // Capture and move the exec'ing non-leader's ptrace relationship into
+        // the handoff so the leader reports `PTRACE_EVENT_EXEC` to the same
+        // tracer and this thread's silent teardown does not detach or double-count.
+        let ptrace_transfer = if let Some(tpid) = proc.tracer_pid {
+            let transfer = crate::process::PtraceExecTransfer {
+                tracee_generation: proc.generation,
+                tracer_pid: tpid,
+                tracer_generation: proc.tracer_generation,
+                privileged_attach: proc.ptrace_privileged_attach,
+                seized: proc.ptrace_seized,
+                options: proc.ptrace_options,
+                syscall_stop: proc.ptrace_syscall_stop,
+                request_stop_sig: proc.ptrace_request_stop_sig,
+                stop_event_code: proc.ptrace_stop_event_code,
+                interrupt_pending: proc.ptrace_interrupt_pending,
+                siginfo: proc.ptrace_siginfo,
+                siginfo_valid: proc.ptrace_siginfo_valid,
+                siginfo_uid_pending: proc.ptrace_siginfo_uid_pending,
+            };
+            proc.tracer_pid = None;
+            proc.tracer_generation = 0;
+            proc.ptrace_privileged_attach = false;
+            proc.ptrace_seized = false;
+            proc.ptrace_options = 0;
+            proc.ptrace_syscall_stop = false;
+            proc.ptrace_single_step = false;
+            proc.ptrace_forced_tf = false;
+            proc.ptrace_request_stop_sig = 0;
+            proc.ptrace_stop_event_code = 0;
+            proc.ptrace_stop_pending = false;
+            proc.ptrace_stop_sig = 0;
+            proc.ptrace_in_group_stop = false;
+            proc.ptrace_in_signal_stop = false;
+            proc.ptrace_listening = false;
+            proc.ptrace_interrupt_pending = false;
+            proc.ptrace_group_stop_sig = 0;
+            proc.ptrace_siginfo_valid = false;
+            proc.ptrace_siginfo_uid_pending = false;
+            Some(transfer)
+        } else {
+            None
+        };
         HandoffThreadState {
             blocked: proc.blocked,
             pending: proc.pending_signals.bits(),
@@ -341,11 +386,37 @@ pub(super) fn begin_exec_handoff(
             pid_ns_for_children: proc.pid_ns_for_children.clone(),
             files,
             fs: (!Arc::ptr_eq(&proc.fs, &leader_fs)).then(|| Arc::clone(&proc.fs)),
+            exec_former_tid: pid,
+            exec_former_tid_in_tracer_ns: None,
+            ptrace_transfer,
         }
     };
     drop(leader_files);
     drop(leader_fs);
+    // Translate our TID into the surviving tracer's PID namespace while we are
+    // still live (before `begin_exec_handoff` exits and detaches our PID mapping).
+    let mut thread = thread;
+    let effective_tracer = thread
+        .ptrace_transfer
+        .map(|tr| (tr.tracer_pid, tr.tracer_generation))
+        .or_else(|| {
+            get_process(tgid).and_then(|larc| {
+                let l = larc.lock();
+                l.tracer_pid.map(|tpid| (tpid, l.tracer_generation))
+            })
+        });
+    if let Some((tpid, tgen)) = effective_tracer {
+        thread.exec_former_tid_in_tracer_ns = get_process(tpid).and_then(|tarc| {
+            let t = tarc.lock();
+            if t.generation != tgen {
+                return None;
+            }
+            let ns = crate::pid_namespace::owning_namespace(&t.pid_ns_chain)?;
+            crate::pid_namespace::pid_in_namespace(&ns, pid)
+        });
+    }
     let owned_files = thread.files.clone();
+    let rollback_transfer = thread.ptrace_transfer;
     let handoff = match ExecHandoff::try_new(
         elf_data,
         argv_vec,
@@ -361,6 +432,9 @@ pub(super) fn begin_exec_handoff(
             // The owner count taken above goes back with the table handle.
             if let Some(files) = owned_files {
                 crate::process::give_back_files_owner(process, &files);
+            }
+            if let Some(transfer) = rollback_transfer {
+                crate::process::restore_or_release_ptrace_transfer(pid, transfer);
             }
             return Err(SyscallError::ENOMEM);
         }
@@ -438,7 +512,10 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
         taken.envp,
         taken.execfn,
         taken.exe_path,
-        ExecEntry::Handoff,
+        ExecEntry::Handoff {
+            former_tid: taken.exec_former_tid,
+            former_tid_in_tracer_ns: taken.exec_former_tid_in_tracer_ns,
+        },
     );
     drop(peak);
     let (outcome, errno) = match &result {
@@ -561,7 +638,7 @@ pub(super) fn exec_from_bytes(
     // GAP-5 exec step 2 (review F4): a handed-over exec was already checked
     // by the exec'ing thread for this image and the group's shared
     // credentials; the hook runs once per exec, as on Linux.
-    let via_handoff = matches!(entry, ExecEntry::Handoff);
+    let via_handoff = matches!(entry, ExecEntry::Handoff { .. });
     if !via_handoff {
         // R192-5 / TD-LSM-1 FIX: a missing subject fails closed, never skips.
         let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
@@ -618,7 +695,7 @@ pub(super) fn exec_from_bytes(
 
     // GAP-5 exec step 2: a non-leader hands the exec to its group leader, which
     // runs it under the group's PID (`ExecEntry::Handoff`).
-    let _peak = match entry {
+    let (_peak, handoff_former_tid) = match entry {
         ExecEntry::Caller(peak) if process.lock().tgid != process_pid => {
             drop(comm_name);
             return begin_exec_handoff(
@@ -632,8 +709,11 @@ pub(super) fn exec_from_bytes(
                 peak,
             );
         }
-        ExecEntry::Caller(peak) => Some(peak),
-        ExecEntry::Handoff => None,
+        ExecEntry::Caller(peak) => (Some(peak), None),
+        ExecEntry::Handoff {
+            former_tid,
+            former_tid_in_tracer_ns,
+        } => (None, Some((former_tid, former_tid_in_tracer_ns))),
     };
 
     // GAP-5 slice 4 (exec step 1): a group leader ends every other member first,
@@ -646,7 +726,15 @@ pub(super) fn exec_from_bytes(
     // sibling threads are still executing, causing UAF/memory corruption.
     // The drain above already ended a leader's siblings; these gates refuse a
     // non-drained share (a non-leader's group or a racing CLONE_VM child).
-    let (tgid, current_memory_space, files_owners, vfork_parent_opt, is_shared_mm) = {
+    let (
+        tgid,
+        current_memory_space,
+        files_owners,
+        vfork_parent_opt,
+        is_shared_mm,
+        tracer_pid_opt,
+        tracer_gen,
+    ) = {
         let proc = process.lock();
         let files_owners = proc.files.lock().owners();
         (
@@ -655,7 +743,24 @@ pub(super) fn exec_from_bytes(
             files_owners,
             proc.vfork_parent,
             Arc::strong_count(&proc.mm) > 1,
+            proc.tracer_pid,
+            proc.tracer_generation,
         )
+    };
+    let exec_event_tid: ProcessId = match handoff_former_tid {
+        Some((former_tid, Some(ns_tid))) => ns_tid,
+        Some((former_tid, None)) => former_tid,
+        None => tracer_pid_opt
+            .and_then(|tpid| {
+                let tarc = get_process(tpid)?;
+                let t = tarc.lock();
+                if t.generation != tracer_gen {
+                    return None;
+                }
+                let ns = crate::pid_namespace::owning_namespace(&t.pid_ns_chain)?;
+                crate::pid_namespace::pid_in_namespace(&ns, process_pid)
+            })
+            .unwrap_or(process_pid),
     };
     // GAP-5 slice 3: exec drains close-on-exec descriptors from the fd table;
     // a table another task still holds must not change under it. Linux would
@@ -964,21 +1069,23 @@ pub(super) fn exec_from_bytes(
     // the builder call.
     // =========================================================================
 
-    // N2.4: Resolve any setuid/setgid transition (honoring `no_new_privs` and
+    // N2.4 + Wave 4: Resolve any setuid/setgid transition (honoring `no_new_privs`,
+    // unprivileged ptrace attachment serialized via `exec_in_progress`, and
     // user-namespace ID mapping) and snapshot post-exec credentials for
     // AT_UID/EUID/GID/EGID/SECURE under a scoped lock released before stack build.
     let (stack_creds, pending_exec_creds) = {
         let proc = process.lock();
         let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
-        let no_new_privs = proc.seccomp_state.no_new_privs;
-        let mapped_suid = if no_new_privs {
+        let suppress_setid = proc.seccomp_state.no_new_privs
+            || (proc.tracer_pid.is_some() && !proc.ptrace_privileged_attach);
+        let mapped_suid = if suppress_setid {
             None
         } else {
             exec_setid
                 .setuid
                 .and_then(|host_uid| proc.user_ns.map_uid_to_ns(host_uid))
         };
-        let mapped_sgid = if no_new_privs {
+        let mapped_sgid = if suppress_setid {
             None
         } else {
             exec_setid
@@ -992,7 +1099,7 @@ pub(super) fn exec_from_bytes(
             creds.egid,
             mapped_suid,
             mapped_sgid,
-            no_new_privs,
+            suppress_setid,
         );
         let creds_arc = transition.map(|t| (proc.shared_credentials(), t));
         (sc, creds_arc)
@@ -1382,9 +1489,71 @@ pub(super) fn exec_from_bytes(
         // Keep the active task-owned kernel-stack frame. Exec replaces user
         // memory, but SYSRET and return-time signal delivery still consume it.
         proc.in_signal_handler = false;
+        // Wave 4: Clear stale ptrace stop latch across image replacement, and if
+        // this process is traced (`PTRACE_TRACEME` or attached), schedule the
+        // mandatory post-exec stop (`PTRACE_EVENT_EXEC` if `PTRACE_O_TRACEEXEC`,
+        // otherwise legacy `SIGTRAP`) before returning to the new Ring-3 image.
+        proc.ptrace_stop_pending = false;
+        proc.ptrace_stop_sig = 0;
+        proc.ptrace_single_step = false;
+        proc.ptrace_forced_tf = false;
+        proc.ptrace_irq_rip_rflags.clear();
+        if proc.tracer_pid.is_some() {
+            let trace_exec = (proc.ptrace_options as u64 & super::ptrace::PTRACE_O_TRACEEXEC) != 0;
+            // Queue PTRACE_EVENT_EXEC on the explicit request-stop path
+            // (independent of the signal mask). For legacy TRACEME/ATTACH
+            // without PTRACE_O_TRACEEXEC, enqueue SIGTRAP via normal signal
+            // delivery so a blocked SIGTRAP remains pending until unblocked
+            // (matching Linux `fs/exec.c` `send_sig(SIGTRAP, current, 0)`).
+            if trace_exec {
+                proc.ptrace_request_stop_sig = crate::signal::Signal::SIGTRAP.as_u8();
+                proc.ptrace_stop_event_code = super::ptrace::PTRACE_EVENT_EXEC;
+                proc.ptrace_eventmsg = exec_event_tid as u64;
+                let self_ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                    .unwrap_or(proc.pid);
+                let exec_si_code = ((super::ptrace::PTRACE_EVENT_EXEC as i32) << 8)
+                    | (crate::signal::Signal::SIGTRAP.as_u8() as i32);
+                proc.ptrace_siginfo = super::ptrace::make_ptrace_siginfo_with_code(
+                    crate::signal::Signal::SIGTRAP.as_u8(),
+                    exec_si_code,
+                    self_ns_pid,
+                    stack_creds.uid,
+                );
+                proc.ptrace_siginfo_valid = true;
+                proc.ptrace_siginfo_uid_pending = false;
+            } else if !proc.ptrace_seized {
+                let trap = crate::signal::Signal::SIGTRAP;
+                let self_ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                    .unwrap_or(proc.pid);
+                let si = crate::signal::SigInfo {
+                    signo: trap.as_u8() as i32,
+                    errno: 0,
+                    code: 0x80, // SI_KERNEL
+                    pid: self_ns_pid as i32,
+                    uid: stack_creds.uid,
+                    value: 0,
+                    addr: 0,
+                };
+                if !proc.rt_sigqueue.has_signal(trap) {
+                    let _ = proc.rt_sigqueue.push(si);
+                }
+                proc.pending_signals.set(trap);
+            }
+            // Otherwise (e.g. seized tracee without PTRACE_O_TRACEEXEC), leave
+            // any outstanding PTRACE_INTERRUPT / request stop intact so the
+            // syscall-exit hook still delivers it.
+        } else {
+            proc.ptrace_request_stop_sig = 0;
+            proc.ptrace_stop_event_code = 0;
+            proc.ptrace_siginfo_valid = false;
+            proc.ptrace_siginfo_uid_pending = false;
+        }
         // M0-6 poll/select: a live ppoll/pselect6 mask stash cannot survive the
         // address-space replacement (the syscall that set it is being replaced).
         proc.poll_restore_blocked = None;
+        if proc.ptrace_restart_deadline.take().is_some() {
+            crate::process::dec_active_ptrace_restart_deadlines();
+        }
         // N2.6a: POSIX/Linux execve(2) disables any established alternate signal stack.
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
         crate::process::bump_syscall_slow_event_seq();

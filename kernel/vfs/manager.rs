@@ -220,6 +220,9 @@ pub struct Vfs {
     /// avoiding `mount_tables.read()` + `BTreeMap` lookup on every root-ns open.
     root_mount_table: spin::Once<Arc<crate::path::NamespaceMountTable>>,
     devfs: RwLock<Option<Arc<DevFs>>>,
+    /// Shared superblock-level write gate for the singleton `DevFs` instance
+    /// mounted at `/dev` and any subsequent `devtmpfs`/`devfs` mounts.
+    devfs_write_state: RwLock<Option<Arc<crate::path::FsWriteState>>>,
     retirement: RwLock<Option<Arc<crate::topology::Retirement<crate::path::Mount>>>>,
     exec_handles: RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
 }
@@ -365,7 +368,7 @@ pub fn register_block_device(name: &str, device: Arc<dyn BlockDevice>) -> Result
 // ============================================================================
 
 /// Convert VFS FsError to kernel SyscallError
-fn fs_error_to_syscall(e: FsError) -> SyscallError {
+pub(crate) fn fs_error_to_syscall(e: FsError) -> SyscallError {
     match e {
         FsError::NotFound => SyscallError::ENOENT,
         FsError::PermDenied => SyscallError::EACCES,
@@ -1078,6 +1081,12 @@ pub fn register_syscall_callbacks() {
                 })
             },
             create_memfd: prepare_syscall_memfd,
+            mount: |source, target, fstype, flags, data, has_cap_admin| {
+                VFS.mount_syscall(source, target, fstype, flags, data, has_cap_admin)
+            },
+            umount2: |target, flags, has_cap_admin| {
+                VFS.umount2_syscall(target, flags, has_cap_admin)
+            },
         },
     );
 
@@ -1615,6 +1624,9 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
             if !file.flags().is_writable() {
                 return Err(SyscallError::EINVAL);
             }
+            if file.pinned_mount().is_some_and(|m| m.is_readonly()) {
+                return Err(SyscallError::EROFS);
+            }
             Ok(file.clone())
         })
         .ok_or(SyscallError::ESRCH)??;
@@ -1713,6 +1725,9 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
                 .ok_or(SyscallError::ENODEV)?;
             if file.flags().is_path() || !file.flags().is_writable() {
                 return Err(SyscallError::EBADF);
+            }
+            if file.pinned_mount().is_some_and(|m| m.is_readonly()) {
+                return Err(SyscallError::EROFS);
             }
             Ok(file.clone())
         })
@@ -2043,5 +2058,52 @@ mod st_k4_manager_tests {
         for filesystem in visible.iter() {
             assert_eq!(filesystem.sync(), Ok(()));
         }
+    }
+
+    #[test]
+    fn wave4_mount_and_umount2_syscall_flag_validation_and_cgroupfs_try_new() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = Vfs::new();
+
+        // Invalid mount flags rejected before any context/mount mutation.
+        assert_eq!(
+            vfs.mount_syscall(None, "/mnt", Some("tmpfs"), 1u64 << 40, None, true),
+            Err(SyscallError::EINVAL)
+        );
+        // Conflicting propagation flags (MS_PRIVATE | MS_SHARED).
+        assert_eq!(
+            vfs.mount_syscall(None, "/mnt", None, (1u64 << 18) | (1u64 << 20), None, true),
+            Err(SyscallError::EINVAL)
+        );
+        // MS_MOVE combined with MS_BIND is invalid.
+        assert_eq!(
+            vfs.mount_syscall(Some("/a"), "/b", None, 4096 | 8192, None, true),
+            Err(SyscallError::EINVAL)
+        );
+        // Empty target rejected with ENOENT.
+        assert_eq!(
+            vfs.mount_syscall(None, "", Some("tmpfs"), 0, None, true),
+            Err(SyscallError::ENOENT)
+        );
+
+        // umount2 flag validation.
+        assert_eq!(
+            vfs.umount2_syscall("/mnt", 0x100, true),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            vfs.umount2_syscall("/mnt", 4 | 1, true), // MNT_EXPIRE | MNT_FORCE
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            vfs.umount2_syscall("/mnt", 4 | 2, true), // MNT_EXPIRE | MNT_DETACH
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(vfs.umount2_syscall("", 0, true), Err(SyscallError::ENOENT));
+
+        // Fallible CgroupFs constructor succeeds with valid root directory inode.
+        let cg = crate::cgroupfs::CgroupFs::try_new().expect("CgroupFs::try_new");
+        assert!(cg.root_inode().is_dir());
     }
 }

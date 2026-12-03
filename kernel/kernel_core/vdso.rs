@@ -474,6 +474,15 @@ pub fn is_initialized() -> bool {
     VDSO_FRAMES.is_completed()
 }
 
+/// Returns `true` if `frame` is either of the globally shared read-only
+/// `[vvar, vdso]` physical frames mapped into every user address space.
+#[inline]
+pub fn is_shared_frame(frame: PhysFrame<Size4KiB>) -> bool {
+    VDSO_FRAMES
+        .get()
+        .is_some_and(|&(vvar, vdso)| frame == vvar || frame == vdso)
+}
+
 /// IRQ-safe, lock-free (`try_lock`) update of the shared `vvar` timekeeping page.
 ///
 /// Called from `time::on_timer_tick()` and `time::set_wall_clock_epoch_secs()`.

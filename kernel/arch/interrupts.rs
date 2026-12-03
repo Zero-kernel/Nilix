@@ -503,6 +503,7 @@ macro_rules! define_idt_stub_no_err {
                 "lea rdi, [rsp + {gpr_bytes}]",
                 "mov rbp, rsp",
                 "and rsp, -16",
+                "cld",
                 "call {body}",
                 "mov rsp, rbp",
                 "mov rax, [rsp + {gpr_bytes} + 8]",
@@ -583,6 +584,7 @@ macro_rules! define_idt_stub_err {
                 "mov rsi, [rsp + {gpr_bytes}]",
                 "mov rbp, rsp",
                 "and rsp, -16",
+                "cld",
                 "call {body}",
                 "mov rsp, rbp",
                 "mov rax, [rsp + {gpr_bytes} + 16]",
@@ -679,6 +681,7 @@ macro_rules! define_paranoid_idt_stub_no_err {
                 "lea rdi, [rsp + {gpr_bytes}]",
                 "mov rbp, rsp",
                 "and rsp, -16",
+                "cld",
                 "call {body}",
                 "mov rsp, rbp",
                 // Paranoid exit: restore CR3 first, then swapgs if entry swapped.
@@ -765,6 +768,7 @@ macro_rules! define_paranoid_idt_stub_err {
                 "mov rsi, [rsp + {gpr_bytes}]",
                 "mov rbp, rsp",
                 "and rsp, -16",
+                "cld",
                 "call {body}",
                 "mov rsp, rbp",
                 "test r14d, r14d",
@@ -801,9 +805,8 @@ macro_rules! define_paranoid_idt_stub_err {
     };
 }
 
-// Normal exceptions without hardware error code (9 vectors)
+// Normal exceptions without hardware error code (8 vectors; #BP uses paranoid GPR stub below)
 define_idt_stub_no_err!(divide_error_stub, divide_error_handler);
-define_idt_stub_no_err!(breakpoint_stub, breakpoint_handler);
 define_idt_stub_no_err!(overflow_stub, overflow_handler);
 define_idt_stub_no_err!(bound_range_exceeded_stub, bound_range_exceeded_handler);
 define_idt_stub_no_err!(invalid_opcode_stub, invalid_opcode_handler);
@@ -823,8 +826,115 @@ define_idt_stub_err!(
 define_idt_stub_err!(page_fault_stub, page_fault_handler);
 define_idt_stub_err!(alignment_check_stub, alignment_check_handler);
 
-// Paranoid exceptions: NMI, #DB, #MC (no error code) and #DF (with error code)
-define_paranoid_idt_stub_no_err!(debug_stub, debug_handler);
+/// Saved GPR frame layout pushed by `define_paranoid_idt_stub_no_err_with_gprs!`.
+#[repr(C)]
+struct ParanoidGprFrame {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rbp: u64,
+    rdi: u64,
+    rsi: u64,
+    rdx: u64,
+    rcx: u64,
+    rbx: u64,
+    rax: u64,
+}
+
+macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
+    ($(#[$meta:meta])* $stub:ident, $body:ident) => {
+        $(#[$meta])*
+        #[unsafe(naked)]
+        unsafe extern "C" fn $stub() -> ! {
+            core::arch::naked_asm!(
+                "push rax",
+                "push rbx",
+                "push rcx",
+                "push rdx",
+                "push rsi",
+                "push rdi",
+                "push rbp",
+                "push r8",
+                "push r9",
+                "push r10",
+                "push r11",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "xor r12d, r12d",
+                "xor r14d, r14d",
+                "mov ecx, 0xC0000101",
+                "rdmsr",
+                "test edx, edx",
+                "js 1f",
+                "mov ecx, 0xC0000102",
+                "rdmsr",
+                "test edx, edx",
+                "jns 2f",
+                "swapgs",
+                "lfence",
+                "mov r12d, 1",
+                "1:",
+                "mov rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+                "test rax, rax",
+                "jz 2f",
+                "mov r13, cr3",
+                "mov rdx, rax",
+                "btr rdx, 63",
+                "cmp r13, rdx",
+                "je 2f",
+                "mov cr3, rax",
+                "mov r14d, 1",
+                "2:",
+                "lea rdi, [rsp + {gpr_bytes}]",
+                "mov rsi, rsp",
+                "mov rbp, rsp",
+                "and rsp, -16",
+                "cld",
+                "call {body}",
+                "mov rsp, rbp",
+                "test r14d, r14d",
+                "jz 3f",
+                "mov cr3, r13",
+                "3:",
+                "test r12d, r12d",
+                "jz 4f",
+                "swapgs",
+                "lfence",
+                "4:",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop r11",
+                "pop r10",
+                "pop r9",
+                "pop r8",
+                "pop rbp",
+                "pop rdi",
+                "pop rsi",
+                "pop rdx",
+                "pop rcx",
+                "pop rbx",
+                "pop rax",
+                "iretq",
+                gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
+                body = sym $body,
+            );
+        }
+    };
+}
+
+// Paranoid exceptions: NMI, #DB, #BP, #MC (no error code) and #DF (with error code)
+define_paranoid_idt_stub_no_err_with_gprs!(debug_stub, debug_handler);
+define_paranoid_idt_stub_no_err_with_gprs!(breakpoint_stub, breakpoint_handler);
 define_paranoid_idt_stub_no_err!(nmi_stub, nmi_handler);
 define_paranoid_idt_stub_no_err!(machine_check_stub, machine_check_handler);
 define_paranoid_idt_stub_err!(double_fault_stub, double_fault_handler);
@@ -861,7 +971,9 @@ lazy_static! {
             idt.non_maskable_interrupt
                 .set_handler_addr(x86_64::VirtAddr::new(nmi_stub as u64))
                 .set_stack_index(gdt::NMI_IST_INDEX);
-            idt.breakpoint.set_handler_addr(x86_64::VirtAddr::new(breakpoint_stub as u64));
+            idt.breakpoint
+                .set_handler_addr(x86_64::VirtAddr::new(breakpoint_stub as u64))
+                .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
             idt.overflow.set_handler_addr(x86_64::VirtAddr::new(overflow_stub as u64));
             idt.bound_range_exceeded
                 .set_handler_addr(x86_64::VirtAddr::new(bound_range_exceeded_stub as u64));
@@ -1150,7 +1262,10 @@ extern "C" fn divide_error_handler(stack_frame: &mut InterruptStackFrameValue) {
 /// R174-A3 FIX: Clear debug registers before returning to user mode to prevent
 /// KASLR bypass. User processes can set DR0-DR3 to kernel addresses; when #DB
 /// fires, those addresses would leak if not cleared.
-extern "C" fn debug_handler(stack_frame: &mut InterruptStackFrameValue) {
+extern "C" fn debug_handler(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+) {
     clac_if_smap();
     // Re-arm per-CPU DR scrubbing so the next syscall entry or context switch
     // clears DR0..DR3, DR6, DR7 even if `#DB` fired in kernel mode or via TF.
@@ -1183,6 +1298,75 @@ extern "C" fn debug_handler(stack_frame: &mut InterruptStackFrameValue) {
             // breakpoints are enabled. Clearing it would disable debugging entirely.
             // The vulnerability is ADDRESS leakage (DR0-DR3), not control state.
         }
+
+        // Wave 4: Turn a Ring-3 PTRACE_SINGLESTEP `#DB` trap into a waitable
+        // ptrace SIGTRAP stop while preserving true user `RCX`/`R11` GPRs
+        // independently from hardware `RIP`/`RFLAGS`.
+        if kernel_core::process::active_ptrace_count() > 0
+            || (stack_frame.cpu_flags.bits() & 0x100) != 0
+        {
+            let mut frame = kernel_core::SyscallFrame {
+                rax: gprs.rax,
+                rcx: gprs.rcx,
+                rdx: gprs.rdx,
+                rbx: gprs.rbx,
+                rsp: stack_frame.stack_pointer.as_u64(),
+                rbp: gprs.rbp,
+                rsi: gprs.rsi,
+                rdi: gprs.rdi,
+                r8: gprs.r8,
+                r9: gprs.r9,
+                r10: gprs.r10,
+                r11: gprs.r11,
+                r12: gprs.r12,
+                r13: gprs.r13,
+                r14: gprs.r14,
+                r15: gprs.r15,
+            };
+            let mut rip = stack_frame.instruction_pointer.as_u64();
+            let mut rflags = stack_frame.cpu_flags.bits();
+            match kernel_core::syscall::handle_ptrace_debug_trap(&mut frame, &mut rip, &mut rflags)
+            {
+                kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+                outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
+                | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
+                    gprs.rax = frame.rax;
+                    gprs.rcx = frame.rcx;
+                    gprs.rdx = frame.rdx;
+                    gprs.rbx = frame.rbx;
+                    gprs.rbp = frame.rbp;
+                    gprs.rsi = frame.rsi;
+                    gprs.rdi = frame.rdi;
+                    gprs.r8 = frame.r8;
+                    gprs.r9 = frame.r9;
+                    gprs.r10 = frame.r10;
+                    gprs.r11 = frame.r11;
+                    gprs.r12 = frame.r12;
+                    gprs.r13 = frame.r13;
+                    gprs.r14 = frame.r14;
+                    gprs.r15 = frame.r15;
+                    // Sanitize return RIP/RSP/RFLAGS before returning to Ring 3.
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
+                    if frame.rsp < 0x0000_8000_0000_0000 {
+                        stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
+                    }
+                    stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                        (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                    );
+                    if matches!(
+                        outcome,
+                        kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
+                    ) {
+                        deliver_approved_handler_on_exception_return(stack_frame, gprs);
+                    }
+                }
+                kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
+                    kernel_core::process::terminate_self_and_halt(pid, code);
+                }
+            }
+        }
     }
 
     // 调试异常：静默处理
@@ -1201,11 +1385,202 @@ extern "C" fn nmi_handler(_stack_frame: &mut InterruptStackFrameValue) {
     cpu_local::nmi_exit();
 }
 
+/// Apply a signal-handler redirect returned by `try_deliver_signal_on_irq_return`
+/// or `try_deliver_forced_sigtrap_on_irq_return` onto a `ParanoidGprFrame` + ISF
+/// (installing x86-64 ABI argument registers `rdi`/`rsi`/`rdx`, `rax = 0`, RIP,
+/// RSP, and sanitized RFLAGS).
+fn apply_paranoid_sig_redirect(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+    redir: kernel_core::syscall::IrqSignalRedirect,
+) {
+    gprs.rax = 0;
+    gprs.rdi = redir.rdi;
+    gprs.rsi = redir.rsi;
+    gprs.rdx = redir.rdx;
+    stack_frame.instruction_pointer = x86_64::VirtAddr::new(redir.handler_rip);
+    stack_frame.stack_pointer = x86_64::VirtAddr::new(redir.handler_rsp);
+    stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_truncate(redir.new_rflags);
+}
+
+/// Immediately deliver a tracer-approved caught signal on return from a Ring-3
+/// `#DB` or `#BP` exception so no subsequent user instruction executes before
+/// the signal handler runs. Runs in task context with IRQs temporarily enabled
+/// so lock contention and lazy user-stack growth are handled without deferral.
+fn deliver_approved_handler_on_exception_return(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+) {
+    if let Some(pid) = kernel_core::process::current_pid() {
+        let fpu_state = unsafe {
+            irq_save_fpu();
+            let state = capture_irq_sigframe_fpu(pid);
+            irq_restore_fpu();
+            state
+        };
+        x86_64::instructions::interrupts::enable();
+        let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
+            pid as u64,
+            stack_frame.instruction_pointer.as_u64(),
+            stack_frame.stack_pointer.as_u64(),
+            stack_frame.cpu_flags.bits(),
+            gprs.rax,
+            gprs.rbx,
+            gprs.rcx,
+            gprs.rdx,
+            gprs.rsi,
+            gprs.rdi,
+            gprs.rbp,
+            gprs.r8,
+            gprs.r9,
+            gprs.r10,
+            gprs.r11,
+            gprs.r12,
+            gprs.r13,
+            gprs.r14,
+            gprs.r15,
+            &fpu_state,
+        );
+        x86_64::instructions::interrupts::disable();
+        match outcome {
+            kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+            }
+            kernel_core::syscall::ExceptionSignalOutcome::Fatal(code) => {
+                kernel_core::process::terminate_group_self_and_halt(pid, code);
+            }
+            kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {}
+        }
+    }
+}
+
 /// #BP - Breakpoint (断点)
-extern "C" fn breakpoint_handler(stack_frame: &mut InterruptStackFrameValue) {
+extern "C" fn breakpoint_handler(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+) {
     clac_if_smap();
     INTERRUPT_STATS.breakpoint.fetch_add(1, Ordering::Relaxed);
-    // 断点异常：通常用于调试，静默处理
+    if (stack_frame.code_segment.0 & 3) == 3 {
+        let mut handled_by_ptrace = false;
+        if kernel_core::process::active_ptrace_count() > 0 {
+            let mut frame = kernel_core::SyscallFrame {
+                rax: gprs.rax,
+                rcx: gprs.rcx,
+                rdx: gprs.rdx,
+                rbx: gprs.rbx,
+                rsp: stack_frame.stack_pointer.as_u64(),
+                rbp: gprs.rbp,
+                rsi: gprs.rsi,
+                rdi: gprs.rdi,
+                r8: gprs.r8,
+                r9: gprs.r9,
+                r10: gprs.r10,
+                r11: gprs.r11,
+                r12: gprs.r12,
+                r13: gprs.r13,
+                r14: gprs.r14,
+                r15: gprs.r15,
+            };
+            let mut rip = stack_frame.instruction_pointer.as_u64();
+            let mut rflags = stack_frame.cpu_flags.bits();
+            match kernel_core::syscall::handle_ptrace_breakpoint_trap(
+                &mut frame,
+                &mut rip,
+                &mut rflags,
+            ) {
+                kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+                outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
+                | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
+                    handled_by_ptrace = true;
+                    gprs.rax = frame.rax;
+                    gprs.rcx = frame.rcx;
+                    gprs.rdx = frame.rdx;
+                    gprs.rbx = frame.rbx;
+                    gprs.rbp = frame.rbp;
+                    gprs.rsi = frame.rsi;
+                    gprs.rdi = frame.rdi;
+                    gprs.r8 = frame.r8;
+                    gprs.r9 = frame.r9;
+                    gprs.r10 = frame.r10;
+                    gprs.r11 = frame.r11;
+                    gprs.r12 = frame.r12;
+                    gprs.r13 = frame.r13;
+                    gprs.r14 = frame.r14;
+                    gprs.r15 = frame.r15;
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
+                    if frame.rsp < 0x0000_8000_0000_0000 {
+                        stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
+                    }
+                    stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                        (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                    );
+                    if matches!(
+                        outcome,
+                        kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
+                    ) {
+                        deliver_approved_handler_on_exception_return(stack_frame, gprs);
+                    }
+                }
+                kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
+                    kernel_core::process::terminate_self_and_halt(pid, code);
+                }
+            }
+        }
+        // Untraced Ring-3 `int3`: deliver SIGTRAP (`SI_KERNEL`, zero payload)
+        // to an unblocked user handler (blocking locks + stack growth allowed),
+        // terminating only on a confirmed fatal disposition or frame failure.
+        if !handled_by_ptrace {
+            let outcome = if let Some(pid) = kernel_core::process::current_pid() {
+                let fpu_state = unsafe {
+                    irq_save_fpu();
+                    let state = capture_irq_sigframe_fpu(pid);
+                    irq_restore_fpu();
+                    state
+                };
+                x86_64::instructions::interrupts::enable();
+                let res = kernel_core::syscall::deliver_forced_sigtrap_on_exception_return(
+                    pid as u64,
+                    stack_frame.instruction_pointer.as_u64(),
+                    stack_frame.stack_pointer.as_u64(),
+                    stack_frame.cpu_flags.bits(),
+                    gprs.rax,
+                    gprs.rbx,
+                    gprs.rcx,
+                    gprs.rdx,
+                    gprs.rsi,
+                    gprs.rdi,
+                    gprs.rbp,
+                    gprs.r8,
+                    gprs.r9,
+                    gprs.r10,
+                    gprs.r11,
+                    gprs.r12,
+                    gprs.r13,
+                    gprs.r14,
+                    gprs.r15,
+                    &fpu_state,
+                );
+                x86_64::instructions::interrupts::disable();
+                res
+            } else {
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(133)
+            };
+            match outcome {
+                kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(code) => {
+                    if handle_user_exception(stack_frame, code) {
+                        return;
+                    }
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {}
+            }
+        }
+    }
     // R117-4 FIX: Check pending_kill before returning to user-mode.
     check_pending_kill_on_exception_return(stack_frame);
 }
@@ -2470,22 +2845,18 @@ extern "C" fn timer_interrupt_body(
                     let fpu_state = unsafe { capture_irq_sigframe_fpu(pid) };
 
                     // Try to deliver (all-try_lock call graph, FIX A).
-                    if let Some((handler_rip, handler_rsp, new_rflags)) =
-                        kernel_core::syscall::try_deliver_signal_on_irq_return(
-                            pid as u64, rip, rsp, rflags, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8,
-                            r9, r10, r11, r12, r13, r14, r15, &fpu_state,
-                        )
-                    {
-                        // Delivery succeeded — redirect the interrupted context.
-                        // Handler entry sees rax=0 (no syscall result on IRQ-return path).
-                        // This is conventional for non-error entry; the interrupted rax is
-                        // preserved in the signal frame ucontext for handler inspection.
+                    if let Some(redir) = kernel_core::syscall::try_deliver_signal_on_irq_return(
+                        pid as u64, rip, rsp, rflags, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9,
+                        r10, r11, r12, r13, r14, r15, &fpu_state,
+                    ) {
+                        // Delivery succeeded — redirect the interrupted context and
+                        // install x86-64 signal-handler ABI args (rdi/rsi/rdx).
                         gpr.rax = 0;
                         gpr.rbx = rbx;
                         gpr.rcx = rcx;
-                        gpr.rdx = rdx;
-                        gpr.rsi = rsi;
-                        gpr.rdi = rdi;
+                        gpr.rdx = redir.rdx;
+                        gpr.rsi = redir.rsi;
+                        gpr.rdi = redir.rdi;
                         gpr.rbp = rbp;
                         gpr.r8 = r8;
                         gpr.r9 = r9;
@@ -2495,10 +2866,10 @@ extern "C" fn timer_interrupt_body(
                         gpr.r13 = r13;
                         gpr.r14 = r14;
                         gpr.r15 = r15;
-                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(handler_rip);
-                        stack_frame.stack_pointer = x86_64::VirtAddr::new(handler_rsp);
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(redir.handler_rip);
+                        stack_frame.stack_pointer = x86_64::VirtAddr::new(redir.handler_rsp);
                         stack_frame.cpu_flags =
-                            x86_64::registers::rflags::RFlags::from_bits_truncate(new_rflags);
+                            x86_64::registers::rflags::RFlags::from_bits_truncate(redir.new_rflags);
                         // Do NOT call request_resched_from_irq — we just redirected the return.
                         // Fall through to irq_restore_fpu and IRETQ.
                     } else {
@@ -2555,8 +2926,135 @@ extern "C" fn timer_interrupt_body(
         x86_interrupts::enable();
         debug_assert!(x86_interrupts::are_enabled());
         kernel_core::drain_requested_soft_progress();
+        // Wave 4: Deliver pending per-thread PTRACE_ATTACH / PTRACE_INTERRUPT
+        // stops to CPU-bound Ring-3 tracees at this safe CPL3 progress point
+        // (EOI/FPU done, irq_count == 0, IRQs enabled, no kernel locks held).
+        let mut ptrace_deliver_handler = false;
+        if kernel_core::process::active_ptrace_count() > 0 {
+            let mut frame = kernel_core::SyscallFrame {
+                rax: gpr.rax,
+                rcx: gpr.rcx,
+                rdx: gpr.rdx,
+                rbx: gpr.rbx,
+                rsp: stack_frame.stack_pointer.as_u64(),
+                rbp: gpr.rbp,
+                rsi: gpr.rsi,
+                rdi: gpr.rdi,
+                r8: gpr.r8,
+                r9: gpr.r9,
+                r10: gpr.r10,
+                r11: gpr.r11,
+                r12: gpr.r12,
+                r13: gpr.r13,
+                r14: gpr.r14,
+                r15: gpr.r15,
+            };
+            let mut rip = stack_frame.instruction_pointer.as_u64();
+            let mut rflags = stack_frame.cpu_flags.bits();
+            match kernel_core::syscall::handle_ptrace_irq_stop(&mut frame, &mut rip, &mut rflags) {
+                kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+                outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
+                | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
+                    gpr.rax = frame.rax;
+                    gpr.rcx = frame.rcx;
+                    gpr.rdx = frame.rdx;
+                    gpr.rbx = frame.rbx;
+                    gpr.rbp = frame.rbp;
+                    gpr.rsi = frame.rsi;
+                    gpr.rdi = frame.rdi;
+                    gpr.r8 = frame.r8;
+                    gpr.r9 = frame.r9;
+                    gpr.r10 = frame.r10;
+                    gpr.r11 = frame.r11;
+                    gpr.r12 = frame.r12;
+                    gpr.r13 = frame.r13;
+                    gpr.r14 = frame.r14;
+                    gpr.r15 = frame.r15;
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
+                    if frame.rsp < 0x0000_8000_0000_0000 {
+                        stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
+                    }
+                    stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                        (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                    );
+                    if matches!(
+                        outcome,
+                        kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
+                    ) {
+                        ptrace_deliver_handler = true;
+                    }
+                }
+                kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
+                    x86_interrupts::disable();
+                    kernel_core::process::terminate_self_and_halt(pid, code);
+                }
+            }
+        }
         x86_interrupts::disable();
         debug_assert!(!x86_interrupts::are_enabled());
+        // If the tracer approved a caught signal during this timer-IRQ stop,
+        // build the user signal frame immediately via the stack-growing task-context
+        // path (matching `#DB`/`#BP` stops) so a CPU-bound tracee whose frame
+        // extends below the committed stack floor never loops deferring delivery.
+        if ptrace_deliver_handler {
+            if let Some(pid) = kernel_core::process::current_pid() {
+                if let Some((
+                    rip,
+                    rsp,
+                    rflags,
+                    rax,
+                    rbx,
+                    rcx,
+                    rdx,
+                    rsi,
+                    rdi,
+                    rbp,
+                    r8,
+                    r9,
+                    r10,
+                    r11,
+                    r12,
+                    r13,
+                    r14,
+                    r15,
+                )) = extract_irq_user_context(gpr, stack_frame)
+                {
+                    let fpu_state = unsafe {
+                        irq_save_fpu();
+                        let state = capture_irq_sigframe_fpu(pid);
+                        irq_restore_fpu();
+                        state
+                    };
+                    x86_interrupts::enable();
+                    let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
+                        pid as u64, rip, rsp, rflags, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9,
+                        r10, r11, r12, r13, r14, r15, &fpu_state,
+                    );
+                    x86_interrupts::disable();
+                    match outcome {
+                        kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                            gpr.rax = 0;
+                            gpr.rdi = redir.rdi;
+                            gpr.rsi = redir.rsi;
+                            gpr.rdx = redir.rdx;
+                            stack_frame.instruction_pointer =
+                                x86_64::VirtAddr::new(redir.handler_rip);
+                            stack_frame.stack_pointer = x86_64::VirtAddr::new(redir.handler_rsp);
+                            stack_frame.cpu_flags =
+                                x86_64::registers::rflags::RFlags::from_bits_truncate(
+                                    redir.new_rflags,
+                                );
+                        }
+                        kernel_core::syscall::ExceptionSignalOutcome::Fatal(code) => {
+                            kernel_core::process::terminate_group_self_and_halt(pid, code);
+                        }
+                        kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {}
+                    }
+                }
+            }
+        }
     }
 
     // R178-2 FIX: Check need_resched with IRQs off immediately before iretq.

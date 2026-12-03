@@ -241,6 +241,26 @@ pub struct CgroupFs {
 }
 
 impl CgroupFs {
+    /// Create a new cgroupfs mounted at root cgroup (fallible, for `mount(2)`).
+    pub fn try_new() -> Result<Arc<Self>, FsError> {
+        let fs_id = crate::identity::allocate_fs_id()?;
+        let root_charge = mm::try_reserve_heap(
+            HeapClass::Vfs,
+            mm::arc_charge_bytes::<CgroupDirInode>().map_err(|_| FsError::NoMem)?,
+        )
+        .map_err(|_| FsError::NoMem)?
+        .commit()
+        .map_err(|_| FsError::NoMem)?;
+        let root = Arc::try_new(CgroupDirInode {
+            fs_id,
+            ino: cgroup_dir_ino(0),
+            cgroup_id: 0,
+            _heap_charge: Some(root_charge),
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Arc::try_new(Self { fs_id, root }).map_err(|_| FsError::NoMem)
+    }
+
     /// Create a new cgroupfs mounted at root cgroup
     pub fn new() -> Arc<Self> {
         // R112-2: overflow-safe ID allocation (standardized per R105-5 pattern)

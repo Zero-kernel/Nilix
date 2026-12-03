@@ -464,6 +464,15 @@ pub(super) fn poll_wait_loop(
     }
 
     let start = crate::time::get_ticks();
+    let deadline_tick: Option<u64> = timeout_ms.map(|t| {
+        if t == 0 {
+            0
+        } else {
+            let fresh = start.saturating_add(t);
+            super::ptrace::take_ptrace_restart_deadline(pid, 7)
+                .map_or(fresh, |saved| saved.min(fresh))
+        }
+    });
 
     // Initial snapshot + scan before registering a blocking wait slot so
     // already-ready FDs return immediately with zero hub contention.
@@ -503,7 +512,25 @@ pub(super) fn poll_wait_loop(
             }
         }
     }
-    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+    // Ptrace-aware early signal gate: if a traced task has a pending signal
+    // (including an ignored one), deliver the ptrace signal-delivery stop here
+    // so tracer suppression continues the original poll/select with its deadline.
+    loop {
+        if wait_should_abort(pid) {
+            return Err(SyscallError::EINTR);
+        }
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::None => break,
+            super::ptrace::WaitPtraceAction::ContinueWait => continue,
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                    super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
+                }
+                return Err(SyscallError::EINTR);
+            }
+        }
+    }
+    if crate::signal::has_deliverable_signal(pid) {
         return Err(SyscallError::EINTR);
     }
 
@@ -536,17 +563,30 @@ pub(super) fn poll_wait_loop(
         // EINTR gate BEFORE the expiry check (Linux order): honor a pending kill
         // or a deliverable handler signal — the handler delivers at the
         // syscall-return tail (ppoll/pselect6 leave the temp mask live for it).
-        if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+        if wait_should_abort(pid) {
             return Err(SyscallError::EINTR);
         }
-        let remaining_ns: Option<u64> = match timeout_ms {
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::None => {}
+            super::ptrace::WaitPtraceAction::ContinueWait => continue,
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                    super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
+                }
+                return Err(SyscallError::EINTR);
+            }
+        }
+        if crate::signal::has_deliverable_signal(pid) {
+            return Err(SyscallError::EINTR);
+        }
+        let remaining_ns: Option<u64> = match deadline_tick {
             Some(0) => return Ok(0),
-            Some(t) => {
-                let elapsed = crate::time::get_ticks().saturating_sub(start);
-                if elapsed >= t {
+            Some(dl) => {
+                let now = crate::time::get_ticks();
+                if now >= dl {
                     return Ok(0);
                 }
-                Some((t - elapsed).saturating_mul(1_000_000))
+                Some((dl - now).saturating_mul(1_000_000))
             }
             None => None,
         };
@@ -578,17 +618,44 @@ pub(super) fn poll_wait_loop(
                     if nf > 0 {
                         return Ok(nf);
                     }
-                    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                    if wait_should_abort(pid) {
                         return Err(SyscallError::EINTR);
                     }
-                    if let Some(t) = timeout_ms {
-                        if crate::time::get_ticks().saturating_sub(start) >= t {
+                    match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                        super::ptrace::WaitPtraceAction::None => {}
+                        super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                        super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                            if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                                super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
+                            }
+                            return Err(SyscallError::EINTR);
+                        }
+                    }
+                    if crate::signal::has_deliverable_signal(pid) {
+                        return Err(SyscallError::EINTR);
+                    }
+                    if let Some(dl) = deadline_tick {
+                        if dl == 0 || crate::time::get_ticks() >= dl {
                             return Ok(0);
                         }
                     }
                     continue;
                 }
-                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Interrupted => {
+                    let act = super::ptrace::maybe_handle_ptrace_stop_in_wait(pid);
+                    if matches!(act, super::ptrace::WaitPtraceAction::ContinueWait)
+                        && !wait_should_abort(pid)
+                        && !crate::signal::has_deliverable_signal(pid)
+                    {
+                        continue;
+                    }
+                    if matches!(act, super::ptrace::WaitPtraceAction::AbortToSyscallExit) {
+                        if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                            super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
+                        }
+                    }
+                    return Err(SyscallError::EINTR);
+                }
                 net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
             }
         } else {

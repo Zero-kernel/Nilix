@@ -704,10 +704,10 @@ pub(super) fn sys_clone(
         }
     }
 
-    // F.1: CLONE_NEWNS cannot be combined with CLONE_THREAD
-    // Mount namespace is per-process; threads must share the same mount namespace
-    if flags & CLONE_NEWNS != 0 && flags & CLONE_THREAD != 0 {
-        kprintln!("[sys_clone] CLONE_NEWNS cannot be combined with CLONE_THREAD");
+    // F.1: CLONE_NEWNS cannot be combined with CLONE_THREAD or CLONE_FS
+    // Mount namespace is per-process; threads and shared fs_struct must share the same mount namespace
+    if flags & CLONE_NEWNS != 0 && (flags & CLONE_THREAD != 0 || flags & CLONE_FS != 0) {
+        kprintln!("[sys_clone] CLONE_NEWNS cannot be combined with CLONE_THREAD or CLONE_FS");
         return Err(SyscallError::EINVAL);
     }
 
@@ -1062,51 +1062,66 @@ pub(super) fn sys_clone(
     let child_name = parent_name;
 
     // F.1: Handle CLONE_NEWNS - create new mount namespace
-    let (new_mount_ns, mut new_mount_table_guard) = if flags & CLONE_NEWNS != 0 {
-        match crate::mount_namespace::clone_namespace(parent_mount_ns.clone()) {
-            Ok(ns) => {
-                // R74-2 FIX: Eagerly materialize mount namespace tables.
-                //
-                // Without eager materialization, the child namespace's mount table
-                // is created lazily on first VFS access. This creates a race where
-                // mounts added to the parent AFTER clone() but BEFORE the child's
-                // first VFS access would leak into the child, bypassing namespace
-                // isolation.
-                //
-                // Fix: Materialize both parent and child mount tables NOW to
-                // snapshot the parent's mount state at clone time.
-                materialize_namespace(&parent_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
-                materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
-                // R180-22 FIX: the VFS mount-table registry is a second
-                // publication surface.  Own the exact new namespace table
-                // until the child is scheduler-visible; every intervening
-                // clone error removes it by globally-unique namespace ID.
-                let guard = PreparedMountTableGuard {
-                    ns: Arc::clone(&ns),
-                    armed: true,
-                };
+    let (new_mount_ns, mut new_mount_table_guard, mut new_mount_fs_state, new_mount_fs_permit) =
+        if flags & CLONE_NEWNS != 0 {
+            match crate::mount_namespace::clone_namespace(parent_mount_ns.clone()) {
+                Ok(ns) => {
+                    // R74-2 FIX: Eagerly materialize mount namespace tables.
+                    //
+                    // Without eager materialization, the child namespace's mount table
+                    // is created lazily on first VFS access. This creates a race where
+                    // mounts added to the parent AFTER clone() but BEFORE the child's
+                    // first VFS access would leak into the child, bypassing namespace
+                    // isolation.
+                    //
+                    // Fix: Materialize both parent and child mount tables NOW to
+                    // snapshot the parent's mount state at clone time.
+                    materialize_namespace(&parent_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
+                    materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
+                    // R180-22 FIX: the VFS mount-table registry is a second
+                    // publication surface.  Own the exact new namespace table
+                    // until the child is scheduler-visible; every intervening
+                    // clone error removes it by globally-unique namespace ID.
+                    let guard = PreparedMountTableGuard {
+                        ns: Arc::clone(&ns),
+                        armed: true,
+                    };
+                    // Rebind child's root/cwd handles onto the cloned mount namespace
+                    // so the child pins its own namespace mounts (preventing unmount of
+                    // its own cwd leaf mount and detaching from parent namespace mounts).
+                    let (parent_fs_state, parent_fs_umask) = parent_fs.snapshot();
+                    let bindings = (crate::fs_context::callbacks()?.namespace_bindings)(
+                        &parent_mount_ns,
+                        &ns,
+                        &parent_fs_state,
+                    )?;
 
-                (Some(ns), Some(guard))
+                    (
+                        Some(ns),
+                        Some(guard),
+                        Some((bindings.state, parent_fs_umask)),
+                        Some(bindings.permit),
+                    )
+                }
+                Err(crate::mount_namespace::MountNsError::MaxDepthExceeded) => {
+                    klog!(
+                        Error,
+                        "[sys_clone] Failed to create mount namespace: max depth exceeded"
+                    );
+                    return Err(SyscallError::EAGAIN);
+                }
+                Err(e) => {
+                    klog!(
+                        Error,
+                        "[sys_clone] Failed to create mount namespace: {:?}",
+                        e
+                    );
+                    return Err(SyscallError::ENOMEM);
+                }
             }
-            Err(crate::mount_namespace::MountNsError::MaxDepthExceeded) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create mount namespace: max depth exceeded"
-                );
-                return Err(SyscallError::EAGAIN);
-            }
-            Err(e) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create mount namespace: {:?}",
-                    e
-                );
-                return Err(SyscallError::ENOMEM);
-            }
-        }
-    } else {
-        (None, None)
-    };
+        } else {
+            (None, None, None, None)
+        };
 
     // F.1: Handle CLONE_NEWIPC - create new IPC namespace
     let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
@@ -1411,6 +1426,7 @@ pub(super) fn sys_clone(
         None
     };
 
+    let parent_overlay = parent_arc.lock().ptrace_irq_rip_rflags.rip_rflags();
     {
         let mut child = child_arc.lock();
 
@@ -1518,12 +1534,13 @@ pub(super) fn sys_clone(
         // 使用 syscall 帧而非 parent.context，因为后者是上次调度时的状态
         // R102-6 FIX + N3.5: Use closure-based API and inherit live FPU/SIMD/XSAVE state.
         let frame_applied = with_current_syscall_frame_and_fpu(|frame, fx| {
+            let (parent_rip, parent_rflags) = parent_overlay.unwrap_or((frame.rcx, frame.r11));
             child.fpu_used =
                 crate::fpu::copy_fpu_state_into_default(&mut child.context.fx.data, fx);
             // R101-2 FIX: Gate SyscallFrame debug print behind debug_assertions
             kprintln!(
                 "[sys_clone] SyscallFrame: rcx(rip)=0x{:x}, rsp=0x{:x}, r9=0x{:x}",
-                frame.rcx,
+                parent_rip,
                 frame.rsp,
                 frame.r9
             );
@@ -1531,7 +1548,7 @@ pub(super) fn sys_clone(
             // 从 syscall 帧复制寄存器状态
             child.context.rax = 0; // 子进程 clone 返回值 = 0
             child.context.rbx = frame.rbx;
-            child.context.rcx = frame.rcx; // 用户 RIP (SYSCALL 保存)
+            child.context.rcx = frame.rcx;
             child.context.rdx = frame.rdx;
             child.context.rsi = frame.rsi;
             child.context.rdi = frame.rdi;
@@ -1539,15 +1556,13 @@ pub(super) fn sys_clone(
             child.context.r8 = frame.r8;
             child.context.r9 = frame.r9;
             child.context.r10 = frame.r10;
-            child.context.r11 = frame.r11; // 用户 RFLAGS
+            child.context.r11 = frame.r11;
             child.context.r12 = frame.r12;
             child.context.r13 = frame.r13;
             child.context.r14 = frame.r14;
             child.context.r15 = frame.r15;
-            // RIP = RCX (syscall 保存的用户返回地址)
-            child.context.rip = frame.rcx;
-            // RFLAGS = R11 (syscall 保存的用户 RFLAGS)
-            child.context.rflags = frame.r11;
+            child.context.rip = parent_rip;
+            child.context.rflags = parent_rflags;
             // 用户态段选择子
             child.context.cs = 0x23; // USER_CODE_SELECTOR
             child.context.ss = 0x1b; // USER_DATA_SELECTOR
@@ -1643,13 +1658,20 @@ pub(super) fn sys_clone(
         // Credential identity stays prepared until scheduler admission below
         // establishes Provisioning; the LSM check uses that same prepared Arc.
         // GAP-5 slice 2: CLONE_FS shares the root/cwd/umask handle; otherwise the
-        // child's own admitted handle receives a copy. The displaced private
-        // handle is dropped with `displaced_sigactions`, after the child guard.
-        let displaced_fs = if flags & CLONE_FS != 0 {
-            Some(core::mem::replace(&mut child.fs, Arc::clone(&parent_fs)))
+        // child's own admitted handle receives either namespace-rebound root/cwd
+        // bindings (CLONE_NEWNS) or a copy of the parent's handle. Displaced handles
+        // are dropped with `displaced_sigactions`, after the child guard.
+        let (displaced_fs, displaced_fs_state) = if flags & CLONE_FS != 0 {
+            (
+                Some(core::mem::replace(&mut child.fs, Arc::clone(&parent_fs))),
+                None,
+            )
+        } else if let Some((rebound_state, rebound_umask)) = new_mount_fs_state.take() {
+            child.fs.set_umask(rebound_umask);
+            (None, Some(child.fs.replace(rebound_state)))
         } else {
             child.fs.copy_from(&parent_fs);
-            None
+            (None, None)
         };
         // M0-6: inherit rlimits on the CLONE_VM/THREAD manual-construction path
         // (the non-CLONE_VM path goes through fork_inner, which copies them too).
@@ -1684,6 +1706,11 @@ pub(super) fn sys_clone(
         // `seccomp_installing` was false again while the child still received
         // the stale pre-install filter stack.
         drop(child);
+        drop(displaced_fs_state);
+        // Release the VFS topology read permit immediately after installing the
+        // child's rebound root/cwd handles so CLONE_VM|CLONE_NEWNS|CLONE_VFORK
+        // never parks the parent while holding the topology read lock.
+        drop(new_mount_fs_permit);
         // GAP-5 (review D4): return the displaced tables' charge to the child.
         let freed = displaced_sigactions.map_or(0, crate::process::drop_displaced)
             + displaced_fs.map_or(0, crate::process::drop_displaced);
@@ -2338,9 +2365,7 @@ pub(super) fn sys_wait4(
     options: i32,
     entry_proc: Option<ProcessArc>,
 ) -> SyscallResult {
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
-        return Err(SyscallError::EINVAL);
-    }
+    let opts = wait4_validate_options(options)?;
     let target = if pid_sel > 0 {
         WaitTarget::Pid(pid_sel as ProcessId)
     } else if pid_sel == -1 {
@@ -2373,14 +2398,6 @@ pub(super) fn sys_wait4(
         WaitTarget::Pgid(global_pgid)
     };
 
-    let opts = WaitOptions {
-        nohang: options & WNOHANG != 0,
-        nowait: false,
-        exited: true,
-        stopped: options & WUNTRACED != 0,
-        continued: options & WCONTINUED != 0,
-    };
-
     // The wstatus store is the core's `publish` step: it runs at the point the
     // old inline code wrote it — after a child event is chosen, before the
     // child is unlinked/cleaned up — so an EFAULT leaves the event reportable
@@ -2403,6 +2420,23 @@ pub(super) fn sys_wait4(
 pub(super) const WNOHANG: i32 = 0x1;
 pub(super) const WUNTRACED: i32 = 0x2;
 pub(super) const WCONTINUED: i32 = 0x8;
+/// Linux `__WALL` (`0x40000000`): wait on all children regardless of clone type,
+/// including traced threads.
+pub(super) const __WALL: i32 = 0x4000_0000;
+
+/// Validate `wait4(2)` options mask, accepting `WNOHANG | WUNTRACED | WCONTINUED | __WALL`.
+pub(super) fn wait4_validate_options(options: i32) -> Result<WaitOptions, SyscallError> {
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | __WALL) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(WaitOptions {
+        nohang: options & WNOHANG != 0,
+        nowait: false,
+        exited: true,
+        stopped: options & WUNTRACED != 0,
+        continued: options & WCONTINUED != 0,
+    })
+}
 
 /// Which children a wait call will accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2430,7 +2464,9 @@ pub(super) struct WaitOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WaitEventKind {
     Exited(i32),
+    Signaled(u8),
     Stopped(u8),
+    PtraceEvent { sig: u8, event: u8 },
     Continued,
 }
 
@@ -2440,7 +2476,9 @@ impl WaitEventKind {
     pub(super) const fn encode_wstatus(self) -> i32 {
         match self {
             Self::Exited(code) => (code & 0xff) << 8,
+            Self::Signaled(sig) => (sig as i32) & 0x7f,
             Self::Stopped(sig) => ((sig as i32) << 8) | 0x7f,
+            Self::PtraceEvent { sig, event } => ((event as i32) << 16) | ((sig as i32) << 8) | 0x7f,
             Self::Continued => 0xffff,
         }
     }
@@ -2450,7 +2488,9 @@ impl WaitEventKind {
     pub(super) const fn encode_waitid_code_status(self) -> (i32, i32) {
         match self {
             Self::Exited(code) => (CLD_EXITED, code & 0xff),
+            Self::Signaled(sig) => (CLD_KILLED, sig as i32),
             Self::Stopped(sig) => (CLD_STOPPED, sig as i32),
+            Self::PtraceEvent { sig, event } => (CLD_TRAPPED, ((event as i32) << 8) | (sig as i32)),
             Self::Continued => (CLD_CONTINUED, crate::signal::Signal::SIGCONT.as_i32()),
         }
     }
@@ -2461,6 +2501,10 @@ pub(super) struct WaitOutcome {
     pub(super) global_pid: ProcessId,
     pub(super) view_pid: ProcessId,
     pub(super) event: WaitEventKind,
+    /// Optional host-mapped KUID captured at exit (translated into the waiting
+    /// caller's user namespace by `sys_waitid` for `si_uid` even after a non-child
+    /// tracee is reaped by its natural parent).
+    pub(super) host_uid: Option<Option<u32>>,
 }
 
 /// Resolve the wake filter before publishing Blocked. A PID selector must
@@ -2492,13 +2536,20 @@ pub(super) fn prepare_child_wait_checked(
     expected_child_events: Option<u64>,
     mut lookup: impl FnMut(ProcessId) -> Option<crate::process::ProcessArc>,
 ) -> Result<bool, SyscallError> {
+    let parent_gen = if crate::process::active_ptrace_count() > 0 {
+        Some(parent.lock().generation)
+    } else {
+        None
+    };
     let wake_pid = match target {
         WaitTarget::Any | WaitTarget::Pgid(_) => Some(0),
         WaitTarget::Pid(want) => children.iter().find_map(|&global| {
             let child = lookup(global)?;
             let child = child.lock();
-            (child.ppid == pid && child.wait_pid_in_namespace(namespace) == Some(want))
-                .then_some(global)
+            let owned = child.ppid == pid
+                || (child.tracer_pid == Some(pid)
+                    && parent_gen.is_some_and(|g| child.tracer_generation == g));
+            (owned && child.wait_pid_in_namespace(namespace) == Some(want)).then_some(global)
         }),
     };
     let mut proc = parent.lock();
@@ -3021,6 +3072,27 @@ where
     )
 }
 
+/// True when `proc.ptrace_exit_reports` holds at least one unclaimed exit
+/// report matching this wait request's `target` and event mask (`opts.exited`).
+#[inline]
+fn has_matching_ptrace_exit_report(
+    proc: &crate::process::Process,
+    target: WaitTarget,
+    opts: WaitOptions,
+) -> bool {
+    if !opts.exited {
+        return false;
+    }
+    proc.ptrace_exit_reports.iter().any(|rep| {
+        !rep.claimed
+            && match target {
+                WaitTarget::Any => true,
+                WaitTarget::Pid(want) => rep.view_pid == want,
+                WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+            }
+    })
+}
+
 pub(super) fn wait_reap_core_opts<W>(
     target: WaitTarget,
     opts: WaitOptions,
@@ -3078,7 +3150,9 @@ where
             return wait_reap_group_opts(target, opts, publish, pid, &parent, &group);
         }
         FastWaitCheck::AbortEintr => {
-            return Err(SyscallError::EINTR);
+            if crate::process::active_ptrace_count() == 0 || wait_should_abort(pid) {
+                return Err(SyscallError::EINTR);
+            }
         }
         FastWaitCheck::DirectCandidate(want, parent_namespace) => {
             let direct_zombie = get_process(want).and_then(|child_proc| {
@@ -3095,6 +3169,7 @@ where
                         .load(core::sync::atomic::Ordering::Acquire)
                     && child.tgid == want
                     && child.thread_group.members() == 1
+                    && !child.ptrace_exit_pending_reap
                 {
                     if !nowait
                         && child
@@ -3109,10 +3184,16 @@ where
                     {
                         return None;
                     }
+                    let event = if child.term_sig != 0 {
+                        WaitEventKind::Signaled(child.term_sig)
+                    } else {
+                        WaitEventKind::Exited(child.exit_code.unwrap_or(0))
+                    };
                     let outcome = WaitOutcome {
                         global_pid: want,
                         view_pid: want,
-                        event: WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
+                        event,
+                        host_uid: Some(child.user_ns.map_uid_from_ns(child.exit_uid)),
                     };
                     drop(child);
                     Some((child_proc, outcome))
@@ -3161,6 +3242,28 @@ where
         // M0-5 sub-slice 1b: same EINTR cleanup for a deliverable handler signal — restore
         // Ready AND clear the waiting_child marker (the load-bearing cleanup; dropping it
         // strands a confused parent). SEPARATE from the kill gate (kill-first).
+        if crate::process::active_ptrace_count() > 0 {
+            let needs_ptrace_in_wait = {
+                let proc = parent.lock();
+                proc.tracer_pid.is_some()
+                    && (proc.ptrace_request_stop_sig != 0
+                        || crate::signal::has_ptrace_stop_signal_locked(&proc))
+            };
+            if needs_ptrace_in_wait {
+                {
+                    let mut proc = parent.lock();
+                    proc.enter_ready_at(crate::get_ticks());
+                    proc.waiting_child = None;
+                }
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::None => {}
+                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                        return Err(SyscallError::EINTR);
+                    }
+                }
+            }
+        }
         if crate::signal::has_deliverable_signal(pid) {
             let mut proc = parent.lock();
             proc.enter_ready_at(crate::get_ticks());
@@ -3195,98 +3298,153 @@ where
                 }
             }
         }
-        let (child_list, parent_namespace, events_before_snapshot) = {
+        let (
+            child_list,
+            parent_namespace,
+            events_before_snapshot,
+            parent_generation,
+            has_ptrace_attachments,
+            has_ptrace_reports,
+        ) = {
             let mut proc = parent.lock();
+            let parent_gen = proc.generation;
             let events_before = proc.thread_group.child_events();
+            let attached = proc.ptrace_attached_count > 0;
+            let has_reports = !proc.ptrace_exit_reports.is_empty();
             if proc.children.is_empty() {
                 if !proc.children_incomplete {
-                    // ST-K3 FIX (W-1 Blocked-leak class): on iteration >= 2 a
-                    // PREVIOUS iteration published Blocked and
-                    // `force_reschedule` can return WITHOUT switching
-                    // (`reschedule_now` bails on drain/finish_pending_prev
-                    // try_lock contention or !preemptible), so this bail-out
-                    // can run with Blocked still live. Restoring is idempotent
-                    // and unconditionally safe on iteration 1.
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.waiting_child = None;
-                    return Err(SyscallError::ECHILD);
-                }
-                // R158-4 Phase 2: children_incomplete is set — do PROCESS_TABLE fallback scan.
-                let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
-                    .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
-                drop(proc);
-                let mut found = Vec::new();
-                // R180-14 FIX: track whether a matching child was seen but skipped
-                // because try_reserve failed. Clearing children_incomplete on an
-                // empty `found` when that happens permanently loses the recovery
-                // path (ECHILD despite live orphans → unreapable zombies / PID pin).
-                let mut reserve_failed = false;
-                // RF180-9 FIX: keep the table locked from the orphan scan through
-                // any `children_incomplete` clear. Reparenting publishes children
-                // under this same lock, so dropping it after the empty proof let a
-                // child arrive before the flag clear and permanently lose the
-                // fallback-scan marker. No PCB is held on entry; the clear below
-                // follows the canonical PROCESS_TABLE -> parent PCB order.
-                let table = crate::process::PROCESS_TABLE.lock();
-                for (idx, slot) in table.iter().enumerate() {
-                    if let Some(proc_arc) = slot {
-                        let p = proc_arc.lock();
-                        if p.ppid == pid && idx != pid {
-                            if found.try_reserve(1).is_ok() {
-                                found.push(idx);
-                            } else {
-                                reserve_failed = true;
-                                // Keep scanning so we know whether any match
-                                // exists even if we cannot snapshot it.
+                    if !attached && !has_reports {
+                        // ST-K3 FIX (W-1 Blocked-leak class): on iteration >= 2 a
+                        // PREVIOUS iteration published Blocked and
+                        // `force_reschedule` can return WITHOUT switching
+                        // (`reschedule_now` bails on drain/finish_pending_prev
+                        // try_lock contention or !preemptible), so this bail-out
+                        // can run with Blocked still live. Restoring is idempotent
+                        // and unconditionally safe on iteration 1.
+                        proc.enter_ready_at(crate::get_ticks());
+                        proc.waiting_child = None;
+                        return Err(SyscallError::ECHILD);
+                    }
+                    let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+                        .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
+                    (
+                        WaitChildList::Many(Vec::new()),
+                        parent_ns,
+                        events_before,
+                        parent_gen,
+                        attached,
+                        has_reports,
+                    )
+                } else {
+                    // R158-4 Phase 2: children_incomplete is set — run PROCESS_TABLE
+                    // fallback orphan scan independently of ptrace activity so
+                    // adopted orphans are never lost when any tracer is active.
+                    let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+                        .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
+                    drop(proc);
+                    let mut found = Vec::new();
+                    // R180-14 FIX: track whether a matching child was seen but skipped
+                    // because try_reserve failed. Clearing children_incomplete on an
+                    // empty `found` when that happens permanently loses the recovery
+                    // path (ECHILD despite live orphans → unreapable zombies / PID pin).
+                    let mut reserve_failed = false;
+                    // RF180-9 FIX: keep the table locked from the orphan scan through
+                    // any `children_incomplete` clear. Reparenting publishes children
+                    // under this same lock, so dropping it after the empty proof let a
+                    // child arrive before the flag clear and permanently lose the
+                    // fallback-scan marker. No PCB is held on entry; the clear below
+                    // follows the canonical PROCESS_TABLE -> parent PCB order.
+                    let table = crate::process::PROCESS_TABLE.lock();
+                    for (idx, slot) in table.iter().enumerate() {
+                        if let Some(proc_arc) = slot {
+                            let p = proc_arc.lock();
+                            if p.ppid == pid && idx != pid {
+                                if found.try_reserve(1).is_ok() {
+                                    found.push(idx);
+                                } else {
+                                    reserve_failed = true;
+                                    // Keep scanning so we know whether any match
+                                    // exists even if we cannot snapshot it.
+                                }
                             }
                         }
                     }
-                }
-                if found.is_empty() {
-                    if reserve_failed {
-                        // Live children may exist; surface ENOMEM and leave the
-                        // incomplete flag set so a later wait rescans.
-                        // ST-K3 FIX (W-1): restore Ready — a prior iteration may
-                        // have left Blocked published (PROCESS_TABLE -> parent
-                        // PCB is the canonical order; the table is held here).
+                    if found.is_empty() {
+                        if reserve_failed {
+                            // Live children may exist; surface ENOMEM and leave the
+                            // incomplete flag set so a later wait rescans.
+                            // ST-K3 FIX (W-1): restore Ready — a prior iteration may
+                            // have left Blocked published (PROCESS_TABLE -> parent
+                            // PCB is the canonical order; the table is held here).
+                            let mut proc = parent.lock();
+                            proc.enter_ready_at(crate::get_ticks());
+                            proc.waiting_child = None;
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        // Complete allocation-free scan proved no orphans. The table
+                        // remains held until this clear commits, closing the lost-clear
+                        // race with concurrent reparenting.
+                        let mut proc = parent.lock();
+                        proc.children_incomplete = false;
+                        let now_attached = proc.ptrace_attached_count > 0;
+                        let now_reports = !proc.ptrace_exit_reports.is_empty();
+                        if !now_attached && !now_reports {
+                            // ST-K3 FIX (W-1): this path MUTATES children_incomplete, so
+                            // leaving Blocked set would strand the task with the rescan
+                            // marker already cleared.
+                            proc.enter_ready_at(crate::get_ticks());
+                            proc.waiting_child = None;
+                            return Err(SyscallError::ECHILD);
+                        }
+                        drop(proc);
+                        drop(table);
+                        (
+                            WaitChildList::Many(Vec::new()),
+                            parent_ns,
+                            events_before,
+                            parent_gen,
+                            now_attached,
+                            now_reports,
+                        )
+                    } else if reserve_failed {
+                        // R180-14 (iteration-2): any reserve failure means the snapshot is
+                        // incomplete. Do NOT publish Blocked on a partial list — that can
+                        // strand the waiter if the only zombies were among the skipped
+                        // matches. Fail closed with ENOMEM; flag stays set for rescan.
+                        // ST-K3 FIX (W-1): same restore — see above.
                         let mut proc = parent.lock();
                         proc.enter_ready_at(crate::get_ticks());
                         proc.waiting_child = None;
                         return Err(SyscallError::ENOMEM);
+                    } else {
+                        drop(table);
+                        (
+                            WaitChildList::Many(found),
+                            parent_ns,
+                            events_before,
+                            parent_gen,
+                            attached,
+                            has_reports,
+                        )
                     }
-                    // Complete allocation-free scan proved no orphans. The table
-                    // remains held until this clear commits, closing the lost-clear
-                    // race with concurrent reparenting.
-                    let mut proc = parent.lock();
-                    proc.children_incomplete = false;
-                    // ST-K3 FIX (W-1): this path MUTATES children_incomplete, so
-                    // leaving Blocked set would strand the task with the rescan
-                    // marker already cleared.
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.waiting_child = None;
-                    return Err(SyscallError::ECHILD);
                 }
-                // R180-14 (iteration-2): any reserve failure means the snapshot is
-                // incomplete. Do NOT publish Blocked on a partial list — that can
-                // strand the waiter if the only zombies were among the skipped
-                // matches. Fail closed with ENOMEM; flag stays set for rescan.
-                if reserve_failed {
-                    // ST-K3 FIX (W-1): same restore — see above.
-                    let mut proc = parent.lock();
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.waiting_child = None;
-                    return Err(SyscallError::ENOMEM);
-                }
-                drop(table);
-                (WaitChildList::Many(found), parent_ns, events_before)
             } else {
                 let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
                     .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
                 if let WaitTarget::Pid(want) = target {
-                    if Arc::ptr_eq(&parent_ns, &crate::pid_namespace::ROOT_PID_NAMESPACE)
+                    if !attached
+                        && !has_reports
+                        && Arc::ptr_eq(&parent_ns, &crate::pid_namespace::ROOT_PID_NAMESPACE)
                         && proc.children.contains(&want)
                     {
-                        (WaitChildList::Single([want]), parent_ns, events_before)
+                        (
+                            WaitChildList::Single([want]),
+                            parent_ns,
+                            events_before,
+                            parent_gen,
+                            false,
+                            false,
+                        )
                     } else {
                         let mut snapshot = Vec::new();
                         if snapshot.try_reserve_exact(proc.children.len()).is_err() {
@@ -3295,7 +3453,14 @@ where
                             return Err(SyscallError::ENOMEM);
                         }
                         snapshot.extend_from_slice(&proc.children);
-                        (WaitChildList::Many(snapshot), parent_ns, events_before)
+                        (
+                            WaitChildList::Many(snapshot),
+                            parent_ns,
+                            events_before,
+                            parent_gen,
+                            attached,
+                            has_reports,
+                        )
                     }
                 } else {
                     // Normal fast path: snapshot first; prepare_child_wait will
@@ -3310,12 +3475,156 @@ where
                         return Err(SyscallError::ENOMEM);
                     }
                     snapshot.extend_from_slice(&proc.children);
-                    (WaitChildList::Many(snapshot), parent_ns, events_before)
+                    (
+                        WaitChildList::Many(snapshot),
+                        parent_ns,
+                        events_before,
+                        parent_gen,
+                        attached,
+                        has_reports,
+                    )
                 }
             }
         };
 
-        let prepared = prepare_child_wait_checked(
+        // Wave 4: Check queued exit reports for non-child tracees whose
+        // natural parent already reaped their zombie before this tracer waited.
+        if opts.exited && has_ptrace_reports {
+            let cached_match = {
+                let mut proc = parent.lock();
+                proc.ptrace_exit_reports.iter_mut().find_map(|rep| {
+                    if rep.claimed {
+                        return None;
+                    }
+                    let matched = match target {
+                        WaitTarget::Any => true,
+                        WaitTarget::Pid(want) => rep.view_pid == want,
+                        WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                    };
+                    if matched {
+                        if !nowait {
+                            rep.claimed = true;
+                        }
+                        Some(*rep)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(rep) = cached_match {
+                let event = if rep.term_sig != 0 {
+                    WaitEventKind::Signaled(rep.term_sig)
+                } else {
+                    WaitEventKind::Exited(rep.exit_code)
+                };
+                let outcome = WaitOutcome {
+                    global_pid: rep.global_pid,
+                    view_pid: rep.view_pid,
+                    event,
+                    host_uid: Some(rep.host_uid),
+                };
+                if let Err(e) = publish(&outcome) {
+                    let mut proc = parent.lock();
+                    if !nowait {
+                        if let Some(slot) = proc.ptrace_exit_reports.iter_mut().find(|r| {
+                            r.claimed
+                                && r.global_pid == rep.global_pid
+                                && r.tracee_generation == rep.tracee_generation
+                        }) {
+                            slot.claimed = false;
+                        }
+                    }
+                    proc.enter_ready_at(crate::get_ticks());
+                    proc.waiting_child = None;
+                    return Err(e);
+                }
+                let mut released = false;
+                {
+                    let mut proc = parent.lock();
+                    if !nowait {
+                        if let Some(pos) = proc.ptrace_exit_reports.iter().position(|r| {
+                            r.claimed
+                                && r.global_pid == rep.global_pid
+                                && r.tracee_generation == rep.tracee_generation
+                        }) {
+                            if proc.ptrace_attached_count > 0 {
+                                proc.ptrace_exit_reports.remove_retaining_capacity(pos);
+                            } else {
+                                proc.ptrace_exit_reports.remove(pos);
+                            }
+                            crate::process::dec_active_ptrace_count();
+                            released = true;
+                        }
+                    }
+                    proc.waiting_child = None;
+                    proc.enter_ready_at(crate::get_ticks());
+                }
+                if released {
+                    crate::process::release_ptrace_exit_reservation(
+                        rep.global_pid,
+                        rep.tracee_generation,
+                    );
+                }
+                return Ok(Some(outcome));
+            }
+        }
+
+        // Wave 4: Only when THIS caller owns ptrace attachments or exit reports,
+        // merge any non-child tracees into the candidate list so unrelated
+        // single-threaded waiters never scan `PROCESS_TABLE`.
+        let child_list = if has_ptrace_attachments || has_ptrace_reports {
+            let extra = if has_ptrace_attachments {
+                match crate::process::collect_ptrace_tracees(
+                    pid,
+                    parent_generation,
+                    child_list.as_slice(),
+                ) {
+                    Ok(extra) => extra,
+                    Err(()) => {
+                        let mut proc = parent.lock();
+                        proc.enter_ready_at(crate::get_ticks());
+                        proc.waiting_child = None;
+                        return Err(SyscallError::ENOMEM);
+                    }
+                }
+            } else {
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+            };
+            if extra.is_empty() && child_list.as_slice().is_empty() {
+                let mut proc = parent.lock();
+                // Recheck `ptrace_exit_reports` under lock before returning ECHILD:
+                // only retry when an unclaimed exit report matches this request's
+                // target and event filter (`opts.exited`).
+                if has_matching_ptrace_exit_report(&proc, target, opts) {
+                    drop(proc);
+                    continue;
+                }
+                proc.enter_ready_at(crate::get_ticks());
+                proc.waiting_child = None;
+                return Err(SyscallError::ECHILD);
+            }
+            if extra.is_empty() {
+                child_list
+            } else {
+                let mut merged = Vec::new();
+                if merged
+                    .try_reserve_exact(child_list.as_slice().len() + extra.len())
+                    .is_err()
+                {
+                    let mut proc = parent.lock();
+                    proc.enter_ready_at(crate::get_ticks());
+                    proc.waiting_child = None;
+                    return Err(SyscallError::ENOMEM);
+                }
+                merged.extend_from_slice(child_list.as_slice());
+                merged.extend_from_slice(extra.as_slice());
+                WaitChildList::Many(merged)
+            }
+        } else {
+            child_list
+        };
+
+        let prepared = match prepare_child_wait_checked(
             &parent,
             pid,
             target,
@@ -3323,21 +3632,54 @@ where
             &parent_namespace,
             Some(events_before_snapshot),
             get_process,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(SyscallError::EINTR)
+                if crate::process::active_ptrace_count() > 0 && !wait_should_abort(pid) =>
+            {
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                        return Err(SyscallError::EINTR);
+                    }
+                    super::ptrace::WaitPtraceAction::None => {
+                        if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                            return Err(SyscallError::EINTR);
+                        }
+                        continue;
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let mut selected_exists = false;
         // A selected zombie whose teardown/switch-out is still in flight: the
         // wake was genuine, only early (wake_reaper_after_switch follows).
         let mut selected_zombie_pending = false;
-        let mut reported_child: Option<(ProcessId, WaitEventKind, ProcessId)> = None;
+        // `(child_pid, event, view_pid, is_ptrace_only, child_gen, uid)` —
+        // `is_ptrace_only` is true for ptrace stops AND non-child ptrace exit reports (never reap).
+        let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
+        let mut reported_child: Option<(
+            ProcessId,
+            WaitEventKind,
+            ProcessId,
+            bool,
+            u64,
+            Option<u32>,
+        )> = None;
         let mut stale_pids: vec::Vec<ProcessId> = vec::Vec::new();
 
         for child_pid in child_list.as_slice().iter() {
             match get_process(*child_pid) {
                 Some(child_proc) => {
-                    let child = child_proc.lock();
+                    let mut child = child_proc.lock();
+                    let is_ptraced_by_me = child.tracer_pid == Some(pid)
+                        && child.tracer_generation == parent_generation;
+                    let is_ptrace_exited_for_me =
+                        child.ptrace_exit_tracer == Some((pid, parent_generation));
                     // GAP-5 G8 (review D2): an entry whose child now has another
-                    // parent (or whose pid was reused) is stale.
-                    if child.ppid != pid {
+                    // parent (or whose pid was reused) is stale unless traced by us.
+                    if child.ppid != pid && !is_ptraced_by_me && !is_ptrace_exited_for_me {
                         if stale_pids.try_reserve(1).is_ok() {
                             stale_pids.push(*child_pid);
                         }
@@ -3361,6 +3703,17 @@ where
                     }
 
                     selected_exists = true;
+                    // Wave 4: `ptrace_exit_tracer` is set only while `terminate_process`
+                    // is enqueuing the non-child `PtraceExitReport` into `parent.ptrace_exit_reports`
+                    // (before `teardown_done` is published). Treat it as pending so the next
+                    // iteration consumes the single authoritative report from `ptrace_exit_reports`.
+                    if opts.exited
+                        && is_ptrace_exited_for_me
+                        && child.ppid != pid
+                        && child.state == ProcessState::Zombie
+                    {
+                        selected_zombie_pending = true;
+                    }
                     // R169-9: only reap a Zombie whose teardown has been published
                     // (teardown_done) — never before its cgroup/ns/futex teardown ran.
                     // GAP-5 slice 4 G1: wait reaps only group leaders (non-leader
@@ -3368,7 +3721,9 @@ where
                     // is the last member. A lone zombie leader cannot gain
                     // members, so this stays true through cleanup_zombie.
                     if opts.exited
+                        && child.ppid == pid
                         && child.state == ProcessState::Zombie
+                        && !child.ptrace_exit_pending_reap
                         && child
                             .teardown_done
                             .load(core::sync::atomic::Ordering::Acquire)
@@ -3379,18 +3734,55 @@ where
                         && child.tgid == *child_pid
                         && child.thread_group.members() == 1
                     {
+                        let event = if child.term_sig != 0 {
+                            WaitEventKind::Signaled(child.term_sig)
+                        } else {
+                            WaitEventKind::Exited(child.exit_code.unwrap_or(0))
+                        };
                         reported_child = Some((
                             *child_pid,
-                            WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
+                            event,
                             view_pid,
+                            false,
+                            child.generation,
+                            Some(child.exit_uid),
                         ));
                         break;
                     }
-                    if opts.exited && child.state == ProcessState::Zombie {
+                    if opts.exited
+                        && child.ppid == pid
+                        && child.state == ProcessState::Zombie
+                        && !child.ptrace_exit_pending_reap
+                    {
                         selected_zombie_pending = true;
+                    }
+                    // Wave 4: Always report ptrace stops to the tracer even without WUNTRACED.
+                    if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
+                        && is_ptraced_by_me
+                        && child.ptrace_stop_pending
+                    {
+                        let sig = if child.ptrace_stop_sig != 0 {
+                            child.ptrace_stop_sig
+                        } else {
+                            crate::signal::Signal::SIGTRAP.as_u8()
+                        };
+                        let ev_code = child.ptrace_stop_event_code;
+                        if !nowait {
+                            child.ptrace_stop_pending = false;
+                            claimed_ptrace_stop =
+                                Some((pid, parent_generation, child.ptrace_stop_seq));
+                        }
+                        let kind = WaitEventKind::PtraceEvent {
+                            sig,
+                            event: ev_code,
+                        };
+                        reported_child =
+                            Some((*child_pid, kind, view_pid, true, child.generation, None));
+                        break;
                     }
                     // N2.5: Report WUNTRACED / WSTOPPED and WCONTINUED on live child leaders.
                     if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
+                        && child.ppid == pid
                         && child.tgid == *child_pid
                     {
                         if opts.stopped {
@@ -3400,8 +3792,14 @@ where
                                 child.thread_group.take_stop_event()
                             };
                             if let Some(sig) = stop_sig {
-                                reported_child =
-                                    Some((*child_pid, WaitEventKind::Stopped(sig), view_pid));
+                                reported_child = Some((
+                                    *child_pid,
+                                    WaitEventKind::Stopped(sig),
+                                    view_pid,
+                                    false,
+                                    child.generation,
+                                    None,
+                                ));
                                 break;
                             }
                         }
@@ -3412,8 +3810,14 @@ where
                                 child.thread_group.take_continue_event()
                             };
                             if cont {
-                                reported_child =
-                                    Some((*child_pid, WaitEventKind::Continued, view_pid));
+                                reported_child = Some((
+                                    *child_pid,
+                                    WaitEventKind::Continued,
+                                    view_pid,
+                                    false,
+                                    child.generation,
+                                    None,
+                                ));
                                 break;
                             }
                         }
@@ -3430,11 +3834,14 @@ where
             }
         }
 
-        if let Some((child_pid, event, parent_view_pid)) = reported_child {
+        if let Some((child_pid, event, parent_view_pid, is_ptrace_stop, child_gen, cached_uid)) =
+            reported_child
+        {
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid: parent_view_pid,
                 event,
+                host_uid: None,
             };
 
             match event {
@@ -3442,7 +3849,54 @@ where
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             if let Some(c) = get_process(child_pid) {
-                                c.lock().thread_group.record_stop_event(sig);
+                                let mut cg = c.lock();
+                                if is_ptrace_stop {
+                                    if let Some((tpid, tgen, stop_seq)) = claimed_ptrace_stop {
+                                        if cg.generation == child_gen
+                                            && cg.ptrace_stopped
+                                            && cg.tracer_pid == Some(tpid)
+                                            && cg.tracer_generation == tgen
+                                            && cg.ptrace_stop_seq == stop_seq
+                                        {
+                                            cg.ptrace_stop_pending = true;
+                                            cg.ptrace_stop_sig = sig;
+                                        }
+                                    }
+                                } else if cg.generation == child_gen {
+                                    cg.thread_group.record_stop_event(sig);
+                                }
+                            }
+                        }
+                        let mut proc = parent.lock();
+                        proc.enter_ready_at(crate::get_ticks());
+                        proc.waiting_child = None;
+                        return Err(e);
+                    }
+                    let mut proc = parent.lock();
+                    proc.waiting_child = None;
+                    proc.enter_ready_at(crate::get_ticks());
+                    return Ok(Some(outcome));
+                }
+                WaitEventKind::PtraceEvent {
+                    sig,
+                    event: ev_code,
+                } => {
+                    if let Err(e) = publish(&outcome) {
+                        if !nowait {
+                            if let Some((tpid, tgen, stop_seq)) = claimed_ptrace_stop {
+                                if let Some(c) = get_process(child_pid) {
+                                    let mut cg = c.lock();
+                                    if cg.generation == child_gen
+                                        && cg.ptrace_stopped
+                                        && cg.tracer_pid == Some(tpid)
+                                        && cg.tracer_generation == tgen
+                                        && cg.ptrace_stop_seq == stop_seq
+                                    {
+                                        cg.ptrace_stop_pending = true;
+                                        cg.ptrace_stop_sig = sig;
+                                        cg.ptrace_stop_event_code = ev_code;
+                                    }
+                                }
                             }
                         }
                         let mut proc = parent.lock();
@@ -3472,7 +3926,12 @@ where
                     proc.enter_ready_at(crate::get_ticks());
                     return Ok(Some(outcome));
                 }
-                WaitEventKind::Exited(exit_code) => {
+                WaitEventKind::Exited(_) | WaitEventKind::Signaled(_) => {
+                    let exit_code = match event {
+                        WaitEventKind::Exited(code) => code,
+                        WaitEventKind::Signaled(sig) => 128 + sig as i32,
+                        _ => 0,
+                    };
                     // GAP-5 G8: the group may have gained a thread that waits too; one
                     // waiter claims the zombie. A loser rescans once the winner's reap
                     // has removed the child.
@@ -3542,6 +4001,10 @@ where
         }
         if !selected_exists {
             let mut proc = parent.lock();
+            if has_matching_ptrace_exit_report(&proc, target, opts) {
+                drop(proc);
+                continue;
+            }
             proc.enter_ready_at(crate::get_ticks());
             proc.waiting_child = None;
             return Err(SyscallError::ECHILD);
@@ -3659,14 +4122,26 @@ where
     loop {
         // C3 repair 3 (#90): this CPU's wait sequence before the pass.
         let snapshot = crate::wait_kick::snapshot();
-        if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+        if wait_should_abort(pid) {
+            return Err(SyscallError::EINTR);
+        }
+        if crate::process::active_ptrace_count() > 0 {
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::None => {}
+                super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+        }
+        if crate::signal::has_deliverable_signal(pid) {
             return Err(SyscallError::EINTR);
         }
         // After the signal checks, so the scan reports a child this pass ends.
         crate::process::run_blocked_wait_drains();
         let events = group.child_events();
 
-        let mut members: Vec<ProcessId> = Vec::new();
+        let mut members: Vec<(ProcessId, u64)> = Vec::new();
         members
             .try_reserve_exact(group.members().saturating_add(1))
             .map_err(|_| SyscallError::ENOMEM)?;
@@ -3675,25 +4150,83 @@ where
         let mut grew = false;
         // A candidate that becomes reapable without a report: poll for it.
         let mut transient = false;
-        // (child, event, view pid)
-        let mut found: Option<(ProcessId, WaitEventKind, ProcessId)> = None;
+        // (child, event, view pid, ptrace_owner, child_gen, cached_uid)
+        let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
+        let mut found: Option<(
+            ProcessId,
+            WaitEventKind,
+            ProcessId,
+            Option<(ProcessId, u64)>,
+            u64,
+            Option<u32>,
+        )> = None;
+        // Cached non-child ptrace exit report claimed from a member PCB.
+        let mut cached_report: Option<(ProcessId, crate::process::PtraceExitReport)> = None;
+        let ptrace_active = crate::process::active_ptrace_count() > 0;
         'scan: {
             let table = crate::process::PROCESS_TABLE.lock();
             for (slot_pid, slot) in table.iter().enumerate() {
                 let Some(arc) = slot else { continue };
-                if Arc::ptr_eq(&arc.lock().thread_group, group) {
+                let mut p = arc.lock();
+                if Arc::ptr_eq(&p.thread_group, group) {
+                    if opts.exited && ptrace_active && cached_report.is_none() {
+                        for rep in p.ptrace_exit_reports.iter_mut() {
+                            let matched = match target {
+                                WaitTarget::Any => true,
+                                WaitTarget::Pid(want) => rep.view_pid == want,
+                                WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                            };
+                            if !matched {
+                                continue;
+                            }
+                            if rep.claimed {
+                                // Sibling waiter is mid-copyout; keep waiting in case it rolls back.
+                                selected_exists = true;
+                                transient = true;
+                                continue;
+                            }
+                            if !nowait {
+                                rep.claimed = true;
+                            }
+                            cached_report = Some((slot_pid, *rep));
+                            break 'scan;
+                        }
+                    }
                     if members.len() == members.capacity() {
                         // The group grew since the reserve; size again.
                         grew = true;
                         break 'scan;
                     }
-                    members.push(slot_pid);
+                    members.push((slot_pid, p.generation));
                 }
             }
             for (child_pid, slot) in table.iter().enumerate() {
                 let Some(arc) = slot else { continue };
-                let child = arc.lock();
-                if !members.contains(&child.ppid) || members.contains(&child_pid) {
+                let mut child = arc.lock();
+                let is_group_member = members.iter().any(|&(m, _)| m == child_pid);
+                if is_group_member {
+                    continue;
+                }
+                let is_natural_child = members.iter().any(|&(m, _)| m == child.ppid);
+                let ptrace_live_owner = if ptrace_active {
+                    child.tracer_pid.and_then(|tp| {
+                        let tg = child.tracer_generation;
+                        members
+                            .iter()
+                            .any(|&(m, g)| m == tp && g == tg)
+                            .then_some((tp, tg))
+                    })
+                } else {
+                    None
+                };
+                let ptrace_exit_owner = if ptrace_active {
+                    child
+                        .ptrace_exit_tracer
+                        .filter(|&(tp, tg)| members.iter().any(|&(m, g)| m == tp && g == tg))
+                } else {
+                    None
+                };
+                if !is_natural_child && ptrace_live_owner.is_none() && ptrace_exit_owner.is_none() {
                     continue;
                 }
                 let Some(view_pid) = child.wait_pid_in_namespace(&parent_namespace) else {
@@ -3714,10 +4247,24 @@ where
                     }
                 }
                 selected_exists = true;
+                // Wave 4: `ptrace_exit_tracer` is set only while `terminate_process`
+                // is enqueuing the non-child `PtraceExitReport` into the tracer's
+                // `ptrace_exit_reports`. Treat as transient so the next scan consumes
+                // the single authoritative report under the owner's PCB lock.
+                if opts.exited
+                    && !is_natural_child
+                    && ptrace_exit_owner.is_some()
+                    && child.state == ProcessState::Zombie
+                {
+                    transient = true;
+                    continue;
+                }
                 // A zombie leader whose group is empty is reported once its
                 // teardown is published and it has switched out for good.
-                if opts.exited && child.state == ProcessState::Zombie {
-                    let reportable = child.tgid == child_pid && child.thread_group.members() == 1;
+                if opts.exited && is_natural_child && child.state == ProcessState::Zombie {
+                    let reportable = child.tgid == child_pid
+                        && child.thread_group.members() == 1
+                        && !child.ptrace_exit_pending_reap;
                     let reapable = reportable
                         && child
                             .teardown_done
@@ -3744,14 +4291,53 @@ where
                         transient = true;
                         continue;
                     }
+                    let event = if child.term_sig != 0 {
+                        WaitEventKind::Signaled(child.term_sig)
+                    } else {
+                        WaitEventKind::Exited(child.exit_code.unwrap_or(0))
+                    };
                     found = Some((
                         child_pid,
-                        WaitEventKind::Exited(child.exit_code.unwrap_or(0)),
+                        event,
                         view_pid,
+                        None,
+                        child.generation,
+                        Some(child.exit_uid),
                     ));
                     break;
                 }
+                // Wave 4: Report ptrace stops on any tracee owned by this thread group.
                 if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
+                    && child.ptrace_stop_pending
+                {
+                    if let Some(owner) = ptrace_live_owner {
+                        let sig = if child.ptrace_stop_sig != 0 {
+                            child.ptrace_stop_sig
+                        } else {
+                            crate::signal::Signal::SIGTRAP.as_u8()
+                        };
+                        let ev_code = child.ptrace_stop_event_code;
+                        if !nowait {
+                            child.ptrace_stop_pending = false;
+                            claimed_ptrace_stop = Some((owner.0, owner.1, child.ptrace_stop_seq));
+                        }
+                        let kind = WaitEventKind::PtraceEvent {
+                            sig,
+                            event: ev_code,
+                        };
+                        found = Some((
+                            child_pid,
+                            kind,
+                            view_pid,
+                            Some(owner),
+                            child.generation,
+                            None,
+                        ));
+                        break;
+                    }
+                }
+                if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
+                    && is_natural_child
                     && child.tgid == child_pid
                 {
                     if opts.stopped {
@@ -3761,7 +4347,14 @@ where
                             child.thread_group.take_stop_event()
                         };
                         if let Some(sig) = stop_sig {
-                            found = Some((child_pid, WaitEventKind::Stopped(sig), view_pid));
+                            found = Some((
+                                child_pid,
+                                WaitEventKind::Stopped(sig),
+                                view_pid,
+                                None,
+                                child.generation,
+                                None,
+                            ));
                             break;
                         }
                     }
@@ -3772,7 +4365,14 @@ where
                             child.thread_group.take_continue_event()
                         };
                         if cont {
-                            found = Some((child_pid, WaitEventKind::Continued, view_pid));
+                            found = Some((
+                                child_pid,
+                                WaitEventKind::Continued,
+                                view_pid,
+                                None,
+                                child.generation,
+                                None,
+                            ));
                             break;
                         }
                     }
@@ -3782,22 +4382,118 @@ where
         if grew {
             continue;
         }
+        if let Some((owner_pid, rep)) = cached_report {
+            let event = if rep.term_sig != 0 {
+                WaitEventKind::Signaled(rep.term_sig)
+            } else {
+                WaitEventKind::Exited(rep.exit_code)
+            };
+            let outcome = WaitOutcome {
+                global_pid: rep.global_pid,
+                view_pid: rep.view_pid,
+                event,
+                host_uid: Some(rep.host_uid),
+            };
+            if let Err(e) = publish(&outcome) {
+                if !nowait {
+                    if let Some(owner_arc) = get_process(owner_pid) {
+                        let mut owner = owner_arc.lock();
+                        if let Some(slot) = owner.ptrace_exit_reports.iter_mut().find(|r| {
+                            r.claimed
+                                && r.global_pid == rep.global_pid
+                                && r.tracee_generation == rep.tracee_generation
+                        }) {
+                            slot.claimed = false;
+                        }
+                    }
+                }
+                return Err(e);
+            }
+            if !nowait {
+                let mut released = false;
+                if let Some(owner_arc) = get_process(owner_pid) {
+                    let mut owner = owner_arc.lock();
+                    if let Some(pos) = owner.ptrace_exit_reports.iter().position(|r| {
+                        r.claimed
+                            && r.global_pid == rep.global_pid
+                            && r.tracee_generation == rep.tracee_generation
+                    }) {
+                        if owner.ptrace_attached_count > 0 {
+                            owner.ptrace_exit_reports.remove_retaining_capacity(pos);
+                        } else {
+                            owner.ptrace_exit_reports.remove(pos);
+                        }
+                        crate::process::dec_active_ptrace_count();
+                        released = true;
+                    }
+                }
+                if released {
+                    crate::process::release_ptrace_exit_reservation(
+                        rep.global_pid,
+                        rep.tracee_generation,
+                    );
+                }
+            }
+            return Ok(Some(outcome));
+        }
 
         #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
         selective_wait_tests::group_wait_phase(selective_wait_tests::GroupWaitPhase::Scanned);
 
-        if let Some((child_pid, event, view_pid)) = found {
+        if let Some((child_pid, event, view_pid, ptrace_owner, child_gen, _cached_uid)) = found {
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid,
                 event,
+                host_uid: None,
             };
             match event {
                 WaitEventKind::Stopped(sig) => {
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             if let Some(c) = get_process(child_pid) {
-                                c.lock().thread_group.record_stop_event(sig);
+                                let mut cg = c.lock();
+                                if ptrace_owner.is_some() {
+                                    if let Some((tpid, tgen, stop_seq)) = claimed_ptrace_stop {
+                                        if cg.generation == child_gen
+                                            && cg.ptrace_stopped
+                                            && cg.tracer_pid == Some(tpid)
+                                            && cg.tracer_generation == tgen
+                                            && cg.ptrace_stop_seq == stop_seq
+                                        {
+                                            cg.ptrace_stop_pending = true;
+                                            cg.ptrace_stop_sig = sig;
+                                        }
+                                    }
+                                } else if cg.generation == child_gen {
+                                    cg.thread_group.record_stop_event(sig);
+                                }
+                            }
+                        }
+                        return Err(e);
+                    }
+                    return Ok(Some(outcome));
+                }
+                WaitEventKind::PtraceEvent {
+                    sig,
+                    event: ev_code,
+                } => {
+                    if let Err(e) = publish(&outcome) {
+                        if !nowait {
+                            if let Some((tpid, tgen, stop_seq)) = claimed_ptrace_stop {
+                                if let Some(c) = get_process(child_pid) {
+                                    let mut cg = c.lock();
+                                    if cg.generation == child_gen
+                                        && cg.ptrace_stopped
+                                        && cg.tracer_pid == Some(tpid)
+                                        && cg.tracer_generation == tgen
+                                        && cg.ptrace_stop_seq == stop_seq
+                                    {
+                                        cg.ptrace_stop_pending = true;
+                                        cg.ptrace_stop_sig = sig;
+                                        cg.ptrace_stop_event_code = ev_code;
+                                    }
+                                }
                             }
                         }
                         return Err(e);
@@ -3815,7 +4511,7 @@ where
                     }
                     return Ok(Some(outcome));
                 }
-                WaitEventKind::Exited(_) => {
+                WaitEventKind::Exited(_) | WaitEventKind::Signaled(_) => {
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             crate::process::release_wait_reap(child_pid);
@@ -3855,20 +4551,45 @@ where
             yield_and_halt();
             continue;
         }
+        let mut pre_block_abort = false;
+        let mut pre_block_ptrace = false;
         {
             let mut proc = caller.lock();
             if crate::signal::should_abort_pending_block(&proc) {
-                return Err(SyscallError::EINTR);
-            }
-            if group.child_events() != events {
+                if proc.tracer_pid.is_some() && !crate::process::wait_abort_locked(&proc) {
+                    pre_block_ptrace = true;
+                } else {
+                    pre_block_abort = true;
+                }
+            } else if group.child_events() != events {
                 continue;
-            }
-            // The hosted interleaving pauses here with the caller PCB locked.
-            #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
-            selective_wait_tests::group_wait_phase(selective_wait_tests::GroupWaitPhase::Checked);
+            } else {
+                // The hosted interleaving pauses here with the caller PCB locked.
+                #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+                selective_wait_tests::group_wait_phase(
+                    selective_wait_tests::GroupWaitPhase::Checked,
+                );
 
-            proc.enter_blocked_at(crate::get_ticks());
-            proc.waiting_child = Some(wake_pid);
+                proc.enter_blocked_at(crate::get_ticks());
+                proc.waiting_child = Some(wake_pid);
+            }
+        }
+        if pre_block_abort {
+            return Err(SyscallError::EINTR);
+        }
+        if pre_block_ptrace {
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    return Err(SyscallError::EINTR);
+                }
+                super::ptrace::WaitPtraceAction::None => {
+                    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                        return Err(SyscallError::EINTR);
+                    }
+                    continue;
+                }
+            }
         }
         #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
         selective_wait_tests::group_wait_phase(selective_wait_tests::GroupWaitPhase::Blocked);
@@ -5182,6 +5903,10 @@ pub(super) const WNOWAIT: i32 = 0x0100_0000;
 
 /// `si_code` for a child that exited normally.
 pub(super) const CLD_EXITED: i32 = 1;
+/// `si_code` for a child killed by a signal (`CLD_KILLED`).
+pub(super) const CLD_KILLED: i32 = 2;
+/// `si_code` for a traced child that hit a ptrace trap/event (`CLD_TRAPPED`).
+pub(super) const CLD_TRAPPED: i32 = 4;
 /// `si_code` for a child that stopped (N2.5 `WUNTRACED`/`WSTOPPED`).
 pub(super) const CLD_STOPPED: i32 = 5;
 /// `si_code` for a stopped child that resumed via `SIGCONT` (N2.5 `WCONTINUED`).
@@ -5497,7 +6222,7 @@ pub(super) fn waitid_validate_args(
     id: i32,
     options: i32,
 ) -> Result<(WaitTarget, WaitOptions), SyscallError> {
-    const KNOWN: i32 = WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT;
+    const KNOWN: i32 = WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | __WALL;
     if options & !KNOWN != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -5586,6 +6311,10 @@ pub(super) fn sys_waitid(
         target = WaitTarget::Pgid(global_pgid);
     }
 
+    let caller_user_ns = current_pid()
+        .and_then(get_process)
+        .map(|p| Arc::clone(&p.lock().user_ns));
+
     let write_siginfo = |pid: ProcessId, uid: u32, code: i32, status: i32| {
         copy_to_user(infop, &waitid_encode_siginfo(pid, uid, code, status))
     };
@@ -5596,13 +6325,32 @@ pub(super) fn sys_waitid(
             // Linux accepts a NULL infop and reports only via the return value.
             return Ok(());
         }
-        // try_read (not read): a blocking credential read here would be taken
-        // while the wait path already holds process state, so a contended
-        // writer could deadlock. uid 0 on contention is the fail-soft answer.
-        let uid = get_process(outcome.global_pid)
-            .map(|p| p.lock().shared_credentials())
-            .and_then(|creds| creds.try_read().map(|c| c.uid))
-            .unwrap_or(0);
+        // Translate the child's host-mapped KUID into the waiting caller's user
+        // namespace (overflow UID 65534 if unmapped). Fall back to reading live
+        // credentials via try_read when no cached KUID was provided.
+        let uid = if let Some(host_uid_opt) = outcome.host_uid {
+            match (host_uid_opt, &caller_user_ns) {
+                (Some(kuid), Some(uns)) => uns.map_uid_to_ns(kuid).unwrap_or(65534),
+                (Some(kuid), None) => kuid,
+                (None, _) => 65534,
+            }
+        } else {
+            get_process(outcome.global_pid)
+                .map(|p| {
+                    let (child_user_ns, creds_arc) = {
+                        let g = p.lock();
+                        (Arc::clone(&g.user_ns), g.shared_credentials())
+                    };
+                    let raw = creds_arc.begin_authorization().read().uid;
+                    child_user_ns.map_uid_from_ns(raw)
+                })
+                .and_then(|kuid_opt| match (kuid_opt, &caller_user_ns) {
+                    (Some(kuid), Some(uns)) => Some(uns.map_uid_to_ns(kuid).unwrap_or(65534)),
+                    (Some(kuid), None) => Some(kuid),
+                    (None, _) => Some(65534),
+                })
+                .unwrap_or(65534)
+        };
         let (si_code, si_status) = outcome.event.encode_waitid_code_status();
         write_siginfo(outcome.view_pid, uid, si_code, si_status)
     };
@@ -5690,6 +6438,31 @@ mod st_k3_waitid_oracle_tests {
         // Unknown bits are rejected, so future flags cannot be silently dropped.
         assert_eq!(
             waitid_validate_args(P_ALL, 0, WEXITED | 1 << 20),
+            Err(SyscallError::EINVAL)
+        );
+        // Linux accepts `__WALL` in both `wait4(2)` and `waitid(2)` (still
+        // requiring at least one of WEXITED | WSTOPPED | WCONTINUED for waitid).
+        let (_, waitid_wall) =
+            waitid_validate_args(P_PID, 1, WUNTRACED | __WALL).expect("waitid accepts __WALL");
+        assert!(waitid_wall.stopped && !waitid_wall.exited && !waitid_wall.continued);
+        let (_, waitid_wall_exit) =
+            waitid_validate_args(P_ALL, 0, WEXITED | __WALL).expect("waitid WEXITED | __WALL");
+        assert!(waitid_wall_exit.exited);
+        assert_eq!(
+            waitid_validate_args(P_ALL, 0, __WALL),
+            Err(SyscallError::EINVAL)
+        );
+        let wall_opts = wait4_validate_options(__WALL).expect("wait4 accepts __WALL");
+        assert!(
+            wall_opts.exited && !wall_opts.nohang && !wall_opts.stopped && !wall_opts.continued
+        );
+        let combo_opts = wait4_validate_options(__WALL | WNOHANG | WUNTRACED | WCONTINUED)
+            .expect("wait4 accepts __WALL combined with standard flags");
+        assert!(
+            combo_opts.exited && combo_opts.nohang && combo_opts.stopped && combo_opts.continued
+        );
+        assert_eq!(
+            wait4_validate_options(__WALL | (1 << 20)),
             Err(SyscallError::EINVAL)
         );
     }

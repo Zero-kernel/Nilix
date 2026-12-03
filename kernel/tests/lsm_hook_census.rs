@@ -581,9 +581,8 @@ mod lsm_hook_census_tests {
         (
             "kernel_core/syscall/mod.rs",
             "let lsm_ctx = lsm::",
-            "increment_counter(TraceCounter::SyscallExit, 1); \
-             return SyscallError::EPERM.as_i64(); } };",
-            "syscall entry: the None arm returns EPERM (R184-U01-1)",
+            "let ret = SyscallError::EPERM.as_i64(); return finish_syscall_tail_raw(",
+            "syscall entry: the None arm fails closed with EPERM (R184-U01-1) via the common syscall-return tail",
         ),
         (
             "kernel_core/syscall/proc.rs",

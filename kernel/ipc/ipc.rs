@@ -1064,7 +1064,7 @@ pub fn receive_message_blocking(endpoint_id: EndpointId) -> Result<ReceivedMessa
             //   4. otherwise the genuine no-current-process bail.
             let cur = process::current_pid();
             if let Some(pid) = cur {
-                if process::wait_should_abort(pid) {
+                if kernel_core::syscall::should_interrupt_blocking_wait(pid) {
                     return Err(IpcError::Interrupted);
                 }
             }

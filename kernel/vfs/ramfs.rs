@@ -474,8 +474,7 @@ impl Drop for FifoEnd {
 #[inline]
 fn fifo_should_interrupt() -> bool {
     if let Some(pid) = kernel_core::current_pid() {
-        kernel_core::process::wait_should_abort(pid)
-            || kernel_core::signal::has_deliverable_signal(pid)
+        kernel_core::syscall::should_interrupt_blocking_wait(pid)
     } else {
         false
     }
@@ -2548,9 +2547,12 @@ impl Inode for RamFsInode {
     }
 }
 
-/// RAM filesystem
+/// RAM filesystem (backs both `ramfs` and `tmpfs` mounts with their distinct
+/// filesystem name and Linux `statfs` magic).
 pub struct RamFs {
     fs_id: u64,
+    fs_name: &'static str,
+    magic: i64,
     root: Arc<RamFsInode>,
     next_ino: AtomicU64,
     retirement: Arc<Retirement<RamFsInode>>,
@@ -2560,20 +2562,51 @@ pub struct RamFs {
 }
 
 impl RamFs {
+    const RAMFS_MAGIC: i64 = 0x8584_58f6_i64;
+    const TMPFS_MAGIC: i64 = 0x0102_1994_i64;
+
     /// Create a new RAM filesystem with fully fallible, aggregate-admitted Arc
     /// publication. Boot callers may explicitly fail closed with `expect`.
     pub fn try_new() -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_root_attrs(0o755, 0, 0)
+    }
+
+    /// Create a fresh `ramfs` instance with explicit root directory permission
+    /// mode and ownership (applied before the mount is published).
+    pub fn try_new_with_root_attrs(mode: u32, uid: u32, gid: u32) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_kind("ramfs", Self::RAMFS_MAGIC, mode, uid, gid)
+    }
+
+    /// Create a fresh `tmpfs` instance with explicit root directory permission
+    /// mode and ownership, preserving `"tmpfs"` in `/proc/mounts` and
+    /// `TMPFS_MAGIC` (`0x01021994`) in `statfs(2)`.
+    pub fn try_new_tmpfs_with_root_attrs(
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_kind("tmpfs", Self::TMPFS_MAGIC, mode, uid, gid)
+    }
+
+    fn try_new_with_kind(
+        fs_name: &'static str,
+        magic: i64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Arc<Self>, FsError> {
         let fs_arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, fs_arc_bytes))?;
         // R112-2: overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
         let retirement = Retirement::try_new(HeapClass::RamFs)?;
-        // Root directory is owned by root (uid=0, gid=0)
-        let root = RamFsInode::new_dir(fs_id, 1, 0o755, 0, 0, &retirement)?;
+        let root = RamFsInode::new_dir(fs_id, 1, (mode & 0o7777) as u16, uid, gid, &retirement)?;
         let charge = heap_no_space(reservation.commit())?;
 
         Arc::try_new(Self {
             fs_id,
+            fs_name,
+            magic,
             root,
             next_ino: AtomicU64::new(2),
             retirement,
@@ -2654,7 +2687,7 @@ impl FileSystem for RamFs {
     }
 
     fn fs_type(&self) -> &'static str {
-        "ramfs"
+        self.fs_name
     }
 
     fn statfs(&self) -> Result<FsStat, FsError> {
@@ -2662,7 +2695,7 @@ impl FileSystem for RamFs {
         let used_blocks = (ramfs_bytes_used().div_ceil(4096)) as u64;
         let free_blocks = total_blocks.saturating_sub(used_blocks);
         Ok(FsStat {
-            f_type: 0x8584_58f6_i64, // RAMFS_MAGIC
+            f_type: self.magic,
             f_bsize: 4096,
             f_blocks: total_blocks,
             f_bfree: free_blocks,

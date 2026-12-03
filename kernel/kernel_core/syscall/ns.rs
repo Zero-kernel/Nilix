@@ -69,12 +69,15 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
 
     // Snapshot every source under one PCB lock.  These Arcs pin the exact
     // parents used by the prepare phase until the atomic publication below.
-    let (tgid, current_pid_children_ns, current_mount_ns) = {
+    let (tgid, current_pid_children_ns, current_mount_ns, fs_context, fs_umask) = {
         let proc = proc_arc.lock();
+        let (fs_state, umask) = proc.fs.snapshot();
         (
             proc.tgid,
             proc.pid_ns_for_children.clone(),
             proc.mount_ns.clone(),
+            fs_state,
+            umask,
         )
     };
     let publication_sources = crate::pid_namespace::PidPublicationSources::from_leaf(Arc::clone(
@@ -120,36 +123,57 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         None
     };
 
-    let (prepared_mount_ns, mut prepared_mount_table_guard) = if flags & CLONE_NEWNS != 0 {
-        let new_ns =
-            crate::mount_namespace::clone_namespace(current_mount_ns.clone()).map_err(|e| {
-                klog!(
-                    Error,
-                    "[sys_unshare] Failed to prepare mount namespace: {:?}",
-                    e
-                );
-                match e {
-                    crate::mount_namespace::MountNsError::MaxDepthExceeded
-                    | crate::mount_namespace::MountNsError::MaxCountExceeded
-                    | crate::mount_namespace::MountNsError::NamespaceShuttingDown => {
-                        SyscallError::EAGAIN
+    let (prepared_mount_ns, mut prepared_mount_table_guard, mut prepared_fs, binding_permit) =
+        if flags & CLONE_NEWNS != 0 {
+            let new_ns = crate::mount_namespace::clone_namespace(current_mount_ns.clone())
+                .map_err(|e| {
+                    klog!(
+                        Error,
+                        "[sys_unshare] Failed to prepare mount namespace: {:?}",
+                        e
+                    );
+                    match e {
+                        crate::mount_namespace::MountNsError::MaxDepthExceeded
+                        | crate::mount_namespace::MountNsError::MaxCountExceeded
+                        | crate::mount_namespace::MountNsError::NamespaceShuttingDown => {
+                            SyscallError::EAGAIN
+                        }
+                        _ => SyscallError::ENOMEM,
                     }
-                    _ => SyscallError::ENOMEM,
-                }
-            })?;
+                })?;
 
-        // R74-2: materialization is part of PREPARE.  If either snapshot fails,
-        // both local namespace Arcs are dropped and the process remains unchanged.
-        materialize_namespace(&current_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
-        materialize_namespace(&new_ns).map_err(|_| SyscallError::ENOMEM)?;
-        let guard = PreparedMountTableGuard {
-            ns: Arc::clone(&new_ns),
-            armed: true,
+            // R74-2: materialization is part of PREPARE.  If either snapshot fails,
+            // both local namespace Arcs are dropped and the process remains unchanged.
+            materialize_namespace(&current_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
+            materialize_namespace(&new_ns).map_err(|_| SyscallError::ENOMEM)?;
+            let guard = PreparedMountTableGuard {
+                ns: Arc::clone(&new_ns),
+                armed: true,
+            };
+            // Rebind process root/cwd handles onto the cloned namespace's isolated
+            // mount view (matching `sys_setns`) so the child stops holding parent
+            // `Mount` references and remounts of `/` stay isolated from the parent.
+            // Allocating a fresh `FsContextHandle` also implicitly unshares `fs`
+            // on `CLONE_NEWNS` (matching Linux) so any `CLONE_FS` peer is unaffected.
+            let bindings = (crate::fs_context::callbacks()?.namespace_bindings)(
+                &current_mount_ns,
+                &new_ns,
+                &fs_context,
+            )?;
+            let new_fs_handle = Arc::try_new(crate::fs_context::FsContextHandle::new(
+                bindings.state,
+                fs_umask,
+            ))
+            .map_err(|_| SyscallError::ENOMEM)?;
+            (
+                Some(new_ns),
+                Some(guard),
+                Some(new_fs_handle),
+                Some(bindings.permit),
+            )
+        } else {
+            (None, None, None, None)
         };
-        (Some(new_ns), Some(guard))
-    } else {
-        (None, None)
-    };
 
     // RF180-16 COMMIT: PID lifecycle source -> PCB is the canonical lock order.
     // Process publication takes the same source lock(s) before PROCESS_TABLE and
@@ -157,7 +181,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     // creator publishing under this process. Revalidate both prepared sources
     // only after acquiring the PCB so a concurrent unshare cannot commit stale
     // snapshots. No allocation/materialization remains after the first assignment.
-    let publish = || -> Result<(), SyscallError> {
+    let publish = || -> Result<Option<Arc<crate::fs_context::FsContextHandle>>, SyscallError> {
         // RF180-15 FIX: namespace sources -> PROCESS_TABLE -> PCB. The held
         // table makes same-tgid recount and namespace publication indivisible
         // with CLONE_THREAD identity publication.
@@ -186,29 +210,39 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         let mut proc = proc_arc.lock();
         let pid_source_changed = prepared_pid_ns.is_some()
             && !Arc::ptr_eq(&proc.pid_ns_for_children, &current_pid_children_ns);
-        let mount_source_changed =
-            prepared_mount_ns.is_some() && !Arc::ptr_eq(&proc.mount_ns, &current_mount_ns);
+        let mount_source_changed = prepared_mount_ns.is_some()
+            && (!Arc::ptr_eq(&proc.mount_ns, &current_mount_ns) || !proc.fs.matches(&fs_context));
         if proc.tgid != tgid || pid_source_changed || mount_source_changed {
             return Err(SyscallError::EAGAIN);
         }
         if let Some(ref new_ns) = prepared_pid_ns {
             proc.pid_ns_for_children = new_ns.clone();
         }
+        let mut displaced_fs = None;
         if let Some(ref new_ns) = prepared_mount_ns {
             proc.mount_ns = new_ns.clone();
+            if let Some(new_fs) = prepared_fs.take() {
+                let current_umask = proc.fs.umask();
+                if current_umask != fs_umask {
+                    new_fs.set_umask(current_umask);
+                }
+                displaced_fs = Some(core::mem::replace(&mut proc.fs, new_fs));
+            }
             crate::process::bump_fs_ctx_mutation_seq();
             proc.mount_ns_for_children = new_ns.clone();
         }
-        Ok(())
+        Ok(displaced_fs)
     };
 
-    publication_sources
+    let displaced_fs = publication_sources
         .with_live_publication(publish)
         .map_err(|_| SyscallError::EAGAIN)??;
 
     if let Some(guard) = prepared_mount_table_guard.as_mut() {
         guard.commit();
     }
+    drop(binding_permit);
+    drop(displaced_fs);
 
     // Logging/audit are best-effort observations after an infallible commit;
     // they never change the syscall result or roll back one namespace leg.
@@ -666,5 +700,155 @@ pub(super) fn sys_move_net_device(device_idx: u32, target_netns_fd: i32) -> Sysc
         crate::time::current_timestamp_ms(),
     );
 
+    Ok(0)
+}
+
+/// Copy an optional NUL-terminated user string into a caller-supplied stack buffer.
+/// Returns `Ok(None)` when `ptr` is null; validates readability and returns `EFAULT`
+/// or `ENAMETOOLONG` on invalid/unterminated user strings.
+fn copy_optional_user_cstr<'a>(
+    ptr: *const u8,
+    buf: &'a mut [u8],
+) -> Result<Option<&'a str>, SyscallError> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    validate_user_ptr(ptr, 1)?;
+    let addr = ptr as usize;
+    let max_len = buf.len();
+    let mut len = 0usize;
+    while len < max_len {
+        let mut byte = [0u8; 1];
+        let cur = addr.checked_add(len).ok_or(SyscallError::EFAULT)?;
+        crate::usercopy::copy_from_user_safe(&mut byte, cur as *const u8)
+            .map_err(|_| SyscallError::EFAULT)?;
+        if byte[0] == 0 {
+            let s = core::str::from_utf8(&buf[..len]).map_err(|_| SyscallError::EINVAL)?;
+            return Ok(Some(s));
+        }
+        buf[len] = byte[0];
+        len += 1;
+    }
+    Err(SyscallError::ENAMETOOLONG)
+}
+
+/// Check whether the current task holds mount/umount admin authority in the
+/// initial user namespace: object capability `CapRights::ADMIN`, host root
+/// (`euid == 0` mapped into the initial user namespace), or effective Linux
+/// `CAP_SYS_ADMIN` in the initial user namespace. Uses `begin_authorization()`
+/// outside the PCB lock so concurrent sibling credential updates that preserve
+/// `CAP_SYS_ADMIN` cannot cause spurious `EPERM`.
+fn current_has_mount_admin() -> bool {
+    if current_has_cap_rights(cap::CapRights::ADMIN) {
+        return true;
+    }
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let (user_ns, creds_arc) = {
+        let proc = proc_arc.lock();
+        (Arc::clone(&proc.user_ns), proc.shared_credentials())
+    };
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    if user_ns.map_uid_from_ns(creds.euid) == Some(0) {
+        return true;
+    }
+    user_ns.is_root() && creds.has_cap(crate::process::CAP_SYS_ADMIN)
+}
+
+/// Linux `mount(2)` (syscall 165): mount a filesystem, bind-mount, remount, move,
+/// or adjust mount propagation flags within the caller's mount namespace.
+pub(super) fn sys_mount(
+    source_ptr: *const u8,
+    target_ptr: *const u8,
+    fstype_ptr: *const u8,
+    mountflags: u64,
+    data_ptr: *const u8,
+) -> SyscallResult {
+    if target_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let has_obj_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    if !has_obj_cap_admin && !current_has_mount_admin() {
+        return Err(SyscallError::EPERM);
+    }
+
+    let mut fstype_buf = [0u8; 64];
+    let mut data_buf = [0u8; 512];
+
+    const MS_MGC_MSK: u64 = 0xffff_0000;
+    const MS_MGC_VAL: u64 = 0xc0ed_0000;
+    const MS_REMOUNT: u64 = 32;
+    const MS_BIND: u64 = 4096;
+    const MS_MOVE: u64 = 8192;
+    const MS_PROPAGATION_MASK: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+    let effective_flags = if (mountflags & MS_MGC_MSK) == MS_MGC_VAL {
+        mountflags & !MS_MGC_MSK
+    } else {
+        mountflags
+    };
+    // Linux `mount(2)` ignores `data` for bind mounts (including `MS_REMOUNT | MS_BIND`),
+    // moves (`MS_MOVE`), and propagation changes (`MS_PRIVATE`/`MS_UNBINDABLE`/etc.),
+    // and ignores `fstype` for all of those plus `MS_REMOUNT`. Skip decoding/length
+    // validation for ignored parameters so callers passing unused strings are not rejected.
+    let mode_ignores_data = (effective_flags & (MS_BIND | MS_MOVE | MS_PROPAGATION_MASK)) != 0;
+    let mode_ignores_fstype = mode_ignores_data || (effective_flags & MS_REMOUNT) != 0;
+
+    let fstype = if fstype_ptr.is_null() || mode_ignores_fstype {
+        None
+    } else {
+        copy_optional_user_cstr(fstype_ptr, &mut fstype_buf)?
+    };
+    let data = if data_ptr.is_null() || mode_ignores_data {
+        None
+    } else {
+        // Copy mount options faithfully; never silently discard options exceeding
+        // the buffer limit (return EINVAL so unsupported/oversized options fail closed).
+        match copy_optional_user_cstr(data_ptr, &mut data_buf) {
+            Ok(opt) => opt,
+            Err(SyscallError::ENAMETOOLONG) => return Err(SyscallError::EINVAL),
+            Err(e) => return Err(e),
+        }
+    };
+
+    let cb = get_vfs_extended_callbacks()?;
+    if source_ptr.is_null() {
+        with_user_path_str(target_ptr, |target| {
+            (cb.mount)(None, target, fstype, mountflags, data, has_obj_cap_admin)
+        })?;
+    } else {
+        with_user_path_str(source_ptr, |source| {
+            with_user_path_str(target_ptr, |target| {
+                (cb.mount)(
+                    Some(source),
+                    target,
+                    fstype,
+                    mountflags,
+                    data,
+                    has_obj_cap_admin,
+                )
+            })
+        })?;
+    }
+    Ok(0)
+}
+
+/// Linux `umount2(2)` (syscall 166): unmount a filesystem from the caller's mount namespace.
+pub(super) fn sys_umount2(target_ptr: *const u8, flags: u32) -> SyscallResult {
+    if target_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let has_obj_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    if !has_obj_cap_admin && !current_has_mount_admin() {
+        return Err(SyscallError::EPERM);
+    }
+    let cb = get_vfs_extended_callbacks()?;
+    with_user_path_str(target_ptr, |target| {
+        (cb.umount2)(target, flags, has_obj_cap_admin)
+    })?;
     Ok(0)
 }

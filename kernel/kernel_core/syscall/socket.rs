@@ -436,6 +436,15 @@ impl KernelSocketWaitHooks {
         }
 
         if let Some(outcome) = immediate {
+            if outcome == net::WaitOutcome::Interrupted {
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::ContinueWait => {
+                        return net::WaitOutcome::Woken;
+                    }
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit
+                    | super::ptrace::WaitPtraceAction::None => {}
+                }
+            }
             return outcome;
         }
 
@@ -443,9 +452,10 @@ impl KernelSocketWaitHooks {
         crate::force_reschedule();
 
         // Phase 3: HLT loop waiting for interrupt (if no other process to run)
-        // R171-F3: track whether a pending kill (not a normal wake/timeout/close)
-        // ended the wait, so we can report Interrupted (EINTR) below.
-        let mut aborted = false;
+        // R171-F3: track whether a pending kill or signal (not a normal wake/timeout/close)
+        // ended the wait, so we can report Interrupted (EINTR) or consult ptrace below.
+        let mut aborted_by_kill = false;
+        let mut aborted_by_signal = false;
         loop {
             let snapshot = crate::wait_kick::snapshot();
             let should_continue = x86_64::instructions::interrupts::without_interrupts(|| {
@@ -461,7 +471,7 @@ impl KernelSocketWaitHooks {
                     if let Some(proc_arc) = get_process(pid) {
                         proc_arc.lock().enter_ready_at(crate::get_ticks());
                     }
-                    aborted = true;
+                    aborted_by_kill = true;
                     return false;
                 }
                 // M0-5 sub-slice 1b: same EINTR cleanup for a deliverable handler signal,
@@ -474,7 +484,7 @@ impl KernelSocketWaitHooks {
                     if let Some(proc_arc) = get_process(pid) {
                         proc_arc.lock().enter_ready_at(crate::get_ticks());
                     }
-                    aborted = true;
+                    aborted_by_signal = true;
                     return false;
                 }
                 if let Some(proc_arc) = get_process(pid) {
@@ -547,9 +557,17 @@ impl KernelSocketWaitHooks {
         // R171-F3 FIX: a pending-kill abort takes precedence over a coincident
         // close/timeout/wake — consume any stale timeout marker for THIS wait and
         // report Interrupted so the caller returns EINTR instead of re-parking.
-        if aborted {
+        if aborted_by_kill {
             crate::process::consume_socket_timeout(pid, my_gen);
             return net::WaitOutcome::Interrupted;
+        }
+        if aborted_by_signal {
+            crate::process::consume_socket_timeout(pid, my_gen);
+            return match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::ContinueWait => net::WaitOutcome::Woken,
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit
+                | super::ptrace::WaitPtraceAction::None => net::WaitOutcome::Interrupted,
+            };
         }
 
         // Determine outcome using timeout marker (fixes race between timer and wake)
@@ -562,6 +580,23 @@ impl KernelSocketWaitHooks {
         // Check if we were marked as timed out (by timer callback or inline check)
         if crate::process::consume_socket_timeout(pid, my_gen) {
             return net::WaitOutcome::TimedOut;
+        }
+
+        if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+            // Dequeue our exact `(queue_addr, pid, my_gen)` waiter BEFORE
+            // parking for ptrace or returning so an abandoned wait never leaves
+            // a stale slot on the socket wait queue.
+            SOCKET_WAITERS
+                .lock()
+                .remove_waiter(queue_addr, pid, Some(my_gen));
+            crate::process::consume_socket_timeout(pid, my_gen);
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                    return net::WaitOutcome::Interrupted;
+                }
+                super::ptrace::WaitPtraceAction::ContinueWait
+                | super::ptrace::WaitPtraceAction::None => {}
+            }
         }
 
         net::WaitOutcome::Woken
@@ -2178,7 +2213,7 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         // TCP_CONNECT_TIMEOUT (5s): SIGKILL/EINTR were delayed the whole window. Abort the
         // connect attempt and return EINTR so the task unwinds to its safe point.
         if let Some(pid) = current_pid() {
-            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+            if super::should_interrupt_blocking_wait(pid) {
                 net::socket_table().abort_tcp_connect(&socket);
                 return Err(SyscallError::EINTR);
             }
@@ -3706,6 +3741,8 @@ pub(super) fn sys_recvmmsg(
         return Err(SyscallError::EINVAL);
     }
 
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let saved_restart_deadline = super::ptrace::take_ptrace_restart_deadline(pid, 299);
     let wait_for_one = (flags & MSG_WAITFORONE) != 0;
     let mut per_msg_flags = flags & !MSG_WAITFORONE;
 
@@ -3725,7 +3762,10 @@ pub(super) fn sys_recvmmsg(
         let timeout_ns = (tv_sec as u64)
             .saturating_mul(1_000_000_000)
             .saturating_add(tv_nsec as u64);
-        Some(crate::time::monotonic_ns().saturating_add(timeout_ns))
+        Some(
+            saved_restart_deadline
+                .unwrap_or_else(|| crate::time::monotonic_ns().saturating_add(timeout_ns)),
+        )
     } else {
         None
     };
@@ -3742,7 +3782,6 @@ pub(super) fn sys_recvmmsg(
         return Err(SyscallError::EFAULT);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let base_addr = msgvec as usize;
     let stride = core::mem::size_of::<MMsgHdr>();
     let mut datagrams: usize = 0;
@@ -3776,8 +3815,7 @@ pub(super) fn sys_recvmmsg(
                     match sys_recvmsg(fd, hdr_ptr, (per_msg_flags | MSG_DONTWAIT) as i32) {
                         Ok(n) => break RecvMmsgStep::Got(n),
                         Err(SyscallError::EAGAIN) => {
-                            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
-                            {
+                            if super::should_interrupt_blocking_wait(pid) {
                                 break RecvMmsgStep::Err(SyscallError::EINTR);
                             }
                             let now = crate::time::monotonic_ns();
@@ -3809,9 +3847,7 @@ pub(super) fn sys_recvmmsg(
                                     }
                                     immediate_retries = immediate_retries.saturating_add(1);
                                     if immediate_retries > 2 {
-                                        if wait_should_abort(pid)
-                                            || crate::signal::has_deliverable_signal(pid)
-                                        {
+                                        if super::should_interrupt_blocking_wait(pid) {
                                             break RecvMmsgStep::Err(SyscallError::EINTR);
                                         }
                                         yield_with_deferred_work();
@@ -3858,6 +3894,11 @@ pub(super) fn sys_recvmmsg(
             RecvMmsgStep::Err(err) => {
                 if datagrams > 0 {
                     break;
+                }
+                if err == SyscallError::EINTR {
+                    if let Some(deadline) = deadline_ns {
+                        super::ptrace::save_ptrace_restart_deadline(pid, 299, deadline);
+                    }
                 }
                 return Err(err);
             }

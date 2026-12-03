@@ -147,8 +147,9 @@ pub(super) fn stdin_finish_wait() -> bool {
     // 尝试切换到其他进程
     crate::force_reschedule();
 
-    // R171-F3: true if a pending kill ended the wait (the caller returns EINTR).
-    let mut aborted = false;
+    // R171-F3: track whether a pending kill or signal ended the wait.
+    let mut aborted_by_kill = false;
+    let mut aborted_by_signal = false;
 
     // 如果 force_reschedule 返回，说明没有其他进程可运行
     // 当前进程已被标记为 Blocked，需要等待中断（键盘/串口）唤醒
@@ -175,7 +176,7 @@ pub(super) fn stdin_finish_wait() -> bool {
                             proc.enter_ready_at(crate::get_ticks());
                         }
                     }
-                    aborted = true;
+                    aborted_by_kill = true;
                     return false;
                 }
                 // M0-5 sub-slice 1b: same EINTR cleanup for a deliverable handler signal
@@ -189,7 +190,7 @@ pub(super) fn stdin_finish_wait() -> bool {
                             proc.enter_ready_at(crate::get_ticks());
                         }
                     }
-                    aborted = true;
+                    aborted_by_signal = true;
                     return false;
                 }
             }
@@ -214,7 +215,30 @@ pub(super) fn stdin_finish_wait() -> bool {
         x86_64::instructions::interrupts::enable_and_hlt();
     }
 
-    aborted
+    if aborted_by_kill {
+        return true;
+    }
+    if aborted_by_signal {
+        if let Some(pid) = current_pid() {
+            return !matches!(
+                super::ptrace::maybe_handle_ptrace_stop_in_wait(pid),
+                super::ptrace::WaitPtraceAction::ContinueWait
+            );
+        }
+        return true;
+    }
+    if let Some(pid) = current_pid() {
+        if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+            STDIN_WAITERS.lock().retain(|&p| p != pid);
+            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                super::ptrace::WaitPtraceAction::AbortToSyscallExit => return true,
+                super::ptrace::WaitPtraceAction::ContinueWait
+                | super::ptrace::WaitPtraceAction::None => {}
+            }
+        }
+    }
+
+    false
 }
 
 /// 唤醒一个等待 stdin 的进程 (IRQ-safe fast path).
@@ -1203,7 +1227,7 @@ pub(crate) fn stage_pending_tls_bases(fs_base: u64, gs_base: u64) -> bool {
 /// M0 item 5 (1b-2): read this CPU's live `(frame_ptr, owner_pid)` binding (or `(0, 0)`
 /// if the callback is unregistered). Used to snapshot the binding at syscall entry.
 #[inline]
-pub(super) fn current_syscall_frame_binding() -> (u64, u64) {
+pub fn current_syscall_frame_binding() -> (u64, u64) {
     GET_FRAME_BINDING_CALLBACK.get().map_or((0, 0), |&cb| cb())
 }
 
@@ -1221,11 +1245,7 @@ pub(super) fn publish_syscall_frame_binding(frame_ptr: u64, owner_pid: u64) {
 /// the expected task. Shared by the entry-snapshot gate and the return-tail republish so
 /// the two can never diverge.
 #[inline]
-pub(super) fn is_valid_frame_binding(
-    frame_ptr: u64,
-    owner_pid: u64,
-    expected_pid: ProcessId,
-) -> bool {
+pub fn is_valid_frame_binding(frame_ptr: u64, owner_pid: u64, expected_pid: ProcessId) -> bool {
     frame_ptr != 0 && owner_pid == expected_pid as u64
 }
 
@@ -1768,6 +1788,11 @@ pub struct VfsExtendedCallbacks {
         bool,
         &crate::process::CredentialAuthorization,
     ) -> Result<PreparedVfsOpen, SyscallError>,
+    /// Wave 4: Linux `mount(2)` callback.
+    pub mount:
+        fn(Option<&str>, &str, Option<&str>, u64, Option<&str>, bool) -> Result<(), SyscallError>,
+    /// Wave 4: Linux `umount2(2)` callback.
+    pub umount2: fn(&str, u32, bool) -> Result<(), SyscallError>,
 }
 
 pub(super) static VFS_EXTENDED_CALLBACKS: spin::Once<VfsExtendedCallbacks> = spin::Once::new();
