@@ -21,9 +21,9 @@ mod lsm_hook_census_tests {
     use std::path::{Path, PathBuf};
 
     /// Upper bound on dormant hook families. Lower it whenever a family is
-    /// wired; never raise it to admit a new unwired hook. 11 since N2.4
-    /// wired `hook_task_setuid`, `hook_task_setresuid`, and `hook_task_setgroups`.
-    const MAX_FEATURE_ABSENT: usize = 8;
+    /// wired; never raise it to admit a new unwired hook. Lowered from 8 to 5
+    /// when Wave 7 wired `hook_ipc_shm`, `hook_ipc_send`, and `hook_ipc_recv`.
+    const MAX_FEATURE_ABSENT: usize = 5;
 
     fn kernel_root() -> PathBuf {
         for candidate in [".", "kernel"] {

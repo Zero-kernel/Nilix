@@ -19703,6 +19703,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             crate::pid_namespace::detach_pid_chain(&leader_chain, tgid);
         }
         drop(leader_chain);
+        if last_live {
+            crate::ipc_sysv::exit_sem_undo(tgid);
+        }
 
         // 处理 clear_child_tid (CLONE_CHILD_CLEARTID)
         // 线程退出时将 clear_child_tid 地址处的值设为 0 并唤醒 futex
