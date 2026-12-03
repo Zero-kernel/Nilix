@@ -230,6 +230,23 @@ pub fn increment_counter(counter: TraceCounter, delta: u64) {
     PER_CPU_COUNTERS[cpu].add(counter, delta);
 }
 
+/// Increment a per-CPU trace counter using a caller-supplied CPU index,
+/// avoiding redundant `current_cpu_id()` lookups on hot syscall paths.
+#[inline(always)]
+pub fn increment_counter_on_cpu(cpu: usize, counter: TraceCounter, delta: u64) {
+    let idx = cpu.min(cpu_local::MAX_CPUS - 1);
+    PER_CPU_COUNTERS[idx].add(counter, delta);
+}
+
+/// Increment both `SyscallEntry` and `SyscallExit` for `cpu` in one slot
+/// lookup on fast-leaf syscall returns.
+#[inline(always)]
+pub fn increment_syscall_entry_and_exit_on_cpu(cpu: usize) {
+    let slot = &PER_CPU_COUNTERS[cpu.min(cpu_local::MAX_CPUS - 1)];
+    slot.add(TraceCounter::SyscallEntry, 1);
+    slot.add(TraceCounter::SyscallExit, 1);
+}
+
 /// Reset a specific counter across all CPUs, or reset all counters.
 ///
 /// Records current per-CPU raw counts as new baselines without mutating

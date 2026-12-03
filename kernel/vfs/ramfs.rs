@@ -943,6 +943,9 @@ pub struct RamFsInode {
     /// traversal DAC checks (`dac_meta()`).
     dac_perm: core::sync::atomic::AtomicU16,
     dac_uid_gid: AtomicU64,
+    /// Cached millisecond timestamp of the last `write_at` metadata update
+    /// (`u64::MAX` = invalidated) so same-ms in-place overwrites skip `meta.write()`.
+    cached_write_ms: AtomicU64,
     kind: NodeKind,
     /// RF178-16 FIX: A removed directory may remain alive through an open file
     /// description, but it is no longer a valid topology parent.
@@ -1135,6 +1138,7 @@ impl RamFsInode {
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
+            cached_write_ms: AtomicU64::new(u64::MAX),
             kind: NodeKind::Dir {
                 state: RwLock::new(DirectoryState {
                     entries: FallibleOrderedMap::new(),
@@ -1174,6 +1178,7 @@ impl RamFsInode {
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
+            cached_write_ms: AtomicU64::new(u64::MAX),
             kind: NodeKind::File {
                 state: RwLock::new(FileState {
                     data: Vec::new(),
@@ -1219,6 +1224,7 @@ impl RamFsInode {
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
+            cached_write_ms: AtomicU64::new(u64::MAX),
             kind: NodeKind::File {
                 state: RwLock::new(FileState {
                     data: Vec::new(),
@@ -1261,6 +1267,7 @@ impl RamFsInode {
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
+            cached_write_ms: AtomicU64::new(u64::MAX),
             kind: NodeKind::Fifo {
                 channel,
                 _heap_charge: charge,
@@ -1297,6 +1304,7 @@ impl RamFsInode {
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
+            cached_write_ms: AtomicU64::new(u64::MAX),
             kind: NodeKind::Socket {
                 _heap_charge: charge,
             },
@@ -1350,6 +1358,7 @@ impl RamFsInode {
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
+            cached_write_ms: AtomicU64::new(u64::MAX),
             kind: NodeKind::Symlink {
                 state: RwLock::new(SymlinkState {
                     target: target_owned,
@@ -1926,7 +1935,7 @@ impl Inode for RamFsInode {
     fn readdir_dirent64_batch(
         &self,
         start_offset: usize,
-        dst: &mut [u8],
+        dst: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<(usize, usize), FsError>> {
         const HEADER: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
         const DT_REG: u8 = 8;
@@ -1944,7 +1953,7 @@ impl Inode for RamFsInode {
         }
         let mut pos = 0usize;
         let mut offset = start_offset;
-        let write_rec = |dst: &mut [u8],
+        let write_rec = |dst: &mut [core::mem::MaybeUninit<u8>],
                          pos: &mut usize,
                          ino: u64,
                          next: usize,
@@ -1962,13 +1971,21 @@ impl Inode for RamFsInode {
             if *pos + reclen > dst.len() {
                 return Ok(false);
             }
-            let out = &mut dst[*pos..*pos + reclen];
-            out[0..8].copy_from_slice(&ino.to_ne_bytes());
-            out[8..16].copy_from_slice(&next_cookie.to_ne_bytes());
-            out[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
-            out[18] = d_type;
-            out[HEADER..HEADER + name.len()].copy_from_slice(name);
-            out[HEADER + name.len()..reclen].fill(0);
+            // SAFETY: `*pos + reclen <= dst.len()`; we initialize every single
+            // byte in `[0..reclen)` (header + name + NUL + alignment padding).
+            unsafe {
+                let p = dst.as_mut_ptr().add(*pos).cast::<u8>();
+                core::ptr::copy_nonoverlapping(ino.to_ne_bytes().as_ptr(), p, 8);
+                core::ptr::copy_nonoverlapping(next_cookie.to_ne_bytes().as_ptr(), p.add(8), 8);
+                core::ptr::copy_nonoverlapping(
+                    (reclen as u16).to_ne_bytes().as_ptr(),
+                    p.add(16),
+                    2,
+                );
+                p.add(18).write(d_type);
+                core::ptr::copy_nonoverlapping(name.as_ptr(), p.add(HEADER), name.len());
+                core::ptr::write_bytes(p.add(HEADER + name.len()), 0, reclen - HEADER - name.len());
+            }
             *pos += reclen;
             Ok(true)
         };
@@ -2112,6 +2129,92 @@ impl Inode for RamFsInode {
         Ok(count)
     }
 
+    fn read_at_uninit(
+        &self,
+        offset: u64,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Result<usize, FsError> {
+        match &self.kind {
+            NodeKind::File { state } => {
+                let state = state.read();
+                let data = &state.data;
+                let offset = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
+                if offset >= data.len() {
+                    return Ok(0);
+                }
+                let to_read = dst.len().min(data.len() - offset);
+                if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 {
+                    // SAFETY: `to_read <= dst.len()` and `offset + to_read <= data.len()`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            data.as_ptr().add(offset),
+                            dst.as_mut_ptr().cast::<u8>(),
+                            to_read,
+                        );
+                    }
+                    return Ok(to_read);
+                }
+                let mut done = 0usize;
+                while done < to_read {
+                    let cursor = offset + done;
+                    let page_index = (cursor / mm::PAGE_SIZE) as u64;
+                    let page_off = cursor % mm::PAGE_SIZE;
+                    let chunk = (to_read - done).min(mm::PAGE_SIZE - page_off);
+                    let mut copied_from_cache = false;
+                    if let Some(page) = mm::PAGE_CACHE.find_get_page(self.cache_id, page_index) {
+                        if page.is_uptodate() {
+                            #[cfg(not(any(test, feature = "host_harness")))]
+                            {
+                                let virt = (page.physical_address()
+                                    + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                                    as *const u8;
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        virt.add(page_off),
+                                        dst.as_mut_ptr().cast::<u8>().add(done),
+                                        chunk,
+                                    );
+                                }
+                                copied_from_cache = true;
+                            }
+                        }
+                        page.put();
+                    }
+                    if !copied_from_cache {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                data.as_ptr().add(cursor),
+                                dst.as_mut_ptr().cast::<u8>().add(done),
+                                chunk,
+                            );
+                        }
+                    }
+                    done += chunk;
+                }
+                Ok(to_read)
+            }
+            NodeKind::Symlink { state } => {
+                let state = state.read();
+                let target_bytes = state.target.as_bytes();
+                let offset = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
+                if offset >= target_bytes.len() {
+                    return Ok(0);
+                }
+                let to_read = dst.len().min(target_bytes.len() - offset);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        target_bytes.as_ptr().add(offset),
+                        dst.as_mut_ptr().cast::<u8>(),
+                        to_read,
+                    );
+                }
+                Ok(to_read)
+            }
+            NodeKind::Dir { .. } => Err(FsError::IsDir),
+            NodeKind::Fifo { .. } | NodeKind::Socket { .. } => Err(FsError::Seek),
+        }
+    }
+
     fn write_at(&self, offset: u64, data_in: &[u8]) -> Result<usize, FsError> {
         match &self.kind {
             NodeKind::File { state } => {
@@ -2148,12 +2251,18 @@ impl Inode for RamFsInode {
                 state.data[offset..offset + data_in.len()].copy_from_slice(data_in);
                 self.publish_write_to_page_cache(offset, data_in);
 
-                // Update metadata
-                let mut meta = self.meta.write();
-                meta.size = state.data.len() as u64;
-                let now = TimeSpec::now();
-                meta.mtime = now;
-                meta.ctime = now;
+                // Update metadata (skip `meta.write()` on same-ms in-place overwrites).
+                let now_ms = kernel_core::current_timestamp_ms();
+                if required_len > current_len
+                    || self.cached_write_ms.load(Ordering::Acquire) != now_ms
+                {
+                    let mut meta = self.meta.write();
+                    meta.size = state.data.len() as u64;
+                    let now = TimeSpec::from_ms(now_ms);
+                    meta.mtime = now;
+                    meta.ctime = now;
+                    self.cached_write_ms.store(now_ms, Ordering::Release);
+                }
 
                 Ok(data_in.len())
             }
@@ -2202,6 +2311,7 @@ impl Inode for RamFsInode {
                 let now = TimeSpec::now();
                 meta.mtime = now;
                 meta.ctime = now;
+                self.cached_write_ms.store(u64::MAX, Ordering::Release);
 
                 Ok((data_in.len(), required_len as u64))
             }
@@ -2247,6 +2357,7 @@ impl Inode for RamFsInode {
                 let now = TimeSpec::now();
                 meta.mtime = now;
                 meta.ctime = now;
+                self.cached_write_ms.store(u64::MAX, Ordering::Release);
 
                 Ok(())
             }
@@ -2320,6 +2431,7 @@ impl Inode for RamFsInode {
                     let now = TimeSpec::now();
                     meta.mtime = now;
                     meta.ctime = now;
+                    self.cached_write_ms.store(u64::MAX, Ordering::Release);
                 }
                 Ok(())
             }
@@ -2362,6 +2474,7 @@ impl Inode for RamFsInode {
         if let Some(mtime) = attr.mtime {
             meta.mtime = mtime;
         }
+        self.cached_write_ms.store(u64::MAX, Ordering::Release);
         meta.ctime = TimeSpec::now();
         Ok(())
     }

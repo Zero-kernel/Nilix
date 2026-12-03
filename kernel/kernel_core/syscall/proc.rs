@@ -5416,7 +5416,10 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
         }
     });
     match res {
-        Ok(()) => Ok(0),
+        Ok(()) => {
+            crate::process::bump_syscall_slow_event_seq();
+            Ok(0)
+        }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
     }
 }
@@ -5447,7 +5450,10 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
         }
     });
     match res {
-        Ok(()) => Ok(0),
+        Ok(()) => {
+            crate::process::bump_syscall_slow_event_seq();
+            Ok(0)
+        }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
     }
 }
@@ -5475,7 +5481,10 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
         }
     });
     match res {
-        Ok(()) => Ok(0),
+        Ok(()) => {
+            crate::process::bump_syscall_slow_event_seq();
+            Ok(0)
+        }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
     }
 }
@@ -5503,7 +5512,10 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
         }
     });
     match res {
-        Ok(()) => Ok(0),
+        Ok(()) => {
+            crate::process::bump_syscall_slow_event_seq();
+            Ok(0)
+        }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
     }
 }
@@ -5531,7 +5543,10 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
         }
     });
     match res {
-        Ok(()) => Ok(0),
+        Ok(()) => {
+            crate::process::bump_syscall_slow_event_seq();
+            Ok(0)
+        }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
     }
 }
@@ -5582,7 +5597,10 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
         }
     });
     match res {
-        Ok(()) => Ok(0),
+        Ok(()) => {
+            crate::process::bump_syscall_slow_event_seq();
+            Ok(0)
+        }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
     }
 }
@@ -5731,6 +5749,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
     lsm::hook_task_setgroups(&ctx, &gids[..size]).map_err(lsm_error_to_syscall)?;
     crate::process::set_current_supplementary_groups(&gids[..size])
         .map_err(creds_err_to_syscall)?;
+    crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 
@@ -5743,6 +5762,60 @@ pub(super) const fn cap_version_entries(version: u32) -> Option<usize> {
         LINUX_CAPABILITY_VERSION_2 | LINUX_CAPABILITY_VERSION_3 => Some(2),
         _ => None,
     }
+}
+
+/// Lock-free `capget(125)` fast path for clean cached self queries (`pid == 0`).
+/// Returns `None` ONLY before any user write when `pid_arg != 0` requires the
+/// namespace-aware slow path.
+#[inline]
+pub(super) fn sys_capget_fast(
+    hdrp: *mut u8,
+    datap: *mut u8,
+    cap_effective: u64,
+    cap_permitted: u64,
+    cap_inheritable: u64,
+) -> Option<SyscallResult> {
+    if hdrp.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let mut hdr_buf = [0u8; CAP_HEADER_SIZE];
+    if let Err(e) = copy_from_user(&mut hdr_buf, hdrp as *const u8) {
+        return Some(Err(e));
+    }
+    let version = u32::from_ne_bytes([hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]]);
+    let pid_arg = i32::from_ne_bytes([hdr_buf[4], hdr_buf[5], hdr_buf[6], hdr_buf[7]]);
+    let Some(entries) = cap_version_entries(version) else {
+        if let Err(e) = copy_to_user(hdrp, &LINUX_CAPABILITY_VERSION_3.to_ne_bytes()) {
+            return Some(Err(e));
+        }
+        return Some(if datap.is_null() {
+            Ok(0)
+        } else {
+            Err(SyscallError::EINVAL)
+        });
+    };
+    if pid_arg < 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if datap.is_null() {
+        return Some(Ok(0));
+    }
+    if pid_arg != 0 {
+        return None;
+    }
+    let mut out = [0u8; CAP_DATA_SIZE * 2];
+    let eff = cap_effective & crate::process::CAP_VALID_MASK;
+    let perm = cap_permitted & crate::process::CAP_VALID_MASK;
+    let inh = cap_inheritable & crate::process::CAP_VALID_MASK;
+    out[0..4].copy_from_slice(&(eff as u32).to_ne_bytes());
+    out[4..8].copy_from_slice(&(perm as u32).to_ne_bytes());
+    out[8..12].copy_from_slice(&(inh as u32).to_ne_bytes());
+    if entries == 2 {
+        out[12..16].copy_from_slice(&((eff >> 32) as u32).to_ne_bytes());
+        out[16..20].copy_from_slice(&((perm >> 32) as u32).to_ne_bytes());
+        out[20..24].copy_from_slice(&((inh >> 32) as u32).to_ne_bytes());
+    }
+    Some(copy_to_user(datap, &out[..entries * CAP_DATA_SIZE]).map(|()| 0))
 }
 
 /// `capget(125)`
@@ -5889,7 +5962,10 @@ pub(super) fn sys_capset(hdrp: *const u8, datap: *const u8) -> SyscallResult {
         },
     );
     match res {
-        Ok(()) => Ok(0),
+        Ok(()) => {
+            crate::process::bump_syscall_slow_event_seq();
+            Ok(0)
+        }
         Err(e) => Err(inner_err.unwrap_or_else(|| creds_err_to_syscall(e))),
     }
 }

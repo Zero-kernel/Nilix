@@ -588,6 +588,7 @@ pub(super) fn sys_prctl(
                 proc.name = new_name;
             })
             .ok_or(SyscallError::ESRCH)?;
+            crate::process::bump_syscall_slow_event_seq();
             Ok(0)
         }
         PR_GET_NAME => {

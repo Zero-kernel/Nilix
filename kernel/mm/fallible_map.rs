@@ -268,24 +268,41 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
     /// capacity it returns ownership of `(key, value)` and leaves the map
     /// unchanged.  It is the publication half paired with detached key/backing
     /// preparation in aggregate-admitted users such as RAMFS.
+    #[inline]
     pub fn insert_unique_reserved(&mut self, key: K, value: V) -> Result<(), (K, V)> {
+        if self.entries.len() == self.entries.capacity() {
+            return Err((key, value));
+        }
+        if self
+            .entries
+            .last()
+            .map_or(true, |(last_k, _)| key > *last_k)
+        {
+            self.entries.push((key, value));
+            return Ok(());
+        }
         let idx = match self.find(&key) {
             Ok(_) => return Err((key, value)),
             Err(idx) => idx,
         };
-        if self.entries.len() == self.entries.capacity() {
-            return Err((key, value));
-        }
         self.entries.insert(idx, (key, value));
         Ok(())
     }
 
-    /// Remove and return the value for `key`, if present. O(n) (Vec shift).
+    /// Remove and return the value for `key`, if present. O(1) at tail, O(n) otherwise.
+    #[inline]
     pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Ord + ?Sized,
     {
+        if self
+            .entries
+            .last()
+            .is_some_and(|(last_k, _)| last_k.borrow() == key)
+        {
+            return self.entries.pop().map(|(_, v)| v);
+        }
         match self.find(key) {
             Ok(idx) => Some(self.entries.remove(idx).1),
             Err(_) => None,

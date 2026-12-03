@@ -517,13 +517,13 @@ impl UserCopyScope {
     /// Fast zero-CLI usercopy scope for small copies (`<= 256` bytes) and scalar ops.
     #[inline(always)]
     fn enter_fast(buffer_start: usize, len: usize, nofault: bool) -> Option<Self> {
-        let cpu_id = current_cpu_id();
+        let cpu_id = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(current_cpu_id);
         if !ensure_user_address_space_active(cpu_id) {
             return None;
         }
         let slot = percpu_usercopy_slot(cpu_id);
         let smap_active = smap_enabled_cached();
-        let pid = current_pid_raw();
+        let pid = crate::process::current_pid_on_cpu(cpu_id).unwrap_or(0);
 
         if smap_active {
             let prev = slot.smap_depth.load(Ordering::Relaxed);
@@ -1496,8 +1496,7 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         let chunk_len = chunk_end - offset;
         let user_chunk_start = src_base.wrapping_add(offset);
 
-        let _scope =
-            UserCopyScope::enter_irq_disabled(user_chunk_start, chunk_len, false).ok_or(())?;
+        let _scope = UserCopyScope::enter_fast(user_chunk_start, chunk_len, false).ok_or(())?;
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
         // dst is a disjoint kernel slice; `.ex_table` recovers any user #PF.
@@ -1584,8 +1583,7 @@ pub fn copy_from_user_uninit(
         let chunk_len = chunk_end - offset;
         let user_chunk_start = src_base.wrapping_add(offset);
 
-        let _scope =
-            UserCopyScope::enter_irq_disabled(user_chunk_start, chunk_len, false).ok_or(())?;
+        let _scope = UserCopyScope::enter_fast(user_chunk_start, chunk_len, false).ok_or(())?;
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
         // dst is a disjoint kernel buffer; `.ex_table` recovers any user #PF.
@@ -1663,6 +1661,40 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
                 }
             }
             16 => {
+                let w0 = u64::from_ne_bytes([
+                    src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+                ]);
+                let w1 = u64::from_ne_bytes([
+                    src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
+                ]);
+                unsafe {
+                    if __zero_os_usercopy_put_u64(dst_base as *mut u64, w0) != 0
+                        || __zero_os_usercopy_put_u64((dst_base + 8) as *mut u64, w1) != 0
+                    {
+                        return Err(());
+                    }
+                }
+            }
+            24 => {
+                let w0 = u64::from_ne_bytes([
+                    src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+                ]);
+                let w1 = u64::from_ne_bytes([
+                    src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
+                ]);
+                let w2 = u64::from_ne_bytes([
+                    src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
+                ]);
+                unsafe {
+                    if __zero_os_usercopy_put_u64(dst_base as *mut u64, w0) != 0
+                        || __zero_os_usercopy_put_u64((dst_base + 8) as *mut u64, w1) != 0
+                        || __zero_os_usercopy_put_u64((dst_base + 16) as *mut u64, w2) != 0
+                    {
+                        return Err(());
+                    }
+                }
+            }
+            16 => {
                 let lo = u64::from_ne_bytes([
                     src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
                 ]);
@@ -1701,8 +1733,7 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
         let chunk_len = chunk_end - offset;
         let user_chunk_start = dst_base.wrapping_add(offset);
 
-        let _scope =
-            UserCopyScope::enter_irq_disabled(user_chunk_start, chunk_len, false).ok_or(())?;
+        let _scope = UserCopyScope::enter_fast(user_chunk_start, chunk_len, false).ok_or(())?;
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
         // src is a disjoint kernel slice; `.ex_table` recovers any user #PF.

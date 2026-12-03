@@ -1184,6 +1184,26 @@ pub(crate) fn discard_inert_pending(proc: &mut process::Process) {
     }
 }
 
+/// Variant of [`discard_inert_pending`] using an already-locked `sigactions` table
+/// so `maybe_deliver_signal_phase1` takes `proc.sigactions.lock()` only once.
+#[inline]
+pub(crate) fn discard_inert_pending_with_actions(
+    proc: &mut process::Process,
+    actions: &[SigAction; NSIG],
+) {
+    let mut candidates = proc.pending_bits() & !proc.blocked;
+    while let Some(signal) = select_lowest_deliverable(candidates) {
+        candidates &= !signal.bit();
+        if matches!(
+            resolve_disposition(actions, signal),
+            Disposition::Ignored
+                | Disposition::Default(SignalAction::Ignore | SignalAction::Continue)
+        ) {
+            proc.discard_pending(signal);
+        }
+    }
+}
+
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
@@ -1873,8 +1893,12 @@ pub(crate) fn send_signal_self_fast(
     explicit_info: Option<SigInfo>,
     fail_on_queue_full: bool,
     expected_group: Option<&Arc<process::ThreadGroup>>,
+    single_thread_verified: bool,
 ) -> Result<SignalAction, SignalError> {
-    if matches!(scope, SignalScope::Process) && process_arc.lock().thread_group.members() > 1 {
+    if matches!(scope, SignalScope::Process)
+        && !single_thread_verified
+        && process_arc.lock().thread_group.members() > 1
+    {
         // Drop `process_arc` before delegating so a fatal self-signal that
         // enters `terminate_group_self_and_halt` never leaks this Arc.
         drop(process_arc);
@@ -2108,15 +2132,37 @@ fn send_signal_inner_with_arc(
                 }
             }
         };
+        // Fast-track single-threaded unblocked self-handler delivery directly
+        // into `proc.pending_signals` + `proc.rt_sigqueue`: since the signal
+        // will be delivered immediately at THIS syscall's return safe point,
+        // skipping `thread_group.shared_rt_sigqueue` eliminates 2 spinlocks
+        // (`queue_shared_info` + `claim_shared_with_info`) with identical
+        // observable semantics.
+        let mut pre_resolved_disposition: Option<Disposition> = None;
+        let direct_self_handler = is_self_signal
+            && matches!(scope, SignalScope::Process)
+            && proc.thread_group.members() == 1
+            && !proc.in_signal_handler
+            && (proc.blocked & signal.bit()) == 0
+            && proc.tracer_pid.is_none()
+            && !signal.is_stop()
+            && !signal.is_continue()
+            && (uncatchable_mask() & signal.bit()) == 0
+            && {
+                let sa = proc.sigactions.lock();
+                let disp = resolve_disposition(&sa, signal);
+                pre_resolved_disposition = Some(disp);
+                matches!(disp, Disposition::Handler { .. })
+            };
         match scope {
-            SignalScope::Process => {
+            SignalScope::Process if !direct_self_handler => {
                 proc.thread_group
                     .queue_shared_info(signal, siginfo, fail_on_queue_full)?;
                 // This member was chosen for it: its waits now abort for it
                 // (unless it cannot take it; see the retarget below).
                 proc.shared_chosen |= signal.bit();
             }
-            SignalScope::Thread => {
+            SignalScope::Process | SignalScope::Thread => {
                 if let Some(si) = siginfo {
                     if signal.is_realtime() {
                         if proc.rt_sigqueue.push(si).is_err() && fail_on_queue_full {
@@ -2129,8 +2175,8 @@ fn send_signal_inner_with_arc(
                     }
                 }
                 proc.pending_signals.set(signal);
-                // A thread-directed instance is this task's own, not a
-                // claimed group signal to hand back.
+                // A thread-directed (or immediate self-delivered) instance is
+                // this task's own, not a claimed group signal to hand back.
                 proc.group_claimed &= !signal.bit();
             }
         }
@@ -2160,7 +2206,12 @@ fn send_signal_inner_with_arc(
         // (sub-slice 1a does NOT wake a blocked-in-syscall target — that is 1b); its
         // default action is NOT executed at send time.
         // GAP-5: resolve under a short table hold; the arms below re-lock it.
-        let (disposition, should_wake) = {
+        let (disposition, should_wake) = if let Some(disposition) = pre_resolved_disposition {
+            let should_wake = matches!(disposition, Disposition::Handler { .. })
+                && proc.state == ProcessState::Blocked
+                && !proc.stopped;
+            (disposition, should_wake)
+        } else {
             let sa = proc.sigactions.lock();
             let disposition = resolve_disposition(&sa, signal);
             let should_wake = matches!(disposition, Disposition::Handler { .. })

@@ -36,14 +36,548 @@ pub(super) enum KillTarget {
     ThreadInGroup(ProcessId),
 }
 
-pub(super) fn sys_kill(pid: i32, sig: i32) -> SyscallResult {
+/// Zero-PCB-lock fast path for `kill(self, blocked_sig)` when the caller holds
+/// a validated `FastLeafSlot` with `all_sigactions_dfl`, `tg_ptr != 0`, and
+/// `(blocked & signal.bit()) != 0`. Directly enqueues into `ThreadGroup` with
+/// zero `Process.lock()` and zero `credentials` lock.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_kill_self_blocked_direct(
+    tg_ptr: usize,
+    visible_pid: u64,
+    sender_uid: u32,
+    sig: i32,
+    blocked: u64,
+) -> Option<(SyscallResult, bool)> {
+    use crate::signal::{uncatchable_mask, SigInfo, Signal, SI_USER};
+    if sig <= 0 || tg_ptr == 0 || !lsm::is_permissive_noop() {
+        return None;
+    }
+    let signal = match Signal::from_raw(sig) {
+        Ok(s) => s,
+        Err(e) => return Some((Err(e.into()), true)),
+    };
+    if (uncatchable_mask() & signal.bit()) != 0
+        || signal.is_stop()
+        || signal.is_continue()
+        || matches!(signal.as_u8(), 17 | 18 | 23 | 28)
+        || (blocked & signal.bit()) == 0
+    {
+        return None;
+    }
+    let tg = unsafe { &*(tg_ptr as *const crate::process::ThreadGroup) };
+    let si = SigInfo::from_sender(signal, SI_USER, visible_pid as i32, sender_uid);
+    if let Err(err) = tg.queue_shared_info_for_blocked(signal, Some(si), false) {
+        return Some((Err(err.into()), true));
+    }
+    if crate::event_fd::has_active_signalfds() {
+        crate::event_fd::notify_signalfds_for_signal(signal);
+    }
+    Some((Ok(0), true))
+}
+
+/// Fast path for `kill(self, unblocked_sig)` when the signal has a custom
+/// persistent user handler on a clean single-threaded non-traced task.
+/// Bypasses `PROCESS_TABLE.read()`, `Arc::clone`/`drop`, `rt_sigqueue` push/pop,
+/// and `syscall_dispatcher_full`, using `CURRENT_TASK_PROC_CACHE` for 2 PCB
+/// locks + 1 `sigactions` lock total.
+#[inline(never)]
+pub(super) fn try_dispatch_kill_self_handler_fast(
+    cpu: usize,
+    pid: ProcessId,
+    args: &[u64; 6],
+) -> Option<i64> {
+    use crate::signal::{
+        resolve_disposition, uncatchable_mask, Disposition, SigInfo, Signal, SI_USER,
+    };
+    let target_pid = args[0] as i32;
+    let sig = args[1] as i32;
+    if target_pid <= 0 || sig <= 0 || !lsm::is_permissive_noop() {
+        return None;
+    }
+    let signal = Signal::from_raw(sig).ok()?;
+    if (uncatchable_mask() & signal.bit()) != 0 || signal.is_stop() || signal.is_continue() {
+        return None;
+    }
+    set_syscall_frame_owner(pid);
+    let (entry_fp, entry_owner) = current_syscall_frame_binding();
+    if !is_valid_frame_binding(entry_fp, entry_owner, pid) {
+        return None;
+    }
+
+    // Lock #1: validate clean single-threaded task + resolve handler disposition.
+    let snap = crate::process::try_with_current_task_proc_locked_on_cpu(cpu, pid, |proc| {
+        if proc.pending_kill.load(AtomicOrdering::Acquire)
+            || proc.exec_handoff.is_some()
+            || proc.exec_in_progress
+            || proc.tracer_pid.is_some()
+            || proc.ptrace_restart_deadline.is_some()
+            || proc.ptrace_interrupt_restart
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc.has_seccomp_or_pledge.load(AtomicOrdering::Acquire)
+            || proc.thread_group.members() > 1
+            || proc.tgid != pid
+            || proc.in_signal_handler
+            || proc.rseq_addr != 0
+            || proc.poll_restore_blocked.is_some()
+            || proc.pending_bits() != 0
+            || proc.ptrace_pending_bits() != 0
+            || (proc.blocked & signal.bit()) != 0
+        {
+            return None;
+        }
+        let ns_tid =
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(pid);
+        if target_pid as ProcessId != ns_tid {
+            return None;
+        }
+        let (handler, sa_flags, sa_mask, restorer) = {
+            let actions = proc.sigactions.lock();
+            match resolve_disposition(&actions, signal) {
+                Disposition::Handler {
+                    handler,
+                    flags,
+                    mask,
+                } if (flags & crate::signal::SA_RESETHAND) == 0 => (
+                    handler,
+                    flags,
+                    mask,
+                    actions[(signal.as_u8() - 1) as usize].restorer,
+                ),
+                _ => return None,
+            }
+        };
+        let creds = proc.try_credentials_read()?;
+        let uid = creds.uid;
+        let euid = creds.euid;
+        let egid = creds.egid;
+        drop(creds);
+        proc.saved_frame_ptr = entry_fp;
+        proc.saved_frame_owner = entry_owner;
+        let visible_pid = proc.ns_tgid.max(proc.tgid);
+        let stack_floor_committed = proc
+            .mm
+            .try_lock()
+            .map(|m| m.stack_floor_committed as u64)
+            .unwrap_or_else(crate::elf_loader::user_stack_mapped_floor);
+        Some((
+            handler,
+            sa_flags,
+            sa_mask,
+            restorer,
+            uid,
+            euid,
+            egid,
+            proc.tgid,
+            visible_pid,
+            proc.sigaltstack,
+            proc.blocked,
+            proc.ptrace_irq_rip_rflags.rip_rflags(),
+            stack_floor_committed,
+        ))
+    })??;
+
+    let (
+        handler,
+        sa_flags,
+        sa_mask,
+        restorer,
+        uid,
+        euid,
+        egid,
+        tgid,
+        visible_pid,
+        altstack,
+        old_blocked,
+        syscall_overlay,
+        stack_floor_committed,
+    ) = snap;
+
+    // Unlocked Phase 2: stage context + in-place xsave64 into 64B-aligned sigframe.
+    let mut staged = crate::signal_frame::AlignedSigframe::uninit();
+    let ctx = unsafe {
+        let frame = &*(entry_fp as *const SyscallFrame);
+        let (interrupted_rip, interrupted_rflags) =
+            syscall_overlay.unwrap_or((frame.rcx, frame.r11));
+        let fp_dst = crate::signal_frame::AlignedSigframe::fpstate_ptr_uninit(&mut staged);
+        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+        {
+            crate::fpu::save_fpu_state_syscall(fp_dst);
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+        {
+            let fx_src = (entry_fp as usize + helpers::SYSCALL_FRAME_BYTES) as *const u8;
+            // lint-repr-c-copy: allow (raw initialized byte buffer, no struct padding)
+            core::ptr::copy_nonoverlapping(fx_src, fp_dst, crate::signal_frame::FXSAVE_SIZE);
+        }
+        crate::signal_frame::sanitize_fxsave_for_export(
+            &mut *(fp_dst as *mut [u8; crate::signal_frame::FXSAVE_SIZE]),
+        );
+        crate::signal_frame::SavedUserContext {
+            rax: 0, // kill(self, sig) returns 0 to the interrupted context
+            rbx: frame.rbx,
+            rcx: frame.rcx,
+            rdx: frame.rdx,
+            rsi: frame.rsi,
+            rdi: frame.rdi,
+            rbp: frame.rbp,
+            rsp: frame.rsp,
+            r8: frame.r8,
+            r9: frame.r9,
+            r10: frame.r10,
+            r11: frame.r11,
+            r12: frame.r12,
+            r13: frame.r13,
+            r14: frame.r14,
+            r15: frame.r15,
+            rip: interrupted_rip,
+            rflags: interrupted_rflags,
+        }
+    };
+
+    let (target_rsp, skip_red_zone, stack) =
+        if let Some(alt) = choose_altstack_target(ctx.rsp, sa_flags, altstack) {
+            alt
+        } else {
+            let main = main_sigframe_stack(ctx.rsp)?;
+            (ctx.rsp, true, main)
+        };
+    let layout = match crate::signal_frame::compute_sigframe_layout_with_redzone(
+        target_rsp,
+        stack.layout_floor(target_rsp),
+        skip_red_zone,
+    ) {
+        Ok(l) => l,
+        Err(_) => crate::process::terminate_group_self_and_halt(pid, 139),
+    };
+    if stack.needs_main_stack_backing(layout.frame_base, stack_floor_committed) {
+        return None;
+    }
+    let siginfo = SigInfo::from_sender(signal, SI_USER, visible_pid as i32, uid);
+    let buf: &mut [u8; crate::signal_frame::SIGFRAME_SIZE] =
+        unsafe { &mut *(core::ptr::addr_of_mut!((*staged.as_mut_ptr()).bytes)) };
+    if crate::signal_frame::assemble_sigframe_header_with_inplace_fp(
+        &layout,
+        &ctx,
+        &siginfo,
+        altstack.as_stack_t_fields(ctx.rsp),
+        old_blocked,
+        handler,
+        restorer,
+        buf,
+    )
+    .is_err()
+    {
+        crate::process::terminate_group_self_and_halt(pid, 139);
+    }
+    if copy_to_user(layout.frame_base as *mut u8, buf).is_err() {
+        crate::process::terminate_group_self_and_halt(pid, 139);
+    }
+
+    // Lock #2: single-lock commit with race re-validation.
+    let committed = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if proc.saved_frame_ptr != entry_fp
+            || proc.saved_frame_owner != pid as u64
+            || proc.in_signal_handler
+            || proc.pending_kill.load(AtomicOrdering::Acquire)
+            || proc.exec_handoff.is_some()
+            || proc.exec_in_progress
+            || proc.tracer_pid.is_some()
+            || proc.thread_group.members() > 1
+            || proc.blocked != old_blocked
+            || proc.pending_bits() != 0
+            || proc.ptrace_pending_bits() != 0
+        {
+            return false;
+        }
+        unsafe {
+            let frame = &mut *(entry_fp as *mut SyscallFrame);
+            frame.rcx = handler;
+            frame.rsp = layout.frame_base;
+            frame.rdi = signal.as_u8() as u64;
+            frame.rsi = layout.siginfo_va;
+            frame.rdx = layout.uc_va;
+            frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
+        }
+        proc.ptrace_irq_rip_rflags.clear();
+        proc.saved_blocked = old_blocked;
+        let mut newmask = old_blocked | sa_mask;
+        if sa_flags & crate::signal::SA_NODEFER == 0 {
+            newmask |= signal.bit();
+        }
+        proc.blocked = newmask & !uncatchable_mask();
+        proc.in_signal_handler = true;
+        crate::process::bump_syscall_slow_event_seq();
+        true
+    })?;
+    if !committed {
+        return None;
+    }
+
+    let _ = audit::emit_syscall_fast(
+        62,
+        args,
+        false,
+        AuditOutcome::Success,
+        0,
+        tgid as u32,
+        euid,
+        egid,
+        crate::time::get_ticks(),
+    );
+    if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
+        crate::scheduler_hook::reschedule_if_needed_syscall_return();
+    }
+    trace::increment_syscall_entry_and_exit_on_cpu(cpu);
+    Some(0)
+}
+
+/// Fast path for `rt_sigreturn(15)` on a clean single-threaded non-traced task
+/// currently inside a signal handler. Uses `CURRENT_TASK_PROC_CACHE` (zero
+/// `PROCESS_TABLE.read()`, zero `Arc::clone`/`drop`, 2 PCB locks total).
+#[inline(never)]
+pub(super) fn try_dispatch_rt_sigreturn_fast(
+    cpu: usize,
+    pid: ProcessId,
+) -> Option<(i64, Option<u64>)> {
+    if !lsm::is_permissive_noop() {
+        return None;
+    }
+    set_syscall_frame_owner(pid);
+    let (entry_fp, entry_owner) = current_syscall_frame_binding();
+    if !is_valid_frame_binding(entry_fp, entry_owner, pid) {
+        return None;
+    }
+
+    // Lock #1: verify clean single-threaded handler-active task and bind frame.
+    let ok = crate::process::try_with_current_task_proc_locked_on_cpu(cpu, pid, |proc| {
+        if !proc.in_signal_handler
+            || proc.pending_kill.load(AtomicOrdering::Acquire)
+            || proc.exec_handoff.is_some()
+            || proc.exec_in_progress
+            || proc.tracer_pid.is_some()
+            || proc.ptrace_restart_deadline.is_some()
+            || proc.ptrace_interrupt_restart
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc.has_seccomp_or_pledge.load(AtomicOrdering::Acquire)
+            || proc.thread_group.members() > 1
+            || proc.rseq_addr != 0
+            || proc.poll_restore_blocked.is_some()
+        {
+            return false;
+        }
+        proc.saved_frame_ptr = entry_fp;
+        proc.saved_frame_owner = entry_owner;
+        true
+    })?;
+    if !ok {
+        return None;
+    }
+
+    // Unlocked Phase 2: identical SROP-validated restore as `sys_rt_sigreturn`.
+    static CACHED_FAST_MXCSR_MASK: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(u32::MAX);
+    let cached_mask = CACHED_FAST_MXCSR_MASK.load(AtomicOrdering::Relaxed);
+    let (uc_va, cpu_mxcsr_mask) = unsafe {
+        let frame = &*(entry_fp as *const SyscallFrame);
+        let rsp = frame.rsp;
+        if cached_mask != u32::MAX {
+            (rsp, cached_mask)
+        } else {
+            let fx_ptr = (entry_fp as usize + helpers::SYSCALL_FRAME_BYTES) as *mut u8;
+            #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+            crate::fpu::save_fpu_state_syscall(fx_ptr);
+            let fx = &*(fx_ptr as *const [u8; crate::fpu::FPU_STATE_SIZE]);
+            let mask = u32::from_ne_bytes([fx[28], fx[29], fx[30], fx[31]]);
+            if mask != u32::MAX {
+                CACHED_FAST_MXCSR_MASK.store(mask, AtomicOrdering::Relaxed);
+            }
+            (rsp, mask)
+        }
+    };
+
+    let mc_va = uc_va
+        .checked_add(crate::signal_frame::SIGRETURN_MCONTEXT_FROM_UC)
+        .unwrap_or(0);
+    let mut mc_uninit =
+        [core::mem::MaybeUninit::<u8>::uninit(); crate::signal_frame::MCONTEXT_SIZE];
+    if crate::usercopy::copy_from_user_uninit(&mut mc_uninit, mc_va as *const u8).is_err() {
+        crate::process::terminate_group_self_and_halt(pid, 139);
+    }
+    let mc: &[u8; crate::signal_frame::MCONTEXT_SIZE] =
+        unsafe { &*(mc_uninit.as_ptr() as *const [u8; crate::signal_frame::MCONTEXT_SIZE]) };
+    let restored = match crate::signal_frame::parse_and_validate_mcontext(mc) {
+        Ok(r) => r,
+        Err(()) => crate::process::terminate_group_self_and_halt(pid, 139),
+    };
+
+    let fp_va = uc_va
+        .checked_add(crate::signal_frame::SIGRETURN_FPSTATE_FROM_UC)
+        .unwrap_or(0);
+    let fx_ptr = (entry_fp as usize + helpers::SYSCALL_FRAME_BYTES) as *mut u8;
+    // lint-repr-c-copy: allow (raw initialized byte buffer, no struct padding)
+    let fx_uninit: &mut [core::mem::MaybeUninit<u8>] = unsafe {
+        core::slice::from_raw_parts_mut(
+            fx_ptr.cast::<core::mem::MaybeUninit<u8>>(),
+            crate::signal_frame::FXSAVE_SIZE,
+        )
+    };
+    if crate::usercopy::copy_from_user_uninit(fx_uninit, fp_va as *const u8).is_err() {
+        crate::process::terminate_group_self_and_halt(pid, 139);
+    }
+    let fx_live: &mut [u8; crate::signal_frame::FXSAVE_SIZE] =
+        unsafe { &mut *(fx_ptr as *mut [u8; crate::signal_frame::FXSAVE_SIZE]) };
+    crate::signal_frame::sanitize_inbound_fxsave(fx_live, cpu_mxcsr_mask);
+
+    const RFLAGS_TF: u64 = 1 << 8;
+    let divergent_rcx_r11 = restored.rcx != restored.rip
+        || restored.r11 != restored.rflags
+        || (restored.rflags & RFLAGS_TF) != 0;
+    unsafe {
+        let frame = &mut *(entry_fp as *mut SyscallFrame);
+        frame.rax = restored.rax;
+        frame.rbx = restored.rbx;
+        frame.rcx = if divergent_rcx_r11 {
+            restored.rcx
+        } else {
+            restored.rip
+        };
+        frame.rdx = restored.rdx;
+        frame.rsi = restored.rsi;
+        frame.rdi = restored.rdi;
+        frame.rbp = restored.rbp;
+        frame.rsp = restored.rsp;
+        frame.r8 = restored.r8;
+        frame.r9 = restored.r9;
+        frame.r10 = restored.r10;
+        frame.r11 = if divergent_rcx_r11 {
+            restored.r11
+        } else {
+            restored.rflags
+        };
+        frame.r12 = restored.r12;
+        frame.r13 = restored.r13;
+        frame.r14 = restored.r14;
+        frame.r15 = restored.r15;
+        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+        crate::fpu::restore_fpu_state(fx_ptr);
+    }
+
+    // Lock #2: restore blocked mask + clear handler-live state.
+    let clean_post_seq = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if divergent_rcx_r11 {
+            proc.ptrace_irq_rip_rflags
+                .set_syscall(restored.rip, restored.rflags, entry_fp);
+        } else {
+            proc.ptrace_irq_rip_rflags.clear();
+        }
+        proc.blocked = proc.saved_blocked & !crate::signal::uncatchable_mask();
+        proc.saved_blocked = 0;
+        proc.in_signal_handler = false;
+        crate::process::bump_syscall_slow_event_seq();
+        let is_clean = proc.pending_bits() == 0
+            && proc.ptrace_pending_bits() == 0
+            && !proc.pending_kill.load(AtomicOrdering::Acquire)
+            && proc.exec_handoff.is_none()
+            && proc.tracer_pid.is_none()
+            && proc.rseq_addr == 0
+            && proc.poll_restore_blocked.is_none()
+            && !proc.ptrace_interrupt_restart
+            && proc.thread_group.members() == 1;
+        is_clean.then(crate::process::syscall_slow_event_seq)
+    })
+    .flatten();
+
+    Some((restored.rax as i64, clean_post_seq))
+}
+
+/// Single-lock fast path for `kill(self, blocked_sig)` on a cached single-threaded
+/// non-traced task (e.g. `signalfd` producers). Returns `Some((Ok(0), true))` when
+/// the signal is strictly blocked so the caller can keep `fast_clean_tail = true`
+/// and avoid invalidating `SYSCALL_SLOW_EVENT_SEQ`. Returns `None` for any other
+/// case (remote target, multi-threaded, unblocked/deliverable, traced, LSM active,
+/// `SIGKILL`/`SIGSTOP`/`SIGCONT`/stop, or ignored disposition).
+#[inline(never)]
+pub(super) fn sys_kill_self_blocked_fast_on_cpu(
+    cpu: usize,
+    self_pid: ProcessId,
+    pid: i32,
+    sig: i32,
+    all_sigactions_dfl: bool,
+) -> Option<(SyscallResult, bool)> {
+    use crate::signal::{
+        resolve_disposition, uncatchable_mask, Disposition, SigInfo, Signal, SI_USER,
+    };
+    if pid <= 0 || sig <= 0 || !lsm::is_permissive_noop() {
+        return None;
+    }
+    let signal = match Signal::from_raw(sig) {
+        Ok(s) => s,
+        Err(e) => return Some((Err(e.into()), true)),
+    };
+    if (uncatchable_mask() & signal.bit()) != 0 || signal.is_stop() || signal.is_continue() {
+        return None;
+    }
+    let queued = crate::process::with_current_process_locked_on_cpu(cpu, self_pid, |proc| {
+        if proc.tgid != self_pid
+            || proc.thread_group.members() > 1
+            || proc.tracer_pid.is_some()
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            return None;
+        }
+        let ns_tid =
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(self_pid);
+        if pid as ProcessId != ns_tid {
+            return None;
+        }
+        if (proc.blocked & signal.bit()) == 0 {
+            return None;
+        }
+        let sender_uid = match proc.try_credentials_read() {
+            Some(c) => c.uid,
+            None => return Some(Err(SyscallError::EAGAIN)),
+        };
+        // SIGCHLD(17), SIGCONT(18), SIGURG(23), SIGWINCH(28) have inert defaults.
+        if !(all_sigactions_dfl && !matches!(signal.as_u8(), 17 | 18 | 23 | 28)) {
+            let disp = {
+                let sa = proc.sigactions.lock();
+                resolve_disposition(&sa, signal)
+            };
+            if matches!(disp, Disposition::Ignored) {
+                return None;
+            }
+        }
+        let visible_pid = proc.ns_tgid.max(proc.tgid);
+        let si = SigInfo::from_sender(signal, SI_USER, visible_pid as i32, sender_uid);
+        if let Err(err) = proc
+            .thread_group
+            .queue_shared_info_for_blocked(signal, Some(si), false)
+        {
+            return Some(Err(err.into()));
+        }
+        proc.shared_chosen |= signal.bit();
+        Some(Ok(()))
+    })??;
+    match queued {
+        Ok(()) => {
+            if crate::event_fd::has_active_signalfds() {
+                crate::event_fd::notify_signalfds_for_signal(signal);
+            }
+            Some((Ok(0), true))
+        }
+        Err(e) => Some((Err(e), true)),
+    }
+}
+
+pub(super) fn sys_kill(pid: i32, sig: i32, entry_proc: Option<&ProcessArc>) -> SyscallResult {
     // Validate signal early for group/broadcast kill so invalid signals fail
     // with EINVAL even if no target process exists.
     if sig != 0 {
         crate::signal::Signal::from_raw(sig)?;
     }
     if pid > 0 {
-        return kill_common(pid as ProcessId, sig, KillTarget::Process, None);
+        return kill_common(pid as ProcessId, sig, KillTarget::Process, None, entry_proc);
     }
 
     // N2.5: POSIX process-group and broadcast kill(2):
@@ -128,13 +662,13 @@ pub(super) fn sys_kill(pid: i32, sig: i32) -> SyscallResult {
             self_view = Some(target_view);
             continue;
         }
-        match kill_common(target_view, sig, KillTarget::Process, None) {
+        match kill_common(target_view, sig, KillTarget::Process, None, None) {
             Ok(_) => delivered += 1,
             Err(e) => last_err = Some(e),
         }
     }
     if let Some(sv) = self_view {
-        match kill_common(sv, sig, KillTarget::Process, None) {
+        match kill_common(sv, sig, KillTarget::Process, None, None) {
             Ok(_) => delivered += 1,
             Err(e) => last_err = Some(e),
         }
@@ -175,7 +709,7 @@ pub(super) fn sys_tkill(tid: i32, sig: i32) -> SyscallResult {
     if tid <= 0 {
         return Err(SyscallError::EINVAL);
     }
-    kill_common(tid as ProcessId, sig, KillTarget::Thread, None)
+    kill_common(tid as ProcessId, sig, KillTarget::Thread, None, None)
 }
 
 /// tgkill(2).
@@ -187,6 +721,7 @@ pub(super) fn sys_tgkill(tgid: i32, tid: i32, sig: i32) -> SyscallResult {
         tid as ProcessId,
         sig,
         KillTarget::ThreadInGroup(tgid as ProcessId),
+        None,
         None,
     )
 }
@@ -202,7 +737,13 @@ pub(super) fn sys_rt_sigqueueinfo(tgid: i32, sig: i32, uinfo: *const u8) -> Sysc
         return Err(SyscallError::EINVAL);
     }
     let info = crate::signal::SigInfo::from_wire_bytes(sig, &raw);
-    kill_common(tgid as ProcessId, sig, KillTarget::Process, Some(info))
+    kill_common(
+        tgid as ProcessId,
+        sig,
+        KillTarget::Process,
+        Some(info),
+        None,
+    )
 }
 
 /// rt_tgsigqueueinfo(2) — queue a signal + siginfo_t payload to a specific thread (297).
@@ -226,6 +767,7 @@ pub(super) fn sys_rt_tgsigqueueinfo(
         sig,
         KillTarget::ThreadInGroup(tgid as ProcessId),
         Some(info),
+        None,
     )
 }
 
@@ -237,6 +779,7 @@ pub(super) fn kill_common(
     sig: i32,
     mode: KillTarget,
     explicit_info: Option<crate::signal::SigInfo>,
+    entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
     use crate::signal::{send_signal_self_fast, signal_name, Signal, SignalScope};
 
@@ -245,8 +788,11 @@ pub(super) fn kill_common(
     // Single-lookup self-signal fast path: avoids 6-10 redundant
     // `PROCESS_TABLE.read()` / `Process.lock()` / DAC / init passes when a
     // process signals itself (`kill(self, sig)`, `tkill(self, sig)`, `tgkill`).
-    let self_proc = get_process(self_global_pid).ok_or(SyscallError::ESRCH)?;
-    let (owning_ns, self_ns_tid, self_ns_tgid, self_tgid) = {
+    let self_proc = match entry_proc {
+        Some(arc) => Arc::clone(arc),
+        None => get_process(self_global_pid).ok_or(SyscallError::ESRCH)?,
+    };
+    let (owning_ns, self_ns_tid, self_ns_tgid, self_tgid, single_thread) = {
         let proc = self_proc.lock();
         let owning_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain);
         let ns_tid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
@@ -256,7 +802,13 @@ pub(super) fn kill_common(
         } else {
             proc.ns_tgid
         };
-        (owning_ns, ns_tid, ns_tgid, proc.tgid)
+        (
+            owning_ns,
+            ns_tid,
+            ns_tgid,
+            proc.tgid,
+            proc.thread_group.members() == 1,
+        )
     };
 
     let is_self_target = match mode {
@@ -297,6 +849,7 @@ pub(super) fn kill_common(
             explicit_info,
             explicit_info.is_some(),
             None,
+            single_thread,
         )?;
         kprintln!(
             "sys_kill: sent {} to PID {} (action: {:?})",
@@ -632,6 +1185,50 @@ pub(super) fn sys_rt_sigprocmask(
 /// VA (validated AT INSTALL, mirroring the SYSRET checks). `sa_mask` is stripped of
 /// SIGKILL/SIGSTOP. Installs the action then copies out the previous one (Linux
 /// window, documented). Refreshes the lock-free `has_handlers` delivery hint.
+/// Fast-leaf `rt_sigaction(signum, NULL, oldact, sigsetsize)` query supporting
+/// both untouched default tables (zero-lock) and mutated tables (single-lock
+/// via per-CPU PCB pointer without `PROCESS_TABLE.read()`).
+#[inline]
+pub(super) fn sys_rt_sigaction_query_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    signum: i32,
+    oldact: *mut u8,
+    sigsetsize: usize,
+    all_sigactions_dfl: bool,
+) -> SyscallResult {
+    use crate::signal::Signal;
+    if sigsetsize != LINUX_KERNEL_SIGSET_SIZE {
+        return Err(SyscallError::EINVAL);
+    }
+    let sig = Signal::from_raw(signum).map_err(|_| SyscallError::EINVAL)?;
+    if sig.is_uncatchable() {
+        return Err(SyscallError::EINVAL);
+    }
+    const SIGACTION_BYTES: usize = 32;
+    if all_sigactions_dfl {
+        if !oldact.is_null() {
+            let zeros = [0u8; SIGACTION_BYTES];
+            copy_to_user(oldact, &zeros)?;
+        }
+        return Ok(0);
+    }
+    let idx = (sig.as_u8() - 1) as usize;
+    let old = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        proc.sigactions.lock()[idx]
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    if !oldact.is_null() {
+        let mut b = [0u8; SIGACTION_BYTES];
+        b[0..8].copy_from_slice(&old.handler.to_ne_bytes());
+        b[8..16].copy_from_slice(&old.flags.to_ne_bytes());
+        b[16..24].copy_from_slice(&old.restorer.to_ne_bytes());
+        b[24..32].copy_from_slice(&old.mask.to_ne_bytes());
+        copy_to_user(oldact, &b)?;
+    }
+    Ok(0)
+}
+
 pub(super) fn sys_rt_sigaction(
     signum: i32,
     act: *const u8,
@@ -1240,57 +1837,105 @@ pub(super) fn choose_altstack_target(
 /// pointer) and masks MXCSR so the exit-path `fxrstor64` cannot #GP. Restores the
 /// pre-handler blocked mask from the PCB (never from `uc_sigmask`). ANY failure
 /// terminates with SIGSEGV (139) — a forged context never resumes.
-pub(super) fn sys_rt_sigreturn() -> SyscallResult {
+pub(super) fn sys_rt_sigreturn(
+    entry_proc: Option<&ProcessArc>,
+    fast_clean_tail_out: &mut bool,
+    entry_event_seq_out: &mut u64,
+) -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-
-    // Gate: must be inside a live handler frame. A forged rt_sigreturn is fatal.
-    if !proc_arc.lock().in_signal_handler {
-        crate::process::terminate_group_self_and_halt(pid, 139);
-    }
-
-    // The ucontext VA == the user RSP at rt_sigreturn entry. Also read the live CPU
-    // MXCSR mask from the kernel's own fxsave area (FXSAVE offset 28). None => no live
-    // frame (should not happen for a non-blocking syscall at its own return) => fatal.
-    let (uc_va, cpu_mxcsr_mask) = match with_current_syscall_frame_mut(pid, |frame, fx| {
-        let mut m = [0u8; 4];
-        m.copy_from_slice(&fx[28..32]);
-        (frame.rsp, u32::from_ne_bytes(m))
-    }) {
-        Some(v) => v,
-        None => crate::process::terminate_group_self_and_halt(pid, 139),
+    let proc_arc = match entry_proc {
+        Some(arc) => Arc::clone(arc),
+        None => get_process(pid).ok_or(SyscallError::ESRCH)?,
     };
 
-    // One bulk copy of the sigcontext from the user stack; SROP-validate it.
+    // Single PCB lock: verify live handler frame AND capture validated `saved_frame_ptr`.
+    let frame_ptr = {
+        let proc = proc_arc.lock();
+        if !proc.in_signal_handler
+            || proc.saved_frame_ptr == 0
+            || proc.saved_frame_owner != pid as u64
+        {
+            drop(proc);
+            drop(proc_arc);
+            crate::process::terminate_group_self_and_halt(pid, 139);
+        }
+        proc.saved_frame_ptr
+    };
+
+    // Cache the hardware MXCSR mask once so repeated rt_sigreturn calls avoid
+    // an extra `xsave64` just to read `fx[28..32]`.
+    static CACHED_CPU_MXCSR_MASK: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(u32::MAX);
+    let cached_mask = CACHED_CPU_MXCSR_MASK.load(AtomicOrdering::Relaxed);
+    let (uc_va, cpu_mxcsr_mask) = unsafe {
+        let frame = &*(frame_ptr as *const SyscallFrame);
+        let rsp = frame.rsp;
+        if cached_mask != u32::MAX {
+            (rsp, cached_mask)
+        } else {
+            let fx_ptr = (frame_ptr as usize + helpers::SYSCALL_FRAME_BYTES) as *mut u8;
+            #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+            crate::fpu::save_fpu_state_syscall(fx_ptr);
+            let fx = &*(fx_ptr as *const [u8; crate::fpu::FPU_STATE_SIZE]);
+            let mask = u32::from_ne_bytes([fx[28], fx[29], fx[30], fx[31]]);
+            if mask != u32::MAX {
+                CACHED_CPU_MXCSR_MASK.store(mask, AtomicOrdering::Relaxed);
+            }
+            (rsp, mask)
+        }
+    };
+
+    // Copy mcontext into uninitialized stack buffer (zero redundant 192B fill); SROP-validate.
     let mc_va = uc_va
         .checked_add(crate::signal_frame::SIGRETURN_MCONTEXT_FROM_UC)
         .unwrap_or(0);
-    let mut mc = [0u8; crate::signal_frame::MCONTEXT_SIZE];
-    if copy_from_user(&mut mc, mc_va as *const u8).is_err() {
+    let mut mc_uninit =
+        [core::mem::MaybeUninit::<u8>::uninit(); crate::signal_frame::MCONTEXT_SIZE];
+    if crate::usercopy::copy_from_user_uninit(&mut mc_uninit, mc_va as *const u8).is_err() {
+        drop(proc_arc);
         crate::process::terminate_group_self_and_halt(pid, 139);
     }
-    let restored = match crate::signal_frame::parse_and_validate_mcontext(&mc) {
+    // SAFETY: `copy_from_user_uninit` initialized all `MCONTEXT_SIZE` bytes.
+    let mc: &[u8; crate::signal_frame::MCONTEXT_SIZE] =
+        unsafe { &*(mc_uninit.as_ptr() as *const [u8; crate::signal_frame::MCONTEXT_SIZE]) };
+    let restored = match crate::signal_frame::parse_and_validate_mcontext(mc) {
         Ok(r) => r,
-        Err(()) => crate::process::terminate_group_self_and_halt(pid, 139),
+        Err(()) => {
+            drop(proc_arc);
+            crate::process::terminate_group_self_and_halt(pid, 139);
+        }
     };
 
-    // One bulk copy of the fpstate from the FIXED offset; mask MXCSR.
+    // Copy fpstate directly into the live kernel syscall-stack FPU slot
+    // (on fault we terminate with SIGSEGV and never return, so direct staging
+    // eliminates both an 832B stack zero-fill and an 832B memcpy).
     let fp_va = uc_va
         .checked_add(crate::signal_frame::SIGRETURN_FPSTATE_FROM_UC)
         .unwrap_or(0);
-    let mut fxbuf = [0u8; crate::signal_frame::FXSAVE_SIZE];
-    if copy_from_user(&mut fxbuf, fp_va as *const u8).is_err() {
+    let fx_ptr = (frame_ptr as usize + helpers::SYSCALL_FRAME_BYTES) as *mut u8;
+    // lint-repr-c-copy: allow (raw initialized byte buffer, no struct padding)
+    let fx_uninit: &mut [core::mem::MaybeUninit<u8>] = unsafe {
+        core::slice::from_raw_parts_mut(
+            fx_ptr.cast::<core::mem::MaybeUninit<u8>>(),
+            crate::signal_frame::FXSAVE_SIZE,
+        )
+    };
+    if crate::usercopy::copy_from_user_uninit(fx_uninit, fp_va as *const u8).is_err() {
+        drop(proc_arc);
         crate::process::terminate_group_self_and_halt(pid, 139);
     }
-    crate::signal_frame::sanitize_inbound_fxsave(&mut fxbuf, cpu_mxcsr_mask);
+    let fx_live: &mut [u8; crate::signal_frame::FXSAVE_SIZE] =
+        unsafe { &mut *(fx_ptr as *mut [u8; crate::signal_frame::FXSAVE_SIZE]) };
+    crate::signal_frame::sanitize_inbound_fxsave(fx_live, cpu_mxcsr_mask);
 
-    // Restore the interrupted register state into the live frame + the sanitized
-    // fpstate into the exit-path FXSAVE area.
+    // Restore the interrupted register state into the live frame and commit
+    // hardware FPU state directly (no extra PCB lock; we never blocked).
     const RFLAGS_TF: u64 = 1 << 8;
     let divergent_rcx_r11 = restored.rcx != restored.rip
         || restored.r11 != restored.rflags
         || (restored.rflags & RFLAGS_TF) != 0;
-    let committed_fp = with_current_syscall_frame_mut(pid, |frame, fx| {
+    unsafe {
+        let frame = &mut *(frame_ptr as *mut SyscallFrame);
         frame.rax = restored.rax;
         frame.rbx = restored.rbx;
         frame.rcx = if divergent_rcx_r11 {
@@ -1315,15 +1960,13 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
         frame.r13 = restored.r13;
         frame.r14 = restored.r14;
         frame.r15 = restored.r15;
-        fx.copy_from_slice(&fxbuf[..]);
-        frame as *const SyscallFrame as u64
-    });
-    let Some(frame_ptr) = committed_fp else {
-        crate::process::terminate_group_self_and_halt(pid, 139);
-    };
+        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+        crate::fpu::restore_fpu_state(fx_ptr);
+    }
 
-    // Restore the pre-handler blocked mask + clear the handler-live state.
-    {
+    // Restore the pre-handler blocked mask + clear handler-live state, and
+    // snapshot whether the return tail is clean to avoid a redundant 3rd PCB lock.
+    let clean_post_seq = {
         let mut proc = proc_arc.lock();
         if divergent_rcx_r11 {
             proc.ptrace_irq_rip_rflags
@@ -1335,10 +1978,23 @@ pub(super) fn sys_rt_sigreturn() -> SyscallResult {
         proc.saved_blocked = 0;
         proc.in_signal_handler = false;
         crate::process::bump_syscall_slow_event_seq();
-    }
+        let is_clean = proc.pending_bits() == 0
+            && proc.ptrace_pending_bits() == 0
+            && !proc.pending_kill.load(AtomicOrdering::Acquire)
+            && proc.exec_handoff.is_none()
+            && proc.tracer_pid.is_none()
+            && proc.rseq_addr == 0
+            && proc.poll_restore_blocked.is_none()
+            && !proc.ptrace_interrupt_restart;
+        is_clean.then(crate::process::syscall_slow_event_seq)
+    };
 
     // Return the interrupted syscall's saved RAX (the exit asm does NOT reload RAX
     // from the frame — the dispatcher return value becomes RAX).
+    if let Some(post_seq) = clean_post_seq {
+        *fast_clean_tail_out = true;
+        *entry_event_seq_out = post_seq;
+    }
     Ok(restored.rax as usize)
 }
 
@@ -1684,6 +2340,9 @@ pub(super) enum SignalTailStep {
         uc_sigmask: u64,
         delivered_action: crate::signal::SigAction,
         from_ptrace_inject: bool,
+        syscall_overlay: Option<(u64, u64)>,
+        rseq_info: Option<(u64, u32)>,
+        saved_frame_ptr: u64,
     },
 }
 
@@ -1752,70 +2411,108 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
     // of `tracer_pid` (so `PTRACE_DETACH(sig)` preserves its siginfo too) and
     // separately from `pending_signals`/`RtSigQueue` (so additional queued RT
     // signal instances are never double-consumed). Honor `proc.blocked`.
-    let (sig, injected_siginfo, from_ptrace_inject, actions) = if let Some(approved) = proc
-        .ptrace_injected_sig
-        .filter(|&s| (proc.blocked & !crate::signal::uncatchable_mask()) & s.bit() == 0)
-    {
-        let actions = *proc.sigactions.lock();
-        let si = proc
-            .ptrace_injected_siginfo
-            .unwrap_or_else(|| crate::signal::SigInfo::default_for(approved));
-        (approved, Some(si), true, actions)
-    } else {
-        let is_traced = proc.tracer_pid.is_some();
-        if !is_traced {
-            crate::signal::discard_inert_pending(&mut proc);
-        }
-        // GAP-5: one coherent snapshot of the (possibly shared) table for the
-        // whole Phase-1 decision.
-        let actions = *proc.sigactions.lock();
-        let delivery_mode = if is_traced {
-            crate::signal::DeliveryMode::AnyUnblocked
+    // Borrow `proc.sigactions` under its lock instead of copying the 2 KiB
+    // `[SigAction; 64]` table onto the stack; clone only the single 32B entry.
+    let (sig, injected_siginfo, from_ptrace_inject, disposition, delivered_action) =
+        if let Some(approved) = proc
+            .ptrace_injected_sig
+            .filter(|&s| (proc.blocked & !crate::signal::uncatchable_mask()) & s.bit() == 0)
+        {
+            let (disp, act) = {
+                let actions = proc.sigactions.lock();
+                (
+                    crate::signal::resolve_disposition(&actions, approved),
+                    actions[(approved.as_u8() - 1) as usize],
+                )
+            };
+            let si = proc
+                .ptrace_injected_siginfo
+                .unwrap_or_else(|| crate::signal::SigInfo::default_for(approved));
+            (approved, Some(si), true, disp, act)
         } else {
-            crate::signal::DeliveryMode::AnyActionable
-        };
-        let sig = match crate::signal::select_for_delivery(
-            proc.pending_bits(),
-            proc.blocked,
-            proc.in_signal_handler,
-            &actions,
-            delivery_mode,
-        ) {
-            Some(signal) => signal,
-            None => {
+            let is_traced = proc.tracer_pid.is_some();
+            let delivery_mode = if is_traced {
+                crate::signal::DeliveryMode::AnyUnblocked
+            } else {
+                crate::signal::DeliveryMode::AnyActionable
+            };
+            let mut inert_mask = 0u64;
+            let selected = {
+                let actions = proc.sigactions.lock();
+                let mut pending = proc.pending_bits();
+                if !is_traced {
+                    let mut cands = pending & !proc.blocked;
+                    while let Some(s) = crate::signal::select_lowest_deliverable(cands) {
+                        cands &= !s.bit();
+                        if matches!(
+                            crate::signal::resolve_disposition(&actions, s),
+                            crate::signal::Disposition::Ignored
+                                | crate::signal::Disposition::Default(
+                                    crate::signal::SignalAction::Ignore
+                                        | crate::signal::SignalAction::Continue
+                                )
+                        ) {
+                            inert_mask |= s.bit();
+                        }
+                    }
+                    pending &= !inert_mask;
+                }
+                crate::signal::select_for_delivery(
+                    pending,
+                    proc.blocked,
+                    proc.in_signal_handler,
+                    &actions,
+                    delivery_mode,
+                )
+                .map(|signal| {
+                    (
+                        signal,
+                        crate::signal::resolve_disposition(&actions, signal),
+                        actions[(signal.as_u8() - 1) as usize],
+                    )
+                })
+            };
+            while let Some(s) = crate::signal::select_lowest_deliverable(inert_mask) {
+                inert_mask &= !s.bit();
+                proc.discard_pending(s);
+            }
+            let Some((sig, disp, act)) = selected else {
+                restore_poll_blocked_locked(&mut proc);
+                return SignalTailStep::Done;
+            };
+            // GAP-5 G7: a group-wide signal moves into this task's own set before
+            // the frame is built and committed, so no other member delivers it too.
+            if !proc.claim_pending(sig) {
                 restore_poll_blocked_locked(&mut proc);
                 return SignalTailStep::Done;
             }
+            // Wave 4: For traced threads, stop for ptrace signal-delivery-stop BEFORE
+            // applying the signal's disposition (Handler/Default/Ignored).
+            if is_traced && sig != crate::signal::Signal::SIGKILL {
+                let siginfo = proc.peek_own_siginfo(sig);
+                proc.consume_own_pending(sig);
+                return SignalTailStep::PtraceSignalStop { sig, siginfo };
+            }
+            (sig, None, false, disp, act)
         };
-        // GAP-5 G7: a group-wide signal moves into this task's own set before
-        // the frame is built and committed, so no other member delivers it too.
-        if !proc.claim_pending(sig) {
-            restore_poll_blocked_locked(&mut proc);
-            return SignalTailStep::Done;
-        }
-        // Wave 4: For traced threads, stop for ptrace signal-delivery-stop BEFORE
-        // applying the signal's disposition (Handler/Default/Ignored).
-        if is_traced && sig != crate::signal::Signal::SIGKILL {
-            let siginfo = proc.peek_own_siginfo(sig);
-            proc.consume_own_pending(sig);
-            return SignalTailStep::PtraceSignalStop { sig, siginfo };
-        }
-        (sig, None, false, actions)
-    };
-    match crate::signal::resolve_disposition(&actions, sig) {
+    match disposition {
         crate::signal::Disposition::Handler {
             handler,
             flags,
             mask,
         } if !proc.in_signal_handler => {
-            if is_valid_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner, pid) {
+            let valid_fp =
+                is_valid_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner, pid);
+            if valid_fp {
                 publish_syscall_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner);
             }
-            let delivered_action = actions[(sig.as_u8() - 1) as usize];
+            let saved_frame_ptr = if valid_fp { proc.saved_frame_ptr } else { 0 };
             let restorer = delivered_action.restorer;
             let siginfo = injected_siginfo.unwrap_or_else(|| proc.peek_own_siginfo(sig));
             let altstack = proc.sigaltstack;
             let uc_sigmask = proc.poll_restore_blocked.unwrap_or(proc.blocked);
+            let syscall_overlay = proc.ptrace_irq_rip_rflags.rip_rflags();
+            let rseq_info = (proc.rseq_addr != 0).then_some((proc.rseq_addr, proc.rseq_sig));
             SignalTailStep::Handler {
                 sig,
                 siginfo,
@@ -1828,6 +2525,9 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
                 uc_sigmask,
                 delivered_action,
                 from_ptrace_inject,
+                syscall_overlay,
+                rseq_info,
+                saved_frame_ptr,
             }
         }
         crate::signal::Disposition::Handler { .. } => {
@@ -1883,6 +2583,9 @@ pub(super) fn finish_signal_tail_step(
         uc_sigmask,
         delivered_action,
         from_ptrace_inject,
+        syscall_overlay,
+        rseq_info,
+        saved_frame_ptr,
     ) = match step {
         SignalTailStep::Done | SignalTailStep::ExecHandoff => return false,
         SignalTailStep::Exit(exit_code) => {
@@ -1979,6 +2682,9 @@ pub(super) fn finish_signal_tail_step(
             uc_sigmask,
             delivered_action,
             from_ptrace_inject,
+            syscall_overlay,
+            rseq_info,
+            saved_frame_ptr,
         } => (
             sig,
             siginfo,
@@ -1991,20 +2697,25 @@ pub(super) fn finish_signal_tail_step(
             uc_sigmask,
             delivered_action,
             from_ptrace_inject,
+            syscall_overlay,
+            rseq_info,
+            saved_frame_ptr,
         ),
     };
 
-    // Phase 2 (NO lock held — faultable copy_to_user; heap-free in-place staging,
-    // D1RES-R1): snapshot the interrupted context + FXSAVE, build the sigframe, copy
-    // it to the user stack.
-    let syscall_overlay = proc_arc.lock().ptrace_irq_rip_rflags.rip_rflags();
-    let snap = with_current_syscall_frame_mut(pid, |frame, fx| {
+    // Phase 2 (NO lock held — faultable copy_to_user; heap-free in-place 64B-aligned
+    // staging): snapshot the interrupted GPRs directly from the validated `saved_frame_ptr`
+    // and execute `xsave64` directly into the 64B-aligned `fpstate` slot of `AlignedSigframe`,
+    // eliminating the extra PCB lock, two 832B copies, and duplicate 1272B zero-fills.
+    if saved_frame_ptr == 0 {
+        restore_poll_blocked_locked(&mut proc_arc.lock());
+        return false;
+    }
+    let mut staged = crate::signal_frame::AlignedSigframe::uninit();
+    let mut ctx = unsafe {
+        let frame = &*(saved_frame_ptr as *const SyscallFrame);
         let (interrupted_rip, interrupted_rflags) =
             syscall_overlay.unwrap_or((frame.rcx, frame.r11));
-        // N2.6a SA_RESTART: if a restartable syscall returned EINTR and this
-        // handler has SA_RESTART set, rewind RIP by the 2-byte `syscall` (0f 05)
-        // instruction and save the original syscall number into RAX so
-        // `rt_sigreturn` transparently re-executes the syscall with intact args.
         let should_restart = restart_nr
             .filter(|_| (sa_flags & crate::signal::SA_RESTART) != 0)
             .filter(|_| {
@@ -2015,8 +2726,21 @@ pub(super) fn finish_signal_tail_step(
             Some(nr) => (nr, interrupted_rip - 2),
             None => (*result as u64, interrupted_rip),
         };
-        // Preserve independent RCX/R11 GPRs alongside interrupted RIP/RFLAGS.
-        let ctx = crate::signal_frame::SavedUserContext {
+        let fp_dst = crate::signal_frame::AlignedSigframe::fpstate_ptr_uninit(&mut staged);
+        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+        {
+            crate::fpu::save_fpu_state_syscall(fp_dst);
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+        {
+            let fx_src = (saved_frame_ptr as usize + helpers::SYSCALL_FRAME_BYTES) as *const u8;
+            // lint-repr-c-copy: allow (raw initialized byte buffer, no struct padding)
+            core::ptr::copy_nonoverlapping(fx_src, fp_dst, crate::signal_frame::FXSAVE_SIZE);
+        }
+        crate::signal_frame::sanitize_fxsave_for_export(
+            &mut *(fp_dst as *mut [u8; crate::signal_frame::FXSAVE_SIZE]),
+        );
+        crate::signal_frame::SavedUserContext {
             rax: saved_rax,
             rbx: frame.rbx,
             rcx: frame.rcx,
@@ -2033,28 +2757,12 @@ pub(super) fn finish_signal_tail_step(
             r13: frame.r13,
             r14: frame.r14,
             r15: frame.r15,
-            rip: saved_rip, // user RIP (or rewound `syscall` for SA_RESTART)
-            rflags: interrupted_rflags, // user RFLAGS
-        };
-        let mut fxcopy = [0u8; crate::signal_frame::FXSAVE_SIZE];
-        fxcopy.copy_from_slice(&fx[..]);
-        (ctx, fxcopy)
-    });
-    // None => stale frame_ptr (this syscall blocked-and-resumed) => DEFER delivery to
-    // the next non-blocking return; pending bit and blocked mask untouched.
-    let (mut ctx, mut fxcopy) = match snap {
-        Some(s) => s,
-        None => {
-            restore_poll_blocked_locked(&mut proc_arc.lock());
-            return false;
+            rip: saved_rip,
+            rflags: interrupted_rflags,
         }
     };
     // N4.4: Linux `rseq_signal_deliver()` — update rseq CPU-ID fields and abort any
     // active rseq critical section BEFORE saving `ctx.rip` into the signal frame.
-    let rseq_info = {
-        let proc = proc_arc.lock();
-        (proc.rseq_addr != 0).then_some((proc.rseq_addr, proc.rseq_sig))
-    };
     if let Some((rseq_addr, rseq_sig)) = rseq_info {
         #[cfg(not(any(test, feature = "host_harness")))]
         let cur_cpu = cpu_local::current_cpu_id() as u32;
@@ -2070,7 +2778,6 @@ pub(super) fn finish_signal_tail_step(
             }
         }
     }
-    crate::signal_frame::sanitize_fxsave_for_export(&mut fxcopy);
 
     // N2.6a SA_ONSTACK + RF178-34 FIX: honor sigaltstack when SA_ONSTACK is set;
     // otherwise carry normal stack provenance through layout and backing.
@@ -2101,19 +2808,19 @@ pub(super) fn finish_signal_tail_step(
             crate::process::terminate_group_self_and_halt(pid, 139)
         }
     };
-    // D1RES-R1: heap-free staging — assembled in place into a kernel-stack buffer
-    // (assemble_sigframe_full zero-fills it; the zero fill is load-bearing).
-    let mut buf = [0u8; crate::signal_frame::SIGFRAME_SIZE];
-    if crate::signal_frame::assemble_sigframe_full(
+    // SAFETY: `fpstate` (`bytes[440..]`) was written and sanitized above;
+    // `assemble_sigframe_header_with_inplace_fp` zero-fills and initializes `bytes[..440]`.
+    let buf: &mut [u8; crate::signal_frame::SIGFRAME_SIZE] =
+        unsafe { &mut *(core::ptr::addr_of_mut!((*staged.as_mut_ptr()).bytes)) };
+    if crate::signal_frame::assemble_sigframe_header_with_inplace_fp(
         &layout,
         &ctx,
-        &fxcopy,
         &siginfo,
         altstack.as_stack_t_fields(ctx.rsp),
         uc_sigmask,
         handler,
         restorer,
-        &mut buf,
+        buf,
     )
     .is_err()
     {
@@ -2137,34 +2844,28 @@ pub(super) fn finish_signal_tail_step(
     // A copy_to_user fault (unmapped / over-grown stack) is fatal SIGSEGV — NEVER
     // EFAULT back into the interrupted context, and NEVER a catchable SIGSEGV here
     // (that would recurse). The pending bit is still set; we do not return.
-    if copy_to_user(layout.frame_base as *mut u8, &buf).is_err() {
+    if copy_to_user(layout.frame_base as *mut u8, buf).is_err() {
         drop(proc_arc);
         crate::process::terminate_group_self_and_halt(pid, 139);
     }
 
-    // Phase 3: COMMIT — redirect the live frame to the handler. Only AFTER this
-    // succeeds do we mutate the PCB (clear pending, raise the blocked mask, mark
-    // in-handler), so a failed frame mutation leaves pending/blocked untouched.
-    let committed = with_current_syscall_frame_mut(pid, |frame, _fx| {
-        frame.rcx = handler; // user RIP (SYSRET reads RCX)
-        frame.rsp = layout.frame_base; // handler entry RSP (%16 == 8)
-        frame.rdi = sig.as_u8() as u64; // arg0 = signum
-        frame.rsi = layout.siginfo_va; // arg1 = &siginfo
-        frame.rdx = layout.uc_va; // arg2 = &ucontext
-                                  // Handler-entry RFLAGS: sanitize the interrupted flags (clear DF/TF/IOPL,
-                                  // force IF). The ORIGINAL flags are saved into the sigframe's mcontext.EFLAGS.
-        frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
-    });
-    if committed.is_none() {
-        // The frame vanished between build and commit (must not happen at the tail):
-        // the sigframe bytes are on the user stack but control flow is unchanged, so
-        // there is no delivery; the pending bit stays set for a later attempt.
-        restore_poll_blocked_locked(&mut proc_arc.lock());
-        return false;
-    }
-
-    let retarget = {
+    // Phase 3: SINGLE-LOCK COMMIT — validate `saved_frame_ptr`, redirect the live
+    // frame to the handler, and mutate PCB state atomically under one PCB lock.
+    let (retarget, has_pending_kill) = {
         let mut proc = proc_arc.lock();
+        if proc.saved_frame_ptr != saved_frame_ptr || proc.saved_frame_owner != pid as u64 {
+            restore_poll_blocked_locked(&mut proc);
+            return false;
+        }
+        unsafe {
+            let frame = &mut *(saved_frame_ptr as *mut SyscallFrame);
+            frame.rcx = handler; // user RIP (SYSRET reads RCX)
+            frame.rsp = layout.frame_base; // handler entry RSP (%16 == 8)
+            frame.rdi = sig.as_u8() as u64; // arg0 = signum
+            frame.rsi = layout.siginfo_va; // arg1 = &siginfo
+            frame.rdx = layout.uc_va; // arg2 = &ucontext
+            frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
+        }
         proc.ptrace_irq_rip_rflags.clear();
         if from_ptrace_inject {
             if proc.ptrace_injected_sig == Some(sig) {
@@ -2203,8 +2904,11 @@ pub(super) fn finish_signal_tail_step(
         }
         // GAP-5 G7 (review D3): the handler's mask may block group signals
         // this task was chosen for; another member takes them over.
-        proc.recalc_shared_signals(false)
-            .then(|| Arc::clone(&proc.thread_group))
+        let retarget = proc
+            .recalc_shared_signals(false)
+            .then(|| Arc::clone(&proc.thread_group));
+        let has_pending_kill = proc.pending_kill.load(AtomicOrdering::Acquire);
+        (retarget, has_pending_kill)
     };
     if let Some(group) = retarget {
         crate::process::retarget_shared_signals(pid, &group);
@@ -2213,8 +2917,10 @@ pub(super) fn finish_signal_tail_step(
     // smp-toctou: a SIGKILL could have raced in during the interrupt-enabled build
     // window. Re-check the pending-kill flag AFTER commit — SIGKILL still wins.
     drop(proc_arc);
-    if let Some(code) = crate::process::take_pending_process_exit(pid) {
-        terminate_self_and_halt(pid, code);
+    if has_pending_kill {
+        if let Some(code) = crate::process::take_pending_process_exit(pid) {
+            terminate_self_and_halt(pid, code);
+        }
     }
     true
 }

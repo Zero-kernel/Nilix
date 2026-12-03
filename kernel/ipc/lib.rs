@@ -238,13 +238,13 @@ fn pipe_create_callback(
     flags: u32,
     entry_proc: Option<&process::ProcessArc>,
 ) -> Result<(i32, i32), SyscallError> {
-    // 获取当前进程（复用 syscall 入口已持有的 ProcessArc，避免重复锁 PROCESS_TABLE）
-    let process = resolve_current_process(entry_proc)?;
-
     // R190-1 FIX: MAC-mediate pipe creation (both pipe and pipe2 land here)
     // before any pipe object, capability or descriptor exists.
-    let subject = kernel_core::lsm_process_ctx_from(&process.lock())?;
-    lsm::hook_ipc_pipe(&subject).map_err(kernel_core::lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let process = resolve_current_process(entry_proc)?;
+        let subject = kernel_core::lsm_process_ctx_from(&process.lock())?;
+        lsm::hook_ipc_pipe(&subject).map_err(kernel_core::lsm_error_to_syscall)?;
+    }
 
     // 创建管道（锁外 — 对象创建没有 cap/fd 副作用）
     let pipe_flags = PipeFlags {
@@ -284,9 +284,7 @@ fn pipe_create_callback(
     // `remove_fd` uncharge itself stays under the lock (it reverses THIS
     // call's charge); only the object teardown is deferred.
     let mut rollback_outside: [Option<PipeHandle>; 2] = [None, None];
-    let alloc_result: Result<(i32, i32), SyscallError> = 'install: {
-        let mut proc = process.lock(); // SINGLE lock acquisition (CRITICAL-1)
-
+    let mut install_on_proc = |proc: &mut process::Process| -> Result<(i32, i32), SyscallError> {
         // RF186-7/RF186-12: keep the exact credential identity read-locked
         // through mediation and both cap/FD publications, and route every raw
         // production-table mutation through the kernel-core broker.
@@ -297,19 +295,14 @@ fn pipe_create_callback(
         let write_authorization = read_authorization.derive();
         let pipe_id = read_handle.as_ref().expect("private read handle").pipe_id();
 
-        // Reserve both admitted FD-table slots and files.max charges before
-        // allocating either capability. Both later publications are therefore
-        // allocation-free and cannot partially fail.
-        let Some(read_fd) = proc.reserve_fd_with_cloexec(pipe_flags.cloexec) else {
+        // Reserve both admitted FD-table slots and files.max charges under ONE
+        // `FilesTable` lock before allocating either capability. Both later
+        // publications are therefore allocation-free and cannot partially fail.
+        let Some((read_fd, write_fd)) = proc.reserve_fd_pair_with_cloexec(pipe_flags.cloexec)
+        else {
             rollback_outside[0] = read_handle.take();
             rollback_outside[1] = write_handle.take();
-            break 'install Err(SyscallError::EMFILE);
-        };
-        let Some(write_fd) = proc.reserve_fd_with_cloexec(pipe_flags.cloexec) else {
-            assert!(proc.cancel_fd_reservation(read_fd));
-            rollback_outside[0] = read_handle.take();
-            rollback_outside[1] = write_handle.take();
-            break 'install Err(SyscallError::EMFILE);
+            return Err(SyscallError::EMFILE);
         };
 
         // Reserve BOTH capability identities before either becomes visible.
@@ -320,14 +313,14 @@ fn pipe_create_callback(
         let (read_capability, write_capability) = match prepare_pipe_capability_pair(
             || {
                 kernel_core::prepare_process_cap_allocation_authorized(
-                    &proc,
+                    proc,
                     &cap_authority,
                     read_authorization,
                 )
             },
             || {
                 kernel_core::prepare_process_cap_allocation_authorized(
-                    &proc,
+                    proc,
                     &cap_authority,
                     write_authorization,
                 )
@@ -335,10 +328,10 @@ fn pipe_create_callback(
         ) {
             Ok(reservations) => reservations,
             Err(e) => {
-                cancel_pipe_fd_pair(&mut proc, read_fd, write_fd);
+                cancel_pipe_fd_pair(proc, read_fd, write_fd);
                 rollback_outside[0] = read_handle.take();
                 rollback_outside[1] = write_handle.take();
-                break 'install Err(e);
+                return Err(e);
             }
         };
         let read_cap = read_capability.cap_id();
@@ -364,10 +357,7 @@ fn pipe_create_callback(
             .expect("prepared write descriptor")
             .finalize(write_handle.take().expect("private write handle"));
 
-        proc.install_reserved_fd(read_fd, read_descriptor)
-            .unwrap_or_else(|_| panic!("reserved pipe read FD commit failed"));
-        proc.install_reserved_fd(write_fd, write_descriptor)
-            .unwrap_or_else(|_| panic!("reserved pipe write FD commit failed"));
+        proc.install_reserved_fd_pair(read_fd, read_descriptor, write_fd, write_descriptor);
 
         // Both descriptor publications are complete and all remaining work is
         // allocation-free. Publish both reserved capabilities, then audit both
@@ -392,6 +382,23 @@ fn pipe_create_callback(
         debug_assert_eq!(audited_write_cap, write_cap);
 
         Ok((read_fd, write_fd))
+    };
+    let alloc_result: Result<(i32, i32), SyscallError> = match entry_proc {
+        Some(proc_arc) => {
+            let mut proc = proc_arc.lock();
+            install_on_proc(&mut proc)
+        }
+        None => {
+            let pid = process::current_pid().ok_or(SyscallError::ESRCH)?;
+            match process::with_current_process_locked(pid, |proc| install_on_proc(proc)) {
+                Some(res) => res,
+                None => {
+                    let proc_arc = process::get_process(pid).ok_or(SyscallError::ESRCH)?;
+                    let mut proc = proc_arc.lock();
+                    install_on_proc(&mut proc)
+                }
+            }
+        }
     };
     // Process lock released — rollback PipeHandles (if any) drop HERE.
     drop(rollback_outside);

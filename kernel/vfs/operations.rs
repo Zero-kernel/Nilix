@@ -21,6 +21,7 @@ struct OpenPathCacheEntry {
     uid: u32,
     gid: u32,
     path_len: u8,
+    follow: bool,
     path: [u8; OPEN_PATH_CACHE_MAX_LEN],
     mount: Arc<Mount>,
     inode: Arc<dyn Inode>,
@@ -76,6 +77,9 @@ fn open_path_cache_cpu() -> usize {
 /// directory/mount edge). Entries are moved onto the stack and dropped AFTER
 /// releasing each leaf bank lock.
 pub(crate) fn clear_open_path_cache() {
+    if OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let mut mask = OPEN_PATH_CACHE_DIRTY_MASK.swap(0, Ordering::AcqRel);
     while mask != 0 {
         let cpu = mask.trailing_zeros() as usize;
@@ -92,6 +96,7 @@ pub(crate) fn clear_open_path_cache() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn probe_open_path_cache(
     topology_seq: u64,
@@ -100,6 +105,7 @@ fn probe_open_path_cache(
     root_ino: u64,
     uid: u32,
     gid: u32,
+    follow: bool,
     name: &str,
 ) -> Option<ResolvedPath> {
     let cpu = open_path_cache_cpu();
@@ -111,6 +117,7 @@ fn probe_open_path_cache(
     let bank = OPEN_PATH_CACHE[cpu].bank.try_lock()?;
     for entry in bank.slots.iter().flatten() {
         if entry.path_len as usize == len
+            && entry.follow == follow
             && entry.topology_seq == topology_seq
             && entry.view_epoch == view_epoch
             && entry.root_mount_id == root_mount_id
@@ -138,6 +145,7 @@ fn insert_open_path_cache(
     root_ino: u64,
     uid: u32,
     gid: u32,
+    follow: bool,
     name: &str,
     resolved: &ResolvedPath,
 ) {
@@ -159,6 +167,7 @@ fn insert_open_path_cache(
         uid,
         gid,
         path_len: bytes.len() as u8,
+        follow,
         path: path_buf,
         mount: Arc::clone(&resolved.mount),
         inode: Arc::clone(&resolved.inode),
@@ -1728,11 +1737,895 @@ impl Vfs {
         context: &OperationContext,
         observe: impl FnOnce(&MountView) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
+        if context.is_root_mount_ns() {
+            if let Some(table) = self.root_mount_table.get() {
+                let _topology = topology::read();
+                let view = table.view.read();
+                context.revalidate()?;
+                return observe(&view);
+            }
+        }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
         let view = table.view.read();
         context.revalidate()?;
         observe(&view)
+    }
+
+    #[inline]
+    fn resolve_abs_root_cached(
+        view: &MountView,
+        name: &str,
+        final_link: FinalLink,
+        euid: u32,
+        egid: u32,
+    ) -> Result<Option<ResolvedPath>, FsError> {
+        let follow = matches!(final_link, FinalLink::Follow);
+        let cache_ok = name.starts_with('/')
+            && !name.ends_with('/')
+            && name.len() <= OPEN_PATH_CACHE_MAX_LEN
+            && !name.contains('\0');
+        if cache_ok {
+            if let Ok(root) = view.root_path() {
+                let seq = topology::structural_sequence();
+                let root_mnt_id = root.mount.id;
+                let root_ino = root.inode.ino();
+                if let Some(hit) = probe_open_path_cache(
+                    seq,
+                    view.epoch,
+                    root_mnt_id,
+                    root_ino,
+                    euid,
+                    egid,
+                    follow,
+                    name,
+                ) {
+                    return Ok(Some(hit));
+                }
+                let Some(resolved) =
+                    path::resolve_abs_root_fast(view, name, final_link, euid, egid)?
+                else {
+                    return Ok(None);
+                };
+                insert_open_path_cache(
+                    seq,
+                    view.epoch,
+                    root_mnt_id,
+                    root_ino,
+                    euid,
+                    egid,
+                    follow,
+                    name,
+                    &resolved,
+                );
+                return Ok(Some(resolved));
+            }
+        }
+        path::resolve_abs_root_fast(view, name, final_link, euid, egid)
+    }
+
+    /// Zero-`OperationContext` fast path for `stat`/`lstat`/`newfstatat`/`statx`
+    /// on absolute paths in root mount/user namespace with default root & empty groups.
+    pub fn fast_stat_abs(
+        &self,
+        name: &str,
+        follow: bool,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<(Stat, u64)>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let final_link = if follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        let resolved = {
+            let _topology = topology::read();
+            let view = table.view.read();
+            if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                return Ok(None);
+            }
+            match Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)? {
+                Some(r) => r,
+                None => return Ok(None),
+            }
+        };
+        resolved.mount.clear_expire_mark();
+        let stat = resolved.inode.stat()?;
+        Ok(Some((stat, resolved.mount.id)))
+    }
+
+    /// Zero-`OperationContext` fast path for `access`/`faccessat2` on absolute paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_access_abs(
+        &self,
+        name: &str,
+        mode: i32,
+        follow: bool,
+        check_uid: u32,
+        check_gid: u32,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        if mode & !7 != 0 {
+            return Err(FsError::Invalid);
+        }
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let final_link = if follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        let _topology = topology::read();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let Some(resolved) = Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        resolved.mount.clear_expire_mark();
+        let stat = resolved.inode.stat()?;
+        if (mode & 2 != 0)
+            && resolved.mount.is_readonly()
+            && !matches!(
+                stat.mode.file_type,
+                FileType::CharDevice | FileType::BlockDevice | FileType::Fifo | FileType::Socket
+            )
+        {
+            return Err(FsError::ReadOnly);
+        }
+        if (mode & 1 != 0) && stat.mode.is_file() && resolved.mount.is_noexec() {
+            return Err(FsError::PermDenied);
+        }
+        if !permission_bits_allow(
+            check_uid,
+            check_gid,
+            &[],
+            &stat,
+            mode & 4 != 0,
+            mode & 2 != 0,
+            mode & 1 != 0,
+        ) {
+            return Err(FsError::PermDenied);
+        }
+        Ok(Some(()))
+    }
+
+    /// Zero-`OperationContext` fast path for `readlink`/`readlinkat` on absolute paths.
+    pub fn fast_readlink_abs_into(
+        &self,
+        name: &str,
+        dst: &mut [u8],
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<usize>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let resolved = {
+            let _topology = topology::read();
+            let view = table.view.read();
+            if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                return Ok(None);
+            }
+            match Self::resolve_abs_root_cached(&view, name, FinalLink::Return, euid, egid)? {
+                Some(r) => r,
+                None => return Ok(None),
+            }
+        };
+        resolved.mount.clear_expire_mark();
+        if !resolved.inode.is_symlink() {
+            return Err(FsError::Invalid);
+        }
+        let mut small = [0u8; 256];
+        let size = resolved.inode.read_at(0, &mut small)?;
+        if size >= small.len() {
+            return Ok(None);
+        }
+        core::str::from_utf8(&small[..size]).map_err(|_| FsError::Invalid)?;
+        let copy_len = size.min(dst.len());
+        dst[..copy_len].copy_from_slice(&small[..copy_len]);
+        Ok(Some(copy_len))
+    }
+
+    /// Zero-`OperationContext` fast path for `statfs` on absolute paths.
+    pub fn fast_statfs_abs(
+        &self,
+        name: &str,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<crate::types::FsStat>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let resolved = {
+            let _topology = topology::read();
+            let view = table.view.read();
+            if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                return Ok(None);
+            }
+            match path::resolve_abs_root_fast(&view, name, FinalLink::Follow, euid, egid)? {
+                Some(r) => r,
+                None => return Ok(None),
+            }
+        };
+        resolved.mount.clear_expire_mark();
+        let mut stat = resolved.mount.fs.statfs()?;
+        stat.f_flags |= resolved.mount.statfs_flags();
+        Ok(Some(stat))
+    }
+
+    /// Zero-`OperationContext` fast path for pure `O_RDONLY` opens on existing
+    /// regular files via absolute paths in root mount/user namespace.
+    pub fn fast_open_rdonly_abs(
+        &self,
+        name: &str,
+        open_flags: u32,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<FileDescriptor>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::new(open_flags);
+        // Only handle pure read-only non-creating, non-truncating, non-path,
+        // non-directory-only opens of existing regular files.
+        const ALLOWED_MASK: u32 = 0o2000000 // O_CLOEXEC
+            | OpenFlags::O_NONBLOCK
+            | OpenFlags::O_NOFOLLOW
+            | 0o1000000 // O_NOATIME
+            | 0o100000; // O_LARGEFILE
+        if (open_flags & !ALLOWED_MASK) != 0 {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let final_link = if flags.is_nofollow() {
+            FinalLink::Return
+        } else {
+            FinalLink::Follow
+        };
+        let resolved = {
+            let _topology = topology::read();
+            let view = table.view.read();
+            if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                return Ok(None);
+            }
+            match Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)? {
+                Some(r) => r,
+                None => return Ok(None),
+            }
+        };
+        if resolved.inode.is_symlink() {
+            return Err(FsError::SymlinkLoop);
+        }
+        let stat = resolved.inode.stat()?;
+        if stat.mode.file_type != FileType::Regular {
+            return Ok(None);
+        }
+        if !permission_bits_allow(euid, egid, &[], &stat, true, false, false) {
+            return Err(FsError::PermDenied);
+        }
+        resolved.mount.clear_expire_mark();
+        let prepared = PreparedFileHandle::try_new()?.bind_mount_only_owned(resolved.mount);
+        let fd = prepared.finalize(resolved.inode, flags, true);
+        Ok(Some(fd))
+    }
+
+    /// Zero-`OperationContext` single-lock fast path for creating a brand-new
+    /// regular file (`open`/`openat` with `O_CREAT`) on an absolute path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_open_create_abs(
+        &self,
+        name: &str,
+        open_flags: u32,
+        mode: u32,
+        umask: u16,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<FileDescriptor>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::new(open_flags);
+        const ALLOWED_MASK: u32 = OpenFlags::O_ACCMODE
+            | OpenFlags::O_CREAT
+            | OpenFlags::O_EXCL
+            | OpenFlags::O_TRUNC
+            | OpenFlags::O_APPEND
+            | OpenFlags::O_NONBLOCK
+            | OpenFlags::O_NOFOLLOW
+            | 0o2000000 // O_CLOEXEC
+            | 0o100000; // O_LARGEFILE
+        if (open_flags & !ALLOWED_MASK) != 0 || !flags.is_create() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let prepared = PreparedFileHandle::try_new()?;
+        let (mount, inode, writer_guard) = {
+            let topology = topology::write();
+            let view = table.view.read();
+            if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                return Ok(None);
+            }
+            let Some((parent, leaf, trailing)) =
+                path::resolve_parent_abs_root_fast(&view, name, euid, egid)?
+            else {
+                return Ok(None);
+            };
+            if trailing {
+                return Err(FsError::IsDir);
+            }
+            if parent.mount.fs.lookup(&parent.inode, leaf).is_ok() {
+                if flags.is_exclusive() {
+                    return Err(FsError::Exists);
+                }
+                return Ok(None);
+            }
+            if parent.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let parent_stat = parent.inode.stat()?;
+            if (parent_stat.mode.perm & 0o2000) != 0 {
+                return Ok(None);
+            }
+            if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
+                return Err(FsError::PermDenied);
+            }
+            let writer_guard = if flags.is_writable() || flags.is_truncate() {
+                Some(crate::path::MountWriterGuard::try_acquire(&parent.mount)?)
+            } else {
+                None
+            };
+            let eff_perm = ((mode as u16) & 0o7777) & !umask;
+            let mutation = topology.setup(euid, egid);
+            let inode = parent.mount.fs.create(
+                &parent.inode,
+                leaf,
+                FileMode::regular(eff_perm),
+                &mutation,
+            )?;
+            parent.mount.clear_expire_mark();
+            (parent.mount, inode, writer_guard)
+        };
+        let prepared = prepared
+            .with_writer_guard(writer_guard)
+            .bind_mount_only_owned(mount);
+        let fd = inode.open(flags, prepared)?;
+        Ok(Some(fd))
+    }
+
+    /// Zero-`OperationContext` single-lock fast path for `mkdir`/`mkdirat(AT_FDCWD, abs, mode)`.
+    pub fn fast_mkdir_abs(
+        &self,
+        name: &str,
+        mode: u32,
+        umask: u16,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let topology = topology::write();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let Some((parent, leaf, _trailing)) =
+            path::resolve_parent_abs_root_fast(&view, name, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        if parent.mount.fs.lookup(&parent.inode, leaf).is_ok() {
+            return Err(FsError::Exists);
+        }
+        if parent.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let parent_stat = parent.inode.stat()?;
+        if (parent_stat.mode.perm & 0o2000) != 0 {
+            return Ok(None);
+        }
+        if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
+            return Err(FsError::PermDenied);
+        }
+        let eff_perm = ((mode as u16) & 0o7777) & !umask;
+        let mutation = topology.setup(euid, egid);
+        let _ = parent.mount.fs.create(
+            &parent.inode,
+            leaf,
+            FileMode::directory(eff_perm),
+            &mutation,
+        )?;
+        parent.mount.clear_expire_mark();
+        Ok(Some(()))
+    }
+
+    /// Zero-`OperationContext` single-lock fast path for `chmod`/`fchmodat` on
+    /// absolute paths in root mount/user namespace with empty groups and
+    /// permissive LSM.
+    pub fn fast_chmod_abs(
+        &self,
+        name: &str,
+        mode: u32,
+        nofollow: bool,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let final_link = if nofollow {
+            FinalLink::Return
+        } else {
+            FinalLink::Follow
+        };
+        let mut topology = topology::write_inode_metadata();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let Some(resolved) = Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        resolved.mount.clear_expire_mark();
+        if resolved.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let stat = resolved.inode.stat()?;
+        if stat.mode.is_symlink() {
+            return Err(FsError::OpNotSupp);
+        }
+        if euid != 0 && euid != stat.uid {
+            return Err(FsError::NotPermitted);
+        }
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
+        let mut new_perm = (mode & 0o7777) as u16;
+        if euid != 0 && (new_perm & 0o2000 != 0) && egid != stat.gid {
+            new_perm &= !0o2000;
+        }
+        let mutation = topology.setup(euid, egid);
+        let attr = crate::types::SetAttr {
+            mode: Some(new_perm),
+            ..Default::default()
+        };
+        resolved.inode.setattr(&attr, &mutation)?;
+        Ok(Some(()))
+    }
+
+    /// Zero-`OperationContext` single-lock fast path for `utimensat(AT_FDCWD, abs, ...)`
+    /// in root mount/user namespace with empty groups and permissive LSM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_utimens_abs(
+        &self,
+        name: &str,
+        atime: kernel_core::syscall::VfsUtimeSpec,
+        mtime: kernel_core::syscall::VfsUtimeSpec,
+        nofollow: bool,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        use kernel_core::syscall::VfsUtimeSpec;
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let final_link = if nofollow {
+            FinalLink::Return
+        } else {
+            FinalLink::Follow
+        };
+        let both_omit = matches!(atime, VfsUtimeSpec::Omit) && matches!(mtime, VfsUtimeSpec::Omit);
+        let topology = topology::write();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let Some(resolved) = path::resolve_abs_root_fast(&view, name, final_link, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        resolved.mount.clear_expire_mark();
+        if both_omit {
+            let _ = resolved.inode.stat()?;
+            return Ok(Some(()));
+        }
+        if resolved.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let has_explicit_set =
+            matches!(atime, VfsUtimeSpec::Set { .. }) || matches!(mtime, VfsUtimeSpec::Set { .. });
+        let stat = resolved.inode.stat()?;
+        if euid != 0 && euid != stat.uid {
+            if has_explicit_set {
+                return Err(FsError::NotPermitted);
+            }
+            if !permission_bits_allow(euid, egid, &[], &stat, false, true, false) {
+                return Err(FsError::PermDenied);
+            }
+        }
+        let need_now = matches!(atime, VfsUtimeSpec::Now) || matches!(mtime, VfsUtimeSpec::Now);
+        let now = if need_now {
+            crate::types::TimeSpec::realtime_now()
+        } else {
+            crate::types::TimeSpec { sec: 0, nsec: 0 }
+        };
+        let to_ts = |spec: VfsUtimeSpec| -> Option<crate::types::TimeSpec> {
+            match spec {
+                VfsUtimeSpec::Omit => None,
+                VfsUtimeSpec::Now => Some(now),
+                VfsUtimeSpec::Set { sec, nsec } => Some(crate::types::TimeSpec { sec, nsec }),
+            }
+        };
+        let mutation = topology.setup(euid, egid);
+        let attr = crate::types::SetAttr {
+            atime: to_ts(atime),
+            mtime: to_ts(mtime),
+            ..Default::default()
+        };
+        resolved.inode.setattr(&attr, &mutation)?;
+        Ok(Some(()))
+    }
+
+    /// Zero-`OperationContext` single-lock fast path for `unlink`/`unlinkat(AT_FDCWD, abs, 0)`.
+    pub fn fast_unlink_abs(
+        &self,
+        name: &str,
+        must_dir: Option<bool>,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let topology = topology::write();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let Some((parent, leaf, trailing)) =
+            path::resolve_parent_abs_root_fast(&view, name, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        let victim = parent.mount.fs.lookup(&parent.inode, leaf)?;
+        let parent_stat = parent.inode.stat()?;
+        let child_stat = victim.stat()?;
+        if trailing && !child_stat.mode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
+            return Err(FsError::PermDenied);
+        }
+        if parent_stat.mode.perm & 0o1000 != 0
+            && euid != 0
+            && euid != parent_stat.uid
+            && euid != child_stat.uid
+        {
+            return Err(FsError::PermDenied);
+        }
+        if victim.is_dir() && self.covered_in_any_namespace(&victim) {
+            return Err(FsError::Busy);
+        }
+        parent.mount.clear_expire_mark();
+        if parent.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let victim_ino = victim.ino();
+        drop(victim);
+        let mutation = topology.setup(euid, egid);
+        parent
+            .mount
+            .fs
+            .unlink(&parent.inode, leaf, victim_ino, must_dir, &mutation)?;
+        if !self.exec_handles.read().is_empty() {
+            self.notify_exec_handles_unlinked(&parent, leaf);
+        }
+        Ok(Some(()))
+    }
+
+    /// Zero-`OperationContext` single-lock fast path for `link`/`linkat(AT_FDCWD, abs, AT_FDCWD, abs, 0)`.
+    pub fn fast_link_abs(
+        &self,
+        oldpath: &str,
+        newpath: &str,
+        follow: bool,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let final_link = if follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        let topology = topology::write();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let (target, new_parent, new_name) =
+            if let (Some((old_dir, old_leaf)), Some((new_dir, _))) =
+                (oldpath.rsplit_once('/'), newpath.rsplit_once('/'))
+            {
+                if old_dir == new_dir
+                    && !old_leaf.is_empty()
+                    && old_leaf != "."
+                    && old_leaf != ".."
+                    && !old_leaf.contains('\0')
+                {
+                    let Some((new_parent, new_name, trailing)) =
+                        path::resolve_parent_abs_root_fast(&view, newpath, euid, egid)?
+                    else {
+                        return Ok(None);
+                    };
+                    if trailing {
+                        return Err(FsError::NotDir);
+                    }
+                    let old_inode = new_parent.mount.fs.lookup(&new_parent.inode, old_leaf)?;
+                    if follow && old_inode.is_symlink() {
+                        let Some(target) =
+                            path::resolve_abs_root_fast(&view, oldpath, final_link, euid, egid)?
+                        else {
+                            return Ok(None);
+                        };
+                        (target, new_parent, new_name)
+                    } else {
+                        let target = ResolvedPath {
+                            mount: Arc::clone(&new_parent.mount),
+                            inode: old_inode,
+                            epoch: new_parent.epoch,
+                        };
+                        (target, new_parent, new_name)
+                    }
+                } else {
+                    let Some(target) =
+                        path::resolve_abs_root_fast(&view, oldpath, final_link, euid, egid)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some((new_parent, new_name, trailing)) =
+                        path::resolve_parent_abs_root_fast(&view, newpath, euid, egid)?
+                    else {
+                        return Ok(None);
+                    };
+                    if trailing {
+                        return Err(FsError::NotDir);
+                    }
+                    (target, new_parent, new_name)
+                }
+            } else {
+                let Some(target) =
+                    path::resolve_abs_root_fast(&view, oldpath, final_link, euid, egid)?
+                else {
+                    return Ok(None);
+                };
+                let Some((new_parent, new_name, trailing)) =
+                    path::resolve_parent_abs_root_fast(&view, newpath, euid, egid)?
+                else {
+                    return Ok(None);
+                };
+                if trailing {
+                    return Err(FsError::NotDir);
+                }
+                (target, new_parent, new_name)
+            };
+        if target.mount.id != new_parent.mount.id
+            || !Arc::ptr_eq(&target.mount.state, &new_parent.mount.state)
+        {
+            return Err(FsError::CrossDev);
+        }
+        if target.inode.is_dir() {
+            return Err(FsError::NotPermitted);
+        }
+        let parent_stat = new_parent.inode.stat()?;
+        if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
+            return Err(FsError::PermDenied);
+        }
+        new_parent.mount.clear_expire_mark();
+        if new_parent.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let mutation = topology.setup(euid, egid);
+        new_parent
+            .mount
+            .fs
+            .link(&new_parent.inode, new_name, &target.inode, &mutation)?;
+        Ok(Some(()))
+    }
+
+    /// Zero-`OperationContext` single-lock fast path for `rename`/`renameat(AT_FDCWD, abs, AT_FDCWD, abs)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_rename_abs(
+        &self,
+        oldpath: &str,
+        newpath: &str,
+        noreplace: bool,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Result<Option<()>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(table) = self.root_mount_table.get() else {
+            return Ok(None);
+        };
+        let topology = topology::write();
+        let view = table.view.read();
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return Ok(None);
+        }
+        let Some((old_parent, old_name, old_trailing)) =
+            path::resolve_parent_abs_root_fast(&view, oldpath, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        let Some((new_parent, new_name, new_trailing)) =
+            path::resolve_parent_abs_root_fast(&view, newpath, euid, egid)?
+        else {
+            return Ok(None);
+        };
+        if old_parent.mount.id != new_parent.mount.id
+            || !Arc::ptr_eq(&old_parent.mount.state, &new_parent.mount.state)
+        {
+            return Err(FsError::CrossDev);
+        }
+        let fs = &old_parent.mount.fs;
+        let source = fs.lookup(&old_parent.inode, old_name)?;
+        let dest = match fs.lookup(&new_parent.inode, new_name) {
+            Ok(inode) => Some(inode),
+            Err(FsError::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        let source_stat = source.stat()?;
+        if (old_trailing || new_trailing) && !source_stat.mode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        let old_stat = old_parent.inode.stat()?;
+        let new_stat = new_parent.inode.stat()?;
+        if !permission_bits_allow(euid, egid, &[], &old_stat, false, true, true)
+            || !permission_bits_allow(euid, egid, &[], &new_stat, false, true, true)
+        {
+            return Err(FsError::PermDenied);
+        }
+        if old_stat.mode.perm & 0o1000 != 0
+            && euid != 0
+            && euid != old_stat.uid
+            && euid != source_stat.uid
+        {
+            return Err(FsError::PermDenied);
+        }
+        if let Some(dest_inode) = &dest {
+            let dest_stat = dest_inode.stat()?;
+            if new_stat.mode.perm & 0o1000 != 0
+                && euid != 0
+                && euid != new_stat.uid
+                && euid != dest_stat.uid
+            {
+                return Err(FsError::PermDenied);
+            }
+            if dest_inode.is_dir() && self.covered_in_any_namespace(dest_inode) {
+                return Err(FsError::Busy);
+            }
+        }
+        old_parent.mount.clear_expire_mark();
+        if old_parent.mount.is_readonly() || new_parent.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        let need_exec_notify = !self.exec_handles.read().is_empty();
+        let prepared_exec_name = if need_exec_notify {
+            Some(crate::path::ExecEntryName::try_new(new_name)?)
+        } else {
+            None
+        };
+        let mutation = topology.setup(euid, egid);
+        old_parent.mount.fs.rename(
+            &old_parent.inode,
+            old_name,
+            &new_parent.inode,
+            new_name,
+            noreplace,
+            source.ino(),
+            dest.as_ref().map(|d| d.ino()),
+            &mutation,
+        )?;
+        let same_inode_noop = dest
+            .as_ref()
+            .is_some_and(|d| d.fs_id() == source.fs_id() && d.ino() == source.ino());
+        if !same_inode_noop {
+            if let Some(prepared) = prepared_exec_name {
+                self.notify_exec_handles_renamed(
+                    &old_parent,
+                    old_name,
+                    &new_parent,
+                    &prepared,
+                    &source,
+                );
+            }
+        }
+        Ok(Some(()))
+    }
+
+    /// Zero-heap `getcwd(2)` fast path into a caller stack buffer.
+    pub fn fast_getcwd_into(&self, dst: &mut [u8]) -> Result<usize, FsError> {
+        let pid = kernel_core::current_pid().ok_or(FsError::PermDenied)?;
+        let root_mnt_ns_id = ROOT_MNT_NAMESPACE.id();
+        let (fs, is_root_ns, ns_opt) =
+            kernel_core::process::with_current_process_locked(pid, |proc| {
+                let is_root = proc.mount_ns.id() == root_mnt_ns_id;
+                let ns = if is_root {
+                    None
+                } else {
+                    Some(proc.mount_ns.clone())
+                };
+                (proc.fs.state(), is_root, ns)
+            })
+            .ok_or(FsError::PermDenied)?;
+        if is_root_ns {
+            if let Some(table) = self.root_mount_table.get() {
+                let _topology = topology::read();
+                let view = table.view.read();
+                return path::render_cwd_into(&fs, &view, dst);
+            }
+        }
+        let ns = ns_opt.as_ref().unwrap_or(&*ROOT_MNT_NAMESPACE);
+        let table = self.ensure_namespace_table(ns)?;
+        let _topology = topology::read();
+        let view = table.view.read();
+        path::render_cwd_into(&fs, &view, dst)
     }
 
     pub fn lookup_path(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
@@ -2030,6 +2923,7 @@ impl Vfs {
                         root_ino,
                         context.uid,
                         context.gid,
+                        matches!(final_link, FinalLink::Follow),
                         name,
                     ) {
                         let (st, g) = check_file(&hit)?;
@@ -2048,6 +2942,7 @@ impl Vfs {
                                 root_ino,
                                 context.uid,
                                 context.gid,
+                                matches!(final_link, FinalLink::Follow),
                                 name,
                                 &resolved_path,
                             );
@@ -2349,31 +3244,41 @@ impl Vfs {
         mode: FileMode,
         context: OperationContext,
     ) -> Result<Arc<dyn Inode>, FsError> {
-        let (parent, name, trailing) =
-            self.observe(&context, |view| path::resolve_parent(&context, view, input))?;
-        if trailing && !mode.is_dir() {
-            return Err(FsError::NotDir);
-        }
-        let stat = parent.inode.stat()?;
-        if !context.permits(&stat, false, true, true) {
-            return Err(FsError::PermDenied);
-        }
         let mode = context.creation_mode(mode);
-        if mode.is_dir() {
-            lsm::hook_file_mkdir(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
-                .map_err(|_| FsError::PermDenied)?;
+        let preflight = if lsm::is_permissive_noop() {
+            None
         } else {
-            lsm::hook_file_create(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
-                .map_err(|_| FsError::PermDenied)?;
-        }
+            let (parent, name, trailing) =
+                self.observe(&context, |view| path::resolve_parent(&context, view, input))?;
+            if trailing && !mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            let stat = parent.inode.stat()?;
+            if !context.permits(&stat, false, true, true) {
+                return Err(FsError::PermDenied);
+            }
+            if mode.is_dir() {
+                lsm::hook_file_mkdir(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
+                    .map_err(|_| FsError::PermDenied)?;
+            } else {
+                lsm::hook_file_create(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
+                    .map_err(|_| FsError::PermDenied)?;
+            }
+            Some((parent, name))
+        };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
-        let (current, current_name, _) = path::resolve_parent(&context, &view, input)?;
-        if !current.same(&parent) || current_name != name {
-            return Err(FsError::Again);
+        let (current, current_name, trailing) = path::resolve_parent(&context, &view, input)?;
+        if trailing && !mode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if let Some((parent, name)) = preflight {
+            if !current.same(&parent) || current_name != name {
+                return Err(FsError::Again);
+            }
         }
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
@@ -2385,10 +3290,10 @@ impl Vfs {
         current
             .mount
             .fs
-            .create(&current.inode, &name, mode, &mutation)
+            .create(&current.inode, &current_name, mode, &mutation)
     }
     pub fn create(&self, name: &str, mode: FileMode) -> Result<Arc<dyn Inode>, FsError> {
-        self.create_using(name, mode, OperationContext::current()?)
+        self.create_using(name, mode, OperationContext::current_for_path(name)?)
     }
     pub fn create_trusted(&self, name: &str, mode: FileMode) -> Result<Arc<dyn Inode>, FsError> {
         self.create_using(name, mode, self.trusted_context(&ROOT_MNT_NAMESPACE)?)
@@ -2469,6 +3374,9 @@ impl Vfs {
     }
 
     fn covered_in_any_namespace(&self, inode: &Arc<dyn Inode>) -> bool {
+        if !inode.is_dir() {
+            return false;
+        }
         self.mount_tables.read().values().any(|table| {
             table.view.read().mounts.values().any(|mount| {
                 mount
@@ -2511,22 +3419,33 @@ impl Vfs {
             Self::sticky(&context, &stat, &child)?;
             Ok((parent, name, victim))
         };
-        let (parent, name, victim) = self.observe(&context, plan)?;
-        if must_dir == Some(true) {
-            lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
-                .map_err(|_| FsError::PermDenied)?;
+        let preflight = if lsm::is_permissive_noop() {
+            None
         } else {
-            lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
-                .map_err(|_| FsError::PermDenied)?;
-        }
+            let (parent, name, victim) = self.observe(&context, plan)?;
+            if must_dir == Some(true) {
+                lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
+                    .map_err(|_| FsError::PermDenied)?;
+            } else {
+                lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
+                    .map_err(|_| FsError::PermDenied)?;
+            }
+            Some((parent, name, victim))
+        };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
         let (current, current_name, current_victim) = plan(&view)?;
-        if !current.same(&parent) || current_name != name || current_victim.ino() != victim.ino() {
-            return Err(FsError::Again);
+        if let Some((parent, name, victim)) = preflight {
+            if !current.same(&parent)
+                || current_name != name
+                || current_victim.ino() != victim.ino()
+            {
+                return Err(FsError::Again);
+            }
+            drop(victim);
         }
         if self.covered_in_any_namespace(&current_victim) {
             return Err(FsError::Busy);
@@ -2540,18 +3459,20 @@ impl Vfs {
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
-        let victim_ino = victim.ino();
+        let victim_ino = current_victim.ino();
         drop(current_victim);
-        drop(victim);
-        current
-            .mount
-            .fs
-            .unlink(&current.inode, &name, victim_ino, must_dir, &mutation)?;
-        self.notify_exec_handles_unlinked(&current, &name);
+        current.mount.fs.unlink(
+            &current.inode,
+            &current_name,
+            victim_ino,
+            must_dir,
+            &mutation,
+        )?;
+        self.notify_exec_handles_unlinked(&current, &current_name);
         Ok(())
     }
     pub fn unlink(&self, name: &str, must_dir: Option<bool>) -> Result<(), FsError> {
-        self.unlink_using(name, must_dir, OperationContext::current()?)
+        self.unlink_using(name, must_dir, OperationContext::current_for_path(name)?)
     }
     pub fn unlink_trusted(&self, name: &str, must_dir: Option<bool>) -> Result<(), FsError> {
         self.unlink_using(name, must_dir, self.trusted_context(&ROOT_MNT_NAMESPACE)?)
@@ -2596,16 +3517,21 @@ impl Vfs {
             }
             Ok((old_parent, old_name, new_parent, new_name, source, dest))
         };
-        let (old_parent, old_name, new_parent, new_name, source, dest) =
-            self.observe(&context, plan)?;
-        lsm::hook_file_rename(
-            &context.subject,
-            old_parent.inode.ino(),
-            hash_path(&old_name),
-            new_parent.inode.ino(),
-            hash_path(&new_name),
-        )
-        .map_err(|_| FsError::PermDenied)?;
+        let preflight = if lsm::is_permissive_noop() {
+            None
+        } else {
+            let (old_parent, old_name, new_parent, new_name, source, dest) =
+                self.observe(&context, plan)?;
+            lsm::hook_file_rename(
+                &context.subject,
+                old_parent.inode.ino(),
+                hash_path(&old_name),
+                new_parent.inode.ino(),
+                hash_path(&new_name),
+            )
+            .map_err(|_| FsError::PermDenied)?;
+            Some((old_parent, old_name, new_parent, new_name, source, dest))
+        };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
@@ -2619,15 +3545,17 @@ impl Vfs {
             current_source,
             current_dest,
         ) = plan(&view)?;
-        if !current_old.same(&old_parent)
-            || current_old_name != old_name
-            || !current_new.same(&new_parent)
-            || current_new_name != new_name
-            || current_source.ino() != source.ino()
-            || current_dest.as_ref().map(|inode| inode.ino())
-                != dest.as_ref().map(|inode| inode.ino())
-        {
-            return Err(FsError::Again);
+        if let Some((old_parent, old_name, new_parent, new_name, source, dest)) = preflight {
+            if !current_old.same(&old_parent)
+                || current_old_name != old_name
+                || !current_new.same(&new_parent)
+                || current_new_name != new_name
+                || current_source.ino() != source.ino()
+                || current_dest.as_ref().map(|inode| inode.ino())
+                    != dest.as_ref().map(|inode| inode.ino())
+            {
+                return Err(FsError::Again);
+            }
         }
         if let Some(dest) = &current_dest {
             if self.covered_in_any_namespace(dest) {
@@ -2640,15 +3568,15 @@ impl Vfs {
         if current_old.mount.is_readonly() || current_new.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
-        let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
+        let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
         current_old.mount.fs.rename(
             &current_old.inode,
-            &old_name,
+            &current_old_name,
             &current_new.inode,
-            &new_name,
+            &current_new_name,
             noreplace,
-            source.ino(),
-            dest.as_ref().map(|dest| dest.ino()),
+            current_source.ino(),
+            current_dest.as_ref().map(|dest| dest.ino()),
             &mutation,
         )?;
         // POSIX rename(2): renaming between two distinct hard links to the same
@@ -2659,7 +3587,7 @@ impl Vfs {
         if !same_inode_noop {
             self.notify_exec_handles_renamed(
                 &current_old,
-                &old_name,
+                &current_old_name,
                 &current_new,
                 &prepared_exec_name,
                 &current_source,
@@ -2668,7 +3596,12 @@ impl Vfs {
         Ok(())
     }
     pub fn rename(&self, old: &str, new: &str, noreplace: bool) -> Result<(), FsError> {
-        self.rename_using(old, new, noreplace, OperationContext::current()?)
+        let context = if old.starts_with('/') && new.starts_with('/') {
+            OperationContext::current_for_path(old)?
+        } else {
+            OperationContext::current()?
+        };
+        self.rename_using(old, new, noreplace, context)
     }
     pub fn rename_trusted(&self, old: &str, new: &str, noreplace: bool) -> Result<(), FsError> {
         self.rename_using(
@@ -3049,10 +3982,11 @@ impl Vfs {
     /// Preserve Zero-OS access()'s effective-ID contract. Resolve, test the raw
     /// host inode owner and mediate the requested mask under one credential span.
     pub fn access(&self, name: &str, mode: i32) -> Result<(), FsError> {
-        self.access_authorized(
+        self.access_authorized_inner(
             name,
             mode,
-            OperationContext::current()?,
+            OperationContext::current_for_path(name)?,
+            lsm::is_permissive_noop(),
             |context, path, mask| {
                 lsm::hook_file_permission(&context.subject, path.inode.ino(), mask)
                     .map_err(|_| FsError::PermDenied)
@@ -3065,6 +3999,20 @@ impl Vfs {
         name: &str,
         mode: i32,
         context: OperationContext,
+        authorize: H,
+    ) -> Result<(), FsError>
+    where
+        H: FnOnce(&OperationContext, &ResolvedPath, u32) -> Result<(), FsError>,
+    {
+        self.access_authorized_inner(name, mode, context, false, authorize)
+    }
+
+    fn access_authorized_inner<H>(
+        &self,
+        name: &str,
+        mode: i32,
+        context: OperationContext,
+        permissive_noop: bool,
         authorize: H,
     ) -> Result<(), FsError>
     where
@@ -3108,6 +4056,9 @@ impl Vfs {
         let expected = self.observe(&context, resolve)?;
         // Include F_OK (mask zero); missing context or a denied hook is never
         // interpreted as permission. Reentrant hooks run outside topology locks.
+        if permissive_noop {
+            return Ok(());
+        }
         authorize(&context, &expected, mode as u32)?;
         self.observe(&context, |view| {
             let current = resolve(view)?;
@@ -3318,7 +4269,7 @@ impl Vfs {
         follow: bool,
         empty_path: bool,
     ) -> Result<(Stat, u64), FsError> {
-        let context = OperationContext::current()?;
+        let context = OperationContext::current_for_path(name)?;
         let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)?;
         let final_link = if follow {
             FinalLink::Follow
@@ -3338,8 +4289,10 @@ impl Vfs {
         })?;
         resolved.mount.clear_expire_mark();
         let stat = resolved.inode.stat()?;
-        lsm::hook_file_permission(&context.subject, stat.ino, 0)
-            .map_err(|_| FsError::PermDenied)?;
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, stat.ino, 0)
+                .map_err(|_| FsError::PermDenied)?;
+        }
         Ok((stat, resolved.mount.id))
     }
 
@@ -3452,30 +4405,35 @@ impl Vfs {
         input: &str,
         mode: FileMode,
     ) -> Result<Arc<dyn Inode>, FsError> {
-        let context = OperationContext::current()?;
+        let context = OperationContext::current_for_path(input)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
-        let (parent, name, trailing) = self.observe(&context, |view| {
-            let base = match base_handle.as_ref() {
-                Some(h) => Some(h.resolved_path(view)?),
-                None => None,
-            };
-            path::resolve_parent_at(&context, view, base.as_ref(), input)
-        })?;
-        if trailing && !mode.is_dir() {
-            return Err(FsError::NotDir);
-        }
-        let stat = parent.inode.stat()?;
-        if !context.permits(&stat, false, true, true) {
-            return Err(FsError::PermDenied);
-        }
         let mode = context.creation_mode(mode);
-        if mode.is_dir() {
-            lsm::hook_file_mkdir(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
-                .map_err(|_| FsError::PermDenied)?;
+        let preflight = if lsm::is_permissive_noop() {
+            None
         } else {
-            lsm::hook_file_create(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
-                .map_err(|_| FsError::PermDenied)?;
-        }
+            let (parent, name, trailing) = self.observe(&context, |view| {
+                let base = match base_handle.as_ref() {
+                    Some(h) => Some(h.resolved_path(view)?),
+                    None => None,
+                };
+                path::resolve_parent_at(&context, view, base.as_ref(), input)
+            })?;
+            if trailing && !mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            let stat = parent.inode.stat()?;
+            if !context.permits(&stat, false, true, true) {
+                return Err(FsError::PermDenied);
+            }
+            if mode.is_dir() {
+                lsm::hook_file_mkdir(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
+                    .map_err(|_| FsError::PermDenied)?;
+            } else {
+                lsm::hook_file_create(&context.subject, stat.ino, hash_path(&name), mode.to_raw())
+                    .map_err(|_| FsError::PermDenied)?;
+            }
+            Some((parent, name))
+        };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
@@ -3485,10 +4443,15 @@ impl Vfs {
             Some(h) => Some(h.resolved_path(&view)?),
             None => None,
         };
-        let (current, current_name, _) =
+        let (current, current_name, trailing) =
             path::resolve_parent_at(&context, &view, base.as_ref(), input)?;
-        if !current.same(&parent) || current_name != name {
-            return Err(FsError::Again);
+        if trailing && !mode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if let Some((parent, name)) = preflight {
+            if !current.same(&parent) || current_name != name {
+                return Err(FsError::Again);
+            }
         }
         if !context.permits(&current.inode.stat()?, false, true, true) {
             return Err(FsError::PermDenied);
@@ -3500,7 +4463,7 @@ impl Vfs {
         current
             .mount
             .fs
-            .create(&current.inode, &name, mode, &mutation)
+            .create(&current.inode, &current_name, mode, &mutation)
     }
 
     pub fn unlink_at(
@@ -3509,7 +4472,7 @@ impl Vfs {
         input: &str,
         must_dir: Option<bool>,
     ) -> Result<(), FsError> {
-        let context = OperationContext::current()?;
+        let context = OperationContext::current_for_path(input)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
         let plan = |view: &MountView| {
             let base = match base_handle.as_ref() {
@@ -3530,22 +4493,33 @@ impl Vfs {
             Self::sticky(&context, &stat, &child)?;
             Ok((parent, name, victim))
         };
-        let (parent, name, victim) = self.observe(&context, plan)?;
-        if must_dir == Some(true) {
-            lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
-                .map_err(|_| FsError::PermDenied)?;
+        let preflight = if lsm::is_permissive_noop() {
+            None
         } else {
-            lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
-                .map_err(|_| FsError::PermDenied)?;
-        }
+            let (parent, name, victim) = self.observe(&context, plan)?;
+            if must_dir == Some(true) {
+                lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
+                    .map_err(|_| FsError::PermDenied)?;
+            } else {
+                lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
+                    .map_err(|_| FsError::PermDenied)?;
+            }
+            Some((parent, name, victim))
+        };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
         let (current, current_name, current_victim) = plan(&view)?;
-        if !current.same(&parent) || current_name != name || current_victim.ino() != victim.ino() {
-            return Err(FsError::Again);
+        if let Some((parent, name, victim)) = preflight {
+            if !current.same(&parent)
+                || current_name != name
+                || current_victim.ino() != victim.ino()
+            {
+                return Err(FsError::Again);
+            }
+            drop(victim);
         }
         if self.covered_in_any_namespace(&current_victim) {
             return Err(FsError::Busy);
@@ -3554,14 +4528,16 @@ impl Vfs {
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
-        let victim_ino = victim.ino();
+        let victim_ino = current_victim.ino();
         drop(current_victim);
-        drop(victim);
-        current
-            .mount
-            .fs
-            .unlink(&current.inode, &name, victim_ino, must_dir, &mutation)?;
-        self.notify_exec_handles_unlinked(&current, &name);
+        current.mount.fs.unlink(
+            &current.inode,
+            &current_name,
+            victim_ino,
+            must_dir,
+            &mutation,
+        )?;
+        self.notify_exec_handles_unlinked(&current, &current_name);
         Ok(())
     }
 
@@ -3618,16 +4594,21 @@ impl Vfs {
             }
             Ok((old_parent, old_name, new_parent, new_name, source, dest))
         };
-        let (old_parent, old_name, new_parent, new_name, source, dest) =
-            self.observe(&context, plan)?;
-        lsm::hook_file_rename(
-            &context.subject,
-            old_parent.inode.ino(),
-            hash_path(&old_name),
-            new_parent.inode.ino(),
-            hash_path(&new_name),
-        )
-        .map_err(|_| FsError::PermDenied)?;
+        let preflight = if lsm::is_permissive_noop() {
+            None
+        } else {
+            let (old_parent, old_name, new_parent, new_name, source, dest) =
+                self.observe(&context, plan)?;
+            lsm::hook_file_rename(
+                &context.subject,
+                old_parent.inode.ino(),
+                hash_path(&old_name),
+                new_parent.inode.ino(),
+                hash_path(&new_name),
+            )
+            .map_err(|_| FsError::PermDenied)?;
+            Some((old_parent, old_name, new_parent, new_name, source, dest))
+        };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
@@ -3641,15 +4622,17 @@ impl Vfs {
             current_source,
             current_dest,
         ) = plan(&view)?;
-        if !current_old.same(&old_parent)
-            || current_old_name != old_name
-            || !current_new.same(&new_parent)
-            || current_new_name != new_name
-            || current_source.ino() != source.ino()
-            || current_dest.as_ref().map(|inode| inode.ino())
-                != dest.as_ref().map(|inode| inode.ino())
-        {
-            return Err(FsError::Again);
+        if let Some((old_parent, old_name, new_parent, new_name, source, dest)) = preflight {
+            if !current_old.same(&old_parent)
+                || current_old_name != old_name
+                || !current_new.same(&new_parent)
+                || current_new_name != new_name
+                || current_source.ino() != source.ino()
+                || current_dest.as_ref().map(|inode| inode.ino())
+                    != dest.as_ref().map(|inode| inode.ino())
+            {
+                return Err(FsError::Again);
+            }
         }
         if let Some(dest) = &current_dest {
             if self.covered_in_any_namespace(dest) {
@@ -3662,15 +4645,15 @@ impl Vfs {
         if current_old.mount.is_readonly() || current_new.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
-        let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
+        let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
         current_old.mount.fs.rename(
             &current_old.inode,
-            &old_name,
+            &current_old_name,
             &current_new.inode,
-            &new_name,
+            &current_new_name,
             noreplace,
-            source.ino(),
-            dest.as_ref().map(|dest| dest.ino()),
+            current_source.ino(),
+            current_dest.as_ref().map(|dest| dest.ino()),
             &mutation,
         )?;
         // POSIX rename(2): renaming between two distinct hard links to the same
@@ -3681,7 +4664,7 @@ impl Vfs {
         if !same_inode_noop {
             self.notify_exec_handles_renamed(
                 &current_old,
-                &old_name,
+                &current_old_name,
                 &current_new,
                 &prepared_exec_name,
                 &current_source,
@@ -3903,16 +4886,19 @@ impl Vfs {
             Ok(resolved)
         };
         let expected = self.observe(&context, resolve)?;
-        lsm::hook_file_permission(&context.subject, expected.inode.ino(), mode as u32)
-            .map_err(|_| FsError::PermDenied)?;
-        self.observe(&context, |view| {
-            let current = resolve(view)?;
-            if current.same(&expected) {
-                Ok(())
-            } else {
-                Err(FsError::Again)
-            }
-        })
+        if !lsm::is_permissive_noop() {
+            lsm::hook_file_permission(&context.subject, expected.inode.ino(), mode as u32)
+                .map_err(|_| FsError::PermDenied)?;
+            return self.observe(&context, |view| {
+                let current = resolve(view)?;
+                if current.same(&expected) {
+                    Ok(())
+                } else {
+                    Err(FsError::Again)
+                }
+            });
+        }
+        Ok(())
     }
 
     pub fn fchdir(&self, fd: i32) -> Result<(), FsError> {
@@ -4338,22 +5324,29 @@ impl Vfs {
             }
             Ok((target, new_parent, new_name))
         };
-        let (target, new_parent, new_name) = self.observe(&context, plan)?;
-        lsm::hook_file_link(
-            &context.subject,
-            target.inode.ino(),
-            new_parent.inode.ino(),
-            hash_path(&new_name),
-        )
-        .map_err(|_| FsError::PermDenied)?;
+        let preflight = if lsm::is_permissive_noop() {
+            None
+        } else {
+            let (target, new_parent, new_name) = self.observe(&context, plan)?;
+            lsm::hook_file_link(
+                &context.subject,
+                target.inode.ino(),
+                new_parent.inode.ino(),
+                hash_path(&new_name),
+            )
+            .map_err(|_| FsError::PermDenied)?;
+            Some((target, new_parent, new_name))
+        };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let topology = topology::write();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
         let (cur_target, cur_parent, cur_name) = plan(&view)?;
-        if !cur_target.same(&target) || !cur_parent.same(&new_parent) || cur_name != new_name {
-            return Err(FsError::Again);
+        if let Some((target, new_parent, new_name)) = preflight {
+            if !cur_target.same(&target) || !cur_parent.same(&new_parent) || cur_name != new_name {
+                return Err(FsError::Again);
+            }
         }
         cur_parent.mount.clear_expire_mark();
         if cur_parent.mount.is_readonly() {

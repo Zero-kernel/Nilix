@@ -3088,6 +3088,17 @@ const DEFERRED_PORT_UNCHARGE_SLOTS: usize = 4097;
 /// this preserves quota safety instead of silently leaking accounting.
 static PORT_UNCHARGE_ACCOUNTING_FAULT: AtomicBool = AtomicBool::new(false);
 
+/// Lock-free `.bss` hint indicating whether any deferred port uncharge may be
+/// queued in `socket_table()`. Avoids touching `socket_table()` (`spin::Once`)
+/// on every syscall return when no deferred uncharges are pending.
+static GLOBAL_PORT_UNCHARGE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Fast `.bss` check for syscall-return housekeeping.
+#[inline(always)]
+pub fn has_pending_port_uncharges_fast() -> bool {
+    GLOBAL_PORT_UNCHARGE_PENDING.load(Ordering::Acquire)
+}
+
 #[derive(Clone, Copy)]
 struct DeferredPortUnchargeSlot {
     cgid: u64,
@@ -3865,6 +3876,7 @@ impl SocketTable {
         // the same 4096-cgroup registry invariant.
         let enqueued = &self.port_uncharge_seq;
         if self.port_uncharge_pending.lock().enqueue(cgid, n, enqueued) {
+            GLOBAL_PORT_UNCHARGE_PENDING.store(true, Ordering::Release);
             return;
         }
         if self
@@ -3872,6 +3884,7 @@ impl SocketTable {
             .lock()
             .enqueue(cgid, n, enqueued)
         {
+            GLOBAL_PORT_UNCHARGE_PENDING.store(true, Ordering::Release);
             return;
         }
         PORT_UNCHARGE_ACCOUNTING_FAULT.store(true, Ordering::Release);
@@ -3898,6 +3911,10 @@ impl SocketTable {
         };
         self.drain_port_uncharge_tiers();
         self.port_uncharge_drain_finish(enqueued);
+        GLOBAL_PORT_UNCHARGE_PENDING.store(false, Ordering::SeqCst);
+        if self.has_pending_port_uncharges() {
+            GLOBAL_PORT_UNCHARGE_PENDING.store(true, Ordering::Release);
+        }
     }
 
     /// Lock-free fast check whether any deferred per-cgroup port uncharge is queued.

@@ -2484,6 +2484,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
                 return Ok(current_brk);
             }
             mm.brk = addr;
+            crate::process::bump_syscall_slow_event_seq();
             // R163-9 FIX: saturating_sub to preserve concurrent brk pending.
             mm.brk_pending_growth = mm.brk_pending_growth.saturating_sub(grow_size as u64);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(grow_size as u64);
@@ -2721,6 +2722,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
                 return Ok(current_brk);
             }
             mm.brk = addr;
+            crate::process::bump_syscall_slow_event_seq();
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(shrink_size as u64);
             cgroup::uncharge_memory(cgroup_id, shrink_size as u64);
             if pt_freed > 0 {
@@ -2749,6 +2751,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
     else {
         let mut mm = mm_arc.lock();
         mm.brk = addr;
+        crate::process::bump_syscall_slow_event_seq();
         // R165-1 FIX: release the brk reservation under the same lock.
         mm.brk_in_progress = false;
         brk_resv.armed = false;
@@ -6120,14 +6123,100 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
 
     // R29-3 FIX: Call LSM hook for mprotect operations
     // R192-5 FIX: a missing subject fails closed, never skips the hook.
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-    if lsm::hook_memory_mprotect(&ctx, addr as u64, len_aligned as u64, prot as u32).is_err() {
-        return Err(SyscallError::EPERM);
+    if !lsm::is_permissive_noop() {
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        if lsm::hook_memory_mprotect(&ctx, addr as u64, len_aligned as u64, prot as u32).is_err() {
+            return Err(SyscallError::EPERM);
+        }
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let cpu = cpu_local::current_cpu_id();
+    let pid = crate::process::current_pid_on_cpu(cpu).ok_or(SyscallError::ESRCH)?;
     let is_target_prot_none = prot == PROT_NONE;
+
+    // Perf Phase 7: Fast zero-heap single-4K private anonymous VMA path.
+    // Preserves canonical lock order (`Process -> MmState -> AS_PT_LOCKS`),
+    // CoW read-only reconciliation, and exact single-page TLB flush.
+    if !is_target_prot_none && len_aligned == 0x1000 {
+        let new_prot_flags = mmap_prot_to_flags(prot);
+        let mut pte_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        if prot & PROT_WRITE != 0 {
+            pte_flags |= PageTableFlags::WRITABLE;
+        }
+        if prot & PROT_EXEC == 0 {
+            pte_flags |= PageTableFlags::NO_EXECUTE;
+        }
+        let fast_outcome: Option<Result<bool, SyscallError>> =
+            crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+                if Arc::strong_count(&proc.mm) != 1 {
+                    return None;
+                }
+                let mut mm = proc.mm.lock();
+                if mm.fork_in_progress {
+                    return Some(Err(SyscallError::EAGAIN));
+                }
+                let slot = mm.mmap_regions.get_mut(&addr)?;
+                if mmap_region_len(*slot) != 0x1000
+                    || slot.is_shared()
+                    || slot.is_file()
+                    || slot.is_prot_none()
+                    || slot.has_transient()
+                {
+                    return None;
+                }
+                let mut needs_flush = false;
+                if !slot.is_unfaulted() {
+                    let vaddr = VirtAddr::new(addr as u64);
+                    let page = Page::containing_address(vaddr);
+                    let pt_res: Result<(), SyscallError> = unsafe {
+                        with_current_manager(VirtAddr::new(0), |manager| {
+                            let perm_mask = PageTableFlags::PRESENT
+                                | PageTableFlags::WRITABLE
+                                | PageTableFlags::USER_ACCESSIBLE
+                                | PageTableFlags::NO_EXECUTE
+                                | cow_flag()
+                                | cow_readonly_flag();
+                            match manager.update_user_page_flags_no_flush(page, |current_flags| {
+                                let reconciled =
+                                    reconcile_cow_mprotect_flags(current_flags, pte_flags);
+                                if (current_flags & perm_mask) != (reconciled & perm_mask) {
+                                    Some(reconciled)
+                                } else {
+                                    None
+                                }
+                            }) {
+                                Ok(changed) => {
+                                    needs_flush = changed;
+                                    Ok(())
+                                }
+                                Err(mm::page_table::UpdateFlagsError::PageNotMapped)
+                                    if slot.is_lazy_anon() =>
+                                {
+                                    Ok(())
+                                }
+                                Err(_) => Err(SyscallError::EFAULT),
+                            }
+                        })
+                    };
+                    if let Err(e) = pt_res {
+                        return Some(Err(e));
+                    }
+                }
+                let preserved = slot.committed_flags_excluding_prot();
+                *slot = MmapEntry::from_len_flags(0x1000, preserved | new_prot_flags);
+                Some(Ok(needs_flush))
+            })
+            .flatten();
+        if let Some(res) = fast_outcome {
+            let needs_flush = res?;
+            if needs_flush {
+                mm::flush_current_as_page(VirtAddr::new(addr as u64));
+            }
+            return Ok(0);
+        }
+    }
+
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     // Phase 0: Under process lock, classify each mmap_regions entry in
     // [addr, end) by its current PROT_NONE status.  This determines whether
@@ -9050,7 +9139,83 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
         return Err(SyscallError::EINVAL);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let cpu = cpu_local::current_cpu_id();
+    let pid = crate::process::current_pid_on_cpu(cpu).ok_or(SyscallError::ESRCH)?;
+
+    // Perf Phase 7: Fast zero-heap single-4K private anonymous `MADV_DONTNEED` path.
+    // Preserves canonical lock order (`Process -> MmState -> AS_PT_LOCKS`),
+    // single-page TLB flush, PAGE_REF_COUNT release, and lazy-anon accounting.
+    if advice == MADV_DONTNEED && len_aligned == 0x1000 {
+        let fast_unmapped: Option<
+            Result<Option<x86_64::structures::paging::PhysFrame>, SyscallError>,
+        > = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+            if Arc::strong_count(&proc.mm) != 1 {
+                return None;
+            }
+            let mut mm = proc.mm.lock();
+            if mm.fork_in_progress {
+                return Some(Err(SyscallError::EAGAIN));
+            }
+            let entry = *mm.mmap_regions.get(&addr)?;
+            if mmap_region_len(entry) != 0x1000
+                || entry.is_shared()
+                || entry.is_file()
+                || entry.is_prot_none()
+                || entry.has_transient()
+            {
+                return None;
+            }
+            if entry.is_mlocked() {
+                return Some(Err(SyscallError::EINVAL));
+            }
+            if entry.is_unfaulted() {
+                return Some(Ok(None));
+            }
+            if !entry.is_lazy_anon() && mm.reserve_shared_fault_pt(Some((addr, 0x1000))).is_err() {
+                return Some(Err(SyscallError::ENOMEM));
+            }
+            let mut unmapped_frame: Option<x86_64::structures::paging::PhysFrame> = None;
+            unsafe {
+                mm::page_table::with_current_manager(x86_64::VirtAddr::new(0), |manager| {
+                    manager.unmap_user_range_no_flush(
+                        x86_64::VirtAddr::new(addr as u64),
+                        0x1000,
+                        |_page, frame| {
+                            unmapped_frame = Some(frame);
+                        },
+                    );
+                });
+            }
+            let old_flags = entry.flags();
+            if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
+                let prot_bits = old_flags
+                    & (MMAP_REGION_FLAG_PROT_READ
+                        | MMAP_REGION_FLAG_PROT_WRITE
+                        | MMAP_REGION_FLAG_PROT_EXEC);
+                if let Some(slot) = mm.mmap_regions.get_mut(&addr) {
+                    *slot =
+                        MmapEntry::from_len_flags(0x1000, prot_bits | MMAP_REGION_FLAG_LAZY_ANON);
+                }
+                mm.invalidate_lazy_anon_cache();
+            } else if unmapped_frame.is_some() {
+                mm.lazy_anon_resident_bytes = mm.lazy_anon_resident_bytes.saturating_sub(0x1000);
+            }
+            Some(Ok(unmapped_frame))
+        })
+        .flatten();
+        if let Some(res) = fast_unmapped {
+            if let Some(frame) = res? {
+                mm::flush_current_as_page(x86_64::VirtAddr::new(addr as u64));
+                let phys_addr = frame.start_address().as_u64() as usize;
+                if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                    let mut frame_alloc = mm::memory::FrameAllocator::new();
+                    frame_alloc.deallocate_frame(frame);
+                }
+            }
+            return Ok(0);
+        }
+    }
+
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
     let (mm_arc, dontneed_targets) = {

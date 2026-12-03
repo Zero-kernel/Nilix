@@ -1211,6 +1211,14 @@ pub fn flush_wake_kicks() {
     }
 }
 
+/// Lock-free check for whether `cpu` has any pending deferred wake kicks.
+#[inline]
+pub fn has_pending_wake_kicks(cpu: usize) -> bool {
+    cpu < KICKS.pending.len()
+        && (KICKS.pending[cpu].0.load(Ordering::Relaxed) != 0
+            || KICKS.published[cpu].0.load(Ordering::Relaxed) != 0)
+}
+
 /// After a wake that notifies (a signal with a handler, SIGCONT, a kill or
 /// exit request, a child's exit, the reaper wake), with every lock released:
 /// set `need_resched` on this CPU (R172-27) and on every CPU whose queue the

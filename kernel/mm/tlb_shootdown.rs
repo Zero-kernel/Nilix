@@ -738,7 +738,7 @@ pub fn current_cpu_cr3() -> u64 {
 
 /// Issue #109 §4.2: read a specific CPU's tracked canonical CR3 root directly
 /// without re-querying `current_cpu_id()`.
-#[inline]
+#[inline(always)]
 pub fn tracked_cr3_for_cpu(cpu_id: usize) -> u64 {
     CPU_ACTIVE_CR3
         .get(cpu_id)

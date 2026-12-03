@@ -1362,6 +1362,98 @@ where
     }
 }
 
+/// Mutate ONLY the general-purpose `SyscallFrame` registers using an already-held
+/// `ProcessArc` (no `PROCESS_TABLE.read()`, no `xsave64`, no `xrstor64`).
+pub(super) fn with_current_syscall_frame_regs_mut<F, R>(
+    expected_pid: ProcessId,
+    proc_arc: &ProcessArc,
+    f: F,
+) -> Option<R>
+where
+    F: FnOnce(&mut SyscallFrame) -> R,
+{
+    let frame_ptr = {
+        let proc = proc_arc.lock();
+        if proc.saved_frame_ptr == 0 || proc.saved_frame_owner != expected_pid as u64 {
+            return None;
+        }
+        proc.saved_frame_ptr
+    };
+    unsafe {
+        let frame = &mut *(frame_ptr as *mut SyscallFrame);
+        Some(f(frame))
+    }
+}
+
+/// Snapshot `SyscallFrame` + live hardware FPU state without issuing a redundant
+/// trailing `xrstor64` (read-only FPU capture for signal frame construction).
+pub(super) fn with_current_syscall_frame_read_fpu<F, R>(
+    expected_pid: ProcessId,
+    proc_arc: &ProcessArc,
+    f: F,
+) -> Option<R>
+where
+    F: FnOnce(&SyscallFrame, &[u8; crate::fpu::FPU_STATE_SIZE]) -> R,
+{
+    let frame_ptr = {
+        let proc = proc_arc.lock();
+        if proc.saved_frame_ptr == 0 || proc.saved_frame_owner != expected_pid as u64 {
+            return None;
+        }
+        proc.saved_frame_ptr
+    };
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    unsafe {
+        let frame = &*(frame_ptr as *const SyscallFrame);
+        let fx_ptr = (frame_ptr as usize + SYSCALL_FRAME_BYTES) as *mut u8;
+        crate::fpu::save_fpu_state_syscall(fx_ptr);
+        let fx = &*(fx_ptr as *const [u8; crate::fpu::FPU_STATE_SIZE]);
+        Some(f(frame, fx))
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    unsafe {
+        let frame = &*(frame_ptr as *const SyscallFrame);
+        let fx = &*((frame_ptr as usize + SYSCALL_FRAME_BYTES)
+            as *const [u8; crate::fpu::FPU_STATE_SIZE]);
+        Some(f(frame, fx))
+    }
+}
+
+/// Overwrite `SyscallFrame` and the entire 832B FPU/XSAVE area, committing live
+/// hardware FPU via `restore_fpu_state` without a throwaway leading `xsave64`.
+pub(super) fn with_current_syscall_frame_write_fpu<F, R>(
+    expected_pid: ProcessId,
+    proc_arc: &ProcessArc,
+    f: F,
+) -> Option<R>
+where
+    F: FnOnce(&mut SyscallFrame, &mut [u8; crate::fpu::FPU_STATE_SIZE]) -> R,
+{
+    let frame_ptr = {
+        let proc = proc_arc.lock();
+        if proc.saved_frame_ptr == 0 || proc.saved_frame_owner != expected_pid as u64 {
+            return None;
+        }
+        proc.saved_frame_ptr
+    };
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    unsafe {
+        let frame = &mut *(frame_ptr as *mut SyscallFrame);
+        let fx_ptr = (frame_ptr as usize + SYSCALL_FRAME_BYTES) as *mut u8;
+        let fx = &mut *(fx_ptr as *mut [u8; crate::fpu::FPU_STATE_SIZE]);
+        let out = f(frame, fx);
+        crate::fpu::restore_fpu_state(fx_ptr);
+        Some(out)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    unsafe {
+        let frame = &mut *(frame_ptr as *mut SyscallFrame);
+        let fx = &mut *((frame_ptr as usize + SYSCALL_FRAME_BYTES)
+            as *mut [u8; crate::fpu::FPU_STATE_SIZE]);
+        Some(f(frame, fx))
+    }
+}
+
 /// 管道创建回调类型
 ///
 /// 由 ipc 模块注册，返回 (read_fd, write_fd) 或错误
@@ -1805,6 +1897,62 @@ pub fn register_vfs_extended_callbacks(callbacks: VfsExtendedCallbacks) {
 #[inline]
 pub(super) fn get_vfs_extended_callbacks() -> Result<&'static VfsExtendedCallbacks, SyscallError> {
     VFS_EXTENDED_CALLBACKS.get().ok_or(SyscallError::ENOSYS)
+}
+
+/// Zero-`OperationContext` fast-path callbacks for root-namespace, default-root,
+/// empty-groups, permissive-LSM absolute pathname operations and zero-heap `getcwd`.
+pub struct VfsFastAbsCallbacks {
+    pub fast_stat_abs:
+        fn(&str, bool, u32, u32, u64) -> Result<Option<(VfsStat, u64)>, SyscallError>,
+    pub fast_access_abs:
+        fn(&str, i32, bool, u32, u32, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_readlink_abs_into:
+        fn(&str, &mut [u8], u32, u32, u64) -> Result<Option<usize>, SyscallError>,
+    pub fast_statfs_abs: fn(&str, u32, u32, u64) -> Result<Option<VfsStatFs>, SyscallError>,
+    pub fast_open_rdonly_abs: fn(
+        &str,
+        u32,
+        u32,
+        u32,
+        u64,
+    )
+        -> Result<Option<crate::process::FileDescriptor>, SyscallError>,
+    pub fast_open_create_abs: fn(
+        &str,
+        u32,
+        u32,
+        u16,
+        u32,
+        u32,
+        u64,
+    )
+        -> Result<Option<crate::process::FileDescriptor>, SyscallError>,
+    pub fast_mkdir_abs: fn(&str, u32, u16, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_chmod_abs: fn(&str, u32, bool, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_utimens_abs: fn(
+        &str,
+        VfsUtimeSpec,
+        VfsUtimeSpec,
+        bool,
+        u32,
+        u32,
+        u64,
+    ) -> Result<Option<()>, SyscallError>,
+    pub fast_unlink_abs: fn(&str, Option<bool>, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_link_abs: fn(&str, &str, bool, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_rename_abs: fn(&str, &str, bool, u32, u32, u64) -> Result<Option<()>, SyscallError>,
+    pub fast_getcwd_into: fn(&mut [u8]) -> Result<usize, SyscallError>,
+}
+
+static VFS_FAST_ABS_CALLBACKS: spin::Once<VfsFastAbsCallbacks> = spin::Once::new();
+
+pub fn register_vfs_fast_abs_callbacks(cb: VfsFastAbsCallbacks) {
+    VFS_FAST_ABS_CALLBACKS.call_once(|| cb);
+}
+
+#[inline(always)]
+pub(super) fn get_vfs_fast_abs_callbacks() -> Option<&'static VfsFastAbsCallbacks> {
+    VFS_FAST_ABS_CALLBACKS.get()
 }
 
 /// Lock-free hot-path syscall callbacks (registered once at boot by `ipc::init`;

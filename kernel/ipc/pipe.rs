@@ -261,6 +261,10 @@ struct PipeInner {
     /// lock-held callback protocol and keeps usercopy/page faults out of the
     /// pipe spinlock.
     read_inflight: bool,
+    /// True once any payload byte has been written into `buffer` since creation
+    /// or last zero-scrub, letting unused recycled pipes skip a redundant 4 KiB
+    /// memset while guaranteeing zero cross-pipe data residue.
+    ever_written: bool,
 }
 
 impl PipeInner {
@@ -279,6 +283,7 @@ impl PipeInner {
             read_pos: 0,
             len: 0,
             read_inflight: false,
+            ever_written: false,
         })
     }
 
@@ -323,6 +328,44 @@ impl PipeInner {
 
         self.len -= to_read;
         to_read
+    }
+
+    /// Copy the readable prefix into an uninitialized buffer without consuming it.
+    fn peek_uninit(&self, dst: &mut [core::mem::MaybeUninit<u8>]) -> usize {
+        let to_read = core::cmp::min(dst.len(), self.len);
+        let mut copied = 0usize;
+        let mut pos = self.read_pos;
+        while copied < to_read {
+            let chunk = core::cmp::min(to_read - copied, self.capacity - pos);
+            // SAFETY: `pos + chunk <= self.capacity == self.buffer.len()` and
+            // `copied + chunk <= dst.len()`; source and destination do not overlap.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.buffer.as_ptr().add(pos),
+                    dst.as_mut_ptr().add(copied).cast::<u8>(),
+                    chunk,
+                );
+            }
+            pos = (pos + chunk) % self.capacity;
+            copied += chunk;
+        }
+        to_read
+    }
+
+    #[inline]
+    fn begin_read_transaction_uninit(
+        &mut self,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<usize> {
+        if self.read_inflight || self.len == 0 {
+            return None;
+        }
+        let count = self.peek_uninit(dst);
+        if count == 0 {
+            return None;
+        }
+        self.read_inflight = true;
+        Some(count)
     }
 
     /// Copy the readable prefix without consuming it.
@@ -389,6 +432,7 @@ impl PipeInner {
         }
 
         self.len += to_write;
+        self.ever_written = true;
         to_write
     }
 }
@@ -450,10 +494,41 @@ struct PreparedPipeStorage {
 const PIPE_STORAGE_POOL_CAP: usize = 4;
 const PIPE_STORAGE_POOL_GLOBAL_CAP: usize = 16;
 
+enum RecycledPipeEntry {
+    Arc(PipeArc),
+    Storage(PreparedPipeStorage),
+}
+
+impl RecycledPipeEntry {
+    #[inline]
+    fn owner_key(&self) -> usize {
+        match self {
+            Self::Arc(pipe) => pipe.buffer_charge.as_ref().map_or(0, HeapCharge::owner_key),
+            Self::Storage(s) => s.buffer_charge.owner_key(),
+        }
+    }
+
+    #[inline]
+    fn drop_without_repush(mut self) {
+        if let Self::Arc(ref mut pipe) = self {
+            if let Some(p) = Arc::get_mut(pipe) {
+                let charge = p.buffer_charge.take();
+                {
+                    let mut inner = p.inner.lock();
+                    let buf = core::mem::take(&mut inner.buffer);
+                    drop(buf);
+                }
+                drop(charge);
+            }
+        }
+        drop(self);
+    }
+}
+
 #[repr(align(64))]
 struct PerCpuPipeStoragePool {
     count: AtomicUsize,
-    entries: Mutex<[Option<PreparedPipeStorage>; PIPE_STORAGE_POOL_CAP]>,
+    entries: Mutex<[Option<RecycledPipeEntry>; PIPE_STORAGE_POOL_CAP]>,
 }
 
 impl PerCpuPipeStoragePool {
@@ -494,7 +569,7 @@ pub(crate) fn drain_all_recycled_pipe_storage() -> usize {
         if slot.count.load(Ordering::Acquire) == 0 {
             continue;
         }
-        let mut drained: [Option<PreparedPipeStorage>; PIPE_STORAGE_POOL_CAP] =
+        let mut drained: [Option<RecycledPipeEntry>; PIPE_STORAGE_POOL_CAP] =
             [const { None }; PIPE_STORAGE_POOL_CAP];
         let mut local_count = 0usize;
         if let Some(mut entries) = slot.entries.try_lock() {
@@ -511,7 +586,9 @@ pub(crate) fn drain_all_recycled_pipe_storage() -> usize {
         }
         // Drop outside pool lock (frees buffer before releasing HeapCharge).
         for item in drained.iter_mut().take(local_count) {
-            drop(item.take());
+            if let Some(entry) = item.take() {
+                entry.drop_without_repush();
+            }
             reclaimed += 1;
         }
     }
@@ -531,15 +608,13 @@ pub(crate) fn drain_recycled_pipe_storage_for_owner(owner_key: usize) -> usize {
         if slot.count.load(Ordering::Acquire) == 0 {
             continue;
         }
-        let mut drained: [Option<PreparedPipeStorage>; PIPE_STORAGE_POOL_CAP] =
+        let mut drained: [Option<RecycledPipeEntry>; PIPE_STORAGE_POOL_CAP] =
             [const { None }; PIPE_STORAGE_POOL_CAP];
         let mut local_count = 0usize;
         {
             let mut entries = slot.entries.lock();
             for entry in entries.iter_mut() {
-                let matches = entry
-                    .as_ref()
-                    .is_some_and(|s| s.buffer_charge.owner_key() == owner_key);
+                let matches = entry.as_ref().is_some_and(|s| s.owner_key() == owner_key);
                 if matches {
                     if let Some(storage) = entry.take() {
                         drained[local_count] = Some(storage);
@@ -554,28 +629,28 @@ pub(crate) fn drain_recycled_pipe_storage_for_owner(owner_key: usize) -> usize {
         }
         // Drop outside pool lock (frees buffer before releasing HeapCharge).
         for item in drained.iter_mut().take(local_count) {
-            drop(item.take());
+            if let Some(entry) = item.take() {
+                entry.drop_without_repush();
+            }
             reclaimed += 1;
         }
     }
     reclaimed
 }
 
-fn try_pop_recycled_pipe_storage(owner_key: usize) -> Option<PreparedPipeStorage> {
+fn try_pop_recycled_pipe_entry(owner_key: usize) -> Option<RecycledPipeEntry> {
     if owner_key == 0 || PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire) == 0 {
         return None;
     }
     let local = pipe_pool_cpu_idx();
-    let try_slot = |idx: usize| -> Option<PreparedPipeStorage> {
+    let try_slot = |idx: usize| -> Option<RecycledPipeEntry> {
         let slot = &PIPE_STORAGE_POOLS[idx];
         if slot.count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let mut entries = slot.entries.try_lock()?;
         for entry in entries.iter_mut() {
-            let matches = entry
-                .as_ref()
-                .is_some_and(|s| s.buffer_charge.owner_key() == owner_key);
+            let matches = entry.as_ref().is_some_and(|s| s.owner_key() == owner_key);
             if matches {
                 let taken = entry.take();
                 if taken.is_some() {
@@ -608,6 +683,90 @@ fn try_pop_recycled_pipe_storage(owner_key: usize) -> Option<PreparedPipeStorage
     None
 }
 
+fn try_reserve_pipe_pool_slot() -> bool {
+    let mut cur = PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire);
+    loop {
+        if cur >= PIPE_STORAGE_POOL_GLOBAL_CAP {
+            return false;
+        }
+        match PIPE_STORAGE_POOL_TOTAL.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                PIPE_STORAGE_RECLAIM_REG.call_once(|| {
+                    mm::heap_admission::register_cache_reclaim_callback(
+                        drain_all_recycled_pipe_storage,
+                    );
+                    mm::heap_admission::register_owner_cache_drain_callback(
+                        drain_recycled_pipe_storage_for_owner,
+                    );
+                });
+                return true;
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn try_push_recycled_pipe_arc(mut pipe: PipeArc) {
+    let Some(p) = Arc::get_mut(&mut pipe) else {
+        drop(pipe);
+        return;
+    };
+    let owner_key = p.buffer_charge.as_ref().map_or(0, HeapCharge::owner_key);
+    if owner_key == 0
+        || mm::heap_admission::current_owner_key() != owner_key
+        || p.capacity != DEFAULT_PIPE_CAPACITY
+    {
+        drop(pipe);
+        return;
+    }
+    {
+        let mut inner = p.inner.lock();
+        if inner.capacity != DEFAULT_PIPE_CAPACITY
+            || inner.buffer.len() != DEFAULT_PIPE_CAPACITY
+            || inner.buffer.capacity() != DEFAULT_PIPE_CAPACITY
+        {
+            drop(inner);
+            drop(pipe);
+            return;
+        }
+        if inner.ever_written {
+            inner.buffer.fill(0);
+            inner.ever_written = false;
+        }
+        inner.read_pos = 0;
+        inner.len = 0;
+        inner.read_inflight = false;
+    }
+    p.readable_len.store(0, Ordering::Relaxed);
+    p.read_status.store(0, Ordering::Relaxed);
+    p.write_status.store(0, Ordering::Relaxed);
+    p.readers.store(1, Ordering::Relaxed);
+    p.writers.store(1, Ordering::Relaxed);
+
+    if !try_reserve_pipe_pool_slot() {
+        RecycledPipeEntry::Arc(pipe).drop_without_repush();
+        return;
+    }
+    let slot = &PIPE_STORAGE_POOLS[pipe_pool_cpu_idx()];
+    if let Some(mut entries) = slot.entries.try_lock() {
+        for entry in entries.iter_mut() {
+            if entry.is_none() {
+                *entry = Some(RecycledPipeEntry::Arc(pipe));
+                // lint-fetch-add: allow (bounded per-CPU pipe storage pool count <= PIPE_STORAGE_POOL_CAP)
+                slot.count.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+    }
+    PIPE_STORAGE_POOL_TOTAL.fetch_sub(1, Ordering::AcqRel);
+    RecycledPipeEntry::Arc(pipe).drop_without_repush();
+}
+
 fn try_push_recycled_pipe_storage(mut storage: PreparedPipeStorage) {
     let owner_key = storage.buffer_charge.owner_key();
     if owner_key == 0 || mm::heap_admission::current_owner_key() != owner_key {
@@ -619,34 +778,16 @@ fn try_push_recycled_pipe_storage(mut storage: PreparedPipeStorage) {
     {
         return;
     }
-
-    // Reserve a global slot atomically before touching per-CPU storage.
-    let mut cur = PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire);
-    loop {
-        if cur >= PIPE_STORAGE_POOL_GLOBAL_CAP {
-            return;
-        }
-        match PIPE_STORAGE_POOL_TOTAL.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(actual) => cur = actual,
-        }
+    if !try_reserve_pipe_pool_slot() {
+        return;
     }
 
-    PIPE_STORAGE_RECLAIM_REG.call_once(|| {
-        mm::heap_admission::register_cache_reclaim_callback(drain_all_recycled_pipe_storage);
-        mm::heap_admission::register_owner_cache_drain_callback(
-            drain_recycled_pipe_storage_for_owner,
-        );
-    });
-
-    // Security: zero the entire 4 KiB buffer before caching so no payload byte
-    // from a closed pipe can ever survive into a future pipe.
-    storage.inner.buffer.fill(0);
+    // Security: zero the entire 4 KiB buffer before caching whenever any byte
+    // was written so no payload byte from a closed pipe can survive into a future pipe.
+    if storage.inner.ever_written {
+        storage.inner.buffer.fill(0);
+        storage.inner.ever_written = false;
+    }
     storage.inner.read_pos = 0;
     storage.inner.len = 0;
     storage.inner.read_inflight = false;
@@ -655,7 +796,7 @@ fn try_push_recycled_pipe_storage(mut storage: PreparedPipeStorage) {
     if let Some(mut entries) = slot.entries.try_lock() {
         for entry in entries.iter_mut() {
             if entry.is_none() {
-                *entry = Some(storage);
+                *entry = Some(RecycledPipeEntry::Storage(storage));
                 // lint-fetch-add: allow (bounded per-CPU pipe storage pool count <= PIPE_STORAGE_POOL_CAP)
                 slot.count.fetch_add(1, Ordering::AcqRel);
                 return;
@@ -680,10 +821,12 @@ impl Drop for Pipe {
                     && inner.buffer.capacity() == DEFAULT_PIPE_CAPACITY
                 {
                     let buffer = core::mem::take(&mut inner.buffer);
+                    let ever_written = inner.ever_written;
                     inner.capacity = 0;
                     inner.read_pos = 0;
                     inner.len = 0;
                     inner.read_inflight = false;
+                    inner.ever_written = false;
                     drop(inner);
                     try_push_recycled_pipe_storage(PreparedPipeStorage {
                         inner: PipeInner {
@@ -692,6 +835,7 @@ impl Drop for Pipe {
                             read_pos: 0,
                             len: 0,
                             read_inflight: false,
+                            ever_written,
                         },
                         buffer_charge: charge,
                     });
@@ -1064,6 +1208,63 @@ impl Pipe {
         };
         if data_left {
             self.read_wait.wake_one();
+        }
+    }
+
+    /// Non-blocking transactional read into an uninitialized stack buffer (zero pre-zeroing).
+    /// Returns `Ok(n)` on immediate read/EOF, or `Err(Pipe(WouldBlock))` when blocking is needed.
+    pub fn read_nonblock_uninit_with_commit<E, F>(
+        &self,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+        mut commit: F,
+    ) -> Result<usize, PipeReadTransactionError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<(), E>,
+    {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let count = {
+            let mut inner = self.inner.lock();
+            if inner.len > 0 && !inner.read_inflight {
+                match inner.begin_read_transaction_uninit(dst) {
+                    Some(c) => c,
+                    None => return Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock)),
+                }
+            } else if inner.len == 0 && self.writers.load(Ordering::Acquire) == 0 {
+                return Ok(0);
+            } else {
+                return Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock));
+            }
+        };
+        // SAFETY: `begin_read_transaction_uninit` initialized `dst[..count]`.
+        let slice = unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), count) };
+        let committed = commit(slice);
+        let mut inner = self.inner.lock();
+        match committed {
+            Ok(()) => {
+                inner.finish_read_transaction(count, true);
+                self.readable_len.store(inner.len, Ordering::Release);
+                let data_left = inner.len > 0 && !inner.read_inflight;
+                drop(inner);
+                self.notify_wait_key();
+                let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
+                if data_left && self.read_wait.wake_one_after_seqcst().is_some() {
+                    woke = true;
+                }
+                if woke {
+                    kernel_core::wait_kick::flush_wake_kicks();
+                }
+                Ok(count)
+            }
+            Err(error) => {
+                inner.finish_read_transaction(count, false);
+                drop(inner);
+                if self.read_wait.wake_one().is_some() {
+                    kernel_core::wait_kick::flush_wake_kicks();
+                }
+                Err(PipeReadTransactionError::Commit(error))
+            }
         }
     }
 
@@ -1794,9 +1995,11 @@ impl Pipe {
     /// watching this pipe (MUST be called with `self.inner` unlocked).
     #[inline]
     fn notify_wait_key(&self) {
-        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::Pipe(
-            self.id as u64,
-        ));
+        if kernel_core::wait_key::has_active_waiters() {
+            kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::Pipe(
+                self.id as u64,
+            ));
+        }
     }
 
     /// 增加读端引用
@@ -1890,6 +2093,22 @@ impl kernel_core::poll::PollProbeOps for Pipe {
     }
 }
 
+struct ScopedPipeReader<'a>(&'a Pipe);
+impl Drop for ScopedPipeReader<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.close_read();
+    }
+}
+
+struct ScopedPipeWriter<'a>(&'a Pipe);
+impl Drop for ScopedPipeWriter<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.close_write();
+    }
+}
+
 unsafe fn pipe_direct_read_commit(
     raw: *const (),
     is_write_end: bool,
@@ -1900,6 +2119,8 @@ unsafe fn pipe_direct_read_commit(
         return Err(SyscallError::EBADF);
     }
     let pipe = unsafe { &*raw.cast::<Pipe>() };
+    pipe.add_reader();
+    let _guard = ScopedPipeReader(pipe);
     let flags = PipeFlags {
         nonblock: (pipe.read_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0,
         cloexec: false,
@@ -1920,6 +2141,8 @@ unsafe fn pipe_direct_write(
         return Err(SyscallError::EBADF);
     }
     let pipe = unsafe { &*raw.cast::<Pipe>() };
+    pipe.add_writer();
+    let _guard = ScopedPipeWriter(pipe);
     let flags = PipeFlags {
         nonblock: (pipe.write_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0,
         cloexec: false,
@@ -1927,13 +2150,62 @@ unsafe fn pipe_direct_write(
     pipe.write(buf, flags).map_err(crate::pipe_error_to_syscall)
 }
 
-unsafe fn drop_pipe_direct_rw_owner(raw: *const (), is_write_end: bool) {
-    let pipe = unsafe { &*raw.cast::<Pipe>() };
+unsafe fn pipe_direct_read_nonblock_commit(
+    raw: *const (),
+    is_write_end: bool,
+    buf: &mut [core::mem::MaybeUninit<u8>],
+    copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+) -> Option<Result<usize, SyscallError>> {
     if is_write_end {
-        pipe.close_write();
-    } else {
-        pipe.close_read();
+        return Some(Err(SyscallError::EBADF));
     }
+    let pipe = unsafe { &*raw.cast::<Pipe>() };
+    match pipe.read_nonblock_uninit_with_commit(buf, copyout) {
+        Ok(n) => Some(Ok(n)),
+        Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock)) => {
+            if (pipe.read_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0 {
+                Some(Err(SyscallError::EAGAIN))
+            } else {
+                None
+            }
+        }
+        Err(PipeReadTransactionError::Pipe(pipe_err)) => {
+            Some(Err(crate::pipe_error_to_syscall(pipe_err)))
+        }
+        Err(PipeReadTransactionError::Commit(sys_err)) => Some(Err(sys_err)),
+    }
+}
+
+unsafe fn pipe_direct_write_nonblock(
+    raw: *const (),
+    is_write_end: bool,
+    buf: &[u8],
+) -> Option<Result<usize, SyscallError>> {
+    if !is_write_end {
+        return Some(Err(SyscallError::EBADF));
+    }
+    let pipe = unsafe { &*raw.cast::<Pipe>() };
+    let force_nb = PipeFlags {
+        nonblock: true,
+        cloexec: false,
+    };
+    match pipe.write(buf, force_nb) {
+        Ok(n) => Some(Ok(n)),
+        Err(PipeError::WouldBlock) => {
+            if (pipe.write_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0 {
+                Some(Err(SyscallError::EAGAIN))
+            } else {
+                None
+            }
+        }
+        // BrokenPipe requires SIGPIPE delivery in the full sys_write path.
+        Err(PipeError::BrokenPipe) => None,
+        Err(pipe_err) => Some(Err(crate::pipe_error_to_syscall(pipe_err))),
+    }
+}
+
+unsafe fn drop_pipe_direct_rw_owner(raw: *const (), _is_write_end: bool) {
+    let pipe = unsafe { &*raw.cast::<Pipe>() };
     let allocator = pipe.arc_allocator;
     drop(unsafe { Arc::from_raw_in(raw.cast::<Pipe>(), allocator) });
 }
@@ -1979,8 +2251,8 @@ pub struct PipeStatus {
 
 /// 管道端句柄
 pub struct PipeHandle {
-    /// 底层管道
-    pipe: PipeArc,
+    /// 底层管道（ManuallyDrop 以便最后一个句柄 Drop 时直接回收整块 `PipeArc`）
+    pipe: core::mem::ManuallyDrop<PipeArc>,
     /// 端类型（读/写）
     end_type: PipeEndType,
     /// U.S2-SLICE-3: the CapId allocated for this pipe end at the sys_pipe
@@ -2010,7 +2282,7 @@ impl PipeHandle {
             Ordering::Relaxed,
         );
         PipeHandle {
-            pipe,
+            pipe: core::mem::ManuallyDrop::new(pipe),
             end_type: PipeEndType::Read,
             cap_id: spin::once::Once::new(),
         }
@@ -2027,7 +2299,7 @@ impl PipeHandle {
             Ordering::Relaxed,
         );
         PipeHandle {
-            pipe,
+            pipe: core::mem::ManuallyDrop::new(pipe),
             end_type: PipeEndType::Write,
             cap_id: spin::once::Once::new(),
         }
@@ -2219,7 +2491,7 @@ impl PipeHandle {
         }
 
         PipeHandle {
-            pipe: self.pipe.clone(),
+            pipe: core::mem::ManuallyDrop::new((*self.pipe).clone()),
             end_type: self.end_type,
             cap_id: new_cap_id,
         }
@@ -2279,6 +2551,13 @@ impl Drop for PipeHandle {
         match self.end_type {
             PipeEndType::Read => self.pipe.close_read(),
             PipeEndType::Write => self.pipe.close_write(),
+        }
+        // SAFETY: `self.pipe` is never accessed after `Drop::drop`.
+        let mut arc = unsafe { core::mem::ManuallyDrop::take(&mut self.pipe) };
+        if Arc::get_mut(&mut arc).is_some() {
+            try_push_recycled_pipe_arc(arc);
+        } else {
+            drop(arc);
         }
     }
 }
@@ -2417,8 +2696,40 @@ impl FileOps for PipeHandle {
     /// fire close-time wakes on drop). The raw owned probe keeps the original
     /// charged allocator token and reconstructs that exact Arc on drop; no
     /// allocation or allocator erasure occurs. `write_end` selects the end.
+    fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
+        const POLLIN: u16 = 0x0001;
+        const POLLOUT: u16 = 0x0004;
+        const POLLERR: u16 = 0x0008;
+        const POLLHUP: u16 = 0x0010;
+        const POLLRDNORM: u16 = 0x0040;
+        const POLLWRNORM: u16 = 0x0100;
+        if self.end_type == PipeEndType::Read {
+            let available = self.pipe.readable_len.load(Ordering::Acquire);
+            let writers = self.pipe.writers.load(Ordering::Acquire);
+            let mut revents = 0u16;
+            if available > 0 {
+                revents |= events & (POLLIN | POLLRDNORM);
+            }
+            if writers == 0 {
+                revents |= POLLHUP;
+            }
+            Some(revents)
+        } else {
+            let used = self.pipe.readable_len.load(Ordering::Acquire);
+            let readers = self.pipe.readers.load(Ordering::Acquire);
+            let mut revents = 0u16;
+            if readers == 0 {
+                revents |= POLLERR;
+            }
+            if used < self.pipe.capacity {
+                revents |= events & (POLLOUT | POLLWRNORM);
+            }
+            Some(revents)
+        }
+    }
+
     fn poll_arm(&self) -> kernel_core::poll::PollArm {
-        let (raw, _) = Arc::into_raw_with_allocator(self.pipe.clone());
+        let (raw, _) = Arc::into_raw_with_allocator((*self.pipe).clone());
         let raw = raw.cast::<()>();
         kernel_core::poll::PollArm::Dyn {
             probe: unsafe {
@@ -2436,19 +2747,19 @@ impl FileOps for PipeHandle {
     }
 
     fn direct_rw_arm(&self) -> Option<kernel_core::poll::OwnedDirectRw> {
+        // Clone only the `Arc<Pipe>` refcount (like `poll_arm`); blocking calls
+        // scope `add_reader`/`add_writer` inside `pipe_direct_{read_commit,write}`
+        // so non-blocking ready pipe I/O skips two `LOCK XADD`s + close checks.
         let is_write_end = self.end_type == PipeEndType::Write;
-        if is_write_end {
-            self.pipe.add_writer();
-        } else {
-            self.pipe.add_reader();
-        }
-        let (raw, _) = Arc::into_raw_with_allocator(self.pipe.clone());
+        let (raw, _) = Arc::into_raw_with_allocator((*self.pipe).clone());
         Some(unsafe {
             kernel_core::poll::OwnedDirectRw::from_raw_owned(
                 raw.cast::<()>(),
                 is_write_end,
                 pipe_direct_read_commit,
                 pipe_direct_write,
+                pipe_direct_read_nonblock_commit,
+                pipe_direct_write_nonblock,
                 drop_pipe_direct_rw_owner,
             )
         })
@@ -2508,10 +2819,25 @@ pub fn create_pipe_with_capacity(
         return Err(PipeError::InvalidCapacity);
     }
 
-    // Fast path: pop a scrubbed, pre-charged 4 KiB buffer owned by the same
-    // HeapOwner before falling back to heap admission + allocation.
+    // Fast path: pop a scrubbed, pre-charged PipeArc or 4 KiB buffer owned by
+    // the same HeapOwner before falling back to heap admission + allocation.
     let recycled_storage = if capacity == DEFAULT_PIPE_CAPACITY {
-        try_pop_recycled_pipe_storage(mm::heap_admission::current_owner_key())
+        match try_pop_recycled_pipe_entry(mm::heap_admission::current_owner_key()) {
+            Some(RecycledPipeEntry::Arc(mut pipe)) => {
+                let id = NEXT_PIPE_ID
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
+                    .map_err(|_| PipeError::PipeIdExhausted)? as PipeId;
+                if let Some(p) = Arc::get_mut(&mut pipe) {
+                    p.id = id;
+                    let read_handle = PipeHandle::new_read(pipe.clone(), flags);
+                    let write_handle = PipeHandle::new_write(pipe, flags);
+                    return Ok((read_handle, write_handle));
+                }
+                None
+            }
+            Some(RecycledPipeEntry::Storage(storage)) => Some(storage),
+            None => None,
+        }
     } else {
         None
     };
@@ -2810,6 +3136,7 @@ mod tests {
         let resv = try_reserve_heap(HeapClass::Pipe, est).expect("reserve pipe buf");
         let mut inner = PipeInner::new(DEFAULT_PIPE_CAPACITY).expect("pipe inner");
         inner.buffer[..128].fill(0xA5);
+        inner.ever_written = true;
         inner.len = 128;
         inner.read_pos = 16;
         let orig_ptr = inner.buffer.as_ptr() as usize;
@@ -2826,13 +3153,17 @@ mod tests {
         // 2. Owner B must NOT reuse Owner A's cached storage.
         set_current_owner(Some(Arc::clone(&owner_b)));
         assert!(
-            try_pop_recycled_pipe_storage(key_b).is_none(),
+            try_pop_recycled_pipe_entry(key_b).is_none(),
             "cross-owner pipe buffer reuse forbidden"
         );
 
         // 3. Owner A pops the exact 4 KiB buffer, scrubbed completely to zero.
         set_current_owner(Some(Arc::clone(&owner_a)));
-        let reused = try_pop_recycled_pipe_storage(key_a).expect("same-owner pipe recycle hit");
+        let reused = match try_pop_recycled_pipe_entry(key_a).expect("same-owner pipe recycle hit")
+        {
+            RecycledPipeEntry::Storage(s) => s,
+            RecycledPipeEntry::Arc(_) => panic!("expected Storage entry"),
+        };
         assert_eq!(reused.inner.buffer.as_ptr() as usize, orig_ptr);
         assert_eq!(reused.inner.len, 0);
         assert_eq!(reused.inner.read_pos, 0);
@@ -2860,7 +3191,7 @@ mod tests {
         assert_eq!(drained_a, 1);
         assert_eq!(Arc::strong_count(&owner_a), 1);
         assert!(Arc::strong_count(&owner_b) > 1);
-        assert!(try_pop_recycled_pipe_storage(key_a).is_none());
+        assert!(try_pop_recycled_pipe_entry(key_a).is_none());
 
         // 5. Verify drain_all_recycled_pipe_storage reclaims remaining owner B
         // entries and returns Pipe class accounting to exact baseline.

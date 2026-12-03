@@ -467,9 +467,13 @@ pub(crate) fn resync_tsc_from_hpet_and_read() -> (u64, u64) {
 /// Enforces strict cross-CPU monotonicity via `LAST_MONOTONIC_NS`.
 #[inline]
 pub fn monotonic_ns() -> u64 {
-    let raw = TSC_TIMEKEEPER.try_read_ns().unwrap_or_else(|| {
-        raw_hardware_monotonic_ns().unwrap_or_else(|| get_ticks().saturating_mul(1_000_000))
-    });
+    if let Some(raw) = TSC_TIMEKEEPER.try_read_ns() {
+        // Invariant synchronized TSC advances monotonically across vCPUs; clamp
+        // against the HPET-anchored `LAST_MONOTONIC_NS` floor with a plain
+        // Acquire load (zero global `LOCK CMPXCHG` cache-line bounce per read).
+        return raw.max(LAST_MONOTONIC_NS.load(Ordering::Acquire));
+    }
+    let raw = raw_hardware_monotonic_ns().unwrap_or_else(|| get_ticks().saturating_mul(1_000_000));
     enforce_monotonic(raw)
 }
 

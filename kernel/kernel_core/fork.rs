@@ -2170,6 +2170,52 @@ pub unsafe fn handle_demand_page_fault(
     is_exec: bool,
     allow_private_demand: bool,
 ) -> SharedFaultResult {
+    #[cfg(target_os = "none")]
+    {
+        let cpu = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(cpu_local::current_cpu_id);
+        if let Ok(Some(res)) =
+            crate::process::with_current_task_proc_try_locked_on_cpu(cpu, pid, |proc| {
+                if proc.pid != pid {
+                    return SharedFaultResult::NotShared;
+                }
+                let active_root = x86_64::registers::control::Cr3::read()
+                    .0
+                    .start_address()
+                    .as_u64() as usize;
+                let own_root = proc.memory_space != 0
+                    && (active_root == proc.memory_space
+                        || (proc.user_memory_space != 0 && active_root == proc.user_memory_space));
+                if !own_root {
+                    return SharedFaultResult::NotShared;
+                }
+                let Some(mut mm_state) = proc.mm.try_lock() else {
+                    return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
+                };
+
+                if !mm_state.shared_regions.is_empty() {
+                    let shared_res =
+                        handle_shared_page_fault_locked(proc, &mut mm_state, fault_addr);
+                    if !matches!(shared_res, SharedFaultResult::NotShared) {
+                        return shared_res;
+                    }
+                }
+
+                if allow_private_demand {
+                    handle_private_anon_page_fault_locked(
+                        proc,
+                        &mut mm_state,
+                        fault_addr,
+                        is_write,
+                        is_exec,
+                    )
+                } else {
+                    SharedFaultResult::NotShared
+                }
+            })
+        {
+            return res;
+        }
+    }
     let Some(res) = crate::process::try_with_process_ref(pid, |process_arc| {
         let Some(proc) = process_arc.try_lock() else {
             return shared_fault_contended(&**process_arc, SharedFaultLock::Pcb);
@@ -2511,6 +2557,39 @@ pub unsafe fn handle_private_anon_page_fault(
     is_write: bool,
     is_exec: bool,
 ) -> SharedFaultResult {
+    #[cfg(target_os = "none")]
+    {
+        let cpu = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(cpu_local::current_cpu_id);
+        if let Ok(Some(res)) =
+            crate::process::with_current_task_proc_try_locked_on_cpu(cpu, pid, |proc| {
+                if proc.pid != pid {
+                    return SharedFaultResult::NotShared;
+                }
+                let active_root = x86_64::registers::control::Cr3::read()
+                    .0
+                    .start_address()
+                    .as_u64() as usize;
+                let own_root = proc.memory_space != 0
+                    && (active_root == proc.memory_space
+                        || (proc.user_memory_space != 0 && active_root == proc.user_memory_space));
+                if !own_root {
+                    return SharedFaultResult::NotShared;
+                }
+                let Some(mut mm_state) = proc.mm.try_lock() else {
+                    return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
+                };
+                handle_private_anon_page_fault_locked(
+                    proc,
+                    &mut mm_state,
+                    fault_addr,
+                    is_write,
+                    is_exec,
+                )
+            })
+        {
+            return res;
+        }
+    }
     let Some(process_arc) = crate::process::try_get_process(pid) else {
         return shared_fault_contended(
             &*crate::process::PROCESS_TABLE,

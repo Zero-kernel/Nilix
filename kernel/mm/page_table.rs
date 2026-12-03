@@ -3420,6 +3420,70 @@ impl PageTableManager {
     }
 
     /// 修改页的标志位
+    /// Single-walk user-page flag update WITHOUT local TLB flush (caller MUST
+    /// invoke `tlb_shootdown::flush_current_as_page` when `Ok(true)` is returned).
+    ///
+    /// Combines `translate_with_flags` + `update_flags` into a single 4-level walk
+    /// and eliminates the duplicate `invlpg` + `invpcid` previously performed by
+    /// `update_flags` followed by `flush_current_as_page` in `sys_mprotect`.
+    pub fn update_user_page_flags_no_flush<F>(
+        &mut self,
+        page: Page,
+        reconcile: F,
+    ) -> Result<bool, UpdateFlagsError>
+    where
+        F: FnOnce(PageTableFlags) -> Option<PageTableFlags>,
+    {
+        self.assert_domain_allows_mutation(page);
+        if self.lower_half_kernel_owned(page) {
+            return Err(UpdateFlagsError::KernelOwned);
+        }
+        let vaddr = page.start_address();
+        let l4_idx = vaddr.p4_index();
+        let l3_idx = vaddr.p3_index();
+        let l2_idx = vaddr.p2_index();
+        let l1_idx = vaddr.p1_index();
+        let phys_off = self.mapper.phys_offset().as_u64();
+
+        unsafe {
+            let p4_entry = &self.mapper.level_4_table()[l4_idx];
+            if p4_entry.is_unused() {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            if p4_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                return Err(UpdateFlagsError::ParentEntryHugePage);
+            }
+            let p3 = &*((p4_entry.addr().as_u64() + phys_off) as *const PageTable);
+            let p3_entry = &p3[l3_idx];
+            if p3_entry.is_unused() {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            if p3_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                return Err(UpdateFlagsError::ParentEntryHugePage);
+            }
+            let p2 = &*((p3_entry.addr().as_u64() + phys_off) as *const PageTable);
+            let p2_entry = &p2[l2_idx];
+            if p2_entry.is_unused() {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            if p2_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                return Err(UpdateFlagsError::ParentEntryHugePage);
+            }
+            let p1 = &mut *((p2_entry.addr().as_u64() + phys_off) as *mut PageTable);
+            let p1_entry = &mut p1[l1_idx];
+            let current_flags = p1_entry.flags();
+            if !current_flags.contains(PageTableFlags::PRESENT) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            if let Some(new_flags) = reconcile(current_flags) {
+                p1_entry.set_flags(new_flags);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+
     pub fn update_flags(
         &mut self,
         page: Page,

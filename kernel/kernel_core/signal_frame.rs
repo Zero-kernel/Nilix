@@ -42,6 +42,35 @@ const FRAME_SIZE: u64 = PRETCODE_SIZE + UC_SIZE + SIGINFO_SIZE + FXSAVE_SIZE as 
 /// duplicated `952`) so a layout-constant change cannot desynchronize the buffer.
 pub const SIGFRAME_SIZE: usize = FRAME_SIZE as usize;
 
+/// 64-byte-aligned staging buffer whose `bytes[OFF_FPSTATE..]` slice is
+/// guaranteed 64-byte aligned (`8 + 440 == 448 == 7 * 64`) so `xsave64` can
+/// write hardware FPU/AVX state directly into the sigframe with zero
+/// intermediate 832-byte copies and zero redundant full-frame zeroing.
+#[repr(C, align(64))]
+pub struct AlignedSigframe {
+    _pad: [u8; 8],
+    pub bytes: [u8; SIGFRAME_SIZE],
+}
+
+const _: () = assert!((8 + OFF_FPSTATE as usize) % 64 == 0);
+
+impl AlignedSigframe {
+    #[inline]
+    pub fn uninit() -> core::mem::MaybeUninit<Self> {
+        core::mem::MaybeUninit::uninit()
+    }
+
+    /// Raw 64-byte-aligned pointer to the 832-byte `fpstate` slot inside an
+    /// uninitialized `AlignedSigframe`.
+    #[inline]
+    pub fn fpstate_ptr_uninit(slot: &mut core::mem::MaybeUninit<Self>) -> *mut u8 {
+        unsafe {
+            let bytes_ptr = core::ptr::addr_of_mut!((*slot.as_mut_ptr()).bytes) as *mut u8;
+            bytes_ptr.add(OFF_FPSTATE as usize)
+        }
+    }
+}
+
 // ── Offsets from `frame_base` ──
 const OFF_PRETCODE: u64 = 0;
 const OFF_UC: u64 = 8;
@@ -396,6 +425,70 @@ pub fn assemble_sigframe_full(
     buf[o..o + FXSAVE_SIZE].copy_from_slice(&fpstate[..]);
 
     // `handler` is recorded by the caller into the live frame's RIP — not stored here.
+    let _ = handler;
+    Ok(())
+}
+
+/// Zero-copy sibling of [`assemble_sigframe_full`] for callers that already
+/// wrote and sanitized the 832-byte `fpstate` directly into `out[OFF_FPSTATE..]`.
+/// Zeroes only the 440-byte header/ucontext/siginfo prefix and leaves `fpstate`
+/// intact, avoiding both the duplicate 1272-byte zero-fill and two 832-byte copies.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_sigframe_header_with_inplace_fp(
+    layout: &SigframeLayout,
+    ctx: &SavedUserContext,
+    siginfo: &crate::signal::SigInfo,
+    uc_stack: (u64, u32, u64),
+    uc_sigmask: u64,
+    handler: u64,
+    restorer: u64,
+    out: &mut [u8; SIGFRAME_SIZE],
+) -> Result<(), SyscallError> {
+    if layout.len != SIGFRAME_SIZE {
+        return Err(SyscallError::EFAULT);
+    }
+    let header_len = OFF_FPSTATE as usize;
+    out[..header_len].fill(0);
+    let mut buf: &mut [u8] = &mut out[..header_len];
+
+    put_u64(&mut buf, OFF_PRETCODE, restorer);
+    put_u64(&mut buf, OFF_UC_FLAGS, 0);
+    put_u64(&mut buf, OFF_UC_STACK_SP, uc_stack.0);
+    put_u32(&mut buf, OFF_UC_STACK_FLAGS, uc_stack.1);
+    put_u64(&mut buf, OFF_UC_STACK_SIZE, uc_stack.2);
+
+    put_u64(&mut buf, MC_R8, ctx.r8);
+    put_u64(&mut buf, MC_R9, ctx.r9);
+    put_u64(&mut buf, MC_R10, ctx.r10);
+    put_u64(&mut buf, MC_R11, ctx.r11);
+    put_u64(&mut buf, MC_R12, ctx.r12);
+    put_u64(&mut buf, MC_R13, ctx.r13);
+    put_u64(&mut buf, MC_R14, ctx.r14);
+    put_u64(&mut buf, MC_R15, ctx.r15);
+    put_u64(&mut buf, MC_RDI, ctx.rdi);
+    put_u64(&mut buf, MC_RSI, ctx.rsi);
+    put_u64(&mut buf, MC_RBP, ctx.rbp);
+    put_u64(&mut buf, MC_RBX, ctx.rbx);
+    put_u64(&mut buf, MC_RDX, ctx.rdx);
+    put_u64(&mut buf, MC_RAX, ctx.rax);
+    put_u64(&mut buf, MC_RCX, ctx.rcx);
+    put_u64(&mut buf, MC_RSP, ctx.rsp);
+    put_u64(&mut buf, MC_RIP, ctx.rip);
+    put_u64(&mut buf, MC_EFLAGS, ctx.rflags);
+    put_u64(&mut buf, MC_FPSTATE_PTR, layout.fpstate_va);
+    put_u64(&mut buf, OFF_UC_SIGMASK, uc_sigmask);
+
+    put_u32(&mut buf, SI_SIGNO, siginfo.signo as u32);
+    put_u32(&mut buf, SI_ERRNO, siginfo.errno as u32);
+    put_u32(&mut buf, SI_CODE, siginfo.code as u32);
+    if siginfo.is_sigfault_layout() {
+        put_u64(&mut buf, SI_PID, siginfo.addr);
+    } else {
+        put_u32(&mut buf, SI_PID, siginfo.pid as u32);
+        put_u32(&mut buf, SI_UID, siginfo.uid);
+        put_u64(&mut buf, SI_VALUE, siginfo.value);
+    }
+
     let _ = handler;
     Ok(())
 }

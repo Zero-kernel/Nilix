@@ -1090,6 +1090,80 @@ pub fn register_syscall_callbacks() {
         },
     );
 
+    kernel_core::syscall::register_vfs_fast_abs_callbacks(
+        kernel_core::syscall::VfsFastAbsCallbacks {
+            fast_stat_abs: |path, follow, euid, egid, event_seq| match VFS
+                .fast_stat_abs(path, follow, euid, egid, event_seq)
+                .map_err(fs_error_to_syscall)?
+            {
+                Some((stat, mnt_id)) => Ok(Some((vfs_stat_from(stat)?, mnt_id))),
+                None => Ok(None),
+            },
+            fast_access_abs: |path, mode, follow, check_uid, check_gid, euid, egid, event_seq| {
+                VFS.fast_access_abs(
+                    path, mode, follow, check_uid, check_gid, euid, egid, event_seq,
+                )
+                .map_err(fs_error_to_syscall)
+            },
+            fast_readlink_abs_into: |path, dst, euid, egid, event_seq| {
+                VFS.fast_readlink_abs_into(path, dst, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_statfs_abs: |path, euid, egid, event_seq| match VFS
+                .fast_statfs_abs(path, euid, egid, event_seq)
+                .map_err(fs_error_to_syscall)?
+            {
+                Some(s) => Ok(Some(kernel_core::syscall::VfsStatFs {
+                    f_type: s.f_type,
+                    f_bsize: s.f_bsize,
+                    f_blocks: s.f_blocks,
+                    f_bfree: s.f_bfree,
+                    f_bavail: s.f_bavail,
+                    f_files: s.f_files,
+                    f_ffree: s.f_ffree,
+                    f_fsid: s.f_fsid,
+                    f_namelen: s.f_namelen,
+                    f_frsize: s.f_frsize,
+                    f_flags: s.f_flags,
+                })),
+                None => Ok(None),
+            },
+            fast_open_rdonly_abs: |path, flags, euid, egid, event_seq| {
+                VFS.fast_open_rdonly_abs(path, flags, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_open_create_abs: |path, flags, mode, umask, euid, egid, event_seq| {
+                VFS.fast_open_create_abs(path, flags, mode, umask, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_mkdir_abs: |path, mode, umask, euid, egid, event_seq| {
+                VFS.fast_mkdir_abs(path, mode, umask, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_chmod_abs: |path, mode, nofollow, euid, egid, event_seq| {
+                VFS.fast_chmod_abs(path, mode, nofollow, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_utimens_abs: |path, atime, mtime, nofollow, euid, egid, event_seq| {
+                VFS.fast_utimens_abs(path, atime, mtime, nofollow, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_unlink_abs: |path, must_dir, euid, egid, event_seq| {
+                VFS.fast_unlink_abs(path, must_dir, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_link_abs: |oldpath, newpath, follow, euid, egid, event_seq| {
+                VFS.fast_link_abs(oldpath, newpath, follow, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_rename_abs: |oldpath, newpath, noreplace, euid, egid, event_seq| {
+                VFS.fast_rename_abs(oldpath, newpath, noreplace, euid, egid, event_seq)
+                    .map_err(fs_error_to_syscall)
+            },
+            fast_getcwd_into: |dst| VFS.fast_getcwd_into(dst).map_err(fs_error_to_syscall),
+        },
+    );
+
     // R74-2 FIX: Register mount namespace materialization callback.
     // This enables eager materialization when namespaces are created via
     // sys_clone(CLONE_NEWNS) or sys_unshare(CLONE_NEWNS), preventing
@@ -1239,27 +1313,42 @@ fn vfs_readdir_callback(
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
     // Get inode and the shared offset object (which pins `FileLifetime`) without
-    // cloning `ProcessArc` or duplicating `FileHandle`.
-    let (inode, shared_offset) = kernel_core::process::with_process_ref(pid, |proc_arc| {
-        let proc = proc_arc.lock();
-        let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-
-        // Downcast to FileHandle
+    // cloning `ProcessArc` or taking `PROCESS_TABLE`/`Process.lock()` when the
+    // per-CPU `FilesTable` cache hits.
+    let fast_lookup = kernel_core::process::with_current_fd_direct(pid, fd, |maybe_handle| {
+        let handle = maybe_handle.ok_or(SyscallError::EBADF)?;
         let file_handle = handle
             .as_any()
             .downcast_ref::<FileHandle>()
             .ok_or(SyscallError::ENOTDIR)?;
-
-        // R131-5 + R180-4 FIX: require a readable (non-O_PATH) description for
-        // getdents64. O_PATH and residual non-readable access modes (O_WRONLY,
-        // illegal mode 3 if any path skipped open validation) must not enumerate.
         if !file_handle.flags().allows_readdir() {
             return Err(SyscallError::EBADF);
         }
-
         Ok((Arc::clone(&file_handle.inode), file_handle.offset.clone()))
-    })
-    .ok_or(SyscallError::ESRCH)??;
+    });
+    let (inode, shared_offset) = match fast_lookup {
+        Some(res) => res?,
+        None => kernel_core::process::with_process_ref(pid, |proc_arc| {
+            let proc = proc_arc.lock();
+            let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+
+            // Downcast to FileHandle
+            let file_handle = handle
+                .as_any()
+                .downcast_ref::<FileHandle>()
+                .ok_or(SyscallError::ENOTDIR)?;
+
+            // R131-5 + R180-4 FIX: require a readable (non-O_PATH) description for
+            // getdents64. O_PATH and residual non-readable access modes (O_WRONLY,
+            // illegal mode 3 if any path skipped open validation) must not enumerate.
+            if !file_handle.flags().allows_readdir() {
+                return Err(SyscallError::EBADF);
+            }
+
+            Ok((Arc::clone(&file_handle.inode), file_handle.offset.clone()))
+        })
+        .ok_or(SyscallError::ESRCH)??,
+    };
     // Process lock released here - safe for procfs operations
     if !inode.is_dir() {
         return Err(SyscallError::ENOTDIR);
@@ -1288,7 +1377,7 @@ fn vfs_readdir_callback(
     if inode.supports_dirent64_batch() {
         const FAST_WIRE_CAP: usize = 4096;
         let fast_cap = max_bytes.min(FAST_WIRE_CAP);
-        let mut fast_wire = [0u8; FAST_WIRE_CAP];
+        let mut fast_wire = [core::mem::MaybeUninit::<u8>::uninit(); FAST_WIRE_CAP];
         if let Some(batch_res) =
             inode.readdir_dirent64_batch(start_offset, &mut fast_wire[..fast_cap])
         {
@@ -1296,7 +1385,10 @@ fn vfs_readdir_callback(
             if written == 0 {
                 return Ok(0);
             }
-            kernel_core::usercopy::copy_to_user_safe(user_dst, &fast_wire[..written])
+            // SAFETY: `readdir_dirent64_batch` initialized `fast_wire[..written]`.
+            let bytes =
+                unsafe { core::slice::from_raw_parts(fast_wire.as_ptr().cast::<u8>(), written) };
+            kernel_core::usercopy::copy_to_user_safe(user_dst, bytes)
                 .map_err(|_| SyscallError::EFAULT)?;
             *offset_guard = next_offset as u64;
             return Ok(written);

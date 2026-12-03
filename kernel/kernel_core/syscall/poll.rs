@@ -256,10 +256,10 @@ pub(super) fn poll_snapshot_kinds_with_proc(
         }
         return Ok(());
     }
-    crate::process::with_process_ref(pid, |proc_arc| {
-        let p = proc_arc.lock();
+    let cpu = cpu_local::current_cpu_id();
+    crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
         for e in entries.iter_mut() {
-            e.kind = poll_classify(&p, e.fd);
+            e.kind = poll_classify(p, e.fd);
         }
     })
     .ok_or(SyscallError::ESRCH)?;
@@ -899,6 +899,43 @@ pub(super) fn sys_poll(
     let timeout_ms = poll_timeout_from_ms_arg(timeout as i32);
     let bytes = nfds.checked_mul(8).ok_or(SyscallError::EINVAL)?;
 
+    // Fast single-fd path: avoids initializing/dropping 640 bytes of `[PollEntry; 8]`
+    // on the common 1-fd immediate-ready / zero-timeout `poll(2)` case.
+    if nfds == 1 {
+        let mut raw = [0u8; 8];
+        copy_from_user(&mut raw, fds as *const u8)?;
+        let fd = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let events = i16::from_ne_bytes([raw[4], raw[5]]);
+        let mut single = [PollEntry {
+            fd,
+            events,
+            revents: 0,
+            kind: FdKind::Skip,
+        }];
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let n0 = poll_scan_with_proc(pid, entry_proc, &mut single)?;
+        if n0 > 0 || timeout_ms == Some(0) {
+            let rev = single[0].revents.to_ne_bytes();
+            copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+            return Ok(n0);
+        }
+        let preflight = Some(PollWritePreflight::Poll { fds, bytes });
+        let r = poll_wait_loop(pid, &mut single, timeout_ms, false, preflight);
+        return match r {
+            Ok(n) => {
+                let rev = single[0].revents.to_ne_bytes();
+                copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+                Ok(n)
+            }
+            Err(SyscallError::EINTR) => {
+                let rev = single[0].revents.to_ne_bytes();
+                copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+                Err(SyscallError::EINTR)
+            }
+            Err(e) => Err(e),
+        };
+    }
+
     let mut entries = poll_copyin_pollfds(fds, nfds, bytes)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     // Fast immediate scan using `entry_proc` when available: covers ready and
@@ -962,6 +999,58 @@ pub(super) fn sys_ppoll(
     } else {
         None
     };
+    if nfds == 1 && new_mask.is_none() {
+        let mut raw = [0u8; 8];
+        copy_from_user(&mut raw, fds as *const u8)?;
+        let fd = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let events = i16::from_ne_bytes([raw[4], raw[5]]);
+        let mut single = [PollEntry {
+            fd,
+            events,
+            revents: 0,
+            kind: FdKind::Skip,
+        }];
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        let n0 = poll_scan_with_proc(pid, entry_proc, &mut single)?;
+        if n0 > 0 || timeout_ms == Some(0) {
+            if !tmo.is_null() && !tmo_was_zero {
+                if let Some(total) = timeout_ms {
+                    let (sec, nsec) = crate::poll::ms_to_timespec(total);
+                    let _ = poll_writeback_timespec(tmo, sec, nsec);
+                }
+            }
+            let rev = single[0].revents.to_ne_bytes();
+            copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+            return Ok(n0);
+        }
+        let start = if !tmo.is_null() && timeout_ms.is_some() {
+            crate::time::get_ticks()
+        } else {
+            0
+        };
+        let preflight = Some(PollWritePreflight::Poll { fds, bytes });
+        let r = poll_wait_loop(pid, &mut single, timeout_ms, false, preflight);
+        if !tmo.is_null() && !tmo_was_zero {
+            if let Some(total) = timeout_ms {
+                let elapsed = crate::time::get_ticks().saturating_sub(start);
+                let (sec, nsec) = crate::poll::ms_to_timespec(total.saturating_sub(elapsed));
+                let _ = poll_writeback_timespec(tmo, sec, nsec);
+            }
+        }
+        return match r {
+            Ok(n) => {
+                let rev = single[0].revents.to_ne_bytes();
+                copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+                Ok(n)
+            }
+            Err(SyscallError::EINTR) => {
+                let rev = single[0].revents.to_ne_bytes();
+                copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+                Err(SyscallError::EINTR)
+            }
+            Err(e) => Err(e),
+        };
+    }
     let mut entries = poll_copyin_pollfds(fds, nfds, bytes)?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1612,4 +1701,238 @@ pub(super) fn sys_pselect6(
         ),
         Err(e) => Err(e),
     }
+}
+
+/// Fast-leaf single-fd `poll(2)` / `ppoll(2)` (no temporary sigmask) using the
+/// per-CPU `FilesTable` pointer and zero-`Arc`-clone `try_poll_ready_fast`.
+/// Returns `None` when blocking, multi-fd, sigmask, or a non-fast fd is involved.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_poll_1fd_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    fds: u64,
+    nfds: u64,
+    timeout_arg: u64,
+    is_ppoll: bool,
+    sigmask: u64,
+) -> Option<SyscallResult> {
+    if nfds != 1 || fds == 0 || (is_ppoll && sigmask != 0) {
+        return None;
+    }
+    let tmo_ptr = if is_ppoll {
+        timeout_arg as *mut u8
+    } else {
+        core::ptr::null_mut()
+    };
+    let (timeout_ms, tmo_was_zero) = if is_ppoll {
+        if tmo_ptr.is_null() {
+            (None, true)
+        } else {
+            let (sec, nsec) = match poll_copyin_timespec(tmo_ptr as *const u8) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let ms = match crate::poll::timespec_to_ms(sec, nsec) {
+                Ok(v) => v,
+                Err(_) => return Some(Err(SyscallError::EINVAL)),
+            };
+            (ms, sec == 0 && nsec == 0)
+        }
+    } else {
+        (poll_timeout_from_ms_arg(timeout_arg as i32), true)
+    };
+
+    let mut raw = [0u8; 8];
+    if let Err(e) = copy_from_user(&mut raw, fds as *const u8) {
+        return Some(Err(e));
+    }
+    let fd = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let events = i16::from_ne_bytes([raw[4], raw[5]]);
+
+    let revents: i16 = if fd < 0 {
+        0
+    } else {
+        crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
+            let Some(desc) = files.get_fd_direct(fd) else {
+                return Some(crate::poll::POLLNVAL);
+            };
+            desc.try_poll_ready_fast(events as u16).map(|r| r as i16)
+        })??
+    };
+
+    if revents == 0 && timeout_ms != Some(0) {
+        return None;
+    }
+
+    if is_ppoll && !tmo_ptr.is_null() && !tmo_was_zero {
+        if let Some(total) = timeout_ms {
+            let (sec, nsec) = crate::poll::ms_to_timespec(total);
+            let _ = poll_writeback_timespec(tmo_ptr, sec, nsec);
+        }
+    }
+    let rev = revents.to_ne_bytes();
+    if let Err(e) = copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev) {
+        return Some(Err(e));
+    }
+    Some(Ok(usize::from(revents != 0)))
+}
+
+/// Fast-leaf single-word (`1 <= nfds <= 64`) `select(2)` / `pselect6(2)` using
+/// the per-CPU `FilesTable` pointer and zero-`Arc`-clone `try_poll_ready_fast`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_select_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    nfds_raw: i32,
+    readfds: *mut u8,
+    writefds: *mut u8,
+    exceptfds: *mut u8,
+    timeout_ptr: *mut u8,
+    sigpack: u64,
+    is_pselect6: bool,
+) -> Option<SyscallResult> {
+    if nfds_raw < 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let nb = core::cmp::min(nfds_raw as usize, crate::process::MAX_FD as usize);
+    if nb == 0 || nb > 64 {
+        return None;
+    }
+    let (timeout_ms, was_zero) = if timeout_ptr.is_null() {
+        (None, true)
+    } else if is_pselect6 {
+        let (sec, nsec) = match poll_copyin_timespec(timeout_ptr as *const u8) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let ms = match crate::poll::timespec_to_ms(sec, nsec) {
+            Ok(v) => v,
+            Err(_) => return Some(Err(SyscallError::EINVAL)),
+        };
+        (ms, sec == 0 && nsec == 0)
+    } else {
+        let (sec, usec) = match poll_copyin_timeval(timeout_ptr as *const u8) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let ms = match crate::poll::timeval_to_ms(sec, usec) {
+            Ok(v) => v,
+            Err(_) => return Some(Err(SyscallError::EINVAL)),
+        };
+        (ms, sec == 0 && usec == 0)
+    };
+    if is_pselect6 && sigpack != 0 {
+        let mut pack = [0u8; 16];
+        if let Err(e) = copy_from_user(&mut pack, sigpack as *const u8) {
+            return Some(Err(e));
+        }
+        let ss = u64::from_ne_bytes(pack[0..8].try_into().unwrap());
+        if ss != 0 {
+            return None;
+        }
+    }
+
+    let (mut rw, mut ww, mut ew) = match crate::usercopy::copy_from_user_u64_opt_triple(
+        readfds as *const u8,
+        writefds as *const u8,
+        exceptfds as *const u8,
+    ) {
+        Ok(v) => v,
+        Err(_) => return Some(Err(SyscallError::EFAULT)),
+    };
+    let trim = if nb == 64 { u64::MAX } else { (1u64 << nb) - 1 };
+    rw &= trim;
+    ww &= trim;
+    ew &= trim;
+    let combined = rw | ww | ew;
+    if combined == 0 {
+        if timeout_ms != Some(0) {
+            return None;
+        }
+        if crate::usercopy::copy_to_user_u64_opt_triple(readfds, 0, writefds, 0, exceptfds, 0)
+            .is_err()
+        {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        if !timeout_ptr.is_null() && !was_zero {
+            if let Some(t) = timeout_ms {
+                if is_pselect6 {
+                    let (sec, nsec) = crate::poll::ms_to_timespec(t);
+                    let _ = poll_writeback_timespec(timeout_ptr, sec, nsec);
+                } else {
+                    let (sec, usec) = crate::poll::ms_to_timeval(t);
+                    let _ = poll_writeback_timeval(timeout_ptr, sec, usec);
+                }
+            }
+        }
+        return Some(Ok(0));
+    }
+
+    let scan = crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
+        let mut rem = combined;
+        let mut orw = 0u64;
+        let mut oww = 0u64;
+        let mut oew = 0u64;
+        let mut total = 0usize;
+        while rem != 0 {
+            let bit = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let mask = 1u64 << bit;
+            let Some(desc) = files.get_fd_direct(bit as i32) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            let mut events = 0u16;
+            if (rw & mask) != 0 {
+                events |= crate::poll::POLLIN as u16;
+            }
+            if (ww & mask) != 0 {
+                events |= crate::poll::POLLOUT as u16;
+            }
+            if (ew & mask) != 0 {
+                events |= crate::poll::POLLPRI as u16;
+            }
+            let rev = desc.try_poll_ready_fast(events)? as i16;
+            let (rd, wr, ex) = crate::poll::select_bits(rev);
+            if rd && (rw & mask) != 0 {
+                orw |= mask;
+                total += 1;
+            }
+            if wr && (ww & mask) != 0 {
+                oww |= mask;
+                total += 1;
+            }
+            if ex && (ew & mask) != 0 {
+                oew |= mask;
+                total += 1;
+            }
+        }
+        Some(Ok((orw, oww, oew, total)))
+    })??;
+
+    let (orw, oww, oew, total) = match scan {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if total == 0 && timeout_ms != Some(0) {
+        return None;
+    }
+    if crate::usercopy::copy_to_user_u64_opt_triple(readfds, orw, writefds, oww, exceptfds, oew)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if !timeout_ptr.is_null() && !was_zero {
+        if let Some(t) = timeout_ms {
+            if is_pselect6 {
+                let (sec, nsec) = crate::poll::ms_to_timespec(t);
+                let _ = poll_writeback_timespec(timeout_ptr, sec, nsec);
+            } else {
+                let (sec, usec) = crate::poll::ms_to_timeval(t);
+                let _ = poll_writeback_timeval(timeout_ptr, sec, usec);
+            }
+        }
+    }
+    Some(Ok(total))
 }
