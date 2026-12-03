@@ -5475,7 +5475,7 @@ mod wave5_syscall_tests {
 
     #[test]
     fn wave11_aio_context_queue_and_destroy_semantics() {
-        let mut ctx = wave11_p3::AioContext::try_new(2).unwrap();
+        let ctx = wave11_p3::AioContext::try_new(2).unwrap();
         let e1 = wave11_p3::IoEvent {
             data: 0xaa,
             obj: 0x1000,
@@ -5489,15 +5489,18 @@ mod wave5_syscall_tests {
             res2: 0,
         };
         assert_eq!(ctx.try_push_event(e1), Ok(()));
-        assert_eq!(ctx.try_push_event(e2), Ok(()));
-        assert_eq!(ctx.try_push_event(e1), Err(SyscallError::EAGAIN));
-        let drained = ctx.drain_up_to(1).unwrap();
-        assert_eq!(drained.as_slice(), &[e1]);
-        // Simulate EFAULT rollback preserving FIFO order.
-        ctx.prepend_events(drained);
-        let all = ctx.drain_up_to(4).unwrap();
-        assert_eq!(all.as_slice(), &[e1, e2]);
-        ctx.destroyed = true;
-        assert_eq!(ctx.try_push_event(e1), Err(SyscallError::EINVAL));
+        // Reserve second slot in-flight: third submitter must observe EAGAIN immediately.
+        assert_eq!(ctx.try_reserve_slot(), Ok(()));
+        assert_eq!(ctx.try_reserve_slot(), Err(SyscallError::EAGAIN));
+        ctx.complete_slot(Some(e2));
+        // Pop first event, simulate EFAULT rollback with zero allocation, verify FIFO order.
+        let p1 = ctx.pop_front().unwrap();
+        assert_eq!(p1, e1);
+        ctx.push_front_infallible(p1);
+        assert_eq!(ctx.pop_front(), Some(e1));
+        assert_eq!(ctx.pop_front(), Some(e2));
+        assert_eq!(ctx.pop_front(), None);
+        ctx.mark_destroyed();
+        assert_eq!(ctx.try_reserve_slot(), Err(SyscallError::EINVAL));
     }
 }

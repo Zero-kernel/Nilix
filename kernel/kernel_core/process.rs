@@ -2455,7 +2455,7 @@ pub struct MmState {
 
     /// Wave 11: Linux AIO contexts (`io_setup(206)` / `io_destroy(207)`).
     /// Shared across `CLONE_VM` threads, NOT inherited across `fork()`, torn down on `execve()`/exit.
-    pub aio_contexts: mm::AdmittedVec<(u64, Arc<spin::Mutex<crate::syscall::AioContext>>)>,
+    pub aio_contexts: mm::AdmittedVec<(u64, Arc<crate::syscall::AioContext>)>,
 
     /// N3.3: Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
     /// segments (main executable + optional `PT_INTERP` dynamic linker), shared

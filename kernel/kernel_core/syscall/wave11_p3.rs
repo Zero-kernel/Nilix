@@ -77,74 +77,190 @@ pub(super) struct IoEvent {
     pub res2: i64,
 }
 
+struct AioContextInner {
+    buf: mm::AdmittedVec<IoEvent>,
+    head: usize,
+    len: usize,
+    inflight: usize,
+    destroyed: bool,
+}
+
 /// Per-context completion ring stored on `MmState::aio_contexts` (shared across
 /// `CLONE_VM` threads, NOT inherited across `fork()`, torn down on `execve()`/exit).
-#[derive(Debug)]
+///
+/// Pre-allocates the exact `max_events` ring buffer at `io_setup` time so:
+/// - `try_reserve_slot` atomically reserves ring + in-flight capacity before I/O;
+/// - completion push and `EFAULT` rollback (`push_front_infallible`) are O(1) and allocation-free;
+/// - `io_getevents` blocks on `wait_q` instead of spinning;
+/// - `io_destroy` drains all `inflight` submissions via `destroy_wait_q` before returning.
 pub struct AioContext {
-    pub(super) max_events: usize,
-    pub(super) destroyed: bool,
-    pub(super) events: mm::AdmittedVec<IoEvent>,
+    inner: spin::Mutex<AioContextInner>,
+    wait_q: net::WaitQueue,
+    destroy_wait_q: net::WaitQueue,
+    notify_seq: AtomicU64,
+}
+
+impl core::fmt::Debug for AioContext {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AioContext").finish_non_exhaustive()
+    }
 }
 
 impl AioContext {
     pub(super) fn try_new(max_events: usize) -> Result<Self, SyscallError> {
-        let mut events = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        events
-            .try_reserve(max_events.min(64))
+        let mut buf = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        buf.try_reserve(max_events)
             .map_err(|_| SyscallError::ENOMEM)?;
+        for _ in 0..max_events {
+            buf.try_push(IoEvent::default())
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
         Ok(Self {
-            max_events,
-            destroyed: false,
-            events,
+            inner: spin::Mutex::new(AioContextInner {
+                buf,
+                head: 0,
+                len: 0,
+                inflight: 0,
+                destroyed: false,
+            }),
+            wait_q: net::WaitQueue::new(mm::HeapClass::CoreProcess),
+            destroy_wait_q: net::WaitQueue::new(mm::HeapClass::CoreProcess),
+            notify_seq: AtomicU64::new(0),
         })
     }
 
-    pub(super) fn try_push_event(&mut self, ev: IoEvent) -> Result<(), SyscallError> {
-        if self.destroyed {
+    /// Reserve an in-flight + completion slot BEFORE dispatching I/O.
+    pub(super) fn try_reserve_slot(&self) -> Result<(), SyscallError> {
+        let mut g = self.inner.lock();
+        if g.destroyed {
             return Err(SyscallError::EINVAL);
         }
-        if self.events.len() >= self.max_events {
+        let cap = g.buf.len();
+        if g.len.saturating_add(g.inflight) >= cap {
             return Err(SyscallError::EAGAIN);
         }
-        self.events.try_push(ev).map_err(|_| SyscallError::ENOMEM)
+        g.inflight += 1;
+        Ok(())
     }
 
-    pub(super) fn drain_up_to(
-        &mut self,
-        max_nr: usize,
-    ) -> Result<mm::AdmittedVec<IoEvent>, SyscallError> {
-        let take = self.events.len().min(max_nr);
-        let mut out = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        out.try_reserve(take).map_err(|_| SyscallError::ENOMEM)?;
-        for i in 0..take {
-            out.try_push(self.events.as_slice()[i])
-                .map_err(|_| SyscallError::ENOMEM)?;
+    /// Complete a previously reserved slot with an optional event (`None` on synchronous abort).
+    pub(super) fn complete_slot(&self, ev: Option<IoEvent>) {
+        let (wake_waiters, wake_destroy) = {
+            let mut g = self.inner.lock();
+            g.inflight = g.inflight.saturating_sub(1);
+            let mut pushed = false;
+            if let Some(event) = ev {
+                if !g.destroyed {
+                    let cap = g.buf.len();
+                    if cap > 0 && g.len < cap {
+                        let tail = (g.head + g.len) % cap;
+                        g.buf.as_mut_slice()[tail] = event;
+                        g.len += 1;
+                        pushed = true;
+                    }
+                }
+            }
+            (pushed, g.destroyed && g.inflight == 0)
+        };
+        if wake_waiters {
+            // lint-fetch-add: allow (monotonic wake sequence counter)
+            self.notify_seq.fetch_add(1, Ordering::SeqCst);
+            self.wait_q.wake_all();
         }
-        for _ in 0..take {
-            let _ = self.events.remove(0);
+        if wake_destroy {
+            self.destroy_wait_q.wake_all();
         }
-        Ok(out)
     }
 
-    pub(super) fn prepend_events(&mut self, mut restore: mm::AdmittedVec<IoEvent>) {
-        if restore.is_empty() {
-            return;
+    /// Direct push helper for unit tests (reserves + immediately completes one slot).
+    #[cfg(test)]
+    pub(super) fn try_push_event(&self, ev: IoEvent) -> Result<(), SyscallError> {
+        self.try_reserve_slot()?;
+        self.complete_slot(Some(ev));
+        Ok(())
+    }
+
+    /// Pop a single completed event in O(1) without allocating, immediately freeing its slot.
+    pub(super) fn pop_front(&self) -> Option<IoEvent> {
+        let mut g = self.inner.lock();
+        if g.len == 0 {
+            return None;
         }
-        let mut combined = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        if combined
-            .try_reserve(restore.len().saturating_add(self.events.len()))
-            .is_err()
+        let cap = g.buf.len();
+        let ev = g.buf.as_slice()[g.head];
+        g.head = (g.head + 1) % cap;
+        g.len -= 1;
+        Some(ev)
+    }
+
+    /// Allocation-free, infallible rollback of a popped event back to the front of the ring
+    /// when `copy_to_user` faults.
+    pub(super) fn push_front_infallible(&self, ev: IoEvent) {
+        let pushed = {
+            let mut g = self.inner.lock();
+            let cap = g.buf.len();
+            if cap > 0 && g.len < cap {
+                let new_head = (g.head + cap - 1) % cap;
+                g.head = new_head;
+                g.buf.as_mut_slice()[new_head] = ev;
+                g.len += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if pushed {
+            // lint-fetch-add: allow (monotonic wake sequence counter)
+            self.notify_seq.fetch_add(1, Ordering::SeqCst);
+            self.wait_q.wake_all();
+        }
+    }
+
+    pub(super) fn mark_destroyed(&self) {
         {
-            return;
+            let mut g = self.inner.lock();
+            g.destroyed = true;
         }
-        for &ev in restore.as_slice() {
-            let _ = combined.try_push(ev);
+        // lint-fetch-add: allow (monotonic wake sequence counter)
+        self.notify_seq.fetch_add(1, Ordering::SeqCst);
+        self.wait_q.close();
+    }
+
+    pub(super) fn wait_inflight_drained(&self) {
+        loop {
+            if self.inner.lock().inflight == 0 {
+                return;
+            }
+            let _ = self.destroy_wait_q.wait_with_timeout(Some(10_000_000));
         }
-        for &ev in self.events.as_slice() {
-            let _ = combined.try_push(ev);
+    }
+
+    pub(super) fn is_destroyed(&self) -> bool {
+        self.inner.lock().destroyed
+    }
+}
+
+struct AioSlotGuard<'a> {
+    ctx: &'a AioContext,
+    armed: bool,
+}
+
+impl<'a> AioSlotGuard<'a> {
+    fn new(ctx: &'a AioContext) -> Self {
+        Self { ctx, armed: true }
+    }
+
+    fn finish(mut self, ev: IoEvent) {
+        self.armed = false;
+        self.ctx.complete_slot(Some(ev));
+    }
+}
+
+impl Drop for AioSlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ctx.complete_slot(None);
         }
-        restore.clear();
-        self.events = combined;
     }
 }
 
@@ -158,7 +274,7 @@ fn next_aio_ctx_id() -> Result<u64, SyscallError> {
         .map_err(|_| SyscallError::EAGAIN)
 }
 
-fn lookup_aio_ctx(ctx_id: u64) -> Result<Arc<spin::Mutex<AioContext>>, SyscallError> {
+fn lookup_aio_ctx(ctx_id: u64) -> Result<Arc<AioContext>, SyscallError> {
     if ctx_id == 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -234,8 +350,8 @@ pub(super) fn sys_io_setup(nr_events: u32, ctx_idp: *mut u64) -> SyscallResult {
         return Err(SyscallError::EINVAL);
     }
 
-    let ctx = Arc::try_new(spin::Mutex::new(AioContext::try_new(nr_events as usize)?))
-        .map_err(|_| SyscallError::ENOMEM)?;
+    let ctx =
+        Arc::try_new(AioContext::try_new(nr_events as usize)?).map_err(|_| SyscallError::ENOMEM)?;
     let ctx_id = next_aio_ctx_id()?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -272,7 +388,7 @@ pub(super) fn sys_io_setup(nr_events: u32, ctx_idp: *mut u64) -> SyscallResult {
     Ok(0)
 }
 
-/// io_destroy(207) - destroy an asynchronous I/O context.
+/// io_destroy(207) - destroy an asynchronous I/O context after draining in-flight ops.
 pub(super) fn sys_io_destroy(ctx_id: u64) -> SyscallResult {
     if ctx_id == 0 {
         return Err(SyscallError::EINVAL);
@@ -291,7 +407,10 @@ pub(super) fn sys_io_destroy(ctx_id: u64) -> SyscallResult {
     .ok_or(SyscallError::ESRCH)?
     .ok_or(SyscallError::EINVAL)?;
 
-    removed.lock().destroyed = true;
+    // Reject new submissions, wake any io_getevents waiters, and wait until all
+    // already-admitted I/O operations have finished touching user buffers.
+    removed.mark_destroyed();
+    removed.wait_inflight_drained();
     Ok(0)
 }
 
@@ -347,9 +466,29 @@ pub(super) fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: *const usize) -> Sysca
                 Err(SyscallError::EINVAL)
             };
         }
-        if iocb.aio_rw_flags != 0 {
-            if let Err(e) = validate_rwf_flags(iocb.aio_rw_flags as u32) {
+        // Validate / enforce per-request `aio_rw_flags` before reserving or dispatching.
+        let rw_flags = iocb.aio_rw_flags as u32;
+        if rw_flags != 0 {
+            if let Err(e) = validate_rwf_flags(rw_flags) {
                 return if submitted > 0 { Ok(submitted) } else { Err(e) };
+            }
+            match iocb.aio_lio_opcode {
+                IOCB_CMD_PREADV | IOCB_CMD_PWRITEV => {}
+                IOCB_CMD_PREAD | IOCB_CMD_PWRITE => {
+                    // Scalar pread64/pwrite64 paths do not take RWF_* flags; fail closed.
+                    return if submitted > 0 {
+                        Ok(submitted)
+                    } else {
+                        Err(SyscallError::EOPNOTSUPP)
+                    };
+                }
+                _ => {
+                    return if submitted > 0 {
+                        Ok(submitted)
+                    } else {
+                        Err(SyscallError::EINVAL)
+                    };
+                }
             }
         }
         let resfd_inst = if (iocb.aio_flags & IOCB_FLAG_RESFD) != 0 {
@@ -361,25 +500,6 @@ pub(super) fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: *const usize) -> Sysca
             None
         };
 
-        // Pre-check context liveness and queue room before issuing I/O.
-        {
-            let ctx = ctx_arc.lock();
-            if ctx.destroyed {
-                return if submitted > 0 {
-                    Ok(submitted)
-                } else {
-                    Err(SyscallError::EINVAL)
-                };
-            }
-            if ctx.events.len() >= ctx.max_events {
-                return if submitted > 0 {
-                    Ok(submitted)
-                } else {
-                    Err(SyscallError::EAGAIN)
-                };
-            }
-        }
-
         let fd = iocb.aio_fildes as i32;
         if fd < 0 && iocb.aio_lio_opcode != IOCB_CMD_NOOP {
             return if submitted > 0 {
@@ -388,6 +508,28 @@ pub(super) fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: *const usize) -> Sysca
                 Err(SyscallError::EBADF)
             };
         }
+        if !matches!(
+            iocb.aio_lio_opcode,
+            IOCB_CMD_PREAD
+                | IOCB_CMD_PWRITE
+                | IOCB_CMD_FSYNC
+                | IOCB_CMD_FDSYNC
+                | IOCB_CMD_NOOP
+                | IOCB_CMD_PREADV
+                | IOCB_CMD_PWRITEV
+        ) {
+            return if submitted > 0 {
+                Ok(submitted)
+            } else {
+                Err(SyscallError::EINVAL)
+            };
+        }
+
+        // Atomically reserve completion ring slot + in-flight reference BEFORE issuing I/O.
+        if let Err(e) = ctx_arc.try_reserve_slot() {
+            return if submitted > 0 { Ok(submitted) } else { Err(e) };
+        }
+        let slot_guard = AioSlotGuard::new(&ctx_arc);
 
         let io_res: Result<usize, SyscallError> = match iocb.aio_lio_opcode {
             IOCB_CMD_PREAD => sys_pread64(
@@ -405,33 +547,30 @@ pub(super) fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: *const usize) -> Sysca
             IOCB_CMD_FSYNC => sys_fsync(fd, None),
             IOCB_CMD_FDSYNC => sys_fdatasync(fd, None),
             IOCB_CMD_NOOP => Ok(0),
-            IOCB_CMD_PREADV => sys_preadv(
+            IOCB_CMD_PREADV => sys_preadv2(
                 fd,
                 iocb.aio_buf as *const Iovec,
                 iocb.aio_nbytes as usize,
                 iocb.aio_offset as u64,
                 0,
+                rw_flags,
             ),
-            IOCB_CMD_PWRITEV => sys_pwritev(
+            IOCB_CMD_PWRITEV => sys_pwritev2(
                 fd,
                 iocb.aio_buf as *const Iovec,
                 iocb.aio_nbytes as usize,
                 iocb.aio_offset as u64,
                 0,
+                rw_flags,
             ),
-            _ => {
-                return if submitted > 0 {
-                    Ok(submitted)
-                } else {
-                    Err(SyscallError::EINVAL)
-                };
-            }
+            _ => unreachable!(),
         };
 
-        // Bad fd / invalid opcode / EFAULT on submission fails synchronously per Linux io_submit(2).
+        // Bad fd fails submission synchronously (dropping slot_guard releases the reserved slot).
         let completion_res: i64 = match io_res {
             Ok(n) => n as i64,
             Err(SyscallError::EBADF) => {
+                drop(slot_guard);
                 return if submitted > 0 {
                     Ok(submitted)
                 } else {
@@ -447,9 +586,7 @@ pub(super) fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: *const usize) -> Sysca
             res: completion_res,
             res2: 0,
         };
-        if let Err(e) = ctx_arc.lock().try_push_event(ev) {
-            return if submitted > 0 { Ok(submitted) } else { Err(e) };
-        }
+        slot_guard.finish(ev);
         if let Some(efd) = resfd_inst {
             let _ = efd.try_write_nonblock(&1u64.to_ne_bytes());
         }
@@ -496,47 +633,95 @@ pub(super) fn sys_io_getevents(
         return Ok(0);
     }
 
+    let mut copied = 0usize;
     loop {
-        let popped = {
-            let mut ctx = ctx_arc.lock();
-            if ctx.destroyed {
-                return Err(SyscallError::EINVAL);
+        // Incrementally drain available completions so queue slots free up immediately
+        // even when `min_nr > max_events` (single-slot producer/consumer progress).
+        while copied < max_nr {
+            let Some(ev) = ctx_arc.pop_front() else {
+                break;
+            };
+            let dst = match (events_ptr as usize).checked_add(copied * 32) {
+                Some(p) => p as *mut u8,
+                None => {
+                    ctx_arc.push_front_infallible(ev);
+                    return if copied > 0 {
+                        Ok(copied)
+                    } else {
+                        Err(SyscallError::EFAULT)
+                    };
+                }
+            };
+            let raw = serialize_io_event(&ev);
+            if let Err(e) = copy_to_user(dst, &raw) {
+                ctx_arc.push_front_infallible(ev);
+                return if copied > 0 { Ok(copied) } else { Err(e) };
             }
-            let avail = ctx.events.len();
-            if avail >= min_want
-                || (avail > 0 && deadline_ns.is_some_and(|d| crate::time::monotonic_ns() >= d))
-            {
-                Some(ctx.drain_up_to(max_nr)?)
-            } else if min_want == 0 || deadline_ns.is_some_and(|d| crate::time::monotonic_ns() >= d)
-            {
-                Some(ctx.drain_up_to(max_nr)?)
+            copied += 1;
+        }
+
+        if copied >= min_want {
+            return Ok(copied);
+        }
+        if ctx_arc.is_destroyed() {
+            return if copied > 0 {
+                Ok(copied)
             } else {
-                None
+                Err(SyscallError::EINVAL)
+            };
+        }
+        let remaining_ns = if let Some(deadline) = deadline_ns {
+            let now = crate::time::monotonic_ns();
+            if now >= deadline {
+                return Ok(copied);
             }
+            Some(deadline.saturating_sub(now))
+        } else {
+            None
         };
 
-        if let Some(batch) = popped {
-            for (idx, ev) in batch.as_slice().iter().enumerate() {
-                let dst = match (events_ptr as usize).checked_add(idx * 32) {
-                    Some(p) => p as *mut u8,
-                    None => {
-                        ctx_arc.lock().prepend_events(batch);
-                        return Err(SyscallError::EFAULT);
-                    }
+        if let Some(pid) = current_pid() {
+            if crate::syscall::should_interrupt_blocking_wait(pid) {
+                return if copied > 0 {
+                    Ok(copied)
+                } else {
+                    Err(SyscallError::EINTR)
                 };
-                let raw = serialize_io_event(ev);
-                if let Err(e) = copy_to_user(dst, &raw) {
-                    ctx_arc.lock().prepend_events(batch);
-                    return Err(e);
-                }
             }
-            return Ok(batch.len());
         }
 
-        if has_pending_unblocked_signal() {
-            return Err(SyscallError::EINTR);
+        let seq = ctx_arc.notify_seq.load(Ordering::SeqCst);
+        // Re-check queue under notify_seq before sleeping to prevent lost wakeups.
+        if ctx_arc.inner.lock().len > 0 || ctx_arc.is_destroyed() {
+            continue;
         }
-        crate::force_reschedule();
+        if ctx_arc.notify_seq.load(Ordering::SeqCst) != seq {
+            continue;
+        }
+        match ctx_arc.wait_q.wait_with_timeout(remaining_ns) {
+            net::WaitOutcome::Woken => continue,
+            net::WaitOutcome::TimedOut => {
+                if deadline_ns.is_some_and(|d| crate::time::monotonic_ns() >= d) {
+                    return Ok(copied);
+                }
+                continue;
+            }
+            net::WaitOutcome::Interrupted => {
+                return if copied > 0 {
+                    Ok(copied)
+                } else {
+                    Err(SyscallError::EINTR)
+                };
+            }
+            net::WaitOutcome::Closed => {
+                return if copied > 0 {
+                    Ok(copied)
+                } else {
+                    Err(SyscallError::EINVAL)
+                };
+            }
+            net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+        }
     }
 }
 
@@ -590,11 +775,21 @@ pub(super) fn sys_io_pgetevents(
     if let Some(old_mask) = saved_mask {
         if let Some(pid) = current_pid() {
             let retarget = crate::process::with_process_ref(pid, |process| {
-                let mut proc = process.lock();
-                proc.blocked = old_mask;
-                crate::process::bump_syscall_slow_event_seq();
-                proc.recalc_shared_signals(true)
-                    .then(|| Arc::clone(&proc.thread_group))
+                let mut p = process.lock();
+                if matches!(res, Err(SyscallError::EINTR))
+                    && crate::signal::has_deliverable_signal_locked(&p)
+                {
+                    // Defer mask restoration until syscall-exit signal delivery invokes
+                    // the handler for the signal that interrupted the wait.
+                    p.poll_restore_blocked = Some(old_mask);
+                    crate::process::bump_syscall_slow_event_seq();
+                    None
+                } else {
+                    p.blocked = old_mask;
+                    crate::process::bump_syscall_slow_event_seq();
+                    (p.thread_group.members() > 1 && p.recalc_shared_signals(false))
+                        .then(|| Arc::clone(&p.thread_group))
+                }
             })
             .flatten();
             if let Some(group) = retarget {
@@ -620,13 +815,6 @@ pub(super) fn sys_io_cancel(
     // Submitted AIO operations complete synchronously into the completion ring, so
     // no in-flight operation matches cancellation (`EAGAIN` per Linux `io_cancel(2)`).
     Err(SyscallError::EAGAIN)
-}
-
-fn has_pending_unblocked_signal() -> bool {
-    let Some(pid) = current_pid() else {
-        return false;
-    };
-    crate::signal::has_deliverable_signal(pid)
 }
 
 // ============================================================================
