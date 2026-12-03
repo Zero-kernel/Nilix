@@ -1116,6 +1116,8 @@ fn fork_prepare_child_state(
             file_regions: child_file_regions,
             sealed_ranges: child_sealed_ranges,
             mbind_policies: child_mbind_policies,
+            // Linux io_setup(2): AIO contexts are NOT inherited across fork().
+            aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             elf_segments: child_elf_segments,
 
             brk_start: parent_mm.brk_start,
