@@ -1106,6 +1106,7 @@ pub fn register_syscall_callbacks() {
                 VFS.resolve_watch_target(dirfd, path, follow, empty_path)
                     .map_err(fs_error_to_syscall)
             },
+            open_fanotify_fd: |obj, event_f_flags| VFS.open_fanotify_event_fd(obj, event_f_flags),
         },
     );
     kernel_core::syscall::register_vfs_fast_abs_callbacks(

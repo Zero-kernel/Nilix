@@ -5,6 +5,7 @@
 //! event-driven latency and zero overhead when no watches/marks are active.
 
 use alloc::sync::Arc;
+use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use mm::{
     arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, AdmittedString, AdmittedVec,
@@ -13,7 +14,8 @@ use mm::{
 use spin::{Mutex, RwLock};
 
 use crate::poll::PollStatus;
-use crate::syscall::SyscallError;
+use crate::process::{current_pid, get_process, FileDescriptor};
+use crate::syscall::{get_vfs_xattr_notify_callbacks, FdPublicationReservation, SyscallError};
 use crate::wait_key::{self, WaitKey};
 
 // ============================================================================
@@ -147,6 +149,12 @@ pub const FAN_EVENT_ON_CHILD: u64 = 0x0800_0000;
 pub const FANOTIFY_METADATA_SIZE: usize = 24;
 pub const FANOTIFY_METADATA_VERSION: u8 = 3;
 pub const FAN_NOFD: i32 = -1;
+pub const FAN_EVENT_INFO_TYPE_FID: u8 = 1;
+/// Wire size of `fanotify_event_info_fid` with an 8-byte inode `file_handle`:
+/// 4B header (`info_type`, `pad`, `len`) + 8B `__kernel_fsid_t` + 8B `file_handle`
+/// header (`handle_bytes`, `handle_type`) + 8B `f_handle` (ino) + 4B align = 32B.
+pub const FANOTIFY_FID_INFO_SIZE: usize = 32;
+pub const FANOTIFY_FID_RECORD_SIZE: usize = FANOTIFY_METADATA_SIZE + FANOTIFY_FID_INFO_SIZE;
 
 /// DoS caps (matching `event_fd.rs`).
 pub const INOTIFY_MAX_INSTANCES: usize = 128;
@@ -157,11 +165,22 @@ pub const FANOTIFY_MAX_MARKS: usize = 256;
 pub const FANOTIFY_MAX_EVENTS: usize = 1024;
 
 const O_NONBLOCK_FLAG: u32 = 0o4000;
+const O_CLOEXEC_FLAG: u32 = 0o200_0000;
+/// Cap per-read wire buffer allocation to 64 KiB so a huge user buffer length
+/// cannot trigger an OOM in `read_with_commit` pre-allocation.
+const MAX_READ_WIRE_BYTES: usize = 64 * 1024;
 
 /// Global count of active inotify watches + fanotify marks.
 /// Checked with a single `Relaxed` load in `emit_vfs_event` so normal VFS
 /// operations incur zero lock overhead when no watches are active.
 static FS_NOTIFY_ACTIVE_WATCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Fast lock-free check used by VFS fast paths and file I/O hooks to avoid any
+/// overhead when no inotify watches or fanotify marks are installed.
+#[inline]
+pub fn has_active_watches() -> bool {
+    FS_NOTIFY_ACTIVE_WATCHES.load(Ordering::Relaxed) != 0
+}
 
 #[inline]
 fn next_id(counter: &AtomicU64) -> Result<u64, SyscallError> {
@@ -529,8 +548,49 @@ impl InotifyInstance {
         fired
     }
 
+    fn retire_inode_watches(&self, fs_id: u64, ino: u64) -> bool {
+        let mut fired = false;
+        let mut removed_count = 0usize;
+        {
+            let mut inner = self.inner.lock();
+            if inner.closed || inner.watches.is_empty() {
+                return false;
+            }
+            let mut to_retire: AdmittedVec<(i32, bool)> = AdmittedVec::new(HeapClass::CoreProcess);
+            for (&wd, w) in inner.watches.iter() {
+                if w.fs_id == fs_id && w.ino == ino {
+                    let _ = to_retire.try_push((wd, (w.mask & IN_DELETE_SELF) != 0));
+                }
+            }
+            for &(wd, wants_delete_self) in to_retire.as_slice() {
+                if inner.watches.remove(&wd).is_some() {
+                    removed_count += 1;
+                    if wants_delete_self {
+                        Self::push_event_locked(&mut inner, wd, IN_DELETE_SELF, 0, None);
+                    }
+                    Self::push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
+                    fired = true;
+                }
+            }
+        }
+        if removed_count > 0 {
+            FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(removed_count, Ordering::Release);
+        }
+        if fired {
+            let _ = self
+                .rx_seq
+                .fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
+                    Some(v.wrapping_add(1))
+                });
+            self.rx_wait.wake_one();
+            wait_key::notify_wait_key(WaitKey::Inotify(self.id));
+        }
+        fired
+    }
+
     /// Read one or more queued `inotify_event` records into caller's user buffer
-    /// via `commit_fn`, with EFAULT rollback so no events are lost.
+    /// via `commit_fn`, pre-allocating the wire buffer before popping events and
+    /// rolling back on EFAULT so no events are ever lost.
     pub fn read_with_commit<F>(
         &self,
         max_len: usize,
@@ -542,6 +602,9 @@ impl InotifyInstance {
         if max_len < INOTIFY_EVENT_HDR_SIZE {
             return Err(SyscallError::EINVAL);
         }
+        let capped_len = max_len.min(MAX_READ_WIRE_BYTES);
+        let mut wire = AdmittedVec::try_zeroed(HeapClass::CoreProcess, capped_len)
+            .map_err(|_| SyscallError::ENOMEM)?;
         let nonblock = self.is_nonblock();
         loop {
             let wait_epoch = self.rx_wait.wake_epoch();
@@ -554,9 +617,16 @@ impl InotifyInstance {
                     if max_len < first_len {
                         return Err(SyscallError::EINVAL);
                     }
+                    if first_len > wire.len() {
+                        drop(inner);
+                        wire = AdmittedVec::try_zeroed(HeapClass::CoreProcess, first_len)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        continue;
+                    }
+                    let budget = wire.len();
                     while let Some(ev) = inner.queue.front() {
                         let ev_len = ev.wire_len();
-                        if total_bytes + ev_len > max_len {
+                        if total_bytes + ev_len > budget {
                             break;
                         }
                         if drained.try_reserve(1).is_err() {
@@ -576,13 +646,11 @@ impl InotifyInstance {
             }
 
             if total_bytes > 0 {
-                let mut wire = AdmittedVec::try_zeroed(HeapClass::CoreProcess, total_bytes)
-                    .map_err(|_| SyscallError::ENOMEM)?;
                 let mut off = 0usize;
                 for ev in drained.as_slice() {
                     off += ev.encode_into(&mut wire.as_mut_slice()[off..]);
                 }
-                if let Err(err) = commit_fn(wire.as_slice()) {
+                if let Err(err) = commit_fn(&wire.as_slice()[..total_bytes]) {
                     // Roll back drained events to front of queue in original order.
                     let mut inner = self.inner.lock();
                     while let Some(ev) = drained.pop() {
@@ -613,10 +681,10 @@ impl InotifyInstance {
 // ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct FanotifyMarkKey {
-    fs_id: u64,
-    /// `0` for mount/filesystem-wide marks; target `ino` for inode marks.
-    ino: u64,
+enum FanotifyMarkKey {
+    Inode { fs_id: u64, ino: u64 },
+    Mount { mount_id: u64 },
+    Filesystem { fs_id: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -626,23 +694,59 @@ struct FanotifyMark {
     surv_modify: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FanotifyEvent {
     mask: u64,
     pid: i32,
+    fs_id: u64,
+    ino: u64,
+    /// Captured VFS target (`Arc<vfs::FanotifyObjectRef>`) for FD-reporting groups.
+    object: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl FanotifyEvent {
-    fn encode(&self) -> [u8; FANOTIFY_METADATA_SIZE] {
-        let mut buf = [0u8; FANOTIFY_METADATA_SIZE];
-        buf[0..4].copy_from_slice(&(FANOTIFY_METADATA_SIZE as u32).to_ne_bytes());
-        buf[4] = FANOTIFY_METADATA_VERSION;
-        buf[5] = 0;
-        buf[6..8].copy_from_slice(&(FANOTIFY_METADATA_SIZE as u16).to_ne_bytes());
-        buf[8..16].copy_from_slice(&self.mask.to_ne_bytes());
-        buf[16..20].copy_from_slice(&FAN_NOFD.to_ne_bytes());
-        buf[20..24].copy_from_slice(&self.pid.to_ne_bytes());
-        buf
+    #[inline]
+    fn wire_len(&self, fid_mode: bool) -> usize {
+        if fid_mode && self.mask != FAN_Q_OVERFLOW {
+            FANOTIFY_FID_RECORD_SIZE
+        } else {
+            FANOTIFY_METADATA_SIZE
+        }
+    }
+
+    fn encode_into(&self, dst: &mut [u8], fd: i32, fid_mode: bool) -> usize {
+        let with_fid = fid_mode && self.mask != FAN_Q_OVERFLOW;
+        let event_len = if with_fid {
+            FANOTIFY_FID_RECORD_SIZE
+        } else {
+            FANOTIFY_METADATA_SIZE
+        };
+        debug_assert!(dst.len() >= event_len);
+        dst[0..4].copy_from_slice(&(event_len as u32).to_ne_bytes());
+        dst[4] = FANOTIFY_METADATA_VERSION;
+        dst[5] = 0;
+        dst[6..8].copy_from_slice(&(FANOTIFY_METADATA_SIZE as u16).to_ne_bytes());
+        dst[8..16].copy_from_slice(&self.mask.to_ne_bytes());
+        dst[16..20].copy_from_slice(&fd.to_ne_bytes());
+        dst[20..24].copy_from_slice(&self.pid.to_ne_bytes());
+        if with_fid {
+            let fid = &mut dst[FANOTIFY_METADATA_SIZE..FANOTIFY_FID_RECORD_SIZE];
+            fid.fill(0);
+            // struct fanotify_event_info_header (4 bytes)
+            fid[0] = FAN_EVENT_INFO_TYPE_FID;
+            fid[1] = 0;
+            fid[2..4].copy_from_slice(&(FANOTIFY_FID_INFO_SIZE as u16).to_ne_bytes());
+            // __kernel_fsid_t (8 bytes: two i32 halves derived from unique fs_id)
+            let fsid_lo = (self.fs_id & 0xffff_ffff) as u32;
+            let fsid_hi = (self.fs_id >> 32) as u32;
+            fid[4..8].copy_from_slice(&fsid_lo.to_ne_bytes());
+            fid[8..12].copy_from_slice(&fsid_hi.to_ne_bytes());
+            // struct file_handle: handle_bytes (u32), handle_type (i32), f_handle[8]
+            fid[12..16].copy_from_slice(&8u32.to_ne_bytes());
+            fid[16..20].copy_from_slice(&1i32.to_ne_bytes());
+            fid[20..28].copy_from_slice(&self.ino.to_ne_bytes());
+        }
+        event_len
     }
 }
 
@@ -657,6 +761,9 @@ pub struct FanotifyInstance {
     pub id: u64,
     pub flags: u32,
     pub event_f_flags: u32,
+    /// True if created without `CAP_SYS_ADMIN` in root user_ns (unprivileged
+    /// `FAN_CLASS_NOTIF | FAN_REPORT_FID` group). Restricts marks to inode-only.
+    pub unprivileged: bool,
     nonblock: AtomicBool,
     refcount: AtomicUsize,
     rx_seq: AtomicU64,
@@ -669,7 +776,11 @@ static NEXT_FANOTIFY_ID: AtomicU64 = AtomicU64::new(1);
 static FANOTIFY_TABLE: RwLock<AdmittedMap<u64, Arc<FanotifyInstance>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
-pub fn create_fanotify(flags: u32, event_f_flags: u32) -> Result<u64, SyscallError> {
+pub fn create_fanotify(
+    flags: u32,
+    event_f_flags: u32,
+    unprivileged: bool,
+) -> Result<u64, SyscallError> {
     if (flags & !FAN_VALID_INIT_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -687,6 +798,7 @@ pub fn create_fanotify(flags: u32, event_f_flags: u32) -> Result<u64, SyscallErr
         id,
         flags,
         event_f_flags,
+        unprivileged,
         nonblock: AtomicBool::new((flags & FAN_NONBLOCK) != 0),
         refcount: AtomicUsize::new(1),
         rx_seq: AtomicU64::new(0),
@@ -743,6 +855,11 @@ pub fn close_fanotify(id: u64) {
 
 impl FanotifyInstance {
     #[inline]
+    pub fn is_fid_mode(&self) -> bool {
+        (self.flags & (FAN_REPORT_FID_BIT | FAN_REPORT_DIR_FID_BIT | FAN_REPORT_NAME_BIT)) != 0
+    }
+
+    #[inline]
     pub fn increment_refcount(&self) {
         let _ = self
             .refcount
@@ -791,18 +908,29 @@ impl FanotifyInstance {
         flags: u32,
         mask: u64,
         fs_id: u64,
+        mount_id: u64,
         ino: u64,
     ) -> Result<(), SyscallError> {
         let op = flags & (FAN_MARK_ADD | FAN_MARK_REMOVE | FAN_MARK_FLUSH);
         if op.count_ones() != 1 {
             return Err(SyscallError::EINVAL);
         }
-        let is_mount_or_fs = (flags & (FAN_MARK_MOUNT | FAN_MARK_FILESYSTEM)) != 0;
+        let is_mount = (flags & FAN_MARK_MOUNT) != 0;
+        let is_fs = (flags & FAN_MARK_FILESYSTEM) != 0;
+        if is_mount && is_fs {
+            return Err(SyscallError::EINVAL);
+        }
+        if self.unprivileged && (is_mount || is_fs) {
+            return Err(SyscallError::EPERM);
+        }
         let is_ignored = (flags & (FAN_MARK_IGNORED_MASK | FAN_MARK_IGNORE)) != 0;
         let surv_modify = (flags & FAN_MARK_IGNORED_SURV_MODIFY) != 0;
-        let key = FanotifyMarkKey {
-            fs_id,
-            ino: if is_mount_or_fs { 0 } else { ino },
+        let key = if is_mount {
+            FanotifyMarkKey::Mount { mount_id }
+        } else if is_fs {
+            FanotifyMarkKey::Filesystem { fs_id }
+        } else {
+            FanotifyMarkKey::Inode { fs_id, ino }
         };
 
         let mut inner = self.inner.lock();
@@ -815,11 +943,14 @@ impl FanotifyInstance {
             let mut to_remove: AdmittedVec<FanotifyMarkKey> =
                 AdmittedVec::new(HeapClass::CoreProcess);
             for (&k, _) in inner.marks.iter() {
-                if is_mount_or_fs {
-                    if k.ino == 0 {
-                        let _ = to_remove.try_push(k);
-                    }
-                } else if k.ino != 0 {
+                let matches_scope = if is_mount {
+                    matches!(k, FanotifyMarkKey::Mount { .. })
+                } else if is_fs {
+                    matches!(k, FanotifyMarkKey::Filesystem { .. })
+                } else {
+                    matches!(k, FanotifyMarkKey::Inode { .. })
+                };
+                if matches_scope {
                     let _ = to_remove.try_push(k);
                 }
             }
@@ -893,22 +1024,48 @@ impl FanotifyInstance {
         Ok(())
     }
 
-    fn handle_fs_event(&self, fs_id: u64, target_ino: u64, fan_mask: u64, pid: i32) -> bool {
+    fn retire_inode_marks(&self, fs_id: u64, ino: u64) {
+        let removed = {
+            let mut inner = self.inner.lock();
+            if inner.closed || inner.marks.is_empty() {
+                return;
+            }
+            inner
+                .marks
+                .remove(&FanotifyMarkKey::Inode { fs_id, ino })
+                .is_some()
+        };
+        if removed {
+            FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn handle_fs_event(
+        &self,
+        fs_id: u64,
+        mount_id: u64,
+        target_ino: u64,
+        fan_mask: u64,
+        pid: i32,
+        object: Option<&Arc<dyn Any + Send + Sync>>,
+    ) -> bool {
         let mut fired = false;
+        let fid_mode = self.is_fid_mode();
         {
             let mut inner = self.inner.lock();
             if inner.closed || inner.marks.is_empty() {
                 return false;
             }
             let mut matched = false;
-            let keys = [
-                FanotifyMarkKey {
+            let keys: [Option<FanotifyMarkKey>; 3] = [
+                Some(FanotifyMarkKey::Inode {
                     fs_id,
                     ino: target_ino,
-                },
-                FanotifyMarkKey { fs_id, ino: 0 },
+                }),
+                (mount_id != 0).then_some(FanotifyMarkKey::Mount { mount_id }),
+                Some(FanotifyMarkKey::Filesystem { fs_id }),
             ];
-            for key in keys {
+            for key in keys.into_iter().flatten() {
                 if let Some(m) = inner.marks.get_mut(&key) {
                     if (fan_mask & FAN_MODIFY) != 0 && !m.surv_modify {
                         m.ignored_mask = 0;
@@ -927,6 +1084,9 @@ impl FanotifyInstance {
                         let _ = inner.queue.try_push_back(FanotifyEvent {
                             mask: FAN_Q_OVERFLOW,
                             pid: 0,
+                            fs_id: 0,
+                            ino: 0,
+                            object: None,
                         });
                         fired = true;
                     }
@@ -935,6 +1095,9 @@ impl FanotifyInstance {
                     .try_push_back(FanotifyEvent {
                         mask: fan_mask,
                         pid,
+                        fs_id,
+                        ino: target_ino,
+                        object: if fid_mode { None } else { object.cloned() },
                     })
                     .is_ok()
                 {
@@ -965,48 +1128,150 @@ impl FanotifyInstance {
         if max_len < FANOTIFY_METADATA_SIZE {
             return Err(SyscallError::EINVAL);
         }
-        let max_records = (max_len / FANOTIFY_METADATA_SIZE).min(64);
+        let fid_mode = self.is_fid_mode();
+        let capped_len = max_len.min(MAX_READ_WIRE_BYTES);
+        let mut wire = AdmittedVec::try_zeroed(HeapClass::CoreProcess, capped_len)
+            .map_err(|_| SyscallError::ENOMEM)?;
         let nonblock = self.is_nonblock();
+        let cloexec = (self.event_f_flags & O_CLOEXEC_FLAG) != 0;
         loop {
             let wait_epoch = self.rx_wait.wake_epoch();
             let mut drained: AdmittedVec<FanotifyEvent> = AdmittedVec::new(HeapClass::CoreProcess);
+            let mut total_bytes = 0usize;
             {
                 let mut inner = self.inner.lock();
-                while drained.len() < max_records {
-                    if let Some(ev) = inner.queue.pop_front_retaining_capacity() {
-                        if drained.try_push(ev).is_err() {
-                            let _ = inner.queue.try_push_front(ev);
+                if let Some(front) = inner.queue.front() {
+                    let first_len = front.wire_len(fid_mode);
+                    if max_len < first_len {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let budget = wire.len();
+                    while let Some(ev) = inner.queue.front() {
+                        let ev_len = ev.wire_len(fid_mode);
+                        if total_bytes + ev_len > budget || drained.len() >= 64 {
                             break;
                         }
-                    } else {
-                        break;
+                        if drained.try_reserve(1).is_err() {
+                            break;
+                        }
+                        if let Some(popped) = inner.queue.pop_front_retaining_capacity() {
+                            let _ = drained.try_push(popped);
+                            total_bytes += ev_len;
+                        }
                     }
-                }
-                if inner.queue.is_empty() {
-                    inner.overflowed = false;
-                }
-                if drained.is_empty() && inner.closed {
+                    if inner.queue.is_empty() {
+                        inner.overflowed = false;
+                    }
+                } else if inner.closed {
                     return Ok(0);
                 }
             }
 
             if !drained.is_empty() {
-                let total = drained.len() * FANOTIFY_METADATA_SIZE;
-                let mut wire = AdmittedVec::try_zeroed(HeapClass::CoreProcess, total)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                for (i, ev) in drained.as_slice().iter().enumerate() {
-                    let off = i * FANOTIFY_METADATA_SIZE;
-                    wire.as_mut_slice()[off..off + FANOTIFY_METADATA_SIZE]
-                        .copy_from_slice(&ev.encode());
+                // For FD-reporting groups, reserve FD slots and materialize
+                // non-notifying read-only FileDescriptors BEFORE copying out.
+                // Reservations auto-cancel on Drop if `commit_fn` fails.
+                let mut staged_fds: AdmittedVec<
+                    Option<(FdPublicationReservation, FileDescriptor)>,
+                > = AdmittedVec::new(HeapClass::CoreProcess);
+                let mut ready_count = 0usize;
+                let mut first_err: Option<SyscallError> = None;
+
+                if !fid_mode {
+                    let proc_opt = current_pid().and_then(get_process);
+                    let cb_opt = get_vfs_xattr_notify_callbacks().ok();
+                    for ev in drained.as_slice() {
+                        if staged_fds.try_reserve(1).is_err() {
+                            first_err = Some(SyscallError::ENOMEM);
+                            break;
+                        }
+                        if ev.mask == FAN_Q_OVERFLOW {
+                            let _ = staged_fds.try_push(None);
+                            ready_count += 1;
+                            continue;
+                        }
+                        if let (Some(ref obj), Some(proc_arc), Some(cb)) =
+                            (ev.object.as_ref(), proc_opt.as_ref(), cb_opt)
+                        {
+                            let reservation = match FdPublicationReservation::try_new(
+                                Arc::clone(proc_arc),
+                                cloexec,
+                            ) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    first_err = Some(e);
+                                    break;
+                                }
+                            };
+                            let desc = match (cb.open_fanotify_fd)(obj, self.event_f_flags) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    drop(reservation);
+                                    first_err = Some(e);
+                                    break;
+                                }
+                            };
+                            let _ = staged_fds.try_push(Some((reservation, desc)));
+                            ready_count += 1;
+                        } else {
+                            let _ = staged_fds.try_push(None);
+                            ready_count += 1;
+                        }
+                    }
+                    if ready_count == 0 {
+                        let mut inner = self.inner.lock();
+                        while let Some(ev) = drained.pop() {
+                            let _ = inner.queue.try_push_front(ev);
+                        }
+                        return Err(first_err.unwrap_or(SyscallError::EMFILE));
+                    }
+                    // If later events couldn't open FDs (e.g. EMFILE), push the
+                    // un-opened tail back to the front of the queue and deliver
+                    // the prefix we successfully prepared.
+                    if ready_count < drained.len() {
+                        let mut inner = self.inner.lock();
+                        while drained.len() > ready_count {
+                            if let Some(ev) = drained.pop() {
+                                let _ = inner.queue.try_push_front(ev);
+                            }
+                        }
+                    }
+                } else {
+                    ready_count = drained.len();
                 }
-                if let Err(err) = commit_fn(wire.as_slice()) {
+
+                let mut off = 0usize;
+                for i in 0..ready_count {
+                    let ev = &drained.as_slice()[i];
+                    let fd = if fid_mode {
+                        FAN_NOFD
+                    } else {
+                        staged_fds
+                            .as_slice()
+                            .get(i)
+                            .and_then(|s| s.as_ref())
+                            .map(|(r, _)| r.fd())
+                            .unwrap_or(FAN_NOFD)
+                    };
+                    off += ev.encode_into(&mut wire.as_mut_slice()[off..], fd, fid_mode);
+                }
+
+                if let Err(err) = commit_fn(&wire.as_slice()[..off]) {
+                    drop(staged_fds);
                     let mut inner = self.inner.lock();
                     while let Some(ev) = drained.pop() {
                         let _ = inner.queue.try_push_front(ev);
                     }
                     return Err(err);
                 }
-                return Ok(total);
+
+                // Copyout succeeded: publish all reserved FDs into the process.
+                while let Some(entry) = staged_fds.pop() {
+                    if let Some((reservation, desc)) = entry {
+                        let _ = reservation.install(desc);
+                    }
+                }
+                return Ok(off);
             }
 
             if nonblock {
@@ -1044,17 +1309,93 @@ pub fn emit_vfs_event(
     if FS_NOTIFY_ACTIVE_WATCHES.load(Ordering::Relaxed) == 0 {
         return;
     }
-    emit_vfs_event_slow(fs_id, target_ino, parent_ino, in_mask, cookie, name);
+    emit_vfs_event_slow(
+        fs_id, 0, target_ino, parent_ino, in_mask, cookie, name, None,
+    );
 }
 
-#[inline(never)]
-fn emit_vfs_event_slow(
+/// Broadcast a VFS filesystem event carrying both `mount_id` (to distinguish
+/// `FAN_MARK_MOUNT` from `FAN_MARK_FILESYSTEM` across bind mounts) and an
+/// optional opaque target handle for FD-reporting fanotify groups.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn emit_vfs_event_with_object(
     fs_id: u64,
+    mount_id: u64,
     target_ino: u64,
     parent_ino: Option<u64>,
     in_mask: u32,
     cookie: u32,
     name: Option<&str>,
+    object: Option<Arc<dyn Any + Send + Sync>>,
+) {
+    if FS_NOTIFY_ACTIVE_WATCHES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    emit_vfs_event_slow(
+        fs_id,
+        mount_id,
+        target_ino,
+        parent_ino,
+        in_mask,
+        cookie,
+        name,
+        object.as_ref(),
+    );
+}
+
+/// Retire all inotify watches (emitting `IN_DELETE_SELF` if requested followed
+/// by `IN_IGNORED`) and inode-scoped fanotify marks when an inode is reclaimed.
+#[inline]
+pub fn notify_inode_destroyed(fs_id: u64, ino: u64) {
+    if FS_NOTIFY_ACTIVE_WATCHES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    notify_inode_destroyed_slow(fs_id, ino);
+}
+
+#[inline(never)]
+fn notify_inode_destroyed_slow(fs_id: u64, ino: u64) {
+    let mut inotify_targets: AdmittedVec<Arc<InotifyInstance>> =
+        AdmittedVec::new(HeapClass::CoreProcess);
+    {
+        let table = INOTIFY_TABLE.read();
+        for (_, inst) in table.iter() {
+            if inotify_targets.try_push(Arc::clone(inst)).is_err() {
+                break;
+            }
+        }
+    }
+    for inst in inotify_targets.as_slice() {
+        let _ = inst.retire_inode_watches(fs_id, ino);
+    }
+
+    let mut fanotify_targets: AdmittedVec<Arc<FanotifyInstance>> =
+        AdmittedVec::new(HeapClass::CoreProcess);
+    {
+        let table = FANOTIFY_TABLE.read();
+        for (_, inst) in table.iter() {
+            if fanotify_targets.try_push(Arc::clone(inst)).is_err() {
+                break;
+            }
+        }
+    }
+    for inst in fanotify_targets.as_slice() {
+        inst.retire_inode_marks(fs_id, ino);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn emit_vfs_event_slow(
+    fs_id: u64,
+    mount_id: u64,
+    target_ino: u64,
+    parent_ino: Option<u64>,
+    in_mask: u32,
+    cookie: u32,
+    name: Option<&str>,
+    object: Option<&Arc<dyn Any + Send + Sync>>,
 ) {
     // Snapshot Arcs under read locks, then deliver outside the global tables.
     let mut inotify_targets: AdmittedVec<Arc<InotifyInstance>> =
@@ -1085,7 +1426,7 @@ fn emit_vfs_event_slow(
         }
         let pid = crate::process::current_pid().unwrap_or(0) as i32;
         for inst in fanotify_targets.as_slice() {
-            let _ = inst.handle_fs_event(fs_id, target_ino, fan_mask, pid);
+            let _ = inst.handle_fs_event(fs_id, mount_id, target_ino, fan_mask, pid, object);
         }
     }
 }

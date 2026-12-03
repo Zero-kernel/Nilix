@@ -1989,7 +1989,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<FileDescriptor>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
             return Ok(None);
         }
         let flags = OpenFlags::new(open_flags);
@@ -2051,7 +2051,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<FileDescriptor>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
             return Ok(None);
         }
         let flags = OpenFlags::new(open_flags);
@@ -2134,7 +2134,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -2187,7 +2187,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -2248,7 +2248,7 @@ impl Vfs {
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
         use kernel_core::syscall::VfsUtimeSpec;
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -2320,7 +2320,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -2382,7 +2382,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -2499,7 +2499,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<()>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || kernel_core::fs_notify::has_active_watches() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -2840,6 +2840,7 @@ impl Vfs {
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
         H: FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
     {
+        let flags = OpenFlags::new(flags.0 & !OpenFlags::FMODE_NONOTIFY);
         flags.validate_access_mode()?;
         let prepared = prepare()?;
         let final_link = if flags.is_create() && flags.is_exclusive() {
@@ -2972,6 +2973,17 @@ impl Vfs {
                 let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
                 (path, summary, guard)
             };
+            let notify_info = if kernel_core::fs_notify::has_active_watches() && !flags.is_path() {
+                Some((
+                    resolved.inode.fs_id(),
+                    resolved.mount.id,
+                    resolved.inode.ino(),
+                    resolved.inode.is_dir(),
+                    crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode),
+                ))
+            } else {
+                None
+            };
             let prepared = prepared.with_writer_guard(writer_guard);
             let prepared = if flags.is_truncate() && flags.is_writable() {
                 prepared.try_bind_path(&resolved, context)?
@@ -2979,6 +2991,34 @@ impl Vfs {
                 prepared.bind_mount_only_owned(resolved.mount)
             };
             let fd = resolved.inode.open(flags, prepared)?;
+            if let Some((fs_id, mount_id, ino, is_dir, obj)) = notify_info {
+                let mut open_mask = kernel_core::fs_notify::IN_OPEN;
+                if is_dir {
+                    open_mask |= kernel_core::fs_notify::IN_ISDIR;
+                }
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    mount_id,
+                    ino,
+                    None,
+                    open_mask,
+                    0,
+                    None,
+                    obj.clone(),
+                );
+                if flags.is_truncate() && flags.is_writable() && !is_dir {
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        mount_id,
+                        ino,
+                        None,
+                        kernel_core::fs_notify::IN_MODIFY,
+                        0,
+                        None,
+                        obj,
+                    );
+                }
+            }
             return Ok((fd, Some(stat_summary)));
         }
         let (plan, static_no_symlink, seq_before) = {
@@ -3061,26 +3101,57 @@ impl Vfs {
                     .map_err(|_| FsError::PermDenied)?;
             }
         }
-        let (resolved, created, writer_guard) = if let Resolution::Found(expected) = &plan {
-            // Existing-file open performs zero topology mutation: revalidate
-            // under a shared `topology::read()` lock instead of serializing
-            // all CPUs behind `topology::write()`.
-            let _topology = topology::read();
-            let view = table.view.read();
-            context.revalidate()?;
-            if static_no_symlink
-                && base_handle.is_none()
-                && topology::sequence() == seq_before
-                && view.epoch == expected.epoch
-            {
-                // Zero VFS structural/metadata mutations (`topology::write()`
-                // covers create/unlink/rename/mount/umount/chmod/chown/setattr),
-                // zero mount-view changes, and revalidated credentials/root/cwd
-                // prove `name` still resolves identically to `expected`; acquire
-                // any mount writer reservation under this same `topology::read()`.
-                let (_, guard) = check_file(expected)?;
-                (expected.clone(), false, guard)
+        let (resolved, created, created_parent_info, writer_guard) =
+            if let Resolution::Found(expected) = &plan {
+                // Existing-file open performs zero topology mutation: revalidate
+                // under a shared `topology::read()` lock instead of serializing
+                // all CPUs behind `topology::write()`.
+                let _topology = topology::read();
+                let view = table.view.read();
+                context.revalidate()?;
+                if static_no_symlink
+                    && base_handle.is_none()
+                    && topology::sequence() == seq_before
+                    && view.epoch == expected.epoch
+                {
+                    // Zero VFS structural/metadata mutations (`topology::write()`
+                    // covers create/unlink/rename/mount/umount/chmod/chown/setattr),
+                    // zero mount-view changes, and revalidated credentials/root/cwd
+                    // prove `name` still resolves identically to `expected`; acquire
+                    // any mount writer reservation under this same `topology::read()`.
+                    let (_, guard) = check_file(expected)?;
+                    (expected.clone(), false, None, guard)
+                } else {
+                    let base = match base_handle {
+                        Some(h) => Some(h.resolved_path(&view)?),
+                        None => None,
+                    };
+                    let current = path::resolve_at(
+                        &context,
+                        &view,
+                        base.as_ref(),
+                        name,
+                        resolve,
+                        final_link,
+                        false,
+                    )?;
+                    match current {
+                        Resolution::Found(current) if expected.same(&current) => {
+                            let (stat, guard) = check_file(&current)?;
+                            if Some(stat.mode_raw()) != authorized_mode {
+                                return Err(FsError::Again);
+                            }
+                            authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
+                            (current, false, None, guard)
+                        }
+                        _ => return Err(FsError::Again),
+                    }
+                }
             } else {
+                let topology = topology::write();
+                let mutation = topology.context(&context);
+                let view = table.view.read();
+                context.revalidate()?;
                 let base = match base_handle {
                     Some(h) => Some(h.resolved_path(&view)?),
                     None => None,
@@ -3092,70 +3163,43 @@ impl Vfs {
                     name,
                     resolve,
                     final_link,
-                    false,
+                    flags.is_create(),
                 )?;
-                match current {
-                    Resolution::Found(current) if expected.same(&current) => {
-                        let (stat, guard) = check_file(&current)?;
-                        if Some(stat.mode_raw()) != authorized_mode {
-                            return Err(FsError::Again);
+                match (&plan, current) {
+                    (
+                        Resolution::Missing {
+                            parent: expected,
+                            name: expected_name,
+                        },
+                        Resolution::Missing { parent, name },
+                    ) if parent.same(expected) && name == *expected_name => {
+                        if parent.mount.is_readonly() {
+                            return Err(FsError::ReadOnly);
                         }
-                        authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
-                        (current, false, guard)
+                        if !context.permits(&parent.inode.stat()?, false, true, true) {
+                            return Err(FsError::PermDenied);
+                        }
+                        let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+                        let parent_ino = parent.inode.ino();
+                        let inode =
+                            parent
+                                .mount
+                                .fs
+                                .create(&parent.inode, &name, mode, &mutation)?;
+                        (
+                            ResolvedPath {
+                                mount: parent.mount,
+                                inode,
+                                epoch: view.epoch,
+                            },
+                            true,
+                            Some((parent_ino, name)),
+                            None,
+                        )
                     }
                     _ => return Err(FsError::Again),
                 }
-            }
-        } else {
-            let topology = topology::write();
-            let mutation = topology.context(&context);
-            let view = table.view.read();
-            context.revalidate()?;
-            let base = match base_handle {
-                Some(h) => Some(h.resolved_path(&view)?),
-                None => None,
             };
-            let current = path::resolve_at(
-                &context,
-                &view,
-                base.as_ref(),
-                name,
-                resolve,
-                final_link,
-                flags.is_create(),
-            )?;
-            match (&plan, current) {
-                (
-                    Resolution::Missing {
-                        parent: expected,
-                        name: expected_name,
-                    },
-                    Resolution::Missing { parent, name },
-                ) if parent.same(expected) && name == *expected_name => {
-                    if parent.mount.is_readonly() {
-                        return Err(FsError::ReadOnly);
-                    }
-                    if !context.permits(&parent.inode.stat()?, false, true, true) {
-                        return Err(FsError::PermDenied);
-                    }
-                    let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
-                    let inode = parent
-                        .mount
-                        .fs
-                        .create(&parent.inode, &name, mode, &mutation)?;
-                    (
-                        ResolvedPath {
-                            mount: parent.mount,
-                            inode,
-                            epoch: view.epoch,
-                        },
-                        true,
-                        None,
-                    )
-                }
-                _ => return Err(FsError::Again),
-            }
-        };
         let mut writer_guard = writer_guard;
         if created {
             resolved.mount.clear_expire_mark();
@@ -3198,6 +3242,17 @@ impl Vfs {
             writer_guard = guard;
             authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
         }
+        let notify_info = if kernel_core::fs_notify::has_active_watches() {
+            Some((
+                resolved.inode.fs_id(),
+                resolved.mount.id,
+                resolved.inode.ino(),
+                resolved.inode.is_dir(),
+                crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode),
+            ))
+        } else {
+            None
+        };
         let prepared = prepared.with_writer_guard(writer_guard);
         let fd = if flags.is_truncate() && flags.is_writable() {
             let prepared = prepared.try_bind_path(&resolved, context)?;
@@ -3206,6 +3261,48 @@ impl Vfs {
             let prepared = prepared.bind_mount_only_owned(resolved.mount);
             resolved.inode.open(flags, prepared)?
         };
+        if let Some((fs_id, mount_id, ino, is_dir, obj)) = notify_info {
+            if let Some((parent_ino, leaf_name)) = created_parent_info {
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    mount_id,
+                    ino,
+                    Some(parent_ino),
+                    kernel_core::fs_notify::IN_CREATE,
+                    0,
+                    Some(&leaf_name),
+                    obj.clone(),
+                );
+            }
+            if !flags.is_path() {
+                let mut open_mask = kernel_core::fs_notify::IN_OPEN;
+                if is_dir {
+                    open_mask |= kernel_core::fs_notify::IN_ISDIR;
+                }
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    mount_id,
+                    ino,
+                    None,
+                    open_mask,
+                    0,
+                    None,
+                    obj.clone(),
+                );
+                if !created && flags.is_truncate() && flags.is_writable() && !is_dir {
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        mount_id,
+                        ino,
+                        None,
+                        kernel_core::fs_notify::IN_MODIFY,
+                        0,
+                        None,
+                        obj,
+                    );
+                }
+            }
+        }
         Ok((fd, authorized_stat_summary))
     }
 
@@ -3290,12 +3387,14 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let fs_id = current.inode.fs_id();
+        let mount_id = current.mount.id;
         let parent_ino = current.inode.ino();
         let created = current
             .mount
             .fs
             .create(&current.inode, &current_name, mode, &mutation)?;
         let child_ino = created.ino();
+        let obj = crate::traits::make_fanotify_object(&current.mount, &created);
         drop(view);
         drop(mutation);
         drop(topology);
@@ -3303,13 +3402,15 @@ impl Vfs {
         if mode.is_dir() {
             mask |= kernel_core::fs_notify::IN_ISDIR;
         }
-        kernel_core::fs_notify::emit_vfs_event(
+        kernel_core::fs_notify::emit_vfs_event_with_object(
             fs_id,
+            mount_id,
             child_ino,
             Some(parent_ino),
             mask,
             0,
             Some(&current_name),
+            obj,
         );
         Ok(created)
     }
@@ -3481,11 +3582,14 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let fs_id = current.inode.fs_id();
+        let mount_id = current.mount.id;
         let parent_ino = current.inode.ino();
         let victim_ino = current_victim.ino();
         let victim_stat = current_victim.stat().ok();
         let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
         let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
+        let is_in_memory_fs = current.mount.fs.supports_in_memory_xattr();
+        let victim_exclusive = Arc::strong_count(&current_victim) == 1;
         drop(current_victim);
         current.mount.fs.unlink(
             &current.inode,
@@ -3498,30 +3602,26 @@ impl Vfs {
         drop(view);
         drop(mutation);
         drop(topology);
-        if last_link {
-            crate::xattr::purge_inode_xattrs(fs_id, victim_ino);
-        }
         let mut mask = kernel_core::fs_notify::IN_DELETE;
         if victim_is_dir {
             mask |= kernel_core::fs_notify::IN_ISDIR;
         }
-        kernel_core::fs_notify::emit_vfs_event(
+        kernel_core::fs_notify::emit_vfs_event_with_object(
             fs_id,
+            mount_id,
             victim_ino,
             Some(parent_ino),
             mask,
             0,
             Some(&current_name),
+            None,
         );
-        if last_link {
-            kernel_core::fs_notify::emit_vfs_event(
-                fs_id,
-                victim_ino,
-                None,
-                kernel_core::fs_notify::IN_DELETE_SELF,
-                0,
-                None,
-            );
+        // For RamFs, `RamFsInode::drop` purges xattrs and retires watches at
+        // true inode reclamation (preserving xattrs/watches while open FDs
+        // still exist). For disk filesystems that freed an uncached inode
+        // directly during unlink, retire watches here.
+        if !is_in_memory_fs && last_link && victim_exclusive {
+            kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
         }
         Ok(())
     }
@@ -3639,10 +3739,13 @@ impl Vfs {
             dest_inode.fs_id() == current_source.fs_id() && dest_inode.ino() == current_source.ino()
         });
         let fs_id = current_source.fs_id();
+        let old_mount_id = current_old.mount.id;
+        let new_mount_id = current_new.mount.id;
         let src_ino = current_source.ino();
         let src_is_dir = current_source.is_dir();
         let old_parent_ino = current_old.inode.ino();
         let new_parent_ino = current_new.inode.ino();
+        let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
         if !same_inode_noop {
             self.notify_exec_handles_renamed(
                 &current_old,
@@ -3662,29 +3765,35 @@ impl Vfs {
             } else {
                 0
             };
-            kernel_core::fs_notify::emit_vfs_event(
+            kernel_core::fs_notify::emit_vfs_event_with_object(
                 fs_id,
+                old_mount_id,
                 src_ino,
                 Some(old_parent_ino),
                 kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
                 cookie,
                 Some(&current_old_name),
+                obj.clone(),
             );
-            kernel_core::fs_notify::emit_vfs_event(
+            kernel_core::fs_notify::emit_vfs_event_with_object(
                 fs_id,
+                new_mount_id,
                 src_ino,
                 Some(new_parent_ino),
                 kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
                 cookie,
                 Some(&current_new_name),
+                obj.clone(),
             );
-            kernel_core::fs_notify::emit_vfs_event(
+            kernel_core::fs_notify::emit_vfs_event_with_object(
                 fs_id,
+                new_mount_id,
                 src_ino,
                 None,
                 kernel_core::fs_notify::IN_MOVE_SELF,
                 0,
                 None,
+                obj,
             );
         }
         Ok(())
@@ -4424,20 +4533,52 @@ impl Vfs {
     }
 
     /// Wave 6: Resolve a watch target for `inotify_add_watch(2)` / `fanotify_mark(2)`.
+    /// Enforces DAC read permission and LSM read mediation (`MAY_READ = 4`) on the
+    /// resolved target inode, returning `(fs_id, mount_id, ino, is_dir)`.
     pub fn resolve_watch_target(
         &self,
         dirfd: i32,
         path: Option<&str>,
         follow: bool,
         empty_path: bool,
-    ) -> Result<(u64, u64, bool), FsError> {
+    ) -> Result<(u64, u64, u64, bool), FsError> {
         let (resolved, stat, context) =
             self.resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)?;
+        if !context.permits(&stat, true, false, false) {
+            return Err(FsError::PermDenied);
+        }
         if !lsm::is_permissive_noop() {
-            lsm::hook_file_permission(&context.subject, stat.ino, 0)
+            lsm::hook_file_permission(&context.subject, stat.ino, 4)
                 .map_err(|_| FsError::PermDenied)?;
         }
-        Ok((resolved.inode.fs_id(), stat.ino, stat.mode.is_dir()))
+        Ok((
+            resolved.inode.fs_id(),
+            resolved.mount.id,
+            stat.ino,
+            stat.mode.is_dir(),
+        ))
+    }
+
+    /// Wave 6: Materialize a read-only `FMODE_NONOTIFY` `FileDescriptor` for
+    /// an FD-reporting `fanotify(7)` event.
+    pub fn open_fanotify_event_fd(
+        &self,
+        obj: &Arc<dyn core::any::Any + Send + Sync>,
+        event_f_flags: u32,
+    ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
+        let target = obj
+            .downcast_ref::<crate::traits::FanotifyObjectRef>()
+            .ok_or(kernel_core::syscall::SyscallError::EINVAL)?;
+        let allowed_extra = OpenFlags::O_NONBLOCK | 0o100000; // O_LARGEFILE
+        let open_flags = OpenFlags::new(
+            OpenFlags::O_RDONLY | (event_f_flags & allowed_extra) | OpenFlags::FMODE_NONOTIFY,
+        );
+        let prepared = PreparedFileHandle::try_new()
+            .map_err(crate::manager::fs_error_to_syscall)?
+            .bind_mount_only_owned(Arc::clone(&target.mount));
+        Arc::clone(&target.inode)
+            .open(open_flags, prepared)
+            .map_err(crate::manager::fs_error_to_syscall)
     }
 
     /// Wave 6: `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
@@ -4459,6 +4600,9 @@ impl Vfs {
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
+        if !resolved.mount.fs.supports_in_memory_xattr() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
         if resolved.mount.is_readonly() {
             return Err(SyscallError::EROFS);
         }
@@ -4483,13 +4627,16 @@ impl Vfs {
                 .map_err(|_| SyscallError::EACCES)?;
         }
         store_setxattr(resolved.inode.fs_id(), stat.ino, name, value, flags)?;
-        kernel_core::fs_notify::emit_vfs_event(
+        let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
+        kernel_core::fs_notify::emit_vfs_event_with_object(
             resolved.inode.fs_id(),
+            resolved.mount.id,
             stat.ino,
             None,
             kernel_core::fs_notify::IN_ATTRIB,
             0,
             None,
+            obj,
         );
         Ok(())
     }
@@ -4512,6 +4659,9 @@ impl Vfs {
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
+        if !resolved.mount.fs.supports_in_memory_xattr() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
         let is_root_admin = context.user_namespace().is_root() && context.has_cap_sys_admin;
         match ns {
             XattrNamespace::Trusted => {
@@ -4552,6 +4702,9 @@ impl Vfs {
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
+        if !resolved.mount.fs.supports_in_memory_xattr() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
         if !lsm::is_permissive_noop() {
             lsm::hook_file_permission(&context.subject, stat.ino, 4)
                 .map_err(|_| SyscallError::EACCES)?;
@@ -4577,6 +4730,9 @@ impl Vfs {
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
+        if !resolved.mount.fs.supports_in_memory_xattr() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
         if resolved.mount.is_readonly() {
             return Err(SyscallError::EROFS);
         }
@@ -4601,13 +4757,16 @@ impl Vfs {
                 .map_err(|_| SyscallError::EACCES)?;
         }
         store_removexattr(resolved.inode.fs_id(), stat.ino, name)?;
-        kernel_core::fs_notify::emit_vfs_event(
+        let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
+        kernel_core::fs_notify::emit_vfs_event_with_object(
             resolved.inode.fs_id(),
+            resolved.mount.id,
             stat.ino,
             None,
             kernel_core::fs_notify::IN_ATTRIB,
             0,
             None,
+            obj,
         );
         Ok(())
     }
@@ -4777,12 +4936,14 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let fs_id = current.inode.fs_id();
+        let mount_id = current.mount.id;
         let parent_ino = current.inode.ino();
         let created = current
             .mount
             .fs
             .create(&current.inode, &current_name, mode, &mutation)?;
         let child_ino = created.ino();
+        let obj = crate::traits::make_fanotify_object(&current.mount, &created);
         drop(view);
         drop(mutation);
         drop(topology);
@@ -4790,13 +4951,15 @@ impl Vfs {
         if mode.is_dir() {
             mask |= kernel_core::fs_notify::IN_ISDIR;
         }
-        kernel_core::fs_notify::emit_vfs_event(
+        kernel_core::fs_notify::emit_vfs_event_with_object(
             fs_id,
+            mount_id,
             child_ino,
             Some(parent_ino),
             mask,
             0,
             Some(&current_name),
+            obj,
         );
         Ok(created)
     }
@@ -4864,11 +5027,14 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let fs_id = current.inode.fs_id();
+        let mount_id = current.mount.id;
         let parent_ino = current.inode.ino();
         let victim_ino = current_victim.ino();
         let victim_stat = current_victim.stat().ok();
         let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
         let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
+        let is_in_memory_fs = current.mount.fs.supports_in_memory_xattr();
+        let victim_exclusive = Arc::strong_count(&current_victim) == 1;
         drop(current_victim);
         current.mount.fs.unlink(
             &current.inode,
@@ -4881,30 +5047,26 @@ impl Vfs {
         drop(view);
         drop(mutation);
         drop(topology);
-        if last_link {
-            crate::xattr::purge_inode_xattrs(fs_id, victim_ino);
-        }
         let mut mask = kernel_core::fs_notify::IN_DELETE;
         if victim_is_dir {
             mask |= kernel_core::fs_notify::IN_ISDIR;
         }
-        kernel_core::fs_notify::emit_vfs_event(
+        kernel_core::fs_notify::emit_vfs_event_with_object(
             fs_id,
+            mount_id,
             victim_ino,
             Some(parent_ino),
             mask,
             0,
             Some(&current_name),
+            None,
         );
-        if last_link {
-            kernel_core::fs_notify::emit_vfs_event(
-                fs_id,
-                victim_ino,
-                None,
-                kernel_core::fs_notify::IN_DELETE_SELF,
-                0,
-                None,
-            );
+        // For RamFs, `RamFsInode::drop` purges xattrs and retires watches at
+        // true inode reclamation (preserving xattrs/watches while open FDs
+        // still exist). For disk filesystems that freed an uncached inode
+        // directly during unlink, retire watches here.
+        if !is_in_memory_fs && last_link && victim_exclusive {
+            kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
         }
         Ok(())
     }
@@ -5030,10 +5192,13 @@ impl Vfs {
             dest_inode.fs_id() == current_source.fs_id() && dest_inode.ino() == current_source.ino()
         });
         let fs_id = current_source.fs_id();
+        let old_mount_id = current_old.mount.id;
+        let new_mount_id = current_new.mount.id;
         let src_ino = current_source.ino();
         let src_is_dir = current_source.is_dir();
         let old_parent_ino = current_old.inode.ino();
         let new_parent_ino = current_new.inode.ino();
+        let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
         if !same_inode_noop {
             self.notify_exec_handles_renamed(
                 &current_old,
@@ -5053,29 +5218,35 @@ impl Vfs {
             } else {
                 0
             };
-            kernel_core::fs_notify::emit_vfs_event(
+            kernel_core::fs_notify::emit_vfs_event_with_object(
                 fs_id,
+                old_mount_id,
                 src_ino,
                 Some(old_parent_ino),
                 kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
                 cookie,
                 Some(&current_old_name),
+                obj.clone(),
             );
-            kernel_core::fs_notify::emit_vfs_event(
+            kernel_core::fs_notify::emit_vfs_event_with_object(
                 fs_id,
+                new_mount_id,
                 src_ino,
                 Some(new_parent_ino),
                 kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
                 cookie,
                 Some(&current_new_name),
+                obj.clone(),
             );
-            kernel_core::fs_notify::emit_vfs_event(
+            kernel_core::fs_notify::emit_vfs_event_with_object(
                 fs_id,
+                new_mount_id,
                 src_ino,
                 None,
                 kernel_core::fs_notify::IN_MOVE_SELF,
                 0,
                 None,
+                obj,
             );
         }
         Ok(())

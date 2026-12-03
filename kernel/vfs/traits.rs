@@ -34,6 +34,13 @@ pub trait FileSystem: Send + Sync {
     /// Get filesystem type name (e.g., "devfs", "ramfs")
     fn fs_type(&self) -> &'static str;
 
+    /// Whether this filesystem stores extended attributes in the volatile
+    /// in-memory VFS xattr store (`RamFs` / `TmpFs`). Persistent filesystems
+    /// without on-disk xattr persistence return `false` (`EOPNOTSUPP`).
+    fn supports_in_memory_xattr(&self) -> bool {
+        false
+    }
+
     /// Get root inode
     fn root_inode(&self) -> Arc<dyn Inode>;
 
@@ -1388,6 +1395,78 @@ impl Clone for FileHandle {
     }
 }
 
+/// Opaque VFS target object captured by FD-reporting `fanotify(7)` events so
+/// `read(fanotify_fd)` can materialize a real read-only `FileDescriptor`.
+pub(crate) struct FanotifyObjectRef {
+    pub(crate) mount: Arc<crate::path::Mount>,
+    pub(crate) inode: Arc<dyn Inode>,
+}
+
+/// Fallibly box a `(Mount, Inode)` pair for fanotify FD delivery.
+/// Returns `None` when no watches are active or on allocation failure.
+#[inline]
+pub(crate) fn make_fanotify_object(
+    mount: &Arc<crate::path::Mount>,
+    inode: &Arc<dyn Inode>,
+) -> Option<Arc<dyn Any + Send + Sync>> {
+    if !kernel_core::fs_notify::has_active_watches() {
+        return None;
+    }
+    let obj = Arc::try_new(FanotifyObjectRef {
+        mount: Arc::clone(mount),
+        inode: Arc::clone(inode),
+    })
+    .ok()?;
+    Some(obj as Arc<dyn Any + Send + Sync>)
+}
+
+#[inline]
+fn emit_file_io_notify(
+    inode: &Arc<dyn Inode>,
+    offset: &SharedFileOffset,
+    flags: OpenFlags,
+    mask: u32,
+) {
+    if !kernel_core::fs_notify::has_active_watches() || flags.is_nonotify() {
+        return;
+    }
+    let (mount_id, obj) = if let FileLifetime::Mount(ref m) = *offset.owner() {
+        (m.id, make_fanotify_object(m, inode))
+    } else {
+        (0, None)
+    };
+    kernel_core::fs_notify::emit_vfs_event_with_object(
+        inode.fs_id(),
+        mount_id,
+        inode.ino(),
+        None,
+        mask,
+        0,
+        None,
+        obj,
+    );
+}
+
+impl Drop for FileHandle {
+    fn drop(&mut self) {
+        if kernel_core::fs_notify::has_active_watches()
+            && !self.flags.is_path()
+            && !self.flags.is_nonotify()
+            && self.offset.strong_count() == 1
+        {
+            let mut mask = if self.flags.is_writable() {
+                kernel_core::fs_notify::IN_CLOSE_WRITE
+            } else {
+                kernel_core::fs_notify::IN_CLOSE_NOWRITE
+            };
+            if self.is_dir {
+                mask |= kernel_core::fs_notify::IN_ISDIR;
+            }
+            emit_file_io_notify(&self.inode, &self.offset, self.flags, mask);
+        }
+    }
+}
+
 impl FileHandle {
     /// Access/creation semantics are immutable; mutable bits are shared by all
     /// dup/fork/transient copies of this open file description.
@@ -1536,6 +1615,15 @@ impl FileHandle {
         let mut offset = self.offset.lock();
         let n = self.inode.read_at(*offset, buf)?;
         *offset += n as u64;
+        drop(offset);
+        if n > 0 {
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_ACCESS,
+            );
+        }
         Ok(n)
     }
 
@@ -1565,6 +1653,15 @@ impl FileHandle {
                 self.inode.append_write_buffered(data)?
             };
             *offset = final_offset;
+            drop(offset);
+            if n > 0 {
+                emit_file_io_notify(
+                    &self.inode,
+                    &self.offset,
+                    self.flags,
+                    kernel_core::fs_notify::IN_MODIFY,
+                );
+            }
             return Ok(n);
         }
 
@@ -1575,6 +1672,15 @@ impl FileHandle {
             self.inode.write_buffered_at(*offset, data)?
         };
         *offset += n as u64;
+        drop(offset);
+        if n > 0 {
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_MODIFY,
+            );
+        }
         Ok(n)
     }
 
@@ -1812,6 +1918,15 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if let Some(next_offset) = committed_next_offset {
             *offset = next_offset;
         }
+        drop(offset);
+        if count > 0 {
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_ACCESS,
+            );
+        }
         Ok(count)
     }
 
@@ -1847,6 +1962,15 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             if self.seekable {
                 *offset = final_offset;
             }
+            drop(offset);
+            if written > 0 {
+                emit_file_io_notify(
+                    &self.inode,
+                    &self.offset,
+                    self.flags,
+                    kernel_core::fs_notify::IN_MODIFY,
+                );
+            }
             return Ok(written);
         }
         let write_pos = *offset;
@@ -1858,6 +1982,15 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         .map_err(SyscallError::from)?;
         if self.seekable {
             *offset = write_pos.saturating_add(written as u64);
+        }
+        drop(offset);
+        if written > 0 {
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_MODIFY,
+            );
         }
         Ok(written)
     }
@@ -1880,6 +2013,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             .map_err(SyscallError::from)?;
         if count > buf.len() {
             return Err(SyscallError::EIO);
+        }
+        if count > 0 {
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_ACCESS,
+            );
         }
         Ok(count)
     }
@@ -1933,6 +2074,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         .map_err(SyscallError::from)?;
         if count > data.len() {
             return Err(SyscallError::EIO);
+        }
+        if count > 0 {
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_MODIFY,
+            );
         }
         Ok(count)
     }

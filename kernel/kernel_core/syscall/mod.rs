@@ -129,6 +129,7 @@ pub use abi::{
 pub(crate) use abi::{SocketFile, UnixSocketFile};
 pub use cgroups::CgroupStatsBuf;
 pub use exec::run_exec_disambiguation_self_test;
+pub(crate) use fs::FdPublicationReservation;
 pub use futex::{FutexRequest, FutexWakeOp, FutexWakeOpCmp, FutexWakeOpKind};
 #[cfg(feature = "open_fault_probe")]
 pub use helpers::OpenFaultProbe;
@@ -171,7 +172,9 @@ pub use helpers::{
     VfsXattrNotifyCallbacks,
 };
 pub use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
-pub(crate) use helpers::{stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES};
+pub(crate) use helpers::{
+    get_vfs_xattr_notify_callbacks, stage_pending_tls_bases, WAITER_REGISTRY_MAX_ENTRIES,
+};
 #[cfg(feature = "syscall_test")]
 pub use memory::{arm_populate_fault_probe, POPULATE_FAULT_PROBE_PAGES};
 pub(crate) use memory::{
@@ -4435,13 +4438,43 @@ mod wave5_syscall_tests {
     #[test]
     fn wave6_fanotify_mark_event_read_and_flush() {
         use crate::fs_notify;
-        let id = fs_notify::create_fanotify(fs_notify::FAN_NONBLOCK, 0).expect("create fanotify");
+        // 1. Privileged FD-mode instance + mount vs filesystem mark isolation.
+        let id =
+            fs_notify::create_fanotify(fs_notify::FAN_NONBLOCK, 0, false).expect("create fanotify");
         let inst = fs_notify::get_fanotify(id).expect("lookup fanotify");
-        inst.apply_mark(fs_notify::FAN_MARK_ADD, fs_notify::FAN_MODIFY, 88, 200)
-            .expect("add mark");
-        fs_notify::emit_vfs_event(88, 200, None, fs_notify::IN_MODIFY, 0, None);
+        inst.apply_mark(
+            fs_notify::FAN_MARK_ADD | fs_notify::FAN_MARK_MOUNT,
+            fs_notify::FAN_MODIFY,
+            88,
+            1001,
+            200,
+        )
+        .expect("add mount mark");
+        // Different bind mount of the same fs_id must NOT trigger mount mark 1001.
+        fs_notify::emit_vfs_event_with_object(
+            88,
+            1002,
+            200,
+            None,
+            fs_notify::IN_MODIFY,
+            0,
+            None,
+            None,
+        );
+        assert!(!inst.poll_status().readable);
+        // Matching mount_id 1001 DOES trigger the mount mark.
+        fs_notify::emit_vfs_event_with_object(
+            88,
+            1001,
+            200,
+            None,
+            fs_notify::IN_MODIFY,
+            0,
+            None,
+            None,
+        );
         assert!(inst.poll_status().readable);
-        let mut raw = [0u8; 48];
+        let mut raw = [0u8; 64];
         let n = inst
             .read_with_commit(raw.len(), |bytes| {
                 raw[..bytes.len()].copy_from_slice(bytes);
@@ -4455,9 +4488,72 @@ mod wave5_syscall_tests {
             u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
             fs_notify::FAN_MODIFY
         );
-        inst.apply_mark(fs_notify::FAN_MARK_FLUSH, 0, 0, 0)
-            .expect("flush marks");
+        inst.apply_mark(
+            fs_notify::FAN_MARK_FLUSH | fs_notify::FAN_MARK_MOUNT,
+            0,
+            0,
+            0,
+            0,
+        )
+        .expect("flush mount marks");
         fs_notify::close_fanotify(id);
+
+        // 2. Unprivileged FAN_REPORT_FID group rejects mount/fs marks and emits 56B FID records.
+        let fid_id = fs_notify::create_fanotify(
+            fs_notify::FAN_NONBLOCK | fs_notify::FAN_REPORT_FID_BIT,
+            0,
+            true,
+        )
+        .expect("create unprivileged fid fanotify");
+        let fid_inst = fs_notify::get_fanotify(fid_id).expect("lookup fid fanotify");
+        assert_eq!(
+            fid_inst.apply_mark(
+                fs_notify::FAN_MARK_ADD | fs_notify::FAN_MARK_MOUNT,
+                fs_notify::FAN_OPEN,
+                88,
+                1001,
+                200,
+            ),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            fid_inst.apply_mark(
+                fs_notify::FAN_MARK_ADD | fs_notify::FAN_MARK_FILESYSTEM,
+                fs_notify::FAN_OPEN,
+                88,
+                1001,
+                200,
+            ),
+            Err(SyscallError::EPERM)
+        );
+        fid_inst
+            .apply_mark(fs_notify::FAN_MARK_ADD, fs_notify::FAN_OPEN, 88, 1001, 200)
+            .expect("unprivileged inode mark");
+        fs_notify::emit_vfs_event_with_object(
+            88,
+            1001,
+            200,
+            None,
+            fs_notify::IN_OPEN,
+            0,
+            None,
+            None,
+        );
+        let mut fid_buf = [0u8; 64];
+        let fn_len = fid_inst
+            .read_with_commit(fid_buf.len(), |bytes| {
+                fid_buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .expect("read fid event");
+        assert_eq!(fn_len, fs_notify::FANOTIFY_FID_RECORD_SIZE);
+        assert_eq!(
+            u32::from_ne_bytes(fid_buf[0..4].try_into().unwrap()) as usize,
+            fs_notify::FANOTIFY_FID_RECORD_SIZE
+        );
+        assert_eq!(fid_buf[24], fs_notify::FAN_EVENT_INFO_TYPE_FID);
+        assert_eq!(u64::from_ne_bytes(fid_buf[44..52].try_into().unwrap()), 200);
+        fs_notify::close_fanotify(fid_id);
     }
 
     #[test]
@@ -4483,6 +4579,25 @@ mod wave5_syscall_tests {
             .expect("retry after rollback");
         assert_eq!(n, fs_notify::INOTIFY_EVENT_HDR_SIZE);
         assert_eq!(i32::from_ne_bytes(out[0..4].try_into().unwrap()), wd);
+
+        // Destroying inode (99, 300) must retire the watch with IN_IGNORED even
+        // though IN_DELETE_SELF was NOT selected.
+        fs_notify::notify_inode_destroyed(99, 300);
+        let n2 = inst
+            .read_with_commit(out.len(), |bytes| {
+                out[..bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .expect("read IN_IGNORED");
+        assert_eq!(n2, fs_notify::INOTIFY_EVENT_HDR_SIZE);
+        assert_eq!(i32::from_ne_bytes(out[0..4].try_into().unwrap()), wd);
+        assert_eq!(
+            u32::from_ne_bytes(out[4..8].try_into().unwrap()),
+            fs_notify::IN_IGNORED
+        );
+        // Reused inode number must not trigger the retired watch.
+        fs_notify::emit_vfs_event(99, 300, None, fs_notify::IN_ATTRIB, 0, None);
+        assert!(!inst.poll_status().readable);
         fs_notify::close_inotify(id);
     }
 }

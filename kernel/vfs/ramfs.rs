@@ -1725,6 +1725,10 @@ impl Drop for RamFsInode {
             DROP_STACK_LOW.fetch_min(address, Ordering::Relaxed);
             DROP_STACK_HIGH.fetch_max(address, Ordering::Relaxed);
         }
+        // Wave 6: Purge in-memory xattrs and retire fs-notify watches only when
+        // the inode itself is truly reclaimed (last link and last open handle gone).
+        crate::xattr::purge_inode_xattrs(self.fs_id, self.ino);
+        kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, self.ino);
         // N3.2c: Retire any resident page-cache pages before dropping file data.
         if self.has_cached_pages.load(Ordering::Acquire) && self.cache_id != 0 {
             mm::PAGE_CACHE.retire_inode(self.cache_id);
@@ -2764,6 +2768,10 @@ impl FileSystem for RamFs {
     }
 
     fn is_volatile_noop_fsync(&self) -> bool {
+        true
+    }
+
+    fn supports_in_memory_xattr(&self) -> bool {
         true
     }
 

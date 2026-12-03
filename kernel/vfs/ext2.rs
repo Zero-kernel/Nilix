@@ -17157,6 +17157,9 @@ pub struct Ext2Inode {
 
 impl Drop for Ext2Inode {
     fn drop(&mut self) {
+        if self.unlinked.load(Ordering::Acquire) {
+            kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, self.ino as u64);
+        }
         page_cache::PAGE_CACHE.retire_inode(self.cache_id);
         let dropped_pages = {
             let dirty = self.dirty.get_mut();

@@ -455,10 +455,20 @@ impl OpenFlags {
     pub const O_SYNC: u32 = 0o4010000;
     /// Path-only open (no read/write operations allowed)
     pub const O_PATH: u32 = 0o10000000;
+    /// Internal kernel-only bit (Linux `FMODE_NONOTIFY` equivalent): suppresses
+    /// inotify/fanotify emission on fanotify-delivered event file descriptors so
+    /// a fanotify listener never enters a self-notification feedback loop.
+    pub const FMODE_NONOTIFY: u32 = 0x8000_0000;
 
     /// Create new flags
     pub const fn new(flags: u32) -> Self {
         Self(flags)
+    }
+
+    /// Check whether this handle suppresses fs-notify events (`FMODE_NONOTIFY`).
+    #[inline]
+    pub const fn is_nonotify(&self) -> bool {
+        (self.0 & Self::FMODE_NONOTIFY) != 0
     }
 
     /// Create from raw bits

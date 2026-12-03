@@ -2197,7 +2197,7 @@ pub(super) fn sys_creat(
 /// files.max charge while open/socket/accept performs work before publication.
 /// Every failed preflight or side effect pays the reservation back exactly.
 #[must_use = "dropping an uncommitted FD reservation cancels its files.max admission"]
-pub(super) struct FdPublicationReservation {
+pub(crate) struct FdPublicationReservation {
     pub(super) process: crate::process::ProcessArc,
     pub(super) fd: i32,
     pub(super) active: bool,
@@ -2205,7 +2205,7 @@ pub(super) struct FdPublicationReservation {
 
 impl FdPublicationReservation {
     #[inline]
-    pub(super) fn fd(&self) -> i32 {
+    pub(crate) fn fd(&self) -> i32 {
         self.fd
     }
 
@@ -2234,7 +2234,7 @@ impl FdPublicationReservation {
         })
     }
 
-    pub(super) fn try_new(
+    pub(crate) fn try_new(
         process: crate::process::ProcessArc,
         cloexec: bool,
     ) -> Result<Self, SyscallError> {
@@ -2290,7 +2290,7 @@ impl FdPublicationReservation {
     /// Publish for callers that hold NO Process guard. This is the only place a
     /// reservation may acquire the Process lock itself; anyone already holding it
     /// must use [`Self::install_with_guard`] (R186-1).
-    pub(super) fn install(
+    pub(crate) fn install(
         self,
         desc: crate::process::FileDescriptor,
     ) -> Result<i32, crate::process::FileDescriptor> {

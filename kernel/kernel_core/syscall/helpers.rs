@@ -1956,16 +1956,21 @@ pub(super) fn get_vfs_fast_abs_callbacks() -> Option<&'static VfsFastAbsCallback
 }
 
 /// Wave 6: VFS callbacks for `xattr(7)` (16 syscalls) and `inotify`/`fanotify`
-/// target inode resolution.
+/// target inode resolution and fanotify event FD materialization.
 pub struct VfsXattrNotifyCallbacks {
     pub setxattr: fn(i32, Option<&str>, i32, &str, &[u8], u32) -> Result<(), SyscallError>,
     pub getxattr:
         fn(i32, Option<&str>, i32, &str, Option<&mut [u8]>) -> Result<usize, SyscallError>,
     pub listxattr: fn(i32, Option<&str>, i32, Option<&mut [u8]>) -> Result<usize, SyscallError>,
     pub removexattr: fn(i32, Option<&str>, i32, &str) -> Result<(), SyscallError>,
-    /// Resolve `(dirfd, path, follow, empty_path)` -> `(fs_id, ino, is_dir)`.
+    /// Resolve `(dirfd, path, follow, empty_path)` -> `(fs_id, mount_id, ino, is_dir)`.
     pub resolve_watch_target:
-        fn(i32, Option<&str>, bool, bool) -> Result<(u64, u64, bool), SyscallError>,
+        fn(i32, Option<&str>, bool, bool) -> Result<(u64, u64, u64, bool), SyscallError>,
+    /// Materialize a read-only non-notifying `FileDescriptor` for a fanotify FD event.
+    pub open_fanotify_fd: fn(
+        &alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
+        u32,
+    ) -> Result<crate::process::FileDescriptor, SyscallError>,
 }
 
 static VFS_XATTR_NOTIFY_CALLBACKS: spin::Once<VfsXattrNotifyCallbacks> = spin::Once::new();
@@ -1975,7 +1980,7 @@ pub fn register_vfs_xattr_notify_callbacks(cb: VfsXattrNotifyCallbacks) {
 }
 
 #[inline]
-pub(super) fn get_vfs_xattr_notify_callbacks(
+pub(crate) fn get_vfs_xattr_notify_callbacks(
 ) -> Result<&'static VfsXattrNotifyCallbacks, SyscallError> {
     VFS_XATTR_NOTIFY_CALLBACKS.get().ok_or(SyscallError::ENOSYS)
 }

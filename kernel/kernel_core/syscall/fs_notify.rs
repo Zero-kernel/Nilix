@@ -60,7 +60,7 @@ pub(super) fn sys_inotify_add_watch(fd: i32, pathname: *const u8, mask: u32) -> 
     let follow = (mask & IN_DONT_FOLLOW) == 0;
     let onlydir = (mask & IN_ONLYDIR) != 0;
     let cb = get_vfs_xattr_notify_callbacks()?;
-    let (fs_id, ino, is_dir) = with_user_path_str(pathname, |path_str| {
+    let (fs_id, _mount_id, ino, is_dir) = with_user_path_str(pathname, |path_str| {
         (cb.resolve_watch_target)(AT_FDCWD, Some(path_str), follow, false)
     })?;
     if onlydir && !is_dir {
@@ -102,25 +102,23 @@ pub(super) fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> SyscallResult
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
     // Linux 5.13+: FAN_CLASS_NOTIF | FAN_REPORT_FID may be created unprivileged;
     // all other fanotify modes require CAP_SYS_ADMIN in root user_ns.
+    let is_privileged = {
+        let proc = proc_arc.lock();
+        let creds_arc = proc.shared_credentials();
+        let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+        proc.user_ns.is_root() && creds.has_cap(CAP_SYS_ADMIN_NOTIFY)
+    };
     let unprivileged_ok =
         (flags & FAN_ALL_CLASS_BITS) == FAN_CLASS_NOTIF && (flags & FAN_REPORT_FID_BIT) != 0;
-    if !unprivileged_ok {
-        let allowed = {
-            let proc = proc_arc.lock();
-            let creds_arc = proc.shared_credentials();
-            let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-            proc.user_ns.is_root() && creds.has_cap(CAP_SYS_ADMIN_NOTIFY)
-        };
-        if !allowed {
-            return Err(SyscallError::EPERM);
-        }
+    if !is_privileged && !unprivileged_ok {
+        return Err(SyscallError::EPERM);
     }
 
     let cloexec = (flags & FAN_CLOEXEC) != 0;
     let descriptor = crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
         .map_err(|_| SyscallError::ENOMEM)?;
     let fd_reservation = FdPublicationReservation::try_new(proc_arc, cloexec)?;
-    let id = fs_notify::create_fanotify(flags, event_f_flags)?;
+    let id = fs_notify::create_fanotify(flags, event_f_flags, !is_privileged)?;
     let desc = descriptor.finalize(FanotifyFile::new_detached(id));
     let fd = match fd_reservation.install(desc) {
         Ok(fd) => fd,
@@ -146,6 +144,11 @@ pub(super) fn sys_fanotify_mark(
     if (flags & !FAN_VALID_MARK_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
+    let is_mount = (flags & fs_notify::FAN_MARK_MOUNT) != 0;
+    let is_fs = (flags & fs_notify::FAN_MARK_FILESYSTEM) != 0;
+    if is_mount && is_fs {
+        return Err(SyscallError::EINVAL);
+    }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let fanotify_id =
         crate::process::with_process_ref(pid, |process| -> Result<u64, SyscallError> {
@@ -160,15 +163,20 @@ pub(super) fn sys_fanotify_mark(
         .ok_or(SyscallError::ESRCH)??;
 
     let inst = fs_notify::get_fanotify(fanotify_id).ok_or(SyscallError::EBADF)?;
+    // Linux 5.13+: unprivileged fanotify groups may only place inode marks,
+    // never mount-wide or filesystem-wide marks.
+    if inst.unprivileged && (is_mount || is_fs) {
+        return Err(SyscallError::EPERM);
+    }
     if (flags & FAN_MARK_FLUSH) != 0 {
-        inst.apply_mark(flags, mask, 0, 0)?;
+        inst.apply_mark(flags, mask, 0, 0, 0)?;
         return Ok(0);
     }
 
     let follow = (flags & FAN_MARK_DONT_FOLLOW) == 0;
     let onlydir = (flags & FAN_MARK_ONLYDIR) != 0;
     let cb = get_vfs_xattr_notify_callbacks()?;
-    let (fs_id, ino, is_dir) = if pathname.is_null() {
+    let (fs_id, mount_id, ino, is_dir) = if pathname.is_null() {
         (cb.resolve_watch_target)(dirfd, None, follow, true)?
     } else {
         with_user_path_str(pathname, |path_str| {
@@ -178,6 +186,6 @@ pub(super) fn sys_fanotify_mark(
     if onlydir && !is_dir {
         return Err(SyscallError::ENOTDIR);
     }
-    inst.apply_mark(flags, mask, fs_id, ino)?;
+    inst.apply_mark(flags, mask, fs_id, mount_id, ino)?;
     Ok(0)
 }
