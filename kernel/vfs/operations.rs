@@ -9,6 +9,22 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use mm::HeapClass;
 use spin::Mutex;
 
+/// Wave 8: One node of a detached mount tree captured by `open_tree(OPEN_TREE_CLONE)`.
+struct PinnedMountNode {
+    parent_idx: Option<usize>,
+    covered_inode: Option<Arc<dyn Inode>>,
+    fs: Arc<dyn FileSystem>,
+    fs_state: Arc<crate::path::FsWriteState>,
+    source: Option<Arc<crate::path::MountSource>>,
+    flags: u64,
+    propagation: u32,
+}
+
+/// Wave 8: Pinned mount-tree snapshot owned by a detached `MountTreeFile` descriptor.
+struct PinnedMountTree {
+    nodes: mm::AdmittedVec<PinnedMountNode>,
+}
+
 const OPEN_PATH_CACHE_CPUS: usize = 64;
 const OPEN_PATH_CACHE_SLOTS: usize = 4;
 const OPEN_PATH_CACHE_MAX_LEN: usize = 64;
@@ -5792,15 +5808,31 @@ impl Vfs {
                 .map_err(|_| FsError::NoMem)?;
             single
         };
+        // Save previous (mid, flags, propagation) before each mutation so any
+        // failure partway through a recursive subtree rolls back atomically.
+        let mut applied: mm::AdmittedVec<(u64, u64, u32)> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        applied
+            .try_reserve(target_ids.len())
+            .map_err(|_| FsError::NoMem)?;
         for &mid in target_ids.as_slice() {
             if let Some(m) = view.mounts.get(&mid) {
-                let updated = (m.flags() & !ms_clr) | ms_set;
-                m.try_set_flags(updated, true)?;
-                if let Some(p) = new_prop {
-                    m.state
-                        .propagation
-                        .store(p, core::sync::atomic::Ordering::Release);
+                let old_flags = m.flags();
+                let old_prop = m.propagation();
+                let updated = (old_flags & !ms_clr) | ms_set;
+                if let Err(err) = m.try_set_flags(updated, true) {
+                    for &(prev_id, prev_flags, prev_prop) in applied.as_slice().iter().rev() {
+                        if let Some(pm) = view.mounts.get(&prev_id) {
+                            let _ = pm.try_set_flags(prev_flags, true);
+                            pm.set_propagation(prev_prop);
+                        }
+                    }
+                    return Err(err);
                 }
+                if let Some(p) = new_prop {
+                    m.set_propagation(p);
+                }
+                let _ = applied.try_push((mid, old_flags, old_prop));
             }
         }
         Ok(())
@@ -6121,7 +6153,508 @@ impl Vfs {
             lsm::hook_file_permission(&context.subject, stat.ino, 2)
                 .map_err(|_| SyscallError::EACCES)?;
         }
+        // Fail closed on inode flags or extent-size hints that the underlying
+        // filesystem does not enforce (e.g. FS_XFLAG_IMMUTABLE / FS_XFLAG_APPEND)
+        // so callers never receive false success for unenforced protections.
+        if attr.fa_xflags != 0 || attr.fa_extsize != 0 || attr.fa_cowextsize != 0 {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        if !resolved.mount.fs.supports_in_memory_xattr() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
         crate::xattr::store_file_setattr(resolved.inode.fs_id(), stat.ino, *attr)
+    }
+
+    /// Wave 8: Capture a pinned detached mount tree snapshot at `open_tree(OPEN_TREE_CLONE)` time.
+    ///
+    /// Pins the resolved mount (and, when `recursive` is true, its descendants
+    /// and their exact mountpoint inodes) so subsequent renames at the source
+    /// path cannot retarget `move_mount`.
+    pub fn clone_mount_tree_at(
+        &self,
+        dirfd: i32,
+        name: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+        recursive: bool,
+    ) -> Result<Arc<dyn core::any::Any + Send + Sync>, kernel_core::syscall::SyscallError> {
+        use kernel_core::syscall::SyscallError;
+
+        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
+            return Err(SyscallError::EPERM);
+        }
+        let path_str = name.unwrap_or("");
+        let base_handle = Self::target_base_handle(&context, dirfd, path_str, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let final_link = if follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        self.observe(&context, |view| {
+            let resolved = Self::resolve_target_in_view(
+                &context,
+                view,
+                dirfd,
+                base_handle.as_ref(),
+                path_str,
+                final_link,
+                empty_path,
+            )?;
+            if !view
+                .mounts
+                .get(&resolved.mount.id)
+                .is_some_and(|m| Arc::ptr_eq(m, &resolved.mount))
+            {
+                return Err(FsError::Invalid);
+            }
+            if resolved.inode.ino() != resolved.mount.fs.root_inode().ino() {
+                return Err(FsError::NotSupported);
+            }
+            if resolved.mount.is_unbindable() {
+                return Err(FsError::Invalid);
+            }
+
+            let mut nodes: mm::AdmittedVec<PinnedMountNode> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            let mut id_to_idx: mm::AdmittedVec<(u64, usize)> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+
+            let push_node = |nodes: &mut mm::AdmittedVec<PinnedMountNode>,
+                             id_to_idx: &mut mm::AdmittedVec<(u64, usize)>,
+                             m: &Arc<Mount>,
+                             parent_idx: Option<usize>|
+             -> Result<(), FsError> {
+                let idx = nodes.len();
+                nodes
+                    .try_push(PinnedMountNode {
+                        parent_idx,
+                        covered_inode: if parent_idx.is_some() {
+                            m.covered.clone()
+                        } else {
+                            None
+                        },
+                        fs: m.fs.clone(),
+                        fs_state: Arc::clone(&m.state.fs_state),
+                        source: m.state.source.clone(),
+                        flags: m.flags(),
+                        propagation: m.propagation(),
+                    })
+                    .map_err(|_| FsError::NoMem)?;
+                id_to_idx
+                    .try_push((m.id, idx))
+                    .map_err(|_| FsError::NoMem)?;
+                Ok(())
+            };
+
+            push_node(&mut nodes, &mut id_to_idx, &resolved.mount, None)?;
+
+            if recursive {
+                let subtree_ids = Self::collect_mount_subtree_ids(&view.mounts, resolved.mount.id)
+                    .map_err(|_| FsError::NoMem)?;
+                for &mid in subtree_ids.as_slice().iter().skip(1) {
+                    let Some(m) = view.mounts.get(&mid) else {
+                        continue;
+                    };
+                    if m.is_unbindable() {
+                        continue;
+                    }
+                    let Some(&(_, p_idx)) = id_to_idx
+                        .as_slice()
+                        .iter()
+                        .find(|&&(id, _)| id == m.parent_id)
+                    else {
+                        continue;
+                    };
+                    if m.covered.is_some() {
+                        push_node(&mut nodes, &mut id_to_idx, m, Some(p_idx))?;
+                    }
+                }
+            }
+
+            let tree = Arc::try_new(PinnedMountTree { nodes }).map_err(|_| FsError::NoMem)?;
+            Ok(tree as Arc<dyn core::any::Any + Send + Sync>)
+        })
+        .map_err(crate::manager::fs_error_to_syscall)
+    }
+
+    /// Wave 8: Attach a pinned detached mount tree (from `open_tree(OPEN_TREE_CLONE)`)
+    /// onto `(to_dfd, to_path)`.
+    pub fn attach_mount_tree_at(
+        &self,
+        pinned: &Arc<dyn core::any::Any + Send + Sync>,
+        to_dfd: i32,
+        to_path: Option<&str>,
+        to_follow: bool,
+        to_empty: bool,
+        attr_override: Option<(u64, u64)>,
+    ) -> Result<(), kernel_core::syscall::SyscallError> {
+        use kernel_core::syscall::SyscallError;
+
+        let tree = pinned
+            .downcast_ref::<PinnedMountTree>()
+            .ok_or(SyscallError::EINVAL)?;
+        if tree.nodes.is_empty() {
+            return Err(SyscallError::EINVAL);
+        }
+        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
+            return Err(SyscallError::EPERM);
+        }
+        let path_str = to_path.unwrap_or("");
+        let base_handle = Self::target_base_handle(&context, to_dfd, path_str, to_empty)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let final_link = if to_follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        let table = self
+            .ensure_namespace_table(context.mount_namespace())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let retirement = self
+            .retirement()
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let topology = topology::write();
+        let mutation = topology.context(&context);
+        mutation
+            .defer(&retirement)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let mut view = table.view.write();
+        context
+            .revalidate()
+            .map_err(crate::manager::fs_error_to_syscall)?;
+
+        let target = Self::resolve_target_in_view(
+            &context,
+            &view,
+            to_dfd,
+            base_handle.as_ref(),
+            path_str,
+            final_link,
+            to_empty,
+        )
+        .map_err(crate::manager::fs_error_to_syscall)?;
+
+        if view.mounts.len().saturating_add(tree.nodes.len())
+            > crate::mount_namespace::MAX_MOUNTS_PER_NS
+        {
+            return Err(SyscallError::ENOMEM);
+        }
+        if !view
+            .mounts
+            .get(&target.mount.id)
+            .is_some_and(|m| Arc::ptr_eq(m, &target.mount))
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        if !target.inode.is_dir() {
+            return Err(SyscallError::ENOTDIR);
+        }
+        if Some(target.mount.id) == view.root
+            && target.inode.ino() == target.mount.fs.root_inode().ino()
+        {
+            return Err(SyscallError::EBUSY);
+        }
+        if view.mounts.values().any(|m| {
+            m.parent_id == target.mount.id
+                && m.covered_fs_id == target.inode.fs_id()
+                && m.covered_ino == target.inode.ino()
+                && m.covered.is_some()
+        }) {
+            return Err(SyscallError::EBUSY);
+        }
+
+        let mut created: mm::AdmittedVec<Arc<Mount>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        created
+            .try_reserve(tree.nodes.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+
+        for (i, node) in tree.nodes.as_slice().iter().enumerate() {
+            let covered_rp = if i == 0 {
+                target.clone()
+            } else {
+                let p_idx = node.parent_idx.ok_or(SyscallError::EINVAL)?;
+                let parent_mount = created
+                    .as_slice()
+                    .get(p_idx)
+                    .ok_or(SyscallError::EINVAL)?
+                    .clone();
+                let cov_ino = node
+                    .covered_inode
+                    .as_ref()
+                    .ok_or(SyscallError::EINVAL)?
+                    .clone();
+                ResolvedPath {
+                    mount: parent_mount,
+                    inode: cov_ino,
+                    epoch: view.epoch,
+                }
+            };
+            let mut flags = node.flags;
+            if let Some((ms_clr, ms_set)) = attr_override {
+                flags = (flags & !ms_clr) | ms_set;
+            }
+            let mount = match Mount::try_new_with_fs_state(
+                node.fs.clone(),
+                Some(&covered_rp),
+                flags,
+                node.propagation,
+                Arc::clone(&node.fs_state),
+                node.source.clone(),
+                &retirement,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    for prev in created.as_slice() {
+                        let _ = view.mounts.remove(&prev.id);
+                    }
+                    view.recompute_covered_bloom();
+                    return Err(crate::manager::fs_error_to_syscall(e));
+                }
+            };
+            mount.bind_owner_table(view.ns_id, &table);
+            let id = mount.id;
+            if view.mounts.try_insert(id, mount.clone()).is_err() {
+                for prev in created.as_slice() {
+                    let _ = view.mounts.remove(&prev.id);
+                }
+                view.recompute_covered_bloom();
+                return Err(SyscallError::ENOMEM);
+            }
+            let _ = created.try_push(mount);
+        }
+        view.recompute_covered_bloom();
+        Ok(())
+    }
+
+    /// Wave 8: Move an existing mount (and its entire subtree) from `(from_dfd, from_path)`
+    /// to `(to_dfd, to_path)` atomically under `topology::write()`, preserving mount IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_mount_at(
+        &self,
+        from_dfd: i32,
+        from_path: Option<&str>,
+        from_follow: bool,
+        from_empty: bool,
+        to_dfd: i32,
+        to_path: Option<&str>,
+        to_follow: bool,
+        to_empty: bool,
+    ) -> Result<(), kernel_core::syscall::SyscallError> {
+        use kernel_core::syscall::SyscallError;
+
+        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
+            return Err(SyscallError::EPERM);
+        }
+        let from_str = from_path.unwrap_or("");
+        let to_str = to_path.unwrap_or("");
+        let from_base = Self::target_base_handle(&context, from_dfd, from_str, from_empty)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let to_base = Self::target_base_handle(&context, to_dfd, to_str, to_empty)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let table = self
+            .ensure_namespace_table(context.mount_namespace())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let retirement = self
+            .retirement()
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let topology = topology::write();
+        let mutation = topology.context(&context);
+        mutation
+            .defer(&retirement)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let mut displaced: mm::AdmittedVec<Arc<Mount>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        {
+            let mut view = table.view.write();
+            context
+                .revalidate()
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let current_src = Self::resolve_target_in_view(
+                &context,
+                &view,
+                from_dfd,
+                from_base.as_ref(),
+                from_str,
+                if from_follow {
+                    FinalLink::Follow
+                } else {
+                    FinalLink::Return
+                },
+                from_empty,
+            )
+            .map_err(crate::manager::fs_error_to_syscall)?;
+            let current_dst = Self::resolve_target_in_view(
+                &context,
+                &view,
+                to_dfd,
+                to_base.as_ref(),
+                to_str,
+                if to_follow {
+                    FinalLink::Follow
+                } else {
+                    FinalLink::Return
+                },
+                to_empty,
+            )
+            .map_err(crate::manager::fs_error_to_syscall)?;
+
+            if !view
+                .mounts
+                .get(&current_src.mount.id)
+                .is_some_and(|m| Arc::ptr_eq(m, &current_src.mount))
+                || !view
+                    .mounts
+                    .get(&current_dst.mount.id)
+                    .is_some_and(|m| Arc::ptr_eq(m, &current_dst.mount))
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            if Some(current_src.mount.id) == view.root
+                || current_src.inode.ino() != current_src.mount.fs.root_inode().ino()
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            if !current_dst.inode.is_dir() {
+                return Err(SyscallError::ENOTDIR);
+            }
+            // Reject moving a mount onto itself or inside its own subtree.
+            let mut cursor = Some(current_dst.mount.clone());
+            while let Some(m) = cursor {
+                if m.id == current_src.mount.id {
+                    return Err(SyscallError::EINVAL);
+                }
+                cursor = m.parent.as_ref().map(|e| Arc::clone(e));
+            }
+            if (Some(current_dst.mount.id) == view.root
+                && current_dst.inode.ino() == current_dst.mount.fs.root_inode().ino())
+                || view.mounts.values().any(|m| {
+                    m.parent_id == current_dst.mount.id
+                        && m.covered_fs_id == current_dst.inode.fs_id()
+                        && m.covered_ino == current_dst.inode.ino()
+                        && m.covered.is_some()
+                })
+            {
+                return Err(SyscallError::EBUSY);
+            }
+
+            // Collect the moved mount and its entire subtree in parent-first order.
+            let subtree_ids = Self::collect_mount_subtree_ids(&view.mounts, current_src.mount.id)?;
+            let mut rebuilt: mm::AdmittedVec<(u64, Arc<Mount>)> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            rebuilt
+                .try_reserve(subtree_ids.len())
+                .map_err(|_| SyscallError::ENOMEM)?;
+            displaced
+                .try_reserve(subtree_ids.len())
+                .map_err(|_| SyscallError::ENOMEM)?;
+
+            for (idx, &mid) in subtree_ids.as_slice().iter().enumerate() {
+                let old_m = view.mounts.get(&mid).ok_or(SyscallError::EINVAL)?;
+                let covered_rp = if idx == 0 {
+                    current_dst.clone()
+                } else {
+                    let parent_new = rebuilt
+                        .as_slice()
+                        .iter()
+                        .find(|&&(id, _)| id == old_m.parent_id)
+                        .map(|(_, m)| m.clone())
+                        .ok_or(SyscallError::EINVAL)?;
+                    let cov_ino = old_m.covered.as_ref().ok_or(SyscallError::EINVAL)?.clone();
+                    ResolvedPath {
+                        mount: parent_new,
+                        inode: cov_ino,
+                        epoch: view.epoch,
+                    }
+                };
+                let replacement = Mount::try_represent_with_state(
+                    old_m.id,
+                    old_m.fs.clone(),
+                    Some(&covered_rp),
+                    Arc::clone(&old_m.state),
+                    &retirement,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                replacement.bind_owner_table(view.ns_id, &table);
+                let _ = rebuilt.try_push((mid, replacement));
+            }
+
+            // Commit all replacements atomically; roll back on any insertion failure.
+            let mut committed = 0usize;
+            for &(mid, ref replacement) in rebuilt.as_slice() {
+                if let Some(prev) = view.mounts.remove(&mid) {
+                    if view.mounts.try_insert(mid, replacement.clone()).is_err() {
+                        let _ = view.mounts.try_insert(mid, prev);
+                        for prev_old in displaced.as_slice().iter().take(committed) {
+                            let _ = view.mounts.remove(&prev_old.id);
+                            let _ = view.mounts.try_insert(prev_old.id, prev_old.clone());
+                        }
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    let _ = displaced.try_push(prev);
+                    committed += 1;
+                }
+            }
+            view.recompute_covered_bloom();
+        }
+        drop(displaced);
+        Ok(())
+    }
+
+    /// Wave 8: `cachestat(451)` - query page-cache residency statistics for an open regular FD.
+    ///
+    /// Resolves the descriptor via `OperationContext::current()` without holding
+    /// the process lock across `stat()` / LSM hooks, reports exact page residency
+    /// for in-memory page-cache filesystems (ramfs/tmpfs), and fails closed with
+    /// `EOPNOTSUPP` on filesystems without page-cache residency tracking.
+    pub fn cachestat_fd(
+        &self,
+        fd: i32,
+        off: u64,
+        len: u64,
+    ) -> Result<(u64, u64, u64, u64, u64), kernel_core::syscall::SyscallError> {
+        use kernel_core::syscall::SyscallError;
+
+        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        let handle =
+            Self::fd_file_handle(&context, fd).map_err(crate::manager::fs_error_to_syscall)?;
+        if handle.flags().is_path() {
+            return Err(SyscallError::EBADF);
+        }
+        let stat = handle
+            .inode()
+            .stat()
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        if !stat.mode.is_file() {
+            return Err(SyscallError::EINVAL);
+        }
+        let supports_ram_cache = handle
+            .pinned_mount()
+            .map(|m| m.fs.supports_in_memory_xattr())
+            .unwrap_or(false);
+        if !supports_ram_cache {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        let file_size = stat.size;
+        let nr_cache = if off >= file_size {
+            0
+        } else {
+            let end = if len == 0 {
+                file_size
+            } else {
+                off.saturating_add(len).min(file_size)
+            };
+            if end <= off {
+                0
+            } else {
+                let first_pg = off / 4096;
+                let last_pg = (end - 1) / 4096;
+                last_pg.saturating_sub(first_pg).saturating_add(1)
+            }
+        };
+        Ok((nr_cache, 0, 0, 0, 0))
     }
 
     pub fn truncate_path(&self, name: &str, len: u64) -> Result<(), FsError> {

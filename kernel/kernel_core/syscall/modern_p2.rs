@@ -525,18 +525,25 @@ pub(super) fn sys_open_tree(dfd: i32, filename: *const u8, flags: u32) -> Syscal
     if (flags & OPEN_TREE_CLONE) != 0 {
         require_root_cap_sys_admin()?;
         let cb = get_vfs_wave8_callbacks()?;
-        let resolved_path = if filename.is_null() {
+        let recursive = (flags & AT_RECURSIVE_U32) != 0;
+        let pinned_tree = if filename.is_null() {
             if !empty_path {
                 return Err(SyscallError::EFAULT);
             }
-            (cb.resolve_mount_path)(dfd, None, follow, true)?
+            (cb.clone_mount_tree)(dfd, None, follow, true, recursive)?
         } else {
             with_user_path_str(filename, |p| {
-                (cb.resolve_mount_path)(dfd, Some(p), follow, empty_path && p.is_empty())
+                (cb.clone_mount_tree)(dfd, Some(p), follow, empty_path && p.is_empty(), recursive)
             })?
         };
-        let mt_file =
-            MountTreeFile::try_new("bind", resolved_path.as_str(), "", MS_BIND_U64, true)?;
+        let mt_file = MountTreeFile::try_new_with_pinned(
+            "bind",
+            "",
+            "",
+            MS_BIND_U64,
+            true,
+            Some(pinned_tree),
+        )?;
         return install_new_fd(mt_file, cloexec);
     }
 
@@ -578,13 +585,15 @@ pub(super) fn sys_open_tree_attr(
     if let Some(a) = attr {
         if (flags & OPEN_TREE_CLONE) != 0 {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let ms_clr = mount_attr_bits_to_ms(a.attr_clr);
+            let ms_set = mount_attr_bits_to_ms(a.attr_set);
             let _ = crate::process::with_process_ref(pid, |process| {
                 let proc = process.lock();
                 if let Some(fd_obj) = proc.get_fd(fd as i32) {
                     if let Some(mt) = fd_obj.as_any().downcast_ref::<MountTreeFile>() {
                         let mut st = mt.state.lock();
-                        st.ms_flags = (st.ms_flags & !mount_attr_bits_to_ms(a.attr_clr))
-                            | mount_attr_bits_to_ms(a.attr_set);
+                        st.ms_flags = (st.ms_flags & !ms_clr) | ms_set;
+                        st.attr_override = Some((ms_clr, ms_set));
                     }
                 };
             });
@@ -593,7 +602,7 @@ pub(super) fn sys_open_tree_attr(
     Ok(fd)
 }
 
-/// move_mount(429) - attach a detached mount FD or bind-move a mount onto a target.
+/// move_mount(429) - attach a detached mount FD or move an existing mount onto a target.
 pub(super) fn sys_move_mount(
     from_dfd: i32,
     from_pathname: *const u8,
@@ -610,19 +619,9 @@ pub(super) fn sys_move_mount(
 
     let to_follow = (flags & MOVE_MOUNT_T_SYMLINKS) != 0;
     let to_empty = (flags & MOVE_MOUNT_T_EMPTY_PATH) != 0;
-    let target_path = if to_pathname.is_null() {
-        if !to_empty {
-            return Err(SyscallError::EFAULT);
-        }
-        (cb.resolve_mount_path)(to_dfd, None, to_follow, true)?
-    } else {
-        with_user_path_str(to_pathname, |p| {
-            (cb.resolve_mount_path)(to_dfd, Some(p), to_follow, to_empty && p.is_empty())
-        })?
-    };
+    let from_empty = (flags & MOVE_MOUNT_F_EMPTY_PATH) != 0;
 
     // Check if `from_dfd` is a detached `MountTreeFile` (from `fsmount` or `open_tree(CLONE)`).
-    let from_empty = (flags & MOVE_MOUNT_F_EMPTY_PATH) != 0;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let mt_state_opt = if from_dfd >= 0 {
         crate::process::with_process_ref(pid, |process| {
@@ -640,19 +639,16 @@ pub(super) fn sys_move_mount(
     };
 
     if let Some(mt_arc) = mt_state_opt {
-        if !from_empty {
-            // If path was supplied on a MountTreeFile, verify it is empty string.
-            if !from_pathname.is_null() {
-                with_user_path_str(from_pathname, |p| {
-                    if p.is_empty() {
-                        Ok(())
-                    } else {
-                        Err(SyscallError::ENOENT)
-                    }
-                })?;
-            }
+        if !from_empty && !from_pathname.is_null() {
+            with_user_path_str(from_pathname, |p| {
+                if p.is_empty() {
+                    Ok(())
+                } else {
+                    Err(SyscallError::ENOENT)
+                }
+            })?;
         }
-        let (fs_type, source, options, ms_flags, is_bind) = {
+        let (fs_type, source, options, ms_flags, pinned_tree, attr_override) = {
             let st = mt_arc.lock();
             if st.attached {
                 return Err(SyscallError::EINVAL);
@@ -665,19 +661,41 @@ pub(super) fn sys_move_mount(
                 mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, st.options.as_str())
                     .map_err(|_| SyscallError::ENOMEM)?,
                 st.ms_flags,
-                st.is_bind,
+                st.pinned_tree.clone(),
+                st.attr_override,
             )
         };
-        if is_bind {
-            (mount_cb.mount)(
-                Some(source.as_str()),
-                target_path.as_str(),
-                None,
-                ms_flags | MS_BIND_U64,
-                None,
-                true,
-            )?;
+        if let Some(pinned) = pinned_tree {
+            // Attach the pinned mount tree directly without re-resolving any source pathname.
+            if to_pathname.is_null() {
+                if !to_empty {
+                    return Err(SyscallError::EFAULT);
+                }
+                (cb.attach_mount_tree)(&pinned, to_dfd, None, to_follow, true, attr_override)?;
+            } else {
+                with_user_path_str(to_pathname, |p| {
+                    (cb.attach_mount_tree)(
+                        &pinned,
+                        to_dfd,
+                        Some(p),
+                        to_follow,
+                        to_empty && p.is_empty(),
+                        attr_override,
+                    )
+                })?;
+            }
         } else {
+            // Detached `fsmount` descriptor: instantiate filesystem onto resolved target.
+            let target_path = if to_pathname.is_null() {
+                if !to_empty {
+                    return Err(SyscallError::EFAULT);
+                }
+                (cb.resolve_mount_path)(to_dfd, None, to_follow, true)?
+            } else {
+                with_user_path_str(to_pathname, |p| {
+                    (cb.resolve_mount_path)(to_dfd, Some(p), to_follow, to_empty && p.is_empty())
+                })?
+            };
             (mount_cb.mount)(
                 Some(source.as_str()),
                 target_path.as_str(),
@@ -691,26 +709,72 @@ pub(super) fn sys_move_mount(
         return Ok(0);
     }
 
-    // Otherwise resolve `(from_dfd, from_pathname)` and perform a bind mount onto target.
+    // Pathname form: genuinely move the existing mount (and its subtree) under topology lock.
     let from_follow = (flags & MOVE_MOUNT_F_SYMLINKS) != 0;
-    let source_path = if from_pathname.is_null() {
-        if !from_empty {
-            return Err(SyscallError::EFAULT);
+    if from_pathname.is_null() && !from_empty {
+        return Err(SyscallError::EFAULT);
+    }
+    if to_pathname.is_null() && !to_empty {
+        return Err(SyscallError::EFAULT);
+    }
+    match (from_pathname.is_null(), to_pathname.is_null()) {
+        (true, true) => {
+            (cb.move_mount_at)(
+                from_dfd,
+                None,
+                from_follow,
+                true,
+                to_dfd,
+                None,
+                to_follow,
+                true,
+            )?;
         }
-        (cb.resolve_mount_path)(from_dfd, None, from_follow, true)?
-    } else {
-        with_user_path_str(from_pathname, |p| {
-            (cb.resolve_mount_path)(from_dfd, Some(p), from_follow, from_empty && p.is_empty())
-        })?
-    };
-    (mount_cb.mount)(
-        Some(source_path.as_str()),
-        target_path.as_str(),
-        None,
-        MS_BIND_U64,
-        None,
-        true,
-    )?;
+        (true, false) => {
+            with_user_path_str(to_pathname, |tp| {
+                (cb.move_mount_at)(
+                    from_dfd,
+                    None,
+                    from_follow,
+                    true,
+                    to_dfd,
+                    Some(tp),
+                    to_follow,
+                    to_empty && tp.is_empty(),
+                )
+            })?;
+        }
+        (false, true) => {
+            with_user_path_str(from_pathname, |fp| {
+                (cb.move_mount_at)(
+                    from_dfd,
+                    Some(fp),
+                    from_follow,
+                    from_empty && fp.is_empty(),
+                    to_dfd,
+                    None,
+                    to_follow,
+                    true,
+                )
+            })?;
+        }
+        (false, false) => {
+            with_user_path_str(from_pathname, |fp| {
+                with_user_path_str(to_pathname, |tp| {
+                    (cb.move_mount_at)(
+                        from_dfd,
+                        Some(fp),
+                        from_follow,
+                        from_empty && fp.is_empty(),
+                        to_dfd,
+                        Some(tp),
+                        to_follow,
+                        to_empty && tp.is_empty(),
+                    )
+                })
+            })?;
+        }
+    }
     Ok(0)
 }
 
@@ -896,7 +960,7 @@ pub(super) fn sys_process_madvise(
         .ok_or(SyscallError::ESRCH)??;
 
     let target_proc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
-    let target_ctx = {
+    let (target_ctx, target_mm) = {
         let tproc = target_proc.lock();
         if matches!(
             tproc.state,
@@ -904,7 +968,10 @@ pub(super) fn sys_process_madvise(
         ) {
             return Err(SyscallError::ESRCH);
         }
-        lsm_process_ctx_from(&tproc)?
+        (
+            lsm_process_ctx_from(&tproc)?,
+            alloc::sync::Arc::clone(&tproc.mm),
+        )
     };
     if caller_pid != target_tgid {
         if !lsm::is_permissive_noop() {
@@ -926,6 +993,13 @@ pub(super) fn sys_process_madvise(
         }
     }
 
+    if matches!(behavior, MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    if behavior == MADV_DONTNEED && caller_pid != target_tgid {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+
     if vlen == 0 {
         return Ok(0);
     }
@@ -938,16 +1012,47 @@ pub(super) fn sys_process_madvise(
             .checked_add(i * 16)
             .ok_or(SyscallError::EFAULT)? as *const u8;
         let mut iov = [0u8; 16];
-        copy_from_user(&mut iov, ptr)?;
+        if let Err(e) = copy_from_user(&mut iov, ptr) {
+            return if total > 0 { Ok(total) } else { Err(e) };
+        }
         let base = u64::from_ne_bytes(iov[0..8].try_into().unwrap_or([0; 8])) as usize;
         let len = u64::from_ne_bytes(iov[8..16].try_into().unwrap_or([0; 8])) as usize;
         if len == 0 {
             continue;
         }
-        if base.checked_add(len).is_none() {
-            return Err(SyscallError::EINVAL);
+        let step_res: Result<(), SyscallError> = (|| {
+            if (base & 0xfff) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let len_aligned = len.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
+            let end = base
+                .checked_add(len_aligned)
+                .filter(|&e| e <= USER_SPACE_TOP)
+                .ok_or(SyscallError::ENOMEM)?;
+            if behavior == MADV_DONTNEED {
+                // Same-process target: delegate directly to `sys_madvise`.
+                sys_madvise(base, len, MADV_DONTNEED)?;
+                return Ok(());
+            }
+            // Verify full VMA coverage in target_mm before counting advisory bytes.
+            let mm = target_mm.lock();
+            let mut cur = base;
+            while cur < end {
+                let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back() else {
+                    return Err(SyscallError::ENOMEM);
+                };
+                let vma_end = vma_start.saturating_add(mmap_region_len(entry));
+                if vma_end <= cur {
+                    return Err(SyscallError::ENOMEM);
+                }
+                cur = vma_end;
+            }
+            Ok(())
+        })();
+        match step_res {
+            Ok(()) => total = total.saturating_add(len),
+            Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
         }
-        total = total.saturating_add(len);
     }
     Ok(total)
 }
@@ -1004,42 +1109,15 @@ pub(super) fn sys_cachestat(
         return Err(SyscallError::EBADF);
     }
     let range: CachestatRange = copy_struct_in(cstat_range_ptr)?;
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let stat = crate::process::with_process_ref(pid, |process| -> Result<VfsStat, SyscallError> {
-        let proc = process.lock();
-        let fd_obj = proc.get_fd(fd_i32).ok_or(SyscallError::EBADF)?;
-        if let Some(res) = fd_obj.try_stat_fast() {
-            res
-        } else {
-            fd_obj.stat()
-        }
-    })
-    .ok_or(SyscallError::ESRCH)??;
-
-    let file_size = stat.size as u64;
-    let nr_cache = if range.off >= file_size {
-        0
-    } else {
-        let end = if range.len == 0 {
-            file_size
-        } else {
-            range.off.saturating_add(range.len).min(file_size)
-        };
-        if end <= range.off {
-            0
-        } else {
-            let first_pg = range.off / 4096;
-            let last_pg = (end - 1) / 4096;
-            last_pg.saturating_sub(first_pg).saturating_add(1)
-        }
-    };
-
+    let cb = get_vfs_wave8_callbacks()?;
+    let (nr_cache, nr_dirty, nr_writeback, nr_evicted, nr_recently_evicted) =
+        (cb.cachestat)(fd_i32, range.off, range.len)?;
     let out = Cachestat {
         nr_cache,
-        nr_dirty: 0,
-        nr_writeback: 0,
-        nr_evicted: 0,
-        nr_recently_evicted: 0,
+        nr_dirty,
+        nr_writeback,
+        nr_evicted,
+        nr_recently_evicted,
     };
     copy_struct_out(cstat_ptr, &out)?;
     Ok(0)

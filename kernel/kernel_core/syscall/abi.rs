@@ -2608,6 +2608,10 @@ pub struct MountTreeState {
     pub ms_flags: u64,
     pub is_bind: bool,
     pub attached: bool,
+    /// Pinned VFS mount tree snapshot captured at `open_tree(OPEN_TREE_CLONE)` time.
+    pub pinned_tree: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    /// Optional `(ms_clr, ms_set)` mount-attribute override from `open_tree_attr(467)`.
+    pub attr_override: Option<(u64, u64)>,
 }
 
 /// Detached mount FD consumed by `move_mount(429)`.
@@ -2623,6 +2627,17 @@ impl MountTreeFile {
         ms_flags: u64,
         is_bind: bool,
     ) -> Result<Self, SyscallError> {
+        Self::try_new_with_pinned(fs_type, source, options, ms_flags, is_bind, None)
+    }
+
+    pub fn try_new_with_pinned(
+        fs_type: &str,
+        source: &str,
+        options: &str,
+        ms_flags: u64,
+        is_bind: bool,
+        pinned_tree: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    ) -> Result<Self, SyscallError> {
         let fs_s = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, fs_type)
             .map_err(|_| SyscallError::ENOMEM)?;
         let src_s = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, source)
@@ -2636,6 +2651,8 @@ impl MountTreeFile {
             ms_flags,
             is_bind,
             attached: false,
+            pinned_tree,
+            attr_override: None,
         }))
         .map_err(|_| SyscallError::ENOMEM)?;
         Ok(Self { state })

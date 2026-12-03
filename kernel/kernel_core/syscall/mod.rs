@@ -5096,9 +5096,12 @@ mod wave5_syscall_tests {
         let u32_priv = futex::decode_futex2_flags(0x82).expect("u32 private");
         assert_eq!(u32_priv.size_bytes, 4);
         assert!(u32_priv.private);
-        let u8_shared = futex::decode_futex2_flags(0x00).expect("u8 shared");
-        assert_eq!(u8_shared.size_bytes, 1);
-        assert!(!u8_shared.private);
+        let u32_shared = futex::decode_futex2_flags(0x02).expect("u32 shared");
+        assert_eq!(u32_shared.size_bytes, 4);
+        assert!(!u32_shared.private);
+        // Linux x86-64 rejects U8/U16/U64 and unknown futex2 flags with EINVAL.
+        assert_eq!(futex::decode_futex2_flags(0x00), Err(SyscallError::EINVAL));
+        assert_eq!(futex::decode_futex2_flags(0x01), Err(SyscallError::EINVAL));
         assert_eq!(futex::decode_futex2_flags(0x03), Err(SyscallError::EINVAL));
         assert_eq!(futex::decode_futex2_flags(0x04), Err(SyscallError::EINVAL));
         assert_eq!(futex::decode_futex2_flags(0x10), Err(SyscallError::EINVAL));

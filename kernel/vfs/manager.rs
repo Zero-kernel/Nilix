@@ -1128,6 +1128,32 @@ pub fn register_syscall_callbacks() {
             VFS.resolve_mount_path_at(dirfd, path, follow, empty_path)
                 .map_err(fs_error_to_syscall)
         },
+        clone_mount_tree: |dirfd, path, follow, empty_path, recursive| {
+            VFS.clone_mount_tree_at(dirfd, path, follow, empty_path, recursive)
+        },
+        attach_mount_tree: |pinned, to_dfd, to_path, to_follow, to_empty, attr_override| {
+            VFS.attach_mount_tree_at(pinned, to_dfd, to_path, to_follow, to_empty, attr_override)
+        },
+        move_mount_at: |from_dfd,
+                        from_path,
+                        from_follow,
+                        from_empty,
+                        to_dfd,
+                        to_path,
+                        to_follow,
+                        to_empty| {
+            VFS.move_mount_at(
+                from_dfd,
+                from_path,
+                from_follow,
+                from_empty,
+                to_dfd,
+                to_path,
+                to_follow,
+                to_empty,
+            )
+        },
+        cachestat: |fd, off, len| VFS.cachestat_fd(fd, off, len),
     });
     kernel_core::syscall::register_vfs_fast_abs_callbacks(
         kernel_core::syscall::VfsFastAbsCallbacks {

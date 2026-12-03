@@ -2010,6 +2010,37 @@ pub struct VfsWave8Callbacks {
     pub file_setattr: fn(i32, Option<&str>, u32, &VfsFileAttr) -> Result<(), SyscallError>,
     pub resolve_mount_path:
         fn(i32, Option<&str>, bool, bool) -> Result<mm::AdmittedString, SyscallError>,
+    /// Capture a pinned detached mount tree snapshot at `open_tree(OPEN_TREE_CLONE)` time.
+    pub clone_mount_tree:
+        fn(
+            i32,
+            Option<&str>,
+            bool,
+            bool,
+            bool,
+        ) -> Result<alloc::sync::Arc<dyn core::any::Any + Send + Sync>, SyscallError>,
+    /// Attach a pinned detached mount tree onto `(to_dfd, to_path)` with optional attr override.
+    pub attach_mount_tree: fn(
+        &alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
+        i32,
+        Option<&str>,
+        bool,
+        bool,
+        Option<(u64, u64)>,
+    ) -> Result<(), SyscallError>,
+    /// Move an existing mount (and its subtree) from `(from_dfd, from_path)` to `(to_dfd, to_path)`.
+    pub move_mount_at: fn(
+        i32,
+        Option<&str>,
+        bool,
+        bool,
+        i32,
+        Option<&str>,
+        bool,
+        bool,
+    ) -> Result<(), SyscallError>,
+    /// Query page-cache residency statistics for an open regular file descriptor.
+    pub cachestat: fn(i32, u64, u64) -> Result<(u64, u64, u64, u64, u64), SyscallError>,
 }
 
 static VFS_WAVE8_CALLBACKS: spin::Once<VfsWave8Callbacks> = spin::Once::new();
