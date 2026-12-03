@@ -614,7 +614,9 @@ impl Vfs {
             if !covered.inode.is_dir() {
                 return Err(FsError::NotDir);
             }
-            if covered.inode.ino() == covered.mount.fs.root_inode().ino() {
+            if Some(covered.mount.id) == view.root
+                && covered.inode.ino() == covered.mount.fs.root_inode().ino()
+            {
                 return Err(FsError::Busy);
             }
             if view.mounts.values().any(|m| {
@@ -1190,10 +1192,11 @@ impl Vfs {
                 {
                     return Err(SyscallError::EBUSY);
                 }
-                // Reject moving onto the root of a mount (including the
-                // namespace root `/`) or onto a directory already covered by
-                // another mount.
-                if current_dst.inode.ino() == current_dst.mount.fs.root_inode().ino()
+                // Reject moving onto the namespace root `/` or onto a directory
+                // already covered by another mount (stacking onto the top mount
+                // root of a non-root mount point is allowed).
+                if (Some(current_dst.mount.id) == view.root
+                    && current_dst.inode.ino() == current_dst.mount.fs.root_inode().ino())
                     || view.mounts.values().any(|m| {
                         m.parent_id == current_dst.mount.id
                             && m.covered_fs_id == current_dst.inode.fs_id()
@@ -7627,6 +7630,74 @@ mod tests {
         )
         .expect("restore parent /m1 RW");
         vfs.remove_namespace_id(child_ns3.id());
+
+        // Stacking a new filesystem mount directly over an existing non-root
+        // mount point (e.g. mounting a fresh `proc` over inherited `/proc`, or
+        // stacking `tmpfs` over `/m1`): lookup reaches the top mount, `..`
+        // climbs cleanly to `/`, and `umount2` reveals the underlying mount.
+        vfs.create_using("/m1/under_marker", FileMode::regular(0o644), root_ctx())
+            .expect("create marker on underlying /m1");
+        vfs.mount_syscall_with_context(
+            Some("stack-top"),
+            "/m1",
+            Some("tmpfs"),
+            0,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("stack second tmpfs directly over existing /m1 mount point");
+        assert!(
+            vfs.lookup_using(
+                "/m1/under_marker",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx()
+            )
+            .is_err(),
+            "top stacked mount must shadow underlying mount entries"
+        );
+        vfs.create_using("/m1/top_marker", FileMode::regular(0o644), root_ctx())
+            .expect("create marker on top stacked mount");
+        let stacked_parent = vfs
+            .lookup_using(
+                "/m1/..",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect(".. from stacked mount reaches /");
+        let root_resolved = vfs
+            .lookup_using("/", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap();
+        assert!(
+            stacked_parent.same(&root_resolved),
+            "/m1/.. from stacked mount must climb through all stacked layers to /"
+        );
+        drop(stacked_parent);
+        drop(root_resolved);
+        vfs.umount2_syscall_with_context("/m1", 0, true, opt_ctx())
+            .expect("unmount top stacked mount on /m1");
+        assert!(
+            vfs.lookup_using(
+                "/m1/under_marker",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx()
+            )
+            .is_ok(),
+            "unmounting top stacked mount must reveal underlying mount"
+        );
+        assert!(
+            vfs.lookup_using(
+                "/m1/top_marker",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx()
+            )
+            .is_err(),
+            "top stacked mount entries must vanish after unmount"
+        );
 
         vfs.umount2_syscall_with_context("/m1", 0, true, opt_ctx())
             .expect("clean unmount /m1");

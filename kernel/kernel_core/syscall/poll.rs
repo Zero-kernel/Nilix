@@ -512,7 +512,25 @@ pub(super) fn poll_wait_loop(
             }
         }
     }
-    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+    // Ptrace-aware early signal gate: if a traced task has a pending signal
+    // (including an ignored one), deliver the ptrace signal-delivery stop here
+    // so tracer suppression continues the original poll/select with its deadline.
+    loop {
+        if wait_should_abort(pid) {
+            return Err(SyscallError::EINTR);
+        }
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::None => break,
+            super::ptrace::WaitPtraceAction::ContinueWait => continue,
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                    super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
+                }
+                return Err(SyscallError::EINTR);
+            }
+        }
+    }
+    if crate::signal::has_deliverable_signal(pid) {
         return Err(SyscallError::EINTR);
     }
 
@@ -600,7 +618,20 @@ pub(super) fn poll_wait_loop(
                     if nf > 0 {
                         return Ok(nf);
                     }
-                    if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                    if wait_should_abort(pid) {
+                        return Err(SyscallError::EINTR);
+                    }
+                    match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                        super::ptrace::WaitPtraceAction::None => {}
+                        super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                        super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                            if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                                super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
+                            }
+                            return Err(SyscallError::EINTR);
+                        }
+                    }
+                    if crate::signal::has_deliverable_signal(pid) {
                         return Err(SyscallError::EINTR);
                     }
                     if let Some(dl) = deadline_tick {

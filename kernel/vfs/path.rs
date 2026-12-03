@@ -1316,7 +1316,13 @@ fn parent(
         return Ok(None);
     }
     let mut path = view.canonical_same_mount(path)?;
-    if path.inode.ino() == path.mount.fs.root_inode().ino() {
+    // Climb through any number of stacked mount roots (e.g. a fresh procfs
+    // mounted over an inherited `/proc`) before querying the underlying
+    // directory's parent entry.
+    for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+        if path.inode.ino() != path.mount.fs.root_inode().ino() {
+            break;
+        }
         let Some(edge) = path.mount.parent.as_ref() else {
             return Ok(None);
         };
@@ -1338,9 +1344,12 @@ fn parent(
             epoch: view.epoch,
         };
         path = view.canonical_same_mount(&path)?;
-        if path.same(boundary) {
+        if path.same(boundary) && Arc::ptr_eq(&path.mount.state, &boundary.mount.state) {
             return Ok(Some((path, String::new(), true)));
         }
+    }
+    if path.inode.ino() == path.mount.fs.root_inode().ino() {
+        return Err(FsError::SymlinkLoop);
     }
     let Some(observed) = path.mount.fs.directory_parent(&path.inode)? else {
         return Ok(None);
