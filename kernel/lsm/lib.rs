@@ -419,11 +419,11 @@ pub struct PartiallyWiredHook {
 /// requires its handler to call the hook.
 pub const PARTIALLY_WIRED_HOOKS: &[PartiallyWiredHook] = &[PartiallyWiredHook {
     hook: "hook_ptrace",
-    wired: &[101, 274, 310, 311, 438],
-    absent: &[312],
+    wired: &[101, 274, 310, 311, 312, 438],
+    absent: &[],
     reason:
         "ptrace (101), get_robust_list (274), process_vm_readv (310), process_vm_writev (311), \
-             and pidfd_getfd (438) check ptrace access; no kcmp arm",
+             kcmp (312), and pidfd_getfd (438) all check ptrace access",
 }];
 
 // ============================================================================

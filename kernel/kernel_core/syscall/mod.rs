@@ -77,6 +77,7 @@ mod socket;
 mod sys;
 mod time;
 mod unix_sock;
+mod wave10_p3;
 mod wave9_p2;
 mod xattr;
 
@@ -126,6 +127,8 @@ use sys::*;
 use time::*;
 #[allow(unused_imports)]
 use unix_sock::*;
+#[allow(unused_imports)]
+use wave10_p3::*;
 #[allow(unused_imports)]
 use wave9_p2::*;
 #[allow(unused_imports)]
@@ -372,6 +375,10 @@ pub enum SyscallError {
     // Wave 7: SysV IPC (Linux ENOMSG = 42, EIDRM = 43)
     ENOMSG = -42, // 无所需类型的消息
     EIDRM = -43,  // IPC 标识符已删除
+    // Wave 10: Keyring service (Linux ENOKEY = 126, EKEYEXPIRED = 127, EKEYREVOKED = 128)
+    ENOKEY = -126,      // 所需密钥不可用
+    EKEYEXPIRED = -127, // 密钥已过期
+    EKEYREVOKED = -128, // 密钥已被撤销
 }
 
 impl SyscallError {
@@ -3129,6 +3136,109 @@ fn syscall_dispatcher_full(
                 sys_lsm_list_modules(arg0 as *mut u64, arg1 as *mut u32, arg2 as u32)
             }
             Sc::Mseal => sys_mseal(arg0 as usize, arg1 as usize, arg2),
+            // Wave 10: 33 P3 compat, Protection Keys, NUMA policy & Keyring syscalls
+            Sc::Getdents => sys_getdents(arg0 as u32, arg1 as *mut u8, arg2 as u32),
+            Sc::Personality => sys_personality(arg0),
+            Sc::Ustat => sys_ustat(arg0 as u32, arg1 as *mut u8),
+            Sc::Sysfs => sys_sysfs(arg0 as i32, arg1 as usize, arg2 as usize),
+            Sc::Vhangup => sys_vhangup(),
+            Sc::Adjtimex => sys_adjtimex(arg0 as *mut u8),
+            Sc::ClockAdjtime => sys_clock_adjtime(arg0 as i32, arg1 as *mut u8),
+            Sc::Acct => sys_acct(arg0 as *const u8),
+            Sc::Swapon => sys_swapon(arg0 as *const u8, arg1 as i32),
+            Sc::Swapoff => sys_swapoff(arg0 as *const u8),
+            Sc::Iopl => sys_iopl(arg0 as u32),
+            Sc::Ioperm => sys_ioperm(arg0 as usize, arg1 as usize, arg2 as i32),
+            Sc::IoprioSet => sys_ioprio_set(arg0 as i32, arg1 as i32, arg2 as i32),
+            Sc::IoprioGet => sys_ioprio_get(arg0 as i32, arg1 as i32),
+            Sc::Kcmp => sys_kcmp(
+                arg0 as i32,
+                arg1 as i32,
+                arg2 as i32,
+                arg3 as usize,
+                arg4 as usize,
+            ),
+            Sc::RestartSyscall => sys_restart_syscall(),
+            Sc::NameToHandleAt => sys_name_to_handle_at(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as *mut u8,
+                arg3 as *mut i32,
+                arg4 as i32,
+            ),
+            Sc::OpenByHandleAt => {
+                sys_open_by_handle_at(arg0 as i32, arg1 as *const u8, arg2 as i32)
+            }
+            Sc::RemapFilePages => sys_remap_file_pages(
+                arg0 as usize,
+                arg1 as usize,
+                arg2 as usize,
+                arg3 as usize,
+                arg4 as usize,
+            ),
+            Sc::EpollCtlOld => sys_epoll_ctl_old(),
+            Sc::EpollWaitOld => sys_epoll_wait_old(),
+            Sc::PkeyMprotect => {
+                sys_pkey_mprotect(arg0 as usize, arg1 as usize, arg2 as i32, arg3 as i32)
+            }
+            Sc::PkeyAlloc => sys_pkey_alloc(arg0 as u32, arg1 as u32),
+            Sc::PkeyFree => sys_pkey_free(arg0 as i32),
+            Sc::Mbind => sys_mbind(
+                arg0 as usize,
+                arg1 as usize,
+                arg2,
+                arg3 as *const u64,
+                arg4 as usize,
+                arg5 as u32,
+            ),
+            Sc::SetMempolicy => sys_set_mempolicy(arg0 as i32, arg1 as *const u64, arg2 as usize),
+            Sc::GetMempolicy => sys_get_mempolicy(
+                arg0 as *mut i32,
+                arg1 as *mut u64,
+                arg2 as usize,
+                arg3 as usize,
+                arg4,
+            ),
+            Sc::MigratePages => sys_migrate_pages(
+                arg0 as i32,
+                arg1 as usize,
+                arg2 as *const u64,
+                arg3 as *const u64,
+            ),
+            Sc::MovePages => sys_move_pages(
+                arg0 as i32,
+                arg1 as usize,
+                arg2 as *const usize,
+                arg3 as *const i32,
+                arg4 as *mut i32,
+                arg5 as i32,
+            ),
+            Sc::SetMempolicyHomeNode => sys_set_mempolicy_home_node(
+                arg0 as usize,
+                arg1 as usize,
+                arg2 as usize,
+                arg3 as usize,
+            ),
+            Sc::AddKey => sys_add_key(
+                arg0 as *const u8,
+                arg1 as *const u8,
+                arg2 as *const u8,
+                arg3 as usize,
+                arg4 as i32,
+            ),
+            Sc::RequestKey => sys_request_key(
+                arg0 as *const u8,
+                arg1 as *const u8,
+                arg2 as *const u8,
+                arg3 as i32,
+            ),
+            Sc::Keyctl => sys_keyctl(
+                arg0 as i32,
+                arg1 as usize,
+                arg2 as usize,
+                arg3 as usize,
+                arg4 as usize,
+            ),
             Sc::Getdents64 => sys_getdents64(
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -4126,6 +4236,7 @@ mod r190_11_dispatch_parity_tests {
             include_str!("modern.rs"),
             include_str!("unix_sock.rs"),
             include_str!("ptrace.rs"),
+            include_str!("wave10_p3.rs"),
         ];
         let sig_priv = alloc::format!("\nfn {}(", handler);
         let sig_pub_super = alloc::format!("\npub(super) fn {}(", handler);
@@ -4265,7 +4376,7 @@ mod r190_11_dispatch_parity_tests {
         // fails here instead of silently lifting its fence (the census pins the
         // same family from the source text).
         let pinned: &[(&str, &[u64], &[u64])] =
-            &[("hook_ptrace", &[101, 274, 310, 311, 438], &[312])];
+            &[("hook_ptrace", &[101, 274, 310, 311, 312, 438], &[])];
         assert_eq!(
             lsm::PARTIALLY_WIRED_HOOKS.len(),
             pinned.len(),
@@ -5240,5 +5351,33 @@ mod wave5_syscall_tests {
         };
         assert!(dom.permits_net_port(443, 2));
         assert!(!dom.permits_net_port(80, 2));
+    }
+
+    #[test]
+    fn wave10_syscall_table_registered_and_dispatched() {
+        let wave10_nrs = [
+            78u64, 135, 136, 139, 153, 159, 163, 167, 168, 172, 173, 214, 215, 216, 219, 237, 238,
+            239, 248, 249, 250, 251, 252, 256, 279, 303, 304, 305, 312, 329, 330, 331, 450,
+        ];
+        assert_eq!(wave10_nrs.len(), 33);
+        for nr in wave10_nrs {
+            let spec = seccomp::syscall_table::lookup(nr).expect("wave10 syscall registered");
+            assert_eq!(
+                spec.dispatch,
+                seccomp::syscall_table::DispatchStatus::Dispatched
+            );
+            assert!(seccomp::syscall_table::DispatchedSyscall::from_nr(nr).is_some());
+        }
+    }
+
+    #[test]
+    fn wave10_kcmp_obfuscation_and_mpol_validation() {
+        assert_eq!(wave10_p3::kcmp_order(0x1000, 0x1000), 0);
+        let o12 = wave10_p3::kcmp_order(0x1000, 0x2000);
+        let o21 = wave10_p3::kcmp_order(0x2000, 0x1000);
+        assert!(matches!((o12, o21), (1, 2) | (2, 1)));
+        assert_eq!(wave10_p3::validate_mpol_mode(0), Ok(0));
+        assert_eq!(wave10_p3::validate_mpol_mode(2 | (1 << 15)), Ok(2));
+        assert_eq!(wave10_p3::validate_mpol_mode(99), Err(SyscallError::EINVAL));
     }
 }

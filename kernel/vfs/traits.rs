@@ -914,6 +914,13 @@ impl SharedFileOffset {
         Ok(Self { ptr })
     }
 
+    /// Return the unique address of the underlying shared open-file description
+    /// (`SharedFileOffsetInner`) for `kcmp(KCMP_FILE)`.
+    #[inline]
+    pub fn description_identity(&self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+
     /// Initialize open-file-description metadata on a freshly-created unique
     /// `SharedFileOffset` (`strong == 1, weak == 1`) before publication.
     fn init_description(
@@ -2088,6 +2095,10 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
 }
 
 impl FileOps for FileHandle {
+    fn open_file_identity(&self) -> usize {
+        self.offset.description_identity()
+    }
+
     fn direct_rw_arm(&self) -> Option<kernel_core::poll::OwnedDirectRw> {
         if self.offset.fifo_end().is_some() || self.offset.has_pending_context() {
             return None;

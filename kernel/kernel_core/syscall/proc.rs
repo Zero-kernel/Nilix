@@ -1752,6 +1752,10 @@ pub(super) fn sys_clone(
         child.seccomp_state = parent_seccomp_state;
         child.pledge_state = parent_pledge_state;
         child.landlock_domain = parent.landlock_domain.clone();
+        child.personality = parent.personality;
+        child.ioprio = parent.ioprio;
+        child.numa_mempolicy = parent.numa_mempolicy;
+        child.session_keyring = parent.session_keyring;
         child.spec_ctrl_flags.store(
             parent
                 .spec_ctrl_flags

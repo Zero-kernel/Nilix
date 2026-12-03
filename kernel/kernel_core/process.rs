@@ -956,6 +956,17 @@ pub trait FileOps: Send + Sync {
     fn pipe_available_write_space(&self) -> usize {
         0
     }
+
+    /// Wave 10 (`kcmp(KCMP_FILE)`): opaque identity of the underlying open file
+    /// description. Descriptors duplicated via `dup*`/`fork` share the same
+    /// identity; independent opens return distinct identities.
+    fn open_file_identity(&self) -> usize {
+        if let Some(cid) = self.cap_id() {
+            (cid.raw() as usize) ^ 0x5a5a_0000_0000_0001
+        } else {
+            self.as_any() as *const dyn Any as *const () as usize
+        }
+    }
 }
 
 /// N3.2b/N3.2c: Regular-file backing interface stored in `MmState::file_regions`.
@@ -2438,6 +2449,10 @@ pub struct MmState {
     /// `start`. Inherited across `fork()` and cleared on `execve()`.
     pub sealed_ranges: mm::AdmittedMap<usize, usize>,
 
+    /// Wave 10: `mbind(237)` per-range NUMA memory policy intervals `(start, end, mode)`.
+    /// Inherited across `fork()` and cleared on `execve()`.
+    pub mbind_policies: mm::AdmittedVec<(usize, usize, u32)>,
+
     /// N3.3: Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
     /// segments (main executable + optional `PT_INTERP` dynamic linker), shared
     /// via `Arc` across `fork()` so RELRO `mprotect` visibility requires zero
@@ -2753,6 +2768,7 @@ impl MmState {
             shared_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             elf_segments: None,
             brk_start: 0,
             brk: 0,
@@ -5461,6 +5477,13 @@ pub struct Process {
     /// Wave 9: Landlock unprivileged sandboxing domain stack (inherited across fork/clone/exec).
     pub landlock_domain: Option<Arc<crate::syscall::LandlockDomain>>,
 
+    /// Wave 10: Linux execution domain (`personality(135)`), I/O scheduling priority
+    /// (`ioprio_set(251)`/`ioprio_get(252)`), and NUMA memory policy (`set_mempolicy(238)`).
+    pub personality: u32,
+    pub ioprio: u16,
+    pub numa_mempolicy: u32,
+    pub session_keyring: i32,
+
     /// R26-3: 标记当前是否正在安装 seccomp 过滤器
     /// 在安装期间拒绝创建新线程，防止 TSYNC 竞态绕过
     pub seccomp_installing: bool,
@@ -6241,6 +6264,10 @@ impl Process {
                 seccomp_state: _,
                 pledge_state: _,
                 landlock_domain: _,
+                personality: _,
+                ioprio: _,
+                numa_mempolicy: _,
+                session_keyring: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
                 spec_ctrl_flags: _,
@@ -6441,6 +6468,10 @@ impl Process {
         addr_of_mut!((*dst).seccomp_state).write(SeccompState::new());
         addr_of_mut!((*dst).pledge_state).write(None);
         addr_of_mut!((*dst).landlock_domain).write(None);
+        addr_of_mut!((*dst).personality).write(0);
+        addr_of_mut!((*dst).ioprio).write(0);
+        addr_of_mut!((*dst).numa_mempolicy).write(0);
+        addr_of_mut!((*dst).session_keyring).write(0);
         // R26-3: seccomp 安装状态标志
         addr_of_mut!((*dst).seccomp_installing).write(false);
         // Issue #109 §4.1: no seccomp/pledge filters installed at birth.
@@ -9069,6 +9100,10 @@ fn try_recycle_reaped_pcb(
             proc.seccomp_state = SeccompState::new();
             proc.pledge_state = None;
             proc.landlock_domain = None;
+            proc.personality = 0;
+            proc.ioprio = 0;
+            proc.numa_mempolicy = 0;
+            proc.session_keyring = 0;
             proc.rt_sigqueue = crate::signal::RtSigQueue::new();
             #[cfg(feature = "kcov")]
             {
@@ -9390,6 +9425,10 @@ fn try_pop_recycled_pcb_for_fork(
                 seccomp_state: _,
                 pledge_state: _,
                 landlock_domain: _,
+                personality: _,
+                ioprio: _,
+                numa_mempolicy: _,
+                session_keyring: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
                 spec_ctrl_flags: _,

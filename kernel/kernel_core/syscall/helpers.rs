@@ -2041,6 +2041,8 @@ pub struct VfsWave8Callbacks {
     ) -> Result<(), SyscallError>,
     /// Query page-cache residency statistics for an open regular file descriptor.
     pub cachestat: fn(i32, u64, u64) -> Result<(u64, u64, u64, u64, u64), SyscallError>,
+    /// Wave 10: Legacy `getdents(78)` (`struct linux_dirent`) directory reader.
+    pub readdir_legacy: fn(i32, usize, *mut u8) -> Result<usize, SyscallError>,
 }
 
 static VFS_WAVE8_CALLBACKS: spin::Once<VfsWave8Callbacks> = spin::Once::new();

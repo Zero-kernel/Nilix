@@ -1,0 +1,2127 @@
+//! Wave 10: 33 Linux P3 compatibility syscalls (`322/386 -> 355/386`):
+//! - Classic POSIX / Linux compat (17): `getdents(78)`, `personality(135)`, `ustat(136)`,
+//!   `sysfs(139)`, `vhangup(153)`, `adjtimex(159)`, `clock_adjtime(305)`, `acct(163)`,
+//!   `swapon(167)`, `swapoff(168)`, `iopl(172)`, `ioperm(173)`, `ioprio_set(251)`,
+//!   `ioprio_get(252)`, `kcmp(312)`, `restart_syscall(219)`, `name_to_handle_at(303)`,
+//!   `open_by_handle_at(304)`, `remap_file_pages(216)`, `epoll_ctl_old(214)`,
+//!   `epoll_wait_old(215)`
+//! - Protection Keys & NUMA policy (9): `pkey_mprotect(329)`, `pkey_alloc(330)`,
+//!   `pkey_free(331)`, `mbind(237)`, `set_mempolicy(238)`, `get_mempolicy(239)`,
+//!   `migrate_pages(256)`, `move_pages(279)`, `set_mempolicy_home_node(450)`
+//! - Kernel Key Retention Service (3): `add_key(248)`, `request_key(249)`, `keyctl(250)`
+
+use super::*;
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+
+const CAP_DAC_READ_SEARCH_P3: u32 = 2;
+const CAP_SYS_RAWIO_P3: u32 = 17;
+const CAP_SYS_PTRACE_P3: u32 = 19;
+const CAP_SYS_PACCT_P3: u32 = 20;
+const CAP_SYS_ADMIN_P3: u32 = 21;
+const CAP_SYS_NICE_P3: u32 = 23;
+const CAP_SYS_TIME_P3: u32 = 25;
+const CAP_SYS_TTY_CONFIG_P3: u32 = 26;
+
+fn current_has_root_cap_p3(cap_bit: u32) -> Result<bool, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    crate::process::with_process_ref(pid, |process| -> Result<bool, SyscallError> {
+        let proc = process.lock();
+        let creds_arc = proc.shared_credentials();
+        let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+        Ok(proc.user_ns.is_root() && creds.has_cap(cap_bit))
+    })
+    .ok_or(SyscallError::ESRCH)?
+}
+
+fn caller_pid_namespace(
+    caller_pid: ProcessId,
+) -> Result<Option<crate::pid_namespace::PidNamespaceArc>, SyscallError> {
+    crate::process::with_process_ref(caller_pid, |process| {
+        let p = process.lock();
+        crate::pid_namespace::owning_namespace(&p.pid_ns_chain)
+    })
+    .ok_or(SyscallError::ESRCH)
+}
+
+fn resolve_user_pid_in_caller_ns(
+    caller_pid: ProcessId,
+    raw_pid: i32,
+    zero_is_self: bool,
+) -> Result<ProcessId, SyscallError> {
+    if raw_pid == 0 {
+        return if zero_is_self {
+            Ok(caller_pid)
+        } else {
+            Err(SyscallError::ESRCH)
+        };
+    }
+    if raw_pid < 0 {
+        return Err(SyscallError::ESRCH);
+    }
+    let ns = caller_pid_namespace(caller_pid)?;
+    match ns {
+        Some(ref pid_ns) => {
+            crate::pid_namespace::resolve_pid_in_namespace(pid_ns, raw_pid as ProcessId)
+                .ok_or(SyscallError::ESRCH)
+        }
+        None => Ok(raw_pid as ProcessId),
+    }
+}
+
+/// Full Linux `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` DAC check
+/// (dumpability, user_ns mapping, real/eff/saved UID+GID, permitted cap cover).
+/// Returns `Ok(Some((caller_ctx, target_ctx)))` for cross-group targets so the
+/// caller invokes `lsm::hook_ptrace(...)` directly (keeping LSM census parity).
+fn authorize_ptrace_read_dac(
+    caller_pid: ProcessId,
+    target_pid: ProcessId,
+    target_arc: &ProcessArc,
+    allow_sys_nice_override: bool,
+) -> Result<Option<(lsm::ProcessCtx, lsm::ProcessCtx)>, SyscallError> {
+    if target_pid == caller_pid {
+        return Ok(None);
+    }
+    let (
+        caller_group,
+        caller_user_ns,
+        caller_ruid,
+        caller_rgid,
+        caller_cap_perm,
+        caller_has_ptrace,
+        caller_has_nice,
+        caller_ctx,
+    ) = crate::process::with_process_ref(caller_pid, |process| -> Result<_, SyscallError> {
+        let p = process.lock();
+        let c_arc = p.shared_credentials();
+        let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+        let lsm_ctx = lsm_process_ctx_from(&p)?;
+        Ok((
+            Arc::clone(&p.thread_group),
+            Arc::clone(&p.user_ns),
+            p.user_ns.map_uid_from_ns(c.uid),
+            p.user_ns.map_gid_from_ns(c.gid),
+            c.cap_permitted,
+            c.has_cap(CAP_SYS_PTRACE_P3),
+            c.has_cap(CAP_SYS_NICE_P3),
+            lsm_ctx,
+        ))
+    })
+    .ok_or(SyscallError::ESRCH)??;
+
+    let (same_group, dac_ok, target_ctx) = {
+        let t = target_arc.lock();
+        if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
+            return Err(SyscallError::ESRCH);
+        }
+        if Arc::ptr_eq(&t.thread_group, &caller_group) {
+            (true, true, lsm_process_ctx_from(&t)?)
+        } else {
+            let (uid, euid, suid, gid, egid, sgid, cap_permitted) = {
+                let tc_arc = t.shared_credentials();
+                let c = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                (
+                    c.uid,
+                    c.euid,
+                    c.suid,
+                    c.gid,
+                    c.egid,
+                    c.sgid,
+                    c.cap_permitted,
+                )
+            };
+            let target_ctx = lsm_process_ctx_from(&t)?;
+            let (mm_dumpable, mm_user_ns) = {
+                let mm = t.mm.lock();
+                (mm.dumpable, Arc::clone(&mm.user_ns))
+            };
+            let same_user_ns = Arc::ptr_eq(&caller_user_ns, &t.user_ns)
+                && Arc::ptr_eq(&caller_user_ns, &mm_user_ns);
+            let ns_ok = (Arc::ptr_eq(&caller_user_ns, &t.user_ns)
+                || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &t.user_ns))
+                && (Arc::ptr_eq(&caller_user_ns, &mm_user_ns)
+                    || crate::signal::user_namespace_is_strict_ancestor(
+                        &caller_user_ns,
+                        &mm_user_ns,
+                    ));
+            let priv_cap = caller_has_ptrace || (allow_sys_nice_override && caller_has_nice);
+            let (permitted, _) = super::ptrace::ptrace_dac_permits(
+                priv_cap,
+                ns_ok,
+                same_user_ns,
+                mm_dumpable,
+                caller_ruid,
+                caller_rgid,
+                caller_cap_perm,
+                t.user_ns.map_uid_from_ns(uid),
+                t.user_ns.map_uid_from_ns(euid),
+                t.user_ns.map_uid_from_ns(suid),
+                t.user_ns.map_gid_from_ns(gid),
+                t.user_ns.map_gid_from_ns(egid),
+                t.user_ns.map_gid_from_ns(sgid),
+                cap_permitted,
+            );
+            (false, permitted, target_ctx)
+        }
+    };
+
+    if same_group {
+        return Ok(None);
+    }
+    if !dac_ok {
+        return Err(SyscallError::EPERM);
+    }
+    Ok(Some((caller_ctx, target_ctx)))
+}
+
+// ============================================================================
+// 1. Classic POSIX / Linux Compat Syscalls
+// ============================================================================
+
+/// getdents(78) - legacy 64-bit `struct linux_dirent` directory reader.
+pub(super) fn sys_getdents(fd: u32, dirp: *mut u8, count: u32) -> SyscallResult {
+    let fd_i32 = fd as i32;
+    if fd_i32 < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    if dirp.is_null() || count == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let cb = get_vfs_wave8_callbacks()?;
+    (cb.readdir_legacy)(fd_i32, count as usize, dirp)
+}
+
+/// personality(135) - get or set the process execution domain.
+pub(super) fn sys_personality(persona: u64) -> SyscallResult {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let prev = crate::process::with_process_ref(pid, |process| {
+        let mut proc = process.lock();
+        let old = proc.personality;
+        if (persona as u32) != u32::MAX {
+            proc.personality = persona as u32;
+        }
+        old
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    Ok(prev as usize)
+}
+
+/// ustat(136) - obsolete filesystem statistics query.
+pub(super) fn sys_ustat(dev: u32, ubuf: *mut u8) -> SyscallResult {
+    if ubuf.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    // Linux x86-64 `struct ustat` (32 bytes):
+    //   0..4: f_tfree (i32), 4..8: pad, 8..16: f_tinode (u64),
+    //   16..22: f_fname ([u8; 6]), 22..28: f_fpack ([u8; 6]), 28..32: pad
+    if dev != 0 && dev != 1 {
+        return Err(SyscallError::EINVAL);
+    }
+    let ext = get_vfs_extended_callbacks()?;
+    let st = (ext.statfs)("/")?;
+    let mut raw = [0u8; 32];
+    let free_blocks = (st.f_bfree.min(i32::MAX as u64)) as i32;
+    raw[0..4].copy_from_slice(&free_blocks.to_ne_bytes());
+    raw[8..16].copy_from_slice(&st.f_ffree.to_ne_bytes());
+    copy_to_user(ubuf, &raw)?;
+    Ok(0)
+}
+
+const REGISTERED_FS_NAMES: [&str; 7] = [
+    "ramfs", "tmpfs", "proc", "devfs", "sysfs", "ext2", "cgroup2",
+];
+
+/// sysfs(139) - query registered kernel filesystem types.
+pub(super) fn sys_sysfs(option: i32, arg1: usize, arg2: usize) -> SyscallResult {
+    match option {
+        1 => {
+            let ptr = arg1 as *const u8;
+            with_user_path_str(ptr, |name| {
+                REGISTERED_FS_NAMES
+                    .iter()
+                    .position(|&fs| fs == name)
+                    .ok_or(SyscallError::EINVAL)
+            })
+        }
+        2 => {
+            let idx = arg1;
+            let dst = arg2 as *mut u8;
+            if dst.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let &fs = REGISTERED_FS_NAMES.get(idx).ok_or(SyscallError::EINVAL)?;
+            let bytes = fs.as_bytes();
+            let mut buf = [0u8; 32];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            buf[bytes.len()] = 0;
+            copy_to_user(dst, &buf[..bytes.len() + 1])?;
+            Ok(0)
+        }
+        3 => Ok(REGISTERED_FS_NAMES.len()),
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+/// vhangup(153) - simulate hangup on controlling terminal (fail closed until TTY revoke wired).
+pub(super) fn sys_vhangup() -> SyscallResult {
+    if !current_has_root_cap_p3(CAP_SYS_TTY_CONFIG_P3)? {
+        return Err(SyscallError::EPERM);
+    }
+    Err(SyscallError::EOPNOTSUPP)
+}
+
+/// adjtimex(159) - read or tune kernel clock parameters (`struct timex`, 208B).
+pub(super) fn sys_adjtimex(txc_ptr: *mut u8) -> SyscallResult {
+    sys_clock_adjtime(0, txc_ptr)
+}
+
+/// clock_adjtime(305) - POSIX clock tuning/query (`struct timex`, 208B).
+pub(super) fn sys_clock_adjtime(clk_id: i32, txc_ptr: *mut u8) -> SyscallResult {
+    const CLOCK_REALTIME_ID: i32 = 0;
+    const CLOCK_TAI_ID: i32 = 11;
+    const ADJ_OFFSET_SS_READ: u32 = 0xa001;
+    const STA_UNSYNC: i32 = 0x0040;
+    const TIME_ERROR_STATE: usize = 5;
+
+    if clk_id != CLOCK_REALTIME_ID && clk_id != CLOCK_TAI_ID {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    if txc_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut raw = [0u8; 208];
+    copy_from_user(&mut raw, txc_ptr as *const u8)?;
+    let modes = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if modes != 0 && modes != ADJ_OFFSET_SS_READ {
+        if !current_has_root_cap_p3(CAP_SYS_TIME_P3)? {
+            return Err(SyscallError::EPERM);
+        }
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+
+    let now_ns = crate::time::realtime_ns();
+    let tv_sec = (now_ns / 1_000_000_000) as i64;
+    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
+    // Populate read-only fields: maxerror@24, esterror@32, status@40, precision@56,
+    // tolerance@64, time@72..88, tick@88..96.
+    raw[24..32].copy_from_slice(&(16_000_000i64).to_ne_bytes());
+    raw[32..40].copy_from_slice(&(16_000_000i64).to_ne_bytes());
+    raw[40..44].copy_from_slice(&STA_UNSYNC.to_ne_bytes());
+    raw[56..64].copy_from_slice(&(1i64).to_ne_bytes());
+    raw[64..72].copy_from_slice(&(32_768_000i64).to_ne_bytes());
+    raw[72..80].copy_from_slice(&tv_sec.to_ne_bytes());
+    raw[80..88].copy_from_slice(&tv_usec.to_ne_bytes());
+    raw[88..96].copy_from_slice(&(10_000i64).to_ne_bytes());
+    copy_to_user(txc_ptr, &raw)?;
+    Ok(TIME_ERROR_STATE)
+}
+
+/// acct(163) - enable or disable BSD process accounting.
+pub(super) fn sys_acct(filename: *const u8) -> SyscallResult {
+    if !current_has_root_cap_p3(CAP_SYS_PACCT_P3)? {
+        return Err(SyscallError::EPERM);
+    }
+    if filename.is_null() {
+        return Ok(0);
+    }
+    with_user_path_str(filename, |_| Err(SyscallError::EOPNOTSUPP))
+}
+
+/// swapon(167) - start swapping to file/device (not supported in Nilix).
+pub(super) fn sys_swapon(path: *const u8, swapflags: i32) -> SyscallResult {
+    const SWAP_VALID_MASK: i32 = 0x0007_ffff;
+    if !current_has_root_cap_p3(CAP_SYS_ADMIN_P3)? {
+        return Err(SyscallError::EPERM);
+    }
+    if (swapflags & !SWAP_VALID_MASK) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    with_user_path_str(path, |_| Err(SyscallError::EOPNOTSUPP))
+}
+
+/// swapoff(168) - stop swapping to file/device.
+pub(super) fn sys_swapoff(path: *const u8) -> SyscallResult {
+    if !current_has_root_cap_p3(CAP_SYS_ADMIN_P3)? {
+        return Err(SyscallError::EPERM);
+    }
+    with_user_path_str(path, |_| Err(SyscallError::EINVAL))
+}
+
+/// iopl(172) - change I/O privilege level (Ring-3 I/O ports isolated).
+pub(super) fn sys_iopl(level: u32) -> SyscallResult {
+    if level > 3 {
+        return Err(SyscallError::EINVAL);
+    }
+    if level > 0 && !current_has_root_cap_p3(CAP_SYS_RAWIO_P3)? {
+        return Err(SyscallError::EPERM);
+    }
+    if level == 0 {
+        return Ok(0);
+    }
+    Err(SyscallError::EOPNOTSUPP)
+}
+
+/// ioperm(173) - set port I/O permissions (Ring-3 I/O ports isolated).
+pub(super) fn sys_ioperm(from: usize, num: usize, turn_on: i32) -> SyscallResult {
+    if from.checked_add(num).is_none_or(|e| e > 0x10000) {
+        return Err(SyscallError::EINVAL);
+    }
+    if turn_on != 0 && !current_has_root_cap_p3(CAP_SYS_RAWIO_P3)? {
+        return Err(SyscallError::EPERM);
+    }
+    if turn_on == 0 {
+        return Ok(0);
+    }
+    Err(SyscallError::EOPNOTSUPP)
+}
+
+/// ioprio_set(251) - set I/O scheduling class and priority.
+pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult {
+    const IOPRIO_WHO_PROCESS: i32 = 1;
+    const IOPRIO_WHO_PGRP: i32 = 2;
+    const IOPRIO_WHO_USER: i32 = 3;
+    const IOPRIO_CLASS_RT: i32 = 1;
+    const IOPRIO_CLASS_IDLE: i32 = 3;
+
+    let class = (ioprio >> 13) & 0x7;
+    let data = ioprio & 0x1fff;
+    if !(0..=IOPRIO_CLASS_IDLE).contains(&class) || (class != 0 && data > 7) {
+        return Err(SyscallError::EINVAL);
+    }
+    if class == IOPRIO_CLASS_RT
+        && !current_has_root_cap_p3(CAP_SYS_NICE_P3)?
+        && !current_has_root_cap_p3(CAP_SYS_ADMIN_P3)?
+    {
+        return Err(SyscallError::EPERM);
+    }
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let (caller_uid, caller_euid, caller_pgid, caller_user_ns_id, caller_pid_ns, is_nice_admin) =
+        crate::process::with_process_ref(caller_pid, |process| -> Result<_, SyscallError> {
+            let p = process.lock();
+            let c_arc = p.shared_credentials();
+            let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+            Ok((
+                c.uid,
+                c.euid,
+                p.thread_group.pgid(),
+                p.user_ns.id().raw(),
+                crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
+                p.user_ns.is_root() && (c.has_cap(CAP_SYS_NICE_P3) || c.has_cap(CAP_SYS_ADMIN_P3)),
+            ))
+        })
+        .ok_or(SyscallError::ESRCH)??;
+
+    match which {
+        IOPRIO_WHO_PROCESS => {
+            let target_pid = resolve_user_pid_in_caller_ns(caller_pid, who, true)?;
+            let target = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
+            let mut tp = target.lock();
+            if target_pid != caller_pid && !is_nice_admin {
+                let tc_arc = tp.shared_credentials();
+                let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                if tp.user_ns.id().raw() != caller_user_ns_id
+                    || (tc.uid != caller_euid && tc.euid != caller_euid)
+                {
+                    return Err(SyscallError::EPERM);
+                }
+            }
+            tp.ioprio = ioprio as u16;
+            Ok(0)
+        }
+        IOPRIO_WHO_PGRP => {
+            if who < 0 {
+                return Err(SyscallError::ESRCH);
+            }
+            let target_pgid = if who == 0 {
+                caller_pgid
+            } else {
+                match &caller_pid_ns {
+                    Some(ns) => {
+                        crate::pid_namespace::resolve_pid_in_namespace(ns, who as ProcessId)
+                            .ok_or(SyscallError::ESRCH)?
+                    }
+                    None => who as ProcessId,
+                }
+            };
+            let table = crate::process::PROCESS_TABLE.lock();
+            let mut matched = 0usize;
+            for slot in table.iter() {
+                let Some(proc_arc) = slot else { continue };
+                let p = proc_arc.lock();
+                if let Some(ref ns) = caller_pid_ns {
+                    if ns.lookup_ns_pid(p.pid).is_none() {
+                        continue;
+                    }
+                }
+                if p.thread_group.pgid() != target_pgid {
+                    continue;
+                }
+                matched += 1;
+                if p.pid != caller_pid && !is_nice_admin {
+                    let tc_arc = p.shared_credentials();
+                    let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                    if p.user_ns.id().raw() != caller_user_ns_id
+                        || (tc.uid != caller_euid && tc.euid != caller_euid)
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                }
+            }
+            if matched == 0 {
+                return Err(SyscallError::ESRCH);
+            }
+            for slot in table.iter() {
+                let Some(proc_arc) = slot else { continue };
+                let mut p = proc_arc.lock();
+                if let Some(ref ns) = caller_pid_ns {
+                    if ns.lookup_ns_pid(p.pid).is_none() {
+                        continue;
+                    }
+                }
+                if p.thread_group.pgid() == target_pgid {
+                    p.ioprio = ioprio as u16;
+                }
+            }
+            Ok(0)
+        }
+        IOPRIO_WHO_USER => {
+            if who < 0 {
+                return Err(SyscallError::ESRCH);
+            }
+            let target_uid = if who == 0 { caller_uid } else { who as u32 };
+            if !is_nice_admin && target_uid != caller_euid && target_uid != caller_uid {
+                return Err(SyscallError::EPERM);
+            }
+            let table = crate::process::PROCESS_TABLE.lock();
+            let mut matched = 0usize;
+            for slot in table.iter() {
+                let Some(proc_arc) = slot else { continue };
+                let p = proc_arc.lock();
+                if let Some(ref ns) = caller_pid_ns {
+                    if ns.lookup_ns_pid(p.pid).is_none() {
+                        continue;
+                    }
+                }
+                if p.user_ns.id().raw() != caller_user_ns_id {
+                    continue;
+                }
+                let tc_arc = p.shared_credentials();
+                let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                if tc.uid == target_uid {
+                    matched += 1;
+                }
+            }
+            if matched == 0 {
+                return Err(SyscallError::ESRCH);
+            }
+            for slot in table.iter() {
+                let Some(proc_arc) = slot else { continue };
+                let mut p = proc_arc.lock();
+                if let Some(ref ns) = caller_pid_ns {
+                    if ns.lookup_ns_pid(p.pid).is_none() {
+                        continue;
+                    }
+                }
+                if p.user_ns.id().raw() != caller_user_ns_id {
+                    continue;
+                }
+                let matches_uid = {
+                    let tc_arc = p.shared_credentials();
+                    let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                    tc.uid == target_uid
+                };
+                if matches_uid {
+                    p.ioprio = ioprio as u16;
+                }
+            }
+            Ok(0)
+        }
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+/// ioprio_get(252) - query I/O scheduling class and priority.
+pub(super) fn sys_ioprio_get(which: i32, who: i32) -> SyscallResult {
+    const IOPRIO_WHO_PROCESS: i32 = 1;
+    const IOPRIO_WHO_PGRP: i32 = 2;
+    const IOPRIO_WHO_USER: i32 = 3;
+
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let (caller_uid, caller_pgid, caller_user_ns_id, caller_pid_ns) =
+        crate::process::with_process_ref(caller_pid, |process| -> Result<_, SyscallError> {
+            let p = process.lock();
+            let c_arc = p.shared_credentials();
+            let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+            Ok((
+                c.uid,
+                p.thread_group.pgid(),
+                p.user_ns.id().raw(),
+                crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
+            ))
+        })
+        .ok_or(SyscallError::ESRCH)??;
+
+    let best_ioprio = |a: u16, b: u16| -> u16 {
+        // Linux ioprio_best: higher priority = lower class (RT=1 < BE=2 < IDLE=3; NONE=0 treated as BE/4).
+        let rank = |v: u16| -> (u16, u16) {
+            let c = (v >> 13) & 0x7;
+            let d = v & 0x1fff;
+            if c == 0 {
+                (2, 4)
+            } else {
+                (c, d)
+            }
+        };
+        if rank(b) < rank(a) {
+            b
+        } else {
+            a
+        }
+    };
+
+    match which {
+        IOPRIO_WHO_PROCESS => {
+            let target_pid = resolve_user_pid_in_caller_ns(caller_pid, who, true)?;
+            let target = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
+            let prio = target.lock().ioprio;
+            Ok(prio as usize)
+        }
+        IOPRIO_WHO_PGRP => {
+            if who < 0 {
+                return Err(SyscallError::ESRCH);
+            }
+            let target_pgid = if who == 0 {
+                caller_pgid
+            } else {
+                match &caller_pid_ns {
+                    Some(ns) => {
+                        crate::pid_namespace::resolve_pid_in_namespace(ns, who as ProcessId)
+                            .ok_or(SyscallError::ESRCH)?
+                    }
+                    None => who as ProcessId,
+                }
+            };
+            let table = crate::process::PROCESS_TABLE.lock();
+            let mut best: Option<u16> = None;
+            for slot in table.iter() {
+                let Some(proc_arc) = slot else { continue };
+                let p = proc_arc.lock();
+                if let Some(ref ns) = caller_pid_ns {
+                    if ns.lookup_ns_pid(p.pid).is_none() {
+                        continue;
+                    }
+                }
+                if p.thread_group.pgid() == target_pgid {
+                    best = Some(match best {
+                        None => p.ioprio,
+                        Some(cur) => best_ioprio(cur, p.ioprio),
+                    });
+                }
+            }
+            best.map(|v| v as usize).ok_or(SyscallError::ESRCH)
+        }
+        IOPRIO_WHO_USER => {
+            if who < 0 {
+                return Err(SyscallError::ESRCH);
+            }
+            let target_uid = if who == 0 { caller_uid } else { who as u32 };
+            let table = crate::process::PROCESS_TABLE.lock();
+            let mut best: Option<u16> = None;
+            for slot in table.iter() {
+                let Some(proc_arc) = slot else { continue };
+                let p = proc_arc.lock();
+                if let Some(ref ns) = caller_pid_ns {
+                    if ns.lookup_ns_pid(p.pid).is_none() {
+                        continue;
+                    }
+                }
+                if p.user_ns.id().raw() != caller_user_ns_id {
+                    continue;
+                }
+                let tc_arc = p.shared_credentials();
+                let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                if tc.uid == target_uid {
+                    best = Some(match best {
+                        None => p.ioprio,
+                        Some(cur) => best_ioprio(cur, p.ioprio),
+                    });
+                }
+            }
+            best.map(|v| v as usize).ok_or(SyscallError::ESRCH)
+        }
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+static KCMP_OBFUSCATION_KEY: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+
+#[inline]
+fn kcmp_obfuscate(ptr_val: usize) -> u64 {
+    let key = KCMP_OBFUSCATION_KEY.load(Ordering::Relaxed);
+    let mut x = (ptr_val as u64) ^ key;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x
+}
+
+#[inline]
+pub(super) fn kcmp_order(a: usize, b: usize) -> usize {
+    if a == b {
+        0
+    } else if kcmp_obfuscate(a) < kcmp_obfuscate(b) {
+        1
+    } else {
+        2
+    }
+}
+
+/// kcmp(312) - compare whether two processes share a kernel resource.
+pub(super) fn sys_kcmp(
+    pid1: i32,
+    pid2: i32,
+    ktype: i32,
+    idx1: usize,
+    idx2: usize,
+) -> SyscallResult {
+    const KCMP_FILE: i32 = 0;
+    const KCMP_VM: i32 = 1;
+    const KCMP_FILES: i32 = 2;
+    const KCMP_FS: i32 = 3;
+    const KCMP_SIGHAND: i32 = 4;
+    const KCMP_IO: i32 = 5;
+    const KCMP_SYSVSEM: i32 = 6;
+    const KCMP_EPOLL_TFD: i32 = 7;
+
+    if pid1 <= 0 || pid2 <= 0 {
+        return Err(SyscallError::ESRCH);
+    }
+    if !(KCMP_FILE..=KCMP_EPOLL_TFD).contains(&ktype) {
+        return Err(SyscallError::EINVAL);
+    }
+    if ktype == KCMP_EPOLL_TFD {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let gpid1 = resolve_user_pid_in_caller_ns(caller_pid, pid1, false)?;
+    let gpid2 = resolve_user_pid_in_caller_ns(caller_pid, pid2, false)?;
+    let proc1 = get_process(gpid1).ok_or(SyscallError::ESRCH)?;
+    let proc2 = get_process(gpid2).ok_or(SyscallError::ESRCH)?;
+
+    // Authorize ptrace read access on BOTH targets BEFORE inspecting any target
+    // descriptor or kernel object (prevents EBADF oracle and enforces dumpability,
+    // user-namespace, permitted-capability, and `lsm::hook_ptrace` checks).
+    if let Some((caller_ctx, target_ctx)) =
+        authorize_ptrace_read_dac(caller_pid, gpid1, &proc1, false)?
+    {
+        lsm::hook_ptrace(&caller_ctx, &target_ctx, lsm::ptrace_op::READ)
+            .map_err(lsm_error_to_syscall)?;
+    }
+    if let Some((caller_ctx, target_ctx)) =
+        authorize_ptrace_read_dac(caller_pid, gpid2, &proc2, false)?
+    {
+        lsm::hook_ptrace(&caller_ctx, &target_ctx, lsm::ptrace_op::READ)
+            .map_err(lsm_error_to_syscall)?;
+    }
+
+    let extract_id = |proc_arc: &ProcessArc, fd_idx: usize| -> Result<usize, SyscallError> {
+        let p = proc_arc.lock();
+        match ktype {
+            KCMP_FILE => {
+                if fd_idx > i32::MAX as usize {
+                    return Err(SyscallError::EBADF);
+                }
+                let fd_obj = p.get_fd(fd_idx as i32).ok_or(SyscallError::EBADF)?;
+                Ok(fd_obj.open_file_identity())
+            }
+            KCMP_VM => Ok(Arc::as_ptr(&p.mm) as usize),
+            KCMP_FILES => Ok(Arc::as_ptr(&p.files) as usize),
+            KCMP_FS => Ok(Arc::as_ptr(&p.fs) as usize),
+            KCMP_SIGHAND => Ok(Arc::as_ptr(&p.sigactions) as usize),
+            KCMP_IO => Ok(p.tgid),
+            KCMP_SYSVSEM => Ok(p.ipc_ns.id().raw() as usize),
+            _ => Err(SyscallError::EINVAL),
+        }
+    };
+
+    let k1 = extract_id(&proc1, idx1)?;
+    let k2 = extract_id(&proc2, idx2)?;
+    Ok(kcmp_order(k1, k2))
+}
+
+/// restart_syscall(219) - restart an interrupted syscall block.
+pub(super) fn sys_restart_syscall() -> SyscallResult {
+    Err(SyscallError::EINTR)
+}
+
+/// name_to_handle_at(303) - obtain an opaque file handle (`(fs_id, ino)`) for a path.
+pub(super) fn sys_name_to_handle_at(
+    dfd: i32,
+    name: *const u8,
+    handle_ptr: *mut u8,
+    mnt_id_ptr: *mut i32,
+    flags: i32,
+) -> SyscallResult {
+    const AT_EMPTY_PATH_I32: i32 = 0x1000;
+    const AT_SYMLINK_FOLLOW_I32: i32 = 0x400;
+    const VALID_FLAGS: i32 = AT_EMPTY_PATH_I32 | AT_SYMLINK_FOLLOW_I32;
+    if (flags & !VALID_FLAGS) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if handle_ptr.is_null() || mnt_id_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut hdr = [0u8; 8];
+    copy_from_user(&mut hdr, handle_ptr as *const u8)?;
+    let user_bytes = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+
+    let follow = (flags & AT_SYMLINK_FOLLOW_I32) != 0;
+    let empty_path = (flags & AT_EMPTY_PATH_I32) != 0;
+    let cb = get_vfs_xattr_notify_callbacks()?;
+    let _ = if name.is_null() {
+        if !empty_path {
+            return Err(SyscallError::EFAULT);
+        }
+        (cb.resolve_watch_target)(dfd, None, follow, true)?
+    } else {
+        with_user_path_str(name, |p| {
+            (cb.resolve_watch_target)(dfd, Some(p), follow, empty_path && p.is_empty())
+        })?
+    };
+    let _ = user_bytes;
+    // Current Nilix filesystems do not provide `export_operations` for handle reopen.
+    Err(SyscallError::EOPNOTSUPP)
+}
+
+/// open_by_handle_at(304) - open a file by opaque handle (requires CAP_DAC_READ_SEARCH).
+pub(super) fn sys_open_by_handle_at(
+    mount_fd: i32,
+    handle_ptr: *const u8,
+    _flags: i32,
+) -> SyscallResult {
+    if !current_has_root_cap_p3(CAP_DAC_READ_SEARCH_P3)? {
+        return Err(SyscallError::EPERM);
+    }
+    if mount_fd < 0 && mount_fd != AT_FDCWD {
+        return Err(SyscallError::EBADF);
+    }
+    if handle_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut hdr = [0u8; 8];
+    copy_from_user(&mut hdr, handle_ptr)?;
+    let handle_bytes = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if handle_bytes == 0 || handle_bytes > 128 {
+        return Err(SyscallError::EINVAL);
+    }
+    Err(SyscallError::EOPNOTSUPP)
+}
+
+/// remap_file_pages(216) - deprecated nonlinear file mapping syscall.
+pub(super) fn sys_remap_file_pages(
+    addr: usize,
+    size: usize,
+    prot: usize,
+    _pgoff: usize,
+    _flags: usize,
+) -> SyscallResult {
+    if prot != 0 || (addr & 0xfff) != 0 || (size & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Err(SyscallError::EOPNOTSUPP)
+}
+
+/// epoll_ctl_old(214) - obsolete Linux 2.5 pre-ABI syscall.
+pub(super) fn sys_epoll_ctl_old() -> SyscallResult {
+    Err(SyscallError::ENOSYS)
+}
+
+/// epoll_wait_old(215) - obsolete Linux 2.5 pre-ABI syscall.
+pub(super) fn sys_epoll_wait_old() -> SyscallResult {
+    Err(SyscallError::ENOSYS)
+}
+
+// ============================================================================
+// 2. Memory Protection Keys (329-331) & Single-Node NUMA Policy (237-239, 256, 279, 450)
+// ============================================================================
+
+/// pkey_alloc(330) - allocate a memory protection key (requires hardware PKU).
+pub(super) fn sys_pkey_alloc(flags: u32, access_rights: u32) -> SyscallResult {
+    if flags != 0 || (access_rights & !0x3) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    // CR4.PKE / PKRU hardware protection keys are not enabled -> ENOSPC per Linux pkey_alloc(2).
+    Err(SyscallError::ENOSPC)
+}
+
+/// pkey_free(331) - free a previously allocated protection key.
+pub(super) fn sys_pkey_free(_pkey: i32) -> SyscallResult {
+    Err(SyscallError::EINVAL)
+}
+
+/// pkey_mprotect(329) - set protection on memory region with optional protection key.
+pub(super) fn sys_pkey_mprotect(addr: usize, len: usize, prot: i32, pkey: i32) -> SyscallResult {
+    if pkey == -1 {
+        return sys_mprotect(addr, len, prot);
+    }
+    Err(SyscallError::EINVAL)
+}
+
+fn validate_single_node_mask(nodemask: *const u64, maxnode: usize) -> Result<bool, SyscallError> {
+    if nodemask.is_null() || maxnode == 0 {
+        return Ok(false);
+    }
+    if maxnode > 1024 {
+        return Err(SyscallError::EINVAL);
+    }
+    let words = (maxnode - 1).div_ceil(64).max(1);
+    let mut has_node0 = false;
+    for i in 0..words {
+        let mut raw = [0u8; 8];
+        let ptr = (nodemask as usize)
+            .checked_add(i * 8)
+            .ok_or(SyscallError::EFAULT)? as *const u8;
+        copy_from_user(&mut raw, ptr)?;
+        let word = u64::from_ne_bytes(raw);
+        if i == 0 {
+            if (word & !1u64) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            has_node0 = (word & 1) != 0;
+        } else if word != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    Ok(has_node0)
+}
+
+pub(super) fn validate_mpol_mode(mode: i32) -> Result<u32, SyscallError> {
+    const MPOL_LOCAL: i32 = 4;
+    let base = mode & 0xffff;
+    let flags = (mode as u32) & !0xffff;
+    // Allow MPOL_F_STATIC_NODES (1<<15) / MPOL_F_RELATIVE_NODES (1<<14) in low 16 bits.
+    let pure_mode = base & 0x3fff;
+    if flags != 0 || !(0..=MPOL_LOCAL).contains(&pure_mode) {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(pure_mode as u32)
+}
+
+/// set_mempolicy(238) - set default NUMA memory allocation policy for calling thread.
+pub(super) fn sys_set_mempolicy(mode: i32, nodemask: *const u64, maxnode: usize) -> SyscallResult {
+    let pure = validate_mpol_mode(mode)?;
+    let has_node0 = validate_single_node_mask(nodemask, maxnode)?;
+    // MPOL_BIND (2) and MPOL_INTERLEAVE (3) require at least one valid node in nodemask.
+    if (pure == 2 || pure == 3) && !has_node0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    crate::process::with_process_ref(pid, |process| {
+        process.lock().numa_mempolicy = pure;
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    Ok(0)
+}
+
+/// get_mempolicy(239) - query NUMA memory policy on single-node (node 0) system.
+pub(super) fn sys_get_mempolicy(
+    mode_ptr: *mut i32,
+    nodemask_ptr: *mut u64,
+    maxnode: usize,
+    addr: usize,
+    flags: u64,
+) -> SyscallResult {
+    const MPOL_F_NODE: u64 = 1 << 0;
+    const MPOL_F_ADDR: u64 = 1 << 1;
+    const MPOL_F_MEMS_ALLOWED: u64 = 1 << 2;
+    const VALID_FLAGS: u64 = MPOL_F_NODE | MPOL_F_ADDR | MPOL_F_MEMS_ALLOWED;
+
+    if (flags & !VALID_FLAGS) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & MPOL_F_MEMS_ALLOWED) != 0 && (flags & (MPOL_F_ADDR | MPOL_F_NODE)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & MPOL_F_ADDR) == 0 && addr != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let (policy, addr_mapped) = crate::process::with_process_ref(pid, |p| {
+        let proc = p.lock();
+        if (flags & MPOL_F_ADDR) != 0 {
+            let mm = proc.mm.lock();
+            let found = mm
+                .mmap_regions
+                .range(..=addr)
+                .next_back()
+                .is_some_and(|(&s, &e)| s.saturating_add(mmap_region_len(e)) > addr);
+            let range_mode = mm
+                .mbind_policies
+                .as_slice()
+                .iter()
+                .rev()
+                .find(|&&(s, e, _)| addr >= s && addr < e)
+                .map(|&(_, _, m)| m)
+                .unwrap_or(proc.numa_mempolicy);
+            (range_mode, found)
+        } else {
+            (proc.numa_mempolicy, true)
+        }
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    if !addr_mapped {
+        return Err(SyscallError::EFAULT);
+    }
+
+    if !mode_ptr.is_null() {
+        let out_mode = if (flags & MPOL_F_NODE) != 0 {
+            0i32 // Node 0
+        } else {
+            policy as i32
+        };
+        copy_to_user(mode_ptr as *mut u8, &out_mode.to_ne_bytes())?;
+    }
+    if !nodemask_ptr.is_null() && maxnode > 0 {
+        let words = (maxnode - 1).div_ceil(64).max(1).min(16);
+        for i in 0..words {
+            let val: u64 = if i == 0 { 1 } else { 0 };
+            let dst = (nodemask_ptr as usize)
+                .checked_add(i * 8)
+                .ok_or(SyscallError::EFAULT)? as *mut u8;
+            copy_to_user(dst, &val.to_ne_bytes())?;
+        }
+    }
+    Ok(0)
+}
+
+/// mbind(237) - set NUMA memory policy for a virtual address range on single-node system.
+pub(super) fn sys_mbind(
+    addr: usize,
+    len: usize,
+    mode: u64,
+    nodemask: *const u64,
+    maxnode: usize,
+    flags: u32,
+) -> SyscallResult {
+    const MPOL_MF_STRICT: u32 = 1 << 0;
+    const MPOL_MF_MOVE: u32 = 1 << 1;
+    const MPOL_MF_MOVE_ALL: u32 = 1 << 2;
+    const VALID_FLAGS: u32 = MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL;
+    const MAX_MBIND_RANGES: usize = 64;
+
+    if (flags & !VALID_FLAGS) != 0 || (addr & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & MPOL_MF_MOVE_ALL) != 0 && !current_has_root_cap_p3(CAP_SYS_NICE_P3)? {
+        return Err(SyscallError::EPERM);
+    }
+    let pure = validate_mpol_mode(mode as i32)?;
+    let has_node0 = validate_single_node_mask(nodemask, maxnode)?;
+    if (pure == 2 || pure == 3) && !has_node0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let len_aligned = len.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
+    let end = addr
+        .checked_add(len_aligned)
+        .filter(|&e| e <= USER_SPACE_TOP)
+        .ok_or(SyscallError::ENOMEM)?;
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = process.lock();
+    let mut mm = proc.mm.lock();
+    // Verify VMA coverage.
+    let mut cur = addr;
+    while cur < end {
+        let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back() else {
+            return Err(SyscallError::ENOMEM);
+        };
+        let vma_end = vma_start.saturating_add(mmap_region_len(entry));
+        if vma_end <= cur {
+            return Err(SyscallError::ENOMEM);
+        }
+        cur = vma_end;
+    }
+    // Record per-range policy (replace/split overlapping intervals; cap at MAX_MBIND_RANGES).
+    let mut updated = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    for &(s, e, m) in mm.mbind_policies.as_slice() {
+        if e <= addr || s >= end {
+            updated
+                .try_push((s, e, m))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        } else {
+            if s < addr {
+                updated
+                    .try_push((s, addr, m))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            if e > end {
+                updated
+                    .try_push((end, e, m))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+    }
+    if updated.len() >= MAX_MBIND_RANGES {
+        return Err(SyscallError::ENOMEM);
+    }
+    updated
+        .try_push((addr, end, pure))
+        .map_err(|_| SyscallError::ENOMEM)?;
+    mm.mbind_policies = updated;
+    Ok(0)
+}
+
+/// migrate_pages(256) - move all pages of a process between NUMA nodes (single-node UMA -> 0 unmigrated).
+pub(super) fn sys_migrate_pages(
+    pid: i32,
+    maxnode: usize,
+    old_nodes: *const u64,
+    new_nodes: *const u64,
+) -> SyscallResult {
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let target_pid = resolve_user_pid_in_caller_ns(caller_pid, pid, true)?;
+    let target = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
+    if let Some((caller_ctx, target_ctx)) =
+        authorize_ptrace_read_dac(caller_pid, target_pid, &target, true)?
+    {
+        lsm::hook_ptrace(&caller_ctx, &target_ctx, lsm::ptrace_op::READ)
+            .map_err(lsm_error_to_syscall)?;
+    }
+    let _ = validate_single_node_mask(old_nodes, maxnode)?;
+    let _ = validate_single_node_mask(new_nodes, maxnode)?;
+    Ok(0)
+}
+
+/// move_pages(279) - query or move individual pages of a process on single-node UMA.
+pub(super) fn sys_move_pages(
+    pid: i32,
+    count: usize,
+    pages: *const usize,
+    nodes: *const i32,
+    status: *mut i32,
+    flags: i32,
+) -> SyscallResult {
+    const MPOL_MF_MOVE: i32 = 1 << 1;
+    const MPOL_MF_MOVE_ALL: i32 = 1 << 2;
+    if (flags & !(MPOL_MF_MOVE | MPOL_MF_MOVE_ALL)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & MPOL_MF_MOVE_ALL) != 0 && !current_has_root_cap_p3(CAP_SYS_NICE_P3)? {
+        return Err(SyscallError::EPERM);
+    }
+    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let target_pid = resolve_user_pid_in_caller_ns(caller_pid, pid, true)?;
+    let target = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
+    if let Some((caller_ctx, target_ctx)) =
+        authorize_ptrace_read_dac(caller_pid, target_pid, &target, true)?
+    {
+        lsm::hook_ptrace(&caller_ctx, &target_ctx, lsm::ptrace_op::READ)
+            .map_err(lsm_error_to_syscall)?;
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    if pages.is_null() || status.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    if count > 4096 {
+        return Err(SyscallError::EINVAL);
+    }
+    for i in 0..count {
+        let mut pg_raw = [0u8; 8];
+        let pg_ptr = (pages as usize)
+            .checked_add(i * 8)
+            .ok_or(SyscallError::EFAULT)? as *const u8;
+        copy_from_user(&mut pg_raw, pg_ptr)?;
+        let addr = usize::from_ne_bytes(pg_raw);
+        let resident = if addr >= USER_SPACE_TOP {
+            false
+        } else {
+            let tp = target.lock();
+            let root_phys = tp.memory_space as u64;
+            if root_phys == 0 {
+                false
+            } else {
+                let va = (addr & !0xfff) as u64;
+                let page =
+                    x86_64::structures::paging::Page::containing_address(x86_64::VirtAddr::new(va));
+                unsafe {
+                    mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                        matches!(
+                            mgr.lookup_present_leaf_mut(page),
+                            Ok(leaf)
+                                if leaf.flags().contains(
+                                    x86_64::structures::paging::PageTableFlags::PRESENT
+                                        | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE
+                                )
+                        )
+                    })
+                }
+                .unwrap_or(false)
+            }
+        };
+        let st_val: i32 = if !resident {
+            SyscallError::ENOENT as i32
+        } else if !nodes.is_null() {
+            let mut n_raw = [0u8; 4];
+            let n_ptr = (nodes as usize)
+                .checked_add(i * 4)
+                .ok_or(SyscallError::EFAULT)? as *const u8;
+            copy_from_user(&mut n_raw, n_ptr)?;
+            let target_node = i32::from_ne_bytes(n_raw);
+            if target_node == 0 {
+                0
+            } else {
+                SyscallError::EINVAL as i32
+            }
+        } else {
+            0 // Resident on node 0
+        };
+        let st_ptr = (status as usize)
+            .checked_add(i * 4)
+            .ok_or(SyscallError::EFAULT)? as *mut u8;
+        copy_to_user(st_ptr, &st_val.to_ne_bytes())?;
+    }
+    Ok(0)
+}
+
+/// set_mempolicy_home_node(450) - set preferred home NUMA node for a mapped range.
+pub(super) fn sys_set_mempolicy_home_node(
+    start: usize,
+    len: usize,
+    home_node: usize,
+    flags: usize,
+) -> SyscallResult {
+    if flags != 0 || (start & 0xfff) != 0 || home_node != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let len_aligned = len.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
+    let end = start
+        .checked_add(len_aligned)
+        .filter(|&e| e <= USER_SPACE_TOP)
+        .ok_or(SyscallError::ENOMEM)?;
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = process.lock();
+    let mm = proc.mm.lock();
+    let mut cur = start;
+    while cur < end {
+        let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back() else {
+            return Err(SyscallError::ENOMEM);
+        };
+        let vma_end = vma_start.saturating_add(mmap_region_len(entry));
+        if vma_end <= cur {
+            return Err(SyscallError::ENOMEM);
+        }
+        cur = vma_end;
+    }
+    Ok(0)
+}
+
+// ============================================================================
+// 3. Linux Kernel Key Retention Service (248, 249, 250)
+// ============================================================================
+
+const KEY_SPEC_THREAD_KEYRING: i32 = -1;
+const KEY_SPEC_PROCESS_KEYRING: i32 = -2;
+const KEY_SPEC_SESSION_KEYRING: i32 = -3;
+const KEY_SPEC_USER_KEYRING: i32 = -4;
+const KEY_SPEC_USER_SESSION_KEYRING: i32 = -5;
+
+const KEYCTL_GET_KEYRING_ID: i32 = 0;
+const KEYCTL_JOIN_SESSION_KEYRING: i32 = 1;
+const KEYCTL_UPDATE: i32 = 2;
+const KEYCTL_REVOKE: i32 = 3;
+const KEYCTL_DESCRIBE: i32 = 6;
+const KEYCTL_CLEAR: i32 = 7;
+const KEYCTL_LINK: i32 = 8;
+const KEYCTL_UNLINK: i32 = 9;
+const KEYCTL_SEARCH: i32 = 10;
+const KEYCTL_READ: i32 = 11;
+const KEYCTL_SET_TIMEOUT: i32 = 15;
+const KEYCTL_INVALIDATE: i32 = 21;
+
+const KEYRING_MAX_KEYS: usize = 512;
+const KEYRING_MAX_PAYLOAD: usize = 32 * 1024;
+const KEYRING_MAX_LINKS: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyKind {
+    User,
+    Logon,
+    Keyring,
+    BigKey,
+}
+
+impl KeyKind {
+    fn from_name(s: &str) -> Result<Self, SyscallError> {
+        match s {
+            "user" => Ok(Self::User),
+            "logon" => Ok(Self::Logon),
+            "keyring" => Ok(Self::Keyring),
+            "big_key" => Ok(Self::BigKey),
+            _ => Err(SyscallError::ENODEV),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Logon => "logon",
+            Self::Keyring => "keyring",
+            Self::BigKey => "big_key",
+        }
+    }
+}
+
+struct KernelKey {
+    serial: i32,
+    user_ns_id: u64,
+    owner_uid: u32,
+    owner_gid: u32,
+    kind: KeyKind,
+    description: mm::AdmittedString,
+    payload: mm::AdmittedVec<u8>,
+    links: mm::AdmittedVec<i32>,
+    revoked: bool,
+    expiry_ns: Option<u64>,
+}
+
+struct KeyringStore {
+    keys: mm::AdmittedVec<KernelKey>,
+    /// Special per-owner keyring bindings: `(user_ns_id, spec, owner_key) -> serial`.
+    special_rings: mm::AdmittedVec<(u64, i32, u64, i32)>,
+}
+
+impl KeyringStore {
+    const fn new() -> Self {
+        Self {
+            keys: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            special_rings: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        }
+    }
+
+    fn find_key(&self, serial: i32) -> Option<&KernelKey> {
+        self.keys.as_slice().iter().find(|k| k.serial == serial)
+    }
+
+    fn find_key_mut(&mut self, serial: i32) -> Option<&mut KernelKey> {
+        self.keys
+            .as_mut_slice()
+            .iter_mut()
+            .find(|k| k.serial == serial)
+    }
+
+    fn is_expired(key: &KernelKey) -> bool {
+        key.expiry_ns
+            .is_some_and(|exp| crate::time::monotonic_ns() >= exp)
+    }
+
+    fn is_dead(key: &KernelKey) -> bool {
+        key.revoked || Self::is_expired(key)
+    }
+
+    /// Reclaim revoked and expired keys and prune stale ring links / special-ring entries
+    /// so repeated key rotation cannot permanently exhaust `KEYRING_MAX_KEYS`.
+    fn gc_dead_keys(&mut self) {
+        let mut i = 0usize;
+        while i < self.keys.len() {
+            if Self::is_dead(&self.keys.as_slice()[i]) {
+                let dead_serial = self.keys.as_slice()[i].serial;
+                let _ = self.keys.remove(i);
+                for k in self.keys.as_mut_slice() {
+                    if let Some(lp) = k.links.as_slice().iter().position(|&s| s == dead_serial) {
+                        let _ = k.links.remove(lp);
+                    }
+                }
+                let mut j = 0usize;
+                while j < self.special_rings.len() {
+                    if self.special_rings.as_slice()[j].3 == dead_serial {
+                        let _ = self.special_rings.remove(j);
+                    } else {
+                        j += 1;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn create_keyring(
+        &mut self,
+        user_ns_id: u64,
+        uid: u32,
+        gid: u32,
+        name: &str,
+    ) -> Result<i32, SyscallError> {
+        if self.keys.len() >= KEYRING_MAX_KEYS {
+            self.gc_dead_keys();
+        }
+        if self.keys.len() >= KEYRING_MAX_KEYS {
+            return Err(SyscallError::ENOMEM);
+        }
+        let desc = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, name)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        self.keys.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+        let serial = next_key_serial()?;
+        self.keys
+            .try_push(KernelKey {
+                serial,
+                user_ns_id,
+                owner_uid: uid,
+                owner_gid: gid,
+                kind: KeyKind::Keyring,
+                description: desc,
+                payload: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                revoked: false,
+                expiry_ns: None,
+            })
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(serial)
+    }
+
+    fn ensure_special_ring(
+        &mut self,
+        user_ns_id: u64,
+        spec: i32,
+        owner_key: u64,
+        uid: u32,
+        gid: u32,
+        create: bool,
+    ) -> Result<i32, SyscallError> {
+        if let Some(&(_, _, _, serial)) = self
+            .special_rings
+            .as_slice()
+            .iter()
+            .find(|&&(ns, sp, ok, _)| ns == user_ns_id && sp == spec && ok == owner_key)
+        {
+            if let Some(k) = self.find_key(serial) {
+                if !Self::is_dead(k) {
+                    return Ok(serial);
+                }
+            }
+        }
+        if !create {
+            return Err(SyscallError::ENOKEY);
+        }
+        if self.keys.len() >= KEYRING_MAX_KEYS {
+            self.gc_dead_keys();
+        }
+        if self.keys.len() >= KEYRING_MAX_KEYS {
+            return Err(SyscallError::ENOMEM);
+        }
+        self.keys.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+        self.special_rings
+            .try_reserve(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let desc = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, "_ring")
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let serial = next_key_serial()?;
+        self.keys
+            .try_push(KernelKey {
+                serial,
+                user_ns_id,
+                owner_uid: uid,
+                owner_gid: gid,
+                kind: KeyKind::Keyring,
+                description: desc,
+                payload: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                revoked: false,
+                expiry_ns: None,
+            })
+            .map_err(|_| SyscallError::ENOMEM)?;
+        // Replace any stale dead special-ring mapping for this key.
+        if let Some(pos) = self
+            .special_rings
+            .as_slice()
+            .iter()
+            .position(|&(ns, sp, ok, _)| ns == user_ns_id && sp == spec && ok == owner_key)
+        {
+            self.special_rings.as_mut_slice()[pos].3 = serial;
+        } else {
+            self.special_rings
+                .try_push((user_ns_id, spec, owner_key, serial))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        Ok(serial)
+    }
+}
+
+static NEXT_KEY_SERIAL: AtomicI32 = AtomicI32::new(1);
+static KEYRING_STORE: spin::Mutex<KeyringStore> = spin::Mutex::new(KeyringStore::new());
+
+fn next_key_serial() -> Result<i32, SyscallError> {
+    NEXT_KEY_SERIAL
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1).filter(|&v| v > 0)
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+}
+
+#[derive(Clone, Copy)]
+struct KeyCaller {
+    pid: ProcessId,
+    tgid: ProcessId,
+    user_ns_id: u64,
+    uid: u32,
+    gid: u32,
+    session_keyring: i32,
+    is_admin: bool,
+}
+
+fn current_key_caller() -> Result<KeyCaller, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    crate::process::with_process_ref(pid, |process| -> Result<KeyCaller, SyscallError> {
+        let p = process.lock();
+        let c_arc = p.shared_credentials();
+        let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+        Ok(KeyCaller {
+            pid,
+            tgid: p.tgid,
+            user_ns_id: p.user_ns.id().raw(),
+            uid: c.euid,
+            gid: c.egid,
+            session_keyring: p.session_keyring,
+            is_admin: p.user_ns.is_root() && c.has_cap(CAP_SYS_ADMIN_P3),
+        })
+    })
+    .ok_or(SyscallError::ESRCH)?
+}
+
+fn set_caller_session_keyring(pid: ProcessId, serial: i32) {
+    let _ = crate::process::with_process_ref(pid, |process| {
+        process.lock().session_keyring = serial;
+    });
+}
+
+fn resolve_ring_serial(
+    store: &mut KeyringStore,
+    caller: &mut KeyCaller,
+    id: i32,
+    create: bool,
+) -> Result<(i32, Option<i32>), SyscallError> {
+    match id {
+        KEY_SPEC_THREAD_KEYRING => Ok((
+            store.ensure_special_ring(
+                caller.user_ns_id,
+                id,
+                caller.pid as u64,
+                caller.uid,
+                caller.gid,
+                create,
+            )?,
+            None,
+        )),
+        KEY_SPEC_PROCESS_KEYRING => Ok((
+            store.ensure_special_ring(
+                caller.user_ns_id,
+                id,
+                caller.tgid as u64,
+                caller.uid,
+                caller.gid,
+                create,
+            )?,
+            None,
+        )),
+        KEY_SPEC_SESSION_KEYRING => {
+            if caller.session_keyring > 0
+                && store
+                    .find_key(caller.session_keyring)
+                    .is_some_and(|k| !KeyringStore::is_dead(k))
+            {
+                return Ok((caller.session_keyring, None));
+            }
+            if !create {
+                return Err(SyscallError::ENOKEY);
+            }
+            let serial = store.create_keyring(caller.user_ns_id, caller.uid, caller.gid, "_ses")?;
+            caller.session_keyring = serial;
+            Ok((serial, Some(serial)))
+        }
+        KEY_SPEC_USER_KEYRING | KEY_SPEC_USER_SESSION_KEYRING => Ok((
+            store.ensure_special_ring(
+                caller.user_ns_id,
+                id,
+                caller.uid as u64,
+                caller.uid,
+                caller.gid,
+                create,
+            )?,
+            None,
+        )),
+        pos if pos > 0 => Ok((pos, None)),
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+fn check_key_owner(key: &KernelKey, caller: KeyCaller) -> Result<(), SyscallError> {
+    if key.user_ns_id != caller.user_ns_id {
+        return Err(SyscallError::ENOKEY);
+    }
+    if !caller.is_admin && key.owner_uid != caller.uid {
+        return Err(SyscallError::EACCES);
+    }
+    Ok(())
+}
+
+fn check_key_access(key: &KernelKey, caller: KeyCaller) -> Result<(), SyscallError> {
+    if key.revoked {
+        return Err(SyscallError::EKEYREVOKED);
+    }
+    if KeyringStore::is_expired(key) {
+        return Err(SyscallError::EKEYEXPIRED);
+    }
+    check_key_owner(key, caller)
+}
+
+/// Authorized link helper shared by `KEYCTL_LINK`, `request_key`, and `KEYCTL_SEARCH`.
+fn link_key_into_ring(
+    store: &mut KeyringStore,
+    caller: &mut KeyCaller,
+    key_serial: i32,
+    dest_ring_id: i32,
+) -> Result<Option<i32>, SyscallError> {
+    {
+        let k = store.find_key(key_serial).ok_or(SyscallError::ENOKEY)?;
+        check_key_access(k, *caller)?;
+    }
+    let (rserial, new_ses) = resolve_ring_serial(store, caller, dest_ring_id, true)?;
+    let ring = store.find_key_mut(rserial).ok_or(SyscallError::ENOKEY)?;
+    check_key_access(ring, *caller)?;
+    if ring.kind != KeyKind::Keyring {
+        return Err(SyscallError::ENOTDIR);
+    }
+    if !ring.links.as_slice().contains(&key_serial) {
+        if ring.links.len() >= KEYRING_MAX_LINKS {
+            return Err(SyscallError::ENOMEM);
+        }
+        ring.links
+            .try_push(key_serial)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    Ok(new_ses)
+}
+
+/// add_key(248) - create or update a key in the kernel keyring.
+pub(super) fn sys_add_key(
+    type_ptr: *const u8,
+    desc_ptr: *const u8,
+    payload_ptr: *const u8,
+    plen: usize,
+    keyring_id: i32,
+) -> SyscallResult {
+    let mut caller = current_key_caller()?;
+    if plen > KEYRING_MAX_PAYLOAD {
+        return Err(SyscallError::EINVAL);
+    }
+    if plen > 0 && payload_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let kind = with_user_path_str(type_ptr, KeyKind::from_name)?;
+    let desc = with_user_path_str(desc_ptr, |d| {
+        if d.is_empty() || d.len() > 256 {
+            return Err(SyscallError::EINVAL);
+        }
+        mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, d)
+            .map_err(|_| SyscallError::ENOMEM)
+    })?;
+    let mut payload = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, plen)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    if plen > 0 {
+        copy_from_user(payload.as_mut_slice(), payload_ptr)?;
+    }
+
+    let (result, new_ses) = {
+        let mut store = KEYRING_STORE.lock();
+        let (ring_serial, new_ses) =
+            resolve_ring_serial(&mut store, &mut caller, keyring_id, true)?;
+        let ring_links = {
+            let ring = store.find_key(ring_serial).ok_or(SyscallError::ENOKEY)?;
+            check_key_access(ring, caller)?;
+            if ring.kind != KeyKind::Keyring {
+                return Err(SyscallError::ENOTDIR);
+            }
+            mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, ring.links.as_slice())
+                .map_err(|_| SyscallError::ENOMEM)?
+        };
+
+        // If a live key with the same (kind, description) already exists in this ring, update in place.
+        for &linked_serial in ring_links.as_slice() {
+            if let Some(existing) = store.find_key_mut(linked_serial) {
+                if existing.kind == kind
+                    && existing.description.as_str() == desc.as_str()
+                    && !KeyringStore::is_dead(existing)
+                {
+                    existing.payload = payload;
+                    let s = existing.serial as usize;
+                    drop(store);
+                    if let Some(ses) = new_ses {
+                        set_caller_session_keyring(caller.pid, ses);
+                    }
+                    return Ok(s);
+                }
+            }
+        }
+
+        // Reclaim dead keys if approaching capacity.
+        if store.keys.len() >= KEYRING_MAX_KEYS {
+            store.gc_dead_keys();
+        }
+        if store.keys.len() >= KEYRING_MAX_KEYS {
+            return Err(SyscallError::ENOMEM);
+        }
+
+        // Atomically verify link capacity AND reserve BOTH allocations before mutating the store.
+        {
+            let ring = store
+                .find_key_mut(ring_serial)
+                .ok_or(SyscallError::ENOKEY)?;
+            if ring.links.len() >= KEYRING_MAX_LINKS {
+                return Err(SyscallError::ENOMEM);
+            }
+            ring.links
+                .try_reserve(1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        store
+            .keys
+            .try_reserve(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+
+        let serial = next_key_serial()?;
+        store
+            .keys
+            .try_push(KernelKey {
+                serial,
+                user_ns_id: caller.user_ns_id,
+                owner_uid: caller.uid,
+                owner_gid: caller.gid,
+                kind,
+                description: desc,
+                payload,
+                links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                revoked: false,
+                expiry_ns: None,
+            })
+            .map_err(|_| SyscallError::ENOMEM)?;
+        if let Some(ring) = store.find_key_mut(ring_serial) {
+            // Space was reserved above, so publication and link stay atomic.
+            let _ = ring.links.try_push(serial);
+        }
+        (serial as usize, new_ses)
+    };
+    if let Some(ses) = new_ses {
+        set_caller_session_keyring(caller.pid, ses);
+    }
+    Ok(result)
+}
+
+/// request_key(249) - search caller's keyrings for a matching key.
+pub(super) fn sys_request_key(
+    type_ptr: *const u8,
+    desc_ptr: *const u8,
+    callout_info: *const u8,
+    dest_keyring: i32,
+) -> SyscallResult {
+    let mut caller = current_key_caller()?;
+    let kind = with_user_path_str(type_ptr, KeyKind::from_name)?;
+    let desc = with_user_path_str(desc_ptr, |d| {
+        mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, d)
+            .map_err(|_| SyscallError::ENOMEM)
+    })?;
+    if !callout_info.is_null() {
+        let _ = with_user_path_str(callout_info, |_| Ok(()))?;
+    }
+
+    let (serial, new_ses) = {
+        let mut store = KEYRING_STORE.lock();
+        let specs = [
+            KEY_SPEC_THREAD_KEYRING,
+            KEY_SPEC_PROCESS_KEYRING,
+            KEY_SPEC_SESSION_KEYRING,
+            KEY_SPEC_USER_KEYRING,
+            KEY_SPEC_USER_SESSION_KEYRING,
+        ];
+        let mut found_serial: Option<i32> = None;
+        for &spec in &specs {
+            let Ok((ring_serial, _)) = resolve_ring_serial(&mut store, &mut caller, spec, false)
+            else {
+                continue;
+            };
+            let Some(ring) = store.find_key(ring_serial) else {
+                continue;
+            };
+            if check_key_access(ring, caller).is_err() {
+                continue;
+            }
+            for &cid in ring.links.as_slice() {
+                if let Some(k) = store.find_key(cid) {
+                    if k.kind == kind
+                        && k.description.as_str() == desc.as_str()
+                        && check_key_access(k, caller).is_ok()
+                    {
+                        found_serial = Some(cid);
+                        break;
+                    }
+                }
+            }
+            if found_serial.is_some() {
+                break;
+            }
+        }
+        let serial = found_serial.ok_or(SyscallError::ENOKEY)?;
+        let new_ses = if dest_keyring != 0 {
+            link_key_into_ring(&mut store, &mut caller, serial, dest_keyring)?
+        } else {
+            None
+        };
+        (serial, new_ses)
+    };
+    if let Some(ses) = new_ses {
+        set_caller_session_keyring(caller.pid, ses);
+    }
+    Ok(serial as usize)
+}
+
+/// keyctl(250) - manipulate kernel keys and keyrings.
+pub(super) fn sys_keyctl(
+    option: i32,
+    arg2: usize,
+    arg3: usize,
+    arg4: usize,
+    arg5: usize,
+) -> SyscallResult {
+    let mut caller = current_key_caller()?;
+    match option {
+        KEYCTL_GET_KEYRING_ID => {
+            let id = arg2 as i32;
+            let create = arg3 != 0;
+            let (serial, new_ses) = {
+                let mut store = KEYRING_STORE.lock();
+                resolve_ring_serial(&mut store, &mut caller, id, create)?
+            };
+            if let Some(ses) = new_ses {
+                set_caller_session_keyring(caller.pid, ses);
+            }
+            Ok(serial as usize)
+        }
+        KEYCTL_JOIN_SESSION_KEYRING => {
+            let name_ptr = arg2 as *const u8;
+            let req_name = if name_ptr.is_null() {
+                None
+            } else {
+                Some(with_user_path_str(name_ptr, |n| {
+                    if n.is_empty() || n.len() > 256 {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, n)
+                        .map_err(|_| SyscallError::ENOMEM)
+                })?)
+            };
+            let serial = {
+                let mut store = KEYRING_STORE.lock();
+                if let Some(ref name) = req_name {
+                    // Join existing accessible named keyring if present; otherwise create it.
+                    let existing = store
+                        .keys
+                        .as_slice()
+                        .iter()
+                        .find(|k| {
+                            k.kind == KeyKind::Keyring
+                                && k.user_ns_id == caller.user_ns_id
+                                && k.description.as_str() == name.as_str()
+                                && !KeyringStore::is_dead(k)
+                        })
+                        .map(|k| (k.serial, check_key_access(k, caller)));
+                    match existing {
+                        Some((s, Ok(()))) => s,
+                        Some((_, Err(e))) => return Err(e),
+                        None => store.create_keyring(
+                            caller.user_ns_id,
+                            caller.uid,
+                            caller.gid,
+                            name.as_str(),
+                        )?,
+                    }
+                } else {
+                    // NULL name: always create a fresh anonymous session keyring.
+                    store.create_keyring(caller.user_ns_id, caller.uid, caller.gid, "_ses")?
+                }
+            };
+            set_caller_session_keyring(caller.pid, serial);
+            Ok(serial as usize)
+        }
+        KEYCTL_UPDATE => {
+            let id = arg2 as i32;
+            let payload_ptr = arg3 as *const u8;
+            let plen = arg4;
+            if plen > KEYRING_MAX_PAYLOAD {
+                return Err(SyscallError::EINVAL);
+            }
+            if plen > 0 && payload_ptr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut payload = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, plen)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            if plen > 0 {
+                copy_from_user(payload.as_mut_slice(), payload_ptr)?;
+            }
+            let mut store = KEYRING_STORE.lock();
+            let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
+            check_key_access(key, caller)?;
+            if key.kind == KeyKind::Keyring {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            key.payload = payload;
+            Ok(0)
+        }
+        KEYCTL_REVOKE => {
+            let id = arg2 as i32;
+            let mut store = KEYRING_STORE.lock();
+            let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
+            check_key_access(key, caller)?;
+            key.revoked = true;
+            Ok(0)
+        }
+        KEYCTL_DESCRIBE => {
+            let id = arg2 as i32;
+            let buf_ptr = arg3 as *mut u8;
+            let buflen = arg4;
+            if buflen > 0 && buf_ptr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let desc_buf = {
+                let mut store = KEYRING_STORE.lock();
+                let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+                let key = store.find_key(serial).ok_or(SyscallError::ENOKEY)?;
+                check_key_access(key, caller)?;
+                let mut s = mm::AdmittedString::new(mm::HeapClass::CoreProcess);
+                let _ = s.try_push_str(key.kind.as_str());
+                let _ = s.try_push_str(";");
+                let formatted = alloc::format!(
+                    "{};{};3f010000;{}",
+                    key.owner_uid,
+                    key.owner_gid,
+                    key.description.as_str()
+                );
+                s.try_push_str(&formatted)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                s
+            };
+            let bytes = desc_buf.as_str().as_bytes();
+            let total = bytes.len() + 1;
+            if !buf_ptr.is_null() && buflen >= total {
+                copy_to_user(buf_ptr, bytes)?;
+                let nul_ptr = (buf_ptr as usize)
+                    .checked_add(bytes.len())
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(nul_ptr, &[0u8])?;
+            }
+            Ok(total)
+        }
+        KEYCTL_CLEAR => {
+            let id = arg2 as i32;
+            let mut store = KEYRING_STORE.lock();
+            let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            let ring = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
+            check_key_access(ring, caller)?;
+            if ring.kind != KeyKind::Keyring {
+                return Err(SyscallError::ENOTDIR);
+            }
+            ring.links.clear();
+            store.gc_dead_keys();
+            Ok(0)
+        }
+        KEYCTL_LINK => {
+            let key_id = arg2 as i32;
+            let ring_id = arg3 as i32;
+            let new_ses = {
+                let mut store = KEYRING_STORE.lock();
+                let (kserial, _) = resolve_ring_serial(&mut store, &mut caller, key_id, false)?;
+                link_key_into_ring(&mut store, &mut caller, kserial, ring_id)?
+            };
+            if let Some(ses) = new_ses {
+                set_caller_session_keyring(caller.pid, ses);
+            }
+            Ok(0)
+        }
+        KEYCTL_UNLINK => {
+            let key_id = arg2 as i32;
+            let ring_id = arg3 as i32;
+            let mut store = KEYRING_STORE.lock();
+            let (kserial, _) = resolve_ring_serial(&mut store, &mut caller, key_id, false)?;
+            let (rserial, _) = resolve_ring_serial(&mut store, &mut caller, ring_id, false)?;
+            let ring = store.find_key_mut(rserial).ok_or(SyscallError::ENOKEY)?;
+            check_key_access(ring, caller)?;
+            if ring.kind != KeyKind::Keyring {
+                return Err(SyscallError::ENOTDIR);
+            }
+            let Some(pos) = ring.links.as_slice().iter().position(|&s| s == kserial) else {
+                return Err(SyscallError::ENOKEY);
+            };
+            let _ = ring.links.remove(pos);
+            Ok(0)
+        }
+        KEYCTL_SEARCH => {
+            let ring_id = arg2 as i32;
+            let type_ptr = arg3 as *const u8;
+            let desc_ptr = arg4 as *const u8;
+            let dest_ring = arg5 as i32;
+            let kind = with_user_path_str(type_ptr, KeyKind::from_name)?;
+            let desc = with_user_path_str(desc_ptr, |d| {
+                mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, d)
+                    .map_err(|_| SyscallError::ENOMEM)
+            })?;
+            let (serial, new_ses) = {
+                let mut store = KEYRING_STORE.lock();
+                let (rserial, _) = resolve_ring_serial(&mut store, &mut caller, ring_id, false)?;
+                let links = {
+                    let ring = store.find_key(rserial).ok_or(SyscallError::ENOKEY)?;
+                    check_key_access(ring, caller)?;
+                    if ring.kind != KeyKind::Keyring {
+                        return Err(SyscallError::ENOTDIR);
+                    }
+                    mm::AdmittedVec::try_copy_from_slice(
+                        mm::HeapClass::CoreProcess,
+                        ring.links.as_slice(),
+                    )
+                    .map_err(|_| SyscallError::ENOMEM)?
+                };
+                let mut found = None;
+                for &cid in links.as_slice() {
+                    if let Some(k) = store.find_key(cid) {
+                        if k.kind == kind
+                            && k.description.as_str() == desc.as_str()
+                            && check_key_access(k, caller).is_ok()
+                        {
+                            found = Some(cid);
+                            break;
+                        }
+                    }
+                }
+                let serial = found.ok_or(SyscallError::ENOKEY)?;
+                let new_ses = if dest_ring != 0 {
+                    link_key_into_ring(&mut store, &mut caller, serial, dest_ring)?
+                } else {
+                    None
+                };
+                (serial, new_ses)
+            };
+            if let Some(ses) = new_ses {
+                set_caller_session_keyring(caller.pid, ses);
+            }
+            Ok(serial as usize)
+        }
+        KEYCTL_READ => {
+            let id = arg2 as i32;
+            let buf_ptr = arg3 as *mut u8;
+            let buflen = arg4;
+            if buflen > 0 && buf_ptr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let data = {
+                let mut store = KEYRING_STORE.lock();
+                let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+                let key = store.find_key(serial).ok_or(SyscallError::ENOKEY)?;
+                check_key_access(key, caller)?;
+                if key.kind == KeyKind::Logon {
+                    return Err(SyscallError::EACCES);
+                }
+                if key.kind == KeyKind::Keyring {
+                    let mut raw = mm::AdmittedVec::try_zeroed(
+                        mm::HeapClass::CoreProcess,
+                        key.links.len() * 4,
+                    )
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                    for (i, &s) in key.links.as_slice().iter().enumerate() {
+                        raw.as_mut_slice()[i * 4..i * 4 + 4].copy_from_slice(&s.to_ne_bytes());
+                    }
+                    raw
+                } else {
+                    mm::AdmittedVec::try_copy_from_slice(
+                        mm::HeapClass::CoreProcess,
+                        key.payload.as_slice(),
+                    )
+                    .map_err(|_| SyscallError::ENOMEM)?
+                }
+            };
+            let total = data.len();
+            if !buf_ptr.is_null() && buflen > 0 && total > 0 {
+                let n = buflen.min(total);
+                copy_to_user(buf_ptr, &data.as_slice()[..n])?;
+            }
+            Ok(total)
+        }
+        KEYCTL_SET_TIMEOUT => {
+            let id = arg2 as i32;
+            let timeout_sec = arg3 as u64;
+            let mut store = KEYRING_STORE.lock();
+            let (serial, _) = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
+            check_key_access(key, caller)?;
+            key.expiry_ns = if timeout_sec == 0 {
+                None
+            } else {
+                Some(
+                    crate::time::monotonic_ns()
+                        .saturating_add(timeout_sec.saturating_mul(1_000_000_000)),
+                )
+            };
+            Ok(0)
+        }
+        KEYCTL_INVALIDATE => {
+            let id = arg2 as i32;
+            let clear_session = {
+                let mut store = KEYRING_STORE.lock();
+                let serial = if id == KEY_SPEC_SESSION_KEYRING {
+                    if caller.session_keyring > 0 {
+                        caller.session_keyring
+                    } else {
+                        return Err(SyscallError::ENOKEY);
+                    }
+                } else {
+                    resolve_ring_serial(&mut store, &mut caller, id, false)?.0
+                };
+                let pos = store
+                    .keys
+                    .as_slice()
+                    .iter()
+                    .position(|k| k.serial == serial)
+                    .ok_or(SyscallError::ENOKEY)?;
+                // Allow invalidating already-revoked or expired keys so quota can always be reclaimed.
+                check_key_owner(&store.keys.as_slice()[pos], caller)?;
+                let _ = store.keys.remove(pos);
+                for k in store.keys.as_mut_slice() {
+                    if let Some(lp) = k.links.as_slice().iter().position(|&s| s == serial) {
+                        let _ = k.links.remove(lp);
+                    }
+                }
+                let mut j = 0usize;
+                while j < store.special_rings.len() {
+                    if store.special_rings.as_slice()[j].3 == serial {
+                        let _ = store.special_rings.remove(j);
+                    } else {
+                        j += 1;
+                    }
+                }
+                store.gc_dead_keys();
+                serial == caller.session_keyring
+            };
+            if clear_session {
+                set_caller_session_keyring(caller.pid, 0);
+            }
+            Ok(0)
+        }
+        _ => Err(SyscallError::EOPNOTSUPP),
+    }
+}

@@ -1092,6 +1092,11 @@ fn fork_prepare_child_state(
             drop(parent_mm);
             return Err(ForkError::MemoryAllocationFailed);
         }
+        let child_mbind_policies = mm::AdmittedVec::try_copy_from_slice(
+            mm::HeapClass::CoreProcess,
+            parent_mm.mbind_policies.as_slice(),
+        )
+        .map_err(|_| ForkError::MemoryAllocationFailed)?;
         let mut child_mm = crate::process::MmState {
             // next-phase #11 / R165-14 (CLOSED, was AD-02 tech-debt): the
             // child's region map is now a `FallibleOrderedMap`, adopted in
@@ -1110,6 +1115,7 @@ fn fork_prepare_child_state(
             shared_regions: child_shared_regions,
             file_regions: child_file_regions,
             sealed_ranges: child_sealed_ranges,
+            mbind_policies: child_mbind_policies,
             elf_segments: child_elf_segments,
 
             brk_start: parent_mm.brk_start,
@@ -1219,6 +1225,10 @@ fn fork_prepare_child_state(
         .map_err(|_| ForkError::MemoryAllocationFailed)?;
     child.pledge_state = parent.pledge_state.clone();
     child.landlock_domain = parent.landlock_domain.clone();
+    child.personality = parent.personality;
+    child.ioprio = parent.ioprio;
+    child.numa_mempolicy = parent.numa_mempolicy;
+    child.session_keyring = parent.session_keyring;
     child.spec_ctrl_flags.store(
         parent.spec_ctrl_flags.load(Ordering::Acquire),
         Ordering::Release,
