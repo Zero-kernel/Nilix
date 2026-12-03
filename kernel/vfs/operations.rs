@@ -385,7 +385,7 @@ impl Vfs {
             .map(|parent| self.ensure_namespace_table(&parent))
             .transpose()?;
         let retirement = self.retirement()?;
-        let prepared = NamespaceMountTable::try_new(parent.as_deref(), &retirement)?;
+        let prepared = NamespaceMountTable::try_new(ns_id.0, parent.as_deref(), &retirement)?;
         let mut registry = self.mount_tables.write();
         if let Some(table) = registry.get(&ns_id) {
             if is_root_ns {
@@ -539,6 +539,7 @@ impl Vfs {
             None => None,
         };
         self.insert_mount_with_optional_fs_state(
+            &table,
             &mut view,
             covered.as_ref(),
             fs,
@@ -552,12 +553,14 @@ impl Vfs {
 
     fn insert_mount(
         &self,
+        owner_table: &Arc<NamespaceMountTable>,
         view: &mut MountView,
         covered: Option<&ResolvedPath>,
         fs: Arc<dyn FileSystem>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<(), FsError> {
         self.insert_mount_with_attrs(
+            owner_table,
             view,
             covered,
             fs,
@@ -567,8 +570,10 @@ impl Vfs {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_mount_with_attrs(
         &self,
+        owner_table: &Arc<NamespaceMountTable>,
         view: &mut MountView,
         covered: Option<&ResolvedPath>,
         fs: Arc<dyn FileSystem>,
@@ -577,6 +582,7 @@ impl Vfs {
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<(), FsError> {
         self.insert_mount_with_optional_fs_state(
+            owner_table,
             view,
             covered,
             fs,
@@ -591,6 +597,7 @@ impl Vfs {
     #[allow(clippy::too_many_arguments)]
     fn insert_mount_with_optional_fs_state(
         &self,
+        owner_table: &Arc<NamespaceMountTable>,
         view: &mut MountView,
         covered: Option<&ResolvedPath>,
         fs: Arc<dyn FileSystem>,
@@ -648,6 +655,7 @@ impl Vfs {
             source,
             retirement,
         )?;
+        mount.bind_owner_table(view.ns_id, owner_table);
         let id = mount.id;
         view.mounts
             .try_insert(id, mount)
@@ -689,7 +697,7 @@ impl Vfs {
         if !current.same(&covered) {
             return Err(FsError::Again);
         }
-        self.insert_mount(&mut view, Some(&current), fs, &retirement)
+        self.insert_mount(&table, &mut view, Some(&current), fs, &retirement)
     }
 
     fn umount_using(&self, name: &str, context: OperationContext) -> Result<(), FsError> {
@@ -1047,6 +1055,7 @@ impl Vfs {
             let bind_flags = current_src.mount.flags();
             return self
                 .insert_mount_with_optional_fs_state(
+                    &table,
                     &mut view,
                     Some(&current_dst),
                     current_src.mount.fs.clone(),
@@ -1350,6 +1359,7 @@ impl Vfs {
             return Err(SyscallError::EAGAIN);
         }
         self.insert_mount_with_optional_fs_state(
+            &table,
             &mut view,
             Some(&current),
             fs,
@@ -1560,6 +1570,12 @@ impl Vfs {
                 .map_err(|_| SyscallError::ENOMEM)?;
             for &mid in to_remove.iter() {
                 if let Some(m) = view.mounts.remove(&mid) {
+                    if (flags & MNT_DETACH) != 0 && mid == target_mount_id {
+                        // Disconnect the detached subtree root from its former
+                        // parent edge so `..` from retained descriptors stays at
+                        // the detached root instead of escaping above the mount.
+                        m.mark_detached();
+                    }
                     let _ = detached.try_push(m);
                 }
             }
@@ -7699,8 +7715,101 @@ mod tests {
             "top stacked mount entries must vanish after unmount"
         );
 
-        vfs.umount2_syscall_with_context("/m1", 0, true, opt_ctx())
-            .expect("clean unmount /m1");
+        // Inherited directory FD on `/` from parent namespace MUST follow mount
+        // crossings in its original mount tree (so `openat(orig_root_fd, "m1/under_marker")`
+        // crosses into parent's `/m1` even after `child_ns4` unmounts `/m1`).
+        let (orig_root_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/",
+                OpenFlags::from_bits(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .expect("open / directory FD in parent namespace");
+        let orig_root_handle = orig_root_fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+        let child_ns4 = MountNamespace::new_child(ROOT_MNT_NAMESPACE.clone()).unwrap();
+        vfs.materialize_namespace(&child_ns4).unwrap();
+        let child4_ctx = || vfs.trusted_context(&child_ns4).unwrap();
+        vfs.umount2_syscall_with_context("/m1", 0, true, Some(child4_ctx()))
+            .expect("unmount /m1 in child_ns4 only");
+        let crossed = vfs
+            .observe(&child4_ctx(), |view| {
+                Vfs::resolve_target_in_view(
+                    &child4_ctx(),
+                    view,
+                    0,
+                    Some(orig_root_handle),
+                    "m1/under_marker",
+                    FinalLink::Follow,
+                    false,
+                )
+            })
+            .expect("inherited parent root FD must cross into parent namespace's /m1");
+        assert!(
+            !crossed.mount.is_readonly(),
+            "crossed mount belongs to original parent namespace's /m1"
+        );
+        drop(crossed);
+        drop(orig_root_fd);
+        vfs.remove_namespace_id(child_ns4.id());
+
+        // Lazy unmount (`MNT_DETACH`) disconnects the mount's parent edge so
+        // `openat(detached_fd, "..")` stays at the detached mount root instead
+        // of escaping to the parent directory above `/m1`.
+        let (m1_root_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/m1",
+                OpenFlags::from_bits(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .expect("open /m1 root FD before MNT_DETACH");
+        let m1_root_handle = m1_root_fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+        let m1_fs_id = m1_root_handle.inode().fs_id();
+        let m1_root_ino = m1_root_handle.inode().ino();
+        vfs.umount2_syscall_with_context("/m1", 2 /* MNT_DETACH */, true, opt_ctx())
+            .expect("lazy detach /m1 while root FD is open");
+        let dotdot = vfs
+            .observe(&root_ctx(), |view| {
+                Vfs::resolve_target_in_view(
+                    &root_ctx(),
+                    view,
+                    0,
+                    Some(m1_root_handle),
+                    "..",
+                    FinalLink::Follow,
+                    false,
+                )
+            })
+            .expect(".. from detached root FD stays at detached root");
+        assert_eq!(
+            dotdot.inode.fs_id(),
+            m1_fs_id,
+            ".. must not escape detached mount"
+        );
+        assert_eq!(
+            dotdot.inode.ino(),
+            m1_root_ino,
+            ".. must stay on detached mount root"
+        );
+        drop(dotdot);
+        drop(m1_root_fd);
 
         // After `pivot_root("/new", "/new/old")`, redirected process root/cwd handles
         // MUST NOT keep `/old` busy on ordinary `umount2("/old", 0)`, while genuine

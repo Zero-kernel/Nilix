@@ -1,6 +1,6 @@
 //! Object-based mount traversal and process-root confinement.
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kernel_core::fs_context::{FsContextState, FsDirectoryHandle};
@@ -177,6 +177,16 @@ pub(crate) struct MountState {
     pub propagation: AtomicU32,
     /// Two-step `MNT_EXPIRE` probe latch (cleared whenever a non-umount operation uses the mount).
     pub expire_marked: AtomicBool,
+    /// Set when this mount is lazily detached (`MNT_DETACH`) or unmounted so `..`
+    /// traversal from retained descriptors stops at the detached mount root instead
+    /// of escaping through its former parent edge.
+    pub detached: AtomicBool,
+    /// Owning mount namespace ID (`0` until bound to a `NamespaceMountTable`).
+    pub owner_ns_id: AtomicU64,
+    /// Weak back-reference to the owning `NamespaceMountTable` so retained directory
+    /// FDs from another mount namespace follow crossings in their original mount tree
+    /// without forming a reference cycle.
+    owner_table: spin::Once<Weak<NamespaceMountTable>>,
     /// Bit 63 = per-mount read-only gate (`WRITER_GATE_RDONLY`); bits 0..62 = number
     /// of active writable file descriptions and writable `MAP_SHARED` mappings
     /// pinned to this mount (gates `MS_REMOUNT | MS_BIND | MS_RDONLY` lock-free).
@@ -209,12 +219,26 @@ impl MountState {
             flags: AtomicU64::new(flags),
             propagation: AtomicU32::new(propagation),
             expire_marked: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+            owner_ns_id: AtomicU64::new(0),
+            owner_table: spin::Once::new(),
             writer_gate: AtomicU64::new(initial_gate),
             fs_state,
             source,
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
+    }
+
+    #[inline]
+    pub(crate) fn bind_owner_table(&self, ns_id: u64, table: &Arc<NamespaceMountTable>) {
+        self.owner_ns_id.store(ns_id, Ordering::Release);
+        self.owner_table.call_once(|| Arc::downgrade(table));
+    }
+
+    #[inline]
+    pub(crate) fn owner_table(&self) -> Option<Arc<NamespaceMountTable>> {
+        self.owner_table.get().and_then(Weak::upgrade)
     }
 }
 
@@ -439,6 +463,31 @@ impl Mount {
         (self.state.flags.load(Ordering::Acquire) & MOUNT_FLAG_NOSYMFOLLOW) != 0
     }
 
+    #[inline]
+    pub(crate) fn mark_detached(&self) {
+        self.state.detached.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_detached(&self) -> bool {
+        self.state.detached.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bind_owner_table(&self, ns_id: u64, table: &Arc<NamespaceMountTable>) {
+        self.state.bind_owner_table(ns_id, table);
+    }
+
+    #[inline]
+    pub(crate) fn owner_ns_id(&self) -> u64 {
+        self.state.owner_ns_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn owner_table(&self) -> Option<Arc<NamespaceMountTable>> {
+        self.state.owner_table()
+    }
+
     /// Translate live mount flags (including effective superblock-wide read-only
     /// state shared across bind aliases) into Linux `statfs.f_flags` (`ST_*`).
     #[inline]
@@ -597,6 +646,7 @@ impl Drop for MountWriterGuard {
 }
 
 pub(crate) struct MountView {
+    pub ns_id: u64,
     pub mounts: AdmittedMap<u64, Arc<Mount>>,
     pub root: Option<u64>,
     pub epoch: u64,
@@ -643,8 +693,9 @@ impl RootTransition {
 }
 
 impl MountView {
-    pub(crate) fn empty() -> Self {
+    pub(crate) fn empty(ns_id: u64) -> Self {
         Self {
+            ns_id,
             mounts: AdmittedMap::new(HeapClass::Vfs),
             root: None,
             epoch: 0,
@@ -698,15 +749,49 @@ impl MountView {
         &self,
         path: &ResolvedPath,
     ) -> Result<ResolvedPath, FsError> {
-        let mount = match self.mounts.get(&path.mount.id) {
-            Some(active) if Arc::ptr_eq(&active.state, &path.mount.state) => active,
-            _ => &path.mount,
-        };
-        if !Arc::ptr_eq(&mount.fs, &path.mount.fs) || path.inode.fs_id() != mount.fs.fs_id() {
+        if let Some(active) = self.mounts.get(&path.mount.id) {
+            if Arc::ptr_eq(&active.state, &path.mount.state) {
+                if !Arc::ptr_eq(&active.fs, &path.mount.fs)
+                    || path.inode.fs_id() != active.fs.fs_id()
+                {
+                    return Err(FsError::CrossDev);
+                }
+                return Ok(ResolvedPath {
+                    mount: active.clone(),
+                    inode: path.inode.clone(),
+                    epoch: self.epoch,
+                });
+            }
+        }
+        // Retained descriptor from another live mount namespace: canonicalize
+        // against its own owning namespace table (different table => deadlock-free
+        // under both `topology::read()` and `topology::write()`).
+        let owner_ns = path.mount.owner_ns_id();
+        if path.mount.owner_table().is_some() && owner_ns != self.ns_id && !path.mount.is_detached()
+        {
+            if let Some(owner_table) = path.mount.owner_table() {
+                let owner_view = owner_table.view.read();
+                if let Some(active) = owner_view.mounts.get(&path.mount.id) {
+                    if Arc::ptr_eq(&active.state, &path.mount.state) {
+                        if !Arc::ptr_eq(&active.fs, &path.mount.fs)
+                            || path.inode.fs_id() != active.fs.fs_id()
+                        {
+                            return Err(FsError::CrossDev);
+                        }
+                        return Ok(ResolvedPath {
+                            mount: active.clone(),
+                            inode: path.inode.clone(),
+                            epoch: owner_view.epoch,
+                        });
+                    }
+                }
+            }
+        }
+        if path.inode.fs_id() != path.mount.fs.fs_id() {
             return Err(FsError::CrossDev);
         }
         Ok(ResolvedPath {
-            mount: mount.clone(),
+            mount: path.mount.clone(),
             inode: path.inode.clone(),
             epoch: self.epoch,
         })
@@ -723,7 +808,7 @@ impl MountView {
         }
         let old_root = self.root_path()?;
         let epoch = next_root_epoch()?;
-        let mut next = Self::empty();
+        let mut next = Self::empty(self.ns_id);
         next.mounts
             .try_reserve(self.mounts.len())
             .map_err(|_| FsError::NoMem)?;
@@ -835,10 +920,11 @@ pub(crate) struct NamespaceMountTable {
 
 impl NamespaceMountTable {
     pub fn try_new(
+        ns_id: u64,
         parent: Option<&Self>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
-        let mut view = MountView::empty();
+        let mut view = MountView::empty(ns_id);
         if let Some(parent) = parent {
             let source = parent.view.read();
             view.mounts
@@ -925,11 +1011,18 @@ impl NamespaceMountTable {
                     .map_err(|_| FsError::NoMem)?;
             view.recompute_covered_bloom();
         }
-        Arc::try_new(Self {
+        let table = Arc::try_new(Self {
             view: RwLock::new(view),
             _charge: charge_arc::<Self>()?,
         })
-        .map_err(|_| FsError::NoMem)
+        .map_err(|_| FsError::NoMem)?;
+        {
+            let guard = table.view.read();
+            for mount in guard.mounts.values() {
+                mount.bind_owner_table(ns_id, &table);
+            }
+        }
+        Ok(table)
     }
 
     pub fn root(&self) -> Result<ResolvedPath, FsError> {
@@ -1249,26 +1342,14 @@ fn validate_path(path: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-fn cross_down(
+fn cross_down_in_view(
     mut path: ResolvedPath,
     view: &MountView,
     context: &OperationContext,
     no_xdev: bool,
     clear_expire: bool,
 ) -> Result<ResolvedPath, FsError> {
-    // Mounts can only cover directory inodes (enforced by `insert_mount`).
-    // Regular files / symlinks / sockets and single-mount namespaces can never
-    // trigger a mount crossing.
-    if !path.inode.is_dir() || view.mounts.len() <= 1 {
-        return Ok(path);
-    }
-    // Do not cross into mounts belonging to this namespace when traversing
-    // through a descriptor whose mount originated in another mount namespace.
-    if !view
-        .mounts
-        .get(&path.mount.id)
-        .is_some_and(|m| Arc::ptr_eq(&m.state, &path.mount.state))
-    {
+    if view.mounts.len() <= 1 {
         return Ok(path);
     }
     let bloom_valid = view.covered_bloom_count == view.mounts.len();
@@ -1302,6 +1383,44 @@ fn cross_down(
     Err(FsError::SymlinkLoop)
 }
 
+fn cross_down(
+    path: ResolvedPath,
+    view: &MountView,
+    context: &OperationContext,
+    no_xdev: bool,
+    clear_expire: bool,
+) -> Result<ResolvedPath, FsError> {
+    // Mounts can only cover directory inodes (enforced by `insert_mount`).
+    if !path.inode.is_dir() {
+        return Ok(path);
+    }
+    if view
+        .mounts
+        .get(&path.mount.id)
+        .is_some_and(|m| Arc::ptr_eq(&m.state, &path.mount.state))
+    {
+        return cross_down_in_view(path, view, context, no_xdev, clear_expire);
+    }
+    // Cross-namespace retained directory FD (e.g., opened on `/` before
+    // `unshare(CLONE_NEWNS)`): resolve crossings through the mount tree
+    // associated with the retained descriptor so submounts like `/proc`
+    // remain reachable through that FD even if the child namespace differs.
+    let owner_ns = path.mount.owner_ns_id();
+    if owner_ns != view.ns_id && !path.mount.is_detached() {
+        if let Some(owner_table) = path.mount.owner_table() {
+            let owner_view = owner_table.view.read();
+            if owner_view
+                .mounts
+                .get(&path.mount.id)
+                .is_some_and(|m| Arc::ptr_eq(&m.state, &path.mount.state))
+            {
+                return cross_down_in_view(path, &owner_view, context, no_xdev, clear_expire);
+            }
+        }
+    }
+    Ok(path)
+}
+
 /// Return current parent/name, including the *covered object's current* ancestry
 /// at a mount root. Retained detached parents are usable for `..`, but getcwd
 /// demands every edge be attached and visible in the pinned namespace view.
@@ -1322,6 +1441,11 @@ fn parent(
     for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
         if path.inode.ino() != path.mount.fs.root_inode().ino() {
             break;
+        }
+        // Lazy unmount (`MNT_DETACH`) disconnects the mount's parent edge so
+        // `..` from a retained descriptor stays at the detached mount root.
+        if path.mount.is_detached() {
+            return Ok(None);
         }
         let Some(edge) = path.mount.parent.as_ref() else {
             return Ok(None);
