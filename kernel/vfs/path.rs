@@ -1838,6 +1838,22 @@ pub(crate) fn resolve_parent_abs_root_fast<'a>(
     if !parent.inode.is_dir() {
         return Err(FsError::NotDir);
     }
+    if euid != 0 {
+        let dac = parent.inode.dac_meta()?;
+        if !crate::manager::permission_bits_allow_dac(
+            euid,
+            egid,
+            &[],
+            dac.perm,
+            dac.uid,
+            dac.gid,
+            false,
+            false,
+            true,
+        ) {
+            return Err(FsError::PermDenied);
+        }
+    }
     Ok(Some((parent, leaf, trailing)))
 }
 

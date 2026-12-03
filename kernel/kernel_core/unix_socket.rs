@@ -1348,6 +1348,11 @@ pub fn bind_unix_pathname(
         inner.bound = UnixBoundAddr::Pathname { key, path };
         sock.lsm_local_hash
             .store(inner.bound.lsm_hash(), Ordering::Release);
+        if sock.ty == UnixSockType::Dgram {
+            // Bound datagram endpoints must record their sender address on each
+            // datagram so `recvfrom` sees the bound address instead of `Unbound`.
+            sock.set_fast_bits(FAST_DGRAM_RETARGETED);
+        }
     }
     Ok(())
 }
@@ -1377,6 +1382,11 @@ pub fn bind_unix_abstract(
         inner.bound = UnixBoundAddr::Abstract(name);
         sock.lsm_local_hash
             .store(inner.bound.lsm_hash(), Ordering::Release);
+        if sock.ty == UnixSockType::Dgram {
+            // Bound datagram endpoints must record their sender address on each
+            // datagram so `recvfrom` sees the bound address instead of `Unbound`.
+            sock.set_fast_bits(FAST_DGRAM_RETARGETED);
+        }
     }
     Ok(())
 }
@@ -1442,6 +1452,8 @@ pub fn disconnect_unix_dgram(sock: &Arc<UnixSocketState>) -> Result<(), SyscallE
     inner.peer_closed = false;
     inner.peer_shut_wr = false;
     inner.peer_shut_rd = false;
+    sock.set_fast_bits(FAST_DGRAM_RETARGETED);
+    sock.clear_fast_bits(FAST_CONNECTED);
     Ok(())
 }
 
@@ -2057,6 +2069,18 @@ pub fn send_unix_message(
                             } else if target.flush_stream_ring_locked(&mut t, false).is_err() {
                                 target.sync_slow_flag(&t);
                                 TryPushOutcome::Err(SyscallError::ENOMEM)
+                            } else if {
+                                // Re-check byte and message limits AFTER quiescing and
+                                // flushing the ring so a concurrent fast-path writer
+                                // cannot push us past `UNIX_MAX_QUEUE_MSGS` or `rcvbuf`.
+                                let post_msgs = t.rx_queue.len().saturating_add(t.staged_slots);
+                                let post_bytes = t.queued_bytes;
+                                !(post_msgs < UNIX_MAX_QUEUE_MSGS
+                                    && (post_bytes == 0
+                                        || post_bytes.saturating_add(payload_len) <= rcvbuf))
+                            } {
+                                target.sync_slow_flag(&t);
+                                TryPushOutcome::Err(SyscallError::EAGAIN)
                             } else if t.rx_queue.try_reserve(reserve_need).is_err() {
                                 target.sync_slow_flag(&t);
                                 // Preserve exact rollback/remainder capacity for any
@@ -2662,6 +2686,11 @@ where
     let tx_guard = TxBusyGuard { ring };
 
     // Dekker re-check AFTER publishing `tx_busy = true` (`SeqCst`).
+    let sflags2 = sender.fast_flags.load(Ordering::SeqCst);
+    if (sflags2 & FAST_DGRAM_RETARGETED) != 0 || (sflags2 & FAST_CONNECTED) == 0 {
+        drop(tx_guard);
+        return Ok(None);
+    }
     let tflags2 = target.fast_flags.load(Ordering::SeqCst);
     if (tflags2 & (FAST_CLOSED | FAST_SHUT_RD)) != 0 {
         drop(tx_guard);
@@ -2683,6 +2712,12 @@ where
 
     if avail < rec_len || msg_tail.wrapping_sub(msg_head) >= UNIX_MAX_QUEUE_MSGS {
         drop(tx_guard);
+        // If the ring is empty and only the 4-byte ring header / ring capacity
+        // rejected a payload that the queue path would admit (e.g. `len >= rcvbuf`),
+        // fall back to the queue path instead of returning spurious `EAGAIN`.
+        if used == 0 && avail < rec_len {
+            return Ok(None);
+        }
         if timeout_ns == Some(0) {
             return Err(SyscallError::EAGAIN);
         }
