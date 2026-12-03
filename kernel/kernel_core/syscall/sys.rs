@@ -646,8 +646,61 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
 }
 
 // ============================================================================
-// 系统信息系统调用
+// 系统信息系统调用 (UTS / syslog / reboot)
 // ============================================================================
+
+/// Mutable UTS hostname / NIS domainname storage (fixed-size, zero heap).
+struct UtsStrings {
+    nodename: [u8; 65],
+    domainname: [u8; 65],
+}
+
+impl UtsStrings {
+    const fn default_init() -> Self {
+        let mut nodename = [0u8; 65];
+        let default_host = b"zero-node";
+        let mut i = 0;
+        while i < default_host.len() {
+            nodename[i] = default_host[i];
+            i += 1;
+        }
+        let mut domainname = [0u8; 65];
+        let default_dom = b"(none)";
+        let mut j = 0;
+        while j < default_dom.len() {
+            domainname[j] = default_dom[j];
+            j += 1;
+        }
+        Self {
+            nodename,
+            domainname,
+        }
+    }
+}
+
+static UTS_STRINGS: spin::RwLock<UtsStrings> = spin::RwLock::new(UtsStrings::default_init());
+
+/// Linux `CAP_SYS_ADMIN` / `CAP_SYS_BOOT` / `CAP_SYSLOG` numbers.
+const CAP_SYS_ADMIN_NUM: u32 = 21;
+const CAP_SYS_BOOT_NUM: u32 = 22;
+const CAP_SYSLOG_NUM: u32 = 34;
+
+/// Whether Ctrl-Alt-Del triggers immediate reboot (`LINUX_REBOOT_CMD_CAD_ON/OFF`).
+static REBOOT_CAD_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+#[inline]
+fn caller_has_root_cap_any(caps: &[u32]) -> Result<bool, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = proc_arc.lock();
+    if !proc.user_ns.is_root() {
+        return Ok(false);
+    }
+    let creds_arc = proc.shared_credentials();
+    let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+    Ok(caps.iter().any(|&c| creds.has_cap(c)))
+}
 
 /// sys_uname - 获取系统信息
 pub(super) fn sys_uname(buf: *mut UtsName) -> SyscallResult {
@@ -668,12 +721,14 @@ pub(super) fn sys_uname(buf: *mut UtsName) -> SyscallResult {
 
     let mut uts = UtsName::default();
     fill_field(&mut uts.sysname, "Zero-OS");
-    fill_field(&mut uts.nodename, "zero-node");
     fill_field(&mut uts.release, "0.6.5");
     fill_field(&mut uts.version, "Security Foundation Phase A");
     fill_field(&mut uts.machine, "x86_64");
-    // D2-ABI-STAT-LAYOUT: Linux default for an unset NIS domain name.
-    fill_field(&mut uts.domainname, "(none)");
+    {
+        let strings = UTS_STRINGS.read();
+        uts.nodename = strings.nodename;
+        uts.domainname = strings.domainname;
+    }
 
     // lint-repr-c-copy: allow (no-padding: UtsName {[u8;65]×6} = 390 bytes, alignment=1)
     let uts_bytes = unsafe {
@@ -689,6 +744,207 @@ pub(super) fn sys_uname(buf: *mut UtsName) -> SyscallResult {
     coverage::trace_pc(1302); // complete UTS copyout
 
     Ok(0)
+}
+
+/// Shared implementation for `sethostname(170)` and `setdomainname(171)`.
+fn set_uts_string(name: *const u8, len: usize, set_domain: bool) -> SyscallResult {
+    if !caller_has_root_cap_any(&[CAP_SYS_ADMIN_NUM])? {
+        return Err(SyscallError::EPERM);
+    }
+    // Linux `__NEW_UTS_LEN == 64`; negative `int` lengths wrap to huge `usize > 64`.
+    if len > 64 {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut buf = [0u8; 65];
+    if len > 0 {
+        if name.is_null() {
+            return Err(SyscallError::EFAULT);
+        }
+        crate::usercopy::copy_from_user_safe(&mut buf[..len], name)
+            .map_err(|_| SyscallError::EFAULT)?;
+    }
+    let mut strings = UTS_STRINGS.write();
+    if set_domain {
+        strings.domainname = buf;
+    } else {
+        strings.nodename = buf;
+    }
+    Ok(0)
+}
+
+/// sys_sethostname - set UTS nodename (syscall 170).
+pub(super) fn sys_sethostname(name: *const u8, len: usize) -> SyscallResult {
+    set_uts_string(name, len, false)
+}
+
+/// sys_setdomainname - set UTS NIS domainname (syscall 171).
+pub(super) fn sys_setdomainname(name: *const u8, len: usize) -> SyscallResult {
+    set_uts_string(name, len, true)
+}
+
+/// sys_syslog - read and/or control the kernel log ring buffer (`dmesg`, syscall 103).
+pub(super) fn sys_syslog(action: i32, bufp: *mut u8, len: i32) -> SyscallResult {
+    const SYSLOG_ACTION_CLOSE: i32 = 0;
+    const SYSLOG_ACTION_OPEN: i32 = 1;
+    const SYSLOG_ACTION_READ: i32 = 2;
+    const SYSLOG_ACTION_READ_ALL: i32 = 3;
+    const SYSLOG_ACTION_READ_CLEAR: i32 = 4;
+    const SYSLOG_ACTION_CLEAR: i32 = 5;
+    const SYSLOG_ACTION_CONSOLE_OFF: i32 = 6;
+    const SYSLOG_ACTION_CONSOLE_ON: i32 = 7;
+    const SYSLOG_ACTION_CONSOLE_LEVEL: i32 = 8;
+    const SYSLOG_ACTION_SIZE_UNREAD: i32 = 9;
+    const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
+
+    if !caller_has_root_cap_any(&[CAP_SYSLOG_NUM, CAP_SYS_ADMIN_NUM])? {
+        return Err(SyscallError::EPERM);
+    }
+
+    match action {
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => Ok(0),
+        SYSLOG_ACTION_READ | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {
+            if len < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if len == 0 {
+                return Ok(0);
+            }
+            if bufp.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let cap = (len as usize).min(klog::KLOG_RING_CAP);
+            let mut tmp = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, cap)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let n = match action {
+                SYSLOG_ACTION_READ => klog::syslog_read_unread(tmp.as_mut_slice()),
+                SYSLOG_ACTION_READ_ALL => klog::syslog_read_all(tmp.as_mut_slice(), false),
+                SYSLOG_ACTION_READ_CLEAR => klog::syslog_read_all(tmp.as_mut_slice(), true),
+                _ => unreachable!(),
+            };
+            if n > 0 {
+                crate::usercopy::copy_to_user_safe(bufp, &tmp.as_slice()[..n])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(n)
+        }
+        SYSLOG_ACTION_CLEAR => {
+            klog::syslog_clear();
+            Ok(0)
+        }
+        SYSLOG_ACTION_CONSOLE_OFF => {
+            klog::syslog_console_off();
+            Ok(0)
+        }
+        SYSLOG_ACTION_CONSOLE_ON => {
+            klog::syslog_console_on();
+            Ok(0)
+        }
+        SYSLOG_ACTION_CONSOLE_LEVEL => {
+            if !klog::syslog_set_console_level(len) {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(0)
+        }
+        SYSLOG_ACTION_SIZE_UNREAD => Ok(klog::syslog_size_unread()),
+        SYSLOG_ACTION_SIZE_BUFFER => Ok(klog::KLOG_RING_CAP),
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+/// sys_reboot - reboot, halt, power off, or toggle Ctrl-Alt-Del (syscall 169).
+pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> SyscallResult {
+    const LINUX_REBOOT_MAGIC1: u32 = 0xfee1_dead;
+    const LINUX_REBOOT_MAGIC2: u32 = 0x2812_1969;
+    const LINUX_REBOOT_MAGIC2A: u32 = 0x0512_1996;
+    const LINUX_REBOOT_MAGIC2B: u32 = 0x1604_1998;
+    const LINUX_REBOOT_MAGIC2C: u32 = 0x2011_2000;
+
+    const LINUX_REBOOT_CMD_RESTART: u32 = 0x0123_4567;
+    const LINUX_REBOOT_CMD_HALT: u32 = 0xcdef_0123;
+    const LINUX_REBOOT_CMD_CAD_ON: u32 = 0x89ab_cdef;
+    const LINUX_REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
+    const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
+    const LINUX_REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
+    const LINUX_REBOOT_CMD_SW_SUSPEND: u32 = 0xd000_fce2;
+    const LINUX_REBOOT_CMD_KEXEC: u32 = 0x4558_4543;
+
+    // Linux checks CAP_SYS_BOOT before validating reboot magics.
+    if !caller_has_root_cap_any(&[CAP_SYS_BOOT_NUM])? {
+        return Err(SyscallError::EPERM);
+    }
+    if magic != LINUX_REBOOT_MAGIC1
+        || !matches!(
+            magic2,
+            LINUX_REBOOT_MAGIC2
+                | LINUX_REBOOT_MAGIC2A
+                | LINUX_REBOOT_MAGIC2B
+                | LINUX_REBOOT_MAGIC2C
+        )
+    {
+        return Err(SyscallError::EINVAL);
+    }
+
+    match cmd {
+        LINUX_REBOOT_CMD_CAD_ON => {
+            REBOOT_CAD_ENABLED.store(true, core::sync::atomic::Ordering::Release);
+            Ok(0)
+        }
+        LINUX_REBOOT_CMD_CAD_OFF => {
+            REBOOT_CAD_ENABLED.store(false, core::sync::atomic::Ordering::Release);
+            Ok(0)
+        }
+        LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => {
+            super::invoke_vfs_shutdown_sync();
+            #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+            {
+                drivers::vga_buffer::flush_serial_for_shutdown();
+                unsafe {
+                    core::arch::asm!("mov al, 0xFE", "out 0x64, al", options(nostack, nomem));
+                    core::arch::asm!("cli");
+                    #[repr(C, packed)]
+                    struct IdtPtr {
+                        limit: u16,
+                        base: u64,
+                    }
+                    let invalid_idt = IdtPtr { limit: 0, base: 0 };
+                    core::arch::asm!("lidt [{}]", "int3", in(reg) &invalid_idt, options(nostack));
+                }
+                loop {
+                    unsafe { core::arch::asm!("hlt") }
+                }
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+            Ok(0)
+        }
+        LINUX_REBOOT_CMD_POWER_OFF | LINUX_REBOOT_CMD_HALT => {
+            super::invoke_vfs_shutdown_sync();
+            #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+            {
+                drivers::vga_buffer::flush_serial_for_shutdown();
+                unsafe {
+                    core::arch::asm!(
+                        "mov dx, 0x604",
+                        "mov ax, 0x2000",
+                        "out dx, ax",
+                        options(nostack, nomem)
+                    );
+                    core::arch::asm!(
+                        "mov dx, 0xB004",
+                        "mov ax, 0x3400",
+                        "out dx, ax",
+                        options(nostack, nomem)
+                    );
+                }
+                loop {
+                    unsafe { core::arch::asm!("cli; hlt") }
+                }
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+            Ok(0)
+        }
+        LINUX_REBOOT_CMD_SW_SUSPEND | LINUX_REBOOT_CMD_KEXEC => Err(SyscallError::EOPNOTSUPP),
+        _ => Err(SyscallError::EINVAL),
+    }
 }
 
 // ============================================================================

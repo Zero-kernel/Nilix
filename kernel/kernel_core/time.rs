@@ -437,6 +437,19 @@ pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
     crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
 }
 
+/// Wave 5: Set the `CLOCK_REALTIME` wall-clock time to `target_ns` (nanoseconds
+/// since Unix epoch) and refresh the shared vDSO `vvar` page.
+///
+/// Rejects values strictly below current monotonic uptime (`Err(())`) so the
+/// unsigned `WALL_CLOCK_OFFSET_NS` never saturates to a wrong timestamp.
+pub fn set_wall_clock_ns(target_ns: u64) -> Result<(), ()> {
+    let mono = monotonic_ns();
+    let wall_off = target_ns.checked_sub(mono).ok_or(())?;
+    WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
+    crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
+    Ok(())
+}
+
 /// N2.6b: Current wall-clock offset (`realtime_ns - monotonic_ns`).
 #[inline]
 pub fn wall_clock_offset_ns() -> u64 {

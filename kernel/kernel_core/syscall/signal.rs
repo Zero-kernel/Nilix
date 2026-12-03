@@ -1492,6 +1492,36 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
     Err(SyscallError::EINTR)
 }
 
+/// sys_pause - sleep until a signal is delivered (syscall 34).
+///
+/// Always returns `EINTR` once a deliverable signal or kill arrives (never
+/// restarted by `SA_RESTART`, matching Linux).
+pub(super) fn sys_pause() -> SyscallResult {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    loop {
+        if wait_should_abort(pid) {
+            break;
+        }
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::None => {}
+            super::ptrace::WaitPtraceAction::ContinueWait => continue,
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => break,
+        }
+        if crate::signal::has_deliverable_signal(pid) {
+            break;
+        }
+        crate::reschedule_if_needed();
+        debug_assert!(
+            x86_64::instructions::interrupts::are_enabled(),
+            "sys_pause wait loop must hlt with IRQs enabled"
+        );
+        unsafe {
+            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+    Err(SyscallError::EINTR)
+}
+
 /// sys_rt_sigtimedwait - synchronously wait for and consume a queued signal (128).
 ///
 /// Consumes any pending signal matching `*uthese` (even if blocked), writes its

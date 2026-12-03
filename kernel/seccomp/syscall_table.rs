@@ -278,9 +278,11 @@ define_syscall_table! {
         (24,  SYS_SCHED_YIELD,        SchedYield,        "sched_yield",        strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
         (25,  SYS_MREMAP,             Mremap,            "mremap",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_VM),            reason: ""),
         (26,  SYS_MSYNC,              Msync,             "msync",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (27,  SYS_MINCORE,            Mincore,           "mincore",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (28,  SYS_MADVISE,            Madvise,           "madvise",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_VM),            reason: ""),
         (32,  SYS_DUP,                Dup,               "dup",                strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (33,  SYS_DUP2,               Dup2,              "dup2",               strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (34,  SYS_PAUSE,              Pause,             "pause",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (35,  SYS_NANOSLEEP,          Nanosleep,         "nanosleep",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // Interval timers & alarm (N2.6b)
         (36,  SYS_GETITIMER,          Getitimer,         "getitimer",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -307,6 +309,7 @@ define_syscall_table! {
         // Process lifecycle
         (56,  SYS_CLONE,              Clone,             "clone",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Guarded(P_PROC_OR_THREAD), reason: ""),
         (57,  SYS_FORK,               Fork,              "fork",               strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_PROC),          reason: ""),
+        (58,  SYS_VFORK,              Vfork,             "vfork",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_PROC),          reason: ""),
         (59,  SYS_EXECVE,             Execve,            "execve",             strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Promises(P_EXEC),          reason: ""),
         (60,  SYS_EXIT,               Exit,              "exit",               strict: true,  drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Always,                    reason: ""),
         (61,  SYS_WAIT4,              Wait4,             "wait4",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_PROC),          reason: ""),
@@ -325,6 +328,7 @@ define_syscall_table! {
         (82,  SYS_RENAME,             Rename,            "rename",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_WPATH),         reason: ""),
         (83,  SYS_MKDIR,              Mkdir,             "mkdir",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_CPATH),         reason: ""),
         (84,  SYS_RMDIR,              Rmdir,             "rmdir",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_CPATH),         reason: ""),
+        (85,  SYS_CREAT,              Creat,             "creat",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (86,  SYS_LINK,               Link,              "link",               strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_CPATH),         reason: ""),
         (87,  SYS_UNLINK,             Unlink,            "unlink",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_WPATH),         reason: ""),
         (88,  SYS_SYMLINK,            Symlink,           "symlink",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_WPATH),         reason: ""),
@@ -341,11 +345,12 @@ define_syscall_table! {
         // System info, resource usage & process times (N2.7)
         (98,  SYS_GETRUSAGE,          Getrusage,         "getrusage",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
         (99,  SYS_SYSINFO,            Sysinfo,           "sysinfo",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (100, SYS_TIMES,              Times,             "times",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
         // Wave 4: Process tracing (P0)
         (101, SYS_PTRACE,             Ptrace,            "ptrace",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
-        (100, SYS_TIMES,              Times,             "times",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
         // Credentials & capabilities (N2.4)
         (102, SYS_GETUID,             Getuid,            "getuid",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
+        (103, SYS_SYSLOG,             Syslog,            "syslog",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (104, SYS_GETGID,             Getgid,            "getgid",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
         (105, SYS_SETUID,             Setuid,            "setuid",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (106, SYS_SETGID,             Setgid,            "setgid",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -377,6 +382,7 @@ define_syscall_table! {
         (129, SYS_RT_SIGQUEUEINFO,    RtSigqueueinfo,    "rt_sigqueueinfo",    strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (130, SYS_RT_SIGSUSPEND,      RtSigsuspend,      "rt_sigsuspend",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (131, SYS_SIGALTSTACK,        Sigaltstack,       "sigaltstack",        strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (132, SYS_UTIME,              Utime,             "utime",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // Special files & filesystem stats (N2.3)
         (133, SYS_MKNOD,              Mknod,             "mknod",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (137, SYS_STATFS,             Statfs,            "statfs",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -403,24 +409,32 @@ define_syscall_table! {
         (160, SYS_SETRLIMIT,          Setrlimit,         "setrlimit",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_RLIMIT),        reason: ""),
         (161, SYS_CHROOT,             Chroot,            "chroot",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (162, SYS_SYNC,               Sync,              "sync",               strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
+        (164, SYS_SETTIMEOFDAY,       Settimeofday,      "settimeofday",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // Wave 4: Mount / unmount (P0)
         (165, SYS_MOUNT,              Mount,             "mount",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (166, SYS_UMOUNT2,            Umount2,           "umount2",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (169, SYS_REBOOT,             Reboot,            "reboot",             strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (170, SYS_SETHOSTNAME,        Sethostname,       "sethostname",        strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (171, SYS_SETDOMAINNAME,      Setdomainname,     "setdomainname",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // Threading, scheduling, directories, time
         (186, SYS_GETTID,             Gettid,            "gettid",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (187, SYS_READAHEAD,          Readahead,         "readahead",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (200, SYS_TKILL,              Tkill,             "tkill",              strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (201, SYS_TIME,               Time,              "time",               strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (202, SYS_FUTEX,              Futex,             "futex",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_THREAD),        reason: ""),
         (203, SYS_SCHED_SETAFFINITY,  SchedSetaffinity,  "sched_setaffinity",  strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (204, SYS_SCHED_GETAFFINITY,  SchedGetaffinity,  "sched_getaffinity",  strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (213, SYS_EPOLL_CREATE,       EpollCreate,       "epoll_create",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (217, SYS_GETDENTS64,         Getdents64,        "getdents64",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_RPATH),         reason: ""),
         (218, SYS_SET_TID_ADDRESS,    SetTidAddress,     "set_tid_address",    strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_THREAD),        reason: ""),
+        (221, SYS_FADVISE64,          Fadvise64,         "fadvise64",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // POSIX timers & clocks (N2.6b)
         (222, SYS_TIMER_CREATE,       TimerCreate,       "timer_create",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (223, SYS_TIMER_SETTIME,      TimerSettime,      "timer_settime",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (224, SYS_TIMER_GETTIME,      TimerGettime,      "timer_gettime",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (225, SYS_TIMER_GETOVERRUN,   TimerGetoverrun,   "timer_getoverrun",   strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (226, SYS_TIMER_DELETE,       TimerDelete,       "timer_delete",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (227, SYS_CLOCK_SETTIME,      ClockSettime,      "clock_settime",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (228, SYS_CLOCK_GETTIME,      ClockGettime,      "clock_gettime",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_TIME),          reason: ""),
         (229, SYS_CLOCK_GETRES,       ClockGetres,       "clock_getres",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_TIME),          reason: ""),
         (230, SYS_CLOCK_NANOSLEEP,    ClockNanosleep,    "clock_nanosleep",    strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -428,6 +442,7 @@ define_syscall_table! {
         (232, SYS_EPOLL_WAIT,         EpollWait,         "epoll_wait",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (233, SYS_EPOLL_CTL,          EpollCtl,          "epoll_ctl",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (234, SYS_TGKILL,             Tgkill,            "tgkill",             strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (235, SYS_UTIMES,             Utimes,            "utimes",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (247, SYS_WAITID,             Waitid,            "waitid",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_PROC),          reason: ""),
         // *at(), namespaces, robust list, modern POSIX
         (257, SYS_OPENAT,             Openat,            "openat",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Guarded(P_PATH_ANY),       reason: ""),
@@ -435,6 +450,7 @@ define_syscall_table! {
         (258, SYS_MKDIRAT,            Mkdirat,           "mkdirat",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (259, SYS_MKNODAT,            Mknodat,           "mknodat",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (260, SYS_FCHOWNAT,           Fchownat,          "fchownat",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (261, SYS_FUTIMESAT,          Futimesat,         "futimesat",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (262, SYS_FSTATAT,            Fstatat,           "newfstatat",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::PrivateNeverPledged,       reason: ""),
         (263, SYS_UNLINKAT,           Unlinkat,          "unlinkat",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (264, SYS_RENAMEAT,           Renameat,          "renameat",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::PrivateNeverPledged,       reason: ""),
@@ -472,9 +488,12 @@ define_syscall_table! {
         (297, SYS_RT_TGSIGQUEUEINFO,  RtTgsigqueueinfo,  "rt_tgsigqueueinfo",  strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (299, SYS_RECVMMSG,           Recvmmsg,          "recvmmsg",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (302, SYS_PRLIMIT64,          Prlimit64,         "prlimit64",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_RLIMIT),        reason: ""),
+        (306, SYS_SYNCFS,             Syncfs,            "syncfs",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (307, SYS_SENDMMSG,           Sendmmsg,          "sendmmsg",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (308, SYS_SETNS,              Setns,             "setns",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (309, SYS_GETCPU,             Getcpu,            "getcpu",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_STDIO),         reason: ""),
+        (310, SYS_PROCESS_VM_READV,   ProcessVmReadv,    "process_vm_readv",   strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (311, SYS_PROCESS_VM_WRITEV,  ProcessVmWritev,   "process_vm_writev",  strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (314, SYS_SCHED_SETATTR,      SchedSetattr,      "sched_setattr",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (315, SYS_SCHED_GETATTR,      SchedGetattr,      "sched_getattr",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (316, SYS_RENAMEAT2,          Renameat2,         "renameat2",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::PrivateNeverPledged,       reason: ""),
@@ -484,6 +503,7 @@ define_syscall_table! {
         (319, SYS_MEMFD_CREATE,       MemfdCreate,       "memfd_create",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (322, SYS_EXECVEAT,           Execveat,          "execveat",           strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::PrivateNeverPledged,       reason: ""),
         (324, SYS_MEMBARRIER,         Membarrier,        "membarrier",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (325, SYS_MLOCK2,             Mlock2,            "mlock2",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (326, SYS_COPY_FILE_RANGE,    CopyFileRange,     "copy_file_range",    strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (327, SYS_PREADV2,            Preadv2,           "preadv2",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (328, SYS_PWRITEV2,           Pwritev2,          "pwritev2",           strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -524,9 +544,7 @@ define_syscall_table! {
         (523, SYS_KCOV_DUMP,          KcovDump,          "kcov_dump",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (524, SYS_KCOV_RESET,         KcovReset,         "kcov_reset",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
     ],
-    no_arm: [
-        (58,  SYS_VFORK, "vfork", pledge: PledgePolicy::Promises(P_PROC), reason: "vfork: deliberate ENOSYS-by-invariant (sys_clone documents the fallback)"),
-    ],
+    no_arm: [],
 }
 
 /// Binary-search `SYSCALL_TABLE` by syscall number (`const fn`, allocation-free).
@@ -683,7 +701,7 @@ mod tests {
                 }
             }
         }
-        assert!(DispatchedSyscall::from_nr(SYS_VFORK).is_none());
+        assert!(DispatchedSyscall::from_nr(SYS_VFORK).is_some());
         assert!(DispatchedSyscall::from_nr(9999).is_none());
     }
 
