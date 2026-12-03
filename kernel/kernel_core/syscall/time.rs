@@ -247,6 +247,105 @@ pub(super) fn sys_clock_gettime(clockid: i32, tp: *mut TimeSpec) -> SyscallResul
     Ok(0)
 }
 
+/// Linux `CAP_SYS_TIME` capability number (`include/uapi/linux/capability.h`).
+const CAP_SYS_TIME: u32 = 25;
+
+#[inline]
+fn caller_has_root_cap(cap: u32) -> Result<bool, SyscallError> {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = proc_arc.lock();
+    let creds_arc = proc.shared_credentials();
+    let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+    Ok(proc.user_ns.is_root() && creds.has_cap(cap))
+}
+
+/// sys_time - query current wall-clock time in seconds since Unix epoch (syscall 201).
+pub(super) fn sys_time(tloc: *mut i64) -> SyscallResult {
+    let secs = (crate::time::realtime_ns() / 1_000_000_000) as i64;
+    if !tloc.is_null() {
+        let bytes = secs.to_ne_bytes();
+        crate::usercopy::copy_to_user_safe(tloc as *mut u8, &bytes)
+            .map_err(|_| SyscallError::EFAULT)?;
+    }
+    Ok(secs as usize)
+}
+
+/// sys_clock_settime - set `CLOCK_REALTIME` wall clock (syscall 227).
+pub(super) fn sys_clock_settime(clockid: i32, tp: *const TimeSpec) -> SyscallResult {
+    if clockid != CLOCK_REALTIME {
+        return Err(SyscallError::EINVAL);
+    }
+    if tp.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut ts = TimeSpec::default();
+    // lint-repr-c-copy: allow (no-padding: TimeSpec {i64,i64} = 16 bytes; user→kernel)
+    let ts_bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            &mut ts as *mut TimeSpec as *mut u8,
+            core::mem::size_of::<TimeSpec>(),
+        )
+    };
+    crate::usercopy::copy_from_user_safe(ts_bytes, tp as *const u8)
+        .map_err(|_| SyscallError::EFAULT)?;
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+        return Err(SyscallError::EINVAL);
+    }
+    let target_ns = (ts.tv_sec as u64)
+        .checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(ts.tv_nsec as u64))
+        .ok_or(SyscallError::EINVAL)?;
+    if !caller_has_root_cap(CAP_SYS_TIME)? {
+        return Err(SyscallError::EPERM);
+    }
+    crate::time::set_wall_clock_ns(target_ns);
+    Ok(0)
+}
+
+/// sys_settimeofday - set wall-clock time and/or timezone (syscall 164).
+pub(super) fn sys_settimeofday(tv: *const TimeVal, tz: *const u8) -> SyscallResult {
+    let parsed_tv = if !tv.is_null() {
+        let mut val = TimeVal::default();
+        // lint-repr-c-copy: allow (no-padding: TimeVal {i64,i64} = 16 bytes; user→kernel)
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                &mut val as *mut TimeVal as *mut u8,
+                core::mem::size_of::<TimeVal>(),
+            )
+        };
+        crate::usercopy::copy_from_user_safe(bytes, tv as *const u8)
+            .map_err(|_| SyscallError::EFAULT)?;
+        if val.tv_sec < 0 || val.tv_usec < 0 || val.tv_usec >= 1_000_000 {
+            return Err(SyscallError::EINVAL);
+        }
+        let target_ns = (val.tv_sec as u64)
+            .checked_mul(1_000_000_000)
+            .and_then(|s| s.checked_add((val.tv_usec as u64) * 1_000))
+            .ok_or(SyscallError::EINVAL)?;
+        Some(target_ns)
+    } else {
+        None
+    };
+
+    if !tz.is_null() {
+        let mut raw_tz = [0u8; 8];
+        crate::usercopy::copy_from_user_safe(&mut raw_tz, tz).map_err(|_| SyscallError::EFAULT)?;
+        let minuteswest = i32::from_ne_bytes([raw_tz[0], raw_tz[1], raw_tz[2], raw_tz[3]]);
+        if !(-15 * 60..=15 * 60).contains(&minuteswest) {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+
+    if !caller_has_root_cap(CAP_SYS_TIME)? {
+        return Err(SyscallError::EPERM);
+    }
+    if let Some(target_ns) = parsed_tv {
+        crate::time::set_wall_clock_ns(target_ns);
+    }
+    Ok(0)
+}
+
 /// sys_clock_getres - query clock resolution (syscall 229, N2.6b).
 ///
 /// Linux/POSIX: a NULL `res` pointer is valid and checks `clockid` only.

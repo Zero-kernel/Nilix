@@ -42,6 +42,8 @@
 
 #![no_std]
 
+use core::cell::UnsafeCell;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 // ============================================================================
@@ -146,12 +148,211 @@ pub fn _klog_always_enabled() -> bool {
 }
 
 // ============================================================================
+// Kernel Log Ring Buffer (`syslog(2)` / `dmesg`)
+// ============================================================================
+
+/// Fixed capacity of the in-kernel `dmesg` ring buffer (16 KiB, zero heap).
+pub const KLOG_RING_CAP: usize = 16 * 1024;
+
+struct KlogRingInner {
+    buf: [u8; KLOG_RING_CAP],
+    /// Monotonic total bytes ever written.
+    write_pos: u64,
+    /// Monotonic read cursor for `SYSLOG_ACTION_READ` / `SIZE_UNREAD`.
+    read_pos: u64,
+    /// Saved `LOG_MIN_LEVEL` before `SYSLOG_ACTION_CONSOLE_OFF`.
+    saved_console_level: Option<u8>,
+}
+
+struct KlogRing {
+    lock: AtomicBool,
+    inner: UnsafeCell<KlogRingInner>,
+}
+
+// SAFETY: Access to `inner` is serialized by `lock` (acquire/release spinlock).
+unsafe impl Sync for KlogRing {}
+
+static KLOG_RING: KlogRing = KlogRing {
+    lock: AtomicBool::new(false),
+    inner: UnsafeCell::new(KlogRingInner {
+        buf: [0u8; KLOG_RING_CAP],
+        write_pos: 0,
+        read_pos: 0,
+        saved_console_level: None,
+    }),
+};
+
+impl KlogRing {
+    /// Non-blocking bounded try-lock for `_klog_print` so nested/IRQ/panic
+    /// prints can never deadlock on the ring buffer.
+    #[inline]
+    fn try_with<R>(&self, f: impl FnOnce(&mut KlogRingInner) -> R) -> Option<R> {
+        let mut acquired = false;
+        for _ in 0..64 {
+            if self
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                acquired = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !acquired {
+            return None;
+        }
+        // SAFETY: `self.lock` is held exclusively.
+        let out = f(unsafe { &mut *self.inner.get() });
+        self.lock.store(false, Ordering::Release);
+        Some(out)
+    }
+
+    #[inline]
+    fn with_lock<R>(&self, f: impl FnOnce(&mut KlogRingInner) -> R) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: `self.lock` is held exclusively.
+        let out = f(unsafe { &mut *self.inner.get() });
+        self.lock.store(false, Ordering::Release);
+        out
+    }
+}
+
+impl KlogRingInner {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            let idx = (self.write_pos as usize) & (KLOG_RING_CAP - 1);
+            self.buf[idx] = b;
+            self.write_pos = self.write_pos.wrapping_add(1);
+        }
+        let oldest = self.write_pos.saturating_sub(KLOG_RING_CAP as u64);
+        if self.read_pos < oldest {
+            self.read_pos = oldest;
+        }
+    }
+
+    fn copy_range(&self, start: u64, dst: &mut [u8]) -> usize {
+        let avail = self.write_pos.saturating_sub(start) as usize;
+        let n = avail.min(dst.len()).min(KLOG_RING_CAP);
+        for (i, slot) in dst.iter_mut().take(n).enumerate() {
+            let idx = (start.wrapping_add(i as u64) as usize) & (KLOG_RING_CAP - 1);
+            *slot = self.buf[idx];
+        }
+        n
+    }
+}
+
+/// Append raw bytes directly to the kernel log ring buffer.
+pub fn ring_write_bytes(bytes: &[u8]) {
+    let _ = KLOG_RING.try_with(|inner| inner.push_bytes(bytes));
+}
+
+/// Number of unread bytes currently in the kernel log ring (`SYSLOG_ACTION_SIZE_UNREAD`).
+pub fn syslog_size_unread() -> usize {
+    KLOG_RING.with_lock(|inner| {
+        let oldest = inner.write_pos.saturating_sub(KLOG_RING_CAP as u64);
+        let start = inner.read_pos.max(oldest);
+        inner.write_pos.saturating_sub(start) as usize
+    })
+}
+
+/// Read unread bytes from the ring buffer (`SYSLOG_ACTION_READ`), advancing `read_pos`.
+pub fn syslog_read_unread(dst: &mut [u8]) -> usize {
+    KLOG_RING.with_lock(|inner| {
+        let oldest = inner.write_pos.saturating_sub(KLOG_RING_CAP as u64);
+        let start = inner.read_pos.max(oldest);
+        let n = inner.copy_range(start, dst);
+        inner.read_pos = start.wrapping_add(n as u64);
+        n
+    })
+}
+
+/// Read up to the most recent `dst.len()` bytes from the ring buffer
+/// (`SYSLOG_ACTION_READ_ALL` / `SYSLOG_ACTION_READ_CLEAR`).
+pub fn syslog_read_all(dst: &mut [u8], clear: bool) -> usize {
+    KLOG_RING.with_lock(|inner| {
+        let oldest = inner.write_pos.saturating_sub(KLOG_RING_CAP as u64);
+        let total = inner.write_pos.saturating_sub(oldest) as usize;
+        let take = total.min(dst.len());
+        let start = inner.write_pos.saturating_sub(take as u64);
+        let n = inner.copy_range(start, &mut dst[..take]);
+        if clear {
+            inner.read_pos = inner.write_pos;
+        }
+        n
+    })
+}
+
+/// Clear the unread cursor (`SYSLOG_ACTION_CLEAR`).
+pub fn syslog_clear() {
+    KLOG_RING.with_lock(|inner| {
+        inner.read_pos = inner.write_pos;
+    });
+}
+
+/// Suppress console klog output (`SYSLOG_ACTION_CONSOLE_OFF`).
+pub fn syslog_console_off() {
+    KLOG_RING.with_lock(|inner| {
+        let cur = LOG_MIN_LEVEL.load(Ordering::Acquire);
+        if inner.saved_console_level.is_none() {
+            inner.saved_console_level = Some(cur);
+        }
+        LOG_MIN_LEVEL.store(LEVEL_DISABLED, Ordering::Release);
+    });
+}
+
+/// Restore console klog output (`SYSLOG_ACTION_CONSOLE_ON`).
+pub fn syslog_console_on() {
+    KLOG_RING.with_lock(|inner| {
+        if let Some(prev) = inner.saved_console_level.take() {
+            LOG_MIN_LEVEL.store(prev, Ordering::Release);
+        }
+    });
+}
+
+/// Map Linux console loglevel (`1..=8`) to Nilix `Level` (`SYSLOG_ACTION_CONSOLE_LEVEL`).
+pub fn syslog_set_console_level(linux_level: i32) -> bool {
+    if !(1..=8).contains(&linux_level) {
+        return false;
+    }
+    let min = match linux_level {
+        1..=4 => Level::Error as u8,
+        5 => Level::Warn as u8,
+        6 => Level::Info as u8,
+        7 => Level::Debug as u8,
+        _ => Level::Trace as u8,
+    };
+    KLOG_RING.with_lock(|inner| {
+        inner.saved_console_level = None;
+        LOG_MIN_LEVEL.store(min, Ordering::Release);
+    });
+    true
+}
+
+struct RingTeeWriter;
+
+impl core::fmt::Write for RingTeeWriter {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        ring_write_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
+// ============================================================================
 // Output Helpers (not public API — used by macros)
 // ============================================================================
 
 #[doc(hidden)]
 #[inline(always)]
 pub fn _klog_print(args: core::fmt::Arguments) {
+    let _ = RingTeeWriter.write_fmt(args);
     drivers::vga_buffer::_print(args);
 }
 

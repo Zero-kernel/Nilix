@@ -2176,6 +2176,23 @@ pub(super) fn sys_open(
     sys_open_internal(path_str, flags, mode, entry_proc)
 }
 
+/// creat(85) - equivalent to `open(pathname, O_CREAT | O_WRONLY | O_TRUNC, mode)`.
+pub(super) fn sys_creat(
+    path: *const u8,
+    mode: u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    const O_WRONLY_I32: i32 = 0o1;
+    const O_CREAT_I32: i32 = 0o100;
+    const O_TRUNC_I32: i32 = 0o1000;
+    sys_open(
+        path,
+        O_CREAT_I32 | O_WRONLY_I32 | O_TRUNC_I32,
+        mode,
+        entry_proc,
+    )
+}
+
 /// R180-23/RF180-37: RAII ownership of one FD number plus its hierarchical
 /// files.max charge while open/socket/accept performs work before publication.
 /// Every failed preflight or side effect pays the reservation back exactly.
@@ -5266,6 +5283,102 @@ pub(super) fn sys_sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32)
     Ok(0)
 }
 
+/// syncfs(306) - sync the filesystem containing the open file descriptor `fd`.
+pub(super) fn sys_syncfs(fd: i32) -> SyscallResult {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let valid = crate::process::with_process_ref(pid, |process| {
+        let proc = process.lock();
+        let has_fd = proc.get_fd(fd).is_some();
+        has_fd
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    if !valid {
+        return Err(SyscallError::EBADF);
+    }
+    (durability_callbacks()?.sync)()?;
+    Ok(0)
+}
+
+/// fadvise64(221) - predeclare an access pattern for file data.
+pub(super) fn sys_fadvise64(fd: i32, _offset: i64, len: i64, advice: i32) -> SyscallResult {
+    const POSIX_FADV_NOREUSE: i32 = 5;
+    const S_IFMT: u32 = 0o170000;
+    const S_IFIFO: u32 = 0o010000;
+    const S_IFSOCK: u32 = 0o140000;
+
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    if len < 0 || !(0..=POSIX_FADV_NOREUSE).contains(&advice) {
+        return Err(SyscallError::EINVAL);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let check = crate::process::with_process_ref(pid, |process| -> Result<(), SyscallError> {
+        let proc = process.lock();
+        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        if fd_obj.as_any().is::<SocketFile>()
+            || fd_obj.as_any().is::<UnixSocketFile>()
+            || fd_obj.direct_rw_arm().is_some()
+        {
+            return Err(SyscallError::ESPIPE);
+        }
+        if let Some(Ok(st)) = fd_obj.try_stat_fast() {
+            let ftype = st.mode & S_IFMT;
+            if ftype == S_IFIFO || ftype == S_IFSOCK {
+                return Err(SyscallError::ESPIPE);
+            }
+        }
+        Ok(())
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    check?;
+    Ok(0)
+}
+
+/// readahead(187) - initiate file readahead into page cache.
+pub(super) fn sys_readahead(fd: i32, offset: i64, _count: usize) -> SyscallResult {
+    const O_ACCMODE: u32 = 0o3;
+    const O_WRONLY_U32: u32 = 0o1;
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    if offset < 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let check = crate::process::with_process_ref(pid, |process| -> Result<(), SyscallError> {
+        let proc = process.lock();
+        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        if let Ok(flags) = fd_obj.status_flags() {
+            if (flags & O_ACCMODE) == O_WRONLY_U32 {
+                return Err(SyscallError::EBADF);
+            }
+        }
+        if fd_obj.as_any().is::<SocketFile>()
+            || fd_obj.as_any().is::<UnixSocketFile>()
+            || fd_obj.as_any().is::<crate::process::ConsoleFile>()
+            || fd_obj.direct_rw_arm().is_some()
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        match fd_obj.try_stat_fast() {
+            Some(Ok(st)) if (st.mode & S_IFMT) == S_IFREG => Ok(()),
+            Some(Ok(_)) => Err(SyscallError::EINVAL),
+            Some(Err(e)) => Err(e),
+            None => Err(SyscallError::EINVAL),
+        }
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    check?;
+    Ok(0)
+}
+
 /// sys_chmod - 修改文件权限
 ///
 /// 当前VFS不支持chmod操作。
@@ -5795,6 +5908,81 @@ pub(super) fn sys_utimensat(
                 mtime,
                 flags & AT_SYMLINK_NOFOLLOW != 0,
             )?;
+            Ok(0)
+        })
+    }
+}
+
+/// utime(132) - change file last access and modification times (second precision).
+pub(super) fn sys_utime(filename: *const u8, times: *const u8) -> SyscallResult {
+    if filename.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let (atime, mtime) = if times.is_null() {
+        (VfsUtimeSpec::Now, VfsUtimeSpec::Now)
+    } else {
+        let mut raw = [0u8; 16];
+        crate::usercopy::copy_from_user_safe(&mut raw, times).map_err(|_| SyscallError::EFAULT)?;
+        let actime = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let modtime = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+        (
+            VfsUtimeSpec::Set {
+                sec: actime,
+                nsec: 0,
+            },
+            VfsUtimeSpec::Set {
+                sec: modtime,
+                nsec: 0,
+            },
+        )
+    };
+    let ext = get_vfs_extended_callbacks()?;
+    with_user_path_str(filename, |path_str| {
+        (ext.utimens_at)(AT_FDCWD, Some(path_str), atime, mtime, false)?;
+        Ok(0)
+    })
+}
+
+/// utimes(235) - change file last access and modification times (microsecond precision).
+pub(super) fn sys_utimes(filename: *const u8, times: *const u8) -> SyscallResult {
+    if filename.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    sys_futimesat(AT_FDCWD, filename, times)
+}
+
+/// futimesat(261) - change timestamps of a file relative to a directory FD (microsecond precision).
+pub(super) fn sys_futimesat(dirfd: i32, pathname: *const u8, times: *const u8) -> SyscallResult {
+    let (atime, mtime) = if times.is_null() {
+        (VfsUtimeSpec::Now, VfsUtimeSpec::Now)
+    } else {
+        let mut raw = [0u8; 32];
+        crate::usercopy::copy_from_user_safe(&mut raw, times).map_err(|_| SyscallError::EFAULT)?;
+        let a_sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let a_usec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let m_sec = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let m_usec = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+        if !(0..1_000_000).contains(&a_usec) || !(0..1_000_000).contains(&m_usec) {
+            return Err(SyscallError::EINVAL);
+        }
+        (
+            VfsUtimeSpec::Set {
+                sec: a_sec,
+                nsec: a_usec * 1_000,
+            },
+            VfsUtimeSpec::Set {
+                sec: m_sec,
+                nsec: m_usec * 1_000,
+            },
+        )
+    };
+    let ext = get_vfs_extended_callbacks()?;
+    if pathname.is_null() {
+        (ext.utimens_at)(dirfd, None, atime, mtime, false)?;
+        Ok(0)
+    } else {
+        with_user_path_str(pathname, |path_str| {
+            (ext.utimens_at)(dirfd, Some(path_str), atime, mtime, false)?;
             Ok(0)
         })
     }

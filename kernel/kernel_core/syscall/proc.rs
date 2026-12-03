@@ -574,6 +574,19 @@ pub(super) fn sys_clone3(uargs: *const u8, size: usize) -> SyscallResult {
 ///
 /// * 父进程：返回子进程/线程的 TID
 /// * 子进程/线程：返回 0（通过设置 context.rax = 0）
+pub(super) fn sys_vfork() -> SyscallResult {
+    // M2-1 invariant (b): route through `sys_clone(CLONE_VFORK | CLONE_VM | SIGCHLD)`
+    // so the child borrows the parent's `MmState` without double-charging cgroup memory
+    // and suspends the parent until `execve` or `_exit`.
+    sys_clone(
+        CLONE_VFORK | CLONE_VM | CLONE_EXIT_SIGCHLD,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        0,
+    )
+}
+
 pub(super) fn sys_clone(
     flags: u64,
     stack: *mut u8,

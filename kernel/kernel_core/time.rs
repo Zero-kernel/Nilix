@@ -430,9 +430,14 @@ pub fn register_monotonic_ns_provider(provider: MonotonicNsProvider, resolution_
 /// N2.6b: Seed the wall-clock offset for `CLOCK_REALTIME` / `gettimeofday`
 /// from the boot-time CMOS RTC reading (UTC Unix epoch seconds).
 pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
-    let epoch_ns = unix_secs.saturating_mul(1_000_000_000);
+    set_wall_clock_ns(unix_secs.saturating_mul(1_000_000_000));
+}
+
+/// Wave 5: Set the `CLOCK_REALTIME` wall-clock time to `target_ns` (nanoseconds
+/// since Unix epoch) and refresh the shared vDSO `vvar` page.
+pub fn set_wall_clock_ns(target_ns: u64) {
     let mono = monotonic_ns();
-    let wall_off = epoch_ns.saturating_sub(mono);
+    let wall_off = target_ns.saturating_sub(mono);
     WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
     crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
 }

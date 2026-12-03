@@ -9440,6 +9440,19 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
 
 /// N3.2a: `mlock(2)` - lock pages in memory.
 pub(super) fn sys_mlock(addr: usize, len: usize) -> SyscallResult {
+    sys_mlock_inner(addr, len, false)
+}
+
+/// Wave 5: `mlock2(325)` - lock pages in memory with optional `MLOCK_ONFAULT`.
+pub(super) fn sys_mlock2(addr: usize, len: usize, flags: i32) -> SyscallResult {
+    const MLOCK_ONFAULT: i32 = 0x01;
+    if (flags & !MLOCK_ONFAULT) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    sys_mlock_inner(addr, len, (flags & MLOCK_ONFAULT) != 0)
+}
+
+fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
     if len == 0 {
         return Ok(0);
     }
@@ -9490,12 +9503,14 @@ pub(super) fn sys_mlock(addr: usize, len: usize) -> SyscallResult {
         check_mlock_limit(&proc, &mm, delta_bytes)?;
 
         let mut lazy_targets: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
-        for (&rb, &re) in mm.mmap_regions.range(start..end) {
-            if re.is_lazy_anon() && !re.is_shared() {
-                lazy_targets
-                    .try_reserve(1)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                lazy_targets.push((rb, mmap_region_len(re), re.flags()));
+        if !onfault {
+            for (&rb, &re) in mm.mmap_regions.range(start..end) {
+                if re.is_lazy_anon() && !re.is_shared() {
+                    lazy_targets
+                        .try_reserve(1)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    lazy_targets.push((rb, mmap_region_len(re), re.flags()));
+                }
             }
         }
 
@@ -9578,6 +9593,87 @@ pub(super) fn sys_mlock(addr: usize, len: usize) -> SyscallResult {
         }
     }
     mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
+    Ok(0)
+}
+
+/// Wave 5: `mincore(27)` - determine whether pages in `[addr, addr + length)`
+/// are resident in physical memory.
+///
+/// Writes one byte per 4 KiB page to `vec` (`1` if present PTE, `0` otherwise).
+/// Returns `EINVAL` if `addr` is not page-aligned, `ENOMEM` if any part of the
+/// range is unmapped, and `EFAULT` if `vec` is not writable.
+pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallResult {
+    if (addr & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if length == 0 {
+        return Ok(0);
+    }
+    if vec.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let pages = length.checked_add(0xfff).ok_or(SyscallError::ENOMEM)? >> 12;
+    let byte_len = pages.checked_mul(0x1000).ok_or(SyscallError::ENOMEM)?;
+    let end = addr.checked_add(byte_len).ok_or(SyscallError::ENOMEM)?;
+    if end > USER_SPACE_TOP {
+        return Err(SyscallError::ENOMEM);
+    }
+    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+    if addr < win_end && end > win_start {
+        return Err(SyscallError::ENOMEM);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    let mut page_idx = 0usize;
+    let mut chunk_buf = [0u8; 256];
+    while page_idx < pages {
+        let chunk = (pages - page_idx).min(chunk_buf.len());
+        {
+            let proc = process.lock();
+            let root_phys = proc.memory_space as u64;
+            if root_phys == 0 {
+                return Err(SyscallError::ENOMEM);
+            }
+            let mm = proc.mm.lock();
+            if page_idx == 0 {
+                verify_vma_coverage(&mm, addr, end)?;
+            }
+            // SAFETY: `proc` and `mm` locks pin `root_phys` alive; read-only walk.
+            let walked = unsafe {
+                mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                    for (i, slot) in chunk_buf.iter_mut().take(chunk).enumerate() {
+                        let va = addr + ((page_idx + i) << 12);
+                        let page = x86_64::structures::paging::Page::containing_address(
+                            x86_64::VirtAddr::new(va as u64),
+                        );
+                        *slot = match mgr.lookup_present_leaf_mut(page) {
+                            Ok(leaf)
+                                if leaf.flags().contains(
+                                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+                                ) =>
+                            {
+                                1
+                            }
+                            _ => 0,
+                        };
+                    }
+                })
+            };
+            if walked.is_none() {
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+        // Copy out strictly outside `Process` / `MmState` / `AS_PT_LOCKS`.
+        let dst = (vec as usize)
+            .checked_add(page_idx)
+            .ok_or(SyscallError::EFAULT)? as *mut u8;
+        crate::usercopy::copy_to_user_safe(dst, &chunk_buf[..chunk])
+            .map_err(|_| SyscallError::EFAULT)?;
+        page_idx += chunk;
+    }
+
     Ok(0)
 }
 

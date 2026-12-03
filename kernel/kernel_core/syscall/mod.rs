@@ -2555,30 +2555,9 @@ fn syscall_dispatcher_full(
             ),
             Sc::Exit => sys_exit(arg0 as i32),
             Sc::ExitGroup => sys_exit_group(arg0 as i32),
-            // M2-1 SLICE-2 INVARIANT (vfork / syscall 58 scope boundary):
-            // There is intentionally NO `58 =>` arm here. vfork is in the default
-            // seccomp allowlist (`pledge_syscall_list` / `promise_allows_syscall`
-            // under PledgePromises::PROC) but has no dispatch, so syscall 58 falls
-            // through to the `_ => Err(ENOSYS)` default arm below. It is listed as
-            // `UndispatchedKind::NoArm` in INTENTIONAL_UNDISPATCHED, and the hosted
-            // R190-11 parity test fails if an arm appears. vfork is therefore ENOSYS and
-            // CHARGE-NEUTRAL today: it creates no process and no address space, so
-            // it can never pin/charge cgroup memory and cannot strand a mem_pinned
-            // residual (no path exists). If a FUTURE slice wires vfork to real Linux
-            // semantics (child borrows the parent's MmState until exec/exit), the
-            // handler MUST route memory accounting through exactly ONE of:
-            //   (a) fork_inner / sys_fork  -> independent MmState, so the aggregated
-            //       fork charge at fork.rs:240 (try_charge_memory(parent_cgroup_id,
-            //       fork_charge_bytes)) applies and telescopes via the child's exit
-            //       uncharge; OR
-            //   (b) the CLONE_VM shared-MmState path (see line ~3151:
-            //       `if flags & CLONE_VM != 0 { (parent_space, true) }`) which shares
-            //       the parent AS and performs NO independent fork charge.
-            // A vfork handler MUST NOT introduce a THIRD, uncharged AS-creating path:
-            // a shared-MmState process that independently fork-charges would double
-            // the charge (the FA-09 over-count / permanent-undeletability direction),
-            // and an independent-MmState process that skips the fork charge would
-            // strand the child's exit uncharge into a saturating under-count.
+            // Wave 5: vfork(58) routed through sys_clone(CLONE_VFORK | CLONE_VM | SIGCHLD)
+            // satisfying M2-1 invariant (b) (shared MmState, zero independent fork charge).
+            Sc::Vfork => sys_vfork(),
             Sc::Fork => sys_fork(entry_proc.as_ref()),
             // M0-4: execve is now REAL path-based exec(pathname, argv, envp).
             // arg0 is a pathname pointer (NOT a raw ELF image) — the confused-deputy
@@ -2687,6 +2666,7 @@ fn syscall_dispatcher_full(
             ),
             Sc::RtSigqueueinfo => sys_rt_sigqueueinfo(arg0 as i32, arg1 as i32, arg2 as *const u8),
             Sc::RtSigsuspend => sys_rt_sigsuspend(arg0 as *const u8, arg1 as usize),
+            Sc::Pause => sys_pause(),
             Sc::Sigaltstack => sys_sigaltstack(
                 arg0 as *const u8,
                 arg1 as *mut u8,
@@ -2710,6 +2690,22 @@ fn syscall_dispatcher_full(
             ),
             Sc::Umount2 => sys_umount2(arg0 as *const u8, arg1 as u32),
             Sc::Ptrace => sys_ptrace(arg0 as i64, arg1 as i32, arg2, arg3),
+            Sc::ProcessVmReadv => sys_process_vm_readv(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as usize,
+                arg3 as *const u8,
+                arg4 as usize,
+                arg5 as usize,
+            ),
+            Sc::ProcessVmWritev => sys_process_vm_writev(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as usize,
+                arg3 as *const u8,
+                arg4 as usize,
+                arg5 as usize,
+            ),
 
             // 文件I/O
             Sc::Read => sys_read(
@@ -2824,9 +2820,13 @@ fn syscall_dispatcher_full(
             Sc::Fsync => sys_fsync(arg0 as i32, entry_proc.as_ref()),
             Sc::Fdatasync => sys_fdatasync(arg0 as i32, entry_proc.as_ref()),
             Sc::Sync => sys_sync(),
+            Sc::Syncfs => sys_syncfs(arg0 as i32),
             Sc::SyncFileRange => {
                 sys_sync_file_range(arg0 as i32, arg1 as i64, arg2 as i64, arg3 as u32)
             }
+            Sc::Creat => sys_creat(arg0 as *const u8, arg1 as u32, entry_proc.as_ref()),
+            Sc::Fadvise64 => sys_fadvise64(arg0 as i32, arg1 as i64, arg2 as i64, arg3 as i32),
+            Sc::Readahead => sys_readahead(arg0 as i32, arg1 as i64, arg2 as usize),
             Sc::Getdents64 => sys_getdents64(
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -2905,6 +2905,9 @@ fn syscall_dispatcher_full(
                 arg2 as *const u8,
                 arg3 as i32,
             ),
+            Sc::Utime => sys_utime(arg0 as *const u8, arg1 as *const u8),
+            Sc::Utimes => sys_utimes(arg0 as *const u8, arg1 as *const u8),
+            Sc::Futimesat => sys_futimesat(arg0 as i32, arg1 as *const u8, arg2 as *const u8),
             Sc::PivotRoot => sys_pivot_root(arg0 as *const u8, arg1 as *const u8),
             Sc::Chroot => sys_chroot(arg0 as *const u8),
 
@@ -2981,6 +2984,9 @@ fn syscall_dispatcher_full(
             Sc::TimerGetoverrun => sys_timer_getoverrun(arg0 as i32),
             Sc::TimerDelete => sys_timer_delete(arg0 as i32),
             Sc::ClockGettime => sys_clock_gettime(arg0 as i32, arg1 as *mut TimeSpec),
+            Sc::ClockSettime => sys_clock_settime(arg0 as i32, arg1 as *const TimeSpec),
+            Sc::Time => sys_time(arg0 as *mut i64),
+            Sc::Settimeofday => sys_settimeofday(arg0 as *const TimeVal, arg1 as *const u8),
             Sc::ClockGetres => sys_clock_getres(arg0 as i32, arg1 as *mut TimeSpec),
             Sc::ClockNanosleep => sys_clock_nanosleep(
                 arg0 as i32,
@@ -2991,6 +2997,10 @@ fn syscall_dispatcher_full(
 
             // 系统信息 & N2.7 资源使用/优先级/CPU
             Sc::Uname => sys_uname(arg0 as *mut UtsName),
+            Sc::Sethostname => sys_sethostname(arg0 as *const u8, arg1 as usize),
+            Sc::Setdomainname => sys_setdomainname(arg0 as *const u8, arg1 as usize),
+            Sc::Syslog => sys_syslog(arg0 as i32, arg1 as *mut u8, arg2 as i32),
+            Sc::Reboot => sys_reboot(arg0 as u32, arg1 as u32, arg2 as u32, arg3 as usize),
             Sc::Getrusage => sys_getrusage(arg0 as i32, arg1 as *mut u8, entry_proc.as_ref()),
             Sc::Sysinfo => sys_sysinfo(arg0 as *mut u8, fast_cache.as_ref()),
             Sc::Times => sys_times(arg0 as *mut u8),
@@ -3263,6 +3273,8 @@ fn syscall_dispatcher_full(
             Sc::Madvise => sys_madvise(arg0 as usize, arg1 as usize, arg2 as i32),
             Sc::Msync => sys_msync(arg0 as usize, arg1 as usize, arg2 as i32),
             Sc::Mlock => sys_mlock(arg0 as usize, arg1 as usize),
+            Sc::Mlock2 => sys_mlock2(arg0 as usize, arg1 as usize, arg2 as i32),
+            Sc::Mincore => sys_mincore(arg0 as usize, arg1 as usize, arg2 as *mut u8),
             Sc::Munlock => sys_munlock(arg0 as usize, arg1 as usize),
             Sc::Mlockall => sys_mlockall(arg0 as i32),
             Sc::Munlockall => sys_munlockall(),
@@ -3587,8 +3599,8 @@ fn finish_syscall_tail_raw(
 
 /// Upper bound on intentionally undispatched pledge-promised syscalls.
 /// Every future slice wiring an exemption MUST lower this ceiling.
-const MAX_EXEMPT: usize = 1;
-const _: () = assert!(seccomp::syscall_table::PLEDGE_EXEMPTION_COUNT <= MAX_EXEMPT);
+const MAX_EXEMPT: usize = 0;
+const _: () = assert!(seccomp::syscall_table::PLEDGE_EXEMPTION_COUNT == MAX_EXEMPT);
 
 /// M0-6 / N2.0b: the divergence-prevention parity self-test. Asserts the single
 /// syscall table's pledge allowlist is partitioned into dispatched XOR
@@ -3602,7 +3614,7 @@ pub fn run_pledge_dispatch_parity_self_test() {
         .filter(|spec| spec.is_pledge_exemption())
         .count();
     assert!(
-        exemption_count <= MAX_EXEMPT,
+        exemption_count == MAX_EXEMPT,
         "M0-6: exemption set exceeded MAX_EXEMPT (a slice must LOWER it)"
     );
 
@@ -3951,7 +3963,7 @@ mod r190_11_dispatch_parity_tests {
         // fails here instead of silently lifting its fence (the census pins the
         // same family from the source text).
         let pinned: &[(&str, &[u64], &[u64])] =
-            &[("hook_ptrace", &[101, 274, 438], &[310, 311, 312])];
+            &[("hook_ptrace", &[101, 274, 310, 311, 438], &[312])];
         assert_eq!(
             lsm::PARTIALLY_WIRED_HOOKS.len(),
             pinned.len(),
@@ -4104,5 +4116,120 @@ impl SyscallStats {
         klog!(Info, "Read calls:   {}", self.read_calls);
         klog!(Info, "Write calls:  {}", self.write_calls);
         klog!(Info, "Failed calls: {}", self.failed_calls);
+    }
+}
+
+#[cfg(test)]
+mod wave5_syscall_tests {
+    use super::*;
+
+    #[test]
+    fn wave5_all_20_syscalls_dispatched_and_zero_pledge_exemptions() {
+        use seccomp::syscall_table::{
+            lookup, DispatchStatus, DispatchedSyscall, PLEDGE_EXEMPTION_COUNT,
+        };
+        assert_eq!(PLEDGE_EXEMPTION_COUNT, 0);
+        let expected: &[(u64, &str)] = &[
+            (27, "mincore"),
+            (34, "pause"),
+            (58, "vfork"),
+            (85, "creat"),
+            (103, "syslog"),
+            (132, "utime"),
+            (164, "settimeofday"),
+            (169, "reboot"),
+            (170, "sethostname"),
+            (171, "setdomainname"),
+            (187, "readahead"),
+            (201, "time"),
+            (221, "fadvise64"),
+            (227, "clock_settime"),
+            (235, "utimes"),
+            (261, "futimesat"),
+            (306, "syncfs"),
+            (310, "process_vm_readv"),
+            (311, "process_vm_writev"),
+            (325, "mlock2"),
+        ];
+        for &(nr, name) in expected {
+            let spec = lookup(nr).unwrap_or_else(|| panic!("missing syscall {nr} ({name})"));
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.dispatch, DispatchStatus::Dispatched);
+            assert!(
+                DispatchedSyscall::from_nr(nr).is_some(),
+                "DispatchedSyscall missing {nr} ({name})"
+            );
+        }
+    }
+
+    #[test]
+    fn wave5_klog_ring_read_clear_and_wraparound() {
+        klog::syslog_clear();
+        assert_eq!(klog::syslog_size_unread(), 0);
+        klog::ring_write_bytes(b"wave5-hello");
+        assert!(klog::syslog_size_unread() >= b"wave5-hello".len());
+        let mut buf = [0u8; 64];
+        let n = klog::syslog_read_unread(&mut buf);
+        assert!(n >= b"wave5-hello".len());
+        assert!(buf[..n].ends_with(b"wave5-hello"));
+        assert_eq!(klog::syslog_size_unread(), 0);
+
+        // Verify wraparound preserves the newest KLOG_RING_CAP bytes.
+        let chunk = [b'X'; 512];
+        for _ in 0..((klog::KLOG_RING_CAP / 512) + 4) {
+            klog::ring_write_bytes(&chunk);
+        }
+        klog::ring_write_bytes(b"TAIL");
+        assert_eq!(klog::syslog_size_unread(), klog::KLOG_RING_CAP);
+        let mut tail = [0u8; 4];
+        assert_eq!(klog::syslog_read_all(&mut tail, true), 4);
+        assert_eq!(&tail, b"TAIL");
+        assert_eq!(klog::syslog_size_unread(), 0);
+        assert!(!klog::syslog_set_console_level(0));
+        assert!(!klog::syslog_set_console_level(9));
+    }
+
+    #[test]
+    fn wave5_process_vm_span_validation() {
+        assert!(ptrace::validate_remote_user_span(0x1000, 4096).is_ok());
+        assert!(ptrace::validate_remote_user_span(0x1000, 0).is_ok());
+        assert_eq!(
+            ptrace::validate_remote_user_span(usize::MAX - 8, 16),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(
+            ptrace::validate_remote_user_span(USER_SPACE_TOP, 4096),
+            Err(SyscallError::EFAULT)
+        );
+    }
+
+    #[test]
+    fn wave5_time_helpers_validate_bounds() {
+        assert_eq!(
+            time::timespec_to_ns(&TimeSpec {
+                tv_sec: 10,
+                tv_nsec: 500
+            }),
+            Ok(10_000_000_500)
+        );
+        assert_eq!(
+            time::timespec_to_ns(&TimeSpec {
+                tv_sec: -1,
+                tv_nsec: 0
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            time::timespec_to_ns(&TimeSpec {
+                tv_sec: 0,
+                tv_nsec: 1_000_000_000
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(time::timeval_pair_to_ns(2, 500_000), Ok(2_500_000_000));
+        assert_eq!(
+            time::timeval_pair_to_ns(0, 1_000_000),
+            Err(SyscallError::EINVAL)
+        );
     }
 }
