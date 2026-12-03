@@ -415,6 +415,40 @@ fn validate_tracee_word_addr(addr: u64) -> Result<u64, SyscallError> {
     Ok(addr)
 }
 
+/// Copy `len` bytes between direct-mapped physical page addresses and a kernel
+/// buffer using an opaque x86-64 `rep movsb` instruction over raw pointers,
+/// without constructing `&[u8]` or `&mut [u8]` references over pages that a
+/// running `CLONE_VM` sibling or another process with a `MAP_SHARED` mapping
+/// may concurrently read or write.
+///
+/// # Safety
+///
+/// Both `[src, src + len)` and `[dst, dst + len)` must be valid, non-overlapping
+/// kernel-accessible virtual addresses pinned for the duration of the copy.
+#[inline]
+unsafe fn copy_tracee_direct_map_bytes(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        core::arch::asm!(
+            "rep movsb",
+            inout("rdi") dst => _,
+            inout("rsi") src => _,
+            inout("rcx") len => _,
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for i in 0..len {
+            let b = core::ptr::read_volatile(src.add(i));
+            core::ptr::write_volatile(dst.add(i), b);
+        }
+    }
+}
+
 /// Read an 8-byte word from a stopped tracee's address space.
 /// Follows canonical `Process -> MmState -> (SharedAnonRegion | AS_PT_LOCKS)` lock ordering.
 fn peek_tracee_word(
@@ -470,10 +504,13 @@ fn peek_tracee_word(
                             let direct = mm::try_phys_to_virt(phys, chunk as u64)
                                 .ok_or(SyscallError::EIO)?;
                             // SAFETY: `direct` is bounds-checked within the direct map of a present
-                            // 4 KiB user frame pinned under `MmState` + `AS_PT_LOCK`.
-                            // lint-repr-c-copy: allow (raw byte slice over direct-mapped user page)
-                            let src = core::slice::from_raw_parts(direct.as_ptr::<u8>(), chunk);
-                            out[copied..copied + chunk].copy_from_slice(src);
+                            // 4 KiB user frame pinned under `MmState` + `AS_PT_LOCK`; copy via raw
+                            // addresses without constructing `&[u8]` over concurrently writable memory.
+                            copy_tracee_direct_map_bytes(
+                                out.as_mut_ptr().add(copied),
+                                direct.as_ptr::<u8>(),
+                                chunk,
+                            );
                             Ok(true)
                         }
                         Err(_) => Ok(false),
@@ -510,12 +547,15 @@ fn peek_tracee_word(
                             let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
                             let direct = mm::try_phys_to_virt(phys, chunk as u64)
                                 .ok_or(SyscallError::EIO)?;
-                            // SAFETY: `region.pages` lock + `mm_guard` pin `shared.phys_addr` alive.
-                            // lint-repr-c-copy: allow (raw byte slice over direct-mapped shared page)
-                            let src = unsafe {
-                                core::slice::from_raw_parts(direct.as_ptr::<u8>(), chunk)
-                            };
-                            out[copied..copied + chunk].copy_from_slice(src);
+                            // SAFETY: `region.pages` lock + `mm_guard` pin `shared.phys_addr` alive;
+                            // copy via raw addresses without constructing `&[u8]` over shared memory.
+                            unsafe {
+                                copy_tracee_direct_map_bytes(
+                                    out.as_mut_ptr().add(copied),
+                                    direct.as_ptr::<u8>(),
+                                    chunk,
+                                );
+                            }
                         } else {
                             out[copied..copied + chunk].fill(0);
                         }
@@ -710,15 +750,13 @@ fn poke_tracee_word(
                                             frame_alloc.deallocate_frame(new_frame);
                                             return (PresentCheck::Err(SyscallError::EIO), false);
                                         };
-                                        // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
-                                        let src_page =
-                                            core::slice::from_raw_parts(old_v.as_ptr::<u8>(), 4096);
-                                        // lint-repr-c-copy: allow (raw byte slice copy for 4 KiB CoW frame)
-                                        let dst_page = core::slice::from_raw_parts_mut(
+                                        // Copy the shared CoW source page via raw addresses without
+                                        // constructing `&[u8]` over memory another task may access.
+                                        copy_tracee_direct_map_bytes(
                                             new_v.as_mut_ptr::<u8>(),
+                                            old_v.as_ptr::<u8>(),
                                             4096,
                                         );
-                                        dst_page.copy_from_slice(src_page);
                                         core::sync::atomic::compiler_fence(
                                             core::sync::atomic::Ordering::Release,
                                         );
@@ -758,10 +796,13 @@ fn poke_tracee_word(
                             let Some(direct) = mm::try_phys_to_virt(phys, chunk as u64) else {
                                 return (PresentCheck::Err(SyscallError::EIO), false);
                             };
-                            // lint-repr-c-copy: allow (raw byte slice over direct-mapped user page)
-                            let dst =
-                                core::slice::from_raw_parts_mut(direct.as_mut_ptr::<u8>(), chunk);
-                            dst.copy_from_slice(&bytes[written..written + chunk]);
+                            // Copy via raw addresses without constructing `&mut [u8]` over a frame
+                            // a running `CLONE_VM` sibling or `MAP_SHARED` mapping may access.
+                            copy_tracee_direct_map_bytes(
+                                direct.as_mut_ptr::<u8>(),
+                                bytes.as_ptr().add(written),
+                                chunk,
+                            );
                             (PresentCheck::Handled, false)
                         },
                     )
@@ -806,15 +847,15 @@ fn poke_tracee_word(
                                         else {
                                             return ChunkOutcome::Err(SyscallError::EIO);
                                         };
-                                        // SAFETY: `region.pages` lock + `mm_guard` pin `shared.phys_addr`.
-                                        // lint-repr-c-copy: allow (raw byte slice over direct-mapped shared page)
-                                        let dst = unsafe {
-                                            core::slice::from_raw_parts_mut(
+                                        // SAFETY: `region.pages` lock + `mm_guard` pin `shared.phys_addr`;
+                                        // copy via raw addresses without `&mut [u8]` over shared memory.
+                                        unsafe {
+                                            copy_tracee_direct_map_bytes(
                                                 direct.as_mut_ptr::<u8>(),
+                                                bytes.as_ptr().add(written),
                                                 chunk,
-                                            )
-                                        };
-                                        dst.copy_from_slice(&bytes[written..written + chunk]);
+                                            );
+                                        }
                                         ChunkOutcome::Advanced(chunk)
                                     } else {
                                         // First touch of a shared anonymous page: hard-charge the

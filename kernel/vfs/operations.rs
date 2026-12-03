@@ -2548,7 +2548,9 @@ impl Vfs {
         let plan = |view: &MountView| {
             let (old_parent, old_name, old_trailing) = path::resolve_parent(&context, view, old)?;
             let (new_parent, new_name, new_trailing) = path::resolve_parent(&context, view, new)?;
-            if old_parent.mount.id != new_parent.mount.id {
+            if old_parent.mount.id != new_parent.mount.id
+                || !Arc::ptr_eq(&old_parent.mount.state, &new_parent.mount.state)
+            {
                 return Err(FsError::CrossDev);
             }
             let fs = &old_parent.mount.fs;
@@ -3568,7 +3570,9 @@ impl Vfs {
                 path::resolve_parent_at(&context, view, ob.as_ref(), old)?;
             let (new_parent, new_name, new_trailing) =
                 path::resolve_parent_at(&context, view, nb.as_ref(), new)?;
-            if old_parent.mount.id != new_parent.mount.id {
+            if old_parent.mount.id != new_parent.mount.id
+                || !Arc::ptr_eq(&old_parent.mount.state, &new_parent.mount.state)
+            {
                 return Err(FsError::CrossDev);
             }
             let fs = &old_parent.mount.fs;
@@ -4300,7 +4304,9 @@ impl Vfs {
             if trailing {
                 return Err(FsError::NotDir);
             }
-            if target.mount.id != new_parent.mount.id {
+            if target.mount.id != new_parent.mount.id
+                || !Arc::ptr_eq(&target.mount.state, &new_parent.mount.state)
+            {
                 return Err(FsError::CrossDev);
             }
             let target_stat = target.inode.stat()?;
@@ -7503,6 +7509,125 @@ mod tests {
         );
         drop(parent_root);
         vfs.remove_namespace_id(child_ns2.id());
+
+        // Cross-namespace directory FD (`old_dirfd`) opened BEFORE `unshare(CLONE_NEWNS)`
+        // MUST preserve its original mount's read-only/writable policy during `*at`
+        // resolution (`FileHandle::resolved_path` + `resolve_at`) even though the cloned
+        // mount in the child namespace shares the same numeric mount ID.
+        vfs.create_using("/m1/ns_probe", FileMode::regular(0o644), root_ctx())
+            .expect("create /m1/ns_probe");
+        let (orig_dir_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/m1",
+                OpenFlags::from_bits(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .expect("open /m1 directory FD in parent namespace");
+        let orig_dir_handle = orig_dir_fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+        let child_ns3 = MountNamespace::new_child(ROOT_MNT_NAMESPACE.clone()).unwrap();
+        vfs.materialize_namespace(&child_ns3).unwrap();
+        let child3_ctx = || vfs.trusted_context(&child_ns3).unwrap();
+        // Bind-remount ONLY the child clone of `/m1` read-only; parent `/m1` stays RW.
+        vfs.mount_syscall_with_context(
+            None,
+            "/m1",
+            None,
+            MS_REMOUNT | MS_BIND | MS_RDONLY,
+            None,
+            true,
+            Some(child3_ctx()),
+        )
+        .expect("child bind-remount /m1 RO");
+        // Relative traversal through `orig_dir_handle` from `child_ns3` MUST resolve
+        // onto the original writable mount (NOT the RO clone) so `MountWriterGuard` succeeds.
+        let via_orig_rw = vfs
+            .observe(&child3_ctx(), |view| {
+                Vfs::resolve_target_in_view(
+                    &child3_ctx(),
+                    view,
+                    0,
+                    Some(orig_dir_handle),
+                    "ns_probe",
+                    FinalLink::Follow,
+                    false,
+                )
+            })
+            .expect("resolve via orig_dirfd in RO child ns");
+        assert!(
+            !via_orig_rw.mount.is_readonly(),
+            "old_dirfd from writable parent ns must stay writable in RO child ns"
+        );
+        drop(
+            crate::path::MountWriterGuard::try_acquire(&via_orig_rw.mount)
+                .expect("writer guard succeeds on writable orig_dirfd"),
+        );
+        drop(via_orig_rw);
+        // Reverse arrangement: make child clone RW and parent mount bind-RO; `orig_dir_handle`
+        // MUST now reject writes with `EROFS` even from the writable child namespace.
+        vfs.mount_syscall_with_context(
+            None,
+            "/m1",
+            None,
+            MS_REMOUNT | MS_BIND,
+            None,
+            true,
+            Some(child3_ctx()),
+        )
+        .expect("child bind-remount /m1 RW");
+        vfs.mount_syscall_with_context(
+            None,
+            "/m1",
+            None,
+            MS_REMOUNT | MS_BIND | MS_RDONLY,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("parent bind-remount /m1 RO");
+        let via_orig_ro = vfs
+            .observe(&child3_ctx(), |view| {
+                Vfs::resolve_target_in_view(
+                    &child3_ctx(),
+                    view,
+                    0,
+                    Some(orig_dir_handle),
+                    "ns_probe",
+                    FinalLink::Follow,
+                    false,
+                )
+            })
+            .expect("resolve via RO orig_dirfd in RW child ns");
+        assert!(
+            via_orig_ro.mount.is_readonly(),
+            "old_dirfd from RO parent ns must stay RO in RW child ns"
+        );
+        assert_eq!(
+            crate::path::MountWriterGuard::try_acquire(&via_orig_ro.mount).err(),
+            Some(FsError::ReadOnly)
+        );
+        drop(via_orig_ro);
+        drop(orig_dir_fd);
+        vfs.mount_syscall_with_context(
+            None,
+            "/m1",
+            None,
+            MS_REMOUNT | MS_BIND,
+            None,
+            true,
+            opt_ctx(),
+        )
+        .expect("restore parent /m1 RW");
+        vfs.remove_namespace_id(child_ns3.id());
+
         vfs.umount2_syscall_with_context("/m1", 0, true, opt_ctx())
             .expect("clean unmount /m1");
 

@@ -675,9 +675,33 @@ impl MountView {
     }
 
     /// A removed mount still belongs to its saved handle. Only active IDs are
-    /// canonicalized; each later upward crossing repeats this check.
+    /// canonicalized; used when transferring root/cwd bindings across a mount
+    /// namespace clone.
     pub(crate) fn canonical(&self, path: &ResolvedPath) -> Result<ResolvedPath, FsError> {
         let mount = self.mounts.get(&path.mount.id).unwrap_or(&path.mount);
+        if !Arc::ptr_eq(&mount.fs, &path.mount.fs) || path.inode.fs_id() != mount.fs.fs_id() {
+            return Err(FsError::CrossDev);
+        }
+        Ok(ResolvedPath {
+            mount: mount.clone(),
+            inode: path.inode.clone(),
+            epoch: self.epoch,
+        })
+    }
+
+    /// Canonicalize `path` ONLY when this view holds the exact same mount
+    /// instance (`Arc::ptr_eq(&active.state, &path.mount.state)`, e.g. after
+    /// `MS_MOVE` or `pivot_root` in the same namespace). Descriptors retained
+    /// from another mount namespace (e.g. before `unshare(CLONE_NEWNS)`) keep
+    /// their original `Mount` and read-only/noexec policy verbatim.
+    pub(crate) fn canonical_same_mount(
+        &self,
+        path: &ResolvedPath,
+    ) -> Result<ResolvedPath, FsError> {
+        let mount = match self.mounts.get(&path.mount.id) {
+            Some(active) if Arc::ptr_eq(&active.state, &path.mount.state) => active,
+            _ => &path.mount,
+        };
         if !Arc::ptr_eq(&mount.fs, &path.mount.fs) || path.inode.fs_id() != mount.fs.fs_id() {
             return Err(FsError::CrossDev);
         }
@@ -1238,6 +1262,15 @@ fn cross_down(
     if !path.inode.is_dir() || view.mounts.len() <= 1 {
         return Ok(path);
     }
+    // Do not cross into mounts belonging to this namespace when traversing
+    // through a descriptor whose mount originated in another mount namespace.
+    if !view
+        .mounts
+        .get(&path.mount.id)
+        .is_some_and(|m| Arc::ptr_eq(&m.state, &path.mount.state))
+    {
+        return Ok(path);
+    }
     let bloom_valid = view.covered_bloom_count == view.mounts.len();
     for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
         let cur_ino = path.inode.ino();
@@ -1279,10 +1312,10 @@ fn parent(
     visible: bool,
     no_xdev: bool,
 ) -> Result<Option<(ResolvedPath, String, bool)>, FsError> {
-    if path.same(boundary) {
+    if path.same(boundary) && Arc::ptr_eq(&path.mount.state, &boundary.mount.state) {
         return Ok(None);
     }
-    let mut path = view.canonical(path)?;
+    let mut path = view.canonical_same_mount(path)?;
     if path.inode.ino() == path.mount.fs.root_inode().ino() {
         let Some(edge) = path.mount.parent.as_ref() else {
             return Ok(None);
@@ -1290,7 +1323,12 @@ fn parent(
         if no_xdev {
             return Err(FsError::CrossDev);
         }
-        if visible && !view.mounts.contains_key(&path.mount.id) {
+        if visible
+            && !view
+                .mounts
+                .get(&path.mount.id)
+                .is_some_and(|m| Arc::ptr_eq(&m.state, &path.mount.state))
+        {
             return Err(FsError::NotFound);
         }
         let covered = path.mount.covered.as_ref().ok_or(FsError::Invalid)?.clone();
@@ -1299,7 +1337,7 @@ fn parent(
             inode: covered,
             epoch: view.epoch,
         };
-        path = view.canonical(&path)?;
+        path = view.canonical_same_mount(&path)?;
         if path.same(boundary) {
             return Ok(Some((path, String::new(), true)));
         }
@@ -1718,7 +1756,7 @@ fn resolve_at_inner(
     } else {
         let start_dir = match base {
             Some(dir) => {
-                let canonical = view.canonical(dir)?;
+                let canonical = view.canonical_same_mount(dir)?;
                 if !canonical.inode.is_dir() {
                     return Err(FsError::NotDir);
                 }
@@ -1980,7 +2018,7 @@ fn resolve_at_inner(
                 if flags.no_xdev() && magic_handle.target.mount.id != next.mount.id {
                     return Err(FsError::CrossDev);
                 }
-                current = view.canonical(&magic_handle.target)?;
+                current = view.canonical_same_mount(&magic_handle.target)?;
                 if clear_expire {
                     current.mount.clear_expire_mark();
                 }

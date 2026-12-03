@@ -1430,7 +1430,7 @@ impl FileHandle {
         view: &crate::path::MountView,
     ) -> Result<crate::path::ResolvedPath, FsError> {
         let mount = self.pinned_mount().ok_or(FsError::NotDir)?;
-        view.canonical(&crate::path::ResolvedPath {
+        view.canonical_same_mount(&crate::path::ResolvedPath {
             mount: mount.clone(),
             inode: self.inode.clone(),
             epoch: view.epoch,
