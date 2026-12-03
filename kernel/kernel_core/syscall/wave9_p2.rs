@@ -455,7 +455,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
 
     params.sq_entries = sq_entries;
     params.cq_entries = cq_entries;
-    params.features = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP | IORING_FEAT_SUBMIT_STABLE;
+    params.features = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_SUBMIT_STABLE;
     params.sq_off = IoSqringOffsets {
         head: RING_OFF_SQ_HEAD as u32,
         tail: RING_OFF_SQ_TAIL as u32,
@@ -500,6 +500,11 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
 }
 
 fn execute_io_uring_sqe(sqe: &IoUringSqe) -> i32 {
+    // Reject unsupported per-SQE flags (including IOSQE_FIXED_FILE = 1 << 0) so
+    // a registered-file SQE never silently targets an unrelated process FD.
+    if sqe.flags != 0 {
+        return SyscallError::EOPNOTSUPP as i32;
+    }
     let res: SyscallResult = match sqe.opcode {
         IORING_OP_NOP => Ok(0),
         IORING_OP_READ => {
@@ -578,18 +583,19 @@ fn execute_io_uring_sqe(sqe: &IoUringSqe) -> i32 {
     };
     match res {
         Ok(v) => v as i32,
-        Err(e) => -(e as i32),
+        // SyscallError discriminants are already negative Linux errnos (e.g. EBADF = -9).
+        Err(e) => e as i32,
     }
 }
 
-/// io_uring_enter(426) - submit SQEs and optionally wait for CQEs.
+/// io_uring_enter(426) - submit SQEs and optionally wait for `min_complete` CQEs.
 pub(super) fn sys_io_uring_enter(
     fd: u32,
     to_submit: u32,
-    _min_complete: u32,
+    min_complete: u32,
     flags: u32,
-    _arg: *const u8,
-    _argsz: usize,
+    arg: *const u8,
+    argsz: usize,
 ) -> SyscallResult {
     const VALID_ENTER_FLAGS: u32 = IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG;
     if (flags & !VALID_ENTER_FLAGS) != 0 {
@@ -599,6 +605,41 @@ pub(super) fn sys_io_uring_enter(
     if fd_i32 < 0 {
         return Err(SyscallError::EBADF);
     }
+    // Parse optional `struct io_uring_getevents_arg` (24B) when IORING_ENTER_EXT_ARG is set.
+    let deadline_ns: Option<u64> = if (flags & IORING_ENTER_EXT_ARG) != 0 {
+        if arg.is_null() || argsz != 24 {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut ext = [0u8; 24];
+        copy_from_user(&mut ext, arg)?;
+        let ts_ptr = u64::from_ne_bytes([
+            ext[16], ext[17], ext[18], ext[19], ext[20], ext[21], ext[22], ext[23],
+        ]) as *const u8;
+        if ts_ptr.is_null() {
+            None
+        } else {
+            let mut ts_raw = [0u8; 16];
+            copy_from_user(&mut ts_raw, ts_ptr)?;
+            let tv_sec = i64::from_ne_bytes([
+                ts_raw[0], ts_raw[1], ts_raw[2], ts_raw[3], ts_raw[4], ts_raw[5], ts_raw[6],
+                ts_raw[7],
+            ]);
+            let tv_nsec = i64::from_ne_bytes([
+                ts_raw[8], ts_raw[9], ts_raw[10], ts_raw[11], ts_raw[12], ts_raw[13], ts_raw[14],
+                ts_raw[15],
+            ]);
+            if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+                return Err(SyscallError::EINVAL);
+            }
+            let rel_ns = (tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(tv_nsec as u64);
+            Some(crate::time::monotonic_ns().saturating_add(rel_ns))
+        }
+    } else {
+        None
+    };
+
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let state = crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
         let proc = process.lock();
@@ -620,7 +661,8 @@ pub(super) fn sys_io_uring_enter(
     let cq_mask = state.cq_entries - 1;
 
     for _ in 0..to_submit {
-        // Pop next SQE under submit_lock, execute outside submit_lock, post CQE under submit_lock.
+        // Snapshot the full 64-byte SQE BEFORE advancing `sq_head` so a producer
+        // cannot overwrite the slot before the kernel finishes reading it.
         let sqe_opt = {
             let _guard = state.submit_lock.lock();
             let sq_head = state
@@ -641,10 +683,10 @@ pub(super) fn sys_io_uring_enter(
                     .read_bytes(state.sq_array_off + slot * 4, &mut idx_bytes)
                     .map_err(|_| SyscallError::EFAULT)?;
                 let sqe_idx = u32::from_ne_bytes(idx_bytes);
-                let _ = state
-                    .ring_pages
-                    .store_u32_release(RING_OFF_SQ_HEAD, sq_head.wrapping_add(1));
                 if sqe_idx >= state.sq_entries {
+                    let _ = state
+                        .ring_pages
+                        .store_u32_release(RING_OFF_SQ_HEAD, sq_head.wrapping_add(1));
                     let dropped = state
                         .ring_pages
                         .load_u32_acquire(RING_OFF_SQ_DROPPED)
@@ -659,6 +701,9 @@ pub(super) fn sys_io_uring_enter(
                     .sqe_pages
                     .read_bytes((sqe_idx as usize) * 64, &mut sqe_raw)
                     .map_err(|_| SyscallError::EFAULT)?;
+                let _ = state
+                    .ring_pages
+                    .store_u32_release(RING_OFF_SQ_HEAD, sq_head.wrapping_add(1));
                 let sqe = IoUringSqe {
                     opcode: sqe_raw[0],
                     flags: sqe_raw[1],
@@ -772,6 +817,41 @@ pub(super) fn sys_io_uring_enter(
         }
     }
 
+    // Honor `min_complete` when `IORING_ENTER_GETEVENTS` is requested.
+    if (flags & IORING_ENTER_GETEVENTS) != 0 && min_complete > 0 {
+        let target = min_complete.min(state.cq_entries);
+        loop {
+            let cq_head = state
+                .ring_pages
+                .load_u32_acquire(RING_OFF_CQ_HEAD)
+                .unwrap_or(0);
+            let cq_tail = state
+                .ring_pages
+                .load_u32_acquire(RING_OFF_CQ_TAIL)
+                .unwrap_or(0);
+            if cq_tail.wrapping_sub(cq_head) >= target {
+                break;
+            }
+            if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                return if submitted > 0 {
+                    Ok(submitted)
+                } else {
+                    Err(SyscallError::EINTR)
+                };
+            }
+            if let Some(dl) = deadline_ns {
+                if crate::time::monotonic_ns() >= dl {
+                    return if submitted > 0 {
+                        Ok(submitted)
+                    } else {
+                        Err(SyscallError::ETIMEDOUT)
+                    };
+                }
+            }
+            crate::scheduler_hook::force_reschedule();
+        }
+    }
+
     Ok(submitted)
 }
 
@@ -846,110 +926,12 @@ pub(super) fn sys_io_uring_register(
             }
             Ok(0)
         }
-        IORING_REGISTER_FILES => {
-            if nr_args == 0 || nr_args > 1024 || arg.is_null() {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut files = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            files
-                .try_reserve(nr_args as usize)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            for i in 0..(nr_args as usize) {
-                let mut raw = [0u8; 4];
-                let ptr = (arg as usize)
-                    .checked_add(i * 4)
-                    .ok_or(SyscallError::EFAULT)? as *const u8;
-                copy_from_user(&mut raw, ptr)?;
-                files
-                    .try_push(i32::from_ne_bytes(raw))
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
-            let mut slot = state.registered_files.lock();
-            if !slot.is_empty() {
-                return Err(SyscallError::EBUSY);
-            }
-            *slot = files;
-            Ok(0)
-        }
-        IORING_UNREGISTER_FILES => {
-            if !arg.is_null() || nr_args != 0 {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut slot = state.registered_files.lock();
-            if slot.is_empty() {
-                return Err(SyscallError::ENXIO);
-            }
-            slot.clear();
-            Ok(0)
-        }
-        IORING_REGISTER_BUFFERS => {
-            if nr_args == 0 || nr_args > 256 || arg.is_null() {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut bufs = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            bufs.try_reserve(nr_args as usize)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            for i in 0..(nr_args as usize) {
-                let mut raw = [0u8; 16];
-                let ptr = (arg as usize)
-                    .checked_add(i * 16)
-                    .ok_or(SyscallError::EFAULT)? as *const u8;
-                copy_from_user(&mut raw, ptr)?;
-                let base = u64::from_ne_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ]) as usize;
-                let len = u64::from_ne_bytes([
-                    raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-                ]) as usize;
-                bufs.try_push((base, len))
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
-            let mut slot = state.registered_buffers.lock();
-            if !slot.is_empty() {
-                return Err(SyscallError::EBUSY);
-            }
-            *slot = bufs;
-            Ok(0)
-        }
-        IORING_UNREGISTER_BUFFERS => {
-            if !arg.is_null() || nr_args != 0 {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut slot = state.registered_buffers.lock();
-            if slot.is_empty() {
-                return Err(SyscallError::ENXIO);
-            }
-            slot.clear();
-            Ok(0)
-        }
-        IORING_REGISTER_EVENTFD => {
-            if nr_args != 1 || arg.is_null() {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut raw = [0u8; 4];
-            copy_from_user(&mut raw, arg as *const u8)?;
-            let evfd = i32::from_ne_bytes(raw);
-            if evfd < 0 {
-                return Err(SyscallError::EBADF);
-            }
-            let mut slot = state.registered_eventfd.lock();
-            if slot.is_some() {
-                return Err(SyscallError::EBUSY);
-            }
-            *slot = Some(evfd);
-            Ok(0)
-        }
-        IORING_UNREGISTER_EVENTFD => {
-            if !arg.is_null() || nr_args != 0 {
-                return Err(SyscallError::EINVAL);
-            }
-            let mut slot = state.registered_eventfd.lock();
-            if slot.is_none() {
-                return Err(SyscallError::ENXIO);
-            }
-            *slot = None;
-            Ok(0)
-        }
+        IORING_REGISTER_FILES
+        | IORING_UNREGISTER_FILES
+        | IORING_REGISTER_BUFFERS
+        | IORING_UNREGISTER_BUFFERS
+        | IORING_REGISTER_EVENTFD
+        | IORING_UNREGISTER_EVENTFD => Err(SyscallError::EOPNOTSUPP),
         _ => Err(SyscallError::EINVAL),
     }
 }
@@ -1065,6 +1047,26 @@ impl crate::process::FileOps for LandlockRulesetFile {
     }
 }
 
+/// Enforce active Landlock TCP port policy (`1 = BIND_TCP`, `2 = CONNECT_TCP`)
+/// on the calling thread. Zero-overhead when no Landlock domain is installed.
+pub(super) fn landlock_check_tcp(port: u16, access: u64) -> Result<(), SyscallError> {
+    let Some(pid) = current_pid() else {
+        return Ok(());
+    };
+    let allowed = crate::process::with_process_ref(pid, |process| {
+        let proc = process.lock();
+        match proc.landlock_domain.as_deref() {
+            Some(dom) => dom.permits_net_port(port, access),
+            None => true,
+        }
+    })
+    .unwrap_or(true);
+    if !allowed {
+        return Err(SyscallError::EACCES);
+    }
+    Ok(())
+}
+
 /// landlock_create_ruleset(444) - query Landlock ABI version or create a ruleset FD.
 pub(super) fn sys_landlock_create_ruleset(
     attr_ptr: *const u8,
@@ -1090,9 +1092,14 @@ pub(super) fn sys_landlock_create_ruleset(
     if attr.handled_access_fs == 0 && attr.handled_access_net == 0 {
         return Err(SyscallError::ENOMSG);
     }
+    // Fail closed on filesystem access rights until VFS hierarchy enforcement is wired;
+    // TCP network access rights (`BIND_TCP`, `CONNECT_TCP`) are enforced in `sys_bind`/`sys_connect`.
+    if attr.handled_access_fs != 0 {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
     let state = Arc::try_new(spin::Mutex::new(LandlockRulesetState {
         id: next_wave9_id()?,
-        handled_access_fs: attr.handled_access_fs,
+        handled_access_fs: 0,
         handled_access_net: attr.handled_access_net,
         path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
         net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -1410,29 +1417,16 @@ pub(super) fn sys_lsm_set_self_attr(
 // 4. memfd_secret(447) & map_shadow_stack(453)
 // ============================================================================
 
-/// memfd_secret(447) - create a secret anonymous RAM-backed file descriptor.
+/// memfd_secret(447) - create a direct-map-unmapped secret memory file descriptor.
+///
+/// Validates flags and fails closed with `EOPNOTSUPP` until kernel direct-map
+/// page unmapping for secretmem backing is implemented (never downgrading to an
+/// ordinary RAM-filesystem memfd).
 pub(super) fn sys_memfd_secret(flags: u32) -> SyscallResult {
     if (flags & !O_CLOEXEC_U32) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    let cloexec = (flags & O_CLOEXEC_U32) != 0;
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let vfs_cb = get_vfs_extended_callbacks()?;
-    let open_flags: u32 = 2 | if cloexec { O_CLOEXEC_U32 } else { 0 };
-    let credentials = process.lock().shared_credentials();
-    let credential_authorization = credentials.begin_authorization();
-    let cred_gen_before = credentials.generation();
-    let fd_reservation = FdPublicationReservation::try_new(process.clone(), cloexec)?;
-    let prepared = (vfs_cb.create_memfd)(false, true, &credential_authorization)?;
-    publish_prepared_open(
-        &process,
-        open_flags,
-        prepared,
-        fd_reservation,
-        credential_authorization,
-        cred_gen_before,
-    )
+    Err(SyscallError::EOPNOTSUPP)
 }
 
 /// map_shadow_stack(453) - map an Intel CET hardware shadow stack.
@@ -1663,7 +1657,8 @@ fn handle_uffd_ioctl(st: &UserfaultfdState, cmd: u64, arg: u64) -> SyscallResult
                 return Err(SyscallError::EINVAL);
             }
             api.features = 0;
-            api.ioctls = (1u64 << 0) | (1u64 << 1) | (1u64 << 0x3f);
+            // Advertise only UFFDIO_API (bit 0x3f); missing/wp fault delivery is not yet wired.
+            api.ioctls = 1u64 << 0x3f;
             copy_struct_out(arg as *mut u8, &api)?;
             Ok(0)
         }
@@ -1671,7 +1666,7 @@ fn handle_uffd_ioctl(st: &UserfaultfdState, cmd: u64, arg: u64) -> SyscallResult
             if !st.api_initialized.load(Ordering::Acquire) {
                 return Err(SyscallError::EINVAL);
             }
-            let mut reg: UffdioRegister = copy_struct_in(arg as *const u8)?;
+            let reg: UffdioRegister = copy_struct_in(arg as *const u8)?;
             if reg.range.len == 0
                 || (reg.range.start & 0xfff) != 0
                 || (reg.range.len & 0xfff) != 0
@@ -1680,16 +1675,8 @@ fn handle_uffd_ioctl(st: &UserfaultfdState, cmd: u64, arg: u64) -> SyscallResult
             {
                 return Err(SyscallError::EINVAL);
             }
-            let mut ranges = st.ranges.lock();
-            if ranges.len() >= 128 {
-                return Err(SyscallError::ENOMEM);
-            }
-            ranges
-                .try_push((reg.range.start, reg.range.len, reg.mode))
-                .map_err(|_| SyscallError::ENOMEM)?;
-            reg.ioctls = (1u64 << 2) | (1u64 << 3) | (1u64 << 4);
-            copy_struct_out(arg as *mut u8, &reg)?;
-            Ok(0)
+            // Fail closed until page-fault delivery into userfaultfd queues is wired.
+            Err(SyscallError::EOPNOTSUPP)
         }
         UFFDIO_UNREGISTER => {
             if !st.api_initialized.load(Ordering::Acquire) {
@@ -1809,13 +1796,24 @@ const PERF_EVENT_IOC_ID: u64 = 0x8008_2407;
 pub struct PerfEventState {
     pub id: u64,
     pub sw_config: u64,
+    pub target_pid: Option<ProcessId>,
     pub read_format: u64,
     pub enabled: AtomicBool,
     pub base_ns: AtomicU64,
     pub accumulated_ns: AtomicU64,
+    pub base_task_ns: AtomicU64,
+    pub accumulated_task_ns: AtomicU64,
 }
 
 impl PerfEventState {
+    fn sample_task_clock_ns(&self) -> u64 {
+        let Some(tpid) = self.target_pid else {
+            return crate::time::monotonic_ns();
+        };
+        crate::process::with_process_ref(tpid, |p| p.lock().cpu_time.saturating_mul(1_000_000))
+            .unwrap_or(0)
+    }
+
     fn current_value(&self) -> (u64, u64) {
         let now = crate::time::monotonic_ns();
         let enabled_ns = if self.enabled.load(Ordering::Acquire) {
@@ -1826,13 +1824,20 @@ impl PerfEventState {
             self.accumulated_ns.load(Ordering::Acquire)
         };
         let value = match self.sw_config {
-            PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK => enabled_ns,
-            PERF_COUNT_SW_PAGE_FAULTS
-            | PERF_COUNT_SW_PAGE_FAULTS_MIN
-            | PERF_COUNT_SW_PAGE_FAULTS_MAJ
-            | PERF_COUNT_SW_CONTEXT_SWITCHES
-            | PERF_COUNT_SW_CPU_MIGRATIONS
-            | PERF_COUNT_SW_DUMMY => 0,
+            PERF_COUNT_SW_CPU_CLOCK => enabled_ns,
+            PERF_COUNT_SW_TASK_CLOCK => {
+                if self.enabled.load(Ordering::Acquire) {
+                    let cur = self.sample_task_clock_ns();
+                    self.accumulated_task_ns
+                        .load(Ordering::Acquire)
+                        .saturating_add(
+                            cur.saturating_sub(self.base_task_ns.load(Ordering::Acquire)),
+                        )
+                } else {
+                    self.accumulated_task_ns.load(Ordering::Acquire)
+                }
+            }
+            PERF_COUNT_SW_DUMMY => 0,
             _ => 0,
         };
         (value, enabled_ns)
@@ -1842,6 +1847,8 @@ impl PerfEventState {
         if !self.enabled.swap(true, Ordering::AcqRel) {
             self.base_ns
                 .store(crate::time::monotonic_ns(), Ordering::Release);
+            self.base_task_ns
+                .store(self.sample_task_clock_ns(), Ordering::Release);
         }
     }
 
@@ -1850,6 +1857,10 @@ impl PerfEventState {
             let delta =
                 crate::time::monotonic_ns().saturating_sub(self.base_ns.load(Ordering::Acquire));
             self.accumulated_ns.fetch_add(delta, Ordering::AcqRel);
+            let tdelta = self
+                .sample_task_clock_ns()
+                .saturating_sub(self.base_task_ns.load(Ordering::Acquire));
+            self.accumulated_task_ns.fetch_add(tdelta, Ordering::AcqRel);
         }
     }
 
@@ -1857,6 +1868,9 @@ impl PerfEventState {
         self.accumulated_ns.store(0, Ordering::Release);
         self.base_ns
             .store(crate::time::monotonic_ns(), Ordering::Release);
+        self.accumulated_task_ns.store(0, Ordering::Release);
+        self.base_task_ns
+            .store(self.sample_task_clock_ns(), Ordering::Release);
     }
 }
 
@@ -2026,25 +2040,34 @@ pub(super) fn sys_perf_event_open(
     }
     if !matches!(
         config,
-        PERF_COUNT_SW_CPU_CLOCK
-            | PERF_COUNT_SW_TASK_CLOCK
-            | PERF_COUNT_SW_PAGE_FAULTS
-            | PERF_COUNT_SW_CONTEXT_SWITCHES
-            | PERF_COUNT_SW_CPU_MIGRATIONS
-            | PERF_COUNT_SW_PAGE_FAULTS_MIN
-            | PERF_COUNT_SW_PAGE_FAULTS_MAJ
-            | PERF_COUNT_SW_DUMMY
+        PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK | PERF_COUNT_SW_DUMMY
     ) {
-        return Err(SyscallError::ENOENT);
+        return Err(SyscallError::EOPNOTSUPP);
     }
+
+    let target_pid = if pid == 0 {
+        Some(caller_pid)
+    } else if pid > 0 {
+        Some(pid as ProcessId)
+    } else {
+        None
+    };
+    let init_task_ns = target_pid
+        .and_then(|tpid| {
+            crate::process::with_process_ref(tpid, |p| p.lock().cpu_time.saturating_mul(1_000_000))
+        })
+        .unwrap_or(0);
 
     let state = Arc::try_new(PerfEventState {
         id: next_wave9_id()?,
         sw_config: config,
+        target_pid,
         read_format,
         enabled: AtomicBool::new(!disabled),
         base_ns: AtomicU64::new(crate::time::monotonic_ns()),
         accumulated_ns: AtomicU64::new(0),
+        base_task_ns: AtomicU64::new(init_task_ns),
+        accumulated_task_ns: AtomicU64::new(0),
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 

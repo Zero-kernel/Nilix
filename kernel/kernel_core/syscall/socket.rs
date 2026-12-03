@@ -1456,6 +1456,7 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
                 .bind_udp_v6(&socket, &ctx, cap_id, ip6, port_opt, can_bind_privileged)
                 .map_err(map_bind_v6_err)?;
         } else if socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp {
+            super::wave9_p2::landlock_check_tcp(port, 1)?;
             net::socket_table()
                 .bind_tcp_v6(&socket, &ctx, cap_id, ip6, port_opt, can_bind_privileged)
                 .map_err(map_bind_v6_err)?;
@@ -1477,6 +1478,9 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
     // Early check for privileged port access
     if port != 0 && port < PRIVILEGED_PORT_LIMIT && !can_bind_privileged {
         return Err(SyscallError::EACCES);
+    }
+    if socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp {
+        super::wave9_p2::landlock_check_tcp(port, 1)?;
     }
 
     // Bind via socket_table (includes LSM hook_net_bind check)
@@ -2111,6 +2115,7 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
             (v4, dst_port)
         } else {
             // Native IPv6 TCP connect (loopback ::1 or local link-local).
+            super::wave9_p2::landlock_check_tcp(dst_port, 2)?;
             match net::socket_table()
                 .tcp_v6_connect_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port)
             {
@@ -2139,6 +2144,9 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         }
         (net::Ipv4Addr(dest.ip_bytes()), dst_port)
     };
+    if !is_udp {
+        super::wave9_p2::landlock_check_tcp(dst_port, 2)?;
+    }
 
     // Source IP: resolve consistently with the IPv4 TX path (loopback -> 127.0.0.1,
     // external -> namespace our_ip) when unbound or bound to INADDR_ANY.
