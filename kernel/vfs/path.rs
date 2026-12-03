@@ -1660,12 +1660,28 @@ pub(crate) fn resolve_abs_root_fast(
     euid: u32,
     egid: u32,
 ) -> Result<Option<ResolvedPath>, FsError> {
+    resolve_abs_root_fast_tracked(view, input, final_link, euid, egid)
+        .map(|opt| opt.map(|(resolved, _)| resolved))
+}
+
+/// Like [`resolve_abs_root_fast`], additionally returning `true` iff every
+/// visited mount (root and every mount crossing) belonged to a static
+/// VFS-serialized filesystem (`ramfs` / `ext2`) whose entries are safe to cache
+/// in `OPEN_PATH_CACHE`.
+pub(crate) fn resolve_abs_root_fast_tracked(
+    view: &MountView,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+) -> Result<Option<(ResolvedPath, bool)>, FsError> {
     if !input.starts_with('/') {
         return Ok(None);
     }
     validate_path(input)?;
     let mut current = view.root_path()?;
     current.mount.clear_expire_mark();
+    let mut all_static = is_static_topology_fs(&current.mount.fs);
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut cursor = 0usize;
@@ -1680,7 +1696,7 @@ pub(crate) fn resolve_abs_root_fast(
             if bytes[len - 1] == b'/' && !current.inode.is_dir() {
                 return Err(FsError::NotDir);
             }
-            return Ok(Some(current));
+            return Ok(Some((current, all_static)));
         }
         let mut end = cursor;
         while end < len && bytes[end] != b'/' {
@@ -1730,7 +1746,7 @@ pub(crate) fn resolve_abs_root_fast(
             if is_last && !trailing_slash && matches!(final_link, FinalLink::Return) {
                 current.inode = inode;
                 current.epoch = view.epoch;
-                return Ok(Some(current));
+                return Ok(Some((current, all_static)));
             }
             return Ok(None);
         }
@@ -1773,6 +1789,7 @@ pub(crate) fn resolve_abs_root_fast(
                     }
                     mount.clear_expire_mark();
                     current = mount.root(view.epoch);
+                    all_static &= is_static_topology_fs(&current.mount.fs);
                 }
             }
         }

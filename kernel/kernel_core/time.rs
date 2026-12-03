@@ -198,6 +198,20 @@ impl TscTimekeeper {
         tsc_after: u64,
         invariant_tsc: bool,
     ) {
+        self.resync_with_floor(hpet_ns, hpet_ns, tsc_before, tsc_after, invariant_tsc);
+    }
+
+    /// Like [`resync`], using raw `hpet_ns` for frequency calibration while
+    /// clamping the published anchor `base_ns` to at least `anchor_floor_ns`
+    /// so resyncs can never pull the TSC anchor behind `LAST_MONOTONIC_NS`.
+    pub(crate) fn resync_with_floor(
+        &self,
+        hpet_ns: u64,
+        anchor_floor_ns: u64,
+        tsc_before: u64,
+        tsc_after: u64,
+        invariant_tsc: bool,
+    ) {
         if self.cal_stage.load(Ordering::Relaxed) == TSC_CAL_STAGE_DISABLED {
             return;
         }
@@ -209,11 +223,24 @@ impl TscTimekeeper {
             return;
         }
 
-        self.resync_locked(hpet_ns, tsc_before, tsc_after, invariant_tsc);
+        self.resync_locked(
+            hpet_ns,
+            anchor_floor_ns,
+            tsc_before,
+            tsc_after,
+            invariant_tsc,
+        );
         self.update_lock.store(false, Ordering::Release);
     }
 
-    fn resync_locked(&self, hpet_ns: u64, tsc_before: u64, tsc_after: u64, invariant_tsc: bool) {
+    fn resync_locked(
+        &self,
+        hpet_ns: u64,
+        anchor_floor_ns: u64,
+        tsc_before: u64,
+        tsc_after: u64,
+        invariant_tsc: bool,
+    ) {
         if !invariant_tsc {
             self.cal_stage
                 .store(TSC_CAL_STAGE_DISABLED, Ordering::Relaxed);
@@ -289,7 +316,8 @@ impl TscTimekeeper {
         self.seq.store(odd_seq, Ordering::Release);
         fence(Ordering::Release);
 
-        self.base_ns.store(hpet_ns, Ordering::Relaxed);
+        self.base_ns
+            .store(hpet_ns.max(anchor_floor_ns), Ordering::Relaxed);
         self.tsc_base.store(tsc_mid, Ordering::Relaxed);
         self.tsc_mult.store(mult, Ordering::Relaxed);
         self.tsc_max_delta.store(max_delta, Ordering::Relaxed);
@@ -448,12 +476,18 @@ pub(crate) fn resync_tsc_from_hpet_and_read() -> (u64, u64) {
     #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
     let (tsc_before, raw_hw, tsc_after) = sample();
 
+    let mono = enforce_monotonic(raw_hw.unwrap_or_else(|| get_ticks().saturating_mul(1_000_000)));
     if let Some(hpet_ns) = raw_hw {
         if TSC_TIMEKEEPER.needs_resync() {
-            TSC_TIMEKEEPER.resync(hpet_ns, tsc_before, tsc_after, invariant_tsc_available());
+            TSC_TIMEKEEPER.resync_with_floor(
+                hpet_ns,
+                mono,
+                tsc_before,
+                tsc_after,
+                invariant_tsc_available(),
+            );
         }
     }
-    let mono = enforce_monotonic(raw_hw.unwrap_or_else(|| get_ticks().saturating_mul(1_000_000)));
     let tsc_mid = tsc_before.wrapping_add(tsc_after.wrapping_sub(tsc_before) >> 1);
     (mono, tsc_mid)
 }
@@ -468,10 +502,7 @@ pub(crate) fn resync_tsc_from_hpet_and_read() -> (u64, u64) {
 #[inline]
 pub fn monotonic_ns() -> u64 {
     if let Some(raw) = TSC_TIMEKEEPER.try_read_ns() {
-        // Invariant synchronized TSC advances monotonically across vCPUs; clamp
-        // against the HPET-anchored `LAST_MONOTONIC_NS` floor with a plain
-        // Acquire load (zero global `LOCK CMPXCHG` cache-line bounce per read).
-        return raw.max(LAST_MONOTONIC_NS.load(Ordering::Acquire));
+        return enforce_monotonic(raw);
     }
     let raw = raw_hardware_monotonic_ns().unwrap_or_else(|| get_ticks().saturating_mul(1_000_000));
     enforce_monotonic(raw)

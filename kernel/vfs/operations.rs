@@ -1782,22 +1782,24 @@ impl Vfs {
                 ) {
                     return Ok(Some(hit));
                 }
-                let Some(resolved) =
-                    path::resolve_abs_root_fast(view, name, final_link, euid, egid)?
+                let Some((resolved, all_static)) =
+                    path::resolve_abs_root_fast_tracked(view, name, final_link, euid, egid)?
                 else {
                     return Ok(None);
                 };
-                insert_open_path_cache(
-                    seq,
-                    view.epoch,
-                    root_mnt_id,
-                    root_ino,
-                    euid,
-                    egid,
-                    follow,
-                    name,
-                    &resolved,
-                );
+                if all_static {
+                    insert_open_path_cache(
+                        seq,
+                        view.epoch,
+                        root_mnt_id,
+                        root_ino,
+                        euid,
+                        egid,
+                        follow,
+                        name,
+                        &resolved,
+                    );
+                }
                 return Ok(Some(resolved));
             }
         }
