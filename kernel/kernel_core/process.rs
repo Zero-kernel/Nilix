@@ -2449,6 +2449,10 @@ pub struct MmState {
     /// `start`. Inherited across `fork()` and cleared on `execve()`.
     pub sealed_ranges: mm::AdmittedMap<usize, usize>,
 
+    /// Wave 10: `mbind(237)` per-range NUMA memory policy intervals `(start, end, mode)`.
+    /// Inherited across `fork()` and cleared on `execve()`.
+    pub mbind_policies: mm::AdmittedVec<(usize, usize, u32)>,
+
     /// N3.3: Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
     /// segments (main executable + optional `PT_INTERP` dynamic linker), shared
     /// via `Arc` across `fork()` so RELRO `mprotect` visibility requires zero
@@ -2764,6 +2768,7 @@ impl MmState {
             shared_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             elf_segments: None,
             brk_start: 0,
             brk: 0,
@@ -5477,6 +5482,7 @@ pub struct Process {
     pub personality: u32,
     pub ioprio: u16,
     pub numa_mempolicy: u32,
+    pub session_keyring: i32,
 
     /// R26-3: 标记当前是否正在安装 seccomp 过滤器
     /// 在安装期间拒绝创建新线程，防止 TSYNC 竞态绕过
@@ -6261,6 +6267,7 @@ impl Process {
                 personality: _,
                 ioprio: _,
                 numa_mempolicy: _,
+                session_keyring: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
                 spec_ctrl_flags: _,
@@ -6464,6 +6471,7 @@ impl Process {
         addr_of_mut!((*dst).personality).write(0);
         addr_of_mut!((*dst).ioprio).write(0);
         addr_of_mut!((*dst).numa_mempolicy).write(0);
+        addr_of_mut!((*dst).session_keyring).write(0);
         // R26-3: seccomp 安装状态标志
         addr_of_mut!((*dst).seccomp_installing).write(false);
         // Issue #109 §4.1: no seccomp/pledge filters installed at birth.
@@ -9095,6 +9103,7 @@ fn try_recycle_reaped_pcb(
             proc.personality = 0;
             proc.ioprio = 0;
             proc.numa_mempolicy = 0;
+            proc.session_keyring = 0;
             proc.rt_sigqueue = crate::signal::RtSigQueue::new();
             #[cfg(feature = "kcov")]
             {
@@ -9419,6 +9428,7 @@ fn try_pop_recycled_pcb_for_fork(
                 personality: _,
                 ioprio: _,
                 numa_mempolicy: _,
+                session_keyring: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
                 spec_ctrl_flags: _,

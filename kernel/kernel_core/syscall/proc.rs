@@ -1755,6 +1755,7 @@ pub(super) fn sys_clone(
         child.personality = parent.personality;
         child.ioprio = parent.ioprio;
         child.numa_mempolicy = parent.numa_mempolicy;
+        child.session_keyring = parent.session_keyring;
         child.spec_ctrl_flags.store(
             parent
                 .spec_ctrl_flags
