@@ -2340,3 +2340,166 @@ impl Drop for FanotifyFile {
         }
     }
 }
+
+// ============================================================================
+// Wave 7: MqFile (POSIX Message Queue FD with FileOps + OwnedPollProbe)
+// ============================================================================
+
+/// Open file description for a POSIX message queue (`mq_open(2)`).
+pub struct MqFile {
+    pub mq_id: u64,
+    pub readable: bool,
+    pub writable: bool,
+    nonblock: core::sync::atomic::AtomicBool,
+}
+
+impl MqFile {
+    pub fn new(mq_id: u64, readable: bool, writable: bool, nonblock: bool) -> Self {
+        Self {
+            mq_id,
+            readable,
+            writable,
+            nonblock: core::sync::atomic::AtomicBool::new(nonblock),
+        }
+    }
+
+    #[inline]
+    pub fn is_nonblock(&self) -> bool {
+        self.nonblock.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_nonblock(&self, nb: bool) {
+        self.nonblock
+            .store(nb, core::sync::atomic::Ordering::Release);
+    }
+}
+
+struct MqPollOwner {
+    mq: alloc::sync::Arc<crate::ipc_sysv::PosixMq>,
+    readable: bool,
+    writable: bool,
+}
+
+impl crate::process::FileOps for MqFile {
+    fn clone_box(&self) -> Result<FileDescriptor, ()> {
+        let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        crate::ipc_sysv::mq_retain_handle(self.mq_id);
+        Ok(prepared.finalize(Self::new(
+            self.mq_id,
+            self.readable,
+            self.writable,
+            self.is_nonblock(),
+        )))
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        "posix_mq"
+    }
+
+    fn status_flags(&self) -> Result<u32, SyscallError> {
+        let mut f = if self.readable && self.writable {
+            crate::ipc_sysv::O_RDWR_MQ
+        } else if self.writable {
+            crate::ipc_sysv::O_WRONLY_MQ
+        } else {
+            crate::ipc_sysv::O_RDONLY_MQ
+        };
+        if self.is_nonblock() {
+            f |= crate::ipc_sysv::O_NONBLOCK_MQ;
+        }
+        Ok(f)
+    }
+
+    fn set_status_flags(&self, flags: u32) -> Result<(), SyscallError> {
+        self.set_nonblock((flags & crate::ipc_sysv::O_NONBLOCK_MQ) != 0);
+        Ok(())
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        let Some(mq) = crate::ipc_sysv::get_mq(self.mq_id) else {
+            return crate::poll::PollArm::AlwaysReady;
+        };
+        let Ok(owner) = alloc::sync::Arc::try_new(MqPollOwner {
+            mq,
+            readable: self.readable,
+            writable: self.writable,
+        }) else {
+            return crate::poll::PollArm::AlwaysReady;
+        };
+        unsafe fn poll_read(ptr: *const ()) -> crate::poll::PollStatus {
+            let o = &*(ptr as *const MqPollOwner);
+            o.mq.poll_status(o.readable, o.writable)
+        }
+        unsafe fn poll_write(ptr: *const ()) -> crate::poll::PollStatus {
+            let o = &*(ptr as *const MqPollOwner);
+            o.mq.poll_status(o.readable, o.writable)
+        }
+        unsafe fn clone_owner(ptr: *const ()) -> *const () {
+            let p = ptr as *const MqPollOwner;
+            alloc::sync::Arc::increment_strong_count(p);
+            ptr
+        }
+        unsafe fn drop_owner(ptr: *const ()) {
+            drop(alloc::sync::Arc::from_raw(ptr as *const MqPollOwner));
+        }
+        let raw = alloc::sync::Arc::into_raw(owner) as *const ();
+        let probe = unsafe {
+            crate::poll::OwnedPollProbe::from_raw_owned(
+                raw,
+                poll_read,
+                poll_write,
+                clone_owner,
+                drop_owner,
+            )
+        };
+        crate::poll::PollArm::Dyn {
+            probe,
+            write_end: false,
+            wait_key: Some(crate::wait_key::WaitKey::PosixMq(self.mq_id)),
+        }
+    }
+
+    fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Ok(VfsStat {
+            dev: 0,
+            ino: self.mq_id,
+            nlink: 1,
+            mode: 0o100600,
+            uid: 0,
+            gid: 0,
+            pad0: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            unused0: 0,
+            unused1: 0,
+            unused2: 0,
+        })
+    }
+
+    fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
+        Some(self.stat())
+    }
+}
+
+impl Drop for MqFile {
+    fn drop(&mut self) {
+        crate::ipc_sysv::mq_release_handle(self.mq_id);
+    }
+}

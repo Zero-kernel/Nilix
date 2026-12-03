@@ -1044,10 +1044,14 @@ fn fork_prepare_child_state(
             return Err(ForkError::MemoryAllocationFailed);
         }
         for (&base, region) in parent_mm.shared_regions.iter() {
-            if child_shared_regions
-                .try_insert(base, Arc::clone(region))
-                .is_err()
-            {
+            let child_region = if region.shm_id.is_some() {
+                region
+                    .try_clone_for_fork()
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?
+            } else {
+                Arc::clone(region)
+            };
+            if child_shared_regions.try_insert(base, child_region).is_err() {
                 return Err(ForkError::MemoryAllocationFailed);
             }
         }
@@ -2962,28 +2966,24 @@ unsafe fn handle_private_anon_page_fault_locked(
     }
 }
 
-/// Shared-anonymous region metadata.  The inner lock is acquired with
-/// `try_lock` by the page-fault path and is never taken under PT_LOCK by
-/// teardown.  The retained heap charges keep metadata admission symmetric with
-/// the existing VMA maps.
+/// Shared-anonymous physical page slot table shared across `MAP_SHARED | MAP_ANONYMOUS`
+/// forks and SysV SHM (`shmget`/`shmat`) attachments.
 #[derive(Debug)]
-pub struct SharedAnonRegion {
-    pub base: usize,
-    pub page_count: usize,
-    pub prot: i32,
+pub struct SharedAnonPages {
+    page_count: usize,
     pages: Mutex<Vec<Option<SharedPage>>>,
     _metadata_charge: mm::HeapCharge,
 }
 
-impl SharedAnonRegion {
-    pub fn try_new(base: usize, length: usize, prot: i32) -> Result<Arc<Self>, ()> {
+impl SharedAnonPages {
+    pub fn try_new(length: usize) -> Result<Arc<Self>, ()> {
         let page_count = length.checked_div(0x1000).ok_or(())?;
         if page_count == 0 || page_count > 1 << 20 {
             return Err(());
         }
 
         // Reserve the complete slot backing before allocation.  The charge is
-        // retained until the region Arc is finally destroyed.
+        // retained until the backing Arc is finally destroyed.
         let bytes = mm::vec_charge_bytes::<Option<SharedPage>>(page_count).map_err(|_| ())?;
         let reservation =
             mm::try_reserve_heap(mm::HeapClass::CoreProcess, bytes).map_err(|_| ())?;
@@ -3002,31 +3002,17 @@ impl SharedAnonRegion {
             return Err(());
         }
         let charge = reservation.commit().map_err(|_| ())?;
-        let region = Self {
-            base,
+        Arc::try_new(Self {
             page_count,
-            prot,
             pages: Mutex::new(pages),
             _metadata_charge: charge,
-        };
-        Arc::try_new(region).map_err(|_| ())
+        })
+        .map_err(|_| ())
     }
 
     #[inline]
-    pub fn slot(&self, index: usize) -> Option<SharedPage> {
-        self.pages.try_lock()?.get(index).copied().flatten()
-    }
-
-    #[inline]
-    pub fn with_slots_try<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> Option<T> {
-        let mut pages = self.pages.try_lock()?;
-        Some(f(&mut pages[..]))
-    }
-
-    #[inline]
-    pub fn with_slots<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> T {
-        let mut pages = self.pages.lock();
-        f(&mut pages[..])
+    pub fn page_count(&self) -> usize {
+        self.page_count
     }
 
     pub fn resident_pages(&self) -> usize {
@@ -3038,7 +3024,7 @@ impl SharedAnonRegion {
     }
 }
 
-impl Drop for SharedAnonRegion {
+impl Drop for SharedAnonPages {
     fn drop(&mut self) {
         // All PTE references must have been removed before this Arc reaches
         // zero.  Release the region pin and the first-toucher cgroup charge
@@ -3072,6 +3058,96 @@ impl Drop for SharedAnonRegion {
         #[cfg(feature = "syscall_test")]
         if let Some(epoch) = release_epoch {
             shared_release_test::complete(epoch, freed);
+        }
+    }
+}
+
+/// Shared-anonymous region metadata.  The inner lock is acquired with
+/// `try_lock` by the page-fault path and is never taken under PT_LOCK by
+/// teardown.  The retained heap charges keep metadata admission symmetric with
+/// the existing VMA maps.
+#[derive(Debug)]
+pub struct SharedAnonRegion {
+    pub base: usize,
+    pub page_count: usize,
+    pub prot: i32,
+    backing: Arc<SharedAnonPages>,
+    /// Set for SysV SHM attachments (`shmat`); `Drop` calls `shm_on_detach`.
+    pub shm_id: Option<i32>,
+}
+
+impl SharedAnonRegion {
+    pub fn try_new(base: usize, length: usize, prot: i32) -> Result<Arc<Self>, ()> {
+        let backing = SharedAnonPages::try_new(length)?;
+        Self::try_new_from_backing(base, prot, backing, None)
+    }
+
+    pub fn try_new_from_backing(
+        base: usize,
+        prot: i32,
+        backing: Arc<SharedAnonPages>,
+        shm_id: Option<i32>,
+    ) -> Result<Arc<Self>, ()> {
+        let page_count = backing.page_count();
+        Arc::try_new(Self {
+            base,
+            page_count,
+            prot,
+            backing,
+            shm_id,
+        })
+        .map_err(|_| ())
+    }
+
+    /// Create a distinct attachment handle for a forked child address space so
+    /// SysV `shm_nattch` tracks each address space accurately and rolls back
+    /// automatically if `fork()` fails before installing the child.
+    pub fn try_clone_for_fork(&self) -> Result<Arc<Self>, ()> {
+        let cloned = Arc::try_new(Self {
+            base: self.base,
+            page_count: self.page_count,
+            prot: self.prot,
+            backing: Arc::clone(&self.backing),
+            shm_id: self.shm_id,
+        })
+        .map_err(|_| ())?;
+        if let Some(id) = self.shm_id {
+            crate::ipc_sysv::shm_on_fork_attach(id);
+        }
+        Ok(cloned)
+    }
+
+    #[inline]
+    pub fn backing_identity(&self) -> usize {
+        Arc::as_ptr(&self.backing) as usize
+    }
+
+    #[inline]
+    pub fn slot(&self, index: usize) -> Option<SharedPage> {
+        self.backing.pages.try_lock()?.get(index).copied().flatten()
+    }
+
+    #[inline]
+    pub fn with_slots_try<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> Option<T> {
+        let mut pages = self.backing.pages.try_lock()?;
+        Some(f(&mut pages[..]))
+    }
+
+    #[inline]
+    pub fn with_slots<T>(&self, f: impl FnOnce(&mut [Option<SharedPage>]) -> T) -> T {
+        let mut pages = self.backing.pages.lock();
+        f(&mut pages[..])
+    }
+
+    pub fn resident_pages(&self) -> usize {
+        self.backing.resident_pages()
+    }
+}
+
+impl Drop for SharedAnonRegion {
+    fn drop(&mut self) {
+        if let Some(shm_id) = self.shm_id {
+            crate::ipc_sysv::shm_on_detach(shm_id);
         }
     }
 }

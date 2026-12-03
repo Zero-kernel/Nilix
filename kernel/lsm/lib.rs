@@ -371,21 +371,6 @@ pub const FEATURE_ABSENT_HOOKS: &[FeatureAbsentHook] = &[
         reason: "sys_mmap returns EOPNOTSUPP for fd >= 0 before any mapping",
     },
     FeatureAbsentHook {
-        hook: "hook_ipc_recv",
-        syscalls: &[70, 243],
-        reason: "no syscall reaches IPC endpoint receive (census API scan); no msgrcv/mq_timedreceive arm",
-    },
-    FeatureAbsentHook {
-        hook: "hook_ipc_send",
-        syscalls: &[68, 69, 71, 240, 241, 242, 244, 245],
-        reason: "no syscall reaches IPC endpoint send (census API scan); no SysV msg*/POSIX mq_* arm",
-    },
-    FeatureAbsentHook {
-        hook: "hook_ipc_shm",
-        syscalls: &[29, 30, 31, 67],
-        reason: "no shmget/shmat/shmctl/shmdt arms",
-    },
-    FeatureAbsentHook {
         hook: "hook_kpatch_disable",
         syscalls: &[],
         reason: "livepatch SUPPORTED=false; no production KernelOps implementor",

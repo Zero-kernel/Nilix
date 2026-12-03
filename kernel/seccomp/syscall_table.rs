@@ -280,6 +280,10 @@ define_syscall_table! {
         (26,  SYS_MSYNC,              Msync,             "msync",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (27,  SYS_MINCORE,            Mincore,           "mincore",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (28,  SYS_MADVISE,            Madvise,           "madvise",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_VM),            reason: ""),
+        // Wave 7: SysV Shared Memory (29-31)
+        (29,  SYS_SHMGET,             Shmget,            "shmget",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (30,  SYS_SHMAT,              Shmat,             "shmat",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (31,  SYS_SHMCTL,             Shmctl,            "shmctl",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (32,  SYS_DUP,                Dup,               "dup",                strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (33,  SYS_DUP2,               Dup2,              "dup2",               strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (34,  SYS_PAUSE,              Pause,             "pause",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -315,6 +319,15 @@ define_syscall_table! {
         (61,  SYS_WAIT4,              Wait4,             "wait4",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_PROC),          reason: ""),
         (62,  SYS_KILL,               Kill,              "kill",               strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Promises(P_PROC_OR_SENDSIG), reason: ""),
         (63,  SYS_UNAME,              Uname,             "uname",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        // Wave 7: SysV Semaphores, SHM detach, Message Queues (64-71)
+        (64,  SYS_SEMGET,             Semget,            "semget",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (65,  SYS_SEMOP,              Semop,             "semop",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (66,  SYS_SEMCTL,             Semctl,            "semctl",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (67,  SYS_SHMDT,              Shmdt,             "shmdt",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (68,  SYS_MSGGET,             Msgget,            "msgget",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (69,  SYS_MSGSND,             Msgsnd,            "msgsnd",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (70,  SYS_MSGRCV,             Msgrcv,            "msgrcv",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (71,  SYS_MSGCTL,             Msgctl,            "msgctl",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // File descriptors, durability, filesystem operations
         (72,  SYS_FCNTL,              Fcntl,             "fcntl",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (73,  SYS_FLOCK,              Flock,             "flock",              strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -440,6 +453,7 @@ define_syscall_table! {
         (213, SYS_EPOLL_CREATE,       EpollCreate,       "epoll_create",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (217, SYS_GETDENTS64,         Getdents64,        "getdents64",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_RPATH),         reason: ""),
         (218, SYS_SET_TID_ADDRESS,    SetTidAddress,     "set_tid_address",    strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_THREAD),        reason: ""),
+        (220, SYS_SEMTIMEDOP,         Semtimedop,        "semtimedop",         strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (221, SYS_FADVISE64,          Fadvise64,         "fadvise64",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         // POSIX timers & clocks (N2.6b)
         (222, SYS_TIMER_CREATE,       TimerCreate,       "timer_create",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
@@ -456,6 +470,13 @@ define_syscall_table! {
         (233, SYS_EPOLL_CTL,          EpollCtl,          "epoll_ctl",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (234, SYS_TGKILL,             Tgkill,            "tgkill",             strict: false, drop_proc: true,  status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (235, SYS_UTIMES,             Utimes,            "utimes",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        // Wave 7: POSIX Message Queues (240-245)
+        (240, SYS_MQ_OPEN,            MqOpen,            "mq_open",            strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (241, SYS_MQ_UNLINK,          MqUnlink,          "mq_unlink",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (242, SYS_MQ_TIMEDSEND,       MqTimedsend,       "mq_timedsend",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (243, SYS_MQ_TIMEDRECEIVE,    MqTimedreceive,    "mq_timedreceive",    strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (244, SYS_MQ_NOTIFY,          MqNotify,          "mq_notify",          strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
+        (245, SYS_MQ_GETSETATTR,      MqGetsetattr,      "mq_getsetattr",      strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),
         (247, SYS_WAITID,             Waitid,            "waitid",             strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Promises(P_PROC),          reason: ""),
         // Wave 6: inotify (253-255)
         (253, SYS_INOTIFY_INIT,       InotifyInit,       "inotify_init",       strict: false, drop_proc: false, status: Dispatched,            pledge: PledgePolicy::Unpledged,                 reason: ""),

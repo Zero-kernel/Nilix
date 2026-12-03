@@ -67,6 +67,8 @@ pub enum WaitKey {
     Inotify(u64),
     /// Wave 6: `fanotify(7)` instance readiness (keyed by `FanotifyInstance::id`).
     Fanotify(u64),
+    /// Wave 7: POSIX message queue readiness (keyed by `PosixMq::id`).
+    PosixMq(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -90,6 +92,7 @@ impl WaitKey {
             Self::Flock(id) => (11, id),
             Self::Inotify(id) => (13, id),
             Self::Fanotify(id) => (14, id),
+            Self::PosixMq(id) => (15, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

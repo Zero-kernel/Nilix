@@ -71,7 +71,7 @@ pub fn arm(region: &SharedAnonRegion, pid: usize, generation: u64, root: usize) 
             owner: (pid, generation),
             root,
             owner_cpu: cpu_local::current_cpu_id(),
-            region: region as *const SharedAnonRegion as usize,
+            region: region.backing_identity(),
             reaper: (0, 0),
             reaper_cpu: 0,
             churn: 0,

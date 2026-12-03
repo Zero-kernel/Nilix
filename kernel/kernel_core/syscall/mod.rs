@@ -62,6 +62,7 @@ mod fs;
 mod fs_notify;
 mod futex;
 mod helpers;
+mod ipc_sysv;
 mod memory;
 mod modern;
 mod net_ioctl;
@@ -95,6 +96,8 @@ use fs_notify::*;
 use futex::*;
 #[allow(unused_imports)]
 use helpers::*;
+#[allow(unused_imports)]
+use ipc_sysv::*;
 #[allow(unused_imports)]
 use memory::*;
 #[allow(unused_imports)]
@@ -358,6 +361,9 @@ pub enum SyscallError {
     EOVERFLOW = -75, // 值溢出 (value too large for data type)
     // Wave 6: Extended attributes (Linux ENODATA / ENOATTR = 61)
     ENODATA = -61, // 无可用扩展属性数据
+    // Wave 7: SysV IPC (Linux ENOMSG = 42, EIDRM = 43)
+    ENOMSG = -42, // 无所需类型的消息
+    EIDRM = -43,  // IPC 标识符已删除
 }
 
 impl SyscallError {
@@ -2929,6 +2935,53 @@ fn syscall_dispatcher_full(
                 arg3 as i32,
                 arg4 as *const u8,
             ),
+            // Wave 7: SysV IPC (29-31, 64-71, 220) and POSIX Message Queues (240-245)
+            Sc::Shmget => sys_shmget(arg0 as i32, arg1 as usize, arg2 as i32),
+            Sc::Shmat => sys_shmat(arg0 as i32, arg1 as usize, arg2 as i32),
+            Sc::Shmctl => sys_shmctl(arg0 as i32, arg1 as i32, arg2 as *mut u8),
+            Sc::Shmdt => sys_shmdt(arg0 as usize),
+            Sc::Semget => sys_semget(arg0 as i32, arg1 as i32, arg2 as i32),
+            Sc::Semop => sys_semop(arg0 as i32, arg1 as *const u8, arg2 as usize),
+            Sc::Semctl => sys_semctl(arg0 as i32, arg1 as i32, arg2 as i32, arg3 as usize),
+            Sc::Semtimedop => sys_semtimedop(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as usize,
+                arg3 as *const u8,
+            ),
+            Sc::Msgget => sys_msgget(arg0 as i32, arg1 as i32),
+            Sc::Msgsnd => sys_msgsnd(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3 as i32),
+            Sc::Msgrcv => sys_msgrcv(
+                arg0 as i32,
+                arg1 as *mut u8,
+                arg2 as usize,
+                arg3 as i64,
+                arg4 as i32,
+            ),
+            Sc::Msgctl => sys_msgctl(arg0 as i32, arg1 as i32, arg2 as *mut u8),
+            Sc::MqOpen => sys_mq_open(
+                arg0 as *const u8,
+                arg1 as i32,
+                arg2 as u32,
+                arg3 as *const u8,
+            ),
+            Sc::MqUnlink => sys_mq_unlink(arg0 as *const u8),
+            Sc::MqTimedsend => sys_mq_timedsend(
+                arg0 as i32,
+                arg1 as *const u8,
+                arg2 as usize,
+                arg3 as u32,
+                arg4 as *const u8,
+            ),
+            Sc::MqTimedreceive => sys_mq_timedreceive(
+                arg0 as i32,
+                arg1 as *mut u8,
+                arg2 as usize,
+                arg3 as *mut u32,
+                arg4 as *const u8,
+            ),
+            Sc::MqNotify => sys_mq_notify(arg0 as i32, arg1 as *const u8),
+            Sc::MqGetsetattr => sys_mq_getsetattr(arg0 as i32, arg1 as *const u8, arg2 as *mut u8),
             Sc::Getdents64 => sys_getdents64(
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -4599,5 +4652,317 @@ mod wave5_syscall_tests {
         fs_notify::emit_vfs_event(99, 300, None, fs_notify::IN_ATTRIB, 0, None);
         assert!(!inst.poll_status().readable);
         fs_notify::close_inotify(id);
+    }
+
+    #[test]
+    fn wave7_all_18_p1_ipc_syscalls_dispatched_in_table() {
+        use seccomp::syscall_table::{lookup, DispatchStatus, DispatchedSyscall};
+        let expected: &[(u64, &str)] = &[
+            (29, "shmget"),
+            (30, "shmat"),
+            (31, "shmctl"),
+            (64, "semget"),
+            (65, "semop"),
+            (66, "semctl"),
+            (67, "shmdt"),
+            (68, "msgget"),
+            (69, "msgsnd"),
+            (70, "msgrcv"),
+            (71, "msgctl"),
+            (220, "semtimedop"),
+            (240, "mq_open"),
+            (241, "mq_unlink"),
+            (242, "mq_timedsend"),
+            (243, "mq_timedreceive"),
+            (244, "mq_notify"),
+            (245, "mq_getsetattr"),
+        ];
+        for &(nr, name) in expected {
+            let spec = lookup(nr).unwrap_or_else(|| panic!("missing syscall {nr} ({name})"));
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.dispatch, DispatchStatus::Dispatched);
+            assert!(DispatchedSyscall::from_nr(nr).is_some());
+        }
+    }
+
+    #[test]
+    fn wave7_sysv_shm_create_stat_set_rmid_and_attach_refcount() {
+        use crate::ipc_sysv;
+        let ns = 7001u64;
+        let id = ipc_sysv::shm_get(
+            ns,
+            0x7101,
+            4096,
+            ipc_sysv::IPC_CREAT | ipc_sysv::IPC_EXCL | 0o600,
+            100,
+            1000,
+            1000,
+            false,
+        )
+        .expect("shm_get create");
+        assert_eq!(
+            ipc_sysv::shm_get(
+                ns,
+                0x7101,
+                4096,
+                ipc_sysv::IPC_CREAT | ipc_sysv::IPC_EXCL | 0o600,
+                100,
+                1000,
+                1000,
+                false,
+            ),
+            Err(SyscallError::EEXIST)
+        );
+        // Unprivileged foreign UID (even numeric 0 without CAP_IPC_OWNER) must fail DAC.
+        assert_eq!(
+            ipc_sysv::shm_stat(ns, id, 0, 0, false).err(),
+            Some(SyscallError::EACCES)
+        );
+        // W^X: writable + executable attachment must be rejected.
+        assert_eq!(
+            ipc_sysv::shm_prepare_attach(ns, id, false, true, 100, 1000, 1000, false).err(),
+            Some(SyscallError::EACCES)
+        );
+        // Read-only executable attachment without exec bit on mode 0600 must be rejected.
+        assert_eq!(
+            ipc_sysv::shm_prepare_attach(ns, id, true, true, 100, 1000, 1000, false).err(),
+            Some(SyscallError::EACCES)
+        );
+        let (len, _backing, attach_token) =
+            ipc_sysv::shm_prepare_attach(ns, id, false, false, 100, 1000, 1000, false)
+                .expect("prepare attach");
+        assert_eq!(len, 4096);
+        let ds = ipc_sysv::shm_stat(ns, id, 1000, 1000, false).expect("shm_stat");
+        assert_eq!(ds.shm_nattch, 1);
+        assert_eq!(ds.shm_segsz, 4096);
+        // Mark RMID while attached: segment stays alive until detach.
+        ipc_sysv::shm_rmid(ns, id, 1000, false).expect("shm_rmid");
+        assert!(ipc_sysv::shm_stat(ns, id, 1000, 1000, false).is_ok());
+        // Dropping the RAII attach_token decrements nattch exactly once and reaps.
+        drop(attach_token);
+        assert_eq!(
+            ipc_sysv::shm_stat(ns, id, 1000, 1000, false).err(),
+            Some(SyscallError::EINVAL)
+        );
+    }
+
+    #[test]
+    fn wave7_sysv_sem_atomic_multiop_and_undo_exit_reversal() {
+        use crate::ipc_sysv;
+        let ns = 7002u64;
+        let semid = ipc_sysv::sem_get(
+            ns,
+            0x7202,
+            2,
+            ipc_sysv::IPC_CREAT | ipc_sysv::IPC_EXCL | 0o660,
+            1000,
+            1000,
+            false,
+        )
+        .expect("sem_get");
+        ipc_sysv::sem_ctl_setall(ns, semid, &[2, 1], 42, 1000, 1000, false).expect("SETALL");
+        // Atomic multi-op that fails on second op with IPC_NOWAIT must NOT mutate sem 0!
+        let bad_ops = [
+            ipc_sysv::Sembuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: ipc_sysv::IPC_NOWAIT as i16,
+            },
+            ipc_sysv::Sembuf {
+                sem_num: 1,
+                sem_op: -5,
+                sem_flg: ipc_sysv::IPC_NOWAIT as i16,
+            },
+        ];
+        assert_eq!(
+            ipc_sysv::sem_timedop(ns, semid, &bad_ops, None, 42, 1000, 1000, false),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(
+            ipc_sysv::sem_ctl_single(ns, semid, 0, ipc_sysv::GETVAL, 0, 42, 1000, 1000, false),
+            Ok(2)
+        );
+
+        // SEM_UNDO decrement by tgid 9999 must revert when tgid 9999 exits.
+        let undo_ops = [ipc_sysv::Sembuf {
+            sem_num: 0,
+            sem_op: -2,
+            sem_flg: ipc_sysv::SEM_UNDO,
+        }];
+        ipc_sysv::sem_timedop(ns, semid, &undo_ops, None, 9999, 1000, 1000, false)
+            .expect("semop undo");
+        assert_eq!(
+            ipc_sysv::sem_ctl_single(ns, semid, 0, ipc_sysv::GETVAL, 0, 42, 1000, 1000, false),
+            Ok(0)
+        );
+        ipc_sysv::exit_sem_undo(9999);
+        assert_eq!(
+            ipc_sysv::sem_ctl_single(ns, semid, 0, ipc_sysv::GETVAL, 0, 42, 1000, 1000, false),
+            Ok(2)
+        );
+        // SETVAL must clear pending SEM_UNDO so a subsequent exit does not mutate the reset value.
+        ipc_sysv::sem_timedop(ns, semid, &undo_ops, None, 9998, 1000, 1000, false)
+            .expect("semop undo 2");
+        ipc_sysv::sem_ctl_single(ns, semid, 0, ipc_sysv::SETVAL, 5, 42, 1000, 1000, false)
+            .expect("SETVAL reset");
+        ipc_sysv::exit_sem_undo(9998);
+        assert_eq!(
+            ipc_sysv::sem_ctl_single(ns, semid, 0, ipc_sysv::GETVAL, 0, 42, 1000, 1000, false),
+            Ok(5)
+        );
+        ipc_sysv::sem_ctl_rmid(ns, semid, 1000, false).expect("sem_rmid");
+    }
+
+    #[test]
+    fn wave7_sysv_msg_typed_receive_and_noerror() {
+        use crate::ipc_sysv;
+        let ns = 7003u64;
+        let qid = ipc_sysv::msg_get(
+            ns,
+            0x7303,
+            ipc_sysv::IPC_CREAT | ipc_sysv::IPC_EXCL | 0o600,
+            1000,
+            1000,
+            false,
+        )
+        .expect("msg_get");
+        ipc_sysv::msg_send(
+            ns,
+            qid,
+            10,
+            b"ten",
+            ipc_sysv::IPC_NOWAIT,
+            50,
+            1000,
+            1000,
+            false,
+        )
+        .expect("send 10");
+        ipc_sysv::msg_send(
+            ns,
+            qid,
+            5,
+            b"five!",
+            ipc_sysv::IPC_NOWAIT,
+            50,
+            1000,
+            1000,
+            false,
+        )
+        .expect("send 5");
+        // msgtyp = -10 selects lowest mtype <= 10 (mtype 5).
+        let (t, data) = ipc_sysv::msg_recv(
+            ns,
+            qid,
+            16,
+            -10,
+            ipc_sysv::IPC_NOWAIT,
+            50,
+            1000,
+            1000,
+            false,
+        )
+        .expect("recv lowest <= 10");
+        assert_eq!(t, 5);
+        assert_eq!(data.as_slice(), b"five!");
+        // Without MSG_NOERROR, short buffer returns E2BIG and preserves message.
+        assert_eq!(
+            ipc_sysv::msg_recv(ns, qid, 2, 10, ipc_sysv::IPC_NOWAIT, 50, 1000, 1000, false).err(),
+            Some(SyscallError::E2BIG)
+        );
+        // With MSG_NOERROR, truncates cleanly to 2 bytes.
+        let (t2, data2) = ipc_sysv::msg_recv(
+            ns,
+            qid,
+            2,
+            10,
+            ipc_sysv::IPC_NOWAIT | ipc_sysv::MSG_NOERROR,
+            50,
+            1000,
+            1000,
+            false,
+        )
+        .expect("recv truncated");
+        assert_eq!(t2, 10);
+        assert_eq!(data2.as_slice(), b"te");
+        ipc_sysv::msg_ctl_rmid(ns, qid, 1000, false).expect("msg_rmid");
+    }
+
+    #[test]
+    fn wave7_posix_mq_priority_ordering_and_unlink_lifetime() {
+        use crate::ipc_sysv;
+        let ns = 7004u64;
+        let id = ipc_sysv::mq_open(
+            ns,
+            "/wave7_test_mq",
+            ipc_sysv::O_RDWR_MQ | ipc_sysv::O_CREAT_MQ | ipc_sysv::O_EXCL_MQ,
+            0o666,
+            0o077, // umask strips group/other bits -> effective 0600
+            Some(ipc_sysv::MqAttr {
+                mq_flags: 0,
+                mq_maxmsg: 4,
+                mq_msgsize: 64,
+                mq_curmsgs: 0,
+                _pad: [0; 4],
+            }),
+            1000,
+            1000,
+            false,
+        )
+        .expect("mq_open");
+        // Foreign user (even numeric 0 without CAP_DAC_OVERRIDE/CAP_SYS_ADMIN) is rejected.
+        assert_eq!(
+            ipc_sysv::mq_open(
+                ns,
+                "/wave7_test_mq",
+                ipc_sysv::O_RDONLY_MQ,
+                0,
+                0,
+                None,
+                0,
+                0,
+                false,
+            ),
+            Err(SyscallError::EACCES)
+        );
+        assert_eq!(
+            ipc_sysv::mq_unlink(ns, "/wave7_test_mq", 2000, false),
+            Err(SyscallError::EPERM)
+        );
+        let mq = ipc_sysv::get_mq(id).expect("get_mq");
+        mq.timedsend(b"low", 1, true, None).expect("send low");
+        mq.timedsend(b"high", 10, true, None).expect("send high");
+        mq.timedsend(b"mid", 5, true, None).expect("send mid");
+        assert!(mq.poll_status(true, true).readable);
+
+        // Unlink by owner removes name lookup while existing open handle still works.
+        ipc_sysv::mq_unlink(ns, "/wave7_test_mq", 1000, false).expect("mq_unlink");
+        assert_eq!(
+            ipc_sysv::mq_open(
+                ns,
+                "/wave7_test_mq",
+                ipc_sysv::O_RDONLY_MQ,
+                0,
+                0,
+                None,
+                1000,
+                1000,
+                false,
+            ),
+            Err(SyscallError::ENOENT)
+        );
+        let (p1, d1) = mq.timedreceive(64, true, None).expect("recv 1");
+        let (p2, d2) = mq.timedreceive(64, true, None).expect("recv 2");
+        let (p3, d3) = mq.timedreceive(64, true, None).expect("recv 3");
+        assert_eq!((p1, d1.as_slice()), (10, &b"high"[..]));
+        assert_eq!((p2, d2.as_slice()), (5, &b"mid"[..]));
+        assert_eq!((p3, d3.as_slice()), (1, &b"low"[..]));
+        assert_eq!(
+            mq.timedreceive(64, true, None).err(),
+            Some(SyscallError::EAGAIN)
+        );
+
+        ipc_sysv::mq_release_handle(id);
+        assert!(ipc_sysv::get_mq(id).is_none());
     }
 }

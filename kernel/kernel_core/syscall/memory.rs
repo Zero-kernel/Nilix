@@ -4559,6 +4559,132 @@ pub fn run_stack_window_exclusion_self_test() {
     );
 }
 
+/// Wave 7: Attach a SysV shared-memory backing (`SharedAnonPages`) into the
+/// current process's virtual address space, reusing Nilix's demand-paged
+/// `SharedAnonRegion` machinery.
+pub(crate) fn mmap_attach_shared_backing(
+    addr_hint: usize,
+    length_aligned: usize,
+    prot: i32,
+    fixed: bool,
+    remap: bool,
+    backing: Arc<crate::fork::SharedAnonPages>,
+    attach_token: crate::ipc_sysv::ShmAttachToken,
+) -> Result<usize, SyscallError> {
+    if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
+        return Err(SyscallError::EACCES);
+    }
+    if length_aligned == 0 || (length_aligned & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if fixed && (addr_hint == 0 || (addr_hint & 0xfff) != 0) {
+        return Err(SyscallError::EINVAL);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    let arm = if remap {
+        MmapArm::Fixed
+    } else if fixed {
+        MmapArm::Exact
+    } else if addr_hint == 0 {
+        MmapArm::Auto
+    } else {
+        MmapArm::Hint
+    };
+
+    if remap {
+        evict_map_fixed_overlaps(&process, pid, addr_hint, length_aligned)?;
+    }
+
+    let proc = process.lock();
+    let mm_arc = Arc::clone(&proc.mm);
+    let mut mm = mm_arc.lock();
+    if mm.fork_in_progress {
+        return Err(SyscallError::EAGAIN);
+    }
+    let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+    if rlim_as != crate::process::RLIM_INFINITY {
+        let current_as = mm
+            .vm_charged_bytes
+            .saturating_add(mm.elf_charged_bytes)
+            .saturating_add(length_aligned as u64);
+        if current_as > rlim_as {
+            return Err(SyscallError::ENOMEM);
+        }
+    }
+    if mm.mmap_regions.len() >= MAX_MAP_COUNT {
+        return Err(SyscallError::ENOMEM);
+    }
+
+    let first = match arm {
+        MmapArm::Auto => auto_mmap_base(&mm, length_aligned)?,
+        MmapArm::Hint => addr_hint & !0xfff,
+        MmapArm::Exact | MmapArm::Fixed => addr_hint,
+    };
+    let (base, end, update_next) = match check_mmap_range(&mm, first, length_aligned) {
+        Ok(end) => (first, end, arm == MmapArm::Auto),
+        Err(error) => {
+            if let Some(errno) = mmap_range_errno(arm, error) {
+                return Err(errno);
+            }
+            let auto_base = auto_mmap_base(&mm, length_aligned)?;
+            let auto_end = check_mmap_range(&mm, auto_base, length_aligned)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            (auto_base, auto_end, true)
+        }
+    };
+
+    let shm_id = attach_token.shm_id().ok_or(SyscallError::EINVAL)?;
+    let region =
+        crate::fork::SharedAnonRegion::try_new_from_backing(base, prot, backing, Some(shm_id))
+            .map_err(|_| SyscallError::ENOMEM)?;
+    // Transfer single nattch ownership from `attach_token` to `region`: any
+    // subsequent failure drops `region` and calls `shm_on_detach` exactly once.
+    let _ = attach_token.disarm();
+    mm.reserve_shared_fault_pt(Some((base, length_aligned)))
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    let prot_flags = mmap_prot_to_flags(prot);
+    let entry = MmapEntry::from_len_flags(length_aligned, prot_flags | MMAP_REGION_FLAG_SHARED);
+    if mm.mmap_regions.try_insert(base, entry).is_err() {
+        mm.reclaim_empty_shared_fault_pt_capacity();
+        return Err(SyscallError::ENOMEM);
+    }
+    if mm.shared_regions.try_insert(base, region).is_err() {
+        mm.mmap_regions.remove(&base);
+        mm.reclaim_empty_shared_fault_pt_capacity();
+        return Err(SyscallError::ENOMEM);
+    }
+    if update_next && mm.next_mmap_addr < end {
+        mm.next_mmap_addr = end;
+    }
+    Ok(base)
+}
+
+/// Wave 7: Detach a SysV shared-memory segment previously attached at `addr`.
+/// Returns the detached `shm_id` on success.
+pub(crate) fn detach_shm_mapping(addr: usize) -> Result<i32, SyscallError> {
+    if addr == 0 || (addr & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let (len, shm_id) = {
+        let proc = process.lock();
+        let mm = proc.mm.lock();
+        let Some(region) = mm.shared_regions.get(&addr) else {
+            return Err(SyscallError::EINVAL);
+        };
+        let Some(id) = region.shm_id else {
+            return Err(SyscallError::EINVAL);
+        };
+        (region.page_count.saturating_mul(0x1000), id)
+    };
+    sys_munmap(addr, len, Some(&process))?;
+    Ok(shm_id)
+}
+
 /// sys_mmap - 内存映射
 ///
 /// 使用当前进程的地址空间进行映射，确保进程隔离

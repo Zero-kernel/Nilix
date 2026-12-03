@@ -79,6 +79,7 @@ pub mod fpu;
 pub mod fs_context;
 pub mod fs_notify;
 pub mod ipc_namespace;
+pub mod ipc_sysv;
 pub mod kstack_flush;
 #[cfg(feature = "mitigation_probe")]
 mod mitigation_probe;
@@ -120,7 +121,7 @@ pub use elf_loader::{
 // and the usermode_test boot diagnostic (the real M0 musl gate path).
 pub use fork::{
     create_fresh_address_space, create_kpti_user_pml4, free_kpti_user_pml4, sys_fork, ForkError,
-    ForkResult, SharedAnonRegion, SharedFaultResult, SharedPage, PAGE_REF_COUNT,
+    ForkResult, SharedAnonPages, SharedAnonRegion, SharedFaultResult, SharedPage, PAGE_REF_COUNT,
 };
 pub use process::{
     add_supplementary_group,
