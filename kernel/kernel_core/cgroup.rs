@@ -81,7 +81,7 @@ pub const MAX_CGROUP_DEPTH: u32 = 8;
 pub const MAX_CGROUPS: usize = 4096;
 
 // ============================================================================
-// Exact-lifetime cgroup Arc admission (RF180-45)
+// Exact-lifetime cgroup Arc admission
 // ============================================================================
 
 /// The slot table is the physical cgroup-Arc bound, not merely the registry
@@ -406,7 +406,7 @@ pub fn mem_unpin_underflow_peek() -> u64 {
 }
 
 // ============================================================================
-// RF178-12 FIX: synchronous, allocation-free #PF memory charging
+// Synchronous, allocation-free #PF memory charging
 // ============================================================================
 
 const FAULT_CHARGE_CHAIN_CAPACITY: usize = MAX_CGROUP_DEPTH as usize + 1;
@@ -975,7 +975,7 @@ pub struct CgroupStats {
     pub ports_current: AtomicU64,
     /// J2-8: Number of times ports.max was hit.
     pub ports_events_max: AtomicU32,
-    /// R170-2 FIX: number of live FD charges KEYED to this cgroup id —
+    /// Number of live FD charges KEYED to this cgroup id —
     /// controller-INDEPENDENT (incremented at the charge ORIGIN even when
     /// this node has the FILES controller disabled and the display counter
     /// `fds_current` therefore stays 0). The `delete_cgroup` gate samples
@@ -991,7 +991,7 @@ pub struct CgroupStats {
     /// double-uncharge saturates DOWNWARD → the gate goes transiently
     /// lenient, never permanently blocked.
     pub fds_pinned: AtomicU64,
-    /// R170-2 FIX: number of live ephemeral-port charges KEYED to this cgroup
+    /// Number of live ephemeral-port charges KEYED to this cgroup
     /// id — controller-independent twin of `fds_pinned` for the NET family
     /// (see its doc). This is the LIVE R170-2 instance: `PortBinding.
     /// charged_cgroup` stores the bare leaf id while a NET-disabled leaf's
@@ -1021,7 +1021,7 @@ pub struct CgroupStats {
     /// charge/uncharge sequence) — see `run_cgroup_mem_pinned_delete_gate_self_test`
     /// for the gate behavior itself.
     ///
-    /// SATURATION CAVEAT (M2-1 SLICE-2, lens "SATURATING-UNPIN-MASKING"):
+    /// SATURATION CAVEAT (SLICE-2, lens "SATURATING-UNPIN-MASKING"):
     /// unpin is `saturating_sub`, so `mem_pinned == 0` is NECESSARY but NOT
     /// SUFFICIENT to prove reconciliation — it is satisfied by BOTH a true
     /// telescope (Σpin == Σunpin) AND an over-uncharge bug (Σunpin > Σpin), whose
@@ -1061,7 +1061,7 @@ impl CgroupStats {
             fds_events_max: AtomicU32::new(0),
             ports_current: AtomicU64::new(0),
             ports_events_max: AtomicU32::new(0),
-            // R170-2: origin-keyed pinned counters (delete-gate, not display).
+            // Origin-keyed pinned counters (delete-gate, not display).
             fds_pinned: AtomicU64::new(0),
             ports_pinned: AtomicU64::new(0),
             // M2-1 SLICE-2: origin-keyed MEMORY pin (delete-gate, not display).
@@ -1100,13 +1100,13 @@ impl CgroupStats {
         self.cpu_time_ns.fetch_add(delta_ns, Ordering::Relaxed);
     }
 
-    // R77-2 FIX: Removed set_memory_current() which used bare store().
+    // Removed set_memory_current which used bare store.
     // Memory accounting is now exclusively through try_charge_memory()/uncharge_memory()
     // to prevent CAS overwrites. Use get_memory_current() for read-only access.
 
     /// Returns current memory usage (read-only snapshot).
     ///
-    /// # R77-2 FIX
+    /// # FIX
     ///
     /// This replaces the old `set_memory_current()` which used bare `store()`
     /// and could overwrite in-flight CAS updates from `try_charge_memory()`.
@@ -1138,7 +1138,7 @@ impl CgroupStats {
 
     /// Decrements the attached task count (saturating at zero).
     ///
-    /// # R110-1 FIX: Saturating decrement via `fetch_update`
+    /// # FIX: Saturating decrement via `fetch_update`
     ///
     /// Bare `fetch_sub(1)` could wrap `pids_current` to `u64::MAX` if called
     /// when the counter is already 0 (double-exit race, cgroup migration during
@@ -1159,7 +1159,7 @@ impl CgroupStats {
     }
 
     /// J2-7: Decrements the FD count (saturating at zero), mirroring
-    /// `decrement_pids` (R110-1) so a double-uncharge / migration race can never
+    /// `decrement_pids` so a double-uncharge / migration race can never
     /// wrap `fds_current` to `u64::MAX`.
     #[inline]
     fn decrement_fds(&self, n: u64) {
@@ -1189,7 +1189,7 @@ impl CgroupStats {
             });
     }
 
-    /// R170-2: pin/unpin `n` origin-keyed charges of the given family on THIS
+    /// Pin/unpin `n` origin-keyed charges of the given family on THIS
     /// node (controller-independent; saturating on unpin — see the field docs).
     #[inline]
     fn pin_origin(&self, pinned: &AtomicU64, n: u64) {
@@ -1198,7 +1198,7 @@ impl CgroupStats {
         });
     }
 
-    /// R170-2: saturating unpin (see `pin_origin`).
+    /// Saturating unpin (see `pin_origin`).
     #[inline]
     fn unpin_origin(&self, pinned: &AtomicU64, n: u64) {
         let _ = pinned.fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
@@ -1317,7 +1317,7 @@ struct CpuQuotaState {
     throttled_until_ns: AtomicU64,
     /// Number of times this cgroup has been throttled
     throttle_events: AtomicU64,
-    /// R110-2 FIX: True while the CAS winner is resetting per-period counters.
+    /// True while the CAS winner is resetting per-period counters.
     /// Chargers that observe `refreshing == true` skip charging for this tick
     /// (fail-closed: the tick is lost, which is the same behavior as lock
     /// contention on the limits mutex — documented as safe in charge_cpu_quota).
@@ -1341,7 +1341,7 @@ impl CpuQuotaState {
     /// Called before charging or checking throttle state to ensure
     /// we're accounting against the correct period.
     ///
-    /// # R110-2 FIX: SMP-safe window refresh via refresh lock + CAS
+    /// # FIX: SMP-safe window refresh via refresh lock + CAS
     ///
     /// The refresh lock (`refreshing: AtomicBool`) is acquired **before** the
     /// CAS on `period_start_ns`.  This ensures that:
@@ -1422,7 +1422,7 @@ pub enum CpuQuotaStatus {
     /// Quota exceeded; cgroup is throttled until the specified time (ns).
     /// The delta WAS accumulated (or coasted inside a live throttle window).
     Throttled(u64),
-    /// R170-3 FIX: NOTHING was accumulated — the registry lookup or a
+    /// NOTHING was accumulated — the registry lookup or a
     /// per-node `limits` lock was contended and `charge_cpu_quota` bailed
     /// BEFORE any `period_usage_ns` motion (guaranteed by its snapshot-first
     /// phase structure). The payload is a retry hint like `Throttled`'s.
@@ -1763,7 +1763,7 @@ pub struct CgroupNode {
     /// Manual reference count for external tracking.
     ref_count: AtomicU32,
 
-    /// R77-1 FIX: Deletion flag to block late attaches after removal is initiated.
+    /// Deletion flag to block late attaches after removal is initiated.
     ///
     /// This prevents the race where a thread holds an old Arc<CgroupNode> and
     /// attempts to attach_task() after delete_cgroup() has verified emptiness
@@ -1771,7 +1771,7 @@ pub struct CgroupNode {
     /// attaches could create orphaned tasks in an unregistered cgroup.
     deleted: AtomicBool,
 
-    /// P1-3: Delegated owner UID for this cgroup subtree.
+    /// Delegated owner UID for this cgroup subtree.
     ///
     /// When set, the specified UID may manage this cgroup and all its
     /// descendants (create/delete children, set limits, migrate tasks)
@@ -1814,9 +1814,9 @@ impl CgroupNode {
                 processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 membership_frozen: AtomicBool::new(false),
                 ref_count: AtomicU32::new(1),
-                deleted: AtomicBool::new(false),     // R77-1 FIX
-                delegate_uid: Mutex::new(None),      // P1-3
-                cpu_quota: CpuQuotaState::new(),     // F.2: CPU quota tracking
+                deleted: AtomicBool::new(false),
+                delegate_uid: Mutex::new(None),
+                cpu_quota: CpuQuotaState::new(), // F.2: CPU quota tracking
                 io_throttle: IoThrottleState::new(), // F.2: IO throttle state
             },
             allocator,
@@ -1888,7 +1888,7 @@ impl CgroupNode {
     }
 
     // ==================================================================
-    // P1-3: Cgroup Delegation
+    // Cgroup Delegation
     // ==================================================================
 
     /// Returns the delegate UID for this cgroup, if any.
@@ -1903,7 +1903,7 @@ impl CgroupNode {
         if self.delegate_uid() == Some(uid) {
             return true;
         }
-        // R169-L4 FIX: Bound the ancestor walk by MAX_CGROUP_DEPTH — the backstop
+        // Bound the ancestor walk by MAX_CGROUP_DEPTH — the backstop
         // every other cgroup ancestor walk uses — so a corrupted/cyclic parent
         // chain cannot spin forever. The hierarchy is depth-capped at create time
         // (MAX_CGROUP_DEPTH), so this never truncates a legitimate chain.
@@ -1922,7 +1922,7 @@ impl CgroupNode {
         false
     }
 
-    /// P1-3: Validate that `updated` limits do not exceed the effective ancestor limits.
+    /// Validate that `updated` limits do not exceed the effective ancestor limits.
     ///
     /// Called when a delegated (non-root) user sets limits.  Walks the full
     /// ancestor chain and finds the tightest (most restrictive) configured
@@ -1944,7 +1944,7 @@ impl CgroupNode {
         let mut eff_ports_max: Option<u64> = None;
         let mut eff_vfs_dir_max: Option<u64> = None;
 
-        // R169-L4 FIX: bound the ancestor walk by MAX_CGROUP_DEPTH (mirrors the
+        // Bound the ancestor walk by MAX_CGROUP_DEPTH (mirrors the
         // other cgroup ancestor walks) so a corrupted/cyclic parent chain cannot
         // spin forever. Depth-capped at create time, so legitimate chains fit.
         let mut depth: u32 = 0;
@@ -2155,7 +2155,7 @@ impl CgroupNode {
             return Err(CgroupError::DepthLimit);
         }
 
-        // R111-1 FIX: Use fetch_update + checked_add to prevent wrapping to 0
+        // Use fetch_update + checked_add to prevent wrapping to 0
         // on u64 overflow.  A bare fetch_add wraps the counter past 0 (root cgroup
         // ID), which would shadow the root cgroup in the registry.  This follows the
         // R105-5 pattern established for IPC endpoint IDs and socket IDs.
@@ -2191,9 +2191,9 @@ impl CgroupNode {
                 processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 membership_frozen: AtomicBool::new(false),
                 ref_count: AtomicU32::new(1),
-                deleted: AtomicBool::new(false),     // R77-1 FIX
-                delegate_uid: Mutex::new(None),      // P1-3
-                cpu_quota: CpuQuotaState::new(),     // F.2: CPU quota tracking
+                deleted: AtomicBool::new(false),
+                delegate_uid: Mutex::new(None),
+                cpu_quota: CpuQuotaState::new(), // F.2: CPU quota tracking
                 io_throttle: IoThrottleState::new(), // F.2: IO throttle state
             },
             allocator,
@@ -2221,7 +2221,7 @@ impl CgroupNode {
             },
         }
 
-        // RF180-45: prepare both detached backings with no cgroup lock held,
+        // Prepare both detached backings with no cgroup lock held,
         // then revalidate and publish under canonical registry -> children
         // order. Concurrent creators may stale either prepared capacity; the
         // loop retries without mutating membership or dropping an owner under a
@@ -2460,11 +2460,11 @@ impl CgroupNode {
     ///
     /// # Errors
     ///
-    /// * `NotFound` - Cgroup is being deleted (R77-1 FIX)
+    /// * `NotFound` - Cgroup is being deleted
     /// * `TaskAlreadyAttached` - Task is already in this cgroup
     /// * `PidsLimitExceeded` - Would exceed pids.max
     ///
-    /// # R90-3 FIX: Atomic pids.max enforcement
+    /// # FIX: Atomic pids.max enforcement
     ///
     /// Uses fetch_update CAS to atomically check-and-increment pids counters,
     /// preventing concurrent attach bypassing pids.max limits.
@@ -2475,7 +2475,7 @@ impl CgroupNode {
     fn attach_task_impl(&self, task: TaskId) -> Result<(), CgroupError> {
         let mut prepared_membership: Option<PreparedAdmittedSetCapacity<TaskId>> = None;
         loop {
-            // R77-1 FIX: Block attaches once deletion has started. Rechecked
+            // Block attaches once deletion has started. Rechecked
             // under the membership lock after every detached prepare.
             if self.deleted.load(Ordering::Acquire) {
                 return Err(CgroupError::NotFound);
@@ -2551,7 +2551,7 @@ impl CgroupNode {
                 return Ok(());
             }
 
-            // R83-3 + R90-3 FIX: hierarchical PIDs enforcement with atomic
+            // Hierarchical PIDs enforcement with atomic
             // charging. The fixed ancestor storage and all limit snapshots are
             // allocation-free while membership is serialized.
             let mut ancestors: [Option<CgroupArc>; MAX_CGROUP_DEPTH as usize + 1] =
@@ -2669,11 +2669,11 @@ impl CgroupNode {
     }
 
     fn detach_task_impl(&self, task: TaskId) -> Result<(), CgroupError> {
-        // R83-3 FIX: Collect ancestors before detaching for hierarchical count update
+        // Collect ancestors before detaching for hierarchical count update
         let mut ancestors: [Option<CgroupArc>; MAX_CGROUP_DEPTH as usize + 1] =
             core::array::from_fn(|_| None);
         let mut ancestor_count = 0usize;
-        // R169-L4 FIX: bound the ancestor collection by MAX_CGROUP_DEPTH (mirrors
+        // Bound the ancestor collection by MAX_CGROUP_DEPTH (mirrors
         // the other cgroup ancestor walks) so a corrupted/cyclic parent chain
         // cannot spin forever. Depth-capped at create time, so legitimate chains fit.
         let mut depth: u32 = 0;
@@ -2700,7 +2700,7 @@ impl CgroupNode {
 
         self.stats.decrement_pids();
 
-        // R83-3 FIX: Decrement ancestor counts for hierarchical tracking
+        // Decrement ancestor counts for hierarchical tracking
         for ancestor in ancestors[..ancestor_count].iter().flatten() {
             ancestor.stats.decrement_pids();
         }
@@ -2769,7 +2769,7 @@ impl CgroupNode {
             if period == 0 || max == 0 {
                 return Err(CgroupError::InvalidLimit);
             }
-            // P1-3 FIX: Cap values to prevent saturating_mul(1_000) overflow
+            // Cap values to prevent saturating_mul(1_000) overflow
             // in the enforcement path (charge_cpu_quota). u64::MAX is exempt
             // as it means "unlimited".  1_000_000_000_000 µs ≈ 11.5 days.
             const MAX_CPU_US: u64 = 1_000_000_000_000;
@@ -2847,7 +2847,7 @@ impl CgroupNode {
         self.stats.snapshot()
     }
 
-    /// Increments the manual reference count (R112-2: overflow-safe).
+    /// Increments the manual reference count (overflow-safe).
     pub fn inc_ref(&self) {
         self.ref_count
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
@@ -3032,7 +3032,7 @@ pub fn snapshot_cgroup_stats(
     ))
 }
 
-/// R180-3: true if `target_id` is `ancestor_id` or a descendant of it.
+/// True if `target_id` is `ancestor_id` or a descendant of it.
 ///
 /// Shared by both migration front doors (syscall 502 and cgroupfs `cgroup.procs`).
 pub fn cgroup_is_descendant_of(target_id: CgroupId, ancestor_id: CgroupId) -> bool {
@@ -3061,11 +3061,11 @@ pub fn cgroup_is_descendant_of(target_id: CgroupId, ancestor_id: CgroupId) -> bo
 /// R180-3 CLASS FIX: authorize a task migration from `from_id` → `to_id`.
 ///
 /// Single policy for both front doors (`sys_cgroup_attach` and cgroupfs
-/// `cgroup.procs`). Identity is host-mapped (R134-2).
+/// `cgroup.procs`). Identity is host-mapped.
 ///
 /// Rules (Safety > Efficiency):
 /// 1. host root → Allow
-/// 2. CAP_SYS_ADMIN (non-root): dest must be descendant-or-self of source (R93-5)
+/// 2. CAP_SYS_ADMIN (non-root): dest must be descendant-or-self of source
 /// 3. delegated manager: **both** endpoints must be `is_delegated_to(euid)`
 /// 4. else → PermissionDenied
 ///
@@ -3093,14 +3093,14 @@ pub fn authorize_cgroup_migrate(
         if cgroup_is_descendant_of(to_id, from_id) {
             return Ok(());
         }
-        // RF180-2 FIX: capabilities and delegation are independent grants.
+        // Capabilities and delegation are independent grants.
         // A caller that happens to hold CAP_SYS_ADMIN must not lose a valid
         // delegated source+destination authorization merely because the CAP
         // descendant rule does not apply.
     }
 
     let euid = host_euid.ok_or(CgroupError::PermissionDenied)?;
-    // R180-3: BOTH endpoints must lie in the caller's delegated forest.
+    // BOTH endpoints must lie in the caller's delegated forest.
     // Destination-only checks allowed pulling a task from outside the forest
     // into a looser delegated sibling (isolation escape).
     if to.is_delegated_to(euid) && from.is_delegated_to(euid) {
@@ -3143,7 +3143,7 @@ pub fn create_cgroup(
     CgroupNode::new_child(&parent, controllers)
 }
 
-/// P1-3: Delegate management of a cgroup subtree to `uid`.
+/// Delegate management of a cgroup subtree to `uid`.
 ///
 /// Root (euid 0), holders of CAP_SYS_ADMIN, or existing delegated managers
 /// of this cgroup's subtree may call this.  Delegated managers may sub-delegate
@@ -3192,7 +3192,7 @@ pub fn delegate_cgroup(
 /// from the registry. Now we hold the registry write lock throughout the operation,
 /// preventing new tasks from being attached between the check and removal.
 ///
-/// # R77-1 FIX: Deletion Flag
+/// # FIX: Deletion Flag
 ///
 /// Additionally, we set the `deleted` flag before checking emptiness to block
 /// any late attaches from threads holding old Arc<CgroupNode> references.
@@ -3228,7 +3228,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
 
     let node = registry.get(&id).cloned().ok_or(CgroupError::NotFound)?;
 
-    // RF180-45: migration publishes this allocation-free freeze while holding
+    // Migration publishes this allocation-free freeze while holding
     // a registry reader, then releases the registry before any detached heap
     // preparation. A writer that arrives afterward must fail closed until the
     // membership transaction commits or rolls back.
@@ -3238,7 +3238,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
         return Err(CgroupError::NotEmpty);
     }
 
-    // R77-1 FIX: Mark as deleting BEFORE checking emptiness to block any racing
+    // Mark as deleting BEFORE checking emptiness to block any racing
     // attach_task() callers who hold old Arc<CgroupNode> references.
     // The deleted flag uses Acquire/Release ordering to ensure proper visibility.
     node.deleted.store(true, Ordering::Release);
@@ -3282,7 +3282,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
     // DECREMENTS (the charge helpers themselves do not consult `deleted` — the
     // safety here is lifecycle-based, not flag-enforced).
     //
-    // R170-2 FIX: the PORT and FD legs of the gate sample the origin-keyed
+    // The PORT and FD legs of the gate sample the origin-keyed
     // PINNED counters, NOT the display counters. The display counters are
     // controller-gated (the charge walkers skip controller-disabled nodes,
     // cgroup.rs try_charge_ports/try_charge_fds), while the stored uncharge
@@ -3353,7 +3353,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
         return Err(CgroupError::NotEmpty);
     }
 
-    // RF180-45: validate and remove under canonical registry -> children order,
+    // Validate and remove under canonical registry -> children order,
     // but retain both backings until the transaction commits. Every obsolete
     // backing and every removed CgroupArc owner is destroyed after both locks.
     let Some(parent) = node.parent() else {
@@ -3606,7 +3606,7 @@ fn migrate_task_locked(
 /// This is an atomic operation that detaches from the old cgroup
 /// and attaches to the new cgroup.
 ///
-/// # R90-4 FIX: Migration/Deletion Race
+/// # FIX: Migration/Deletion Race
 ///
 /// Validates both identities and publishes an allocation-free membership
 /// freeze under `CGROUP_REGISTRY.read()`. Deletion then fails closed while the
@@ -3620,7 +3620,7 @@ fn migrate_task_locked(
 /// * `PidsLimitExceeded` - Target cgroup's pids.max exceeded
 /// * `Busy` - Another migration involving either endpoint is active
 ///
-/// # Caller obligations (R169-L12)
+/// # Caller obligations
 ///
 /// This migrates ONLY the task's cgroup MEMBERSHIP and the hierarchical **pids**
 /// accounting (`detach_task`/`attach_task`). It does NOT transfer the per-cgroup
@@ -3644,7 +3644,7 @@ fn migrate_task_locked(
 /// Process locks) into a "hold the target Process lock across `migrate_task`"
 /// obligation — that is the R156-1 child→parent ABBA / self-deadlock footgun.
 ///
-/// RF180-45: any required target backing is prepared with endpoint freezes
+/// Any required target backing is prepared with endpoint freezes
 /// released, then publication revalidates and pins both endpoints. It locks both task sets in
 /// cgroup-id order, reserves only target-exclusive hierarchical PID deltas,
 /// leaves every common ancestor unchanged, commits membership allocation-free,
@@ -3786,7 +3786,7 @@ fn migrate_task_impl(
 ///
 /// If no explicit weight is set, returns the default (100).
 ///
-/// # R170-1 FIX (D-R170-CPU-L5; the 4th IRQ-off L5 reader R169-2 missed)
+/// # (D-R170-CPU-L5; the 4th IRQ-off L5 reader R169-2 missed)
 ///
 /// Reached in TRUE timer-IRQ context on every time-slice expiry
 /// (`on_clock_tick` → `reset_time_slice` → `calculate_time_slice_with_cgroup`),
@@ -3823,7 +3823,7 @@ pub fn get_effective_cpu_weight(cgroup_id: CgroupId) -> u32 {
 
 /// Checks if a task can be forked based on cgroup pids.max limit.
 ///
-/// R111-2 FIX: Walks the ancestor chain (up to MAX_CGROUP_DEPTH levels) so that
+/// Walks the ancestor chain (up to MAX_CGROUP_DEPTH levels) so that
 /// a parent or grandparent `pids.max` limit is also checked.  This is a best-effort
 /// pre-check — the authoritative hierarchical CAS-based check remains in `attach_task()`.
 /// Using `Ordering::Acquire` ensures visibility of concurrent PID counter increments.
@@ -3873,7 +3873,7 @@ pub fn account_cpu_time(cgroup_id: CgroupId, delta_ns: u64) {
 
 /// Returns current memory usage for a cgroup (read-only snapshot).
 ///
-/// # R77-2 FIX
+/// # FIX
 ///
 /// This replaces the old `update_memory_usage()` which used bare `store()` and
 /// could overwrite in-flight `try_charge_memory()` CAS operations. The memory
@@ -3891,7 +3891,7 @@ pub fn get_memory_usage(cgroup_id: CgroupId) -> Option<u64> {
 
 /// Checks if memory allocation would exceed cgroup limit.
 ///
-/// P2-9 FIX: Walks the ancestor chain (up to MAX_CGROUP_DEPTH levels) so that
+/// Walks the ancestor chain (up to MAX_CGROUP_DEPTH levels) so that
 /// a parent or grandparent `memory.max` limit is also checked.  This is a
 /// best-effort pre-check — the authoritative hierarchical CAS-based enforcement
 /// is in `try_charge_memory()`.  Uses `Ordering::Acquire` to ensure visibility
@@ -3924,7 +3924,7 @@ pub fn check_memory_allowed(cgroup_id: CgroupId, allocation_bytes: u64) -> bool 
 
 /// Atomically charges memory usage to a cgroup, enforcing memory.max.
 ///
-/// P2-9 FIX: Hierarchical memory.max enforcement.
+/// Hierarchical memory.max enforcement.
 ///
 /// In cgroups v2, ancestor `memory.max` limits apply to all descendants.
 /// This function charges `memory_current` on the target cgroup **and** every
@@ -3932,7 +3932,7 @@ pub fn check_memory_allowed(cgroup_id: CgroupId, allocation_bytes: u64) -> bool 
 /// all previously charged ancestors are rolled back (saturating subtract).
 ///
 /// This follows the same charge-then-rollback pattern as hierarchical
-/// `pids.max` enforcement in `attach_task()` (R83-3 + R90-3).
+/// `pids.max` enforcement in `attach_task`.
 ///
 /// Uses CAS (`fetch_update`) for each cgroup to atomically check the limit
 /// and increment the counter, closing the TOCTOU race between concurrent
@@ -4104,7 +4104,7 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
         cloned
     };
     let mut cursor = Some(origin.clone());
-    // RF178-11 FIX: page-cache admission reaches this function before its own
+    // Page-cache admission reaches this function before its own
     // Arc/map births, so the accounting gate itself must not allocate
     // infallibly. The hierarchy depth is hard-bounded; keep the chain and
     // rollback ledger in fixed storage instead of three heap Vecs.
@@ -4226,7 +4226,7 @@ pub fn try_charge_memory(cgroup_id: CgroupId, allocation_bytes: u64) -> Result<(
 
 /// Atomically uncharges memory from a cgroup (saturating at zero).
 ///
-/// P2-9 FIX: Walks the same ancestor chain as `try_charge_memory()` to
+/// Walks the same ancestor chain as `try_charge_memory` to
 /// uncharge `memory_current` at each level.  Without this, ancestor counters
 /// would permanently leak, eventually DoS-ing the subtree by "stuck" usage.
 ///
@@ -4369,13 +4369,13 @@ pub fn charge_memory_forced(cgroup_id: CgroupId, bytes: u64) {
 
 /// Atomically transfers cgroup memory charges from one cgroup to another.
 ///
-/// R143-1 FIX: When a process is migrated between cgroups, its existing memory
+/// When a process is migrated between cgroups, its existing memory
 /// charges must be transferred so that exit-time uncharge targets the correct
 /// cgroup. Without this transfer, the source cgroup permanently leaks
 /// `memory_current` and the destination under-counts, enabling `memory.max`
 /// bypass.
 ///
-/// R148-1 FIX: Charge-destination-first protocol. The previous uncharge-first
+/// Charge-destination-first protocol. The previous uncharge-first
 /// protocol could permanently lose charges when the destination charge failed
 /// and the rollback re-charge also failed under contention (source cgroup's
 /// freed budget consumed by concurrent allocators). The new protocol:
@@ -4410,11 +4410,11 @@ pub fn migrate_memory_charges(
     let _from_arc = lookup_cgroup(from_id).ok_or(CgroupError::NotFound)?;
     let _to_arc = lookup_cgroup(to_id).ok_or(CgroupError::NotFound)?;
 
-    // Phase 1: Charge destination hierarchy first. If this fails (memory.max
+    // Charge destination hierarchy first. If this fails (memory.max
     // exceeded), return error — source is unchanged, no rollback needed.
     try_charge_memory(to_id, bytes)?;
 
-    // Phase 2: Uncharge source hierarchy (saturating, cannot fail).
+    // Uncharge source hierarchy (saturating, cannot fail).
     uncharge_memory(from_id, bytes);
 
     Ok(())
@@ -4452,7 +4452,7 @@ pub fn try_charge_fds(cgroup_id: CgroupId, count: u64) -> Result<(), CgroupError
         if node.deleted.load(Ordering::Acquire) {
             return Err(CgroupError::NotFound);
         }
-        // R170-2 FIX: pin at the ORIGIN node first, controller-independent —
+        // Pin at the ORIGIN node first, controller-independent —
         // twin of try_charge_ports' pin (see CgroupStats::fds_pinned).
         node.stats.pin_origin(&node.stats.fds_pinned, count);
         if node.depth == 1 {
@@ -4585,7 +4585,7 @@ pub fn try_charge_fds(cgroup_id: CgroupId, count: u64) -> Result<(), CgroupError
                         node.stats.decrement_fds(count);
                     }
                 }
-                // R170-2: roll back the origin pin too (nothing was keyed).
+                // Roll back the origin pin too (nothing was keyed).
                 origin.stats.unpin_origin(&origin.stats.fds_pinned, count);
                 return Err(CgroupError::FdsLimitExceeded);
             }
@@ -4625,7 +4625,7 @@ pub fn uncharge_fds(cgroup_id: CgroupId, count: u64) {
 
     let mut depth: u32 = 0;
     let mut cursor = cursor_opt;
-    // R170-2 FIX: unpin at the ORIGIN node (controller-independent, symmetric
+    // Unpin at the ORIGIN node (controller-independent, symmetric
     // with try_charge_fds' pin; saturating).
     if let Some(o) = &cursor {
         o.stats.unpin_origin(&o.stats.fds_pinned, count);
@@ -4678,7 +4678,7 @@ pub fn try_charge_fork_resources(
                     (None, None, None)
                 };
 
-                // Phase 1: FDs (mirrors try_charge_fds error precedence).
+                // FDs (mirrors try_charge_fds error precedence).
                 node.stats.pin_origin(&node.stats.fds_pinned, fd_count);
                 let mut node_fds_charged = false;
                 if node_fds {
@@ -4730,7 +4730,7 @@ pub fn try_charge_fork_resources(
                     }
                 }
 
-                // Phase 2: Memory (rollback FDs on failure).
+                // Memory (rollback FDs on failure).
                 node.stats.pin_origin(&node.stats.mem_pinned, memory_bytes);
                 let mut node_mem_charged = false;
                 if node_mem {
@@ -4837,7 +4837,7 @@ pub fn try_charge_fork_resources(
 
 /// Transfers `count` FD charges from one cgroup to another on task migration.
 ///
-/// Charge-destination-first protocol (mirrors `migrate_memory_charges`, R148-1):
+/// Charge-destination-first protocol (mirrors `migrate_memory_charges`):
 /// a failed destination charge leaves the source intact, so no charge is ever
 /// lost. Shared ancestors are transiently over-counted but never under-counted
 /// (over-count is safe; under-count would enable a `files.max` bypass).
@@ -4924,7 +4924,7 @@ pub fn try_charge_ports(cgroup_id: CgroupId, count: u64) -> Result<(), CgroupErr
         drop(registry);
         (origin, chain)
     };
-    // R170-2 FIX: pin the charge at the ORIGIN node (the node whose id the
+    // Pin the charge at the ORIGIN node (the node whose id the
     // caller stores as the uncharge key) FIRST, controller-INDEPENDENT — see
     // `CgroupStats::ports_pinned`. Pinned before the display charges so the
     // delete-gate can never observe display motion without the pin; unpinned
@@ -4982,7 +4982,7 @@ pub fn try_charge_ports(cgroup_id: CgroupId, count: u64) -> Result<(), CgroupErr
                         node.stats.decrement_ports(count);
                     }
                 }
-                // R170-2: roll back the origin pin too (nothing was keyed).
+                // Roll back the origin pin too (nothing was keyed).
                 origin.stats.unpin_origin(&origin.stats.ports_pinned, count);
                 return Err(CgroupError::PortsLimitExceeded);
             }
@@ -5024,7 +5024,7 @@ pub fn uncharge_ports(cgroup_id: CgroupId, count: u64) {
     // forever). The IRQ callers use `try_lookup_cgroup` at their own sites; do
     // not propagate that non-blocking policy into this accounting primitive.
     let mut cursor = lookup_cgroup(cgroup_id);
-    // R170-2 FIX: unpin at the ORIGIN node (controller-independent, symmetric
+    // Unpin at the ORIGIN node (controller-independent, symmetric
     // with try_charge_ports' pin; saturating).
     if let Some(o) = &cursor {
         o.stats.unpin_origin(&o.stats.ports_pinned, count);
@@ -5073,16 +5073,16 @@ pub fn charge_io(
         return IoThrottleStatus::Allowed;
     }
 
-    // P2-9 FIX: Hierarchical io.max enforcement.
+    // Hierarchical io.max enforcement.
     //
     // In cgroups v2, ancestor io.max limits apply to all descendants.
     // Walk the ancestor chain and charge each level's IO token bucket.
     // If any level is throttled, return the most restrictive deadline.
     //
     // Two-phase approach to avoid partial token consumption:
-    //   Phase 1: Query all ancestors to determine if any are throttled,
+    //   Query all ancestors to determine if any are throttled,
     //            WITHOUT consuming tokens.
-    //   Phase 2: If none are throttled, commit token consumption at
+    //   If none are throttled, commit token consumption at
     //            every level.
     //
     // This prevents "token leakage" where a child's tokens are consumed
@@ -5112,7 +5112,7 @@ pub fn charge_io(
         return IoThrottleStatus::Unlimited;
     }
 
-    // Phase 1: Check all levels for throttle status WITHOUT consuming tokens.
+    // Check all levels for throttle status WITHOUT consuming tokens.
     // We use the IoThrottleState's existing throttle_until_ns window to detect
     // active throttling, and check token availability without decrementing.
     let mut overall_throttle_until: u64 = 0;
@@ -5161,7 +5161,7 @@ pub fn charge_io(
         return IoThrottleStatus::Throttled(overall_throttle_until);
     }
 
-    // Phase 2: All levels have sufficient tokens.  Commit consumption at
+    // All levels have sufficient tokens. Commit consumption at
     // every level by calling the existing charge() method.
     //
     // R143-4 NOTE: The return value from charge() is intentionally discarded.
@@ -5239,7 +5239,7 @@ pub fn wait_for_io_window(cgroup_id: CgroupId, bytes: u64, op: IoDirection) -> I
 /// * `bytes` - Number of bytes transferred
 /// * `op` - Read or Write direction
 ///
-/// # WARNING (R170-1 sweep): process-context ONLY — blocking L5 read below.
+/// # WARNING (sweep): process-context ONLY — blocking L5 read below.
 ///
 /// This uses the BLOCKING `lookup_cgroup` (`CGROUP_REGISTRY.read()`). Every
 /// current caller is the block layer's process-context completion path, so it
@@ -5283,7 +5283,7 @@ pub fn record_io_completion(cgroup_id: CgroupId, bytes: u64, op: IoDirection) {
 /// Called from the scheduler's tick handler to account CPU usage against
 /// the cgroup's quota and check for throttling.
 ///
-/// # Safety Note (R169-2 + R170-3)
+/// # Safety Note
 ///
 /// This function is called in IRQ context (timer interrupt handler), so it
 /// uses `try_lookup_cgroup` for the registry and `try_lock()` on every
@@ -5292,7 +5292,7 @@ pub fn record_io_completion(cgroup_id: CgroupId, bytes: u64, op: IoDirection) {
 /// allocator lock may be held by the interrupted context) — the chain
 /// snapshot below is a fixed `MAX_CGROUP_DEPTH`-bounded stack array.
 ///
-/// # Phase structure (R170-3 FIX — contention can never drop accounting)
+/// # Phase structure (contention can never drop accounting)
 ///
 /// The old single-pass walk could return its contention fallback MID-WALK,
 /// after some nodes had already accumulated, and that fallback was
@@ -5337,12 +5337,12 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         return CpuQuotaStatus::Allowed;
     }
 
-    // P2-9 FIX: Hierarchical cpu.max enforcement — ancestor quotas apply to
+    // Hierarchical cpu.max enforcement — ancestor quotas apply to
     // all descendants; the overall result is the most restrictive throttle
     // deadline among all levels.
     const LOCK_CONTENTION_THROTTLE_NS: u64 = 10_000_000; // 10ms retry hint
 
-    // Phase A (R169-2 FIX, D1-CGROUP-IRQ-L5): NON-blocking entry lookup.
+    // Phase A (FIX, D1-CGROUP-IRQ-L5): NON-blocking entry lookup.
     let origin = match try_lookup_cgroup(cgroup_id) {
         Some(c) => c,
         None => {
@@ -5352,7 +5352,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         }
     };
 
-    // Phase B (R170-3 FIX): collect the quota-bearing chain and snapshot every
+    // Phase B: collect the quota-bearing chain and snapshot every
     // cpu.max BEFORE any accumulation. Fixed-size stack storage — IRQ context,
     // no heap. Slots [0..chain_len) are Some.
     let mut chain: [Option<(CgroupArc, u64, u64)>; (MAX_CGROUP_DEPTH as usize) + 1] =
@@ -5363,7 +5363,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         let mut cursor = Some(origin);
         while let Some(cgroup) = cursor {
             if cgroup.controllers.contains(CgroupControllers::CPU) {
-                // IRQ-safe: try_lock (R83-5 fail-direction now lives in the
+                // IRQ-safe: try_lock (fail-direction now lives in the
                 // ContentionDeferred contract — the caller preempts AND defers
                 // the delta instead of dropping it).
                 let cpu_max = match cgroup.limits.try_lock() {
@@ -5394,7 +5394,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         return CpuQuotaStatus::Unlimited;
     }
 
-    // Phase C: accumulate. No locks taken, NO early returns — once Phase B
+    // Accumulate. No locks taken, NO early returns — once Phase B
     // succeeds the delta ALWAYS lands at every quota-bearing level (or coasts
     // inside that level's live throttle window, exactly as before).
     let mut overall_throttle_until: u64 = 0;
@@ -5418,13 +5418,13 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
                 overall_throttle_until = overall_throttle_until.max(throttle_until);
                 should_charge = false;
             } else {
-                // R110-2 FIX: Throttle expired — delegate to CAS-serialized
+                // Throttle expired — delegate to CAS-serialized
                 // refresh_window().
                 quota.refresh_window(now_ns, period_ns);
             }
         }
 
-        // R110-2 FIX: Skip charging while a refresh is in progress.
+        // Skip charging while a refresh is in progress.
         if should_charge && !quota.is_refreshing() {
             let used = quota
                 .period_usage_ns
@@ -5451,7 +5451,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
     }
 }
 
-/// R170-3 FIX: synchronously land a contention-deferred CPU-quota debt on its
+/// Synchronously land a contention-deferred CPU-quota debt on its
 /// ORIGIN cgroup's quota windows. PROCESS-CONTEXT ONLY — uses the blocking
 /// `lookup_cgroup` and blocking `limits.lock()` (legal under a held Process
 /// lock: the established Process → cgroup order).
@@ -5530,7 +5530,7 @@ pub fn flush_cpu_quota_debt(cgroup_id: CgroupId, debt_ns: u64, now_ns: u64) {
 /// * `Some(until_ns)` - Cgroup is throttled until the specified time
 /// * `None` - Cgroup is not throttled (or no CPU controller/quota)
 pub fn cpu_quota_is_throttled(cgroup_id: CgroupId, now_ns: u64) -> Option<u64> {
-    // P2-9 FIX: Walk ancestors so parent throttling also blocks descendants.
+    // Walk ancestors so parent throttling also blocks descendants.
     let mut depth: u32 = 0;
     // R169-2 FIX (D1-CGROUP-IRQ-L5): This is reached from select_next_locked
     // (the scheduler pick path) inside without_interrupts — a THIRD IRQ-off
@@ -5566,7 +5566,7 @@ pub fn cpu_quota_is_throttled(cgroup_id: CgroupId, now_ns: u64) -> Option<u64> {
                             // Still throttled at this level
                             overall_until = overall_until.max(until);
                         } else {
-                            // R110-2 FIX: Throttle expired — delegate to
+                            // Throttle expired — delegate to
                             // CAS-serialized refresh_window().
                             quota.refresh_window(now_ns, period_ns);
                         }
@@ -5749,7 +5749,7 @@ pub fn run_cgroup_ports_budget_self_test() {
     let _ = delete_cgroup(a_id);
 }
 
-/// R170-2: in-kernel self-test for the ORIGIN-PINNED delete-gate counters
+/// In-kernel self-test for the ORIGIN-PINNED delete-gate counters
 /// (`ports_pinned`/`fds_pinned`) — the controller-DISABLED-leaf configuration
 /// the R169-3 display-counter gate was blind to.
 ///
@@ -6322,7 +6322,7 @@ pub fn run_stack_grow_cgroup_self_test() {
     let _ = delete_cgroup(a_id);
 }
 
-/// RF178-12: focused receipt tests for rollback, limit rejection, partial DATA
+/// Focused receipt tests for rollback, limit rejection, partial DATA
 /// refund, PT ownership transfer, and try-lock contention.
 fn run_fault_memory_charge_self_test() {
     const PAGE: u64 = 0x1000;

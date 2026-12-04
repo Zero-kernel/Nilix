@@ -83,7 +83,7 @@ impl NamespaceId {
 
 /// Capability identifier: high 48 bits = generation, low 16 bits = slot index.
 ///
-/// # Encoding (R29-4 FIX: Extended from 32-bit to 48-bit generation)
+/// # Encoding (Extended from 32-bit to 48-bit generation)
 ///
 /// ```text
 /// 63              16 15              0
@@ -111,7 +111,7 @@ impl CapId {
     /// Sentinel invalid capability (generation=0 is never used for valid caps).
     pub const INVALID: CapId = CapId(0);
 
-    /// R29-4 FIX: Construct from (index, generation) parts with extended generation.
+    /// Construct from (index, generation) parts with extended generation.
     ///
     /// # Arguments
     /// * `index` - Slot index (16 bits, max 65535)
@@ -127,7 +127,7 @@ impl CapId {
         Self((gen_masked << 16) | (index as u64))
     }
 
-    /// R29-4 FIX: Legacy constructor for 32-bit generation (backward compatibility).
+    /// Legacy constructor for 32-bit generation (backward compatibility).
     /// Deprecated: Use from_parts with u64 generation instead.
     #[inline]
     pub const fn from_parts_u32(index: u32, generation: u32) -> Self {
@@ -140,7 +140,7 @@ impl CapId {
         (self.0 & 0xFFFF) as u16
     }
 
-    /// R29-4 FIX: Extract generation counter (high 48 bits).
+    /// Extract generation counter (high 48 bits).
     #[inline]
     pub const fn generation(self) -> u64 {
         self.0 >> 16
@@ -247,13 +247,13 @@ bitflags::bitflags! {
         // Audit/logging rights (bits 40-41)
         /// Permission to read/export audit logs via audit::snapshot()
         const AUDIT_READ  = 1 << 40;
-        /// R66-10 FIX: Permission to configure audit subsystem (e.g., set HMAC keys)
+        /// Permission to configure audit subsystem (e.g., set HMAC keys)
         const AUDIT_WRITE = 1 << 41;
 
         // Observability rights (bits 42-43)
         /// Permission to read trace counters, tracepoint listings, watchdog status
         const TRACE_READ  = 1 << 42;
-        /// RF187-1 FIX: reserved observability bit retained for capability-ABI
+        /// Reserved observability bit retained for capability-ABI
         /// stability.
         ///
         /// RF187-1 policy: KCOV is currently host-root-only.  There is no
@@ -357,7 +357,7 @@ impl fmt::Debug for CapFlags {
 /// IPC endpoint identifier (from ipc crate).
 pub type EndpointId = u64;
 
-/// Pipe end identifier for capability tracking (U.S2-SLICE-3).
+/// Pipe end identifier for capability tracking.
 ///
 /// PLAIN DATA by design (CRITICAL-5): the capability entry must never hold the
 /// `Arc<ipc::Pipe>` itself — a CapObject-held Arc would make `revoke()` a
@@ -373,7 +373,7 @@ pub struct Pipe {
     pub end_type: PipeEndType,
 }
 
-/// Which end of a pipe a `CapObject::Pipe` capability covers (U.S2-SLICE-3).
+/// Which end of a pipe a `CapObject::Pipe` capability covers.
 ///
 /// Local to the cap crate (cap cannot depend on ipc — dependency direction);
 /// `ipc::pipe::PipeEndType` maps 1:1 onto this at the allocation site.
@@ -420,29 +420,29 @@ pub enum CapObject {
     /// teardown free of a second uncharged Arc allocation.
     Socket(Socket),
 
-    /// N4.1: AF_UNIX local domain socket identity (plain data, disjoint from
+    /// AF_UNIX local domain socket identity (plain data, disjoint from
     /// IPv4/IPv6 `CapObject::Socket` so IDs can never alias across domains).
     UnixSocket(Socket),
 
-    /// N4.2: epoll instance identity (plain data, NO Arc).
+    /// Epoll instance identity (plain data, NO Arc).
     Epoll(u64),
 
-    /// N4.3: eventfd instance identity (plain data, NO Arc).
+    /// Eventfd instance identity (plain data, NO Arc).
     EventFd(u64),
 
-    /// N4.3: timerfd instance identity (plain data, NO Arc).
+    /// Timerfd instance identity (plain data, NO Arc).
     TimerFd(u64),
 
-    /// N4.3: signalfd instance identity (plain data, NO Arc).
+    /// Signalfd instance identity (plain data, NO Arc).
     SignalFd(u64),
 
-    /// Wave 3: pidfd instance identity (plain data, NO Arc).
+    /// Pidfd instance identity (plain data, NO Arc).
     PidFd(u64),
 
-    /// Anonymous pipe end (U.S2-SLICE-3: plain data, NO Arc — see [`Pipe`]).
+    /// Anonymous pipe end (plain data, NO Arc — see [`Pipe`]).
     Pipe(Pipe),
 
-    /// Regular file (U.S2-SLICE-3B RESERVED: plain data, NO Arc).
+    /// Regular file (RESERVED: plain data, NO Arc).
     RegularFile(RegularFile),
 
     /// Shared memory region handle.
@@ -459,7 +459,7 @@ pub enum CapObject {
 }
 
 impl CapObject {
-    /// U.S2-SLICE-3: does this capability's lifecycle ride the fd lifecycle?
+    /// Does this capability's lifecycle ride the fd lifecycle?
     ///
     /// fd-BACKED caps are allocated at an fd-install site (sys_socket/
     /// sys_accept → `Socket`, sys_pipe/sys_pipe2 → `Pipe`, SLICE-3B open →
@@ -473,7 +473,7 @@ impl CapObject {
     /// must leave them VERBATIM (BV-3 scoping). `File(Arc<dyn FileOps>)` is
     /// deliberately NOT fd-backed here: it has no construction site, and
     /// revoking one from reconcile would drop a `dyn FileOps` under the
-    /// parent Process lock (R154-3 inversion class) — excluded fail-safe.
+    /// parent Process lock (inversion class) — excluded fail-safe.
     #[inline]
     pub fn is_fd_backed(&self) -> bool {
         matches!(
@@ -542,7 +542,7 @@ pub struct CapEntry {
     /// Behavioral flags (CLOEXEC, CLOFORK, etc.).
     pub flags: CapFlags,
 
-    /// U.S2-SLICE-2: Reference count for shared ownership (dup/fork).
+    /// Reference count for shared ownership (dup/fork).
     /// Starts at 1 on allocate, incremented on dup/fork, decremented on close.
     /// Revocation happens only at refcount→0.
     /// pub(crate) to allow lib.rs to construct CapEntry in Clone/lookup.
@@ -572,7 +572,7 @@ impl CapEntry {
         }
     }
 
-    /// U.S2-SLICE-2: Increment reference count (dup/fork).
+    /// Increment reference count (dup/fork).
     #[inline]
     pub fn increment_refcount(&self) {
         let result = self
@@ -581,7 +581,7 @@ impl CapEntry {
         debug_assert!(result.is_ok(), "CapEntry refcount overflow");
     }
 
-    /// U.S2-SLICE-2: Decrement reference count (close).
+    /// Decrement reference count (close).
     /// Returns true if refcount reached 0 (should revoke).
     ///
     /// Zero is terminal.  A duplicate close is rejected without wrapping the
@@ -600,7 +600,7 @@ impl CapEntry {
         prev == 1
     }
 
-    /// U.S2-SLICE-2: Get current refcount (for debugging/auditing).
+    /// Get current refcount (for debugging/auditing).
     #[inline]
     pub fn refcount(&self) -> usize {
         self.refcount.load(Ordering::SeqCst)
@@ -634,7 +634,7 @@ impl CapEntry {
 /// This struct links the capability system to the network socket table.
 /// The socket_id corresponds to the `SocketState.id` field in `socket_table()`.
 ///
-/// # R75-1 Enhancement: Network Namespace Isolation
+/// # Enhancement: Network Namespace Isolation
 ///
 /// The `net_ns_id` field identifies which network namespace this socket
 /// belongs to. Socket operations validate that the calling process's
@@ -644,7 +644,7 @@ impl CapEntry {
 pub struct Socket {
     /// Global socket identifier managed by socket_table()
     pub socket_id: u64,
-    /// Network namespace identifier for this socket (R75-1 FIX)
+    /// Network namespace identifier for this socket
     pub net_ns_id: u64,
 }
 
@@ -731,11 +731,11 @@ pub enum CapError {
     /// Invalid operation for this object type.
     InvalidOperation,
 
-    /// Generation counter exhausted after 2^32 allocations (R25-2 fix).
+    /// Generation counter exhausted after 2^32 allocations.
     /// This is a fatal condition - the capability table can no longer be used safely.
     GenerationExhausted,
 
-    /// R172-06: heap allocation failed while GROWING the table (distinct from TableFull,
+    /// Heap allocation failed while GROWING the table (distinct from TableFull,
     /// the MAX_CAP_SLOTS hard ceiling). Maps to ENOMEM. Lets `allocate` grow both `slots`
     /// and `free` FALLIBLY before mutating, so the `free.capacity() >= slots.len()` invariant
     /// holds and `apply_cloexec`/`revoke`'s `free.push` can never reallocate (panic) — which

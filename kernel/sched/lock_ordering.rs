@@ -3,7 +3,7 @@
 //! This module documents the global lock ordering for Zero-OS to prevent deadlocks
 //! in SMP environments. All locks must be acquired in the order specified below.
 //!
-//! # E.4 Lockdep Implementation
+//! # Lockdep Implementation
 //!
 //! This module provides runtime deadlock detection (lockdep) with:
 //! - Per-CPU lock stack tracking via `CpuLocal<LockStack>`
@@ -86,8 +86,8 @@
 //! | BUDDY_ALLOCATOR | mm/buddy_allocator.rs | 4 | Mutex | Global |
 //! | ALLOCATOR | mm/memory.rs | 4 | LockedHeap | Global |
 //! | PROCESS_TABLE | kernel_core/process.rs | 5 | Array<Option<Arc<Mutex>>> | Global |
-//! | CGROUP_REGISTRY | kernel_core/cgroup.rs | 5 | spin::RwLock<BTreeMap> | Global; NON-reentrant, take-and-drop only; IRQ/scheduler-context readers MUST use `try_lookup_cgroup` (R169-2/R170-1: blocking read vs IRQs-enabled writer = same-CPU self-deadlock) |
-//! | CgroupNode.limits | kernel_core/cgroup.rs | 5 | Mutex<CgroupLimits> | Per-node leaf; snapshot-then-drop, never 2 held; IRQ/scheduler-context readers MUST use `try_lock` (R170-1: `set_limits` holds it IRQs-enabled — `get_effective_cpu_weight`/`charge_cpu_quota`/`cpu_quota_is_throttled` are the converted readers) |
+//! | CGROUP_REGISTRY | kernel_core/cgroup.rs | 5 | spin::RwLock<BTreeMap> | Global; NON-reentrant, take-and-drop only; IRQ/scheduler-context readers MUST use `try_lookup_cgroup` (blocking read vs IRQs-enabled writer = same-CPU self-deadlock) |
+//! | CgroupNode.limits | kernel_core/cgroup.rs | 5 | Mutex<CgroupLimits> | Per-node leaf; snapshot-then-drop, never 2 held; IRQ/scheduler-context readers MUST use `try_lock` (`set_limits` holds it IRQs-enabled — `get_effective_cpu_weight`/`charge_cpu_quota`/`cpu_quota_is_throttled` are the converted readers) |
 //! | CPUSET_REGISTRY | sched/cpuset.rs | 5 | LockdepRwLock<Option<CpusetRegistry>> | Global cpuset topology; scheduler paths use only the non-blocking `try_read` form while a ready-queue lock is held |
 //! | ROOT_CPUSET | sched/cpuset.rs | 5 | LockdepMutex<Option<Arc<CpusetNode>>> | Global root pointer; publish once during cpuset init and clone before releasing |
 //! | VFS_ROOT | vfs/lib.rs | 6 | Arc<dyn Fs> | Global |
@@ -132,16 +132,16 @@
 //! or blocking-locking a `Process::inner` — `get_process` / `try_get_process` /
 //! `current_generation` / `thread_group_size` / `address_space_share_count` /
 //! `non_thread_group_vm_share_count` / `process_table_snapshot` — plus any
-//! allocation (RF180-44: no Vec / `format!` / `klog!`), sleep, user copy, driver
+//! allocation (no Vec / `format!` / `klog!`), sleep, user copy, driver
 //! IO, or blocking lock. Not for IRQ context (IRQ readers use the `try_get_process`
-//! tri-state, R171-G5-1). The mutating blocking batch `request_exit_group_atomic`
+//! tri-state). The mutating blocking batch `request_exit_group_atomic`
 //! (blocking closure of the clone-escape window is load-bearing) and the
 //! skip-per-slot `oom_snapshot` (skip-not-abort recovery is load-bearing) stay
 //! OUTSIDE this API; the `reparent_orphans` one-PCB-lock-at-a-time invariant
 //! (process.rs) is unchanged and stricter for that path.
 //! | ENDPOINT_REGISTRY | ipc/ipc.rs | 7 | Mutex<HashMap> | Global |
 //! | VGA_BUFFER | drivers/vga_buffer.rs | 8 | Mutex | Global |
-//! | SERIAL_OWNER_CPU | drivers/vga_buffer.rs | 8 (terminal leaf) | owner-CPU word, IRQs masked while held (TD-SERIAL-1) | Global |
+//! | SERIAL_OWNER_CPU | drivers/vga_buffer.rs | 8 (terminal leaf) | owner-CPU word, IRQs masked while held | Global |
 //! | AUDIT_RING | audit/lib.rs | 9 | Mutex | Global |
 //! | RNG_STATE | security/rng.rs | 9 | Mutex | Global |
 //!
@@ -150,7 +150,7 @@
 //! The network stack's per-namespace TCP resource budgets and the per-cgroup
 //! ephemeral-port budget (net/src/socket.rs) add the following Level-8 (Device)
 //! **leaf** mutexes, charged/uncharged strictly nested under an already-held
-//! parent lock and themselves acquiring NO further lock WHILE HELD (R169-I1: the
+//! parent lock and themselves acquiring NO further lock WHILE HELD (the
 //! port_uncharge_pending row was previously missing from this ledger):
 //!
 //! ```text
@@ -159,7 +159,7 @@
 //! sock.tcp (SocketState)          > per_ns_send_bytes      (J2-6 TX-memory budget)
 //! sock.tcp (SocketState)          > per_ns_recv_bytes      (J2-4 RX-memory budget)
 //! binding-lock (tcp/udp_bindings) > port_uncharge_pending  (J2-8 deferred port uncharge — GATES a later L5 acquire)
-//! frag queues (FragmentCache)     > per_src_counts > per_ns_counts (R169-10 per-ns fragment triple-budget; per_ns_counts is the innermost leaf)
+//! frag queues (FragmentCache) > per_src_counts > per_ns_counts (per-ns fragment triple-budget; per_ns_counts is the innermost leaf)
 //! ```
 //!
 //! Rules (enforced by construction in socket.rs):
@@ -172,7 +172,7 @@
 //!   first dropping the `conns` guard.
 //! - `per_ns_syn_counts` is ONLY taken while `listen.lock` is held (queue_syn /
 //!   take_syn) OR in the listener-close drain's deferred `dec_ns_syn_by`, placed
-//!   in the same proven safe context as `dec_ns_count` (R76-3). Pure leaf.
+//!   in the same proven safe context as `dec_ns_count`. Pure leaf.
 //! - The root namespace (`NamespaceId(0)`, the host) is exempt from all three
 //!   budgets; only non-root tenants are charged.
 //! - `per_ns_send_bytes` (J2-6) is taken ONLY while `sock.tcp` is held (the
@@ -207,7 +207,7 @@
 //!   lock-free *while held*, but it is the GATE for a DEFERRED L5 acquire that must
 //!   NEVER run under a binding lock or in IRQ context — the deferred-queue design
 //!   exists precisely to move that L5 work into a safe process-context point
-//!   (R169-3 forced-drain-at-delete, R169-5 IRQs-enabled AP drain). Categorizing it
+//!   (forced-drain-at-delete, R169-5 IRQs-enabled AP drain). Categorizing it
 //!   as a plain "takes no further lock" leaf (without this deferred-L5 caveat)
 //!   would understate the contract.
 //!
@@ -455,7 +455,7 @@ impl<T> LockdepMutex<T> {
     /// violate the lock ordering hierarchy. In release builds, this is
     /// equivalent to `spin::Mutex::lock()`.
     ///
-    /// # R71-3 FIX: IRQ Safety
+    /// # FIX: IRQ Safety
     ///
     /// In debug builds, the entire check-lock-record sequence is wrapped in
     /// `without_interrupts()` to prevent IRQ handlers from acquiring locks
@@ -487,7 +487,7 @@ impl<T> LockdepMutex<T> {
     /// attempt to avoid the case where we've already acquired the lock
     /// before detecting a violation.
     ///
-    /// # R71-3 FIX: IRQ Safety
+    /// # FIX: IRQ Safety
     ///
     /// Same IRQ protection as `lock()` to ensure consistent lockdep tracking.
     #[inline]
@@ -925,7 +925,7 @@ pub mod lock_tracking {
     static HELD: CpuLocal<LockStack> = CpuLocal::new(LockStack::new);
 
     // ========================================================================
-    // R72: Optional Dependency Graph Tracking (debug builds + feature flag)
+    // Optional Dependency Graph Tracking (debug builds + feature flag)
     // ========================================================================
 
     /// Lock dependency graph for cycle detection.

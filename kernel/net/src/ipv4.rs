@@ -1,4 +1,4 @@
-//! IPv4 protocol layer for Zero-OS (Phase D.2)
+//! IPv4 protocol layer for Zero-OS
 //!
 //! This module provides IPv4 packet parsing and validation with a security-first design.
 //!
@@ -100,7 +100,7 @@ impl Ipv4Addr {
 
     /// Check if this address is valid as a source address
     ///
-    /// # R44-3 FIX: Strengthened source validation
+    /// # FIX: Strengthened source validation
     /// Invalid sources now include:
     /// - Broadcast (255.255.255.255 and directed broadcast patterns)
     /// - Multicast (224.0.0.0/4)
@@ -115,18 +115,18 @@ impl Ipv4Addr {
             return false;
         }
 
-        // R44-3 FIX: Reject loopback from external sources
+        // Reject loopback from external sources
         // Loopback addresses should never appear on the wire
         if self.is_loopback() {
             return false;
         }
 
-        // R44-3 FIX: Reject 0/8 network (reserved)
+        // Reject 0/8 network (reserved)
         if self.0[0] == 0 {
             return false;
         }
 
-        // R44-3 FIX: Heuristic - reject sources ending in .255
+        // Heuristic - reject sources ending in .255
         // These are likely directed broadcast addresses. While some legitimate
         // hosts may use .255, the risk of reflection attacks outweighs this.
         // TODO: Make this subnet-aware when we have netmask configuration
@@ -626,7 +626,7 @@ mod tests {
             0,
             64,
         );
-        // External wire parser MUST still reject 127.0.0.1 source (R44-3).
+        // External wire parser MUST still reject 127.0.0.1 source.
         assert_eq!(parse_ipv4(&hdr).unwrap_err(), Ipv4Error::InvalidSource);
         // Loopback parser explicitly allows 127.0.0.0/8 source.
         let (parsed, _opts, _payload) = parse_ipv4_loopback(&hdr).expect("loopback parse ok");

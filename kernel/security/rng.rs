@@ -43,7 +43,7 @@ pub enum RngError {
     InsufficientEntropy,
     /// RNG not initialized
     NotInitialized,
-    /// R140-6 FIX: FIPS state is Failed/corrupted — all crypto blocked (fail-closed).
+    /// FIPS state is Failed/corrupted — all crypto blocked (fail-closed).
     FipsBlocked,
     /// Reseed required (too many bytes generated without reseeding)
     ReseedRequired,
@@ -52,7 +52,7 @@ pub enum RngError {
 /// Maximum bytes to generate before reseeding
 const RESEED_INTERVAL: u64 = 1024 * 1024; // 1MB
 
-/// R108-3 FIX: Maximum bytes to generate per lock acquisition.
+/// Maximum bytes to generate per lock acquisition.
 ///
 /// `GLOBAL_RNG` is a global spin-mutex; holding it across large buffers (up to
 /// 1MB from `sys_getrandom`) causes system-wide cross-core contention.  Chunking
@@ -87,7 +87,7 @@ pub fn init_global() -> Result<(), RngError> {
     // Seed material: 32 bytes key + 12 bytes nonce
     let mut seed = [0u8; 44];
     if let Err(err) = fill_entropy(&mut seed) {
-        // RF178-28 FIX: entropy failure can leave a partially filled buffer.
+        // Entropy failure can leave a partially filled buffer.
         explicit_bzero(&mut seed);
         return Err(err);
     }
@@ -100,7 +100,7 @@ pub fn init_global() -> Result<(), RngError> {
 
     let mut rng = ChaCha20Rng::new(key, nonce);
 
-    // R178-L4 FIX: Clear seed/key/nonce BEFORE second entropy call
+    // Clear seed/key/nonce BEFORE second entropy call
     // so they don't remain on stack if fill_entropy fails below
     explicit_bzero(&mut seed);
     explicit_bzero(&mut key);
@@ -123,7 +123,7 @@ pub fn init_global() -> Result<(), RngError> {
 
 /// Check if the global CSPRNG is initialized and ready for use.
 ///
-/// R62-3 FIX: Allows callers to check RNG readiness before security-critical
+/// Allows callers to check RNG readiness before security-critical
 /// operations that require strong entropy (e.g., ISN generation).
 ///
 /// # Returns
@@ -144,7 +144,7 @@ pub fn is_ready() -> bool {
 ///
 /// `Ok(())` on success, `Err(RngError)` if RNG not initialized
 ///
-/// # R108-3 FIX: Chunked generation
+/// # FIX: Chunked generation
 ///
 /// Generates output in `RNG_FILL_CHUNK_SIZE` (4KB) chunks with the global
 /// spin-mutex released between chunks.  This bounds worst-case lock hold time
@@ -154,8 +154,8 @@ pub fn is_ready() -> bool {
 /// entropy mix-in, so transient entropy failures will be retried on
 /// subsequent calls rather than silently continuing without reseeding.
 pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
-    // R140-6 FIX: ChaCha20 is not FIPS 140-2/140-3 approved.
-    // Follow the kdump pattern (R93-15): check FIPS state before using ChaCha20.
+    // ChaCha20 is not FIPS 140-2/140-3 approved.
+    // Follow the kdump pattern: check FIPS state before using ChaCha20.
     //  - Enabled: fall back to direct hardware entropy (RDRAND/RDSEED)
     //  - Failed:  fail closed — no crypto operations in indeterminate state
     //  - Disabled: proceed normally with ChaCha20 CSPRNG
@@ -173,7 +173,7 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
         if rng.bytes_generated >= RESEED_INTERVAL {
             let mut seed = [0u8; 32];
             if fill_entropy(&mut seed).is_ok() {
-                // R109-3 FIX: Only reset counter after successful reseed.
+                // Only reset counter after successful reseed.
                 // Previously, bytes_generated was reset unconditionally which
                 // masked repeated reseed failures.
                 rng.bytes_generated = 0;
@@ -202,13 +202,13 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
 /// Used by the crash dump subsystem to generate encryption keys/nonces in
 /// panic context where the main RNG lock may already be held.
 ///
-/// # R92-5 FIX
+/// # FIX
 ///
 /// Instead of returning `Err(NotInitialized)` when the lock is contended,
 /// we now fall back to direct hardware entropy. This ensures kdump can
 /// always get entropy for encryption, avoiding plaintext dumps.
 pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
-    // R140-6 FIX: Same FIPS gate as fill_random().
+    // Same FIPS gate as fill_random.
     let _non_fips = match crate::fips::begin_non_fips_operation() {
         Ok(guard) => guard,
         Err(FipsState::Enabled) => return fill_entropy(out),
@@ -222,7 +222,7 @@ pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
             if rng.bytes_generated >= RESEED_INTERVAL {
                 let mut seed = [0u8; 32];
                 if fill_entropy(&mut seed).is_ok() {
-                    // R109-3 FIX: Only reset counter after successful reseed.
+                    // Only reset counter after successful reseed.
                     rng.bytes_generated = 0;
                     rng.mix_in(&seed);
                 }
@@ -235,14 +235,14 @@ pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
         }
     }
 
-    // R92-5 FIX: Fall back to direct hardware entropy (no locks, panic-safe).
+    // Fall back to direct hardware entropy (no locks, panic-safe).
     // This ensures kdump can always encrypt its output even when CSPRNG is unavailable.
     fill_entropy(out)
 }
 
 /// Get a random 64-bit unsigned integer
 ///
-/// R149-5 FIX: Restricted to pub(crate) to match FIPS boundary (INV-FIPS-01).
+/// Restricted to pub(crate) to match FIPS boundary (INV-FIPS-01).
 /// External callers should use fill_random() instead.
 pub(crate) fn random_u64() -> Result<u64, RngError> {
     let mut buf = [0u8; 8];
@@ -252,7 +252,7 @@ pub(crate) fn random_u64() -> Result<u64, RngError> {
 
 /// Get a random 32-bit unsigned integer
 ///
-/// R149-5 FIX: Restricted to pub(crate) to match FIPS boundary (INV-FIPS-01).
+/// Restricted to pub(crate) to match FIPS boundary (INV-FIPS-01).
 pub(crate) fn random_u32() -> Result<u32, RngError> {
     let mut buf = [0u8; 4];
     fill_random(&mut buf)?;
@@ -261,7 +261,7 @@ pub(crate) fn random_u32() -> Result<u32, RngError> {
 
 /// Get a random value in range [0, max)
 ///
-/// R149-5 FIX: Restricted to pub(crate) to match FIPS boundary (INV-FIPS-01).
+/// Restricted to pub(crate) to match FIPS boundary (INV-FIPS-01).
 pub(crate) fn random_range(max: u64) -> Result<u64, RngError> {
     if max == 0 {
         return Ok(0);
@@ -277,7 +277,7 @@ pub(crate) fn random_range(max: u64) -> Result<u64, RngError> {
     }
 }
 
-/// R141-8 FIX: Public API for ChaCha20 XOR-keystream encryption.
+/// Public API for ChaCha20 XOR-keystream encryption.
 ///
 /// Constructs a ChaCha20Rng internally and XORs the keystream over `buf`.
 /// This provides keyed encryption without exposing the ChaCha20Rng type
@@ -291,7 +291,7 @@ pub(crate) fn random_range(max: u64) -> Result<u64, RngError> {
 ///
 /// # Errors
 ///
-/// R165-10 FIX: Enforce the FIPS boundary INSIDE this public API rather than
+/// Enforce the FIPS boundary INSIDE this public API rather than
 /// relying on every caller to gate externally (INV-FIPS-01). ChaCha20 is NOT
 /// a FIPS 140-2/140-3 approved algorithm, so it must be blocked whenever FIPS
 /// mode is `Enabled` *or* `Failed` (fail-closed). Only `Disabled` proceeds.
@@ -304,7 +304,7 @@ pub fn chacha20_xor_keystream(
     nonce: [u8; 12],
     buf: &mut [u8],
 ) -> Result<(), RngError> {
-    // R165-10 FIX: Fail-closed FIPS gate. Unlike fill_random() (which can fall
+    // Fail-closed FIPS gate. Unlike fill_random (which can fall
     // back to the FIPS-validated hardware entropy path when Enabled), ChaCha20
     // has no approved path at all — block it under both Enabled and Failed.
     let _non_fips = match crate::fips::begin_non_fips_operation() {
@@ -391,7 +391,7 @@ fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
 /// # Returns
 ///
 /// `Ok(u64)` on success, `Err(RngError)` if RDRAND is unsupported or fails
-// R141-8 FIX: Restrict to crate-internal use. External callers should use
+// Restrict to crate-internal use. External callers should use
 // fill_random() which goes through the FIPS-gated path.
 pub(crate) fn rdrand64_early() -> Result<u64, RngError> {
     rdrand64()
@@ -469,7 +469,7 @@ fn rdseed64() -> Result<u64, RngError> {
 
 /// Check if RDRAND is supported via CPUID
 ///
-/// R72-4 FIX: Remove nostack and nomem since push/pop uses stack memory.
+/// Remove nostack and nomem since push/pop uses stack memory.
 fn rdrand_supported() -> bool {
     // CPUID.01H:ECX.RDRAND[bit 30]
     let ecx: u32;
@@ -489,7 +489,7 @@ fn rdrand_supported() -> bool {
 
 /// Check if RDSEED is supported via CPUID
 ///
-/// R72-4 FIX: Remove nostack and nomem since push/pop uses stack memory.
+/// Remove nostack and nomem since push/pop uses stack memory.
 fn rdseed_supported() -> bool {
     // CPUID.07H:EBX.RDSEED[bit 18]
     let ebx: u32;
@@ -515,7 +515,7 @@ fn rdseed_supported() -> bool {
 
 /// ChaCha20-based Cryptographically Secure PRNG
 ///
-/// R141-8 FIX: Restricted to crate-internal visibility to enforce the FIPS
+/// Restricted to crate-internal visibility to enforce the FIPS
 /// boundary. External callers must use `fill_random()` for random bytes or
 /// `chacha20_xor_keystream()` for keyed encryption.
 pub(crate) struct ChaCha20Rng {
@@ -534,7 +534,7 @@ impl ChaCha20Rng {
     /// ChaCha20 constants: "expand 32-byte k"
     const CONSTANTS: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
 
-    /// R109-3 + Perf Phase 7: Batched Fast-Key-Erasure (FKE) output size per refill.
+    /// Batched Fast-Key-Erasure (FKE) output size per refill.
     ///
     /// Block 0 immediately rekeys `self.state[4..12]` (words 0..8) and emits 32B
     /// (words 8..16); blocks 1..=4 under the wiped ephemeral key emit 256B more.
@@ -586,7 +586,7 @@ impl ChaCha20Rng {
 
     /// Mix in additional entropy
     ///
-    /// R109-3 FIX: After XOR-mixing entropy into key words, reset the block
+    /// After XOR-mixing entropy into key words, reset the block
     /// counter and force a full rekey via `refill()`.  The counter reset ensures
     /// the new key produces a completely fresh output stream.
     pub fn mix_in(&mut self, extra: &[u8]) {
@@ -600,13 +600,13 @@ impl ChaCha20Rng {
 
         // Force regeneration with rekeying
         self.available = 0;
-        self.state[12] = 0; // R109-3 FIX: Reset counter for fresh stream
+        self.state[12] = 0; // Reset counter for fresh stream
         self.refill();
     }
 
     /// Fill buffer with random bytes
     ///
-    /// R109-3 + Perf Phase 6: Per-request Fast-Key-Erasure (FKE) construction
+    /// Per-request Fast-Key-Erasure (FKE) construction
     /// matching Linux `crng_fast_key_erasure`. For requests exceeding the
     /// 32-byte buffered remainder, block 0 immediately rekeys `self.state[4..12]`
     /// (preserving strict backtracking resistance) and outputs 32 bytes directly,
@@ -852,7 +852,7 @@ impl ChaCha20Rng {
     }
 }
 
-// R164-11 FIX: Volatile-zero all key material when ChaCha20Rng is dropped.
+// Volatile-zero all key material when ChaCha20Rng is dropped.
 // Without this, chacha20_xor_keystream() leaves the expanded key schedule
 // (state[4..12]) and partial output buffer on the kernel stack after return.
 impl Drop for ChaCha20Rng {

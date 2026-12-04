@@ -130,10 +130,10 @@ pub fn cleanup_identity_map(
     _phys_offset: VirtAddr,
     strategy: IdentityCleanupStrategy,
 ) -> Result<CleanupOutcome, HardeningError> {
-    // R144-4 FIX: This function uses local-only TLB flush (flush_all_local),
+    // This function uses local-only TLB flush (flush_all_local),
     // which is only safe before SMP bring-up.  Assert single-CPU to prevent
     // future misuse after AP cores are online.
-    // R152-19 FIX: Use assert! instead of debug_assert! so the pre-SMP guard
+    // Use assert! instead of debug_assert! so the pre-SMP guard
     // is enforced in release builds, preventing silent TLB stale entries.
     assert!(
         cpu_local::num_online_cpus() <= 1,
@@ -169,7 +169,7 @@ pub fn cleanup_identity_map(
                     // Completely remove the identity mapping
                     // WARNING: May break hardware access (VGA at 0xB8000, etc.)
                     entry.set_unused();
-                    // R115-4 FIX: Use PCID-aware flush instead of raw tlb::flush_all()
+                    // Use PCID-aware flush instead of raw tlb::flush_all
                     mm::tlb_shootdown::flush_all_local();
                     Ok(CleanupOutcome::Unmapped)
                 }
@@ -225,7 +225,7 @@ pub fn cleanup_identity_map(
                         }
                     }
 
-                    // R115-4 FIX: Use PCID-aware flush instead of raw tlb::flush_all()
+                    // Use PCID-aware flush instead of raw tlb::flush_all
                     mm::tlb_shootdown::flush_all_local();
                     Ok(CleanupOutcome::ReadOnlyUpdated {
                         updated_entries: updated,
@@ -261,10 +261,10 @@ pub fn enforce_nx_for_kernel(
     phys_offset: VirtAddr,
     frame_allocator: &mut FrameAllocator,
 ) -> Result<NxEnforcementSummary, HardeningError> {
-    // R144-4 FIX: This function uses local-only TLB flush (flush_all_local),
+    // This function uses local-only TLB flush (flush_all_local),
     // which is only safe before SMP bring-up.  Assert single-CPU to prevent
     // future misuse after AP cores are online.
-    // R152-19 FIX: Use assert! instead of debug_assert! so the pre-SMP guard
+    // Use assert! instead of debug_assert! so the pre-SMP guard
     // is enforced in release builds, preventing silent NX bypass on remote CPUs.
     assert!(
         cpu_local::num_online_cpus() <= 1,
@@ -357,7 +357,7 @@ pub fn enforce_nx_for_kernel(
             // the window entirely and is also cheaper (one walk instead of five).
             apply_wxorx_single_pass(pd, phys_offset, &text, &rodata, &data, &bss, &mut summary)?;
 
-            // R115-4 FIX: Use PCID-aware flush instead of raw tlb::flush_all()
+            // Use PCID-aware flush instead of raw tlb::flush_all
             mm::tlb_shootdown::flush_all_local();
             Ok(summary)
         })
@@ -877,9 +877,9 @@ fn map_error_to_hardening(err: MapError) -> HardeningError {
             HardeningError::UnsafeOperation("Cannot demote huge page at requested granularity")
         }
         MapError::PageAlreadyMapped => HardeningError::InconsistentTopology,
-        // R32-MM-2 FIX: Handle InvalidRange error from overflow-checked page table operations
+        // Handle InvalidRange error from overflow-checked page table operations
         MapError::InvalidRange => HardeningError::InvalidAddress,
-        // R192-2: hardening never maps into the lower half through `map_page`.
+        // Hardening never maps into the lower half through `map_page`.
         MapError::KernelOwned => HardeningError::InconsistentTopology,
     }
 }

@@ -1,4 +1,4 @@
-//! Syscall family module: `cgroup` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `cgroup` (split from monolithic `syscall.rs`).
 
 use super::*;
 
@@ -82,7 +82,7 @@ const _: [(); CGROUP_STATS_V1_SIZE] = [(); core::mem::offset_of!(CgroupStatsBuf,
 
 /// H.0.1-3: Copy CgroupStatsBuf to userspace via a zeroed byte buffer so that
 /// any padding bytes (explicit `_padding` field) are guaranteed zero, preventing
-/// kernel memory disclosure. Mirrors the VfsStat pattern (R113-1).
+/// kernel memory disclosure. Mirrors the VfsStat pattern.
 ///
 /// J.2: `copy_len` is the statx-style negotiated length (== min(caller buf_len,
 /// sizeof)). The full struct is serialized into the zeroed buffer, then ONLY the
@@ -132,10 +132,10 @@ pub(super) fn copy_cgroup_stats_to_user(
     copy_to_user(user_dst as *mut u8, &buf[..n])
 }
 
-/// P1-3: Returns `true` if the current process's host-mapped euid is a
+/// Returns `true` if the current process's host-mapped euid is a
 /// delegated owner of `cgroup_id` (or any ancestor in the delegation chain).
 ///
-/// R134-2 FIX: Use host-mapped euid for delegation identity matching.
+/// Use host-mapped euid for delegation identity matching.
 /// Namespace-relative euid can collide across user namespaces, allowing
 /// an attacker to assume another namespace's delegation identity.
 pub(super) fn is_cgroup_delegated_to_caller(cgroup_id: u64) -> bool {
@@ -160,15 +160,15 @@ pub(super) fn is_cgroup_delegated_to_caller(cgroup_id: u64) -> bool {
 ///
 /// # Security
 ///
-/// R93-17 FIX: Proper capability-based access control.
+/// Proper capability-based access control.
 ///
 /// Requires CAP_SYS_ADMIN capability to create cgroups. Previously only
 /// checked euid==0 which bypassed the capability model and didn't support
 /// future namespace-aware delegation.
 pub(super) fn sys_cgroup_create(parent_id: u64, controllers: u32) -> Result<usize, SyscallError> {
-    // R93-17 FIX: Capability-based access control for cgroup creation
-    // P1-3: Also allow delegated owners of the parent cgroup
-    // R133-1 FIX: Use host-mapped root check for cgroup governance gate.
+    // Capability-based access control for cgroup creation
+    // Also allow delegated owners of the parent cgroup
+    // Use host-mapped root check for cgroup governance gate.
     let _creds = crate::process::current_credentials().ok_or(SyscallError::ESRCH)?;
     let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
 
@@ -216,14 +216,14 @@ pub(super) fn sys_cgroup_create(parent_id: u64, controllers: u32) -> Result<usiz
 ///
 /// # Security
 ///
-/// R93-17 FIX: Proper capability-based access control.
+/// Proper capability-based access control.
 ///
 /// Requires CAP_SYS_ADMIN capability. Cgroup must be empty.
 pub(super) fn sys_cgroup_destroy(cgroup_id: u64) -> Result<usize, SyscallError> {
-    // R93-17 FIX: Capability-based access control for cgroup destruction
-    // P1-3: Also allow delegated owners (delegation checked on the cgroup itself,
+    // Capability-based access control for cgroup destruction
+    // Also allow delegated owners (delegation checked on the cgroup itself,
     // since delegation inherits from ancestors)
-    // R133-1 FIX: Use host-mapped root check for cgroup governance gate.
+    // Use host-mapped root check for cgroup governance gate.
     let _creds = crate::process::current_credentials().ok_or(SyscallError::ESRCH)?;
     let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
 
@@ -272,8 +272,8 @@ pub(super) fn sys_cgroup_delegate(cgroup_id: u64, uid: u64) -> Result<usize, Sys
     let _creds = crate::process::current_credentials().ok_or(SyscallError::ESRCH)?;
     let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
 
-    // P1-3: Allow host root, CAP_SYS_ADMIN, or delegated subtree managers.
-    // R133-1 FIX: Use host-mapped root check for cgroup governance gate.
+    // Allow host root, CAP_SYS_ADMIN, or delegated subtree managers.
+    // Use host-mapped root check for cgroup governance gate.
     let authorized =
         crate::current_is_host_root() || has_cap_admin || is_cgroup_delegated_to_caller(cgroup_id);
 
@@ -295,7 +295,7 @@ pub(super) fn sys_cgroup_delegate(cgroup_id: u64, uid: u64) -> Result<usize, Sys
 
     match cgroup::delegate_cgroup(cgroup_id, delegate_uid, authorized) {
         Ok(old_uid) => {
-            // P1-3: Emit audit event for delegation lifecycle.
+            // Emit audit event for delegation lifecycle.
             let timestamp = crate::time::get_ticks();
             let _ = audit::emit_cgroup_delegation_event(
                 get_audit_subject(),
@@ -314,9 +314,9 @@ pub(super) fn sys_cgroup_delegate(cgroup_id: u64, uid: u64) -> Result<usize, Sys
     }
 }
 
-/// R93-5 FIX: Check if target cgroup is a descendant of ancestor cgroup.
+/// Check if target cgroup is a descendant of ancestor cgroup.
 ///
-/// Thin wrapper over the shared helper in `cgroup` (R180-3 dual-front-door parity).
+/// Thin wrapper over the shared helper in `cgroup` (dual-front-door parity).
 pub(super) fn cgroup_is_descendant_of(target_id: u64, ancestor_id: u64) -> bool {
     cgroup::cgroup_is_descendant_of(target_id, ancestor_id)
 }
@@ -332,7 +332,7 @@ pub(super) fn cgroup_is_descendant_of(target_id: u64, ancestor_id: u64) -> bool 
 ///
 /// # Security
 ///
-/// R93-5 FIX: Require privilege to migrate between cgroups.
+/// Require privilege to migrate between cgroups.
 ///
 /// To prevent unprivileged cgroup escape (moving to a less restricted parent):
 /// 1. Require CAP_SYS_ADMIN or root (euid == 0) to attach
@@ -341,7 +341,7 @@ pub(super) fn cgroup_is_descendant_of(target_id: u64, ancestor_id: u64) -> bool 
 /// Root users can still move anywhere; non-root with CAP_SYS_ADMIN is restricted
 /// to descendants to prevent accidental privilege escalation.
 ///
-/// R180-3 FIX: delegated managers must own **both** source and destination
+/// Delegated managers must own **both** source and destination
 /// (shared with cgroupfs via `cgroup::authorize_cgroup_migrate`).
 pub(super) fn sys_cgroup_attach(
     cgroup_id: u64,
@@ -362,7 +362,7 @@ pub(super) fn sys_cgroup_attach(
         )
     };
 
-    // R133-1 + R134-2 FIX: Snapshot host-mapped root, CAP_ADMIN, and host euid
+    // Snapshot host-mapped root, CAP_ADMIN, and host euid
     // in a single PCB hold reusing `entry_proc` (falls back fail-closed if creds
     // are transiently busy).
     let (is_root, has_cap_admin, host_euid) =
@@ -374,7 +374,7 @@ pub(super) fn sys_cgroup_attach(
             None => (false, false, None),
         };
 
-    // R180-3: preflight auth (cheap reject). Authoritative re-auth under Process
+    // Preflight auth (cheap reject). Authoritative re-auth under Process
     // lock uses the locked `proc.cgroup_id` so concurrent re-homes cannot swap
     // the source after the check.
     cgroup::authorize_cgroup_migrate(old_cgroup_id, cgroup_id, host_euid, is_root, has_cap_admin)
@@ -385,7 +385,7 @@ pub(super) fn sys_cgroup_attach(
         _ => SyscallError::EPERM,
     })?;
 
-    // R156-1 FIX: Read memory_space under brief lock, then call
+    // Read memory_space under brief lock, then call
     // address_space_share_count() OUTSIDE Process lock to avoid ABBA
     // deadlock. address_space_share_count() acquires PROCESS_TABLE then
     // iterates locking Process::inner — holding our Process::inner first
@@ -397,7 +397,7 @@ pub(super) fn sys_cgroup_attach(
         return Err(SyscallError::EBUSY);
     }
 
-    // R155-5 + R156-1 + R181-3 FIX: Hold Process lock across the ENTIRE
+    // Hold Process lock across the ENTIRE
     // migration window (recount + exec/fork/grow gates + migrate_task + charge
     // transfer + cgroup_id update). Authoritative share recount uses the
     // non-blocking `try_address_space_share_count_holding` (never ABBA-inverting
@@ -444,7 +444,7 @@ pub(super) fn sys_cgroup_attach(
     }
     drop(mm_txn);
 
-    // R180-3: authoritative source under the held lock (may differ from preflight).
+    // Authoritative source under the held lock (may differ from preflight).
     let from_id = proc.cgroup_id;
     cgroup::authorize_cgroup_migrate(from_id, cgroup_id, host_euid, is_root, has_cap_admin)
         .map_err(|e| match e {
@@ -461,7 +461,7 @@ pub(super) fn sys_cgroup_attach(
     let total_charged_bytes = crate::process::compute_cgroup_charged_bytes(&proc);
     let fd_count = proc.total_fd_charge_count();
 
-    // RF180-45: precharge every movable destination resource before publishing
+    // Precharge every movable destination resource before publishing
     // membership. A failed precharge leaves the source intact; a failed
     // membership commit rolls back only saturating destination uncharges, so no
     // fallible reverse migration can split membership from resource accounting.
@@ -500,7 +500,7 @@ pub(super) fn sys_cgroup_attach(
     cgroup::uncharge_memory(from_id, total_charged_bytes);
     cgroup::uncharge_fds(from_id, fd_count);
 
-    // R170-3 FIX: land any contention-deferred CPU-quota debt on the old cgroup
+    // Land any contention-deferred CPU-quota debt on the old cgroup
     // before re-pointing the PCB.
     let quota_debt = (proc.cpu_quota_debt_cgid, proc.cpu_quota_debt_ns);
     proc.cpu_quota_debt_ns = 0;
@@ -554,7 +554,7 @@ pub(super) const CGROUP_LIMIT_VFS_DIR_MAX: u32 = 10;
 ///
 /// # Security
 ///
-/// R93-17 FIX: Proper capability-based access control.
+/// Proper capability-based access control.
 ///
 /// Requires CAP_SYS_ADMIN capability to set limits.
 pub(super) fn sys_cgroup_set_limit(
@@ -563,9 +563,9 @@ pub(super) fn sys_cgroup_set_limit(
     value: u64,
     entry_proc: Option<&crate::process::ProcessArc>,
 ) -> Result<usize, SyscallError> {
-    // R93-17 FIX: Capability-based access control for setting limits
-    // P1-3: Delegated owners may set limits bounded by parent ceilings
-    // R133-1 FIX: Use host-mapped root check for cgroup governance gate.
+    // Capability-based access control for setting limits
+    // Delegated owners may set limits bounded by parent ceilings
+    // Use host-mapped root check for cgroup governance gate.
     // Single PCB snapshot reusing `entry_proc` avoids PROCESS_TABLE roundtrips
     // and redundant Credentials Vec clones on the cgroup control hot path.
     let auth =
@@ -658,7 +658,7 @@ pub(super) fn sys_cgroup_set_limit(
         _ => return Err(SyscallError::EINVAL),
     }
 
-    // P1-3: Delegated (non-root, non-admin) users must satisfy hierarchical
+    // Delegated (non-root, non-admin) users must satisfy hierarchical
     // boundary checks — they cannot set limits that exceed their ancestors'
     // effective limits, preventing privilege escalation via delegation.
     if is_delegated {
@@ -749,14 +749,14 @@ pub(super) fn cgroup_stats_collect_and_copy(
     if buf.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    // R162-13 FIX: full range check (start + size) — but only over the bytes we
+    // Full range check (start + size) — but only over the bytes we
     // will actually write. Skip for the zero-length no-op (validate rejects len 0).
     if copy_len > 0 {
         validate_user_ptr_mut(buf as *mut u8, copy_len)?;
     }
 
-    // P1-3: Stats access should respect delegation boundaries.
-    // R133-1 FIX: Use host-mapped root check for cgroup governance gate.
+    // Stats access should respect delegation boundaries.
+    // Use host-mapped root check for cgroup governance gate.
     let authorized =
         crate::process::current_has_cgroup_governance_with_proc(cap::CapRights::ADMIN, entry_proc)
             .ok_or(SyscallError::ESRCH)?;

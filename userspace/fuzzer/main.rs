@@ -1,5 +1,5 @@
 // Coverage-guided fuzzer main loop
-// Phase 4: Corpus management + mutation + coverage feedback
+// Corpus management + mutation + coverage feedback
 
 #![no_std]
 #![no_main]
@@ -85,7 +85,7 @@ pub extern "C" fn _start() -> ! {
         // Select input from corpus
         let mut seed_val = (iteration as u64) * 7919;
         if let Some(entry_index) = corpus.select(&mut seed_val) {
-            // RF187-2 FIX: retain only the stable corpus index while reading
+            // Retain only the stable corpus index while reading
             // global occupied-slot state. A live mutable entry borrow would
             // conflict with that immutable read and cannot be held across the
             // later corpus insertion.
@@ -166,7 +166,7 @@ pub extern "C" fn _start() -> ! {
     write_num(corpus.len());
     write_str("\n");
 
-    // RF187-2 FIX: bitmap positions are lossy modulo slots, not source-edge
+    // Bitmap positions are lossy modulo slots, not source-edge
     // identities. Report the observable occupied-slot count without deriving
     // a source coverage percentage from the old hard-coded edge total.
     write_str("Total occupied KCOV slots: ");

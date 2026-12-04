@@ -86,7 +86,7 @@ pub const SYS_CHDIR: u64 = 80;
 /// Create child process (copy-on-write)
 pub const SYS_FORK: u64 = 57;
 
-/// Execute a new program by PATH (M0-4: real path-based
+/// Execute a new program by PATH (real path-based
 /// `execve(pathname, argv, envp)`). Pre-M0-4 this syscall took a raw in-memory
 /// ELF image; that behavior moved to `SYS_SPAWN_IMAGE` (517).
 pub const SYS_EXEC: u64 = 59;

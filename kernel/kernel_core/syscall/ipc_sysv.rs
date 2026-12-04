@@ -1,4 +1,4 @@
-//! Wave 7: SysV IPC (`shm*`, `sem*`, `msg*`) and POSIX Message Queue (`mq_*`)
+//! SysV IPC (`shm*`, `sem*`, `msg*`) and POSIX Message Queue (`mq_*`)
 //! syscall handlers (18 P1 syscalls -> 285/386, 100% P0 + P1 complete).
 //!
 //! Wires `lsm::hook_ipc_shm` (`29, 30, 31, 67`), `lsm::hook_ipc_send`

@@ -1,4 +1,4 @@
-//! Wave 9: Remaining 14 Linux P2 syscalls (alongside `mseal(462)` in `memory.rs`,
+//! Remaining 14 Linux P2 syscalls (alongside `mseal(462)` in `memory.rs`,
 //! completing 100% P0 + 100% P1 + 100% P2 -> 322/386):
 //! - `io_uring` (3): `io_uring_setup(425)`, `io_uring_enter(426)`, `io_uring_register(427)`
 //! - `landlock` (3): `landlock_create_ruleset(444)`, `landlock_add_rule(445)`,

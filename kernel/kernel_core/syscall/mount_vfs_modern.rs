@@ -1,4 +1,4 @@
-//! Wave 8: Modern Linux 5.x/6.x P2 syscalls (18 handlers alongside 4 Futex2
+//! Modern Linux 5.x/6.x P2 syscalls (18 handlers alongside 4 Futex2
 //! handlers in `futex.rs`, total 22 P2 syscalls -> 307/386):
 //! - New Mount API (10): `open_tree(428)`, `move_mount(429)`, `fsopen(430)`,
 //!   `fsconfig(431)`, `fsmount(432)`, `fspick(433)`, `mount_setattr(442)`,

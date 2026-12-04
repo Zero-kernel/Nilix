@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 // CATEGORY 1: ARCHITECTURE TESTS (5 tests)
 // ============================================================================
 
-/// R172-01: Verifies that RIP and RFLAGS are correctly saved and restored
+/// Verifies that RIP and RFLAGS are correctly saved and restored
 /// across context switches. Regression test for privilege escalation bug where
 /// save_context() omitted these registers, causing child processes to resume
 /// in Ring 0 at the parent's instruction pointer.
@@ -56,7 +56,7 @@ impl RuntimeTest for ContextSwitchRipRflagsTest {
     }
 }
 
-/// R172-04: Verifies that FS_BASE and GS_BASE segment registers maintain
+/// Verifies that FS_BASE and GS_BASE segment registers maintain
 /// proper isolation across process context switches. Without correct save/restore,
 /// TLS data can leak between processes, causing data corruption.
 struct TlsIsolationTest;
@@ -85,7 +85,7 @@ impl RuntimeTest for TlsIsolationTest {
     }
 }
 
-/// R172-05: Verifies that the per-CPU syscall_active flag is properly cleared
+/// Verifies that the per-CPU syscall_active flag is properly cleared
 /// on context switch. If leaked, subsequent syscalls on that CPU return EBUSY,
 /// effectively wedging the CPU for userspace.
 struct SyscallActiveLeakTest;
@@ -114,7 +114,7 @@ impl RuntimeTest for SyscallActiveLeakTest {
     }
 }
 
-/// R172-03: Verifies that the scheduler's work-stealing logic correctly checks
+/// Verifies that the scheduler's work-stealing logic correctly checks
 /// the on_cpu and switch_in_progress flags before stealing a task. Without these
 /// guards, a task can be stolen and executed on CPU B before its context is fully
 /// saved on CPU A, causing register corruption or double-execution.
@@ -150,7 +150,7 @@ impl RuntimeTest for WorkStealingOnCpuGateTest {
     }
 }
 
-/// R174-A1: Verifies that FPU state is properly saved and isolated when a timer
+/// Verifies that FPU state is properly saved and isolated when a timer
 /// IRQ interrupts a process. Without proper FPU context save in the IRQ path,
 /// nested IRQs or preemption can corrupt floating-point registers.
 struct FpuStateIrqIsolationTest;
@@ -273,7 +273,7 @@ fn cow_tlb_ap_worker() {
     EXITED_RUN_ID.store(my_run_id, Ordering::Release);
 }
 
-/// R23-1: Verifies that TLB shootdown IPIs are sent to all CPUs when a COW
+/// Verifies that TLB shootdown IPIs are sent to all CPUs when a COW
 /// page is modified. Without proper shootdown, remote CPUs cache stale TLB
 /// entries pointing to the old (shared) physical frame, allowing reads or
 /// writes to bypass copy-on-write isolation.
@@ -620,7 +620,7 @@ impl RuntimeTest for CowTlbShootdownTest {
     }
 }
 
-/// R174-B3: Verifies that page table charge tracking maintains symmetry between
+/// Verifies that page table charge tracking maintains symmetry between
 /// allocations and deallocations. Untracked PT frames bypass cgroup memory limits,
 /// allowing privilege escalation via unbounded kernel memory consumption.
 struct PtChargeTrackingTest;
@@ -665,7 +665,7 @@ impl RuntimeTest for PtChargeTrackingTest {
     }
 }
 
-/// R174-B4: Verifies that brk() VA reservation checks are atomic and prevent
+/// Verifies that brk VA reservation checks are atomic and prevent
 /// TOCTOU races where concurrent brk() calls can create overlapping regions,
 /// leading to heap corruption.
 struct BrkVaReservationToctouTest;
@@ -968,7 +968,7 @@ impl RuntimeTest for OomGracefulHandlingTest {
 // CATEGORY 3: IPC TESTS (5 tests)
 // ============================================================================
 
-/// R24-5: Verifies basic futex WAIT/WAKE operations. Tests that FUTEX_WAIT
+/// Verifies basic futex WAIT/WAKE operations. Tests that FUTEX_WAIT
 /// blocks when the futex value matches expected, FUTEX_WAKE unblocks exactly
 /// N waiters, and no lost-wakeup race occurs.
 struct FutexWaitWakeCorrectnessTest;
@@ -997,7 +997,7 @@ impl RuntimeTest for FutexWaitWakeCorrectnessTest {
     }
 }
 
-/// E.4: Verifies PI futex priority inheritance. When a high-priority task
+/// Verifies PI futex priority inheritance. When a high-priority task
 /// blocks on a futex held by a low-priority task, the low-priority task's
 /// priority is boosted to prevent priority inversion.
 struct FutexLockPiPriorityInheritanceTest;
@@ -1019,7 +1019,7 @@ impl RuntimeTest for FutexLockPiPriorityInheritanceTest {
     }
 }
 
-/// R172-08: Verifies that futex bucket allocation is performed under the
+/// Verifies that futex bucket allocation is performed under the
 /// FUTEX_TABLE lock to prevent TOCTOU races where two threads claim the
 /// same bucket concurrently, leading to waiter list corruption.
 struct FutexBucketToctouTest;
@@ -1048,7 +1048,7 @@ impl RuntimeTest for FutexBucketToctouTest {
     }
 }
 
-/// R41-3: Verifies that pipe read() correctly handles EINTR when a signal
+/// Verifies that pipe read correctly handles EINTR when a signal
 /// arrives during blocking read. The syscall should return -EINTR and allow
 /// signal delivery, not deadlock or lose the signal.
 struct PipeEintrWakeTest;
@@ -1077,7 +1077,7 @@ impl RuntimeTest for PipeEintrWakeTest {
     }
 }
 
-/// M0-5: Verifies that signals are correctly delivered to blocked syscalls.
+/// Verifies that signals are correctly delivered to blocked syscalls.
 /// When a process is blocked in a syscall and a signal arrives, the syscall
 /// should be interrupted and the signal handler invoked.
 struct SignalDeliveryToBlockedSyscallTest;
@@ -1110,7 +1110,7 @@ impl RuntimeTest for SignalDeliveryToBlockedSyscallTest {
 // CATEGORY 4: SCHEDULER TESTS (5 tests)
 // ============================================================================
 
-/// R172-03: Comprehensive SMP work stealing safety test. Creates many
+/// Comprehensive SMP work stealing safety test. Creates many
 /// short-lived processes to trigger work stealing and verifies that per-task
 /// state (TLS, registers) is never corrupted by steal-before-save races.
 struct SmpWorkStealingSafetyTest;
@@ -1139,7 +1139,7 @@ impl RuntimeTest for SmpWorkStealingSafetyTest {
     }
 }
 
-/// R171-G5-1: Verifies that get_process() uses non-blocking operations when
+/// Verifies that get_process uses non-blocking operations when
 /// called from IRQ context. Blocking in IRQ context leads to deadlock.
 struct NonBlockingGetProcessInIrqTest;
 
@@ -1511,7 +1511,7 @@ impl RuntimeTest for RamfsBasicOperationsTest {
     }
 }
 
-/// R172-14: Verifies that rename() prevents self-rename deadlock. Renaming a
+/// Verifies that rename prevents self-rename deadlock. Renaming a
 /// directory to a child of itself would create a cycle in the directory tree.
 struct RamfsRenameSelfDeadlockTest;
 
@@ -1628,7 +1628,7 @@ impl RuntimeTest for RamfsRenameSelfDeadlockTest {
     }
 }
 
-/// R172-15: Verifies that rename() prevents ancestor TOCTOU race where
+/// Verifies that rename prevents ancestor TOCTOU race where
 /// concurrent operations can bypass ancestor checks, allowing directory
 /// cycles to be created.
 struct RamfsRenameAncestorToctouTest;
@@ -1888,7 +1888,7 @@ impl RuntimeTest for VfsPathResolutionTest {
         const LOOP_A: &str = "/__sq_path_res/loop_a";
         const LOOP_B: &str = "/__sq_path_res/loop_b";
 
-        // 1. Path normalization & root-escape negative control (R32-VFS-1).
+        // 1. Path normalization & root-escape negative control.
         if normalize_path("///a//./b/../c").ok().as_deref() != Some("/a/c") {
             return TestResult::Fail(String::from("normalize_path failed on ///a//./b/../c"));
         }
@@ -2180,7 +2180,7 @@ impl RuntimeTest for VfsDirectoryAtomicityTest {
                         for round in 1..=32u64 {
                             let name = alloc::format!("/__sq_dir_atom/race_{}", round % 4);
 
-                            // Phase A: competing create of the same absent entry.
+                            // Competing create of the same absent entry.
                             DIR_AP_CREATE_RES.store(0, Ordering::Release);
                             DIR_CREATE_ROUND.store(round, Ordering::Release);
                             let bsp_create = VFS.create_trusted(&name, FileMode::regular(0o644));
@@ -2243,7 +2243,7 @@ impl RuntimeTest for VfsDirectoryAtomicityTest {
                                 break;
                             }
 
-                            // Phase B: competing unlink of the created entry.
+                            // Competing unlink of the created entry.
                             DIR_AP_UNLINK_RES.store(0, Ordering::Release);
                             DIR_UNLINK_ROUND.store(round, Ordering::Release);
                             let bsp_unlink = VFS.unlink_trusted(&name, Some(false));

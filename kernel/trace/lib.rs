@@ -287,7 +287,7 @@ impl Tracepoint {
             category,
             fields,
             enabled: core::sync::atomic::AtomicBool::new(false),
-            callback: AtomicUsize::new(0), // R89-3: Use usize bits, not pointer
+            callback: AtomicUsize::new(0), // Use usize bits, not pointer
         }
     }
 
@@ -318,7 +318,7 @@ impl Tracepoint {
     ///
     /// Returns [`TraceError::CallbackAlreadySet`] if a callback is already installed.
     pub fn install_callback(&self, cb: TraceSink) -> Result<(), TraceError> {
-        // R89-3 FIX: Store function pointer as raw bits (usize), not data pointer
+        // Store function pointer as raw bits (usize), not data pointer
         let raw = cb as usize;
         // CAS: only install if currently zero (no existing callback)
         match self
@@ -342,7 +342,7 @@ impl Tracepoint {
         if raw == 0 {
             None
         } else {
-            // R89-3 FIX: Transmute from usize (not data pointer) to fn pointer
+            // Transmute from usize (not data pointer) to fn pointer
             // Safety: value originated from a valid `TraceSink` fn pointer
             Some(unsafe { core::mem::transmute::<usize, TraceSink>(raw) })
         }
@@ -460,8 +460,8 @@ static TRACE_REGISTRY: Mutex<TraceRegistry> = Mutex::new(TraceRegistry::new());
 ///
 /// When installed, all snapshot/listing functions call the guard before
 /// returning data. If the guard returns false, or no guard is installed
-/// (R190-9), [`TraceError::AccessDenied`] is returned.
-/// R89-3: Store as usize (raw bits) for CHERI/MPK compatibility.
+/// , [`TraceError::AccessDenied`] is returned.
+/// Store as usize (raw bits) for CHERI/MPK compatibility.
 static READ_GUARD: AtomicUsize = AtomicUsize::new(0);
 
 // ============================================================================
@@ -486,7 +486,7 @@ static READ_GUARD: AtomicUsize = AtomicUsize::new(0);
 ///
 /// Returns [`TraceError::GuardAlreadyInstalled`] if a guard is already set.
 pub fn install_read_guard(guard: TraceGuardFn) -> Result<(), TraceError> {
-    // R89-3 FIX: Store function pointer as raw bits (usize), not data pointer
+    // Store function pointer as raw bits (usize), not data pointer
     let raw = guard as usize;
     match READ_GUARD.compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Ok(()),
@@ -496,7 +496,7 @@ pub fn install_read_guard(guard: TraceGuardFn) -> Result<(), TraceError> {
 
 /// Check the read guard allows access.
 ///
-/// R190-9 FIX: fail closed. With no guard installed every export is denied,
+/// Fail closed. With no guard installed every export is denied,
 /// matching the audit subsystem's read gate. The previous fail-open default
 /// would have exposed counters and `snapshot_profiler` raw RIP samples (kernel
 /// addresses) to any caller if boot ever skipped or reordered
@@ -507,7 +507,7 @@ pub(crate) fn ensure_metrics_read_allowed() -> Result<(), TraceError> {
     if raw == 0 {
         return Err(TraceError::AccessDenied);
     }
-    // R89-3 FIX: Transmute from usize (not data pointer) to fn pointer
+    // Transmute from usize (not data pointer) to fn pointer
     // Safety: value originated from a valid `TraceGuardFn` fn pointer
     let guard: TraceGuardFn = unsafe { core::mem::transmute::<usize, TraceGuardFn>(raw) };
     if guard() {

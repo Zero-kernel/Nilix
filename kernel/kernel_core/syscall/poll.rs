@@ -1,4 +1,4 @@
-//! Syscall family module: `poll` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `poll` (split from monolithic `syscall.rs`).
 
 use super::*;
 
@@ -12,7 +12,7 @@ use super::*;
 // (classify under the Process lock, probe without it, wait, ABI handlers) is
 // here where the Process lock and per-kind probes are reachable.
 //
-// Design + 7-lens adversarial verify: docs/next-phase-plan.md (M0-6 poll/select).
+// Design + 7-lens adversarial verify: docs/next-phase-plan.md (poll/select).
 // ============================================================================
 
 /// Per-fd classification, produced under the Process lock (I1) and probed
@@ -42,28 +42,28 @@ pub(super) enum FdKind {
         socket_id: u64,
         caller_ns_id: cap::NamespaceId,
     },
-    /// N4.1: A live AF_UNIX socket fd (cap validated, ns snapshotted under the Process lock).
+    /// A live AF_UNIX socket fd (cap validated, ns snapshotted under the Process lock).
     UnixSocket {
         unix_id: u64,
         caller_ns_id: cap::NamespaceId,
     },
-    /// N4.2: A live epoll fd (cap validated under the Process lock).
+    /// A live epoll fd (cap validated under the Process lock).
     Epoll {
         epoll_id: u64,
     },
-    /// N4.3: A live eventfd (cap validated under the Process lock).
+    /// A live eventfd (cap validated under the Process lock).
     EventFd {
         eventfd_id: u64,
     },
-    /// N4.3: A live timerfd (cap validated under the Process lock).
+    /// A live timerfd (cap validated under the Process lock).
     TimerFd {
         timerfd_id: u64,
     },
-    /// N4.3: A live signalfd (cap validated under the Process lock).
+    /// A live signalfd (cap validated under the Process lock).
     SignalFd {
         signalfd_id: u64,
     },
-    /// Wave 3: A live pidfd (cap validated under the Process lock).
+    /// A live pidfd (cap validated under the Process lock).
     PidFd {
         pidfd_id: u64,
         target_tgid: ProcessId,
@@ -1138,7 +1138,7 @@ pub(super) fn sys_ppoll(
     }
 }
 
-/// N2.1: number of `u64` words required to hold `MAX_FD` select fd_set bits
+/// Number of `u64` words required to hold `MAX_FD` select fd_set bits
 /// (16 words = 1024 bits = Linux `FD_SETSIZE`).
 const SELECT_FD_SET_WORDS: usize = (crate::process::MAX_FD as usize + 63) / 64;
 

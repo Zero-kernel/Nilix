@@ -176,10 +176,10 @@ def main():
             print("TD-USERCOPY-1: misplaced no-fault label rejected")
         else:
             raise AssertionError("misplaced no-fault label unexpectedly passed")
-        # Issue #109 §4.2: a copy_bytes label moved before `cld` must be rejected.
+        # A copy_bytes label moved before `cld` must be rejected.
         bad_copy = assembly.replace(
-            "    cld                     // R65-17: guarantee forward copy (DF=0)\n.Lcopy_bytes_access:",
-            ".Lcopy_bytes_access:\n    cld                     // R65-17: guarantee forward copy (DF=0)",
+            "    cld                     // Guarantee forward copy (DF=0)\n.Lcopy_bytes_access:",
+            ".Lcopy_bytes_access:\n    cld                     // Guarantee forward copy (DF=0)",
         )
         assert bad_copy != assembly, "copy_bytes mutation did not apply"
         try:

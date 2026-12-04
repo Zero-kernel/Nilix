@@ -196,7 +196,7 @@ fn compute_layout(
     creds: &StackCreds,
     execfn: &[u8],
 ) -> Result<LayoutPlan, SyscallError> {
-    // True mapped stack floor (M0-7 + N3.4 Stack ASLR): `stack_floor` is the
+    // True mapped stack floor (Stack ASLR): `stack_floor` is the
     // exact lowest eagerly-mapped stack VA for this exec (clamped to never fall
     // below the architectural guard-exclusive usable floor).
     let stack_base = stack_floor.max(crate::elf_loader::user_stack_usable_floor());
@@ -272,7 +272,7 @@ fn compute_layout(
         auxv.push((AT_PHNUM, phnum as u64));
     }
     auxv.push((AT_PAGESZ, AUXV_PAGE_SIZE));
-    // N3.3: AT_BASE carries the PT_INTERP load base (0 for static binaries).
+    // AT_BASE carries the PT_INTERP load base (0 for static binaries).
     auxv.push((AT_BASE, interp_base));
     auxv.push((AT_FLAGS, 0));
     auxv.push((AT_ENTRY, entry));
@@ -280,13 +280,13 @@ fn compute_layout(
     auxv.push((AT_EUID, creds.euid as u64));
     auxv.push((AT_GID, creds.gid as u64));
     auxv.push((AT_EGID, creds.egid as u64));
-    // N3.5: Export sanitized Linux x86-64 AT_HWCAP architectural subset.
+    // Export sanitized Linux x86-64 AT_HWCAP architectural subset.
     auxv.push((AT_HWCAP, crate::fpu::at_hwcap()));
     auxv.push((AT_CLKTCK, AUXV_CLK_TCK));
     auxv.push((AT_SECURE, if creds.at_secure { 1 } else { 0 }));
     auxv.push((AT_RANDOM, rand_va)); // POINTER to 16 CSPRNG bytes (filled at assembly).
     auxv.push((AT_EXECFN, execfn_va));
-    // N3.4: Advertise mapped vDSO ELF header when present.
+    // Advertise mapped vDSO ELF header when present.
     if vdso_ehdr != 0 {
         auxv.push((AT_SYSINFO_EHDR, vdso_ehdr));
     }
@@ -551,7 +551,7 @@ fn selftest_alignment_sweep() {
 fn selftest_auxv_value_whitelist() {
     let entry = crate::elf_loader::USER_BASE as u64 + 0x1000;
     let ust = USER_STACK_TOP - 16;
-    // M0-7: lowest MAPPED stack VA = guard_top (window minus the unmapped low guard page).
+    // Lowest MAPPED stack VA = guard_top (window minus the unmapped low guard page).
     let stack_base = USER_STACK_TOP - (USER_STACK_SIZE - USER_STACK_GUARD_SIZE) as u64;
     let creds = StackCreds {
         uid: 7,
@@ -722,7 +722,7 @@ fn selftest_layout_contiguity() {
     }
 }
 
-/// Test 4 (M0-7) - the initial builder is confined to the eager mapping.
+/// Test 4 - the initial builder is confined to the eager mapping.
 fn selftest_guard_floor() {
     let entry = crate::elf_loader::USER_BASE as u64 + 0x1000;
     let creds = StackCreds {

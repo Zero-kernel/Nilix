@@ -60,14 +60,14 @@ extern crate klog;
 // 导出 vga_buffer 模块中的其他公共函数
 pub use drivers::vga_buffer;
 
-// Defense-in-depth: Fail-closed syscall stub generator (R173 Layer 3)
+// Defense-in-depth: Fail-closed syscall stub generator (Layer 3)
 #[macro_use]
 pub mod syscall_macros;
 
 pub mod cgroup;
 pub mod elf_loader;
 pub mod exception_table;
-// R169-11: `fallible_map` was relocated to the `mm` crate (so `net` can use it
+// `fallible_map` was relocated to the `mm` crate (so `net` can use it
 // without a `net -> kernel_core` cycle). Re-exported here so existing
 // `crate::fallible_map::…` and `kernel_core::fallible_map::…` references keep
 // resolving unchanged.
@@ -125,7 +125,7 @@ pub use fork::{
 };
 pub use process::{
     add_supplementary_group,
-    // CLONE_VM sibling detection (R37-1 fix)
+    // CLONE_VM sibling detection
     address_space_share_count,
     allocate_kernel_stack,
     // F.1 PID Namespace: create process in specific namespace
@@ -135,16 +135,16 @@ pub use process::{
     current_egid,
     current_euid,
     current_has_cap_rights,
-    current_host_egid,                 // R135-1: host-mapped egid for DAC
-    current_host_euid,                 // R133-1: host-mapped euid for privilege gates
-    current_host_supplementary_groups, // R135-1: host-mapped supplementary groups for DAC
+    current_host_egid,                 // Host-mapped egid for DAC
+    current_host_euid,                 // Host-mapped euid for privilege gates
+    current_host_supplementary_groups, // Host-mapped supplementary groups for DAC
     current_in_host_supplementary_group,
     current_ipc_ns,       // F.1: IPC namespace
-    current_ipc_ns_id,    // R75-2: IPC namespace ID for partitioning
-    current_is_host_root, // R133-1: host root check for global gates
+    current_ipc_ns_id,    // IPC namespace ID for partitioning
+    current_is_host_root, // Host root check for global gates
     current_mount_ns,     // F.1: Mount namespace
     current_net_ns,       // F.1: Network namespace
-    current_net_ns_id,    // R75-1: Network namespace ID for partitioning
+    current_net_ns_id,    // Network namespace ID for partitioning
     current_pid,
     current_supplementary_groups,
     current_umask,
@@ -171,7 +171,7 @@ pub use process::{
     set_current_umask,
     // H.3 KPTI: Re-sync per-CPU KPTI state after PCB user_memory_space update
     sync_kpti_cr3,
-    // Thread group support (R33-1 fix)
+    // Thread group support
     thread_group_size,
     CpusetTaskJoinedCallback,
     CpusetTaskLeftCallback,
@@ -225,7 +225,7 @@ pub use signal::{
     PendingSignals, Signal, SignalAction, SignalError,
 };
 pub use syscall::{
-    // U.S2-SLICE-3: canonical LSM-gated cap allocator, error mappers, and LSM
+    // Canonical LSM-gated cap allocator, error mappers, and LSM
     // subject constructor, shared with the out-of-crate pipe cap-install site
     // (ipc::pipe_create_callback).
     cap_error_to_syscall,
@@ -233,7 +233,7 @@ pub use syscall::{
     lsm_error_to_syscall,
     lsm_process_ctx_from,
     lsm_process_ctx_from_credentials,
-    // R144-2 FIX: Decode mmap region flags to permission string for procfs
+    // Decode mmap region flags to permission string for procfs
     mmap_flags_to_perms,
     prepare_process_cap_allocation_authorized,
     register_fd_close_callback,
@@ -280,7 +280,7 @@ pub use usercopy::{
     copy_to_user_safe,
     copy_to_user_slice,
     copy_user_cstring,
-    // R163-6 FIX: Export for BSP/AP init to call before interrupts enabled.
+    // Export for BSP/AP init to call before interrupts enabled.
     force_init_usercopy_locals,
     is_in_usercopy,
     publish_smap_enabled,
@@ -297,7 +297,7 @@ pub use usercopy::{
     MAX_CSTRING_LEN,
     USER_SPACE_TOP,
 };
-// E.4: RCU (Read-Copy-Update) synchronization primitive
+// RCU (Read-Copy-Update) synchronization primitive
 pub use rcu::{
     call_rcu, rcu_quiescent_state, rcu_read_lock, rcu_read_lock_held, rcu_read_unlock,
     synchronize_rcu, try_reserve_callback, RcuBackpressure, RcuCallbackPermit, RcuReadGuard,
@@ -350,7 +350,7 @@ pub use cgroup::{
     delegate_cgroup,
     delete_cgroup,
     get_effective_cpu_weight,
-    // R77-2 FIX: Replaced update_memory_usage with read-only get_memory_usage
+    // Replaced update_memory_usage with read-only get_memory_usage
     get_memory_usage,
     init as init_cgroup,
     lookup_cgroup,
@@ -429,7 +429,7 @@ pub fn init() {
     lsm::register_tgid_provider(lsm_get_tgid);
     lsm::register_subject_provider(lsm_get_subject);
 
-    // R29-2 FIX: Register seccomp current-process evaluation callbacks
+    // Register seccomp current-process evaluation callbacks
     // This bridges the seccomp module to the process module for filter evaluation
     seccomp::register_current_hooks(evaluate_seccomp, has_seccomp_enabled);
 
@@ -451,8 +451,8 @@ pub fn init() {
     scheduler_hook::register_timer_callback(syscall::check_socket_timeouts)
         .expect("socket timeout timer callback slots exhausted");
 
-    // R26-4 FIX: Register audit snapshot authorizer
-    // R133-1 FIX: Use host-mapped root check for host-global gate
+    // Register audit snapshot authorizer
+    // Use host-mapped root check for host-global gate
     audit::register_snapshot_authorizer(|| {
         // First check: host root always allowed
         if current_is_host_root() {

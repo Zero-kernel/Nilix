@@ -45,13 +45,13 @@ use namespace_accounting::{
 /// Maximum mount namespace nesting depth (Linux default is 32)
 pub const MAX_MNT_NS_LEVEL: u8 = 32;
 
-/// R140-3 FIX: Maximum number of mount namespaces allowed system-wide.
+/// Maximum number of mount namespaces allowed system-wide.
 /// Prevents DoS via unbounded flat fan-out namespace creation exhausting kernel
 /// heap (each namespace eagerly materializes a VFS mount table clone). Matches
 /// the limit used by PID/IPC/NET/USER namespaces.
 pub const MAX_MNT_NS_COUNT: u32 = 1024;
 
-/// R140-3 FIX: Current mount namespace count (root namespace starts at 1).
+/// Current mount namespace count (root namespace starts at 1).
 static MNT_NS_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 // ============================================================================
@@ -94,7 +94,7 @@ bitflags::bitflags! {
 pub enum MountNsError {
     /// Maximum namespace nesting depth exceeded
     MaxDepthExceeded,
-    /// R140-3 FIX: Maximum system-wide namespace count exceeded
+    /// Maximum system-wide namespace count exceeded
     MaxCountExceeded,
     /// Namespace is shutting down
     NamespaceShuttingDown,
@@ -199,7 +199,7 @@ impl MountNamespace {
             NamespaceCreateError::IdOverflow => MountNsError::NoMemory,
         })?;
 
-        // RF180-16 FIX: clone the path through admitted storage and reserve
+        // Clone the path through admitted storage and reserve
         // the namespace Arc before either allocation becomes public.
         context
             .check(NamespaceCreateStage::RootPath)
@@ -382,12 +382,12 @@ impl FileOps for MountNamespaceFd {
         self
     }
 
-    /// U.S2-SLICE-3B: Mount namespace fds are NOT cap-bearing (default None is correct).
+    /// Mount namespace fds are NOT cap-bearing (default None is correct).
     fn cap_id(&self) -> Option<cap::CapId> {
         None
     }
 
-    /// U.S2-SLICE-3B: Mount namespace fds are NOT cap-bearing (no-op is correct).
+    /// Mount namespace fds are NOT cap-bearing (no-op is correct).
     fn set_cap_id(&self, _id: cap::CapId) {
         // No-op: namespace fds don't carry capabilities
     }

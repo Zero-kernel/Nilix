@@ -186,7 +186,7 @@ impl HeapClass {
             Self::Pipe => 1024 * 1024 + 16 * 1024,
             Self::Vfs => 512 * 1024,
             Self::Device => 256 * 1024,
-            // RF180-34 FIX: the exact worst collection phase is 352,320 bytes:
+            // The exact worst collection phase is 352,320 bytes:
             // one 64 KiB block scratch, 65,536 compact target IDs, 4,096
             // mapping-node IDs, and 4,096 packed u16 branch indices, including
             // allocator slack.  The 352 KiB ceiling leaves 8,128 bytes for
@@ -201,7 +201,7 @@ impl HeapClass {
         }
     }
 
-    /// N3.1b: Runtime RAM-scaled ceiling for this class.
+    /// Runtime RAM-scaled ceiling for this class.
     ///
     /// `HeapClass::Futex` remains pinned to its audited 128 KiB hard floor
     /// (which also sizes the static `FUTEX_ARC_CHARGES` table in `ipc`).
@@ -912,7 +912,7 @@ pub fn try_reserve_owned(
     bytes: usize,
     owner: Option<Arc<HeapOwner>>,
 ) -> Result<HeapReservation, HeapAdmissionError> {
-    // RF187-6 FIX: hosted sub-crate tests link `mm` as a dependency, so the
+    // Hosted sub-crate tests link `mm` as a dependency, so the
     // kernel's normal boot publication hook is not executed before an admitted
     // container is exercised. Keep the production contract strict (the feature
     // is only enabled by the host harness) while making those tests model a

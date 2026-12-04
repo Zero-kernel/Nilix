@@ -190,7 +190,7 @@ pub fn init() {
     registry.sets.insert(CpusetId::ROOT, root);
     *CPUSET_REGISTRY.write() = Some(registry);
 
-    // E.5: Register cpuset callbacks with kernel_core for fork/exit notifications
+    // Register cpuset callbacks with kernel_core for fork/exit notifications
     kernel_core::register_cpuset_task_joined(cpuset_task_joined_callback);
     kernel_core::register_cpuset_task_left(cpuset_task_left_callback);
 
@@ -205,7 +205,7 @@ pub fn init() {
 
 /// Get the current online CPU mask.
 ///
-/// R178-28 FIX: Returns the authoritative online-CPU bitmap from cpu_local,
+/// Returns the authoritative online-CPU bitmap from cpu_local,
 /// not the capacity. Only bits for CPUs that have completed AP initialization
 /// and called `mark_cpu_online()` are set. This prevents affinity and cpuset
 /// masks from including registered-but-offline CPU IDs.
@@ -224,7 +224,7 @@ pub fn get_cpuset(id: CpusetId) -> Option<Arc<CpusetNode>> {
     CPUSET_REGISTRY.read().as_ref()?.sets.get(&id).cloned()
 }
 
-/// R190-4 FIX: proof that the caller passed the cpuset management gate.
+/// Proof that the caller passed the cpuset management gate.
 ///
 /// Cpuset create/destroy/set_cpus repartition CPUs for every task in the
 /// subtree, a host-global effect like cgroup management. They used to be bare
@@ -275,7 +275,7 @@ impl CpusetAdmin {
 /// Create a new cpuset with the specified CPU mask.
 ///
 /// # Arguments
-/// * `admin` - Proof of the cpuset management privilege (R190-4)
+/// * `admin` - Proof of the cpuset management privilege
 /// * `cpus` - Bitmask of CPUs to allow (must be subset of root)
 /// * `parent_id` - Parent cpuset ID (or ROOT for top-level)
 ///
@@ -351,7 +351,7 @@ pub fn cpuset_destroy(admin: &CpusetAdmin, id: CpusetId) -> Result<(), CpusetErr
         return Err(CpusetError::NotEmpty);
     }
 
-    // R73-3 FIX: Prevent destroying cpusets that still have children
+    // Prevent destroying cpusets that still have children
     // This would leave orphaned cpusets that bypass parent mask constraints
     let has_children = registry.sets.values().any(|child| {
         child
@@ -372,7 +372,7 @@ pub fn cpuset_destroy(admin: &CpusetAdmin, id: CpusetId) -> Result<(), CpusetErr
 /// Update the CPU mask of a cpuset.
 ///
 /// # Arguments
-/// * `admin` - Proof of the cpuset management privilege (R190-4)
+/// * `admin` - Proof of the cpuset management privilege
 /// * `id` - Cpuset ID
 /// * `cpus` - New CPU mask (must be subset of parent)
 pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(), CpusetError> {
@@ -390,7 +390,7 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
         }
     } else {
         // For non-root, validate against parent
-        // R73-3 FIX: Return error if parent is missing or dropped
+        // Return error if parent is missing or dropped
         // This prevents bypassing parent mask constraints after orphaning
         match &cpuset.parent {
             Some(parent_weak) => {
@@ -419,7 +419,7 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
     }
 
     cpuset.set_cpus(cpus);
-    // C3 (#90): a wider mask can make a queued task dispatchable on a CPU
+    // A wider mask can make a queued task dispatchable on a CPU
     // that has ruled its queue out. The tasks of a cpuset are not listed, so
     // every queue is published; each CPU then looks again on its next pass.
     kernel_core::steal_hint::hint().publish_all();
@@ -451,7 +451,7 @@ pub fn effective_cpus(cpuset_id: CpusetId, task_affinity: u64) -> u64 {
     online & cpuset_mask & affinity
 }
 
-/// RF178-33: nonblocking twin for the timer IRQ-return scheduler path.
+/// Nonblocking twin for the timer IRQ-return scheduler path.
 ///
 /// Registry contention is distinct from a missing cpuset: callers must skip
 /// the candidate and retry on a later bounded scan rather than escaping the
@@ -504,7 +504,7 @@ pub fn task_left(cpuset_id: CpusetId) {
     }
 }
 
-/// E.5: Callback wrapper for task_joined (used by kernel_core callback system)
+/// Callback wrapper for task_joined (used by kernel_core callback system)
 ///
 /// This function matches the CpusetTaskJoinedCallback signature (fn(u32))
 /// and is registered during cpuset initialization.
@@ -512,7 +512,7 @@ fn cpuset_task_joined_callback(cpuset_id: u32) {
     task_joined(CpusetId(cpuset_id));
 }
 
-/// E.5: Callback wrapper for task_left (used by kernel_core callback system)
+/// Callback wrapper for task_left (used by kernel_core callback system)
 ///
 /// This function matches the CpusetTaskLeftCallback signature (fn(u32))
 /// and is registered during cpuset initialization.

@@ -1,4 +1,4 @@
-//! ARP (Address Resolution Protocol) for Zero-OS (Phase D.2)
+//! ARP (Address Resolution Protocol) for Zero-OS
 //!
 //! This module provides RFC 826 compliant ARP implementation with security-first design.
 //!
@@ -196,7 +196,7 @@ pub enum ArpError {
     CacheConflict,
     /// Aggregate heap admission failed before cache publication.
     NoMemory,
-    /// R190-1: the LSM control-plane hook (`hook_net_control`) denied it.
+    /// The LSM control-plane hook (`hook_net_control`) denied it.
     PolicyDenied,
 }
 
@@ -429,11 +429,11 @@ pub struct ArpCache {
     ttl_ms: u64,
     /// Maximum number of entries
     max_entries: usize,
-    /// R102-12 FIX: Per-interface RX rate limiter.
+    /// Per-interface RX rate limiter.
     /// Prevents a single malicious host on one interface from exhausting the
     /// global token bucket and starving ARP processing on all other interfaces.
     pub rx_rate_limiter: TokenBucket,
-    /// R102-12 FIX: Per-interface TX rate limiter.
+    /// Per-interface TX rate limiter.
     pub tx_rate_limiter: TokenBucket,
     /// D3 PENDING-FRAME v2: data frames parked on an on-link miss, awaiting
     /// the neighbor learn (retired the metered gateway-fallback delivery).
@@ -482,7 +482,7 @@ impl ArpCache {
             entries: AdmittedVec::new(class),
             ttl_ms,
             max_entries,
-            // R102-12 FIX: Per-interface rate limiters with same defaults as global.
+            // Per-interface rate limiters with same defaults as global.
             rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
             tx_rate_limiter: TokenBucket::new(DEFAULT_TX_RATE_PPS, DEFAULT_TX_BURST),
             parked: core::array::from_fn(|_| None),
@@ -554,7 +554,7 @@ impl ArpCache {
     ///
     /// - Never overwrites static entries
     /// - Rejects dynamic updates that change an existing MAC (conflict)
-    /// - Purges expired entries before checking conflicts (R45 FIX)
+    /// - Purges expired entries before checking conflicts
     /// - This prevents ARP cache poisoning attacks
     ///
     /// # Returns
@@ -567,7 +567,7 @@ impl ArpCache {
         kind: ArpEntryKind,
         now_ms: u64,
     ) -> Result<(), ArpError> {
-        // R45 FIX: Purge expired entries first so they cannot block fresh mappings
+        // Purge expired entries first so they cannot block fresh mappings
         self.purge_expired(now_ms);
 
         // Check for existing entry
@@ -609,7 +609,7 @@ impl ArpCache {
                 .map_err(|_| ArpError::NoMemory);
         }
 
-        // R62-5 FIX: Evict oldest *dynamic* entry if at capacity; never evict static.
+        // Evict oldest *dynamic* entry if at capacity; never evict static.
         // Static entries represent trusted bindings (e.g., gateway) and must be protected
         // from cache-filling attacks that could enable ARP poisoning.
         if self.entries.len() >= self.max_entries {
@@ -1058,7 +1058,7 @@ impl ArpCache {
     ///
     /// Unlike `insert`, an existing entry for `ip` — static OR dynamic, any
     /// MAC — is REPLACED. This does not weaken the anti-poisoning contracts
-    /// (R65-7 / R101-11 / insert's static protection): those defend the
+    /// (insert's static protection): those defend the
     /// cache against WIRE-derived updates (learned replies, gratuitous
     /// ARP); this seed's values come from the kernel's own namespace
     /// configuration, which outranks whatever the cache holds. Without
@@ -1088,7 +1088,7 @@ impl ArpCache {
         self.insert(ip, mac, ArpEntryKind::Static, now_ms)
     }
 
-    /// R101-11 FIX: Check if a static entry exists for the given IP.
+    /// Check if a static entry exists for the given IP.
     ///
     /// Used by gratuitous ARP processing to protect static entries (e.g., gateway)
     /// from being updated via gratuitous ARP packets, even with matching MACs.
@@ -1292,7 +1292,7 @@ pub fn parse_arp(buf: &[u8]) -> Result<ArpPacket, ArpError> {
         return Err(ArpError::InvalidSender);
     }
 
-    // R159-15 FIX: Reject invalid sender IPs using comprehensive validation.
+    // Reject invalid sender IPs using comprehensive validation.
     // Previously only checked is_unspecified(); now rejects loopback, multicast,
     // broadcast, 0/8 reserved, and .255 directed broadcasts — matching the
     // is_valid_source() validation used for IP packets.
@@ -1336,7 +1336,7 @@ fn serialize_arp_bytes(pkt: &ArpPacket) -> [u8; ARP_PACKET_LEN] {
     bytes
 }
 
-// RF180-41 FIX: serialization is aggregate-admitted and owns that charge for
+// Serialization is aggregate-admitted and owns that charge for
 // the exact lifetime of its backing allocation.
 pub fn serialize_arp(pkt: &ArpPacket) -> WirePacket {
     WirePacket::try_copy_from_slice(&serialize_arp_bytes(pkt)).unwrap_or_default()
@@ -1495,9 +1495,9 @@ pub enum ArpResult {
 /// # Returns
 ///
 /// `ArpResult` indicating what action to take.
-/// R190-1 FIX: mediate an ARP control-plane action through the LSM.
+/// Mediate an ARP control-plane action through the LSM.
 ///
-/// `hook_net_control` (R62-7) existed with no caller, so ARP learning and
+/// `hook_net_control` existed with no caller, so ARP learning and
 /// ARP replies, which bypass the socket layer, were invisible to policy.
 /// Addresses follow the mediated action, like the ICMP sites: a learn reports
 /// the received packet (sender -> target), and a reply reports the reply we
@@ -1537,7 +1537,7 @@ pub fn process_arp(
 ) -> ArpResult {
     stats.inc_rx_packets();
 
-    // R102-12 FIX: Check per-interface rate limiter first, then global as backstop.
+    // Check per-interface rate limiter first, then global as backstop.
     // This prevents a single malicious host on one interface from starving all others.
     if !cache.rx_rate_limiter.allow(now_ms) || !ARP_RX_RATE_LIMITER.allow(now_ms) {
         stats.inc_rx_rate_limited();
@@ -1559,11 +1559,11 @@ pub fn process_arp(
         ArpOp::Reply => stats.inc_rx_replies(),
     }
 
-    // R45 FIX: Determine if packet involves us or is gratuitous
+    // Determine if packet involves us or is gratuitous
     let is_gratuitous = pkt.sender_ip == pkt.target_ip;
     let for_us = pkt.target_ip == our_ip;
 
-    // R101-11 FIX: Strengthened gratuitous ARP anti-spoofing.
+    // Strengthened gratuitous ARP anti-spoofing.
     //
     // R48-2 restricted gratuitous ARP to same-MAC refreshes. R101-11 adds an
     // additional check: if a static entry exists for the sender IP, gratuitous
@@ -1581,7 +1581,7 @@ pub fn process_arp(
     let has_static_entry = cache.has_static_entry(pkt.sender_ip);
 
     let allow_gratuitous = is_gratuitous
-        && !has_static_entry  // R101-11: Never allow gratuitous ARP to affect static entries
+        && !has_static_entry  // Never allow gratuitous ARP to affect static entries
         && (
             pkt.sender_ip == our_ip ||                        // Our own announcement
         existing_mac == Some(pkt.sender_hw)
@@ -1595,7 +1595,7 @@ pub fn process_arp(
         return ArpResult::Dropped(ArpError::CacheConflict);
     }
 
-    // R45 FIX: Drop ARP replies not directed at us to reduce poisoning surface
+    // Drop ARP replies not directed at us to reduce poisoning surface
     // Only accept replies that are:
     // 1. Targeted at our IP and MAC, or
     // 2. Gratuitous announcements that pass the R48-2 check
@@ -1614,7 +1614,7 @@ pub fn process_arp(
         }
     }
 
-    // R65-7 FIX: Only learn from ARP replies (or allowed gratuitous/self-refresh requests).
+    // Only learn from ARP replies (or allowed gratuitous/self-refresh requests).
     // This blocks attackers from poisoning the cache via forged ARP requests targeted at us.
     // Previously, any packet with target_ip == our_ip would learn the sender's mapping,
     // allowing an attacker to send a request claiming sender_ip = gateway_ip to hijack traffic.
@@ -1673,7 +1673,7 @@ pub fn process_arp(
                 return ArpResult::Handled;
             }
 
-            // R102-12 FIX: Per-interface TX rate limiter + global backstop.
+            // Per-interface TX rate limiter + global backstop.
             if !cache.tx_rate_limiter.allow(now_ms) || !ARP_TX_RATE_LIMITER.allow(now_ms) {
                 stats.inc_rx_rate_limited();
                 return ArpResult::Dropped(ArpError::RateLimited);
@@ -1690,7 +1690,7 @@ pub fn process_arp(
 
             // Build and return reply
             let reply = build_arp_reply(our_mac, our_ip, pkt.sender_hw, pkt.sender_ip);
-            // R165-19 FIX: build_arp_reply returns an empty admitted packet when
+            // build_arp_reply returns an empty admitted packet when
             // allocation/admission fails. Drop rather than emit a runt frame;
             // the peer will retry.
             if reply.is_empty() {

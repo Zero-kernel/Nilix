@@ -54,7 +54,7 @@ impl<const N: usize> CallbackSlots<N> {
     }
 }
 
-/// RF178-33: Distinguish a normal process-context scheduling point from the
+/// Distinguish a normal process-context scheduling point from the
 /// timer IRQ-return fast path and voluntary `sched_yield()`. The IRQ-return
 /// path remains strictly bounded, while voluntary yields rotate only among
 /// locally queued runnable tasks without scanning remote CPUs.
@@ -68,7 +68,7 @@ pub enum ReschedOrigin {
 /// 重调度回调类型：force=true 强制调度，false 仅在需要时调度
 pub type ReschedCallback = fn(force: bool, origin: ReschedOrigin);
 
-/// R39-6 FIX: 全局定时器回调列表（支持多个回调，按注册顺序依次调用）
+/// 全局定时器回调列表（支持多个回调，按注册顺序依次调用）
 const MAX_TIMER_CALLBACKS: usize = 4;
 const MAX_DEFERRED_CALLBACKS: usize = 4;
 static TIMER_CBS: Mutex<CallbackSlots<MAX_TIMER_CALLBACKS>> = Mutex::new(CallbackSlots::new());
@@ -76,7 +76,7 @@ static SOFT_PROGRESS_CBS: Mutex<CallbackSlots<MAX_DEFERRED_CALLBACKS>> =
     Mutex::new(CallbackSlots::new());
 
 /// 全局重调度回调
-/// RF178-33: immutable after early scheduler initialization. IRQ-return
+/// Immutable after early scheduler initialization. IRQ-return
 /// scheduling reads this without acquiring a spin lock while IF=0.
 static RESCHED_CB: Once<ReschedCallback> = Once::new();
 
@@ -140,7 +140,7 @@ pub fn assert_kernel_entry_state() {
 /// 在中断上下文中不能直接调用 switch_context（会导致栈和特权级问题），
 /// 只设置此标志，由安全路径（syscall 返回或 `cond_resched()` 自愿抢占点）消费。
 ///
-/// R67-4 + N3.6: Per-CPU static `.bss` array indexed by `current_cpu_id()`,
+/// Per-CPU static `.bss` array indexed by `current_cpu_id`,
 /// giving `cond_resched()` a single-load fast path with zero `Once`/heap indirection.
 static IRQ_RESCHED_PENDING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
@@ -150,10 +150,10 @@ fn irq_resched_pending_slot() -> &'static AtomicBool {
     &IRQ_RESCHED_PENDING[cpu.min(MAX_CPUS - 1)]
 }
 
-/// N3.6: Total voluntary kernel-loop preemption points that triggered a reschedule.
+/// Total voluntary kernel-loop preemption points that triggered a reschedule.
 static COND_RESCHED_SWITCHES: AtomicU64 = AtomicU64::new(0);
 
-/// N3.6: RAII guard that disables voluntary kernel preemption (`cond_resched()`)
+/// RAII guard that disables voluntary kernel preemption (`cond_resched`)
 /// for the guard's lexical scope by incrementing/decrementing `preempt_count`.
 pub struct PreemptDisableGuard {
     _private: (),
@@ -187,7 +187,7 @@ impl Drop for PreemptDisableGuard {
 /// the level and are never overwritten after callback execution.
 static IRQ_SOFT_PROGRESS_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// RF180-52 FIX: one-way publication barrier for process-context deferred work.
+/// One-way publication barrier for process-context deferred work.
 ///
 /// APs become interrupt-capable during SMP bring-up, before the scheduler,
 /// IPC callbacks, IOMMU soft-progress callbacks, and network/socket globals are
@@ -240,7 +240,7 @@ pub fn notify_deferred_work(bits: u32) {
 const PORT_CHARGE_SWEEP_INTERVAL: u32 = 2048;
 static PORT_CHARGE_SWEEP_TICK: CpuLocal<AtomicU32> = CpuLocal::new(|| AtomicU32::new(0));
 
-/// R151-5 FIX: Force-initialize the per-CPU resched flag before IRQs are enabled.
+/// Force-initialize the per-CPU resched flag before IRQs are enabled.
 ///
 /// `IRQ_RESCHED_PENDING` is accessed from `request_resched_from_irq()` in timer
 /// and keyboard interrupt handlers. Without pre-initialization, the first IRQ on
@@ -251,10 +251,10 @@ pub fn force_init_resched_locals() {
 
 /// 注册定时器回调
 ///
-/// R39-6 FIX: 支持多个回调注册，调度器和超时处理可以同时注册
+/// 支持多个回调注册，调度器和超时处理可以同时注册
 /// 调度器在初始化时调用此函数注册 on_clock_tick 处理器
 ///
-/// R148-I6 FIX: Disable interrupts while holding TIMER_CBS lock to prevent
+/// Disable interrupts while holding TIMER_CBS lock to prevent
 /// deadlock if a timer IRQ fires during registration and on_scheduler_tick()
 /// tries to acquire the same lock.
 pub fn register_timer_callback(cb: TimerCallback) -> Result<(), CallbackRegistrationError> {
@@ -317,7 +317,7 @@ fn drain_requested_soft_progress_inner(check_gs: bool) {
         "deferred callbacks require irq_count=0"
     );
 
-    // RF180-52: retain the level-triggered pending bit until the BSP has
+    // Retain the level-triggered pending bit until the BSP has
     // published every callback dependency. This also protects the direct
     // CPL3 IRQ-return progress point, not only reschedule_if_needed().
     if !process_deferred_work_ready() {
@@ -342,7 +342,7 @@ fn drain_requested_soft_progress_inner(check_gs: bool) {
         assert_kernel_entry_state();
     }
 
-    // RF187-5 FIX: IRQ return enables IF before reaching this shared drain,
+    // IRQ return enables IF before reaching this shared drain,
     // but the interrupted task is still not an ordinary task-context owner.
     // Mark the whole snapshot/invocation window so KCOV admission remains
     // fail-closed on both the IRQ-return and normal scheduler paths.  The
@@ -369,7 +369,7 @@ pub fn register_resched_callback(cb: ReschedCallback) {
 
 /// 调用定时器回调
 ///
-/// R39-6 FIX: 遍历所有注册的回调并依次调用
+/// 遍历所有注册的回调并依次调用
 /// 由 arch 模块的定时器中断处理器调用
 ///
 /// # Codex Review Fix
@@ -378,7 +378,7 @@ pub fn register_resched_callback(cb: ReschedCallback) {
 /// allocation in IRQ context. MAX_TIMER_CALLBACKS limits the number
 /// of callbacks (typically just scheduler tick + waitqueue timeout).
 ///
-/// # E.4 RCU Integration
+/// # RCU Integration
 ///
 /// Marks a quiescent state after processing callbacks. The timer tick
 /// is a natural quiescent point since no RCU readers should be active
@@ -386,7 +386,7 @@ pub fn register_resched_callback(cb: ReschedCallback) {
 #[inline]
 pub fn on_scheduler_tick() {
     // Copy callbacks to fixed stack array (no heap allocation in IRQ context)
-    // R148-I6 FIX: Blocking lock() is safe here because register_timer_callback()
+    // Blocking lock is safe here because register_timer_callback
     // now wraps its lock acquisition in without_interrupts(), preventing timer IRQ
     // from firing while the registration lock is held.  Using try_lock() here would
     // skip ticks and break per-CPU scheduler time-slice accounting and timeout progress.
@@ -399,7 +399,7 @@ pub fn on_scheduler_tick() {
         }
     }
 
-    // R72: Use rcu_timer_tick() instead of just rcu_quiescent_state().
+    // Use rcu_timer_tick instead of just rcu_quiescent_state.
     // This not only marks quiescent state but also tries to advance
     // COMPLETED_EPOCH, enabling callback progress on idle CPUs.
     crate::rcu::rcu_timer_tick();
@@ -430,12 +430,12 @@ pub fn reschedule_if_needed_syscall_return() {
 ///
 /// 由系统调用返回路径调用，仅在 NEED_RESCHED 或 IRQ_RESCHED_PENDING 标志置位时执行调度
 ///
-/// R65-6 FIX: Also drains any deferred TCP timer work that couldn't complete
+/// Also drains any deferred TCP timer work that couldn't complete
 /// in IRQ context due to lock contention.
 ///
-/// R67-4 FIX: Uses per-CPU IRQ_RESCHED_PENDING flag.
+/// Uses per-CPU IRQ_RESCHED_PENDING flag.
 ///
-/// # E.4 RCU Integration
+/// # RCU Integration
 ///
 /// Drains RCU callbacks whose grace period has completed. This is the main
 /// process-context path where deferred destruction work gets done.
@@ -447,7 +447,7 @@ pub fn reschedule_if_needed() {
 /// Run the full process-context deferred drain, invoke `post_drain`, and only
 /// then enter the scheduler callback.
 ///
-/// RF180-54: the AP bootstrap acknowledgement must be published after every
+/// The AP bootstrap acknowledgement must be published after every
 /// deferred-work dependency has been exercised, but before the reschedule
 /// callback can context-switch and delay the AP's return indefinitely. The
 /// hook must therefore be allocation-free, nonblocking, and safe with IRQs
@@ -522,7 +522,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // held and this is not an interrupt, as RF178-35 requires. Before the
     // readiness gate: it needs only the scheduler's registered kick.
     crate::wait_kick::flush_wake_kicks();
-    // RF180-52: APs are online and interrupt-capable before the scheduler and
+    // APs are online and interrupt-capable before the scheduler and
     // every deferred-work dependency are initialized. Fail closed until the
     // BSP's Release publication; otherwise the first AP idle iteration can
     // enter callback, network, cgroup, and scheduler paths against incomplete
@@ -533,7 +533,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
 
     // Claim coalesced deferred-work bits BEFORE draining so any concurrent
     // producer that publishes after this `fetch_and` re-arms its bit for the
-    // next pass. `post_drain.is_some()` (RF180-54 AP boot barrier) always runs
+    // next pass. `post_drain.is_some` (AP boot barrier) always runs
     // every drain unconditionally.
     let claimed_bits = DEFERRED_WORK_BITS
         .0
@@ -547,17 +547,17 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         drain_requested_soft_progress_inner(false);
     }
 
-    // R65-6 FIX: Drain deferred TCP timer work before scheduling check
+    // Drain deferred TCP timer work before scheduling check
     if run_all || (claimed_bits & (DEFERRED_BIT_TCP_TIMERS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
         crate::time::drain_deferred_tcp_timers();
     }
 
-    // N2.6b: Deliver expired process itimers and POSIX timers in safe context.
+    // Deliver expired process itimers and POSIX timers in safe context.
     if run_all || (claimed_bits & (DEFERRED_BIT_PROCESS_TIMERS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
         crate::time::drain_deferred_process_timers();
     }
 
-    // N4.3: Advance expired timerfds and wake blocked poll/epoll/read waiters.
+    // Advance expired timerfds and wake blocked poll/epoll/read waiters.
     if run_all || (claimed_bits & (DEFERRED_BIT_TIMERFDS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
         crate::event_fd::drain_deferred_timerfds();
     }
@@ -583,7 +583,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // J2-8: Drain deferred per-cgroup port uncharges in process context.
     net::socket_table().drain_deferred_port_uncharges();
 
-    // R149-1 FIX: Drain deferred stdin wakes from keyboard/serial IRQ.
+    // Drain deferred stdin wakes from keyboard/serial IRQ.
     if run_all || (claimed_bits & (DEFERRED_BIT_STDIN_WAKES | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
         crate::syscall::drain_deferred_stdin_wakes();
     }
@@ -595,7 +595,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         crate::syscall::drain_socket_waiter_cleanup();
     }
 
-    // R155-6 FIX: Drain deferred IRQ terminations in process context.
+    // Drain deferred IRQ terminations in process context.
     if run_all || (claimed_bits & (DEFERRED_BIT_IRQ_TERMINATES | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
         crate::process::drain_deferred_irq_terminates();
     }
@@ -611,13 +611,13 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         crate::rcu::poll();
     }
 
-    // R67-4 FIX: Clear coalesced IRQ-resched hint BEFORE consuming this CPU's
+    // Clear coalesced IRQ-resched hint BEFORE consuming this CPU's
     // IRQ_RESCHED_PENDING slot so a racing IRQ re-arms both flags.
     current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_IRQ_RESCHED);
     let slot = irq_resched_pending_slot();
     let irq_pending = slot.load(Ordering::Acquire) && slot.swap(false, Ordering::SeqCst);
 
-    // RF180-54: this is the exact completion boundary for one full deferred
+    // This is the exact completion boundary for one full deferred
     // drain. Run the AP acknowledgement before a scheduler callback can switch
     // away and prevent this kernel frame from returning.
     if let Some(post_drain) = post_drain {
@@ -632,7 +632,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         crate::wait_kick::flush_wake_kicks();
     }
 
-    // R160-3 FIX: Copy callback out of lock before invoking. The previous
+    // Copy callback out of lock before invoking. The previous
     // `if let Some(cb) = *RESCHED_CB.lock() { cb(...); }` pattern held the
     // MutexGuard across the callback (Rust 2021 temporary lifetime rules).
     // The callback triggers context switches — holding a global spinlock
@@ -662,15 +662,15 @@ pub fn yield_reschedule() {
 /// 由 sys_yield 调用，无论 NEED_RESCHED 标志如何都执行调度
 #[inline]
 pub fn force_reschedule() {
-    // P1-A D1-ARC-ENTRY-STATE: must not schedule with user GS (R178-1 class).
+    // P1-A D1-ARC-ENTRY-STATE: must not schedule with user GS (class).
     assert_kernel_entry_state();
-    // R160-3 FIX: Copy callback out of lock before invoking (same fix as reschedule_if_needed).
+    // Copy callback out of lock before invoking (same fix as reschedule_if_needed).
     if let Some(cb) = RESCHED_CB.get().copied() {
         cb(true, ReschedOrigin::Process);
     }
 }
 
-/// RF178-33: IRQ-return scheduling entry. This deliberately skips every
+/// IRQ-return scheduling entry. This deliberately skips every
 /// process-context deferred-work drain and tells the scheduler to use only its
 /// bounded, nonblocking local selector.
 #[inline]
@@ -688,7 +688,7 @@ pub fn force_reschedule_from_irq() {
 /// 仅设置标志，不执行实际的上下文切换。
 /// 实际切换在安全路径（syscall 返回或下一个调度点）执行。
 ///
-/// R67-4 FIX: Sets this CPU's IRQ_RESCHED_PENDING flag.
+/// Sets this CPU's IRQ_RESCHED_PENDING flag.
 ///
 /// # Safety
 ///
@@ -699,7 +699,7 @@ pub fn request_resched_from_irq() {
     current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_IRQ_RESCHED);
 }
 
-/// N3.6: Pure fail-closed decision predicate for [`cond_resched`].
+/// Pure fail-closed decision predicate for [`cond_resched`].
 #[inline]
 pub(crate) const fn should_cond_resched(
     need_resched: bool,
@@ -712,7 +712,7 @@ pub(crate) const fn should_cond_resched(
     (need_resched || irq_pending) && interrupts_enabled && !in_irq && preemptible && ready
 }
 
-/// N3.6: Voluntary kernel preemption safepoint for long-running Ring-0 loops.
+/// Voluntary kernel preemption safepoint for long-running Ring-0 loops.
 ///
 /// Must be called ONLY when the caller holds **zero spinlocks** and runs in
 /// process context with interrupts enabled (`IF=1`).
@@ -770,7 +770,7 @@ fn cond_resched_slow() -> bool {
     true
 }
 
-/// N3.6: Total count of voluntary [`cond_resched`] preemption points taken.
+/// Total count of voluntary [`cond_resched`] preemption points taken.
 #[inline]
 pub fn cond_resched_switches() -> u64 {
     COND_RESCHED_SWITCHES.load(Ordering::Relaxed)
@@ -825,7 +825,7 @@ mod tests {
     #[test]
     fn soft_progress_guard_spans_callback_and_rejects_nested_drain() {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
-        // RF187-5 FIX: drive the public production drain with its real
+        // Drive the public production drain with its real
         // readiness and pending bits, then execute an actual callback from
         // the copied callback snapshot.  Registration is performed directly
         // in the fixed slot table because the public registration API masks

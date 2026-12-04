@@ -1,4 +1,4 @@
-//! IPv6 (RFC 8200), ICMPv6 (RFC 4443), and NDP (RFC 4861) support for Zero-OS (N4.5).
+//! IPv6 (RFC 8200), ICMPv6 (RFC 4443), and NDP (RFC 4861) support for Zero-OS.
 //!
 //! Provides strict, allocation-free header parsing/serialization, RFC 8200 §8.1
 //! upper-layer pseudo-header checksum computation (for ICMPv6, UDP, and TCP),

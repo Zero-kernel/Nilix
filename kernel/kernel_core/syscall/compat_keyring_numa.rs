@@ -1,4 +1,4 @@
-//! Wave 10: 33 Linux P3 compatibility syscalls (`322/386 -> 355/386`):
+//! 33 Linux P3 compatibility syscalls (`322/386 -> 355/386`):
 //! - Classic POSIX / Linux compat (17): `getdents(78)`, `personality(135)`, `ustat(136)`,
 //!   `sysfs(139)`, `vhangup(153)`, `adjtimex(159)`, `clock_adjtime(305)`, `acct(163)`,
 //!   `swapon(167)`, `swapoff(168)`, `iopl(172)`, `ioperm(173)`, `ioprio_set(251)`,

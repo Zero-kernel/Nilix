@@ -1,5 +1,5 @@
 //! `FallibleOrderedMap` — a small, allocation-fallible ordered map for no_std
-//! kernel metadata (next-phase #11 / R165-14, R162-7).
+//! kernel metadata (next-phase #11 / R165-14).
 //!
 //! # Why this exists
 //!
@@ -125,7 +125,7 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
     ///
     /// `Borrow`-generic (like `BTreeMap`): a `FallibleOrderedMap<String, _>` can be
     /// probed with a `&str`, a `<usize, _>` with a `&usize`, etc., so this is a true
-    /// drop-in for the `BTreeMap` lookup subset (R172-22).
+    /// drop-in for the `BTreeMap` lookup subset.
     #[inline]
     fn find<Q>(&self, key: &Q) -> Result<usize, usize>
     where
@@ -602,7 +602,7 @@ pub fn run_fallible_ordered_map_self_test() {
     assert_eq!(adopted.range(2..=3).count(), 2);
     assert_eq!(adopted.get(&1), Some(&10));
 
-    // R172-22: String-keyed coverage — the exact instantiation ramfs migrated to. The
+    // String-keyed coverage — the exact instantiation ramfs migrated to. The
     // usize-keyed cases above cannot witness the `K = String` + Borrow-generic `&str`
     // lookups (get/contains_key/remove with `&str`) the ramfs rename/add_child paths rely
     // on; this block does (the one migration mis-wire a green boot alone can't catch).

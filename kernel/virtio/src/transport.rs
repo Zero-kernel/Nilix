@@ -83,7 +83,7 @@ impl VirtioTransport {
         }
     }
 
-    /// R180-16 FIX: write status 0 and poll until the device acknowledges reset
+    /// Write status 0 and poll until the device acknowledges reset
     /// (status reads back as 0), with a bounded spin. Returns false if the
     /// device never quiesced — callers must not free DMA pages for reuse.
     ///
@@ -271,7 +271,7 @@ impl VirtioTransport {
                 t.write_reg(mmio::QUEUE_NOTIFY, queue as u32);
             }
             VirtioTransport::Pci(t) => {
-                // R34-VIRTIO-1 FIX: Check for overflow and bounds before MMIO write
+                // Check for overflow and bounds before MMIO write
                 // A malicious device could set notify_off_multiplier to cause overflow
                 // or point outside the mapped notify region.
                 let offset_bytes = match (notify_off as u32).checked_mul(t.notify_off_multiplier) {
@@ -281,13 +281,13 @@ impl VirtioTransport {
                         return;
                     }
                 };
-                // R35-VIRTIO-1 FIX: Zero-length notify regions are invalid
+                // Zero-length notify regions are invalid
                 if t.notify_len == 0 {
                     return;
                 }
                 // Bounds check: offset + 2 (u16 write) must fit within notify window.
                 //
-                // R186-6: `notify_len` is now an extent the capability walk PROVED
+                // `notify_len` is now an extent the capability walk PROVED
                 // lies inside a sized BAR aperture, so this check is aperture-
                 // relative. Previously it was relative to the device's own
                 // unvalidated claim — a device could declare a 1 GiB notify length
@@ -295,7 +295,7 @@ impl VirtioTransport {
                 if offset_bytes > t.notify_len.saturating_sub(2) {
                     return;
                 }
-                // R186-6: the write is a `*mut u16`; an odd offset would be an
+                // The write is a `*mut u16`; an odd offset would be an
                 // unaligned MMIO access. `notify_off_multiplier` is device-supplied
                 // and need not be even.
                 let Some(notify_addr) = (t.notify_base as usize).checked_add(offset_bytes as usize)
@@ -325,7 +325,7 @@ impl VirtioTransport {
         }
     }
 
-    /// R186-6: byte length of the device-config window, when one is known.
+    /// Byte length of the device-config window, when one is known.
     ///
     /// `None` for MMIO, whose config region is a fixed spec offset rather than a
     /// device-declared window.
@@ -343,7 +343,7 @@ impl VirtioTransport {
 
     /// Read raw bytes from the device-specific configuration region.
     ///
-    /// R186-6: bounded against the validated device-config window. Previously this
+    /// Bounded against the validated device-config window. Previously this
     /// walked `offset + i` with no extent recorded anywhere, so a caller (or a
     /// device that declared a short window) could read past the mapped span. Reads
     /// that would leave the window are refused and reported, never truncated
@@ -375,7 +375,7 @@ impl VirtioTransport {
     ///
     /// This is a generic method that reads the device config into any `repr(C)` struct.
     ///
-    /// R186-6: returns `None` when `size_of::<T>()` exceeds the validated
+    /// Returns `None` when `size_of::<T>` exceeds the validated
     /// device-config window rather than reading outside it.
     ///
     /// # Safety
@@ -646,7 +646,7 @@ pub struct VirtioPciTransport {
     pub(crate) isr: *mut u8,
     /// Pointer to device configuration
     pub(crate) device_cfg: *mut u8,
-    /// R186-6: validated byte length of the device-config window, so config reads
+    /// Validated byte length of the device-config window, so config reads
     /// can be bounded instead of trusting `size_of::<T>()`.
     pub(crate) device_cfg_len: u32,
 }
@@ -670,8 +670,8 @@ impl VirtioPciTransport {
     /// Caller must ensure the MMIO regions are properly mapped.
     pub unsafe fn from_addrs(addrs: VirtioPciAddrs, virt_offset: u64) -> Option<Self> {
         // Validate required capabilities
-        // R35-VIRTIO-1 FIX: Modern notify capability must advertise a usable window
-        // R186-6: every window must have arrived with a validated extent. A zero
+        // Modern notify capability must advertise a usable window
+        // Every window must have arrived with a validated extent. A zero
         // length means the capability walk did not prove containment in a sized
         // BAR, so the address must not become a mapped pointer.
         if addrs.virtio_device_type == 0

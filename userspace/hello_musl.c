@@ -410,10 +410,10 @@ int main(int argc, char *argv[]) {
     int result = 42 * 2;
     printf("42 * 2 = %d\n", result);
 
-    // Test 5 (M0-6): poll/select/ppoll end-to-end smoke.
+    // Test 5: poll/select/ppoll end-to-end smoke.
     poll_smoke();
 
-    // Test 6 (RF180-27): zero-length socket validation/semantics.
+    // Test 6: zero-length socket validation/semantics.
     socket_zero_length_smoke();
 
     // Test 7 (D2-ABI-STAT-LAYOUT): Linux stat wire-layout end-to-end.

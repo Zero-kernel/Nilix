@@ -1,12 +1,12 @@
-//! Syscall family module: `sys` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `sys` (split from monolithic `syscall.rs`).
 
 use super::*;
 
 // ============================================================================
-// M0-6: POSIX resource limits (getrlimit/setrlimit/prlimit64)
+// POSIX resource limits (getrlimit/setrlimit/prlimit64)
 // ============================================================================
 
-/// M0-6: validate a proposed rlimit change (pure, unit-testable).
+/// Validate a proposed rlimit change (pure, unit-testable).
 /// `cur > max` => EINVAL; RAISING the hard limit requires host-root (Linux
 /// CAP_SYS_RESOURCE). All limits are ADVISORY (stored+reported, not enforced).
 pub(super) fn validate_rlimit_change(
@@ -229,7 +229,7 @@ pub(super) fn sys_yield() -> SyscallResult {
 }
 
 // ============================================================================
-// CPU Affinity Syscalls (E.5 SMP Scheduler)
+// CPU Affinity Syscalls (SMP Scheduler)
 // ============================================================================
 
 /// Debug macro for scheduler-related syscalls (defined early for use in functions below)
@@ -266,7 +266,7 @@ pub(super) fn can_set_affinity(target_pid: ProcessId) -> Result<bool, SyscallErr
         return Ok(true);
     }
 
-    // R134-4 FIX: Use host-mapped root check instead of namespace euid==0.
+    // Use host-mapped root check instead of namespace euid==0.
     // Namespace root must not be able to modify CPU affinity of host processes.
     if crate::current_is_host_root() {
         return Ok(true);
@@ -281,13 +281,13 @@ pub(super) fn can_set_affinity(target_pid: ProcessId) -> Result<bool, SyscallErr
 /// cross-UID reads). However, PID namespace isolation MUST be enforced:
 /// a container process must not be able to probe host processes by global PID.
 ///
-/// R141-4 FIX: Added PID namespace visibility check. Processes not visible
+/// Added PID namespace visibility check. Processes not visible
 /// from the caller's namespace are treated as ESRCH.
 #[inline]
 pub(super) fn can_get_affinity(target_pid: ProcessId) -> Result<bool, SyscallError> {
     let target_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
 
-    // R141-4 FIX: Enforce PID namespace visibility.
+    // Enforce PID namespace visibility.
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let caller_ns = {
         let proc_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
@@ -314,7 +314,7 @@ pub(super) fn can_get_affinity(target_pid: ProcessId) -> Result<bool, SyscallErr
 /// when allowed_cpus == 0.
 #[inline]
 pub(super) fn usable_cpu_mask() -> u64 {
-    // RF178-24: capacity is not topology. Returning capacity bits allowed
+    // Capacity is not topology. Returning capacity bits allowed
     // affinity to target registered-but-offline CPUs and misrepresented holes.
     cpu_local::online_cpu_mask()
 }
@@ -347,7 +347,7 @@ pub(super) fn normalize_affinity_mask(mask: u64) -> Result<u64, SyscallError> {
 /// * `Err(EINVAL)` - Invalid cpusetsize or empty mask after normalization
 /// * `Err(EFAULT)` - Invalid user pointer
 ///
-/// # E.5 Implementation Notes
+/// # Implementation Notes
 /// If the target process is currently running on a CPU not in the new mask,
 /// a reschedule is triggered to migrate it to an allowed CPU.
 pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8) -> SyscallResult {
@@ -361,7 +361,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         return Err(SyscallError::EINVAL);
     }
 
-    // R141-4 FIX: Resolve target PID through namespace translation.
+    // Resolve target PID through namespace translation.
     // The user-provided pid is namespace-local; translate to global.
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let target_pid = if pid == 0 {
@@ -386,7 +386,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
     }
 
     // Copy mask from userspace
-    // P1-6 FIX: Removed redundant outer UserAccessGuard — copy_from_user_safe
+    // Removed redundant outer UserAccessGuard — copy_from_user_safe
     // creates its own guard internally.
     let mut mask_bytes = [0u8; 8];
     crate::usercopy::copy_from_user_safe(&mut mask_bytes, mask)
@@ -399,7 +399,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
     let old_mask = proc.allowed_cpus;
     proc.allowed_cpus = new_mask;
     if old_mask != new_mask {
-        // C3 (#90): a CPU that the old mask excluded has ruled this task out
+        // A CPU that the old mask excluded has ruled this task out
         // and may now have to steal it. Publish under the PCB lock, after
         // the mask is written.
         crate::process::note_publication(target_pid);
@@ -418,7 +418,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
             current_cpu().set_need_resched();
         }
     } else if target_pid != caller_pid && old_mask != new_mask {
-        // GAP-6: another task may be running, or queued, on a CPU it may no
+        // Another task may be running, or queued, on a CPU it may no
         // longer use. Kick every CPU so that CPU re-selects now (its pick skips
         // the disallowed task) and an allowed CPU steals it, rather than both
         // waiting for the next tick. Only a privileged caller reaches here.
@@ -494,7 +494,7 @@ pub(super) fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) 
         return Err(SyscallError::EINVAL);
     }
 
-    // R141-4 FIX: Resolve target PID through namespace translation.
+    // Resolve target PID through namespace translation.
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let mut affinity = if pid == 0 {
         // Self query: always permitted, single lock via `with_process_ref` (zero Arc clone).
@@ -532,7 +532,7 @@ pub(super) fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) 
     }
 
     // Copy mask to userspace
-    // P1-6 FIX: Removed redundant outer UserAccessGuard — copy_to_user_safe
+    // Removed redundant outer UserAccessGuard — copy_to_user_safe
     // creates its own guard internally.
     let mask_bytes = affinity.to_ne_bytes();
     crate::usercopy::copy_to_user_safe(mask, &mask_bytes).map_err(|_| SyscallError::EFAULT)?;
@@ -576,7 +576,7 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
     // redundant 4-level software page-table walk.
     validate_user_ptr_mut(buf, count)?;
 
-    // R40-1 FIX: 使用 CSPRNG (ChaCha20) 生成随机数据
+    // 使用 CSPRNG (ChaCha20) 生成随机数据
     //
     // 之前的实现使用时间戳混合 RDRAND，在启动早期可能是可预测的。
     // 现在使用 security::rng 模块的 ChaCha20 CSPRNG，它：
@@ -621,7 +621,7 @@ pub(super) fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> SyscallResu
     let mut tmp = IoScratchBuffer::try_zeroed(count)?;
     match rng::fill_random(tmp.as_mut_slice()) {
         Ok(()) => {}
-        // R140-6 FIX: FIPS state failed/corrupted — deny all crypto.
+        // FIPS state failed/corrupted — deny all crypto.
         Err(rng::RngError::FipsBlocked) => return Err(SyscallError::EPERM),
         Err(rng::RngError::NotInitialized) => {
             // 懒初始化 CSPRNG；非阻塞模式遵循 Linux 语义返回 EAGAIN
@@ -987,7 +987,7 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
 }
 
 // ============================================================================
-// N2.7: Resource Usage, System Info, Process Times, Priority & CPU Query
+// Resource Usage, System Info, Process Times, Priority & CPU Query
 // ============================================================================
 
 /// Linux x86_64 `RUSAGE_*` selectors for `getrusage(2)`.
@@ -1629,7 +1629,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
     }
 
     // Pass 2: apply new nice value and recompute scheduler priority while
-    // preserving RT / SCHED_IDLE / SCHED_DEADLINE scheduling policies (P1-5 FIX).
+    // preserving RT / SCHED_IDLE / SCHED_DEADLINE scheduling policies.
     for slot in table.iter() {
         let Some(proc_arc) = slot else {
             continue;
@@ -1675,7 +1675,7 @@ pub(super) fn sys_getcpu(cpu_ptr: *mut u32, node_ptr: *mut u32, _tcache: usize) 
 }
 
 // ============================================================================
-// Wave 3: POSIX & Extended Scheduling Syscalls (142-148, 314-315)
+// POSIX & Extended Scheduling Syscalls (142-148, 314-315)
 // ============================================================================
 
 /// Linux x86-64 scheduling policies.
@@ -1806,7 +1806,7 @@ fn sched_caller_privilege() -> Result<(u32, bool), SyscallError> {
         let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
         (caller.user_ns.map_uid_from_ns(c.euid), c.cap_effective)
     };
-    // P1-7 FIX: honor POSIX CAP_SYS_NICE alongside host root and CapRights::ADMIN.
+    // Honor POSIX CAP_SYS_NICE alongside host root and CapRights::ADMIN.
     let privileged = crate::current_is_host_root()
         || (cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0
         || current_has_cap_rights(cap::CapRights::ADMIN);
@@ -2119,7 +2119,7 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
     }
     let keep_policy = (sched_flags & SCHED_FLAG_KEEP_POLICY) != 0;
     let keep_params = (sched_flags & SCHED_FLAG_KEEP_PARAMS) != 0;
-    // P2-2 FIX: Linux sched_setattr rejects SCHED_RESET_ON_FORK OR'd into attr.sched_policy
+    // Linux sched_setattr rejects SCHED_RESET_ON_FORK OR'd into attr.sched_policy
     // (must use SCHED_FLAG_RESET_ON_FORK in attr.sched_flags).
     if !keep_policy && (req_policy_raw & SCHED_RESET_ON_FORK) != 0 {
         return Err(SyscallError::EINVAL);
@@ -2405,7 +2405,7 @@ pub(super) fn sys_compliance_status(buf: *mut ComplianceStatusBuf) -> Result<usi
 ///   - EIO: FIPS self-test failed
 pub(super) fn sys_fips_enable() -> Result<usize, SyscallError> {
     // Check privilege: require root or CAP_ADMIN capability
-    // R133-1 FIX: Use host-mapped root check for host-global FIPS gate.
+    // Use host-mapped root check for host-global FIPS gate.
     let _creds = crate::current_credentials().ok_or(SyscallError::ESRCH)?;
     if !crate::current_is_host_root() {
         // Check for CAP_ADMIN capability (system administration rights)
@@ -2418,7 +2418,7 @@ pub(super) fn sys_fips_enable() -> Result<usize, SyscallError> {
     match compliance::enable_fips_mode() {
         Ok(()) => Ok(0),
         Err(compliance::FipsError::AlreadyEnabled) => Err(SyscallError::EALREADY),
-        Err(compliance::FipsError::EnableFailed) => Err(SyscallError::EIO), // R93-1 FIX
+        Err(compliance::FipsError::EnableFailed) => Err(SyscallError::EIO),
         Err(compliance::FipsError::SelfTestFailed) => Err(SyscallError::EIO),
         Err(compliance::FipsError::Busy) => Err(SyscallError::EBUSY),
         Err(_) => Err(SyscallError::EPERM),
@@ -2553,7 +2553,7 @@ pub(super) fn sys_audit_export(
     use crate::usercopy::copy_to_user_safe;
 
     // Check privilege: require root or CAP_AUDIT_READ.
-    // R133-1 FIX: Use host-mapped root check for host-global audit gate.
+    // Use host-mapped root check for host-global audit gate.
     let creds = crate::current_credentials().ok_or(SyscallError::ESRCH)?;
     let caller_is_root = crate::current_is_host_root();
     if !caller_is_root {
@@ -2570,7 +2570,7 @@ pub(super) fn sys_audit_export(
     }
 
     let buf_addr = buf as usize;
-    // R107-6 FIX: Validate both buffer start AND end against user-space boundaries.
+    // Validate both buffer start AND end against user-space boundaries.
     // Without end-of-buffer check, a malicious caller could pass buf near USER_SPACE_TOP
     // with a large buf_len, causing wrapping_add to produce kernel-space addresses.
     if buf_addr < crate::usercopy::MMAP_MIN_ADDR || buf_addr >= USER_SPACE_TOP {
@@ -2647,7 +2647,7 @@ pub(super) fn sys_audit_export(
         let record_bytes = record.to_bytes();
 
         let offset = HEADER_SIZE + i * RECORD_SIZE;
-        // R107-6 FIX: Use checked_add for defense-in-depth. The upfront buf_len boundary
+        // Use checked_add for defense-in-depth. The upfront buf_len boundary
         // check guarantees this cannot overflow, but checked_add makes the intent explicit.
         let dst_addr = match (buf as usize).checked_add(offset) {
             Some(addr) => addr,
@@ -2758,7 +2758,7 @@ pub(super) fn sys_kpatch_disable(patch_id: u64) -> Result<usize, SyscallError> {
 
 /// sys_kpatch_unload — Unload a disabled livepatch module and free its memory.
 ///
-/// R104-5 FIX: This wrapper was missing from the syscall layer, leaving
+/// This wrapper was missing from the syscall layer, leaving
 /// syscall 512 dispatching to the default ENOSYS path.
 ///
 /// # Arguments
@@ -2786,7 +2786,7 @@ pub(super) fn sys_kpatch_unload(patch_id: u64) -> Result<usize, SyscallError> {
     }
 }
 
-/// P1-4: sys_kpatch_enable_all (514) — Enable all loaded patches in topological
+/// sys_kpatch_enable_all (514) — Enable all loaded patches in topological
 /// dependency order.
 ///
 /// Patches already in `Enabled` state are skipped. On failure, all patches
@@ -2819,7 +2819,7 @@ pub(super) fn sys_kpatch_enable_all() -> Result<usize, SyscallError> {
     }
 }
 
-/// P1-4: sys_kpatch_disable_all (515) — Disable all enabled patches in reverse
+/// sys_kpatch_disable_all (515) — Disable all enabled patches in reverse
 /// topological dependency order.
 ///
 /// Patches not in `Enabled` state are skipped. On failure, all patches
@@ -2870,7 +2870,7 @@ pub(super) fn kcov_access_allowed(is_host_root: bool, _has_reserved_kcov_right: 
     is_host_root
 }
 
-/// RF187-1 FIX: KCOV is deliberately host-root-only until a production
+/// KCOV is deliberately host-root-only until a production
 /// identity-bound issuance protocol is reviewed and implemented.  Every
 /// operation, including state-only operations, shares this single fail-closed
 /// gate so no direct or future caller can allocate, enable, reset, or export
@@ -3000,7 +3000,7 @@ pub(super) fn sys_kcov_dump(user_buf: usize, len: usize) -> Result<usize, Syscal
     // Snapshot only while owning the KCOV mutex. Allocation and usercopy stay
     // outside it so faults and allocator paths cannot recurse into the lock.
     let edge_count = crate::process::try_with_current_kcov(|buffer| {
-        // R187-3 FIX: exact-copy is an independent invariant check.  It
+        // Exact-copy is an independent invariant check. It
         // rejects both a shortened and an oversized staging slice before any
         // bytes move, so refactors cannot silently turn this snapshot partial.
         buffer

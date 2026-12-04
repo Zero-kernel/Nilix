@@ -87,7 +87,7 @@ pub const DEFAULT_CAPACITY: usize = 256;
 
 /// Maximum capacity accepted by [`init`].
 ///
-/// P2-A: capped at DEFAULT_CAPACITY so retained audit ring memory stays within
+/// Capped at DEFAULT_CAPACITY so retained audit ring memory stays within
 /// the arbiter hard floor (`mm::AUDIT_RING_HARD_BYTES` = 64 KiB). Larger
 /// historical MAX_CAPACITY (8192) could retain multi-MiB and re-open the
 /// independent over-commit class. Opportunistic export staging remains separate
@@ -104,13 +104,13 @@ const CAPTURE_VERSION_RETRIES: usize = 2;
 /// Note: We store syscall_num + 6 args, so need 7 slots
 pub const MAX_ARGS: usize = 7;
 
-/// R110-4 FIX: Minimum HMAC key size (128-bit).
+/// Minimum HMAC key size (128-bit).
 ///
 /// Keys shorter than this provide negligible tamper resistance.
 /// FIPS 140-2 / NIST SP 800-107 require HMAC keys >= 128 bits.
 pub const MIN_HMAC_KEY_SIZE: usize = 16;
 
-/// R65-15 FIX: Maximum HMAC key size
+/// Maximum HMAC key size
 /// Using 32 bytes (256 bits) as recommended for HMAC-SHA256
 pub const MAX_HMAC_KEY_SIZE: usize = 32;
 
@@ -129,19 +129,19 @@ pub enum AuditError {
     InvalidCapacity,
     /// Memory allocation failed
     NoMemory,
-    /// RF178-21 FIX: Out of memory while reserving audit capture storage
+    /// Out of memory while reserving audit capture storage
     OutOfMemory,
-    /// RF178-21 FIX: Private audit-ring invariants were violated
+    /// Private audit-ring invariants were violated
     CorruptState,
     /// Audit subsystem is disabled
     Disabled,
     /// Missing capability to read/export the audit log (CAP_AUDIT_READ)
     AccessDenied,
-    /// R110-4 FIX: HMAC key too small (below MIN_HMAC_KEY_SIZE)
+    /// HMAC key too small (below MIN_HMAC_KEY_SIZE)
     KeyTooSmall,
-    /// R65-15 FIX: HMAC key too large
+    /// HMAC key too large
     KeyTooLarge,
-    /// R65-15 FIX: HMAC key already set (cannot be changed for forward secrecy)
+    /// HMAC key already set (cannot be changed for forward secrecy)
     KeyAlreadySet,
 }
 
@@ -186,7 +186,7 @@ pub enum AuditOutcome {
 }
 
 // ============================================================================
-// Security Event Encoding (Phase B.4)
+// Security Event Encoding
 // ============================================================================
 
 /// Security-specific classification for `AuditKind::Security` events.
@@ -201,7 +201,7 @@ pub enum AuditSecurityClass {
     Seccomp = 2,
     /// Capability lifecycle or use.
     Capability = 3,
-    /// P1-3: Cgroup delegation lifecycle (grant/revoke).
+    /// Cgroup delegation lifecycle (grant/revoke).
     CgroupDelegation = 4,
     /// Cgroup hierarchy/resource governance operation.
     CgroupGovernance = 5,
@@ -268,7 +268,7 @@ pub enum AuditCapOperation {
     LookupFailed = 5,
 }
 
-/// P1-3: Cgroup delegation operations tracked by audit (`args[1]`).
+/// Cgroup delegation operations tracked by audit (`args[1]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AuditCgroupDelegationOp {
@@ -475,7 +475,7 @@ impl AuditEvent {
 /// Zero-initialized hash constant
 const ZERO_HASH: [u8; 32] = [0u8; 32];
 
-// R148-I9 FIX: SHA-256 implementation moved to shared `crypto` crate.
+// SHA-256 implementation moved to shared `crypto` crate.
 // Both audit and livepatch now use the same canonical FIPS 180-4 code path.
 use kernel_crypto::sha256;
 
@@ -488,7 +488,7 @@ const HMAC_IPAD: u8 = 0x36;
 /// HMAC outer pad constant (0x5c repeated)
 const HMAC_OPAD: u8 = 0x5c;
 
-/// R148-I9 FIX: SHA-256 type alias to the shared `crypto` crate implementation.
+/// SHA-256 type alias to the shared `crypto` crate implementation.
 /// All audit hash-chain, HMAC-SHA256, and FIPS KAT code paths now use the same
 /// canonical implementation as the livepatch signature verifier.
 type Sha256 = sha256::Sha256;
@@ -864,7 +864,7 @@ fn secure_zeroize(buf: &mut [u8]) {
 ///
 /// 32-byte HMAC-SHA256 digest
 ///
-/// # R94-10 FIX: Key Material Scrubbing
+/// # FIX: Key Material Scrubbing
 ///
 /// All intermediate buffers containing key-derived material are securely zeroed
 /// before the function returns to minimize exposure window for memory disclosure.
@@ -903,7 +903,7 @@ where
     outer.write_bytes(&inner_digest);
     let result = outer.finish();
 
-    // R94-10 FIX: Scrub all key-derived material from the stack before returning.
+    // Scrub all key-derived material from the stack before returning.
     // This minimizes the exposure window for key extraction via memory disclosure bugs.
     secure_zeroize(&mut key_block);
     secure_zeroize(&mut inner_pad);
@@ -967,7 +967,7 @@ fn hash_event_prefixed(prev_hash: [u8; 32], event: &AuditEvent, key: Option<&[u8
 // Ring Buffer
 // ============================================================================
 
-/// R65-15 FIX: HMAC key storage with precomputed RFC 2104 SHA-256 midstates.
+/// HMAC key storage with precomputed RFC 2104 SHA-256 midstates.
 ///
 /// The key and its `ipad`/`opad` SHA-256 chaining midstates are stored inline
 /// to avoid allocation and repeated key-block hashing in the syscall hot path.
@@ -1027,7 +1027,7 @@ impl HmacKey {
         Sha256::compute_block_midstate(&inner_pad, &mut self.ipad_state);
         Sha256::compute_block_midstate(&outer_pad, &mut self.opad_state);
 
-        // R94-10: scrub transient pad buffers immediately after precomputation.
+        // Scrub transient pad buffers immediately after precomputation.
         secure_zeroize(&mut key_block);
         secure_zeroize(&mut inner_pad);
         secure_zeroize(&mut outer_pad);
@@ -1044,7 +1044,7 @@ impl HmacKey {
     }
 }
 
-/// R66-10 FIX: Zeroize key material on drop to prevent memory disclosure.
+/// Zeroize key material on drop to prevent memory disclosure.
 impl Drop for HmacKey {
     fn drop(&mut self) {
         // Zeroize key material and precomputed key-derived midstates to avoid
@@ -1125,7 +1125,7 @@ struct AuditRing {
     next_id: u64,
     /// Hash of the last event (chain head) - SHA-256
     prev_hash: [u8; 32],
-    // R186-14 FIX: Separate dropped counters to prevent stats() reporting zero.
+    // Separate dropped counters to prevent stats reporting zero.
     // Before: `mem::take(&mut self.dropped)` in push() transferred the counter
     // into event.dropped, resetting the field to zero, so stats() always returned
     // zero and the user never saw the cumulative drop count.
@@ -1135,12 +1135,12 @@ struct AuditRing {
     dropped_since_snapshot: u64,
     /// Dropped count for next event (transferred via mem::take in push())
     dropped_pending: u64,
-    /// RF178-21 FIX: Changes whenever the buffered export view changes.
+    /// Changes whenever the buffered export view changes.
     ///
     /// Export and snapshot use this sequence to reject a stale pre-allocation
     /// plan before copying records from a concurrently changed ring.
     content_version: u64,
-    /// R65-15 FIX: HMAC key for audit log integrity
+    /// HMAC key for audit log integrity
     ///
     /// When set, all events are hashed with HMAC-SHA256 instead of plain SHA-256.
     /// This provides:
@@ -1165,15 +1165,15 @@ impl AuditRing {
             len: 0,
             next_id: 0,
             prev_hash: ZERO_HASH,
-            dropped_total: 0,          // R186-14 FIX: Cumulative counter for stats()
-            dropped_since_snapshot: 0, // R186-14 FIX: Since-snapshot for drain_into()
-            dropped_pending: 0,        // R186-14 FIX: Pending for next event
+            dropped_total: 0,          // Cumulative counter for stats
+            dropped_since_snapshot: 0, // Since-snapshot for drain_into
+            dropped_pending: 0,        // Pending for next event
             content_version: 0,
-            hmac_key: HmacKey::empty(), // R65-15 FIX: Initialize empty key
+            hmac_key: HmacKey::empty(), // Initialize empty key
         })
     }
 
-    /// R65-15 FIX: Set the HMAC key for audit log integrity
+    /// Set the HMAC key for audit log integrity
     ///
     /// Once set, the key cannot be changed to preserve forward secrecy.
     /// All subsequent events will be hashed with HMAC-SHA256 instead of
@@ -1186,11 +1186,11 @@ impl AuditRing {
     /// # Returns
     ///
     /// * `Ok(())` - Key was set successfully
-    /// * `Err(KeyTooSmall)` - Key is shorter than MIN_HMAC_KEY_SIZE (R110-4 FIX)
+    /// * `Err(KeyTooSmall)` - Key is shorter than MIN_HMAC_KEY_SIZE
     /// * `Err(KeyTooLarge)` - Key exceeds MAX_HMAC_KEY_SIZE
     /// * `Err(KeyAlreadySet)` - Key was already set
     fn set_key(&mut self, key: &[u8]) -> Result<(), AuditError> {
-        // R110-4 FIX: Enforce minimum key length for meaningful tamper resistance.
+        // Enforce minimum key length for meaningful tamper resistance.
         if key.len() < MIN_HMAC_KEY_SIZE {
             return Err(AuditError::KeyTooSmall);
         }
@@ -1200,11 +1200,11 @@ impl AuditRing {
         if self.hmac_key.is_set() {
             return Err(AuditError::KeyAlreadySet);
         }
-        // RF178-20 FIX: Never change authentication mode after record zero.
+        // Never change authentication mode after record zero.
         // If an early emitter won the race, this boot remains uniformly SHA
         // rather than producing a chain no single verifier can validate.
         if self.next_id != 0 || self.len != 0
-            || self.dropped_total != 0  // R186-14 FIX: Check cumulative counter
+            || self.dropped_total != 0  // Check cumulative counter
             || self.prev_hash != ZERO_HASH
         {
             return Err(AuditError::KeyAlreadySet);
@@ -1368,7 +1368,7 @@ impl AuditRing {
 
     /// Push an event into the ring buffer
     ///
-    /// # R65-15 FIX: HMAC Support
+    /// # FIX: HMAC Support
     ///
     /// When an HMAC key is set, events are hashed with HMAC-SHA256 instead
     /// of plain SHA-256. This provides cryptographic proof of integrity and
@@ -1382,7 +1382,7 @@ impl AuditRing {
         // overwritten by `self.buf[tail] = Some(event)` below, so avoid a
         // redundant 168-byte `None` store before overwriting the exact same slot).
         if self.len == self.buf.len() {
-            // R186-14 FIX: Increment all three counters on drop
+            // Increment all three counters on drop
             self.dropped_total = self.dropped_total.saturating_add(1);
             self.dropped_since_snapshot = self.dropped_since_snapshot.saturating_add(1);
             self.dropped_pending = self.dropped_pending.saturating_add(1);
@@ -1397,11 +1397,11 @@ impl AuditRing {
         slot.id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         slot.prev_hash = self.prev_hash;
-        // R186-14 FIX: Transfer only dropped_pending into event, leaving
+        // Transfer only dropped_pending into event, leaving
         // dropped_total and dropped_since_snapshot intact for stats/snapshot
         slot.dropped = core::mem::take(&mut self.dropped_pending);
 
-        // R65-15 FIX: Use HMAC-SHA256 when key is set, otherwise plain SHA-256
+        // Use HMAC-SHA256 when key is set, otherwise plain SHA-256
         let hash = if self.hmac_key.is_set() {
             self.hmac_key.hash_event(slot.prev_hash, slot)
         } else {
@@ -1440,13 +1440,13 @@ impl AuditRing {
             }
         }
 
-        // R186-14 FIX: Snapshot metadata uses dropped_since_snapshot counter,
+        // Snapshot metadata uses dropped_since_snapshot counter,
         // then resets it. dropped_total remains intact for stats() API.
         let metadata = AuditSnapshotMetadata {
             dropped: self.dropped_since_snapshot,
             tail_hash: self.tail_hash(),
         };
-        self.dropped_since_snapshot = 0; // R186-14 FIX: Reset since-snapshot counter
+        self.dropped_since_snapshot = 0; // Reset since-snapshot counter
 
         for i in 0..drain_len {
             let idx = (self.head + i) % self.buf.len();
@@ -1471,7 +1471,7 @@ impl AuditRing {
     fn export_plan(&self, cursor: u64, max_events: usize) -> AuditExportPlan {
         let tail_hash = self.tail_hash();
 
-        // P1-2: Compute ring buffer occupancy in basis points (0–10000).
+        // Compute ring buffer occupancy in basis points (0–10000).
         let (used, capacity) = self.usage_fraction();
         let ring_usage: u16 = if capacity > 0 {
             ((used as u64 * 10000) / capacity as u64) as u16
@@ -1479,7 +1479,7 @@ impl AuditRing {
             0
         };
 
-        // P1-2: Determine oldest_id upfront so we can compute dropped_since_cursor
+        // Determine oldest_id upfront so we can compute dropped_since_cursor
         // for all return paths (including empty ring / future cursor).
         let oldest_id = if used == 0 || capacity == 0 {
             self.next_id
@@ -1490,7 +1490,7 @@ impl AuditRing {
                 .unwrap_or(self.next_id)
         };
 
-        // P1-2: Events lost between the caller's cursor and the oldest available.
+        // Events lost between the caller's cursor and the oldest available.
         let dropped_since_cursor: u64 = if cursor < oldest_id {
             oldest_id.saturating_sub(cursor)
         } else {
@@ -1623,7 +1623,7 @@ impl AuditRing {
 
     /// Get statistics
     fn stats(&self) -> AuditStats {
-        // R186-14 FIX: Return dropped_total (cumulative lifetime counter)
+        // Return dropped_total (cumulative lifetime counter)
         // instead of dropped (which was reset to zero by mem::take in push())
         AuditStats {
             total_events: self.next_id,
@@ -1678,7 +1678,7 @@ pub struct AuditExportBatch {
     pub has_more: bool,
     /// Current tail hash of the audit chain (SHA-256).
     pub tail_hash: [u8; 32],
-    /// P1-2: `prev_hash` of the first exported event (SHA-256).
+    /// `prev_hash` of the first exported event (SHA-256).
     ///
     /// Enables userspace to verify chain continuity across export windows:
     /// `batch_first_prev_hash == last_window_last_hash`.
@@ -1686,12 +1686,12 @@ pub struct AuditExportBatch {
     /// When `events` is empty or `dropped_since_cursor > 0`, this field is
     /// zero-filled (chain was broken — the daemon must treat it as a gap).
     pub batch_first_prev_hash: [u8; 32],
-    /// P1-2: Ring buffer occupancy in basis points (0–10000).
+    /// Ring buffer occupancy in basis points (0–10000).
     ///
     /// Enables the userspace audit daemon to detect back-pressure and throttle
     /// high-rate event producers before ring overflow causes event loss.
     pub ring_usage: u16,
-    /// P1-2: Estimated events evicted between the caller's cursor and the
+    /// Estimated events evicted between the caller's cursor and the
     /// oldest event still available in the ring.
     ///
     /// When non-zero the daemon knows it missed `dropped_since_cursor` events
@@ -1744,18 +1744,18 @@ pub struct AuditExportHeader {
     pub cursor: u64,
     /// Current chain tail hash (SHA-256).
     pub tail_hash: [u8; 32],
-    /// P1-2: Estimated events evicted between caller's cursor and oldest available.
+    /// Estimated events evicted between caller's cursor and oldest available.
     pub dropped_since_cursor: u64,
-    /// P1-2: Ring buffer occupancy in basis points (0–10000).
+    /// Ring buffer occupancy in basis points (0–10000).
     pub ring_usage: u16,
-    /// P1-2: Recommended high-water mark for backpressure polling (0–10000).
+    /// Recommended high-water mark for backpressure polling (0–10000).
     ///
     /// When `ring_usage >= backpressure_high_water_bps`, userspace should
     /// increase export frequency or apply upstream throttling.
     pub backpressure_high_water_bps: u16,
     /// Reserved for future use; zero-filled.
     pub _reserved: [u8; 4],
-    /// P1-2: `prev_hash` of the first exported event (SHA-256).
+    /// `prev_hash` of the first exported event (SHA-256).
     ///
     /// When `record_count > 0` and `dropped_since_cursor == 0`, userspace can
     /// verify chain continuity: `batch_first_prev_hash == last_window_last_hash`.
@@ -2008,7 +2008,7 @@ const _: [(); AuditExportRecord::SIZE] = [(); core::mem::size_of::<AuditExportRe
 /// ```
 pub type SnapshotAuthorizer = fn() -> Result<(), AuditError>;
 
-/// R66-10 FIX: Callback type for HMAC key configuration authorization.
+/// Callback type for HMAC key configuration authorization.
 ///
 /// Implementations should enforce CAP_AUDIT_WRITE or a bootstrap policy that
 /// is equivalent during early kernel initialization.
@@ -2049,7 +2049,7 @@ pub type HmacKeyAuthorizer = fn() -> Result<(), AuditError>;
 /// ```
 pub type FlushHook = fn();
 
-/// R72-PERSIST: Callback type for persistence hook.
+/// Callback type for persistence hook.
 ///
 /// This function is called by `snapshot()` after draining the audit ring
 /// buffer to allow persisting the drained events to durable storage (e.g.,
@@ -2094,14 +2094,14 @@ static SNAPSHOT_AUTHORIZER: Mutex<Option<SnapshotAuthorizer>> = Mutex::new(None)
 /// allowing other subsystems to flush pending audit data.
 static FLUSH_HOOK: Mutex<Option<FlushHook>> = Mutex::new(None);
 
-/// R72-PERSIST: Optional persistence hook executed after draining the audit ring.
+/// Optional persistence hook executed after draining the audit ring.
 ///
 /// When set, drained events are forwarded to this hook so they can be written
 /// to persistent storage. Failures are best-effort and do not drop the events
 /// returned by `snapshot()`.
 static PERSISTENCE_HOOK: Mutex<Option<PersistenceHook>> = Mutex::new(None);
 
-/// R66-10 FIX: Optional capability gate for audit HMAC key configuration.
+/// Optional capability gate for audit HMAC key configuration.
 ///
 /// If unset, `set_hmac_key` fails closed with AccessDenied. Kernel init code
 /// should register an authorizer (root/CAP_AUDIT_WRITE) before configuring the key.
@@ -2138,7 +2138,7 @@ pub fn register_snapshot_authorizer(authorizer: SnapshotAuthorizer) {
     });
 }
 
-/// R66-10 FIX: Register the HMAC key configuration authorizer.
+/// Register the HMAC key configuration authorizer.
 ///
 /// Must be set during kernel init before calling `set_hmac_key` to enforce
 /// CAP_AUDIT_WRITE (or a bootstrap allow policy during early boot).
@@ -2208,7 +2208,7 @@ fn run_flush_hook() {
     }
 }
 
-/// R72-PERSIST: Register a persistence hook to be called after snapshot drains the ring buffer.
+/// Register a persistence hook to be called after snapshot drains the ring buffer.
 ///
 /// The persistence hook can store drained audit events to durable media (e.g., ext2 file).
 /// Failures are treated as best-effort; the snapshot still returns the events
@@ -2239,7 +2239,7 @@ pub fn register_persistence_hook(hook: PersistenceHook) {
     });
 }
 
-/// R72-PERSIST: Invoke the registered persistence hook if present.
+/// Invoke the registered persistence hook if present.
 ///
 /// Called by `snapshot()` after draining the ring buffer. Errors are returned
 /// so callers can log and retry without dropping the drained events (they are
@@ -2277,7 +2277,7 @@ fn ensure_snapshot_authorized() -> Result<(), AuditError> {
     }
 }
 
-/// R66-10 FIX: Enforce the HMAC key configuration capability gate.
+/// Enforce the HMAC key configuration capability gate.
 ///
 /// Fails closed when no authorizer is registered. Kernel bootstrap paths that
 /// need to set the key before the process subsystem is ready should install
@@ -2452,19 +2452,19 @@ pub fn should_audit_syscall(syscall_nr: u64, arg0: u64, arg2: u64, errno: i32) -
         || is_security_relevant_syscall(syscall_nr, arg0, arg2, errno)
 }
 
-/// R148-I8 FIX: Registered timestamp callback for auto-filling audit event
+/// Registered timestamp callback for auto-filling audit event
 /// timestamps when callers pass 0.  Set via `register_timestamp_callback()` once
 /// kernel_core::time is available.  When unset, TSC-based fallback is used.
 /// Lock-free `spin::Once` avoids a global mutex lock on every cap-grant audit.
 static AUDIT_TIMESTAMP_CB: spin::Once<fn() -> u64> = spin::Once::new();
 
-/// R148-I8 FIX: Register a timestamp provider (typically kernel_core::time::current_timestamp_ms).
+/// Register a timestamp provider (typically kernel_core::time::current_timestamp_ms).
 /// Called once during kernel init after the timer subsystem is ready.
 pub fn register_timestamp_callback(cb: fn() -> u64) {
     AUDIT_TIMESTAMP_CB.call_once(|| cb);
 }
 
-/// R148-I8 FIX: Get current timestamp via registered callback, or fall back to
+/// Get current timestamp via registered callback, or fall back to
 /// TSC (raw cycles) if no callback is registered yet.
 fn current_audit_timestamp() -> u64 {
     if let Some(&cb) = AUDIT_TIMESTAMP_CB.get() {
@@ -2844,7 +2844,7 @@ fn drain_all_per_cpu_with_token(
         return false;
     }
 
-    // Phase 1: Lock-free drain of each marked CPU's `< cutoff_seq` prefix into
+    // Lock-free drain of each marked CPU's `< cutoff_seq` prefix into
     // `AUDIT_DRAIN_SCRATCH`. Spins only over a producer's 3-instruction
     // `AUDIT_TAG_INFLIGHT` window; never acquires any per-CPU lock.
     // Lock order: `AUDIT_RING` (held) -> `AUDIT_DRAIN_SCRATCH`.
@@ -2911,7 +2911,7 @@ fn drain_all_per_cpu_with_token(
         return false;
     }
 
-    // Phase 2: Commit all drained `< cutoff_seq` events in strict ascending
+    // Commit all drained `< cutoff_seq` events in strict ascending
     // `accept_seq` order inside the active scoped SHA-NI/software batch.
     let mut used_sha_ni = false;
     let mut preser = PreSerializedKeyedEvent::new_reusable();
@@ -3057,7 +3057,7 @@ pub fn init(capacity: usize) -> Result<(), AuditError> {
     Ok(())
 }
 
-/// R65-15 FIX: Set the HMAC key for audit log integrity verification
+/// Set the HMAC key for audit log integrity verification
 ///
 /// This function sets a cryptographic key that will be used to compute
 /// HMAC-SHA256 hashes instead of plain SHA-256 for all subsequent audit
@@ -3082,12 +3082,12 @@ pub fn init(capacity: usize) -> Result<(), AuditError> {
 ///
 /// * `Ok(())` - Key was set successfully
 /// * `Err(Uninitialized)` - Audit subsystem not initialized
-/// * `Err(AccessDenied)` - Caller lacks CAP_AUDIT_WRITE or no authorizer registered (R66-10)
-/// * `Err(KeyTooSmall)` - Key is shorter than MIN_HMAC_KEY_SIZE (R110-4 FIX)
+/// * `Err(AccessDenied)` - Caller lacks CAP_AUDIT_WRITE or no authorizer registered
+/// * `Err(KeyTooSmall)` - Key is shorter than MIN_HMAC_KEY_SIZE
 /// * `Err(KeyTooLarge)` - Key exceeds MAX_HMAC_KEY_SIZE
 /// * `Err(KeyAlreadySet)` - Key was already set
 ///
-/// # Security Requirements (R66-10)
+/// # Security Requirements
 ///
 /// Caller must have CAP_AUDIT_WRITE capability, enforced via registered authorizer.
 /// During early boot before the process subsystem is up, use a permissive bootstrap
@@ -3106,7 +3106,7 @@ pub fn set_hmac_key(key: &[u8]) -> Result<(), AuditError> {
         return Err(AuditError::Uninitialized);
     }
 
-    // R66-10 FIX: Enforce capability check before allowing HMAC key configuration
+    // Enforce capability check before allowing HMAC key configuration
     ensure_hmac_key_authorized()?;
 
     let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
@@ -3137,7 +3137,7 @@ pub fn set_hmac_key(key: &[u8]) -> Result<(), AuditError> {
     res
 }
 
-/// R65-15 FIX: Check if audit HMAC key is configured
+/// Check if audit HMAC key is configured
 ///
 /// Returns true if an HMAC key has been set, meaning events are being
 /// hashed with HMAC-SHA256 for cryptographic integrity protection.
@@ -3169,15 +3169,15 @@ pub fn enable() {
 
 /// Disable audit event emission
 ///
-/// # Security (Phase A Hardening)
+/// # Security
 ///
 /// Once the audit ring is initialised, emission cannot be disabled at runtime
-/// (R35-AUDIT-1). Attempts are ignored so attackers cannot cover their tracks.
+/// . Attempts are ignored so attackers cannot cover their tracks.
 /// Boot-time absence of audit is a separate PolicySurface concern
 /// (`audit_fail_closed` for Secure; explicit degraded mode for
 /// Balanced/Performance — D-1 / D2-OPS-AUDIT-MANDATORY).
 pub fn disable() {
-    // R35-AUDIT-1: Once initialised, audit cannot be disabled — ignore attempts.
+    // Once initialised, audit cannot be disabled — ignore attempts.
     kprintln!("  audit: disable() called but ignored (audit cannot be disabled once initialised)");
 }
 
@@ -3330,7 +3330,7 @@ pub fn emit(
     }
 
     let resolved_ts = if timestamp == 0 {
-        // R148-I8 FIX: Auto-fill timestamp when caller passes 0.
+        // Auto-fill timestamp when caller passes 0.
         current_audit_timestamp()
     } else {
         timestamp
@@ -3476,7 +3476,7 @@ pub fn emit(
             }
         };
         if used_sha_ni {
-            // R94-10: scrub saved XMM/chaining buffers outside AUDIT_RING.lock().
+            // Scrub saved XMM/chaining buffers outside AUDIT_RING.lock.
             kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
         }
         if emitted.is_ok() {
@@ -3529,7 +3529,7 @@ pub fn emit(
         }
     });
     if used_sha_ni {
-        // R94-10: scrub saved XMM/chaining buffers outside AUDIT_RING.lock().
+        // Scrub saved XMM/chaining buffers outside AUDIT_RING.lock.
         kernel_crypto::sha256::ShaNiScratch::scrub(&mut sha_scratch);
     }
     if emitted.is_ok() {
@@ -3540,7 +3540,7 @@ pub fn emit(
 }
 
 // ============================================================================
-// Security Event Helpers (Phase B.4)
+// Security Event Helpers
 // ============================================================================
 
 /// Emit an audit record for an LSM denial.
@@ -3729,7 +3729,7 @@ pub fn emit_capability_event(
     )
 }
 
-/// P1-3: Emit an audit record for cgroup delegation lifecycle.
+/// Emit an audit record for cgroup delegation lifecycle.
 ///
 /// # Args Layout
 ///
@@ -3850,7 +3850,7 @@ pub fn emit_security_allow(
 
 /// Fallibly ensure that `events` can hold `required` records.
 ///
-/// RF178-21 invariant: every caller invokes this helper before taking
+/// Every caller invokes this helper before taking
 /// `AUDIT_RING`; subsequent pushes into that reserved storage cannot allocate.
 fn reserve_capture_storage(
     events: &mut Vec<AuditEvent>,
@@ -3880,7 +3880,7 @@ fn reserve_capture_storage(
 ///
 /// Identical to `snapshot()`: requires `SNAPSHOT_AUTHORIZER` / `CAP_AUDIT_READ`.
 ///
-/// # RF178-21 FIX
+/// # FIX
 ///
 /// Planning records a private ring content version, allocation happens outside
 /// the IRQ-disabled lock, and capture accepts the plan only while that version
@@ -3989,7 +3989,7 @@ pub fn snapshot() -> Result<AuditSnapshot, AuditError> {
     // Capability gate: verify caller has CAP_AUDIT_READ
     ensure_snapshot_authorized()?;
 
-    // Phase A hardening: invoke flush hook to allow subsystems to emit
+    // Invoke flush hook to allow subsystems to emit
     // any pending audit events before we drain the ring buffer
     run_flush_hook();
 
@@ -4078,7 +4078,7 @@ pub fn snapshot() -> Result<AuditSnapshot, AuditError> {
         tail_hash: metadata.tail_hash,
     };
 
-    // R72-PERSIST: Invoke persistence hook (best-effort, don't lose events on failure)
+    // Invoke persistence hook (best-effort, don't lose events on failure)
     if let Err(err) = run_persistence_hook(&snapshot.events) {
         kprintln!(
             "  audit: persistence hook failed: {:?} (events returned to caller)",
@@ -4272,7 +4272,7 @@ pub fn hash_bytes(data: &[u8]) -> u64 {
     sha256_trunc64_with_domain(BYTES_HASH_DOMAIN, data)
 }
 
-/// R41-4 FIX: Compute SHA-256 hash of the first `max_len` bytes of a binary blob.
+/// Compute SHA-256 hash of the first `max_len` bytes of a binary blob.
 ///
 /// Used for in-memory exec where no stable on-disk path exists. The hash is
 /// computed from the actual ELF content, preventing argv[0] spoofing attacks.
@@ -4318,7 +4318,7 @@ pub fn verify_chain(events: &[AuditEvent]) -> bool {
     true
 }
 
-/// R190-8 FIX: compare one event's recorded hash and chain link without a
+/// Compare one event's recorded hash and chain link without a
 /// data-dependent early exit. Both comparisons always run and use the shared
 /// constant-time helper, so timing reveals at most which event failed, never
 /// how many leading digest bytes matched.
@@ -4339,7 +4339,7 @@ fn chain_link_valid(events: &[AuditEvent], index: usize, expected_hash: &[u8; 32
 /// This function verifies chains that were created with keyed HMAC-SHA256
 /// authentication. It is the keyed counterpart to [`verify_chain`].
 ///
-/// # R94-15 FIX: Keyed Chain Verification
+/// # FIX: Keyed Chain Verification
 ///
 /// The audit subsystem supports both keyless (SHA-256) and keyed (HMAC-SHA256)
 /// hash chains. Prior to this fix, only `verify_chain()` existed for keyless

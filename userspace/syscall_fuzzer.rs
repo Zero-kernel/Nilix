@@ -1,4 +1,4 @@
-// Phase 3: Random Syscall Sequence Generator
+// Random Syscall Sequence Generator
 // Generates 2-5 syscall chains using the TOML-based grammar
 
 #![no_std]

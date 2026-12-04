@@ -39,7 +39,7 @@ use mm::dma::{alloc_dma_buffer, DmaBuffer, DmaError, DMA_PAGE_SIZE};
 /// slice references. Raw pointer access is only used internally.
 #[derive(Debug)]
 pub struct NetBuf {
-    /// R98-2 FIX: DMA buffer backing this packet buffer (IOMMU-mapped).
+    /// DMA buffer backing this packet buffer (IOMMU-mapped).
     dma: DmaBuffer,
     /// Total buffer size in bytes.
     total_len: usize,
@@ -59,7 +59,7 @@ pub struct NetBuf {
 unsafe impl Send for NetBuf {}
 unsafe impl Sync for NetBuf {}
 
-/// R48-5/R49-1/R98-2 FIX: Prevent leaks and information disclosure on drop.
+/// Prevent leaks and information disclosure on drop.
 ///
 /// `NetBuf` owns a `DmaBuffer`, whose `Drop` implementation handles IOMMU
 /// unmapping (when enabled), scrubbing, and physical page freeing.
@@ -70,7 +70,7 @@ impl Drop for NetBuf {
 }
 
 impl NetBuf {
-    /// R98-2 FIX: Create a new buffer backed by a DMA buffer (IOMMU-mapped).
+    /// Create a new buffer backed by a DMA buffer (IOMMU-mapped).
     ///
     /// # Arguments
     ///
@@ -83,7 +83,7 @@ impl NetBuf {
     ///
     /// `None` if `headroom + mtu + tailroom` exceeds the DMA buffer size.
     pub fn new(dma: DmaBuffer, mtu: usize, headroom: usize, tailroom: usize) -> Option<Self> {
-        // R99-3 FIX: Use checked arithmetic to prevent integer overflow from
+        // Use checked arithmetic to prevent integer overflow from
         // bypassing the DMA_PAGE_SIZE bound check below.
         let total_len = headroom.checked_add(mtu)?.checked_add(tailroom)?;
 
@@ -278,7 +278,7 @@ impl NetBuf {
     /// This restores the initial headroom/tailroom configuration and
     /// clears the data length.
     ///
-    /// # R43-5 FIX (v3): Zero the ENTIRE buffer to prevent information leakage
+    /// # (v3): Zero the ENTIRE buffer to prevent information leakage
     /// When buffers are returned to the pool and reused for RX, stale data
     /// could be exposed to DMA devices. We must zero the complete buffer
     /// including tailroom in case future offload features expose it.
@@ -314,12 +314,12 @@ impl NetBuf {
 
     /// Get an immutable slice of the buffer.
     ///
-    /// # R43-4 FIX: Use assert! instead of debug_assert! for bounds checking
+    /// # FIX: Use assert! instead of debug_assert! for bounds checking
     /// The original debug_assert! would not run in release builds, allowing
     /// potential OOB access if the caller passes invalid offset/len.
     #[inline]
     fn buffer_slice(&self, offset: usize, len: usize) -> &[u8] {
-        // R43-4 FIX: Use checked arithmetic and assert! for release safety
+        // Use checked arithmetic and assert! for release safety
         assert!(
             offset
                 .checked_add(len)
@@ -335,10 +335,10 @@ impl NetBuf {
 
     /// Get a mutable slice of the buffer.
     ///
-    /// # R43-4 FIX: Use assert! instead of debug_assert! for bounds checking
+    /// # FIX: Use assert! instead of debug_assert! for bounds checking
     #[inline]
     fn buffer_slice_mut(&mut self, offset: usize, len: usize) -> &mut [u8] {
-        // R43-4 FIX: Use checked arithmetic and assert! for release safety
+        // Use checked arithmetic and assert! for release safety
         assert!(
             offset
                 .checked_add(len)
@@ -459,7 +459,7 @@ impl BufPool {
         tailroom: usize,
     ) -> Option<Self> {
         // Validate layout fits in a page
-        // R99-3 FIX: Use checked arithmetic to prevent integer overflow from
+        // Use checked arithmetic to prevent integer overflow from
         // bypassing the DMA_PAGE_SIZE bound check below.
         let total_len = headroom.checked_add(mtu)?.checked_add(tailroom)?;
         if total_len > DMA_PAGE_SIZE {
@@ -612,7 +612,7 @@ impl BufPool {
 // Helper Functions
 // ============================================================================
 
-/// R98-2 FIX: Allocate a DMA-mapped page for packet buffers.
+/// Allocate a DMA-mapped page for packet buffers.
 ///
 /// This ensures proper IOMMU mapping when IOMMU is enabled, preventing
 /// IOMMU fault storms when devices perform DMA to these buffers.

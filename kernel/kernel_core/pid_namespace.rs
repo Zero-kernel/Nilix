@@ -129,16 +129,16 @@ mod exit_identity_tests {
     }
 }
 
-/// R76-2 FIX: Maximum number of PID namespaces allowed system-wide (including root).
+/// Maximum number of PID namespaces allowed system-wide (including root).
 /// Prevents DoS via namespace exhaustion. Value chosen to allow reasonable containerization
 /// while preventing memory exhaustion attacks.
 pub const MAX_PID_NS_COUNT: u32 = 1024;
 
-/// R76-2 FIX: Current PID namespace count (root starts at 1).
+/// Current PID namespace count (root starts at 1).
 /// Atomic counter to enforce MAX_PID_NS_COUNT limit.
 static PID_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 
-/// RF180-43: a child namespace owns exactly one live-count permit. The permit
+/// A child namespace owns exactly one live-count permit. The permit
 /// is moved into the payload before Arc allocation, so every failure path and
 /// normal payload destruction decrements the quota exactly once.
 #[derive(Debug)]
@@ -172,7 +172,7 @@ impl Drop for PidNamespaceCountPermit {
 }
 
 // ============================================================================
-// Exact-lifetime PID namespace Arc admission (RF180-43)
+// Exact-lifetime PID namespace Arc admission
 // ============================================================================
 
 const PID_NAMESPACE_ARC_SLOTS: usize = MAX_PID_NS_COUNT as usize;
@@ -346,13 +346,13 @@ pub enum PidNamespaceError {
     InitAlreadySet,
     /// Maximum namespace nesting depth exceeded
     MaxDepthExceeded,
-    /// R76-2 FIX: Maximum system-wide namespace count exceeded
+    /// Maximum system-wide namespace count exceeded
     MaxNamespaces,
     /// Namespace is shutting down
     NamespaceShuttingDown,
     /// Invalid operation on root namespace
     InvalidOnRoot,
-    /// R112-2 FIX: Namespace ID counter overflow (u64 exhausted)
+    /// Namespace ID counter overflow (u64 exhausted)
     NamespaceIdOverflow,
     /// Whole-heap admission or fallible allocation failed.
     OutOfMemory,
@@ -385,7 +385,7 @@ impl core::fmt::Debug for PidNamespaceMembership {
     }
 }
 
-/// RF180-16: allocation-free snapshot of every non-root namespace whose
+/// Allocation-free snapshot of every non-root namespace whose
 /// lifecycle must remain live until a mapped PID is published in PROCESS_TABLE.
 ///
 /// `assign_pid_chain` necessarily installs namespace PID mappings before the
@@ -694,7 +694,7 @@ pub struct PidNamespace {
     /// Whether namespace is shutting down (init died)
     shutting_down: AtomicBool,
 
-    /// R73-2 FIX: Child namespaces for cascade kill traversal
+    /// Child namespaces for cascade kill traversal
     children: Mutex<AdmittedVec<PidNamespaceWeak>>,
 
     /// Exactly-once live namespace quota ownership (None only for static root).
@@ -827,12 +827,12 @@ impl PidNamespace {
 
         let count_permit = PidNamespaceCountPermit::try_acquire()?;
 
-        // Generate unique namespace ID (R112-2: overflow-safe allocation)
+        // Generate unique namespace ID (overflow-safe allocation)
         let id = NEXT_NS_ID
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map_err(|_| PidNamespaceError::NamespaceIdOverflow)?;
 
-        // RF180-16 FIX: reserve and fallibly allocate the namespace Arc. Empty
+        // Reserve and fallibly allocate the namespace Arc. Empty
         // PID maps allocate only when assign_pid_chain prepares a publication.
         let arc_bytes =
             arc_charge_bytes::<PidNamespace>().map_err(|_| PidNamespaceError::OutOfMemory)?;
@@ -1386,7 +1386,7 @@ pub fn assign_pid_chain(
     // Fast path for the dominant root-namespace case when both PID maps already
     // have spare capacity: collapses 4 double-lock roundtrips and 3 stack
     // arrays into a single `PID_MAPPING_TRANSACTION -> pid_by_global -> pid_by_ns`
-    // hold with zero allocation under lock (RF180-43). Falls through to the
+    // hold with zero allocation under lock. Falls through to the
     // detached-prepare transaction whenever either map is full.
     if leaf.is_root() {
         let mut chain: AdmittedVec<PidNamespaceMembership> =
@@ -1447,7 +1447,7 @@ pub fn assign_pid_chain(
         drop(chain);
     }
 
-    // RF180-16 FIX: hierarchy discovery is bounded and heap-free. The retained
+    // Hierarchy discovery is bounded and heap-free. The retained
     // membership chain is admitted before the first PID-map mutation.
     let mut path: [Option<PidNamespaceArc>; PID_PATH_SLOTS] = core::array::from_fn(|_| None);
     let mut path_len = 0usize;
@@ -1822,7 +1822,7 @@ pub fn print_pid_chain(chain: &[PidNamespaceMembership]) {
 /// contract. Once shutdown wins, neither construction nor commit publication
 /// may treat the namespace as a live source.
 pub fn run_shutdown_creation_self_test() {
-    // RF180-43: an external Weak must retain exactly the outer Arc charge after
+    // An external Weak must retain exactly the outer Arc charge after
     // payload destruction, and the charge may be released only after the Weak
     // triggers physical ArcInner deallocation.
     let lifetime_parent =
@@ -1950,7 +1950,7 @@ pub fn run_shutdown_creation_self_test() {
         Err(PidNamespaceError::NamespaceShuttingDown)
     ));
 
-    // RF180-16: a mapped PID may be published only while every non-root
+    // A mapped PID may be published only while every non-root
     // namespace source lock is held. Prove both deterministic orderings:
     // publication-first owns the same mutex shutdown needs, while
     // shutdown-first prevents the publication callback from running.
@@ -1981,7 +1981,7 @@ pub fn run_shutdown_creation_self_test() {
     assert!(!escaped, "shutdown-first creator must not publish a PCB");
     detach_pid_chain(&chain, global_pid);
 
-    // RF180-43: reserve failure occurs outside the parent lifecycle mutex and
+    // Reserve failure occurs outside the parent lifecycle mutex and
     // before any Weak upgrade. Dropping the last child Arc after that failure
     // must therefore never re-enter a lock held by the snapshot path.
     let drop_parent = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone())
@@ -2005,10 +2005,10 @@ pub fn run_shutdown_creation_self_test() {
 }
 
 // ============================================================================
-// R76-2 FIX: Namespace Resource Cleanup
+// Namespace Resource Cleanup
 // ============================================================================
 
-/// RF180-43: detach the exact child Weak and any now-empty registry backing
+/// Detach the exact child Weak and any now-empty registry backing
 /// while protected, then perform all destructors and allocator work after the
 /// parent lifecycle mutex is released. The count permit is a payload field and
 /// drops exactly once after this custom destructor returns.

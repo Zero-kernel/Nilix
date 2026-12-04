@@ -21,7 +21,7 @@
 //! direct map, so a corrupt table pointer naming device memory above 1 GiB is
 //! refused rather than read through a write-back alias.
 //!
-//! R191-4: bytes inside the direct map are NOT checked against those ranges.
+//! Bytes inside the direct map are NOT checked against those ranges.
 //! Every caller reads firmware-supplied pointers (RSDP, RSDT/XSDT entries,
 //! MADT, HPET, DMAR) at boot, and the legacy-BIOS RSDP scan (the fallback
 //! when the bootloader supplies no valid RSDP) reads `0xE0000..0x100000`,
@@ -130,7 +130,7 @@ pub fn read_firmware_bytes(phys: u64, len: usize) -> Option<&'static [u8]> {
     }
     let end = phys.checked_add(u64::try_from(len).ok()?)?;
     if end <= direct_map_limit() {
-        // R191-4: no firmware-range check here (see the module documentation).
+        // No firmware-range check here (see the module documentation).
         let virt = (PHYSICAL_MEMORY_OFFSET + phys) as *const u8;
         // SAFETY: the range lies inside the always-present direct map.
         return Some(unsafe { core::slice::from_raw_parts(virt, len) });

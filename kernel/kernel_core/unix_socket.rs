@@ -1,4 +1,4 @@
-//! N4.1: Local domain sockets (`AF_UNIX` / `AF_LOCAL`), `socketpair(2)`, and
+//! Local domain sockets (`AF_UNIX` / `AF_LOCAL`), `socketpair(2)`, and
 //! `SCM_RIGHTS` file-descriptor passing.
 //!
 //! # Architecture & Safety Invariants
@@ -484,7 +484,7 @@ unsafe impl Sync for UnixRingStorage {}
 impl UnixRingStorage {
     fn try_new(cap: usize) -> Result<Self, SyscallError> {
         debug_assert!(cap.is_power_of_two());
-        // RF180/R186: pre-admit the full ring backing BEFORE allocating.
+        // Pre-admit the full ring backing BEFORE allocating.
         let mut buf = AdmittedVec::try_zeroed(HeapClass::SocketPayload, cap)
             .map_err(|_| SyscallError::ENOMEM)?;
         let base_ptr = buf.as_mut_ptr();
@@ -551,7 +551,7 @@ impl UnixRingStorage {
         let head = self.rx.head.load(Ordering::Acquire);
         let tail = self.tx.tail.load(Ordering::Acquire);
         let n = tail.wrapping_sub(head);
-        // RF180/R186: pre-admit exact payload storage BEFORE allocating.
+        // Pre-admit exact payload storage BEFORE allocating.
         let mut out = AdmittedVec::try_zeroed(HeapClass::SocketPayload, n)
             .map_err(|_| SyscallError::ENOMEM)?;
         if n > 0 && (*self.backing.get()).is_some() {
@@ -1129,7 +1129,7 @@ impl UnixSocketState {
 
                 let rdhup = peer_closed || peer_shut_wr || shut_rd;
                 let hup = peer_closed || (peer_shut_wr && shut_wr) || (peer_shut_rd && shut_rd);
-                // P0-1 FIX: DGRAM recv does not treat peer_closed as EOF when rx_queue is empty,
+                // DGRAM recv does not treat peer_closed as EOF when rx_queue is empty,
                 // so only connection-oriented sockets (STREAM/SEQPACKET) report POLLIN on peer close.
                 let readable = if self.ty.is_connection_oriented() {
                     has_rx || peer_closed || peer_shut_wr || shut_rd
@@ -3438,7 +3438,7 @@ pub fn rollback_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRec
 }
 
 // ============================================================================
-// Hosted Unit Tests (N4.1)
+// Hosted Unit Tests
 // ============================================================================
 
 #[cfg(test)]

@@ -27,7 +27,7 @@ use x86_64::structures::paging::{PageTable, PageTableFlags};
 
 /// Debug: Dump page table entries for a virtual address
 ///
-/// # R119-5 FIX
+/// # FIX
 ///
 /// This function prints CR3 and page-table physical addresses which could
 /// leak kernel memory layout information. Gated behind `debug_assertions`
@@ -243,7 +243,7 @@ static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!("clone_test.elf").len()
 
 /// Embedded KCOV fuzz runner test program with proper alignment
 ///
-/// Tests kernel coverage infrastructure (Phase 2):
+/// Tests kernel coverage infrastructure:
 /// - KCOV syscalls (init, enable, disable, dump, reset)
 /// - Coverage collection and reporting
 /// - Multi-cycle coverage tests
@@ -269,7 +269,7 @@ static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!("nilix_syz_executor.elf
 static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!("stress_runner.elf").len() }> =
     AlignedElfData(*include_bytes!("stress_runner.elf"));
 
-/// Embedded Ring-3 external conformance runner (N2.2: libc-test / LTP).
+/// Embedded Ring-3 external conformance runner (libc-test / LTP).
 #[cfg(feature = "conformance_runner")]
 static USER_ELF_ALIGNED: AlignedElfData<
     { include_bytes!(env!("ZERO_OS_CONFORMANCE_RUNNER_ELF")).len() },
@@ -515,7 +515,7 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
                 result.user_stack_top
             );
 
-            // R119-5 FIX: Page table dumps print physical addresses; debug-only.
+            // Page table dumps print physical addresses; debug-only.
             #[cfg(debug_assertions)]
             {
                 // Debug: Dump page table entries for the entry point and stack

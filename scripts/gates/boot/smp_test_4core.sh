@@ -2,7 +2,7 @@
 # ============================================================================
 # Zero-OS 4-Core SMP Stress Test
 # ============================================================================
-# P0-B VT-1: silent skip is a defect. This harness FAILS when:
+# Silent skip is a defect. This harness FAILS when:
 #   - smp_online does not PASS
 #   - fewer than 3 smp_cross_* tests PASS
 #   - fewer than 4 CPUs are reported online
@@ -15,7 +15,7 @@ QEMU=qemu-system-x86_64
 source "$ROOT/scripts/ci/qemu_run.sh"
 ESP="${1:-$ROOT/esp}"
 case "$ESP" in /*) ;; *) ESP="$ROOT/$ESP" ;; esac
-# RF180-52 FIX: match the two-core gate's bounded R180 boot window while
+# Match the two-core gate's bounded R180 boot window while
 # retaining the stricter four-CPU topology checks below.
 TO="${SMP_4CORE_TEST_TIMEOUT:-900}"
 if [[ ! "$TO" =~ ^([1-9]|[1-9][0-9]|[1-8][0-9][0-9]|900)$ ]]; then
@@ -107,7 +107,7 @@ timeout_events=${timeout_events:-0}
 kill_events=$(grep -acF 'timeout: sending signal KILL to command' "$timeoutlog" 2>/dev/null)
 kill_events=${kill_events:-0}
 
-# RF180-54: require the later runtime marker plus the exact BSP-owned summary;
+# Require the later runtime marker plus the exact BSP-owned summary;
 # `Test Summary` alone is too early and previously let a late AP #PF pass.
 reached=0
 if ordered_completion_seen; then
@@ -131,7 +131,7 @@ ready_summary=${ready_summary:-0}
 # semantic completion record rather than requiring it to occupy the whole line.
 pid1_exits=$(grep -cF 'Process 1 exited with code 0' "$ser" 2>/dev/null)
 pid1_exits=${pid1_exits:-0}
-# RF180-56 FIX: include fatal exceptions raised in the fixed low-memory AP
+# Include fatal exceptions raised in the fixed low-memory AP
 # trampoline (0x8000-0x8fff) before control reaches high-half Rust code. The
 # CPL0/kernel-CS restriction continues to exclude unrelated UEFI exceptions.
 fatal_exceptions=$(grep -acE '^[[:space:]]*[0-9]+: v=(06|08|0d|0e) .*cpl=0 IP=0008:(ffffffff[[:xdigit:]]{8}|0000000000008[[:xdigit:]]{3})|[Tt]riple fault' "$intlog" 2>/dev/null)
@@ -195,7 +195,7 @@ if [ "$reached" -ne 1 ]; then
     rc=1
 fi
 
-# P0-B VT-1: hard requirements for 4-core truth
+# Hard requirements for 4-core truth
 if [ "$online_cpus" -lt "$MIN_CPUS" ]; then
     echo "❌ FAIL: only ${online_cpus} CPU(s) online (need ≥${MIN_CPUS})"
     rc=1

@@ -75,7 +75,7 @@ for f in $files; do
                     fname=substr(l, RSTART, RLENGTH); sub(/^fn[[:space:]]+/, "", fname)
                 }
                 istest[rid] = (fname ~ /(^|_)test(_|$)/) ? 1 : 0
-                # R186-8: readdir bodies are scanned under a STRICTER rule (see
+                # Readdir bodies are scanned under a STRICTER rule (see
                 # pass 2). Every Inode::readdir builds a DirEntry name on the heap
                 # per entry, and unprivileged enumeration reaches it, so the usual
                 # "bounded literal" and fn-scope-guard escapes do not apply there.
@@ -104,7 +104,7 @@ for f in $files; do
             code=l; sub(/[[:space:]]*\/\/.*$/,"",code)        # strip trailing comment
             r=reg[i]
 
-            # R186-8: strict rule inside `readdir`. Every entry name is a heap
+            # Strict rule inside `readdir`. Every entry name is a heap
             # String built per call on an unprivileged enumeration path, so the two
             # escapes that hid this class are BOTH withheld here:
             #   - literal-source suppression ("." .to_string()) — a bounded

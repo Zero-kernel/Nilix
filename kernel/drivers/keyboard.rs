@@ -50,7 +50,7 @@ pub struct KeyboardBuffer {
     count: usize,
     /// Characters rejected because the bounded input ring was full.
     dropped: u64,
-    /// R190-3 FIX: consumer generation, advanced by every operation that
+    /// Consumer generation, advanced by every operation that
     /// removes bytes. Producers only append and never move `read_pos`, so an
     /// unchanged generation proves a previously peeked prefix is still the
     /// front of the ring.
@@ -167,13 +167,13 @@ impl KeyboardBuffer {
         self.consumed = self.consumed.wrapping_add(1);
     }
 
-    /// R190-3 FIX: peek like [`Self::peek`] and return the consumer generation
+    /// Peek like [`Self::peek`] and return the consumer generation
     /// that [`Self::consume_if_generation`] later validates.
     fn peek_with_generation(&self, buf: &mut [u8]) -> (usize, u64) {
         (self.peek(buf), self.consumed)
     }
 
-    /// R190-3 FIX: consume a prefix peeked at `generation` only if no other
+    /// Consume a prefix peeked at `generation` only if no other
     /// reader removed bytes in between. Returns whether the prefix was taken.
     fn consume_if_generation(&mut self, count: usize, generation: u64) -> bool {
         if self.consumed != generation {
@@ -358,7 +358,7 @@ lazy_static! {
     static ref KEYBOARD_BUFFER: Mutex<KeyboardBuffer> = Mutex::new(KeyboardBuffer::new());
 }
 
-/// R190-3 FIX: the only way to touch `KEYBOARD_BUFFER`.
+/// The only way to touch `KEYBOARD_BUFFER`.
 ///
 /// The keyboard and serial IRQ handlers spin on this lock. That is sound on SMP
 /// only if every holder runs with IRQs masked on its own CPU and does bounded,
@@ -372,7 +372,7 @@ fn with_buffer<R>(f: impl FnOnce(&mut KeyboardBuffer) -> R) -> R {
     x86_64::instructions::interrupts::without_interrupts(|| f(&mut KEYBOARD_BUFFER.lock()))
 }
 
-/// R190-3 FIX: serializes keyboard consumers. IRQ producers never take it.
+/// Serializes keyboard consumers. IRQ producers never take it.
 ///
 /// Every operation that removes bytes holds this lock outside `with_buffer`
 /// (lock order: `KEYBOARD_CONSUMER` before `KEYBOARD_BUFFER`). In
@@ -400,7 +400,7 @@ static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 ///
 /// Uses a blocking lock, which is safe because every holder goes through
 /// [`with_buffer`]: IRQs are masked on the holder's CPU and the critical section
-/// is a bounded ring operation with no user copyout (R190-3).
+/// is a bounded ring operation with no user copyout.
 ///
 /// # Arguments
 ///
@@ -458,10 +458,10 @@ pub fn read_buf(buf: &mut [u8]) -> usize {
     with_buffer(|buffer| buffer.read(buf))
 }
 
-/// R180-L1: perform copyout before consuming keyboard bytes, so a failed
+/// Perform copyout before consuming keyboard bytes, so a failed
 /// copyout loses nothing.
 ///
-/// R190-3 FIX: the copyout no longer runs under the IRQ-shared buffer lock.
+/// The copyout no longer runs under the IRQ-shared buffer lock.
 /// The prefix is peeked into the caller's kernel staging buffer, that lock is
 /// dropped and IRQs are restored, `commit` copies to user memory (and may
 /// fault), and the prefix is then consumed. `KEYBOARD_CONSUMER` is held

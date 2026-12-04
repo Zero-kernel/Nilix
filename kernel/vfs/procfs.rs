@@ -11,7 +11,7 @@
 //! - /proc/[pid]/stat - Process statistics
 //! - /proc/meminfo - System memory information
 //! - /proc/cpuinfo - CPU information
-//! - /proc/waitstat - wait4/waitid over-wake counter (GAP-6 W-3)
+//! - /proc/waitstat - wait4/waitid over-wake counter (W-3)
 
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
 use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec};
@@ -23,9 +23,9 @@ use core::fmt::Write;
 use core::sync::atomic::Ordering;
 use kernel_core::user_namespace;
 use kernel_core::FileDescriptor;
-// R29-1 FIX: Import process module for real process information
+// Import process module for real process information
 use kernel_core::process::{self, ProcessArc, ProcessState, ProcessWeak, PROCESS_TABLE};
-// R36 FIX: Import time module for uptime and mm for memory stats
+// Import time module for uptime and mm for memory stats
 use kernel_core::time;
 use mm::memory::FrameAllocator;
 use mm::page_cache::PAGE_CACHE;
@@ -50,7 +50,7 @@ fn try_new_procfs_arc<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>, 
     Arc::try_new(build(charge)).map_err(|_| FsError::NoMem)
 }
 
-/// RF178-19 FIX: Stable identity and namespace view for every per-process
+/// Stable identity and namespace view for every per-process
 /// procfs inode. Holding the exact Process Arc prevents any later raw-PID
 /// lookup from crossing a recycled table slot.
 #[derive(Clone)]
@@ -89,7 +89,7 @@ struct IdMapParentAuth {
 pub struct ProcFs {
     fs_id: u64,
     root: Arc<ProcRootInode>,
-    /// RF180-40: admission for the ProcFs Arc itself.
+    /// Admission for the ProcFs Arc itself.
     _heap_charge: Option<HeapCharge>,
 }
 
@@ -110,7 +110,7 @@ impl ProcFs {
     fn try_new_with_pid_ns(
         pid_ns: Option<kernel_core::PidNamespaceArc>,
     ) -> Result<Arc<Self>, FsError> {
-        // R112-2: overflow-safe ID allocation (standardized per R105-5 pattern)
+        // Overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
 
         let root = try_new_procfs_arc(|charge| ProcRootInode {
@@ -182,7 +182,7 @@ impl ProcFs {
 }
 
 impl FileSystem for ProcFs {
-    /// ST-K4: synthetic and volatile; success says nothing about persistent media.
+    /// Synthetic and volatile; success says nothing about persistent media.
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
     }
@@ -318,7 +318,7 @@ impl FileSystem for ProcFs {
             return task_entry_lookup(self.fs_id, &link.identity, name);
         }
 
-        // N4.6: Resolve entries under /proc/net
+        // Resolve entries under /proc/net
         if let Some(net_dir) = parent.as_any().downcast_ref::<ProcNetDirInode>() {
             return net_dir.lookup_child(name);
         }
@@ -495,7 +495,7 @@ impl Inode for ProcRootInode {
             return Ok(Some((
                 offset + 1,
                 DirEntry {
-                    // R186-8: was annotated BOUNDED and left infallible. Bounded is
+                    // Was annotated BOUNDED and left infallible. Bounded is
                     // not fallible — a small allocation still aborts the kernel on
                     // an exhausted heap.
                     name: crate::types::try_dirent_name(name)?,
@@ -505,7 +505,7 @@ impl Inode for ProcRootInode {
             )));
         }
 
-        // R31-1 FIX: List PIDs filtered by access control (self/root/same owner/gid)
+        // List PIDs filtered by access control (self/root/same owner/gid)
         // GAP-5 G8: only thread-group leaders are listed; other task ids stay
         // reachable by lookup and are listed under /proc/<pid>/task.
         let pids = list_pids_in(self.pid_ns.as_ref())?;
@@ -517,7 +517,7 @@ impl Inode for ProcRootInode {
             .filter(|&pid| can_access_pid(pid))
             .nth(pid_offset)
         {
-            // R141-5 FIX: Display namespace-local PID in directory names.
+            // Display namespace-local PID in directory names.
             // When this procfs mount pins a PID namespace, render PIDs in the
             // mount's PID namespace; otherwise use the caller's namespace.
             let display_pid =
@@ -526,9 +526,9 @@ impl Inode for ProcRootInode {
             return Ok(Some((
                 offset + 1,
                 DirEntry {
-                    // R186-8: fallible decimal rendering (was infallible format!).
+                    // Fallible decimal rendering (was infallible format!).
                     name: crate::types::try_dirent_name_from_u64(display_pid as u64)?,
-                    // R142-3 FIX: Use namespace-local PID for inode number to
+                    // Use namespace-local PID for inode number to
                     // prevent leaking global kernel PIDs via d_ino in getdents64().
                     ino: 1000 + display_pid as u64,
                     file_type: FileType::Directory,
@@ -583,7 +583,7 @@ impl Inode for ProcSelfSymlink {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        // R141-5 FIX: Use namespace-local PID for symlink target display.
+        // Use namespace-local PID for symlink target display.
         let target = format!("{}", self.display_pid());
         Ok(Stat {
             dev: self.fs_id,
@@ -611,7 +611,7 @@ impl Inode for ProcSelfSymlink {
     }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // R141-5 FIX: Return namespace-local PID as symlink target.
+        // Return namespace-local PID as symlink target.
         let target = format!("{}", self.display_pid());
         let bytes = target.as_bytes();
         let len = buf.len().min(bytes.len());
@@ -631,7 +631,7 @@ impl Inode for ProcSelfSymlink {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        // R163-30 FIX: Check PID namespace visibility and access permission,
+        // Check PID namespace visibility and access permission,
         // not just existence. A recycled PID might be visible but belong to a
         // different namespace than the caller expected.
         if validate_proc_identity(&self.identity).is_none() {
@@ -650,7 +650,7 @@ impl Inode for ProcSelfSymlink {
 }
 
 // ============================================================================
-// /proc/thread-self Symlink (GAP-5 G8)
+// /proc/thread-self Symlink (G8)
 // ============================================================================
 
 /// `/proc/thread-self` → `<tgid>/task/<tid>` for the calling task, both ids
@@ -779,7 +779,7 @@ fn pid_dir_readdir(
     Ok(Some((
         offset + 1,
         DirEntry {
-            // R186-8: bounded is not fallible (see the /proc root readdir).
+            // Bounded is not fallible (see the /proc root readdir).
             name: crate::types::try_dirent_name(name)?,
             ino: dir_ino.wrapping_mul(10).wrapping_add(offset as u64),
             file_type,
@@ -805,7 +805,7 @@ impl ProcPidDirInode {
                 return Err(FsError::PermDenied);
             }
         } else if validate_proc_identity(&self.identity).is_none() {
-            // R31-1 FIX: Check access permission before returning child entries
+            // Check access permission before returning child entries
             return Err(FsError::PermDenied);
         }
         match name {
@@ -863,7 +863,7 @@ impl ProcPidDirInode {
 
 impl Inode for ProcPidDirInode {
     fn ino(&self) -> u64 {
-        // R142-3 FIX: Use namespace-local PID to prevent leaking global PIDs
+        // Use namespace-local PID to prevent leaking global PIDs
         // via fstat()/getdents64() inode numbers on procfs PID directories.
         1000 + self.identity.display_pid as u64
     }
@@ -1103,7 +1103,7 @@ impl Inode for ProcPidIdMapInode {
 // /proc/[pid]/status
 // ============================================================================
 
-// R178-23 FIX: Bind procfs authorization to process identity (generation).
+// Bind procfs authorization to process identity (generation).
 // Prevents PID-reuse attacks where authorization check at open-time succeeds,
 // but reads occur after the original process exits and a new process reuses the PID.
 struct ProcPidStatusInode {
@@ -1114,7 +1114,7 @@ struct ProcPidStatusInode {
 
 impl Inode for ProcPidStatusInode {
     fn ino(&self) -> u64 {
-        // R142-3 FIX: Namespace-local PID for inode number
+        // Namespace-local PID for inode number
         10000 + self.identity.display_pid as u64
     }
 
@@ -1155,7 +1155,7 @@ impl Inode for ProcPidStatusInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // R178-23 FIX: Validate BOTH ownership and generation on every read.
+        // Validate BOTH ownership and generation on every read.
         // Prevents PID-reuse attacks: if the original process exits and a new process
         // reuses the PID, generation mismatch blocks access even if UIDs match.
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
@@ -1486,7 +1486,7 @@ impl Inode for ProcPidExeInode {
 // /proc/[pid]/cmdline
 // ============================================================================
 
-// R178-23 FIX: Bind procfs authorization to process identity (generation)
+// Bind procfs authorization to process identity (generation)
 struct ProcPidCmdlineInode {
     fs_id: u64,
     identity: ProcIdentity,
@@ -1495,7 +1495,7 @@ struct ProcPidCmdlineInode {
 
 impl Inode for ProcPidCmdlineInode {
     fn ino(&self) -> u64 {
-        // R142-3 FIX: Namespace-local PID for inode number
+        // Namespace-local PID for inode number
         20000 + self.identity.display_pid as u64
     }
 
@@ -1536,7 +1536,7 @@ impl Inode for ProcPidCmdlineInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // R178-23 FIX: Validate both ownership and generation
+        // Validate both ownership and generation
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let content = get_process_cmdline(&process)?;
         read_from_content(&content, offset, buf)
@@ -1555,7 +1555,7 @@ impl Inode for ProcPidCmdlineInode {
 // /proc/[pid]/stat
 // ============================================================================
 
-// R178-23 FIX: Bind procfs authorization to process identity (generation)
+// Bind procfs authorization to process identity (generation)
 struct ProcPidStatInode {
     fs_id: u64,
     identity: ProcIdentity,
@@ -1564,7 +1564,7 @@ struct ProcPidStatInode {
 
 impl Inode for ProcPidStatInode {
     fn ino(&self) -> u64 {
-        // R142-3 FIX: Namespace-local PID for inode number
+        // Namespace-local PID for inode number
         30000 + self.identity.display_pid as u64
     }
 
@@ -1605,7 +1605,7 @@ impl Inode for ProcPidStatInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // R178-23 FIX: Validate both ownership and generation
+        // Validate both ownership and generation
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let content = generate_stat(&self.identity, &process)?;
         read_from_content(&content, offset, buf)
@@ -1624,7 +1624,7 @@ impl Inode for ProcPidStatInode {
 // /proc/[pid]/maps
 // ============================================================================
 
-// R178-23 FIX: Bind procfs authorization to process identity (generation)
+// Bind procfs authorization to process identity (generation)
 struct ProcPidMapsInode {
     fs_id: u64,
     identity: ProcIdentity,
@@ -1633,7 +1633,7 @@ struct ProcPidMapsInode {
 
 impl Inode for ProcPidMapsInode {
     fn ino(&self) -> u64 {
-        // R142-3 FIX: Namespace-local PID for inode number
+        // Namespace-local PID for inode number
         40000 + self.identity.display_pid as u64
     }
 
@@ -1674,7 +1674,7 @@ impl Inode for ProcPidMapsInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // R178-23 FIX: Validate both ownership and generation
+        // Validate both ownership and generation
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let content = generate_maps(&process)?;
         read_from_content(&content, offset, buf)
@@ -1701,7 +1701,7 @@ struct ProcPidFdDirInode {
 
 impl ProcPidFdDirInode {
     fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
-        // R31-1 FIX: Check access permission before returning fd entries
+        // Check access permission before returning fd entries
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let fd: u32 = name.parse().map_err(|_| FsError::NotFound)?;
         let fds = list_process_fds(&process)?;
@@ -1719,7 +1719,7 @@ impl ProcPidFdDirInode {
 
 impl Inode for ProcPidFdDirInode {
     fn ino(&self) -> u64 {
-        // R142-3 FIX: Namespace-local PID for inode number
+        // Namespace-local PID for inode number
         50000 + self.identity.display_pid as u64
     }
 
@@ -1765,7 +1765,7 @@ impl Inode for ProcPidFdDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        // R31-1 FIX: Defense-in-depth access check for fd listing
+        // Defense-in-depth access check for fd listing
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let fds = list_process_fds(&process)?;
         if offset < fds.len() {
@@ -1773,7 +1773,7 @@ impl Inode for ProcPidFdDirInode {
             return Ok(Some((
                 offset + 1,
                 DirEntry {
-                    // R186-8: fallible decimal rendering (was infallible format!).
+                    // Fallible decimal rendering (was infallible format!).
                     name: crate::types::try_dirent_name_from_u64(fd as u64)?,
                     ino: self.ino() * 1000 + fd as u64,
                     file_type: FileType::Symlink,
@@ -1805,7 +1805,7 @@ struct ProcPidFdSymlink {
 
 impl Inode for ProcPidFdSymlink {
     fn ino(&self) -> u64 {
-        // R142-3 FIX: Namespace-local PID for inode number
+        // Namespace-local PID for inode number
         (50000 + self.identity.display_pid as u64) * 1000 + self.fd as u64
     }
 
@@ -1814,7 +1814,7 @@ impl Inode for ProcPidFdSymlink {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        // R42-1 FIX: Re-check access permission on each stat call to prevent
+        // Re-check access permission on each stat call to prevent
         // PID-reuse information leaks. If the original process exits and a new
         // process reuses the PID, we must not expose the new process's FD info.
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
@@ -1846,7 +1846,7 @@ impl Inode for ProcPidFdSymlink {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // R42-1 FIX: Defense-in-depth access check for each read operation.
+        // Defense-in-depth access check for each read operation.
         // Handles race conditions where PID is reused between open and read.
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let target = get_fd_target(&process, self.fd)?;
@@ -1863,7 +1863,7 @@ impl Inode for ProcPidFdSymlink {
 }
 
 // ============================================================================
-// /proc/[pid]/task/ and /proc/[pid]/task/[tid]/ (GAP-5 G8)
+// /proc/[pid]/task/ and /proc/[pid]/task/[tid]/ (G8)
 // ============================================================================
 
 /// Inode numbers of the task directories sit at or above 2^48, clear of
@@ -2395,7 +2395,7 @@ impl Inode for ProcWaitstatInode {
 // /proc/schedstat
 // ============================================================================
 
-/// GAP-6: per-CPU scheduler counters and the RCU callback backlog, which
+/// Per-CPU scheduler counters and the RCU callback backlog, which
 /// pressure runs sample so their retained logs carry migration and backlog
 /// evidence.
 struct ProcSchedstatInode {
@@ -2454,10 +2454,10 @@ impl Inode for ProcSchedstatInode {
 }
 
 // ============================================================================
-// /proc/mounts (N2.7)
+// /proc/mounts
 // ============================================================================
 
-/// N2.7: Lists active mounts visible in the calling process's mount namespace
+/// Lists active mounts visible in the calling process's mount namespace
 /// and root confinement (`<source> <target> <fstype> rw 0 0`).
 struct ProcMountsInode {
     fs_id: u64,
@@ -2515,13 +2515,13 @@ impl Inode for ProcMountsInode {
 }
 
 // ============================================================================
-// /proc/net and /proc/net/firewall (N4.6)
+// /proc/net and /proc/net/firewall
 // ============================================================================
 
 /// Maximum single-write command length accepted by `/proc/net/firewall`.
 const MAX_FIREWALL_CMD_BYTES: usize = 256;
 
-/// N4.6: `/proc/net` directory inode (inode 11).
+/// `/proc/net` directory inode (inode 11).
 struct ProcNetDirInode {
     fs_id: u64,
     _heap_charge: Option<HeapCharge>,
@@ -2605,10 +2605,10 @@ impl Inode for ProcNetDirInode {
     }
 }
 
-/// N4.6: `/proc/net/firewall` per-namespace firewall control plane (inode 12).
+/// `/proc/net/firewall` per-namespace firewall control plane (inode 12).
 ///
 /// Strictly scoped to the calling process's network namespace and gated by
-/// host root or `CapRights::ADMIN` (`CAP_NET_ADMIN`). Default-deny (R94-12)
+/// host root or `CapRights::ADMIN` (`CAP_NET_ADMIN`). Default-deny
 /// and `INVALID -> DROP` remain intact unless explicitly opened by admin.
 struct ProcNetFirewallInode {
     fs_id: u64,
@@ -2878,12 +2878,12 @@ fn read_from_content(content: &str, offset: u64, buf: &mut [u8]) -> Result<usize
 
 /// Get current process ID
 ///
-/// R29-1 FIX: Now returns the actual current PID from the scheduler
+/// Now returns the actual current PID from the scheduler
 fn get_current_pid() -> u32 {
     process::current_pid().unwrap_or(0) as u32
 }
 
-/// R141-5 FIX: Translate a global PID to the namespace-local PID as seen by
+/// Translate a global PID to the namespace-local PID as seen by
 /// the current caller. Returns `None` if the caller has no PID namespace
 /// (kernel context) or the target is not visible.
 ///
@@ -2910,14 +2910,14 @@ fn ns_local_pid_in(
     kernel_core::pid_in_namespace(&caller_ns, global_pid as usize).map(|p| p as u32)
 }
 
-/// R31-1 FIX: Access control for /proc/[pid] entries.
+/// Access control for /proc/[pid] entries.
 ///
 /// Allow access if any of the following conditions are met:
 /// - Accessing own process (self)
 /// - Caller is host root (host euid 0)
 /// - Caller has same owner UID as target process (host-mapped)
 ///
-/// R37-6 FIX: Removed same-GID check. Allowing same-GID access is a security
+/// Removed same-GID check. Allowing same-GID access is a security
 /// vulnerability that lets group members snoop on each other's process info.
 /// Linux /proc only allows same-UID or root access for sensitive data.
 fn can_access_pid(pid: u32) -> bool {
@@ -2937,7 +2937,7 @@ fn can_access_pid(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// RF178-19 FIX: Authorize the exact process object captured by procfs, not
+/// Authorize the exact process object captured by procfs, not
 /// whichever process happens to occupy the numeric PID slot during a later
 /// credentials lookup.
 fn can_access_process(pid: u32, target: &BoundProcess) -> bool {
@@ -2948,16 +2948,16 @@ fn can_access_process(pid: u32, target: &BoundProcess) -> bool {
             return true;
         }
     }
-    // R134-1 FIX: Root check must use euid, not uid, matching POSIX semantics.
+    // Root check must use euid, not uid, matching POSIX semantics.
     // A process with euid==0 (via setuid) should have root-level /proc access.
-    // R139-2 FIX: Use host-mapped euid for the root bypass. Namespace root
+    // Use host-mapped euid for the root bypass. Namespace root
     // (ns-euid==0) must not get host-wide /proc access — same class as R135-1.
     let cur_host_euid = kernel_core::current_host_euid().unwrap_or(u32::MAX);
     if cur_host_euid == 0 {
         return true;
     }
-    // R37-6 FIX: Only same UID can access; same GID is NOT sufficient
-    // R140-5 FIX: Use host-mapped UIDs for both caller and target to prevent
+    // Only same UID can access; same GID is NOT sufficient
+    // Use host-mapped UIDs for both caller and target to prevent
     // cross-user-namespace collisions.  Two processes in different user namespaces
     // can have the same numeric UID (e.g., both mapped to 1000) but correspond to
     // completely different host users.
@@ -2990,7 +2990,7 @@ fn same_viewer_namespace(identity: &ProcIdentity) -> bool {
     }
 }
 
-/// RF178-19 FIX: Resolve a namespace-local name without the old global-PID
+/// Resolve a namespace-local name without the old global-PID
 /// fallback, then bind it to the exact process object and viewer namespace.
 fn bind_named_proc_identity_in(
     ns_pid: u32,
@@ -3262,15 +3262,15 @@ fn current_id_map_writer_snapshot(
 
 /// List all PIDs
 ///
-/// R29-1 FIX: Now returns actual PIDs from the process table
-/// R133-4 FIX: Filter by calling process's PID namespace for container isolation.
+/// Now returns actual PIDs from the process table
+/// Filter by calling process's PID namespace for container isolation.
 /// A process only sees PIDs that are visible from its owning PID namespace.
 fn list_pids_in(
     pinned_ns: Option<&kernel_core::PidNamespaceArc>,
 ) -> Result<AdmittedVec<u32>, FsError> {
     let table = PROCESS_TABLE.lock();
 
-    // R133-4 FIX: Filter by the procfs mount's pinned PID namespace when set,
+    // Filter by the procfs mount's pinned PID namespace when set,
     // otherwise fall back to the calling process's owning PID namespace.
     let view_ns = if let Some(ns) = pinned_ns {
         Some(Arc::clone(ns))
@@ -3556,14 +3556,14 @@ fn current_group_leader_pid() -> Option<u32> {
 
 /// Get process owner (uid, gid)
 ///
-/// R29-1 FIX: Now returns actual process credentials
+/// Now returns actual process credentials
 fn get_process_owner(process: &BoundProcess) -> Result<(u32, u32), FsError> {
     let process = process.lock();
     let creds = process.try_credentials_read().ok_or(FsError::Busy)?;
     Ok((creds.uid, creds.gid))
 }
 
-/// R140-5 FIX: Map a process's UID through its user namespace to obtain the host UID.
+/// Map a process's UID through its user namespace to obtain the host UID.
 ///
 /// Returns `None` if the process doesn't exist or the UID has no mapping in the
 /// user namespace.  Callers should treat `None` as "deny" rather than collapsing
@@ -3605,7 +3605,7 @@ fn get_bound_process_host_uid_opt(process: &BoundProcess) -> Option<u32> {
 
 /// Get process command line
 ///
-/// R29-1 FIX: Now returns actual process name from PCB
+/// Now returns actual process name from PCB
 fn get_process_cmdline(process: &BoundProcess) -> Result<AdmittedString, FsError> {
     let process = process.lock();
     let mut output = AdmittedString::new(HeapClass::Procfs);
@@ -3627,7 +3627,7 @@ fn try_format_content(args: core::fmt::Arguments<'_>) -> Result<AdmittedString, 
 
 /// List file descriptors for a process
 ///
-/// R29-1 FIX: Now returns actual FD list from process
+/// Now returns actual FD list from process
 fn list_process_fds(process: &BoundProcess) -> Result<AdmittedVec<u32>, FsError> {
     let process = process.lock();
     let files = process.files.lock();
@@ -3645,7 +3645,7 @@ fn list_process_fds(process: &BoundProcess) -> Result<AdmittedVec<u32>, FsError>
 
 /// Resolve a file descriptor target for /proc/[pid]/fd/<n>
 ///
-/// R29-1 FIX: Now returns actual FD type from process
+/// Now returns actual FD type from process
 fn get_fd_target(process: &BoundProcess, fd: u32) -> Result<AdmittedString, FsError> {
     let process = process.lock();
     let files = process.files.lock();
@@ -3658,12 +3658,12 @@ fn get_fd_target(process: &BoundProcess, fd: u32) -> Result<AdmittedString, FsEr
 
 /// Generate /proc/[pid]/status content
 ///
-/// R29-1 FIX: Now uses real process data
+/// Now uses real process data
 fn generate_status(
     identity: &ProcIdentity,
     bound: &BoundProcess,
 ) -> Result<AdmittedString, FsError> {
-    // RF178-19 FIX: Snapshot the bound process Arc, never a raw PID relookup.
+    // Snapshot the bound process Arc, never a raw PID relookup.
     struct StatusSnap {
         name: AdmittedString,
         umask: u16,
@@ -3743,9 +3743,9 @@ fn generate_status(
 
 /// Generate /proc/[pid]/stat content
 ///
-/// R29-1 FIX: Now uses real process data
+/// Now uses real process data
 fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<AdmittedString, FsError> {
-    // RF178-19 FIX: Snapshot the exact bound process object.
+    // Snapshot the exact bound process object.
     let snapshot = {
         let process = bound.lock();
         let state_char = match process.state {
@@ -3826,11 +3826,11 @@ fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Resu
     out.write_char('\n')
 }
 
-/// R117-2 FIX: Maximum number of mmap entries to emit in /proc/[pid]/maps.
+/// Maximum number of mmap entries to emit in /proc/[pid]/maps.
 /// Prevents kernel OOM when a process has 100K+ mmap regions.
 const MAX_MAPS_ENTRIES: usize = 1000;
 
-/// R117-2 FIX: Maximum byte budget for /proc/[pid]/maps output.
+/// Maximum byte budget for /proc/[pid]/maps output.
 /// 64 KiB is sufficient for ~1000 entries at ~60 bytes each.
 const MAX_MAPS_OUTPUT: usize = 64 * 1024;
 
@@ -3839,11 +3839,11 @@ const MAX_MAPS_OUTPUT: usize = 64 * 1024;
 /// Shows the memory mappings for the process in Linux format:
 /// address           perms offset  dev   inode   pathname
 ///
-/// R117-2 FIX: Output is bounded by MAX_MAPS_ENTRIES and MAX_MAPS_OUTPUT
+/// Output is bounded by MAX_MAPS_ENTRIES and MAX_MAPS_OUTPUT
 /// to prevent kernel OOM from processes with many mmap regions. When the
 /// budget is exceeded, a `... (truncated)\n` marker is appended.
 fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
-    // R162-I2 FIX: Snapshot mmap_regions and user_stack under locks, then drop
+    // Snapshot mmap_regions and user_stack under locks, then drop
     // all locks before string formatting. This eliminates triple-nested lock
     // hold (Process → MmState) during format! calls.
     let (regions, user_stack) = {
@@ -3954,12 +3954,12 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
 /// Generate /proc/meminfo content
 ///
 /// Shows real memory statistics from the buddy allocator and page cache.
-/// R140-8 FIX: When the calling process is in a non-root cgroup with a
+/// When the calling process is in a non-root cgroup with a
 /// configured memory.max, returns cgroup-relative totals instead of
 /// host-global physical memory stats.  This prevents namespaced containers
 /// from fingerprinting the host or detecting co-residency.
 fn generate_meminfo() -> Result<AdmittedString, FsError> {
-    // R140-8 FIX: Virtualize for cgroup-limited containers.
+    // Virtualize for cgroup-limited containers.
     if let Some(cgroup_id) = process::current_cgroup_id() {
         if cgroup_id != 0 {
             if let Some(cgroup) = kernel_core::cgroup::lookup_cgroup(cgroup_id) {

@@ -50,7 +50,7 @@ source "$ROOT/scripts/ci/qemu_run.sh"
 # (so `bash scripts/gates/boot/musl_check.sh esp` works the same from anywhere), absolute kept.
 ESP="${1:-$ROOT/esp}"
 case "$ESP" in /*) ;; *) ESP="$ROOT/$ESP" ;; esac
-# Default 900s: the boot self-test suite + the Ring-3 poll/select smoke (M0-6) push
+# Default 900s: the boot self-test suite + the Ring-3 poll/select smoke push
 # the clean-exit marker past the old 25s limit on a loaded remote. Completion
 # mode retains this deadline but exits after cleanup and the diagnostic tail;
 # window mode keeps the full duration. Both recheck complete final logs.

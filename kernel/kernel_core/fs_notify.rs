@@ -1,4 +1,4 @@
-//! Wave 6: Linux-compatible `inotify(7)` and `fanotify(7)` core engines.
+//! Linux-compatible `inotify(7)` and `fanotify(7)` core engines.
 //!
 //! Integrates with Nilix's unified [`WaitKey`] notification hub so `poll(2)`,
 //! `select(2)`, `epoll_wait(2)`, and blocking `read(2)` all wake with

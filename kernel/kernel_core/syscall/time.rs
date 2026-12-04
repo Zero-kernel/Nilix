@@ -1,4 +1,4 @@
-//! Syscall family module: `time` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `time` (split from monolithic `syscall.rs`).
 
 use super::*;
 
@@ -30,7 +30,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
     }
 
     // 计算睡眠时间(毫秒)
-    // R172-20 FIX: round UP to >= 1ms for any nonzero request. The old truncating
+    // Round UP to >= 1ms for any nonzero request. The old truncating
     // sec*1000 + nsec/1_000_000 made a sub-ms sleep a no-op (usleep -> userspace busy-spin)
     // and under-slept non-whole-ms requests, violating POSIX "sleep at LEAST the requested
     // time". Compute total ns (checked), then ceil-divide to ms.
@@ -47,7 +47,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
             .max(1)
     };
 
-    // R42-3 FIX: Yield CPU during sleep to prevent busy-wait DoS (HLT to next timer tick).
+    // Yield CPU during sleep to prevent busy-wait DoS (HLT to next timer tick).
     let start = crate::time::get_ticks();
     let fresh_deadline = start.saturating_add(total_ms);
     let deadline_tick = current_pid()
@@ -55,7 +55,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
         .map_or(fresh_deadline, |saved| saved.min(fresh_deadline));
     let mut interrupted = false;
     while crate::time::get_ticks() < deadline_tick {
-        // R172-10 FIX: honor a pending kill + deliverable handler signal EACH iteration. The
+        // Honor a pending kill + deliverable handler signal EACH iteration. The
         // old loop never checked, so a Running task in nanosleep ignored SIGKILL / OOM-kill /
         // ns-init-death cascade AND any handler signal for the entire sleep window
         // (uninterruptible, defeating the deferred-kill model that only fires at the RPL==3
@@ -184,7 +184,7 @@ pub(super) fn timeval_pair_to_ns(sec: i64, usec: i64) -> Result<u64, SyscallErro
         .saturating_add((usec as u64).saturating_mul(1_000)))
 }
 
-/// N2.6b: Read the nanosecond timestamp for a supported `CLOCK_*` id.
+/// Read the nanosecond timestamp for a supported `CLOCK_*` id.
 #[inline]
 pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
     match clockid {
@@ -196,7 +196,7 @@ pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
     }
 }
 
-/// N2.6b: Map a `clockid` accepted by `timer_create` / `clock_nanosleep` to `TimerClock`.
+/// Map a `clockid` accepted by `timer_create` / `clock_nanosleep` to `TimerClock`.
 #[inline]
 pub(super) fn clockid_to_timer_clock(
     clockid: i32,
@@ -224,7 +224,7 @@ pub(super) fn startup_clockid_supported(clockid: i32) -> bool {
 
 /// sys_clock_gettime - high-resolution clock query (syscall 228).
 ///
-/// N2.6b: `CLOCK_REALTIME` / `CLOCK_REALTIME_COARSE` return wall-clock Unix
+/// `CLOCK_REALTIME` / `CLOCK_REALTIME_COARSE` return wall-clock Unix
 /// epoch nanoseconds (seeded from CMOS RTC at boot); monotonic/boottime clocks
 /// return nanosecond monotonic uptime (HPET 64-bit counter with 1 kHz fallback).
 pub(super) fn sys_clock_gettime(clockid: i32, tp: *mut TimeSpec) -> SyscallResult {
@@ -346,7 +346,7 @@ pub(super) fn sys_settimeofday(tv: *const TimeVal, tz: *const u8) -> SyscallResu
     Ok(0)
 }
 
-/// sys_clock_getres - query clock resolution (syscall 229, N2.6b).
+/// sys_clock_getres - query clock resolution (syscall 229).
 ///
 /// Linux/POSIX: a NULL `res` pointer is valid and checks `clockid` only.
 pub(super) fn sys_clock_getres(clockid: i32, res: *mut TimeSpec) -> SyscallResult {
@@ -373,7 +373,7 @@ pub(super) fn sys_clock_getres(clockid: i32, res: *mut TimeSpec) -> SyscallResul
 pub(super) const TIMER_ABSTIME: i32 = 1;
 
 /// sys_clock_nanosleep - high-resolution sleep with selectable clock and
-/// optional `TIMER_ABSTIME` (syscall 230, N2.6b).
+/// optional `TIMER_ABSTIME` (syscall 230).
 pub(super) fn sys_clock_nanosleep(
     clockid: i32,
     flags: i32,
@@ -475,7 +475,7 @@ pub(super) fn sys_clock_nanosleep(
 }
 
 // ============================================================================
-// N2.6b: Interval Timers (`alarm`, `getitimer`, `setitimer`) & POSIX Timers
+// Interval Timers (`alarm`, `getitimer`, `setitimer`) & POSIX Timers
 // ============================================================================
 
 pub(super) const ITIMER_REAL: i32 = 0;
@@ -531,7 +531,7 @@ pub(super) fn alarm_remaining_secs(remaining_ns: u64) -> usize {
     }
 }
 
-/// sys_alarm - set a one-shot `SIGALRM` delivery timer in seconds (syscall 37, N2.6b).
+/// sys_alarm - set a one-shot `SIGALRM` delivery timer in seconds (syscall 37).
 pub(super) fn sys_alarm(seconds: u32) -> SyscallResult {
     let tgid = current_tgid()?;
     let value_ns = (seconds as u64).saturating_mul(1_000_000_000);
@@ -539,7 +539,7 @@ pub(super) fn sys_alarm(seconds: u32) -> SyscallResult {
     Ok(alarm_remaining_secs(prev_rem))
 }
 
-/// sys_getitimer - query an interval timer (syscall 36, N2.6b).
+/// sys_getitimer - query an interval timer (syscall 36).
 pub(super) fn sys_getitimer(which: i32, curr_value: *mut ITimerVal) -> SyscallResult {
     if curr_value.is_null() {
         return Err(SyscallError::EFAULT);
@@ -564,7 +564,7 @@ pub(super) fn sys_getitimer(which: i32, curr_value: *mut ITimerVal) -> SyscallRe
     Ok(0)
 }
 
-/// sys_setitimer - arm/disarm an interval timer (syscall 38, N2.6b).
+/// sys_setitimer - arm/disarm an interval timer (syscall 38).
 pub(super) fn sys_setitimer(
     which: i32,
     new_value: *const ITimerVal,
@@ -624,7 +624,7 @@ pub(super) fn sys_setitimer(
     Ok(0)
 }
 
-/// sys_timer_create - create a POSIX per-process timer (syscall 222, N2.6b).
+/// sys_timer_create - create a POSIX per-process timer (syscall 222).
 pub(super) fn sys_timer_create(
     clockid: i32,
     sevp: *const SigEvent,
@@ -704,7 +704,7 @@ pub(super) fn sys_timer_create(
     Ok(0)
 }
 
-/// sys_timer_settime - arm/disarm a POSIX per-process timer (syscall 223, N2.6b).
+/// sys_timer_settime - arm/disarm a POSIX per-process timer (syscall 223).
 pub(super) fn sys_timer_settime(
     timerid: i32,
     flags: i32,
@@ -766,7 +766,7 @@ pub(super) fn sys_timer_settime(
     Ok(0)
 }
 
-/// sys_timer_gettime - fetch remaining time of a POSIX timer (syscall 224, N2.6b).
+/// sys_timer_gettime - fetch remaining time of a POSIX timer (syscall 224).
 pub(super) fn sys_timer_gettime(timerid: i32, curr_value: *mut ITimerSpec) -> SyscallResult {
     if curr_value.is_null() {
         return Err(SyscallError::EFAULT);
@@ -785,14 +785,14 @@ pub(super) fn sys_timer_gettime(timerid: i32, curr_value: *mut ITimerSpec) -> Sy
     Ok(0)
 }
 
-/// sys_timer_getoverrun - get overrun count for a POSIX timer (syscall 225, N2.6b).
+/// sys_timer_getoverrun - get overrun count for a POSIX timer (syscall 225).
 pub(super) fn sys_timer_getoverrun(timerid: i32) -> SyscallResult {
     let tgid = current_tgid()?;
     let overrun = crate::time::getoverrun_posix_timer(tgid, timerid)?;
     Ok(overrun as usize)
 }
 
-/// sys_timer_delete - delete a POSIX per-process timer (syscall 226, N2.6b).
+/// sys_timer_delete - delete a POSIX per-process timer (syscall 226).
 pub(super) fn sys_timer_delete(timerid: i32) -> SyscallResult {
     let tgid = current_tgid()?;
     crate::time::delete_posix_timer(tgid, timerid)?;
@@ -957,7 +957,7 @@ pub fn run_startup_abi_self_test() {
     );
 }
 
-/// sys_gettimeofday - 获取当前墙钟时间 (N2.6b: CMOS RTC epoch + ns monotonic)
+/// sys_gettimeofday - 获取当前墙钟时间 (CMOS RTC epoch + ns monotonic)
 pub(super) fn sys_gettimeofday(tv: *mut TimeVal, _tz: usize) -> SyscallResult {
     if tv.is_null() {
         return Err(SyscallError::EFAULT);

@@ -1,4 +1,4 @@
-//! Syscall family module: `eventfd*`, `timerfd_*`, and `signalfd*` (N4.3).
+//! Syscall family module: `eventfd*`, `timerfd_*`, and `signalfd*`.
 //!
 //! Implements Linux x86-64:
 //! - `eventfd(284)`, `eventfd2(290)`
@@ -141,7 +141,7 @@ pub(super) fn sys_eventfd2(initval: u32, flags: u32) -> SyscallResult {
         (proc.capability_table_authority(), proc.shared_credentials())
     };
 
-    // RF180-37: preflight FileDescriptor, FD slot, and LSM-gated capability
+    // Preflight FileDescriptor, FD slot, and LSM-gated capability
     // BEFORE allocating the kernel EventFdInstance.
     let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -365,7 +365,7 @@ pub(super) fn sys_signalfd4(
 }
 
 // ============================================================================
-// Wave 3: pidfd_open(434), pidfd_send_signal(424), pidfd_getfd(438)
+// pidfd_open(434), pidfd_send_signal(424), pidfd_getfd(438)
 // ============================================================================
 
 /// Resolve and capability-verify a `PidFdInstance` from `pidfd`.
@@ -438,7 +438,7 @@ pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
         (t.tgid, t.generation)
     };
 
-    // RF180-37: preflight FileDescriptor, O_CLOEXEC FD slot, and capability BEFORE
+    // Preflight FileDescriptor, O_CLOEXEC FD slot, and capability BEFORE
     // creating the kernel PidFdInstance.
     let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -514,7 +514,7 @@ pub(super) fn sys_pidfd_send_signal(
         Arc::clone(&t.thread_group)
     };
 
-    // R111-4: never pass raw global `target_tgid` as `log_pid` into kprintln!.
+    // Never pass raw global `target_tgid` as `log_pid` into kprintln!.
     kill_global_target(
         target_tgid,
         0,
@@ -617,7 +617,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         let dac_ok = if same_group || privileged {
             true
         } else {
-            // P0-2 FIX: Linux PTRACE_MODE_ATTACH_REALCREDS requires:
+            // Linux PTRACE_MODE_ATTACH_REALCREDS requires:
             // 1) target mm is dumpable,
             // 2) caller user_ns is same or strict ancestor of BOTH target.user_ns and mm.user_ns,
             // 3) caller real UID/GID match target's real, effective, and saved IDs.
@@ -662,7 +662,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         Ok((same_group, target_ctx, snap, dac_ok))
     };
 
-    // Phase 1: Snapshot target state + credentials for PTRACE_MODE_ATTACH_REALCREDS + LSM.
+    // Snapshot target state + credentials for PTRACE_MODE_ATTACH_REALCREDS + LSM.
     let (same_group, target_ctx, snap1, dac_allowed) = {
         let t = target_arc.lock();
         capture_target_auth(&t)?
@@ -672,15 +672,15 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         return Err(SyscallError::EPERM);
     }
 
-    // Mandatory LSM mediation (R191-3 / PTRACE_MODE_ATTACH): always outside PCB locks.
+    // Mandatory LSM mediation (PTRACE_MODE_ATTACH): always outside PCB locks.
     let tracer_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
     if !same_group {
         lsm::hook_ptrace(&tracer_ctx, &target_ctx, lsm::ptrace_op::ATTACH)
             .map_err(lsm_error_to_syscall)?;
     }
 
-    // Phase 2: Re-verify credentials/mm/dumpable (P0-3 TOCTOU fix), enforce
-    // CapFlags::NOXFER (P0-4 fix), and clone a detached FileDescriptor + CapEntry.
+    // Re-verify credentials/mm/dumpable (TOCTOU fix), enforce
+    // CapFlags::NOXFER, and clone a detached FileDescriptor + CapEntry.
     let (detached, cap_entry_opt, delegate_cid) = {
         let t = target_arc.lock();
         let (same_group2, target_ctx2, snap2, dac_allowed2) = capture_target_auth(&t)?;
@@ -707,7 +707,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         let (cap_entry_opt, delegate_cid) = match fd_obj.cap_id() {
             Some(cid) => {
                 let entry = t.capability_lookup(cid).map_err(cap_error_to_syscall)?;
-                // P0-4 FIX: honor CapFlags::NOXFER just like SCM_RIGHTS / CapTable::delegate.
+                // Honor CapFlags::NOXFER just like SCM_RIGHTS / CapTable::delegate.
                 if entry.flags.contains(cap::CapFlags::NOXFER) {
                     return Err(SyscallError::EPERM);
                 }
@@ -736,7 +736,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         }
     }
 
-    // Phase 3: Preflight caller's O_CLOEXEC FD slot + optional capability reservation.
+    // Preflight caller's O_CLOEXEC FD slot + optional capability reservation.
     let fd_res = match FdPublicationReservation::try_new(caller_process.clone(), true) {
         Ok(r) => r,
         Err(e) => {

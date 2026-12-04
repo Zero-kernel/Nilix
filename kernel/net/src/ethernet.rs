@@ -1,4 +1,4 @@
-//! Ethernet frame parsing and building for Zero-OS (Phase D.2)
+//! Ethernet frame parsing and building for Zero-OS
 //!
 //! This module provides Ethernet II frame handling with basic validation.
 //!
@@ -202,7 +202,7 @@ pub fn parse_ethernet(frame: &[u8]) -> Result<(EthHeader, &[u8]), EthError> {
 ///
 /// # Returns
 /// Complete Ethernet frame including header and payload
-// RF180-41 FIX: the returned wire owner holds aggregate admission until its
+// The returned wire owner holds aggregate admission until its
 // Ethernet backing allocation has actually been destroyed.
 pub fn build_ethernet_frame(
     dst: EthAddr,

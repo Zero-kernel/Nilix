@@ -30,14 +30,14 @@ pub const DEFAULT_PIPE_CAPACITY: usize = 16384;
 /// 最大管道缓冲区大小（1MB），防止无界内核内存分配
 pub const MAX_PIPE_CAPACITY: usize = 1024 * 1024;
 
-/// R178-22 FIX: POSIX PIPE_BUF atomicity threshold
+/// POSIX PIPE_BUF atomicity threshold
 ///
 /// POSIX requires writes ≤PIPE_BUF to be atomic across concurrent writers.
 /// This must not exceed the minimum guaranteed pipe capacity.
 pub const PIPE_BUF: usize = 4096;
 
 // ============================================================================
-// Exact-lifetime charged Pipe Arc allocator (RF180-42 convergence)
+// Exact-lifetime charged Pipe Arc allocator (convergence)
 // ============================================================================
 
 /// Every live pipe consumes at least one `PIPE_BUF` backing allocation, so the
@@ -469,7 +469,7 @@ pub struct Pipe {
     read_wait: WaitQueue,
     /// 等待写入的进程队列
     write_wait: WaitQueue,
-    /// R180-13/RF180-42: exact lifetime charge for the allocator's actual pipe
+    /// Exact lifetime charge for the allocator's actual pipe
     /// buffer capacity. Stored in `Option` solely so `Drop for Pipe` can
     /// transfer `(buffer, charge)` atomically into `PIPE_STORAGE_POOLS` while
     /// preserving field-drop order (`inner` dropped before `buffer_charge`).
@@ -1041,7 +1041,7 @@ impl Pipe {
                 continue;
             }
 
-            // RF180-42 FIX: allocate possible WaitQueue growth only after
+            // Allocate possible WaitQueue growth only after
             // proving the operation would block, and before re-taking Pipe.inner.
             // R181-5 DISPOSITION (accept-as-is): if data races in between the
             // first pass and this reservation, the under-lock re-check below
@@ -1194,7 +1194,7 @@ impl Pipe {
         }
     }
 
-    /// GAP-6: a read wake goes to one reader (`write` and a failed commit wake
+    /// A read wake goes to one reader (`write` and a failed commit wake
     /// one). A reader that leaves bytes behind passes it on, so a reader that
     /// slept behind it, or behind a read transaction, does not wait for the
     /// next write: after a read that waited or held a transaction, and when a
@@ -1272,7 +1272,7 @@ impl Pipe {
         }
     }
 
-    /// R180-L1: copy a pipe prefix to the caller's destination before advancing
+    /// Copy a pipe prefix to the caller's destination before advancing
     /// the ring cursor. `inner` stays locked across peek/copyout/consume, giving
     /// one atomic source transaction even with competing readers and writers.
     pub fn read_with_commit<E, F>(
@@ -1820,7 +1820,7 @@ impl Pipe {
         Ok(total_written)
     }
 
-    /// R178-22 FIX: Atomic write for buffers ≤PIPE_BUF
+    /// Atomic write for buffers ≤PIPE_BUF
     ///
     /// POSIX atomicity: either the entire write succeeds, or none of it does.
     /// Blocks until sufficient space is available (blocking mode) or returns
@@ -1995,7 +1995,7 @@ impl Pipe {
         }
     }
 
-    /// N4.2: Notify event-driven `poll`/`select` and `epoll` subscribers
+    /// Notify event-driven `poll`/`select` and `epoll` subscribers
     /// watching this pipe (MUST be called with `self.inner` unlocked).
     #[inline]
     fn notify_wait_key(&self) {
@@ -2042,7 +2042,7 @@ impl Pipe {
     }
 }
 
-/// Saturating increment or decrement of an end count (R161-14), returning the
+/// Saturating increment or decrement of an end count, returning the
 /// post-update count.
 fn saturating_step(count: &AtomicUsize, up: bool) -> usize {
     let mut new_val = 0usize;
@@ -2259,7 +2259,7 @@ pub struct PipeHandle {
     pipe: core::mem::ManuallyDrop<PipeArc>,
     /// 端类型（读/写）
     end_type: PipeEndType,
-    /// U.S2-SLICE-3: the CapId allocated for this pipe end at the sys_pipe
+    /// The CapId allocated for this pipe end at the sys_pipe
     /// install site (`pipe_create_callback`), or `None` for a handle that was
     /// never fd-installed (unit-test pipes, pre-install rollback handles).
     ///
@@ -2309,7 +2309,7 @@ impl PipeHandle {
         }
     }
 
-    /// U.S2-SLICE-3: attach the CapId allocated for this pipe end.
+    /// Attach the CapId allocated for this pipe end.
     ///
     /// Called by `pipe_create_callback` under the owning Process lock, AFTER
     /// both pipe caps were allocated and BEFORE either fd is installed
@@ -2474,7 +2474,7 @@ impl PipeHandle {
 
     /// 复制句柄（用于fork）
     ///
-    /// U.S2-SLICE-3: the copy carries the SAME `cap_id` (shared CapEntry, not
+    /// The copy carries the SAME `cap_id` (shared CapEntry, not
     /// a fresh allocation). Pipe-internal `readers`/`writers` counts and the
     /// cap refcount are DECOUPLED lifecycles: duplicate() bumps the pipe end
     /// count here (transient I/O clones included), while the cap refcount is
@@ -2548,7 +2548,7 @@ impl core::fmt::Debug for PipeHandle {
 /// makes transient I/O clones (fd_read/write_callback) and pre-install
 /// rollback handles safe to drop: they leave the pipe end count balanced and
 /// leave cap accounting alone. Drop MUST run OUTSIDE the Process lock
-/// (R155-3/R170-6 discipline at every call site) because `close_*` re-locks
+/// (discipline at every call site) because `close_*` re-locks
 /// the pipe and fires wakeups.
 impl Drop for PipeHandle {
     fn drop(&mut self) {
@@ -2704,7 +2704,7 @@ impl FileOps for PipeHandle {
         Some(Ok((written, self.pipe.id() as u64)))
     }
 
-    /// U.S2-SLICE-3: pipe fds are cap-BEARING — expose the CapId allocated at
+    /// Pipe fds are cap-BEARING — expose the CapId allocated at
     /// the sys_pipe install site so the generic fd→cap lifecycle (dup bump,
     /// close/exec/exit decrement via `decrement_fd_cap`) covers pipes without
     /// downcasting. `None` for never-installed handles (test pipes). A revoked
@@ -2716,7 +2716,7 @@ impl FileOps for PipeHandle {
         self.cap_id.poll().copied()
     }
 
-    /// U.S2-SLICE-3B: set the CapId allocated at the sys_pipe install site.
+    /// Set the CapId allocated at the sys_pipe install site.
     ///
     /// Called by sys_pipe after allocating both pipe end caps under Process lock,
     /// BEFORE fd installation. This override is required by the FileOps contract
@@ -2802,7 +2802,7 @@ impl FileOps for PipeHandle {
         })
     }
 
-    /// R41-1 FIX: Return S_IFIFO mode for pipe fstat.
+    /// Return S_IFIFO mode for pipe fstat.
     ///
     /// Returns pipe metadata with FIFO type (S_IFIFO = 0o010000) and rw-rw-rw- permissions.
     fn stat(&self) -> Result<VfsStat, SyscallError> {
@@ -2868,7 +2868,7 @@ pub fn create_pipe_with_capacity(
     capacity: usize,
     flags: PipeFlags,
 ) -> Result<(PipeHandle, PipeHandle), PipeError> {
-    // RF178-18 FIX: A pipe smaller than PIPE_BUF can never satisfy the promised
+    // A pipe smaller than PIPE_BUF can never satisfy the promised
     // all-or-nothing short-write contract and would block forever.
     if capacity < PIPE_BUF || capacity > MAX_PIPE_CAPACITY {
         return Err(PipeError::InvalidCapacity);
@@ -2897,7 +2897,7 @@ pub fn create_pipe_with_capacity(
         None
     };
 
-    // R180-13 FIX: reserve the complete retained allocation set before either
+    // Reserve the complete retained allocation set before either
     // the buffer or Arc is allocated. The reservation participates in the
     // whole-kernel ledger, so many individually valid pipes cannot jointly
     // exhaust the normal heap.
@@ -2932,7 +2932,7 @@ pub fn create_pipe_with_capacity(
         }
     };
 
-    // R111-3 FIX: Use fetch_update + checked_add to prevent wrapping to 0
+    // Use fetch_update + checked_add to prevent wrapping to 0
     // on usize overflow.  Follows the R105-5 pattern established for IPC
     // endpoint IDs and socket IDs.
     let id = NEXT_PIPE_ID

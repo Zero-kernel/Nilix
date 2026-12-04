@@ -599,7 +599,7 @@ impl SecurityTest for SpectreStatusTest {
         "Check Spectre/Meltdown mitigation effectiveness"
     }
 
-    // STRICT-Q D3: TCG `qemu64` exposes no IBRS/STIBP/SSBD. Capable
+    // TCG `qemu64` exposes no IBRS/STIBP/SSBD. Capable
     // hardware still runs the check and reports its pass or failure.
     fn scope(&self) -> TestScope {
         TestScope::OutOfScope {
@@ -684,7 +684,7 @@ impl SecurityTest for SpectreV2RetpolineTest {
         "Verify retpoline mitigation for indirect calls"
     }
 
-    // STRICT-Q D3: retpoline and CET belong to N6.
+    // Retpoline and CET belong to N6.
     fn scope(&self) -> TestScope {
         TestScope::OutOfScope {
             milestone: "N6",

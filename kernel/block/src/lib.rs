@@ -162,7 +162,7 @@ impl fmt::Display for BioOp {
     }
 }
 
-/// KSA-018: exclusively owned CPU buffer for a BIO transfer.
+/// Exclusively owned CPU buffer for a BIO transfer.
 ///
 /// Slice construction copies bytes into admitted storage. The source may be
 /// changed or dropped immediately; read completion returns this owner to its
@@ -290,7 +290,7 @@ static BIO_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 impl Bio {
     /// Create a new BIO for the given operation and starting sector.
     ///
-    /// P2-8 FIX: Use fetch_update + checked_add to prevent ID wrapping on u64
+    /// Use fetch_update + checked_add to prevent ID wrapping on u64
     /// overflow, following the R105-5 pattern.
     pub fn new(op: BioOp, sector: u64) -> Result<Self, BlockError> {
         let id = BIO_ID_COUNTER
@@ -791,7 +791,7 @@ impl BlockDeviceRegistry {
     ///
     /// Returns the assigned minor number on success.
     pub fn register(&self, device: Arc<dyn BlockDevice>) -> Result<u32, BlockError> {
-        // R180-27 FIX: fixed slots and device-owned names make the complete
+        // Fixed slots and device-owned names make the complete
         // registry mutation allocation-free after DRIVER_OK.
         let mut devices = self.devices.write();
 
@@ -809,7 +809,7 @@ impl BlockDeviceRegistry {
             .position(Option::is_none)
             .ok_or(BlockError::NoMem)?;
 
-        // P2-8 FIX: Use fetch_update + checked_add to prevent minor number
+        // Use fetch_update + checked_add to prevent minor number
         // wrapping on overflow, following the R105-5 pattern.
         let minor = self
             .next_minor
@@ -1240,13 +1240,13 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
         0x10001000, // Common virtio-mmio base
         0x10002000, // Secondary virtio-mmio base
     ];
-    // D0-ISO-1 Approach A (R192-RES-1): reach them through the high-half direct
+    // D0-ISO-1 Approach A: reach them through the high-half direct
     // map (physical 0-1 GiB), never the identity map: a device found here is
     // driven at run time under process roots, which carry no identity map.
     const _: () = assert!(VIRTIO_MMIO_BASES[1] + 0x1000 <= 0x4000_0000);
     let mmio_virt_offset = mm::page_table::PHYSICAL_MEMORY_OFFSET;
 
-    // R171-G5-01-C FIX: the virtio-MMIO block transport allocates DMA buffers
+    // The virtio-MMIO block transport allocates DMA buffers
     // (probe_mmio) with NO IOMMU attach/isolation path, so in the Secure profile
     // it must be refused (fail closed) — there is no per-device bus-master gate to
     // fall back on for MMIO. Balanced/Performance keep the legacy MMIO probe.

@@ -79,10 +79,10 @@ pub use kptr::{kptr_strongly_seeded, KptrGuard};
 pub use memory_hardening::{
     CleanupOutcome, HardeningError, IdentityCleanupStrategy, NxEnforcementSummary,
 };
-// R141-8 FIX: Removed ChaCha20Rng and rdrand64_early from public exports to
+// Removed ChaCha20Rng and rdrand64_early from public exports to
 // enforce the FIPS boundary. External callers use fill_random() for random bytes
 // and chacha20_xor_keystream() for keyed encryption.
-// R149-5 FIX: Removed random_u32, random_u64 from public re-exports to match
+// Removed random_u32, random_u64 from public re-exports to match
 // FIPS boundary (INV-FIPS-01). External callers use fill_random() instead.
 pub use rng::{chacha20_xor_keystream, fill_random, rdrand_available, try_fill_random, RngError};
 pub use spectre::{MitigationStatus, SpectreError, VulnerabilityInfo};
@@ -269,7 +269,7 @@ impl SecurityReport {
     }
 
     /// Check if the system is in a secure state
-    /// R178-L5 FIX: Consider skipped protections and test warnings
+    /// Consider skipped protections and test warnings
     pub fn is_secure(&self) -> bool {
         // Tests must pass (no failures) and have no warnings
         let tests_ok = self.test_report.as_ref().map(|t| t.ok()).unwrap_or(false);
@@ -281,7 +281,7 @@ impl SecurityReport {
         let nx_enabled = self.nx_summary.is_some();
         let wxorx_enabled = self.wxorx_summary.is_some();
 
-        // RF178-29 FIX: Presence alone is not a mitigation guarantee.
+        // Presence alone is not a mitigation guarantee.
         let spectre_enabled = self
             .spectre_status
             .as_ref()
@@ -413,7 +413,7 @@ pub fn init(
 ) -> Result<SecurityReport, SecurityError> {
     let mut report = SecurityReport::empty();
 
-    // RF178-23 FIX: Publish the selected boot policy before BSP/AP or
+    // Publish the selected boot policy before BSP/AP or
     // scheduler mitigation hooks can run.
     spectre::set_policy_enabled(config.enable_spectre_mitigations);
 

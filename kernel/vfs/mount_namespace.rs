@@ -68,7 +68,7 @@ use crate::traits::FileSystem;
 /// This prevents resource exhaustion attacks via deeply nested namespaces.
 pub const MAX_MNT_NS_LEVEL: u8 = 32;
 
-/// R144-5 FIX: Maximum mounts per namespace.
+/// Maximum mounts per namespace.
 ///
 /// Linux defaults to 100000 via `sysctl fs.mount-max`.  We use a much smaller
 /// limit since Zero-OS does not expose a sysctl interface and each mount
@@ -133,7 +133,7 @@ impl Default for MountFlags {
 pub enum MountNsError {
     /// Maximum namespace nesting depth exceeded
     MaxDepthExceeded,
-    /// R144-5 FIX: Maximum mounts per namespace exceeded
+    /// Maximum mounts per namespace exceeded
     MaxMountsExceeded,
     /// Namespace is shutting down (unused, for future compatibility)
     NamespaceShuttingDown,
@@ -326,7 +326,7 @@ impl MountNamespace {
             return Err(MountNsError::MaxDepthExceeded);
         }
 
-        // Generate unique namespace ID (R112-2: overflow-safe allocation)
+        // Generate unique namespace ID (overflow-safe allocation)
         let id = NEXT_MNT_NS_ID
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map_err(|_| MountNsError::NoMemory)?;
@@ -727,7 +727,7 @@ pub fn add_mount(
 
     let mut table = ns.mounts.write();
 
-    // R144-5 FIX: Enforce per-namespace mount count limit to prevent
+    // Enforce per-namespace mount count limit to prevent
     // kernel heap exhaustion from a mount storm within a single namespace.
     if table.len() >= MAX_MOUNTS_PER_NS {
         return Err(MountNsError::MaxMountsExceeded);
@@ -768,12 +768,12 @@ pub fn add_mount(
 ///
 /// Caller must have already verified CAP_SYS_ADMIN or equivalent capability.
 pub fn remove_mount(ns: &Arc<MountNamespace>, path: &str) -> Result<(), MountNsError> {
-    // R151-1 FIX: Normalize the path to match add_mount() semantics.
+    // Normalize the path to match add_mount semantics.
     // Without normalization, "/mnt/" and "/mnt" are treated as different keys,
     // causing remove_mount to miss entries inserted by add_mount (which normalizes).
     let normalized_path = normalize_mount_path(path)?;
 
-    // R151-1 FIX: Take the write lock up-front so the submount check and removal
+    // Take the write lock up-front so the submount check and removal
     // are atomic. Previously, has_submounts() took a read lock which was released
     // before the write lock was acquired, allowing a concurrent add_mount() to
     // insert a submount between the check and the removal.

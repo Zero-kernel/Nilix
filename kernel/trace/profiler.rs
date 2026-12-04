@@ -299,7 +299,7 @@ unsafe impl Sync for SampleRing {}
 /// When false, [`record_pc_sample`] returns immediately without recording.
 static PROFILER_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// R91-3 FIX: Mutex serializing profiler control-plane operations.
+/// Mutex serializing profiler control-plane operations.
 ///
 /// Prevents races between concurrent `start_profiler`, `stop_profiler`, and
 /// `snapshot_profiler` calls. Without this, `snapshot_profiler`'s
@@ -367,7 +367,7 @@ pub fn profiler_enabled() -> bool {
 pub fn start_profiler() -> Result<(), TraceError> {
     ensure_metrics_read_allowed()?;
 
-    // R91-3 FIX: Serialize control-plane operations
+    // Serialize control-plane operations
     let _guard = PROFILER_CONTROL_LOCK.lock();
 
     // Clear all per-CPU ring buffers before starting
@@ -393,7 +393,7 @@ pub fn start_profiler() -> Result<(), TraceError> {
 pub fn stop_profiler() -> Result<(), TraceError> {
     ensure_metrics_read_allowed()?;
 
-    // R91-3 FIX: Serialize control-plane operations
+    // Serialize control-plane operations
     let _guard = PROFILER_CONTROL_LOCK.lock();
 
     PROFILER_ENABLED.store(false, Ordering::Release);
@@ -414,14 +414,14 @@ pub fn stop_profiler() -> Result<(), TraceError> {
 ///
 /// Returns [`TraceError::AccessDenied`] if the read guard denies access.
 ///
-/// # R91-3 FIX
+/// # FIX
 ///
 /// The control lock prevents a concurrent `stop_profiler` from being
 /// clobbered by the restore-if-was-enabled logic.
 pub fn snapshot_profiler() -> Result<ProfilerSnapshot, TraceError> {
     ensure_metrics_read_allowed()?;
 
-    // R91-3 FIX: Serialize control-plane operations.
+    // Serialize control-plane operations.
     // Lock held for the entire swap-drain-restore sequence to prevent
     // concurrent start/stop from interfering.
     let _guard = PROFILER_CONTROL_LOCK.lock();

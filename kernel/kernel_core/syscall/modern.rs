@@ -1,4 +1,4 @@
-//! Syscall family module: `modern` (`membarrier(2)` and `rseq(2)`, N4.4).
+//! Syscall family module: `modern` (`membarrier(2)` and `rseq(2)`).
 //!
 //! Implements Linux x86-64 modern concurrency primitives:
 //! - `membarrier(324)`: per-MM expedited/sync-core registration and cross-CPU
@@ -93,7 +93,7 @@ fn validate_and_apply_membarrier(
     }
 }
 
-/// N4.4: `membarrier(2)` (Linux x86-64 syscall 324) — issue cross-thread /
+/// `membarrier(2)` (Linux x86-64 syscall 324) — issue cross-thread /
 /// cross-CPU memory and core-serializing barriers.
 pub(super) fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> SyscallResult {
     // Fast path for QUERY without locking PCB/MM.
@@ -248,7 +248,7 @@ fn write_rseq_cpu_fields(rseq_addr: u64, cur_cpu: u32) -> Result<(), SyscallErro
     Ok(())
 }
 
-/// N4.4: `rseq(2)` (Linux x86-64 syscall 334) — register or unregister the
+/// `rseq(2)` (Linux x86-64 syscall 334) — register or unregister the
 /// calling thread's restartable sequence structure.
 pub(super) fn sys_rseq(rseq_ptr: u64, rseq_len: u32, flags: i32, sig: u32) -> SyscallResult {
     if (flags & !RSEQ_FLAG_UNREGISTER) != 0 {
@@ -439,7 +439,7 @@ pub(super) fn rseq_on_syscall_return(pid: ProcessId) {
     }
 }
 
-/// N4.4: Non-blocking IRQ-return `rseq(2)` hook for pure Ring-3 threads that
+/// Non-blocking IRQ-return `rseq(2)` hook for pure Ring-3 threads that
 /// migrated CPUs on timer preemption without issuing a syscall or receiving a
 /// signal.
 ///

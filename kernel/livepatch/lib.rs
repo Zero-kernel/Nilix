@@ -38,8 +38,8 @@ extern crate alloc;
 #[macro_use]
 extern crate klog;
 
-// R93-2 FIX: Never allow the insecure ECDSA stub in production builds.
-// R94-7 FIX: Use `not(debug_assertions)` instead of `feature = "release"`.
+// Never allow the insecure ECDSA stub in production builds.
+// Use `not(debug_assertions)` instead of `feature = "release"`.
 // Cargo's `--release` flag does NOT automatically enable a "release" feature,
 // but it DOES disable debug_assertions. This ensures the guard actually fires
 // in production builds regardless of explicit feature configuration.
@@ -66,9 +66,9 @@ pub const SYS_KPATCH_LOAD: u64 = 509;
 pub const SYS_KPATCH_ENABLE: u64 = 510;
 pub const SYS_KPATCH_DISABLE: u64 = 511;
 pub const SYS_KPATCH_UNLOAD: u64 = 512;
-/// P1-4: Enable all loaded patches in topological dependency order.
+/// Enable all loaded patches in topological dependency order.
 pub const SYS_KPATCH_ENABLE_ALL: u64 = 514;
-/// P1-4: Disable all enabled patches in reverse topological dependency order.
+/// Disable all enabled patches in reverse topological dependency order.
 pub const SYS_KPATCH_DISABLE_ALL: u64 = 515;
 
 // ============================================================================
@@ -109,7 +109,7 @@ pub trait KernelOps: Sync {
     fn is_privileged(&self) -> bool;
 
     // ========================================================================
-    // R102-13 FIX: LSM hook delegates for livepatch operations.
+    // LSM hook delegates for livepatch operations.
     //
     // The livepatch crate does not depend on the `lsm` crate directly.
     // Instead, the KernelOps implementor (in kernel_core or the main kernel)
@@ -124,7 +124,7 @@ pub trait KernelOps: Sync {
     /// Implementors should call `lsm::hook_kpatch_load(task, patch_len)`
     /// and return `Err(Errno::EPERM)` on denial.
     ///
-    /// R103-5 FIX: Default to `Err(EPERM)` (fail-closed).
+    /// Default to `Err(EPERM)` (fail-closed).
     ///
     /// The previous default `Ok(())` silently permitted all livepatch operations
     /// whenever the KernelOps implementor did not override these methods.  Since
@@ -136,21 +136,21 @@ pub trait KernelOps: Sync {
 
     /// LSM check before enabling a livepatch.
     ///
-    /// R103-5 FIX: Fail-closed default.
+    /// Fail-closed default.
     fn check_lsm_kpatch_enable(&self, _patch_id: u64) -> Result<(), Errno> {
         Err(Errno::EPERM)
     }
 
     /// LSM check before disabling a livepatch.
     ///
-    /// R103-5 FIX: Fail-closed default.
+    /// Fail-closed default.
     fn check_lsm_kpatch_disable(&self, _patch_id: u64) -> Result<(), Errno> {
         Err(Errno::EPERM)
     }
 
     /// LSM check before unloading a livepatch.
     ///
-    /// R103-5 FIX: Fail-closed default.
+    /// Fail-closed default.
     fn check_lsm_kpatch_unload(&self, _patch_id: u64) -> Result<(), Errno> {
         Err(Errno::EPERM)
     }
@@ -174,7 +174,7 @@ pub trait KernelOps: Sync {
     ///
     /// # Safety
     ///
-    /// R93-11 FIX: This method is now REQUIRED. A no-op implementation would silently
+    /// This method is now REQUIRED. A no-op implementation would silently
     /// violate W^X, leaving handler memory both writable and executable.
     /// Implementations MUST transition the region from RW to RX.
     unsafe fn seal_exec(&self, addr: usize, len: usize) -> Result<(), Errno>;
@@ -213,7 +213,7 @@ pub trait KernelOps: Sync {
 
 static KERNEL_OPS: Once<&'static dyn KernelOps> = Once::new();
 
-/// KSA-009: live patching is unsupported until kernel hooks, provisioned trust
+/// Live patching is unsupported until kernel hooks, provisioned trust
 /// keys and cross-core patch/rollback validation are supplied together.
 pub const SUPPORTED: bool = false;
 pub const UNSUPPORTED_REASON: &str = "kernel hooks and production trust keys are not provisioned";
@@ -229,7 +229,7 @@ pub fn init(ops: &'static dyn KernelOps) -> Result<(), Errno> {
 }
 
 // ============================================================================
-// P1-4: Tamper-evident audit integration
+// Tamper-evident audit integration
 //
 // Livepatch must not depend on the `audit` crate directly to avoid circular
 // dependencies. Instead, the kernel wires in a callback after audit::init()
@@ -270,7 +270,7 @@ fn emit_livepatch_audit(action: u64, patch_id: u64, target_addr: u64, extra: [u6
     }
 }
 
-/// R101-4 FIX: Check whether all ECDSA key slots are empty placeholders.
+/// Check whether all ECDSA key slots are empty placeholders.
 ///
 /// Returns `true` if all key slots contain all-zero bytes, meaning livepatch
 /// signature verification is non-functional. The kernel entry point should call
@@ -550,7 +550,7 @@ struct PatchSlot {
     // Used for panic-time rollback of recently-enabled patches.
     enabled_tsc: AtomicU64,
 
-    // R103-2 FIX: In-flight dispatch counter.
+    // In-flight dispatch counter.
     //
     // Incremented by `breakpoint_dispatch` before redirecting RIP into the handler
     // and optionally decremented by a cooperative return hook.  Unload safety does
@@ -571,7 +571,7 @@ impl PatchSlot {
             exec_addr: AtomicUsize::new(0),
             exec_len: AtomicUsize::new(0),
             enabled_tsc: AtomicU64::new(0),
-            in_flight: AtomicU32::new(0), // R103-2 FIX
+            in_flight: AtomicU32::new(0),
         }
     }
 }
@@ -579,14 +579,14 @@ impl PatchSlot {
 static PATCH_TABLE: Once<&'static [PatchSlot]> = Once::new();
 static NEXT_PATCH_ID: AtomicU64 = AtomicU64::new(1);
 
-/// R94-3 FIX: Serialize patch registration to prevent duplicate-target races.
+/// Serialize patch registration to prevent duplicate-target races.
 static PATCH_REG_LOCK: Mutex<()> = Mutex::new(());
-/// R94-5 FIX: Serialize text patching to prevent concurrent page-permission conflicts.
+/// Serialize text patching to prevent concurrent page-permission conflicts.
 static TEXT_PATCH_LOCK: Mutex<()> = Mutex::new(());
 
 /// Per-slot dependency metadata, parallel to PATCH_TABLE.
 ///
-/// P2-3 FIX: Replaced `static mut` with `Mutex` to eliminate undefined behavior
+/// Replaced `static mut` with `Mutex` to eliminate undefined behavior
 /// from unsynchronized mutable access.  All reads and writes are serialized by
 /// both `PATCH_REG_LOCK` (for the patch lifecycle) and this inner `Mutex` (for
 /// memory safety).  The double-lock is acceptable because `PATCH_META_TABLE` is
@@ -766,7 +766,7 @@ fn check_no_dependents(slot_index: usize) -> Result<(), Errno> {
 }
 
 // ============================================================================
-// P1-4: Topological ordering for batch enable/disable
+// Topological ordering for batch enable/disable
 // ============================================================================
 
 /// Collect all non-empty patch slots into a (slot_index, id, meta) list.
@@ -790,7 +790,7 @@ fn collect_patch_nodes(table: &'static [PatchSlot]) -> Result<Vec<(usize, u64, P
         if matches!(st, PatchState::Failed | PatchState::Retired) {
             continue; // Skip failed patches — they cannot participate in batch ops.
         }
-        // R110-1 FIX: Treat missing metadata on a non-empty, non-failed slot as an
+        // Treat missing metadata on a non-empty, non-failed slot as an
         // internal consistency error rather than silently skipping it.  A slot that
         // is Registered/Enabled/Disabled MUST have associated PatchMeta.
         let meta = match meta_table.get(slot_index).copied().flatten() {
@@ -855,7 +855,7 @@ fn topo_sort_patch_ids() -> Result<Vec<u64>, Errno> {
     Ok(ids)
 }
 
-/// P1-4: Enable all loaded patches in topological dependency order.
+/// Enable all loaded patches in topological dependency order.
 ///
 /// Patches that are already `Enabled` are skipped.  On failure, all patches
 /// enabled by this batch are rolled back (disabled) in reverse order.
@@ -910,7 +910,7 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
     Ok(())
 }
 
-/// P1-4: Disable all enabled patches in reverse topological dependency order.
+/// Disable all enabled patches in reverse topological dependency order.
 ///
 /// Patches that are not `Enabled` are skipped.  On failure, all patches
 /// disabled by this batch are re-enabled in reverse order.
@@ -1123,7 +1123,7 @@ pub fn rollback_recent_patches(max_age_ticks: u64) -> usize {
 // All-zero placeholders are rejected at runtime (fail-closed).
 // Multiple keys supported for key rotation scenarios.
 //
-// R101-4 FIX: Build-time assertion ensures insecure-ecdsa-stub is only used in tests.
+// Build-time assertion ensures insecure-ecdsa-stub is only used in tests.
 #[cfg(all(feature = "insecure-ecdsa-stub", not(test)))]
 compile_error!(
     "SECURITY: `insecure-ecdsa-stub` feature must only be enabled in test builds. \
@@ -1189,7 +1189,7 @@ fn verify_patch_authenticity(img: &PatchImage<'_>) -> Result<(), Errno> {
 /// Insecure development-only verifier. Never enable in production.
 #[cfg(feature = "insecure-ecdsa-stub")]
 fn verify_patch_authenticity(img: &PatchImage<'_>) -> Result<(), Errno> {
-    // R94-2 FIX: Refuse to run with an unconfigured (all-zero) public key.
+    // Refuse to run with an unconfigured (all-zero) public key.
     if TRUSTED_P256_PUBKEYS_UNCOMPRESSED
         .iter()
         .all(|k| k.iter().all(|&b| b == 0))
@@ -1251,7 +1251,7 @@ struct LoadedPatch {
 }
 
 fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
-    // R94-8 FIX: Enforce MAX_PATCH_BYTES for all callers (not just syscall path).
+    // Enforce MAX_PATCH_BYTES for all callers (not just syscall path).
     if patch_bytes.len() > MAX_PATCH_BYTES {
         return Err(Errno::E2BIG);
     }
@@ -1259,14 +1259,14 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
     let img = PatchImage::parse(patch_bytes)?;
     verify_patch_authenticity(&img)?;
 
-    // R93-10 FIX: Target must be within the kernel .text section.
+    // Target must be within the kernel .text section.
     if img.header.target_addr == 0 || !is_kernel_canonical_u64(img.header.target_addr) {
         return Err(Errno::EINVAL);
     }
     let target = img.header.target_addr as usize;
     validate_patch_target(target)?;
 
-    // P1-4 FIX: Extract dependency metadata from the ZLPM image.
+    // Extract dependency metadata from the ZLPM image.
     // handler_offset is the byte offset past the dep table within patch_data.
     let (meta, handler_offset) = extract_patch_meta(&img)?;
 
@@ -1274,7 +1274,7 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
     let mut exec_len = 0usize;
 
     let handler = if img.header.handler_addr != 0 {
-        // R93-10 FIX: Explicit handler must be within the kernel .text section.
+        // Explicit handler must be within the kernel .text section.
         if !is_kernel_canonical_u64(img.header.handler_addr) {
             return Err(Errno::EINVAL);
         }
@@ -1292,7 +1292,7 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
         let ops = ops()?;
         let len = handler_blob.len();
         let addr = unsafe { ops.alloc_exec(len)? };
-        // R94-4 FIX: Validate allocated address is in kernel space.
+        // Validate allocated address is in kernel space.
         if addr == 0 || !is_kernel_canonical_u64(addr as u64) {
             if addr != 0 {
                 unsafe { ops.free_exec(addr, len) };
@@ -1301,7 +1301,7 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
         }
         unsafe {
             core::ptr::copy_nonoverlapping(handler_blob.as_ptr(), addr as *mut u8, len);
-            // R94-4: Seal executable region (W^X transition).
+            // Seal executable region (W^X transition).
             if let Err(e) = ops.seal_exec(addr, len) {
                 ops.free_exec(addr, len);
                 return Err(e);
@@ -1313,7 +1313,7 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
         addr
     };
 
-    // R93-10 FIX: Handler must be in kernel .text or within this patch's exec allocation.
+    // Handler must be in kernel .text or within this patch's exec allocation.
     if let Err(e) = validate_patch_handler(handler, exec_addr, exec_len) {
         if exec_len != 0 {
             let ops = ops()?;
@@ -1433,7 +1433,7 @@ pub fn kpatch_register(patch_bytes: &[u8]) -> Result<u64, Errno> {
 
 /// Enable a previously loaded patch by id (installs INT3 at target entry).
 ///
-/// P1-4: Before enabling, verifies all declared dependencies are in `Enabled` state.
+/// Before enabling, verifies all declared dependencies are in `Enabled` state.
 /// Returns `ENOENT` if a dependency UID is not loaded, `EBUSY` if not yet enabled.
 pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
     let _ = ops()?;
@@ -1466,7 +1466,7 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
         }
     };
 
-    // P1-4: Dependency gate — all declared deps must be Enabled.
+    // Dependency gate — all declared deps must be Enabled.
     if let Err(e) = check_dependencies(slot_index) {
         slot.state.store(prev as u8, Ordering::Release);
         return Err(e);
@@ -1479,13 +1479,13 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
             slot.enabled_tsc.store(read_tsc(), Ordering::Release);
             slot.state
                 .store(PatchState::Enabled as u8, Ordering::Release);
-            // R110-3 FIX: Avoid raw address in profile-visible output.
-            // R120-2 FIX: Gate address detail behind #[cfg(debug_assertions)].
+            // Avoid raw address in profile-visible output.
+            // Gate address detail behind #[cfg(debug_assertions)].
             let target = slot.target.load(Ordering::Acquire);
             klog!(Info, "livepatch: enabled id={}", id);
             #[cfg(debug_assertions)]
             klog!(Info, "livepatch: enabled id={} target={:#x}", id, target);
-            // R121-5 FIX: Redact kernel addresses in release builds.
+            // Redact kernel addresses in release builds.
             #[cfg(debug_assertions)]
             emit_livepatch_audit(1, id, target as u64, [0, 0, 0]);
             #[cfg(not(debug_assertions))]
@@ -1502,7 +1502,7 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
 
 /// Disable a previously enabled patch by id (restores original first byte).
 ///
-/// P1-4: Before disabling, verifies no `Enabled`/`Enabling` patch depends on this one.
+/// Before disabling, verifies no `Enabled`/`Enabling` patch depends on this one.
 /// Returns `EBUSY` if active dependents exist.
 pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
     let _ = ops()?;
@@ -1535,7 +1535,7 @@ pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
         }
     };
 
-    // P1-4: Dependent gate — refuse disable while active patches depend on us.
+    // Dependent gate — refuse disable while active patches depend on us.
     if let Err(e) = check_no_dependents(slot_index) {
         slot.state.store(prev as u8, Ordering::Release);
         return Err(e);
@@ -1548,13 +1548,13 @@ pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
             slot.enabled_tsc.store(0, Ordering::Release);
             slot.state
                 .store(PatchState::Disabled as u8, Ordering::Release);
-            // R110-3 FIX: Avoid raw address in profile-visible output.
-            // R120-2 FIX: Gate address detail behind #[cfg(debug_assertions)].
+            // Avoid raw address in profile-visible output.
+            // Gate address detail behind #[cfg(debug_assertions)].
             let target = slot.target.load(Ordering::Acquire);
             klog!(Info, "livepatch: disabled id={}", id);
             #[cfg(debug_assertions)]
             klog!(Info, "livepatch: disabled id={} target={:#x}", id, target);
-            // R121-5 FIX: Redact kernel addresses in release builds.
+            // Redact kernel addresses in release builds.
             #[cfg(debug_assertions)]
             emit_livepatch_audit(2, id, target as u64, [0, 0, 0]);
             #[cfg(not(debug_assertions))]
@@ -1568,19 +1568,19 @@ pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
     }
 }
 
-/// R93-13 FIX: Unload a previously disabled patch by id. Executable memory and
+/// Unload a previously disabled patch by id. Executable memory and
 /// the historical slot index are quarantined rather than reused.
 ///
-/// P1-4: Before unloading, verifies no `Enabled`/`Enabling` patch depends on this one.
+/// Before unloading, verifies no `Enabled`/`Enabling` patch depends on this one.
 pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     let ops = ops()?;
     let (slot_index, slot) = find_slot_index_by_id(id).ok_or(Errno::ENOENT)?;
     let target_addr = slot.target.load(Ordering::Acquire);
 
-    // P1-4: Dependent gate — refuse unload while active patches depend on us.
+    // Dependent gate — refuse unload while active patches depend on us.
     check_no_dependents(slot_index)?;
 
-    // R93-13 FIX: Require patch be fully disabled before freeing exec memory / clearing state.
+    // Require patch be fully disabled before freeing exec memory / clearing state.
     let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
     match st {
         PatchState::Disabled => {}
@@ -1619,7 +1619,7 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     let exec_addr = slot.exec_addr.swap(0, Ordering::AcqRel);
     let exec_len = slot.exec_len.swap(0, Ordering::AcqRel);
 
-    // R103-2 FIX: Quiescence barrier before retiring handler memory.
+    // Quiescence barrier before retiring handler memory.
     //
     // After kpatch_disable restores the original instruction, no NEW breakpoint
     // dispatches can start for this slot. However, a CPU that was already inside
@@ -1635,7 +1635,7 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     // on handler cooperation.
     ops.sync_cores();
 
-    // R188-U43-3 FIX: never free a blob whose lifetime could still be observed
+    // Never free a blob whose lifetime could still be observed
     // by a redirected interrupt frame.  If the bounded quarantine is full,
     // restore the slot and fail closed; no state or allocation is lost.
     if !quarantine_exec(exec_addr, exec_len) {
@@ -1657,7 +1657,7 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     // retired below, so that hook is ignored instead of decrementing a new
     // generation's counter.
 
-    // P1-4: Clear dependency metadata BEFORE advertising the slot as Empty.
+    // Clear dependency metadata BEFORE advertising the slot as Empty.
     //
     // CRITICAL ORDERING: We must hold PATCH_REG_LOCK across both metadata
     // clear and the Empty transition. Otherwise, a concurrent register_loaded_patch
@@ -1680,8 +1680,8 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     // may only be reclaimed by a stop-the-world teardown that can prove no
     // redirected frame remains; ordinary unload has no such proof.
 
-    // R110-3 FIX: Avoid raw address in profile-visible output.
-    // R120-2 FIX: Gate address detail behind #[cfg(debug_assertions)].
+    // Avoid raw address in profile-visible output.
+    // Gate address detail behind #[cfg(debug_assertions)].
     klog!(Info, "livepatch: unloaded id={}", id);
     #[cfg(debug_assertions)]
     klog!(
@@ -1690,7 +1690,7 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
         id,
         target_addr
     );
-    // R121-5 FIX: Redact kernel addresses in release builds.
+    // Redact kernel addresses in release builds.
     #[cfg(debug_assertions)]
     emit_livepatch_audit(3, id, target_addr as u64, [0, 0, 0]);
     #[cfg(not(debug_assertions))]
@@ -1704,11 +1704,11 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
 
 unsafe fn install_int3_detour(slot: &PatchSlot) -> Result<(), Errno> {
     let ops = ops()?;
-    // R94-5 FIX: Serialize text patching to avoid concurrent page-permission conflicts.
+    // Serialize text patching to avoid concurrent page-permission conflicts.
     let _guard = TEXT_PATCH_LOCK.lock();
     let target = slot.target.load(Ordering::Acquire);
 
-    // R93-12 FIX: Validate target is within mapped kernel .text before dereferencing.
+    // Validate target is within mapped kernel .text before dereferencing.
     validate_patch_target(target)?;
 
     unsafe { ops.make_text_writable(target, 1)? };
@@ -1744,7 +1744,7 @@ unsafe fn install_int3_detour(slot: &PatchSlot) -> Result<(), Errno> {
 
 unsafe fn restore_original_byte(slot: &PatchSlot) -> Result<(), Errno> {
     let ops = ops()?;
-    // R94-5 FIX: Serialize text patching.
+    // Serialize text patching.
     let _guard = TEXT_PATCH_LOCK.lock();
     // Normal path: sync cores after restoration.
     unsafe { restore_original_byte_inner(slot, ops, true) }
@@ -1769,7 +1769,7 @@ unsafe fn restore_original_byte_inner(
 ) -> Result<(), Errno> {
     let target = slot.target.load(Ordering::Acquire);
 
-    // R93-12 FIX: Validate target is within mapped kernel .text before dereferencing.
+    // Validate target is within mapped kernel .text before dereferencing.
     validate_patch_target(target)?;
 
     if slot.orig_valid.load(Ordering::Acquire) == 0 {
@@ -1779,7 +1779,7 @@ unsafe fn restore_original_byte_inner(
 
     unsafe { ops.make_text_writable(target, 1)? };
 
-    // R94-5: Verify current byte is still INT3 before restoring
+    // Verify current byte is still INT3 before restoring
     // (defends against double-disable or external text modification).
     let current = unsafe { core::ptr::read_volatile(target as *const u8) };
     if current != INT3 {
@@ -1862,7 +1862,7 @@ pub fn breakpoint_dispatch(stack_frame: &mut InterruptStackFrame) -> bool {
             return false;
         }
 
-        // R103-2 FIX: Track in-flight dispatches for diagnostics and cooperative
+        // Track in-flight dispatches for diagnostics and cooperative
         // handlers. Reclamation is independently protected by retirement.
         if slot
             .in_flight
@@ -1892,7 +1892,7 @@ pub fn breakpoint_dispatch(stack_frame: &mut InterruptStackFrame) -> bool {
     false
 }
 
-/// R103-2 FIX: Decrement the in-flight dispatch counter for a patch slot.
+/// Decrement the in-flight dispatch counter for a patch slot.
 ///
 /// May be called by cooperative livepatch handler epilogues to signal that the
 /// handler has finished executing. Unload safety does not depend on the hook.
@@ -1944,7 +1944,7 @@ fn do_sys_kpatch_load(user_ptr: usize, len: usize) -> Result<u64, Errno> {
     let ops = ops()?;
     let _ = patch_table();
 
-    // R102-13 FIX: Authorization gate for livepatch operations.
+    // Authorization gate for livepatch operations.
     //
     // SECURITY: `is_privileged()` MUST check euid == 0 AND an equivalent of
     // CAP_SYS_MODULE. Livepatch load redirects arbitrary kernel functions,
@@ -1952,7 +1952,7 @@ fn do_sys_kpatch_load(user_ptr: usize, len: usize) -> Result<u64, Errno> {
     if !ops.is_privileged() {
         return Err(Errno::EPERM);
     }
-    // R102-13 FIX: LSM policy check — the implementor delegates to lsm::hook_kpatch_load().
+    // LSM policy check — the implementor delegates to lsm::hook_kpatch_load.
     ops.check_lsm_kpatch_load(len)?;
 
     if user_ptr == 0 {
@@ -1966,7 +1966,7 @@ fn do_sys_kpatch_load(user_ptr: usize, len: usize) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
 
-    // R94-7 FIX: Defense-in-depth — reject user_ptr+len overflow.
+    // Defense-in-depth — reject user_ptr+len overflow.
     if user_ptr.checked_add(len).is_none() {
         return Err(Errno::EFAULT);
     }
@@ -2008,7 +2008,7 @@ fn do_sys_kpatch_enable(patch_id: u64) -> Result<(), Errno> {
     if !ops.is_privileged() {
         return Err(Errno::EPERM);
     }
-    // R102-13 FIX: LSM policy check.
+    // LSM policy check.
     ops.check_lsm_kpatch_enable(patch_id)?;
     kpatch_enable(patch_id)
 }
@@ -2028,7 +2028,7 @@ fn do_sys_kpatch_disable(patch_id: u64) -> Result<(), Errno> {
     if !ops.is_privileged() {
         return Err(Errno::EPERM);
     }
-    // R102-13 FIX: LSM policy check.
+    // LSM policy check.
     ops.check_lsm_kpatch_disable(patch_id)?;
     kpatch_disable(patch_id)
 }
@@ -2048,7 +2048,7 @@ fn do_sys_kpatch_unload(patch_id: u64) -> Result<(), Errno> {
     if !ops.is_privileged() {
         return Err(Errno::EPERM);
     }
-    // R102-13 FIX: LSM policy check.
+    // LSM policy check.
     ops.check_lsm_kpatch_unload(patch_id)?;
     kpatch_unload(patch_id)
 }
@@ -2108,17 +2108,17 @@ fn is_canonical_u64(addr: u64) -> bool {
     }
 }
 
-/// R94-4 FIX: Require address to be in kernel high-half (bit 63 set + canonical).
+/// Require address to be in kernel high-half (bit 63 set + canonical).
 #[inline]
 fn is_kernel_canonical_u64(addr: u64) -> bool {
     is_canonical_u64(addr) && ((addr >> 63) != 0)
 }
 
 // ============================================================================
-// R93-10/R93-12: Kernel .text bounds validation
+// Kernel .text bounds validation
 // ============================================================================
 
-// R93-10/R93-12: Kernel .text bounds (from linker script) for address validation.
+// Kernel .text bounds (from linker script) for address validation.
 #[cfg(target_os = "none")]
 extern "C" {
     // Defined by kernel/kernel.ld
@@ -2225,14 +2225,14 @@ mod tests {
     }
 }
 
-/// R93-10 FIX: Check if address is within kernel .text section.
+/// Check if address is within kernel .text section.
 #[inline]
 fn is_in_kernel_text(addr: usize) -> bool {
     let (start, end) = kernel_text_bounds();
     start != 0 && start < end && addr >= start && addr < end
 }
 
-/// R93-10 FIX: Check if address is within a patch's exec allocation.
+/// Check if address is within a patch's exec allocation.
 #[inline]
 fn is_in_exec_alloc(addr: usize, exec_addr: usize, exec_len: usize) -> bool {
     if exec_addr == 0 || exec_len == 0 {
@@ -2244,7 +2244,7 @@ fn is_in_exec_alloc(addr: usize, exec_addr: usize, exec_len: usize) -> bool {
     }
 }
 
-/// R93-10/R93-12 FIX: Validate patch target is within mapped kernel .text.
+/// Validate patch target is within mapped kernel .text.
 #[inline]
 fn validate_patch_target(target: usize) -> Result<(), Errno> {
     // Target must always be within mapped kernel .text.
@@ -2254,7 +2254,7 @@ fn validate_patch_target(target: usize) -> Result<(), Errno> {
     Ok(())
 }
 
-/// R93-10 FIX: Validate handler is in kernel .text or within this patch's exec allocation.
+/// Validate handler is in kernel .text or within this patch's exec allocation.
 #[inline]
 fn validate_patch_handler(handler: usize, exec_addr: usize, exec_len: usize) -> Result<(), Errno> {
     // Handler must be in kernel .text or within this patch's approved exec allocation.
@@ -2271,7 +2271,7 @@ fn validate_patch_handler(handler: usize, exec_addr: usize, exec_len: usize) -> 
 // Minimal SHA-256 (no_std)
 // ============================================================================
 
-// R148-I9 FIX: Use shared crypto crate instead of duplicate SHA-256 implementation.
+// Use shared crypto crate instead of duplicate SHA-256 implementation.
 // The previous inline `mod sha256` has been replaced by the canonical implementation
 // in the `crypto` crate, ensuring both livepatch and audit use the same KAT-validated
 // code path.

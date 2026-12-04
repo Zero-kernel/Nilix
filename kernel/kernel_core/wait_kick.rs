@@ -1193,7 +1193,7 @@ fn set_need_resched(cpu: usize) {
 }
 
 /// Send the kicks this CPU recorded to the CPUs that are still halted. Call
-/// only where no lock is held and not from an interrupt (RF178-35).
+/// only where no lock is held and not from an interrupt.
 pub fn flush_wake_kicks() {
     let Some(kick) = KICK_CPU.get() else {
         return;
@@ -1221,7 +1221,7 @@ pub fn has_pending_wake_kicks(cpu: usize) -> bool {
 
 /// After a wake that notifies (a signal with a handler, SIGCONT, a kill or
 /// exit request, a child's exit, the reaper wake), with every lock released:
-/// set `need_resched` on this CPU (R172-27) and on every CPU whose queue the
+/// set `need_resched` on this CPU and on every CPU whose queue the
 /// wake published for, and send each remote CPU one IPI unless Dekker proves
 /// it is actively polling in `poll_before_halt` (`!is_halted && is_polling`),
 /// in which case it observes `need_resched=true` directly without an IPI.

@@ -13,7 +13,7 @@ use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ============================================================================
-// 1. Bounded Heavy TLB Shootdown Contention (R175 D0-CROSS-2)
+// 1. Bounded Heavy TLB Shootdown Contention
 // ============================================================================
 
 mod heavy_tlb_state {
@@ -28,12 +28,12 @@ mod heavy_tlb_state {
     pub static PT_FRAME_PHYS: AtomicU64 = AtomicU64::new(0);
     pub static AP_FRAME_0_PHYS: AtomicU64 = AtomicU64::new(0);
     pub static AP_FRAME_1_PHYS: AtomicU64 = AtomicU64::new(0);
-    // Phase 1: 0 = idle, 1..=ROUNDS = sequential BSP->AP round, u64::MAX = enter Phase 2
+    // 0 = idle, 1..=ROUNDS = sequential BSP->AP round, u64::MAX = enter Phase 2
     pub static ROUND: AtomicU64 = AtomicU64::new(0);
     pub static AP_READY: AtomicU64 = AtomicU64::new(0);
     pub static AP_ACK_ROUND: AtomicU64 = AtomicU64::new(0);
     pub static AP_OBSERVED: AtomicU64 = AtomicU64::new(0);
-    // Phase 2: overlapping concurrent BSP + AP shootdowns on VA_STRESS & VA_STRESS_AP.
+    // Overlapping concurrent BSP + AP shootdowns on VA_STRESS & VA_STRESS_AP.
     // 0 = idle, 1..=CONC_ROUNDS = active concurrent round, u64::MAX = exit
     pub static CONC_ROUND: AtomicU64 = AtomicU64::new(0);
     pub static CONC_BSP_FLUSHED: AtomicU64 = AtomicU64::new(0);
@@ -85,7 +85,7 @@ fn heavy_tlb_ap_worker() {
     let _ = unsafe { core::ptr::read_volatile(VA_STRESS_AP as *const u64) };
     AP_READY.store(1, Ordering::Release);
 
-    // Phase 1: BSP-initiated shootdowns (128 rounds).
+    // BSP-initiated shootdowns (128 rounds).
     let mut last_round = 0u64;
     loop {
         let round = ROUND.load(Ordering::Acquire);
@@ -102,7 +102,7 @@ fn heavy_tlb_ap_worker() {
         AP_ACK_ROUND.store(round, Ordering::Release);
     }
 
-    // Phase 2: overlapping concurrent BSP + AP shootdowns (64 rounds).
+    // Overlapping concurrent BSP + AP shootdowns (64 rounds).
     // BSP remaps/flushes PT[0] (VA_STRESS) while AP simultaneously remaps/flushes
     // PT[1] (VA_STRESS_AP), then both CPUs verify both pages after both flushes.
     let leaf_flags =
@@ -163,7 +163,7 @@ fn heavy_tlb_ap_worker() {
     EXITED_RUN_ID.store(my_run_id, Ordering::Release);
 }
 
-/// Heavy TLB Shootdown Contention Test (R175 D0-CROSS-2, bounded SMP probe).
+/// Heavy TLB Shootdown Contention Test (D0-CROSS-2, bounded SMP probe).
 ///
 /// Shares a scratch user-half page table between BSP and an online AP, then
 /// runs 128 alternating frame remaps + targeted `flush_current_as_page`
@@ -418,7 +418,7 @@ impl RuntimeTest for HeavyTlbShootdownContentionTest {
                 }
             }
 
-            // Phase 2: overlapping concurrent shootdown requests from BOTH BSP
+            // Overlapping concurrent shootdown requests from BOTH BSP
             // (VA_STRESS / PT[0]) and AP (VA_STRESS_AP / PT[1]) to catch lost
             // acknowledgements between concurrent senders.
             ROUND.store(u64::MAX, Ordering::Release);
@@ -587,10 +587,10 @@ impl RuntimeTest for HeavyTlbShootdownContentionTest {
 }
 
 // ============================================================================
-// 2. Rapid Signal Delivery During Task Migration (R175 D0-CROSS-1, Ring-3)
+// 2. Rapid Signal Delivery During Task Migration (D0-CROSS-1, Ring-3)
 // ============================================================================
 
-/// Rapid Signal Delivery During Task Migration Test (R175 D0-CROSS-1).
+/// Rapid Signal Delivery During Task Migration Test.
 ///
 /// Covered by the Ring-3 `test_rapid_signal_migration` leg in `ring3-mm`, which
 /// delivers real `SIGUSR1` handlers on an mmap'd stack while migrating the
@@ -623,10 +623,10 @@ impl RuntimeTest for RapidSignalMigrationContentionTest {
 }
 
 // ============================================================================
-// 3. Namespace Teardown Storm (R175 D0-CROSS-3, Ring-3)
+// 3. Namespace Teardown Storm (D0-CROSS-3, Ring-3)
 // ============================================================================
 
-/// Namespace Teardown Storm Test (R175 D0-CROSS-3).
+/// Namespace Teardown Storm Test.
 ///
 /// Covered by the Ring-3 `test_namespace_teardown_storm` leg in `ring3-mm`,
 /// which repeatedly runs `unshare(CLONE_NEWPID)`, forks a namespace-init with

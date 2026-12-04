@@ -1,4 +1,4 @@
-//! Syscall family module: `proc` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `proc` (split from monolithic `syscall.rs`).
 
 use super::*;
 
@@ -14,10 +14,10 @@ pub(super) fn sys_exit(exit_code: i32) -> SyscallResult {
     }
 
     if let Some(pid) = current_pid() {
-        // R115-1 FIX: Removed duplicate hook_task_exit() call.
+        // Removed duplicate hook_task_exit call.
         // terminate_process() is the sole call site for the LSM exit hook,
         // preventing double-fire in audit logs.
-        // R104-2 FIX: Keep PID 1 completion oracles and abnormal exits always
+        // Keep PID 1 completion oracles and abnormal exits always
         // logged; downgrade routine non-init clean exits to Debug to eliminate
         // IRQ-masked global serial spinlock contention on thread-churn bursts.
         if crate::process::should_klog_process_exit_always(pid, exit_code) {
@@ -26,7 +26,7 @@ pub(super) fn sys_exit(exit_code: i32) -> SyscallResult {
             klog!(Debug, "Process {} exited with code {}", pid, exit_code);
         }
 
-        // R117-1 FIX: Use centralized terminate_self_and_halt() which disables
+        // Use centralized terminate_self_and_halt which disables
         // interrupts and switches to boot CR3 before halting.
         terminate_self_and_halt(pid, exit_code);
     } else {
@@ -36,9 +36,9 @@ pub(super) fn sys_exit(exit_code: i32) -> SyscallResult {
 
 /// sys_exit_group - 终止进程组
 ///
-/// R101-9 FIX: Properly terminates all threads sharing the same tgid.
+/// Properly terminates all threads sharing the same tgid.
 ///
-/// R115-1 FIX: Cross-CPU safe termination. Sibling threads that may be running
+/// Cross-CPU safe termination. Sibling threads that may be running
 /// on other CPUs are NOT terminated directly (which would cause UAF on their
 /// kernel stack, FPU state, and cgroup accounting). Instead, a pending-kill
 /// flag is set and the sibling self-terminates at the next syscall return.
@@ -49,7 +49,7 @@ pub(super) fn sys_exit_group(exit_code: i32) -> SyscallResult {
         let (tgid, group_exit_token) = {
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
             let proc = proc_arc.lock();
-            // R153-3 FIX: Publish thread-group "exiting" flag before marking
+            // Publish thread-group "exiting" flag before marking
             // siblings. This prevents concurrent sys_clone(CLONE_THREAD) from
             // slipping in between this point and the atomic marking scan below.
             proc.thread_group
@@ -58,14 +58,14 @@ pub(super) fn sys_exit_group(exit_code: i32) -> SyscallResult {
             (proc.tgid, Arc::clone(&proc.thread_group))
         };
 
-        // R152-10 FIX: Atomically mark all siblings under PROCESS_TABLE lock.
+        // Atomically mark all siblings under PROCESS_TABLE lock.
         // This prevents a concurrent sys_clone(CLONE_THREAD) from creating a
         // new thread that escapes the exit_group scan. The old snapshot-then-mark
         // pattern had a TOCTOU window where new threads could be created between
         // the snapshot and the marking loop.
         let marked = crate::process::request_exit_group_atomic(pid, &group_exit_token, exit_code);
 
-        // R115-1 FIX: Removed duplicate hook_task_exit() call.
+        // Removed duplicate hook_task_exit call.
         // terminate_process() is the sole call site for the LSM exit hook.
         // Now terminate ourselves directly (same CPU, always safe).
         kprintln!(
@@ -79,7 +79,7 @@ pub(super) fn sys_exit_group(exit_code: i32) -> SyscallResult {
         // The no-return tail does not run stack-local destructors.
         drop(group_exit_token);
 
-        // R117-1 FIX: Use centralized terminate_self_and_halt().
+        // Use centralized terminate_self_and_halt.
         terminate_self_and_halt(pid, exit_code);
     } else {
         Err(SyscallError::ESRCH)
@@ -88,7 +88,7 @@ pub(super) fn sys_exit_group(exit_code: i32) -> SyscallResult {
 
 /// sys_fork - 创建子进程
 ///
-/// R101-10 FIX: Warns (debug) when fork is called from a multi-threaded process.
+/// Warns (debug) when fork is called from a multi-threaded process.
 /// POSIX specifies that fork() in a multi-threaded process only duplicates the
 /// calling thread, but shared resources (mutexes, file locks) may be in
 /// inconsistent states in the child.
@@ -98,7 +98,7 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
         coverage::trace_pc(1070); // sys_fork entry
     }
 
-    // R101-10 FIX: Warn (debug builds only) when fork is called from a
+    // Warn (debug builds only) when fork is called from a
     // multi-threaded process. Uses the O(1) thread_group member count instead
     // of snapshotting PROCESS_TABLE and locking every foreign PCB.
     #[cfg(debug_assertions)]
@@ -129,7 +129,7 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
         }
     }
 
-    // P2-2 FIX: Linux sched_fork rejects fork() by a SCHED_DEADLINE task without
+    // Linux sched_fork rejects fork by a SCHED_DEADLINE task without
     // SCHED_RESET_ON_FORK with EAGAIN.
     {
         let parent_arc = match entry_proc {
@@ -151,7 +151,7 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
     };
     match fork_res {
         Ok((_child_pid, parent_view_pid)) => {
-            // R180-19: LSM authorization and namespace-local PID translation
+            // LSM authorization and namespace-local PID translation
             // were completed during fork PREPARE, before parent PTE commit.  The
             // low-level transaction has already published the runnable child;
             // this syscall tail has no lookup or failure branch.
@@ -221,7 +221,7 @@ pub(super) const CLONE_NEWNET: u64 = crate::CLONE_NEWNET;
 /// This is intentional to enable unprivileged container creation.
 pub(super) const CLONE_NEWUSER: u64 = crate::CLONE_NEWUSER;
 
-// R186-2 FIX: Bitmask of flags incompatible with non-CLONE_VM fork path.
+// Bitmask of flags incompatible with non-CLONE_VM fork path.
 // Fork creates an independent child with COW address space, inherited namespaces,
 // and independent fd_table/TLS/TID state. It CANNOT honor isolation flags
 // (CLONE_NEW*), sharing flags (CLONE_FS/FILES/SIGHAND), or pointer-setup flags
@@ -423,7 +423,7 @@ mod clone_contract_tests {
     }
 }
 
-/// N4.4: Validate Linux `clone3(2)` `CloneArgs` and lower into `(legacy_flags, stack_top)`.
+/// Validate Linux `clone3(2)` `CloneArgs` and lower into `(legacy_flags, stack_top)`.
 pub(super) fn validate_clone3_args(args: &CloneArgs) -> Result<(u64, u64), SyscallError> {
     const CLONE_PIDFD: u64 = 0x0000_1000;
     const CLONE_PARENT: u64 = 0x0000_8000;
@@ -478,7 +478,7 @@ pub(super) fn validate_clone3_args(args: &CloneArgs) -> Result<(u64, u64), Sysca
     Ok((combined_flags, stack_top))
 }
 
-/// N4.4: `clone3(2)` (Linux x86-64 syscall 435) — extensible process/thread creation.
+/// `clone3(2)` (Linux x86-64 syscall 435) — extensible process/thread creation.
 ///
 /// Follows Linux `copy_clone_args_from_user`: requires `size >= CLONE_ARGS_SIZE_VER0 (64)`
 /// and `size <= PAGE_SIZE (4096)`, zero-extends shorter structs, rejects non-zero
@@ -575,7 +575,7 @@ pub(super) fn sys_clone3(uargs: *const u8, size: usize) -> SyscallResult {
 /// * 父进程：返回子进程/线程的 TID
 /// * 子进程/线程：返回 0（通过设置 context.rax = 0）
 pub(super) fn sys_vfork() -> SyscallResult {
-    // M2-1 invariant (b): route through `sys_clone(CLONE_VFORK | CLONE_VM | SIGCHLD)`
+    // Route through `sys_clone(CLONE_VFORK | CLONE_VM | SIGCHLD)`
     // so the child borrows the parent's `MmState` without double-charging cgroup memory
     // and suspends the parent until `execve` or `_exit`.
     sys_clone(
@@ -594,7 +594,7 @@ pub(super) fn sys_clone(
     child_tid: *mut i32,
     tls: u64,
 ) -> SyscallResult {
-    // R101-2 FIX: Gate clone debug prints behind debug_assertions to prevent
+    // Gate clone debug prints behind debug_assertions to prevent
     // leaking user stack/instruction pointers and TLS base addresses.
     kprintln!(
         "[sys_clone] entry: flags=0x{:x}, stack=0x{:x}, tls=0x{:x}",
@@ -610,7 +610,7 @@ pub(super) fn sys_clone(
     let parent_arc = get_process(parent_pid).ok_or(SyscallError::ESRCH)?;
 
     // 支持的 flags
-    // RF186 review-fix: CLONE_FS/FILES/SIGHAND are not accepted until their
+    // CLONE_FS/FILES/SIGHAND are not accepted until their
     // state is carried by true shared ownership objects. The former VM path
     // deep-copied descriptor and signal tables and copied umask while returning
     // success, silently violating the caller's isolation contract. CLONE_THREAD
@@ -623,7 +623,7 @@ pub(super) fn sys_clone(
     // 检查不支持的 flags
     // 返回 EINVAL 而不是 ENOSYS，因为这是参数验证失败而非功能未实现
     if !clone_flags_supported(flags) {
-        // R104-2 FIX: Gate diagnostic println behind debug_assertions.
+        // Gate diagnostic println behind debug_assertions.
         kprintln!(
             "sys_clone: unsupported flags 0x{:x}",
             flags & !supported_flags
@@ -648,7 +648,7 @@ pub(super) fn sys_clone(
         if flags & CLONE_VM == 0 || flags & CLONE_SIGHAND == 0 {
             return Err(SyscallError::EINVAL);
         }
-        // R37-7 FIX: CLONE_THREAD requires a separate stack for the new thread.
+        // CLONE_THREAD requires a separate stack for the new thread.
         // Sharing the parent's stack leads to data races and corruption.
         if stack.is_null() {
             kprintln!(
@@ -665,13 +665,13 @@ pub(super) fn sys_clone(
         return Err(SyscallError::EINVAL);
     }
 
-    // R161-16 FIX: When CLONE_NEWUSER is present alongside other namespace flags,
+    // When CLONE_NEWUSER is present alongside other namespace flags,
     // skip privilege checks for those flags. Linux processes CLONE_NEWUSER first,
     // granting capabilities within the new user namespace. We match this behavior
     // by deferring the check — the new user namespace grants CAP_SYS_ADMIN within it.
     let creating_user_ns = flags & CLONE_NEWUSER != 0;
 
-    // R156-2 FIX: CLONE_NEWPID requires CAP_SYS_ADMIN or root, matching
+    // CLONE_NEWPID requires CAP_SYS_ADMIN or root, matching
     // the gates on CLONE_NEWNS/NEWIPC/NEWNET. Previously ungated, allowing
     // unprivileged PID namespace creation and quota exhaustion.
     if flags & CLONE_NEWPID != 0 && !creating_user_ns {
@@ -693,8 +693,8 @@ pub(super) fn sys_clone(
     // F.1 Security: CLONE_NEWNS requires CAP_SYS_ADMIN (CapRights::ADMIN) or root
     if flags & CLONE_NEWNS != 0 && !creating_user_ns {
         let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-        // R93-3 FIX: Fail-closed - missing credentials denies access (was unwrap_or(true))
-        // R143-2 FIX: Use current_is_host_root() instead of namespace-local euid==0
+        // Fail-closed - missing credentials denies access (was unwrap_or(true))
+        // Use current_is_host_root instead of namespace-local euid==0
         // for consistency with sys_setns and cgroup governance gates.
         let is_root = crate::current_is_host_root();
         if !is_root && !has_cap_admin {
@@ -713,8 +713,8 @@ pub(super) fn sys_clone(
     // F.1 Security: CLONE_NEWIPC requires CAP_SYS_ADMIN or root
     if flags & CLONE_NEWIPC != 0 && !creating_user_ns {
         let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-        // R93-3 FIX: Fail-closed - missing credentials denies access (was unwrap_or(true))
-        // R143-2 FIX: Use current_is_host_root() for consistency with sys_setns.
+        // Fail-closed - missing credentials denies access (was unwrap_or(true))
+        // Use current_is_host_root for consistency with sys_setns.
         let is_root = crate::current_is_host_root();
         if !is_root && !has_cap_admin {
             kprintln!("[sys_clone] CLONE_NEWIPC denied: requires CAP_SYS_ADMIN or root");
@@ -732,8 +732,8 @@ pub(super) fn sys_clone(
     // F.1 Security: CLONE_NEWNET requires CAP_NET_ADMIN (CapRights::ADMIN) or root
     if flags & CLONE_NEWNET != 0 && !creating_user_ns {
         let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-        // R93-3 FIX: Fail-closed - missing credentials denies access (was unwrap_or(true))
-        // R143-2 FIX: Use current_is_host_root() for consistency with sys_setns.
+        // Fail-closed - missing credentials denies access (was unwrap_or(true))
+        // Use current_is_host_root for consistency with sys_setns.
         let is_root = crate::current_is_host_root();
         if !is_root && !has_cap_admin {
             kprintln!("[sys_clone] CLONE_NEWNET denied: requires CAP_NET_ADMIN or root");
@@ -794,19 +794,19 @@ pub(super) fn sys_clone(
         parent_mm_snapshot, // Pre-shared mm for CLONE_THREAD (revalidated under parent lock below)
         parent_tgid,
         parent_thread_group, // R153-3 FIX / GAP-5 G1: shared thread-group state
-        parent_exec_in_progress, // P1-D: mid-exec gate for CLONE_VM (authoritative recheck below)
+        parent_exec_in_progress, // Mid-exec gate for CLONE_VM (authoritative recheck below)
         parent_name,
         parent_priority,
-        parent_cgroup_id, // R123-2 FIX: for cgroup attachment after create_process
-        parent_cpuset_id, // R123-2 FIX: for cpuset inheritance
-        parent_allowed_cpus, // R123-2 FIX: for cpuset CPU mask inheritance
+        parent_cgroup_id,    // For cgroup attachment after create_process
+        parent_cpuset_id,    // For cpuset inheritance
+        parent_allowed_cpus, // For cpuset CPU mask inheritance
         parent_user_stack,
         parent_fs_base,
         parent_gs_base,
-        parent_credentials_arc, // R39-3 FIX: 共享凭证 Arc
+        parent_credentials_arc, // 共享凭证 Arc
         parent_fs,              // GAP-5 slice 2: root/cwd/umask handle (shared or copied below)
-        parent_rlimits,         // M0-6: inherit rlimits on the CLONE_VM/THREAD manual path
-        parent_sigactions,      // GAP-5: parent's disposition handle (shared or copied below)
+        parent_rlimits,         // Inherit rlimits on the CLONE_VM/THREAD manual path
+        parent_sigactions,      // Parent's disposition handle (shared or copied below)
         parent_blocked,         // M0 item 5: inherit blocked mask
         parent_sigaltstack,     // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
         parent_seccomp_state,
@@ -822,13 +822,13 @@ pub(super) fn sys_clone(
         parent_net_ns_for_children,   // F.1: Network namespace for children
         parent_user_ns,               // F.1: User namespace
         parent_user_ns_for_children,  // F.1: User namespace for children
-        parent_fd_table_snapshot,     // R133-5 FIX: fd_table snapshot under parent lock
-        parent_cloexec_snapshot,      // R169-L1 FIX: cloexec_fds snapshot under parent lock
-        parent_cap_table_clone,       // R133-5 FIX: cap_table clone under parent lock
+        parent_fd_table_snapshot,     // fd_table snapshot under parent lock
+        parent_cloexec_snapshot,      // cloexec_fds snapshot under parent lock
+        parent_cap_table_clone,       // cap_table clone under parent lock
         parent_files_table,           // GAP-5 slice 3: shared under CLONE_FILES
     ) = {
         let mut parent = parent_arc.lock();
-        // P2-2 FIX: Linux sched_fork rejects clone() by a SCHED_DEADLINE task without
+        // Linux sched_fork rejects clone by a SCHED_DEADLINE task without
         // SCHED_RESET_ON_FORK with EAGAIN.
         if parent.sched_policy == 6 && !parent.sched_reset_on_fork {
             return Err(SyscallError::EAGAIN);
@@ -856,7 +856,7 @@ pub(super) fn sys_clone(
             parent.fs_base = current_fs_base;
         }
 
-        // R133-5 FIX: Snapshot fd_table and cap_table under the parent lock
+        // Snapshot fd_table and cap_table under the parent lock
         // to avoid child→parent lock order inversion later. Previously,
         // the child lock block re-acquired parent.lock() for CLONE_FILES
         // and cap_table cloning, violating the parent→child lock order
@@ -920,8 +920,8 @@ pub(super) fn sys_clone(
             // Thread: share parent's cap_table (via Arc)
             parent.share_capability_table()
         } else {
-            // R25-8 FIX: Non-thread cases must inherit and filter CLOFORK entries
-            // R161-4 FIX: Fallible clone + Arc wrapping, sealed in Process.
+            // Non-thread cases must inherit and filter CLOFORK entries
+            // Fallible clone + Arc wrapping, sealed in Process.
             match parent.try_clone_capability_table_for_fork(None) {
                 Ok(cloned) => cloned,
                 Err(_) => {
@@ -942,7 +942,7 @@ pub(super) fn sys_clone(
         // that attached to a mid-exec AS would observe rewritten bookkeeping
         // and/or a freed CR3.
         //
-        // P1-D FIX: snapshot exec_in_progress so CLONE_VM can fail-closed
+        // Snapshot exec_in_progress so CLONE_VM can fail-closed
         // before create_process when the parent is mid-exec (mutual exclusion
         // with the exec share_count→load_elf→commit window).
         let parent_exec_in_progress = parent.exec_in_progress;
@@ -953,7 +953,7 @@ pub(super) fn sys_clone(
             (flags & CLONE_THREAD != 0).then(|| Arc::clone(&parent.mm)),
             parent.tgid,
             parent.thread_group.clone(), // R153-3 FIX / GAP-5 G1
-            parent_exec_in_progress,     // P1-D: mid-exec gate for CLONE_VM
+            parent_exec_in_progress,     // Mid-exec gate for CLONE_VM
             crate::process::ProcessNameSnapshot::from_parts(
                 &parent.name,
                 if flags & CLONE_THREAD != 0 {
@@ -963,18 +963,18 @@ pub(super) fn sys_clone(
                 },
             ),
             parent.priority,
-            parent.cgroup_id,    // R123-2 FIX
-            parent.cpuset_id,    // R123-2 FIX
-            parent.allowed_cpus, // R123-2 FIX
+            parent.cgroup_id,
+            parent.cpuset_id,
+            parent.allowed_cpus,
             parent.user_stack,
             parent.fs_base,
             parent.gs_base,
-            parent.shared_credentials(),    // R39-3 FIX: 获取凭证 Arc
-            Arc::clone(&parent.fs),         // GAP-5: handle; shared under CLONE_FS
-            parent.rlimits, // M0-6: [RLimit; N] is Copy — snapshot under parent lock
-            Arc::clone(&parent.sigactions), // GAP-5: handle; shared under CLONE_SIGHAND
-            parent.blocked, // M0 item 5: u64 mask
-            parent.sigaltstack, // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
+            parent.shared_credentials(),    // 获取凭证 Arc
+            Arc::clone(&parent.fs),         // Handle; shared under CLONE_FS
+            parent.rlimits,                 // [RLimit; N] is Copy — snapshot under parent lock
+            Arc::clone(&parent.sigactions), // Handle; shared under CLONE_SIGHAND
+            parent.blocked,                 // M0 item 5: u64 mask
+            parent.sigaltstack,             // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
             parent
                 .seccomp_state
                 .try_clone()
@@ -991,14 +991,14 @@ pub(super) fn sys_clone(
             parent.net_ns_for_children.clone(), // F.1: Network namespace for children
             parent.user_ns.clone(),             // F.1: User namespace
             parent.user_ns_for_children.clone(), // F.1: User namespace for children
-            fd_snapshot,                        // R133-5 FIX: fd_table snapshot
-            cloexec_snapshot,                   // R169-L1 FIX: cloexec_fds snapshot
-            cap_clone,                          // R133-5 FIX: cap_table clone
+            fd_snapshot,                        // fd_table snapshot
+            cloexec_snapshot,                   // cloexec_fds snapshot
+            cap_clone,                          // cap_table clone
             Arc::clone(&parent.files),          // GAP-5 slice 3: fd table handle
         )
     };
 
-    // R186-2 FIX: Fail-closed validation for non-CLONE_VM + incompatible flags.
+    // Fail-closed validation for non-CLONE_VM + incompatible flags.
     // Fork (non-CLONE_VM path below at line 4618) creates an independent child with
     // inherited namespaces and cannot honor isolation/sharing/pointer-setup flags.
     // Reject the combination here (after capability checks and namespace snapshots
@@ -1013,7 +1013,7 @@ pub(super) fn sys_clone(
     let (child_space, is_shared_space) = if flags & CLONE_VM != 0 {
         // CLONE_VM: 共享父进程的地址空间
         //
-        // P1-D FIX: fail-closed if the parent is mid-exec. exec_from_bytes
+        // Fail-closed if the parent is mid-exec. exec_from_bytes
         // rewrites the live MmState Arc in place after its share_count gate
         // (with Process lock dropped for load_elf). Attaching a sibling to
         // that mid-exec AS yields stale-mm bookkeeping and can free the old
@@ -1027,12 +1027,12 @@ pub(super) fn sys_clone(
         // 不共享地址空间：使用 COW fork
         match crate::fork::sys_fork() {
             Ok((_child_pid, parent_view_pid)) => {
-                // R180-19: policy and PID translation were prepared before COW
+                // Policy and PID translation were prepared before COW
                 // commit, and fork::sys_fork already published the child.
                 return Ok(parent_view_pid);
             }
             Err(e) => {
-                // R122-1 FIX: Map MmapTransientState to EAGAIN (retriable)
+                // Map MmapTransientState to EAGAIN (retriable)
                 // to keep behavior consistent with the sys_fork() path.
                 use crate::fork::ForkError;
                 return Err(match e {
@@ -1049,10 +1049,10 @@ pub(super) fn sys_clone(
         }
     };
 
-    // R160-14 FIX: Truncate child name to prevent unbounded growth from
+    // Truncate child name to prevent unbounded growth from
     // deeply nested clone chains. The old infallible format!() could
     // accumulate ~230KB names and panic under OOM.
-    // RF180-17 FIX: parent_name is already a bounded stack snapshot; String
+    // parent_name is already a bounded stack snapshot; String
     // allocation happens only inside the admitted PCB constructor.
     let child_name = parent_name;
 
@@ -1061,7 +1061,7 @@ pub(super) fn sys_clone(
         if flags & CLONE_NEWNS != 0 {
             match crate::mount_namespace::clone_namespace(parent_mount_ns.clone()) {
                 Ok(ns) => {
-                    // R74-2 FIX: Eagerly materialize mount namespace tables.
+                    // Eagerly materialize mount namespace tables.
                     //
                     // Without eager materialization, the child namespace's mount table
                     // is created lazily on first VFS access. This creates a race where
@@ -1073,7 +1073,7 @@ pub(super) fn sys_clone(
                     // snapshot the parent's mount state at clone time.
                     materialize_namespace(&parent_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
                     materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
-                    // R180-22 FIX: the VFS mount-table registry is a second
+                    // The VFS mount-table registry is a second
                     // publication surface.  Own the exact new namespace table
                     // until the child is scheduler-visible; every intervening
                     // clone error removes it by globally-unique namespace ID.
@@ -1122,7 +1122,7 @@ pub(super) fn sys_clone(
     let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
         match crate::ipc_namespace::clone_ipc_namespace(parent_ipc_ns_for_children.clone()) {
             Ok(ns) => {
-                // R186-12 FIX: Audit emission moved to post-commit (after scheduler_permit.commit()).
+                // Audit emission moved to post-commit (after scheduler_permit.commit).
                 // Namespace creation succeeds here, but the audit SUCCESS record must reflect
                 // the final committed state, not the prepare phase. Early emission causes audit
                 // truth violation: a namespace that rolls back on later error still emitted SUCCESS.
@@ -1142,7 +1142,7 @@ pub(super) fn sys_clone(
                 );
                 return Err(SyscallError::EAGAIN);
             }
-            // R76-2 FIX: Map MaxNamespaces to EAGAIN (retriable resource limit)
+            // Map MaxNamespaces to EAGAIN (retriable resource limit)
             Err(crate::ipc_namespace::IpcNsError::MaxNamespaces) => {
                 klog!(
                     Error,
@@ -1163,7 +1163,7 @@ pub(super) fn sys_clone(
     let new_net_ns = if flags & CLONE_NEWNET != 0 {
         match crate::net_namespace::clone_net_namespace(parent_net_ns_for_children.clone()) {
             Ok(ns) => {
-                // R186-12 FIX: Audit emission moved to post-commit (after scheduler_permit.commit()).
+                // Audit emission moved to post-commit (after scheduler_permit.commit).
                 // Namespace creation succeeds here, but the audit SUCCESS record must reflect
                 // the final committed state, not the prepare phase. Early emission causes audit
                 // truth violation: a namespace that rolls back on later error still emitted SUCCESS.
@@ -1184,7 +1184,7 @@ pub(super) fn sys_clone(
                 );
                 return Err(SyscallError::EAGAIN);
             }
-            // R76-2 FIX: Map MaxNamespaces to EAGAIN (retriable resource limit)
+            // Map MaxNamespaces to EAGAIN (retriable resource limit)
             Err(crate::net_namespace::NetNsError::MaxNamespaces) => {
                 klog!(
                     Error,
@@ -1209,7 +1209,7 @@ pub(super) fn sys_clone(
     let new_user_ns = if flags & CLONE_NEWUSER != 0 {
         match crate::user_namespace::clone_user_namespace(parent_user_ns_for_children.clone()) {
             Ok(ns) => {
-                // R186-12 FIX: Audit emission moved to post-commit (after scheduler_permit.commit()).
+                // Audit emission moved to post-commit (after scheduler_permit.commit).
                 // Namespace creation succeeds here, but the audit SUCCESS record must reflect
                 // the final committed state, not the prepare phase. Early emission causes audit
                 // truth violation: a namespace that rolls back on later error still emitted SUCCESS.
@@ -1260,20 +1260,20 @@ pub(super) fn sys_clone(
         let new_ns =
             crate::pid_namespace::PidNamespace::new_child(Arc::clone(&parent_pid_ns_for_children))
                 .map_err(|e| {
-                    // R104-2 FIX: Gate diagnostic println behind debug_assertions.
+                    // Gate diagnostic println behind debug_assertions.
                     kprintln!("[sys_clone] Failed to create PID namespace: {:?}", e);
                     match e {
                         crate::pid_namespace::PidNamespaceError::MaxDepthExceeded => {
                             SyscallError::EAGAIN
                         }
-                        // R76-2 FIX: Map MaxNamespaces to EAGAIN (retriable resource limit)
+                        // Map MaxNamespaces to EAGAIN (retriable resource limit)
                         crate::pid_namespace::PidNamespaceError::MaxNamespaces => {
                             SyscallError::EAGAIN
                         }
                         _ => SyscallError::ENOMEM,
                     }
                 })?;
-        // R104-2 FIX: Gate diagnostic println behind debug_assertions.
+        // Gate diagnostic println behind debug_assertions.
         kprintln!(
             "[sys_clone] Created new PID namespace: id={}, level={}",
             new_ns.id().raw(),
@@ -1378,7 +1378,7 @@ pub(super) fn sys_clone(
         return Err(SyscallError::EINTR);
     }
 
-    // RF180-15 FIX: CLONE_THREAD identity publication linearizes under
+    // CLONE_THREAD identity publication linearizes under
     // PROCESS_TABLE with unshare(CLONE_NEWNS). Revalidate the exact namespace
     // sources before tgid becomes visible: clone-first makes unshare observe a
     // second member; unshare-first makes this stale clone abort.
@@ -1466,7 +1466,7 @@ pub(super) fn sys_clone(
     };
 
     {
-        // P1-D FIX: for CLONE_VM, acquire `parent -> child` in canonical order
+        // For CLONE_VM, acquire `parent -> child` in canonical order
         // directly (avoiding an extra parent lock for `ptrace_irq_rip_rflags`
         // and an extra child lock/unlock before `parent -> child`).
         let (parent_overlay, mut child) = if is_shared_space {
@@ -1539,12 +1539,12 @@ pub(super) fn sys_clone(
 
         // 从当前 syscall 帧构建子进程上下文
         // 使用 syscall 帧而非 parent.context，因为后者是上次调度时的状态
-        // R102-6 FIX + N3.5: Use closure-based API and inherit live FPU/SIMD/XSAVE state.
+        // Use closure-based API and inherit live FPU/SIMD/XSAVE state.
         let frame_applied = with_current_syscall_frame_and_fpu(|frame, fx| {
             let (parent_rip, parent_rflags) = parent_overlay.unwrap_or((frame.rcx, frame.r11));
             child.fpu_used =
                 crate::fpu::copy_fpu_state_into_default(&mut child.context.fx.data, fx);
-            // R101-2 FIX: Gate SyscallFrame debug print behind debug_assertions
+            // Gate SyscallFrame debug print behind debug_assertions
             kprintln!(
                 "[sys_clone] SyscallFrame: rcx(rip)=0x{:x}, rsp=0x{:x}, r9=0x{:x}",
                 parent_rip,
@@ -1610,7 +1610,7 @@ pub(super) fn sys_clone(
             return Err(SyscallError::EBUSY);
         }
 
-        // R102-10 FIX: Gate register/address dump behind debug_assertions.
+        // Gate register/address dump behind debug_assertions.
         // Leaks child RIP/RSP which defeats userspace ASLR.
         kprintln!(
             "[sys_clone] Child {} ctx: rax=0x{:x}, rip=0x{:x}, rsp=0x{:x}, r9=0x{:x}, rcx=0x{:x}",
@@ -1623,7 +1623,7 @@ pub(super) fn sys_clone(
         );
 
         // 设置 TLS
-        // R24-2 fix: 验证 TLS 基址是 canonical 且在用户空间范围内
+        // 验证 TLS 基址是 canonical 且在用户空间范围内
         // 避免非法地址导致后续 WRMSR 时 #GP 内核崩溃
         if flags & CLONE_SETTLS != 0 {
             if !is_canonical(tls) || tls >= USER_SPACE_TOP as u64 {
@@ -1646,7 +1646,7 @@ pub(super) fn sys_clone(
         }
         child.gs_base = parent_gs_base;
 
-        // R101-2 FIX: Gate TLS debug print behind debug_assertions
+        // Gate TLS debug print behind debug_assertions
         kprintln!(
             "[sys_clone] TLS: msr_fs=0x{:x}, parent_fs=0x{:x}, child_fs=0x{:x}",
             current_fs_base,
@@ -1682,7 +1682,7 @@ pub(super) fn sys_clone(
             child.fs.copy_from(&parent_fs);
             (None, None)
         };
-        // M0-6: inherit rlimits on the CLONE_VM/THREAD manual-construction path
+        // Inherit rlimits on the CLONE_VM/THREAD manual-construction path
         // (the non-CLONE_VM path goes through fork_inner, which copies them too).
         // Per-task copy = the documented M0 divergence from thread-group sharing.
         child.rlimits = parent_rlimits;
@@ -1710,7 +1710,7 @@ pub(super) fn sys_clone(
         // still clears it on image replacement).
         child.sigaltstack = child_sigaltstack_for_clone(flags, parent_sigaltstack);
 
-        // RF180-1 FIX: publish the snapshotted sandbox state only while holding
+        // Publish the snapshotted sandbox state only while holding
         // parent -> child in canonical order and only if the committed seccomp
         // revision is unchanged.  The old post-create boolean sample missed an
         // install that completed between the initial snapshot and that sample:
@@ -1787,10 +1787,10 @@ pub(super) fn sys_clone(
             child.release_displaced_charge(freed);
         }
 
-        // R133-5 FIX: Use pre-captured fd_table snapshot instead of re-acquiring
+        // Use pre-captured fd_table snapshot instead of re-acquiring
         // parent lock (which would create child→parent lock order inversion).
         if !share_files {
-            // R180-7/R180-19: admit both retained containers before consuming
+            // Admit both retained containers before consuming
             // any descriptor clone. Publication below is allocation-free; on
             // refusal the snapshots are dropped only after the PCB lock.
             let child_files = Arc::clone(&child.files);
@@ -1827,7 +1827,7 @@ pub(super) fn sys_clone(
                     panic!("prepared CLONE_FILES descriptor slot disappeared");
                 }
             }
-            // R169-L1 FIX: Inherit the close-on-exec marks captured under the
+            // Inherit the close-on-exec marks captured under the
             // parent lock. The rebuild is bounded by MAX_FD and runs OUTSIDE the
             // parent lock, so the infallible BTreeSet insert cannot panic while a
             // foreign lock is held. Matches fork.rs, closing the CLOEXEC-bypass
@@ -1839,7 +1839,7 @@ pub(super) fn sys_clone(
             }
         }
 
-        // R133-5 FIX: Use pre-captured cap_table clone instead of re-acquiring
+        // Use pre-captured cap_table clone instead of re-acquiring
         // parent lock. See snapshot above (under parent lock block).
         if let Some(cap_inheritance) = parent_cap_table_clone.take() {
             child.install_capability_table(cap_inheritance);
@@ -1942,7 +1942,7 @@ pub(super) fn sys_clone(
     // For processes in the root namespace, this is the same as the global PID.
     // For processes in child namespaces, the parent sees a different PID.
     //
-    // R94-6 FIX: Translation failure returns EFAULT instead of leaking global PID.
+    // Translation failure returns EFAULT instead of leaking global PID.
     // H.0.9 FIX: Translation failure must clean up the unscheduled child.
     let (parent_view_pid, child_view_pid) =
         if flags & CLONE_NEWPID == 0 && parent_pid_ns_for_children.is_root() {
@@ -1980,7 +1980,7 @@ pub(super) fn sys_clone(
             (parent_view_pid, child_view_pid)
         };
 
-    // R104-3 FIX: Move LSM check BEFORE user memory writes to prevent observable
+    // Move LSM check BEFORE user memory writes to prevent observable
     // side effects when policy denies the clone. Previously, copy_to_user wrote the
     // child TID to user memory before the LSM gate, creating a side channel. Also,
     // copy_to_user failure (EFAULT) returned immediately without cleaning up the
@@ -2004,7 +2004,7 @@ pub(super) fn sys_clone(
         &child_credentials,
     )?;
 
-    // R123-2 FIX: Propagate cgroup + cpuset membership for sys_clone tasks.
+    // Propagate cgroup + cpuset membership for sys_clone tasks.
     //
     // create_process() initializes cgroup_id=0 (root). Without explicit
     // attachment, CLONE_THREAD tasks bypass pids.max, memory.max, and cpu.max
@@ -2015,7 +2015,7 @@ pub(super) fn sys_clone(
     // cleanup_unscheduled_process() which skips cgroup/cpuset teardown.
     // We attach here so rollback paths below can detach symmetrically.
     //
-    // R149-4 FIX: For CLONE_VM, the early parent_cgroup_id snapshot (captured
+    // For CLONE_VM, the early parent_cgroup_id snapshot (captured
     // under parent lock at line ~2802) may be stale — cgroup migration could
     // have changed the parent's cgroup_id between snapshot and here.  By this
     // point, child.memory_space is set (line ~3195), making share_count > 1,
@@ -2047,7 +2047,7 @@ pub(super) fn sys_clone(
         return Err(SyscallError::EAGAIN);
     }
 
-    // R180-19: reserve scheduler storage before user-visible TID writes and
+    // Reserve scheduler storage before user-visible TID writes and
     // before the final FD charge. The child remains Provisioning in the queue;
     // all later failures cancel the exact slot before tearing the PCB down.
     let scheduler_permit = match crate::process::prepare_clone_scheduler_add_process(
@@ -2073,16 +2073,16 @@ pub(super) fn sys_clone(
     // E.5 Cpuset: update task count after successful cgroup attach.
     crate::process::notify_cpuset_task_joined(parent_cpuset_id);
 
-    // R174-A2: FD charge moved AFTER all error paths (see line 4644+ below).
+    // FD charge moved AFTER all error paths (see line 4644+ below).
     // This prevents double-uncharge when copy_to_user fails.
 
     // 写入 parent_tid (F.1: use parent's view of child's PID)
     if flags & CLONE_PARENT_SETTID != 0 {
         if let Err(e) = store_user_tid(parent_tid, parent_view_pid) {
             drop(scheduler_permit);
-            // R104-3 FIX: Clean up child process on copy_to_user failure to prevent
+            // Clean up child process on copy_to_user failure to prevent
             // PID / kernel-stack / address-space leak.
-            // R123-2 FIX: Child is now attached to cgroup + cpuset; roll back
+            // Child is now attached to cgroup + cpuset; roll back
             // those subsystems before cleanup_unscheduled_process().
             if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
                 let _ = cg.detach_task(child_pid as u64);
@@ -2105,8 +2105,8 @@ pub(super) fn sys_clone(
     if flags & CLONE_CHILD_SETTID != 0 {
         if let Err(e) = store_user_tid(child_tid, child_view_pid) {
             drop(scheduler_permit);
-            // R104-3 FIX: Clean up child process on copy_to_user failure.
-            // R123-2 FIX: Child is now attached to cgroup + cpuset; roll back
+            // Clean up child process on copy_to_user failure.
+            // Child is now attached to cgroup + cpuset; roll back
             // those subsystems before cleanup_unscheduled_process().
             if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
                 let _ = cg.detach_task(child_pid as u64);
@@ -2120,7 +2120,7 @@ pub(super) fn sys_clone(
         }
     }
 
-    // R174-A2 FIX: Charge FDs AFTER all error paths (moved from line 4577-4600).
+    // Charge FDs AFTER all error paths (moved from line 4577-4600).
     //
     // RATIONALE: The FD charge is the LAST resource acquisition that can fail.
     // All prior error paths (LSM denial, cgroup attach failure, copy_to_user
@@ -2205,11 +2205,11 @@ pub(super) fn sys_clone(
         guard.commit();
     }
 
-    // R186-12/RF186-8: Post-commit audit emission for every namespace type.
+    // Post-commit audit emission for every namespace type.
     // Audit SUCCESS records must only be emitted after the child is committed to the scheduler.
     // Early emission (pre-commit) creates audit truth violations: if a later error causes rollback,
     // the audit log claims SUCCESS for a namespace that was never finalized.
-    // This mirrors the mount namespace audit pattern (RF180-16).
+    // This mirrors the mount namespace audit pattern.
 
     if let Some(ref new_ipc_ns) = new_ipc_ns {
         let parent_id = new_ipc_ns.parent().map(|p| p.id().raw()).unwrap_or(0);
@@ -2282,7 +2282,7 @@ pub(super) fn sys_clone(
         );
     }
 
-    // RF180-16: audit SUCCESS belongs to COMMIT, never PREPARE. Every clone
+    // Audit SUCCESS belongs to COMMIT, never PREPARE. Every clone
     // failure above leaves the guard armed, rolls the VFS table back, and emits
     // no success record for a namespace that was never published.
     if let Some(ns) = new_mount_ns.as_ref() {
@@ -2308,7 +2308,7 @@ pub(super) fn sys_clone(
         );
     }
 
-    // R101-2 FIX: Gate clone completion debug print behind debug_assertions.
+    // Gate clone completion debug print behind debug_assertions.
     // Leaks global child PID and clone flags.
     kprintln!(
         "sys_clone: parent={}, child={} (parent_view={}, child_view={}), flags=0x{:x}, is_thread={}",
@@ -3252,7 +3252,7 @@ where
         // C3 repair 3 (#90): this CPU's wait sequence before the pass, for the
         // halt at the end of it.
         let snapshot = crate::wait_kick::snapshot();
-        // R171-F3 FIX: a pending kill interrupts wait() with EINTR instead of
+        // A pending kill interrupts wait with EINTR instead of
         // re-blocking on children. Restore Ready + clear the waiting_child marker
         // so the scheduler/teardown sees a runnable task (not a stuck Blocked one).
         if wait_should_abort(pid) {
@@ -3358,19 +3358,19 @@ where
                         has_reports,
                     )
                 } else {
-                    // R158-4 Phase 2: children_incomplete is set — run PROCESS_TABLE
+                    // children_incomplete is set — run PROCESS_TABLE
                     // fallback orphan scan independently of ptrace activity so
                     // adopted orphans are never lost when any tracer is active.
                     let parent_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
                         .unwrap_or_else(|| crate::pid_namespace::ROOT_PID_NAMESPACE.clone());
                     drop(proc);
                     let mut found = Vec::new();
-                    // R180-14 FIX: track whether a matching child was seen but skipped
+                    // Track whether a matching child was seen but skipped
                     // because try_reserve failed. Clearing children_incomplete on an
                     // empty `found` when that happens permanently loses the recovery
                     // path (ECHILD despite live orphans → unreapable zombies / PID pin).
                     let mut reserve_failed = false;
-                    // RF180-9 FIX: keep the table locked from the orphan scan through
+                    // Keep the table locked from the orphan scan through
                     // any `children_incomplete` clear. Reparenting publishes children
                     // under this same lock, so dropping it after the empty proof let a
                     // child arrive before the flag clear and permanently lose the
@@ -3509,7 +3509,7 @@ where
             }
         };
 
-        // Wave 4: Check queued exit reports for non-child tracees whose
+        // Check queued exit reports for non-child tracees whose
         // natural parent already reaped their zombie before this tracer waited.
         if opts.exited && has_ptrace_reports {
             let cached_match = {
@@ -3591,7 +3591,7 @@ where
             }
         }
 
-        // Wave 4: Only when THIS caller owns ptrace attachments or exit reports,
+        // Only when THIS caller owns ptrace attachments or exit reports,
         // merge any non-child tracees into the candidate list so unrelated
         // single-threaded waiters never scan `PROCESS_TABLE`.
         let child_list = if has_ptrace_attachments || has_ptrace_reports {
@@ -3725,7 +3725,7 @@ where
                     }
 
                     selected_exists = true;
-                    // Wave 4: `ptrace_exit_tracer` is set only while `terminate_process`
+                    // `ptrace_exit_tracer` is set only while `terminate_process`
                     // is enqueuing the non-child `PtraceExitReport` into `parent.ptrace_exit_reports`
                     // (before `teardown_done` is published). Treat it as pending so the next
                     // iteration consumes the single authoritative report from `ptrace_exit_reports`.
@@ -3736,7 +3736,7 @@ where
                     {
                         selected_zombie_pending = true;
                     }
-                    // R169-9: only reap a Zombie whose teardown has been published
+                    // Only reap a Zombie whose teardown has been published
                     // (teardown_done) — never before its cgroup/ns/futex teardown ran.
                     // GAP-5 slice 4 G1: wait reaps only group leaders (non-leader
                     // threads are auto-reaped), and a zombie leader only once it
@@ -3778,7 +3778,7 @@ where
                     {
                         selected_zombie_pending = true;
                     }
-                    // Wave 4: Always report ptrace stops to the tracer even without WUNTRACED.
+                    // Always report ptrace stops to the tracer even without WUNTRACED.
                     if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
                         && is_ptraced_by_me
                         && child.ptrace_stop_pending
@@ -3802,7 +3802,7 @@ where
                             Some((*child_pid, kind, view_pid, true, child.generation, None));
                         break;
                     }
-                    // N2.5: Report WUNTRACED / WSTOPPED and WCONTINUED on live child leaders.
+                    // Report WUNTRACED / WSTOPPED and WCONTINUED on live child leaders.
                     if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
                         && child.ppid == pid
                         && child.tgid == *child_pid
@@ -3847,7 +3847,7 @@ where
                 }
                 None => {
                     // 子进程已被清理但仍在父进程列表中，标记为过期
-                    // R157-6 FIX: Fallible push — skip stale entry on OOM
+                    // Fallible push — skip stale entry on OOM
                     // (it will be cleaned up on the next wait call).
                     if stale_pids.try_reserve(1).is_ok() {
                         stale_pids.push(*child_pid);
@@ -4269,7 +4269,7 @@ where
                     }
                 }
                 selected_exists = true;
-                // Wave 4: `ptrace_exit_tracer` is set only while `terminate_process`
+                // `ptrace_exit_tracer` is set only while `terminate_process`
                 // is enqueuing the non-child `PtraceExitReport` into the tracer's
                 // `ptrace_exit_reports`. Treat as transient so the next scan consumes
                 // the single authoritative report under the owner's PCB lock.
@@ -4328,7 +4328,7 @@ where
                     ));
                     break;
                 }
-                // Wave 4: Report ptrace stops on any tracee owned by this thread group.
+                // Report ptrace stops on any tracee owned by this thread group.
                 if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
                     && child.ptrace_stop_pending
                 {
@@ -4685,7 +4685,7 @@ pub(super) fn sys_getpid() -> SyscallResult {
         } else {
             // F.1: Return the PID from the owning (leaf) namespace
             // The last entry in pid_ns_chain is the owning namespace
-            // R94-6 FIX: Translation failure returns EFAULT instead of leaking global PID.
+            // Translation failure returns EFAULT instead of leaking global PID.
             crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
                 .ok_or(SyscallError::EFAULT)?
         }
@@ -4832,7 +4832,7 @@ pub(super) fn sys_gettid() -> SyscallResult {
     let proc = process.lock();
 
     // F.1: Return the TID from the owning namespace (TID == namespace-local PID)
-    // R94-6 FIX: Translation failure returns EFAULT instead of leaking global TID.
+    // Translation failure returns EFAULT instead of leaking global TID.
     let ns_tid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
         .ok_or(SyscallError::EFAULT)?;
     Ok(ns_tid)
@@ -4877,7 +4877,7 @@ pub(super) fn sys_set_tid_address(
         let mut proc = process.lock();
         proc.clear_child_tid = tidptr as u64;
         // F.1: Return the TID from the owning namespace
-        // R94-6 FIX: Translation failure returns EFAULT instead of leaking global TID.
+        // Translation failure returns EFAULT instead of leaking global TID.
         crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
             .ok_or(SyscallError::EFAULT)?
     };
@@ -4924,7 +4924,7 @@ pub(super) fn sys_get_robust_list(
         if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
             return Err(SyscallError::ESRCH);
         }
-        // R191-3: the hook's object, a snapshot of the target's current
+        // The hook's object, a snapshot of the target's current
         // credentials taken under its PCB lock; none for a group member,
         // which Linux's ptrace_may_access admits before the LSM check. A busy
         // credential lock (EAGAIN) is reported only after the DAC check.
@@ -5066,7 +5066,7 @@ pub(super) fn sys_getegid(entry_creds: Option<crate::process::CredentialIds>) ->
 }
 
 // ============================================================================
-// N2.4: POSIX/Linux Credentials (`set*id`), Supplementary Groups & Capabilities
+// POSIX/Linux Credentials (`set*id`), Supplementary Groups & Capabilities
 // ============================================================================
 
 /// Linux x86_64 `_LINUX_CAPABILITY_VERSION_*` constants (verified via `<linux/capability.h>`).
@@ -6016,7 +6016,7 @@ pub(super) const CLD_STOPPED: i32 = 5;
 pub(super) const CLD_CONTINUED: i32 = 6;
 
 // ============================================================================
-// N2.5: Process Group & Session Syscalls (`setpgid`, `getpgid`, `getpgrp`,
+// Process Group & Session Syscalls (`setpgid`, `getpgid`, `getpgrp`,
 // `setsid`, `getsid`)
 // ============================================================================
 
@@ -6034,14 +6034,14 @@ fn translate_id_for_caller(
     }
 }
 
-/// sys_getpgrp - get process group ID of calling process (syscall 111, N2.5).
+/// sys_getpgrp - get process group ID of calling process (syscall 111).
 pub(super) fn sys_getpgrp(
     fast_cache: Option<&crate::process::SyscallEntryFastCache>,
 ) -> SyscallResult {
     sys_getpgid(0, fast_cache)
 }
 
-/// sys_getpgid - get process group ID of `pid` (0 = caller) (syscall 121, N2.5).
+/// sys_getpgid - get process group ID of `pid` (0 = caller) (syscall 121).
 pub(super) fn sys_getpgid(
     pid: i32,
     fast_cache: Option<&crate::process::SyscallEntryFastCache>,
@@ -6083,7 +6083,7 @@ pub(super) fn sys_getpgid(
     Ok(translate_id_for_caller(global_pgid, &owning_ns))
 }
 
-/// sys_getsid - get session ID of `pid` (0 = caller) (syscall 124, N2.5).
+/// sys_getsid - get session ID of `pid` (0 = caller) (syscall 124).
 pub(super) fn sys_getsid(
     pid: i32,
     fast_cache: Option<&crate::process::SyscallEntryFastCache>,
@@ -6125,7 +6125,7 @@ pub(super) fn sys_getsid(
     Ok(translate_id_for_caller(global_sid, &owning_ns))
 }
 
-/// sys_setsid - create a new session and process group (syscall 112, N2.5).
+/// sys_setsid - create a new session and process group (syscall 112).
 ///
 /// Fails with `EPERM` if any live process already belongs to a process group
 /// whose PGID equals the caller's TGID (including the caller itself).
@@ -6198,7 +6198,7 @@ pub(super) fn validate_setpgid_rules(
     Ok(())
 }
 
-/// sys_setpgid - set process group ID of self or an un-exec'd child (syscall 109, N2.5).
+/// sys_setpgid - set process group ID of self or an un-exec'd child (syscall 109).
 pub(super) fn sys_setpgid(pid: i32, pgid: i32) -> SyscallResult {
     if pid < 0 || pgid < 0 {
         return Err(SyscallError::EINVAL);
@@ -6487,7 +6487,7 @@ mod waitid_oracle_tests {
             waitid_validate_args(P_PID, 7, WEXITED),
             Ok((WaitTarget::Pid(7), _))
         ));
-        // N2.5: P_PGID is now supported (0 = caller's PGID, >0 = explicit PGID, <0 = EINVAL).
+        // P_PGID is now supported (0 = caller's PGID, >0 = explicit PGID, <0 = EINVAL).
         assert!(matches!(
             waitid_validate_args(P_PGID, 0, WEXITED),
             Ok((WaitTarget::Pgid(0), _))
@@ -6520,7 +6520,7 @@ mod waitid_oracle_tests {
             waitid_validate_args(P_ALL, 0, WNOHANG),
             Err(SyscallError::EINVAL)
         );
-        // N2.5: WSTOPPED (WUNTRACED) and WCONTINUED are valid alone or combined.
+        // WSTOPPED (WUNTRACED) and WCONTINUED are valid alone or combined.
         let (_, stop_opts) = waitid_validate_args(P_ALL, 0, WUNTRACED).unwrap();
         assert!(stop_opts.stopped && !stop_opts.exited && !stop_opts.continued);
         let (_, cont_opts) = waitid_validate_args(P_ALL, 0, WCONTINUED).unwrap();

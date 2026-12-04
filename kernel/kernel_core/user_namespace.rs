@@ -207,7 +207,7 @@ pub enum UserNsError {
     MappingAlreadySet,
     /// Permission denied for mapping operation.
     PermissionDenied,
-    /// R112-2 FIX: Namespace ID counter overflow (u64 exhausted)
+    /// Namespace ID counter overflow (u64 exhausted)
     NamespaceIdOverflow,
     /// Namespace object admission/allocation failed.
     OutOfMemory,
@@ -434,7 +434,7 @@ impl UserNamespace {
         self.refcount.load(Ordering::Acquire)
     }
 
-    /// Increment reference count (R112-2: overflow-safe).
+    /// Increment reference count (overflow-safe).
     #[inline]
     pub fn inc_ref(&self) {
         self.refcount

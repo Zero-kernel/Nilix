@@ -1,4 +1,4 @@
-//! Syscall family module: `futex` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `futex` (split from monolithic `syscall.rs`).
 
 use super::*;
 
@@ -69,7 +69,7 @@ pub enum FutexRequest {
         uaddr2: usize,
         expected: u32,
     },
-    /// Wave 8: `futex_waitv(449)` — simultaneously register on `entries[..len]`
+    /// `futex_waitv(449)` — simultaneously register on `entries[..len]`
     /// before sleeping and return the index of the woken waiter.
     WaitV {
         entries: *const (usize, u32),
@@ -434,7 +434,7 @@ pub(super) fn sys_futex(
         current_value = u32::from_ne_bytes(value_bytes);
     }
 
-    // R190-1 FIX: MAC-mediate the futex operation (raw Linux op word) after
+    // MAC-mediate the futex operation (raw Linux op word) after
     // argument validation and before any word read, wait or wake. Unreadable
     // credentials fail closed with EPERM, as at syscall entry. Skip PCB/Arc
     // lookup when LSM is in permissive no-op mode.
@@ -449,7 +449,7 @@ pub(super) fn sys_futex(
         return Err(SyscallError::EAGAIN);
     }
 
-    // R39-6 FIX: 解析可选超时（纳秒）
+    // 解析可选超时（纳秒）
     // `timeout` is set only for a non-NULL timeout pointer.
     let timeout_kind = match request {
         LinuxFutexOp::Wait { timeout, .. }
@@ -638,7 +638,7 @@ pub(super) fn sys_futex(
 }
 
 // ============================================================================
-// Wave 8: Linux 5.16 / 6.7 Futex2 Syscalls (449, 454, 455, 456)
+// Linux 5.16 / 6.7 Futex2 Syscalls (449, 454, 455, 456)
 // ============================================================================
 
 const FUTEX_WAITV_MAX: usize = 128;

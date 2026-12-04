@@ -1,4 +1,4 @@
-//! Minimal Console TTY Line Discipline & Termios State (N2.5 / BusyBox Gate)
+//! Minimal Console TTY Line Discipline & Termios State (BusyBox Gate)
 //!
 //! Provides POSIX-compatible `struct termios` storage (60-byte x86_64 Linux ABI),
 //! lock-free IRQ-safe control-character signal latching (`^C` -> `SIGINT`,

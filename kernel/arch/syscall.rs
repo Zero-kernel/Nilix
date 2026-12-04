@@ -91,7 +91,7 @@ const RFLAGS_VIP: u64 = 1 << 20;
 /// this (the kernel crate asserts it).
 pub const RFLAGS_USER_CLEAR: u64 =
     RFLAGS_IOPL | RFLAGS_NT | RFLAGS_RF | RFLAGS_VM | RFLAGS_AC | RFLAGS_VIF | RFLAGS_VIP;
-/// R192-6 FIX: the SYSRET/IRET user RFLAGS mask (`!RFLAGS_USER_CLEAR`).
+/// The SYSRET/IRET user RFLAGS mask (`!RFLAGS_USER_CLEAR`).
 pub const RFLAGS_USER_MASK: u64 = !RFLAGS_USER_CLEAR;
 const _: () = assert!(RFLAGS_USER_CLEAR == 0x1F_7000);
 
@@ -132,7 +132,7 @@ const SYSCALL_FRAME_SIZE: usize = SYSCALL_FRAME_QWORDS * 8;
 /// stack switch (e.g. shadow-stack CET verification), revisit this budget.
 const SYSCALL_SCRATCH_SIZE: usize = 4096;
 
-/// N3.5: FPU/SIMD/XSAVE 保存区大小（832 字节且 64 字节对齐）
+/// FPU/SIMD/XSAVE 保存区大小（832 字节且 64 字节对齐）
 /// Z-1 fix + N3.5: 用于在 syscall 路径中保存/恢复用户态 FPU/SSE/AVX 状态
 const FPU_SAVE_AREA_SIZE: usize = kernel_core::fpu::FPU_STATE_SIZE;
 
@@ -160,7 +160,7 @@ const OFF_R15: usize = 120; // callee-saved
 struct AlignedStack<const N: usize>([u8; N]);
 
 // ============================================================================
-// R23-2 fix: Per-CPU syscall 临时数据
+// Per-CPU syscall 临时数据
 // ============================================================================
 // 将原来的全局变量改为 per-CPU 数组，为 SMP 支持做准备。
 // current_cpu_id() 返回真实的逻辑 CPU 编号：SMP 启动完成前读取 LAPIC ID，
@@ -199,19 +199,19 @@ static mut SYSCALL_SCRATCH_STACKS: [AlignedStack<SYSCALL_SCRATCH_SIZE>; SYSCALL_
     [AlignedStack([0; SYSCALL_SCRATCH_SIZE]); SYSCALL_MAX_CPUS];
 
 // ============================================================================
-// R67-8 FIX: GS-based per-CPU syscall metadata
+// GS-based per-CPU syscall metadata
 // ============================================================================
 // Instead of using slot 0 for all CPUs, we use GS-relative addressing.
 // After SWAPGS, GS points to this CPU's SyscallPerCpu structure.
 // This avoids the race condition where multiple CPUs clobber slot 0.
 
-/// R67-8 FIX: Per-CPU syscall metadata accessible via GS segment.
+/// Per-CPU syscall metadata accessible via GS segment.
 ///
 /// After SWAPGS in syscall entry, GS base points to this structure.
 /// The assembly uses `gs:[offset]` to access per-CPU data without
 /// needing to compute CPU ID.
 ///
-/// R67-11 FIX: Added `syscall_active` field to detect nested syscalls.
+/// Added `syscall_active` field to detect nested syscalls.
 /// This prevents stack corruption when an interrupt handler attempts
 /// to execute a syscall while one is already in progress.
 ///
@@ -246,7 +246,7 @@ pub struct SyscallPerCpu {
     pub user_rsp_shadow: u64,
     /// Pointer to current syscall frame on kernel stack
     pub frame_ptr: u64,
-    /// R67-11 FIX: Per-CPU syscall active flag (0 = idle, 1 = active).
+    /// Per-CPU syscall active flag (0 = idle, 1 = active).
     /// Accessed atomically via `lock bts` in assembly. Plain u64
     /// (not AtomicU64) to maintain Copy trait for array initialization.
     pub syscall_active: u64,
@@ -279,7 +279,7 @@ pub struct SyscallPerCpu {
     /// hook is NOT preceded by a syscall entry). Not touched by the ASM.
     pub frame_owner_pid: u64,
 
-    /// R172-04 FIX: the FS_BASE / KERNEL_GS_BASE that the CURRENTLY-running task must
+    /// The FS_BASE / KERNEL_GS_BASE that the CURRENTLY-running task must
     /// have on the MSRs when it returns to ring 3. STAGED (in Rust) by the closed
     /// writer set — W1: the scheduler before `switch_context`/`switch_to_user`
     /// switch-in; W3: `arch_prctl(SET_FS/SET_GS)`; W4: exec TLS reset — and COMMITTED
@@ -292,7 +292,7 @@ pub struct SyscallPerCpu {
     /// authoritative source for the task's FS/GS. Appended at the struct TAIL so the
     /// existing GS-relative offsets (frame_ptr/syscall_active/kpti_*) are unchanged.
     pub pending_fs_base: u64,
-    /// R172-04 FIX: companion to `pending_fs_base` (the user GS base, programmed into
+    /// Companion to `pending_fs_base` (the user GS base, programmed into
     /// IA32_KERNEL_GS_BASE so the epilogue SWAPGS makes it the active user GS).
     pub pending_gs_base: u64,
     /// Issue #109 §2.1: 1-based logical CPU ID (`cpu_id + 1`) read via `gs:[80]`.
@@ -388,7 +388,7 @@ pub fn arch_set_kpti_cr3s(user_cr3: u64, kernel_cr3: u64) {
 
 /// Offset of scratch_top in SyscallPerCpu (for GS-relative addressing)
 ///
-/// R103-3 FIX: Made `pub` so `context_switch.rs` can import these offsets
+/// Made `pub` so `context_switch.rs` can import these offsets
 /// instead of duplicating them as hard-coded literals. A single source of
 /// truth prevents silent desync when fields are reordered.
 pub const PERCPU_SCRATCH_TOP_OFFSET: usize = 0;
@@ -396,7 +396,7 @@ pub const PERCPU_SCRATCH_TOP_OFFSET: usize = 0;
 pub const PERCPU_USER_RSP_OFFSET: usize = 8;
 /// Offset of frame_ptr in SyscallPerCpu
 pub const PERCPU_FRAME_PTR_OFFSET: usize = 16;
-/// R67-11 FIX: Offset of syscall_active flag in SyscallPerCpu
+/// Offset of syscall_active flag in SyscallPerCpu
 pub const PERCPU_SYSCALL_ACTIVE_OFFSET: usize = 24;
 /// H.3 KPTI: Offset of kpti_kernel_cr3 in SyscallPerCpu
 pub const PERCPU_KPTI_KERNEL_CR3_OFFSET: usize = 32;
@@ -406,9 +406,9 @@ pub const PERCPU_KPTI_USER_CR3_OFFSET: usize = 40;
 pub const PERCPU_KPTI_TMP_OFFSET: usize = 48;
 /// M0 item 5: Offset of frame_owner_pid in SyscallPerCpu (Rust-only, no ASM use).
 pub const PERCPU_FRAME_OWNER_OFFSET: usize = 56;
-/// R172-04: Offset of pending_fs_base (GS-relative; read by the SYSRET epilogue wrmsr).
+/// Offset of pending_fs_base (GS-relative; read by the SYSRET epilogue wrmsr).
 pub const PERCPU_PENDING_FS_BASE_OFFSET: usize = 64;
-/// R172-04: Offset of pending_gs_base (GS-relative; read by the SYSRET epilogue wrmsr).
+/// Offset of pending_gs_base (GS-relative; read by the SYSRET epilogue wrmsr).
 pub const PERCPU_PENDING_GS_BASE_OFFSET: usize = 72;
 /// Issue #109 §2.1: Offset of encoded_cpu_id (`cpu_id + 1`) in SyscallPerCpu.
 pub const PERCPU_ENCODED_CPU_ID_OFFSET: usize = 80;
@@ -419,7 +419,7 @@ pub const PERCPU_DR_DIRTY_OFFSET: usize = 96;
 /// Offset of cached `kernel_rsp0` in SyscallPerCpu (mirror of `PER_CPU_TSS[cpu].rsp0`).
 pub const PERCPU_KERNEL_RSP0_OFFSET: usize = 104;
 
-// R103-3 FIX: Compile-time assertions that the offsets match the struct layout.
+// Compile-time assertions that the offsets match the struct layout.
 // If SyscallPerCpu is reordered, these will produce a build error.
 const _: () = {
     assert!(
@@ -496,7 +496,7 @@ const _: () = {
     );
 };
 
-/// R67-11 FIX: Error code for nested syscall rejection.
+/// Error code for nested syscall rejection.
 /// Using -EBUSY (16) to indicate the syscall layer is busy.
 const SYSCALL_NESTED_ERROR: i64 = -16;
 
@@ -550,14 +550,14 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 // P1-A D1-ARC-ENTRY-STATE: kernel GS enforcement
 // ============================================================================
 
-/// P1-A: bit N set after CPU N has programmed `SYSCALL_PERCPU[N]` and performed
+/// Bit N set after CPU N has programmed `SYSCALL_PERCPU[N]` and performed
 /// the boot SWAPGS so *this* CPU runs with kernel `IA32_GS_BASE`.
 ///
 /// Per-CPU (not a single global) so an early AP cannot false-positive against
 /// BSP's ready bit before the AP's own `init_syscall_percpu` + swapgs.
 static SYSCALL_GS_READY_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// P1-A: Assert that `IA32_GS_BASE` points at **this CPU's** `SYSCALL_PERCPU` slot.
+/// Assert that `IA32_GS_BASE` points at **this CPU's** `SYSCALL_PERCPU` slot.
 ///
 /// After a correct CPL3→kernel entry (`swapgs` on syscall/timer Ring-3 path, or
 /// already-kernel GS on CPL0 IRQ), GS must address per-CPU syscall metadata.
@@ -643,7 +643,7 @@ pub fn run_entry_state_gs_self_test() {
 }
 
 /// 系统调用入口是否已初始化
-/// R102-L3 FIX: Use AtomicBool instead of static mut to prevent data races
+/// Use AtomicBool instead of static mut to prevent data races
 /// if multiple CPUs attempt concurrent init_syscall_msr calls.
 static SYSCALL_INITIALIZED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -670,7 +670,7 @@ static SYSCALL_INITIALIZED: core::sync::atomic::AtomicBool =
 /// bits 31:0  = 保留（32-bit 模式使用）
 /// ```
 pub unsafe fn init_syscall_msr(syscall_entry: u64) {
-    // R171-G1-01 FIX: STAR/LSTAR/SFMASK and EFER.SCE are PER-CPU MSRs — every
+    // STAR/LSTAR/SFMASK and EFER.SCE are PER-CPU MSRs — every
     // logical CPU (the BSP and each AP) MUST program its own copy. The previous
     // global `SYSCALL_INITIALIZED` early-return ran the MSR programming only on
     // the first (BSP) call and skipped it on every AP, leaving APs with a
@@ -706,7 +706,7 @@ pub unsafe fn init_syscall_msr(syscall_entry: u64) {
         RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC | RFLAGS_IOPL | RFLAGS_NT | RFLAGS_RF;
     wrmsr(IA32_SFMASK, sfmask);
 
-    // R67-8 FIX: GS base initialization moved to init_syscall_percpu()
+    // GS base initialization moved to init_syscall_percpu
     // which is called per-CPU after stack allocation. The kernel GS base
     // will point to each CPU's SyscallPerCpu structure for GS-relative
     // addressing in syscall entry/exit.
@@ -716,7 +716,7 @@ pub unsafe fn init_syscall_msr(syscall_entry: u64) {
     let efer = rdmsr(IA32_EFER);
     wrmsr(IA32_EFER, efer | EFER_SCE);
 
-    // R171-G1-01 FIX: publish "first CPU done" exactly once. The CAS both backs
+    // Publish "first CPU done" exactly once. The CAS both backs
     // `is_initialized()` and selects the single CPU allowed to emit the one-time
     // dump/log below — so the per-CPU re-programming never re-logs the KASLR-
     // sensitive LSTAR address (debug) or spams the line once per AP (release).
@@ -729,7 +729,7 @@ pub unsafe fn init_syscall_msr(syscall_entry: u64) {
         )
         .is_ok();
 
-    // R102-7 FIX: Gate LSTAR/STAR/SFMASK values behind debug_assertions.
+    // Gate LSTAR/STAR/SFMASK values behind debug_assertions.
     // These contain kernel code addresses that defeat KASLR if leaked
     // to serial console or log output in production builds.
     #[cfg(debug_assertions)]
@@ -804,7 +804,7 @@ pub struct SyscallFrame {
 /// 只能在 syscall 处理器内部调用（即 syscall_dispatcher 执行期间）。
 /// 在 syscall 处理结束后，返回的指针将无效。
 ///
-/// # R102-6 FIX: Lifetime Containment
+/// # FIX: Lifetime Containment
 ///
 /// The underlying data is only valid for the duration of the active syscall on
 /// this CPU. This function is private (`fn`, not `pub fn`) and exists solely as
@@ -816,7 +816,7 @@ pub struct SyscallFrame {
 ///
 /// 返回 Some(&SyscallFrame) 如果在 syscall 上下文中，否则返回 None
 fn get_current_syscall_frame_inner() -> Option<&'static kernel_core::SyscallFrame> {
-    // R67-8 FIX: Use current_cpu_id() instead of hardcoded slot 0
+    // Use current_cpu_id instead of hardcoded slot 0
     let cpu_id = cpu_local::current_cpu_id();
     if cpu_id >= SYSCALL_MAX_CPUS {
         return None;
@@ -832,7 +832,7 @@ fn get_current_syscall_frame_inner() -> Option<&'static kernel_core::SyscallFram
     }
 }
 
-/// R102-6 FIX: Execute a closure with the current syscall frame.
+/// Execute a closure with the current syscall frame.
 ///
 /// This is the public API for accessing the syscall frame during a syscall handler.
 /// The closure-based design prevents the frame reference from escaping beyond the
@@ -938,7 +938,7 @@ pub fn mark_debug_regs_dirty() {
     });
 }
 
-/// R172-04 FIX: stage and unconditionally commit the FS/GS bases the
+/// Stage and unconditionally commit the FS/GS bases the
 /// currently-running task must have on the MSRs.
 ///
 /// Unconditional `wrmsr` is required even with `CR4.FSGSBASE=0`: Ring-3 can
@@ -1010,12 +1010,12 @@ pub fn register_frame_callback() {
     // binding at syscall entry and republish it on the blocked-resume return tail.
     kernel_core::syscall::register_get_frame_binding_callback(get_frame_binding_inner);
     kernel_core::syscall::register_set_frame_binding_callback(set_frame_binding_inner);
-    // R172-04: the FS/GS staging writer used by arch_prctl (W3) and exec TLS reset (W4)
+    // The FS/GS staging writer used by arch_prctl (W3) and exec TLS reset (W4)
     // in kernel_core (which cannot depend on arch directly).
     kernel_core::syscall::register_stage_pending_tls_bases_callback(stage_pending_tls_bases);
 }
 
-/// R67-8 FIX: Initialize per-CPU syscall metadata and kernel GS base.
+/// Initialize per-CPU syscall metadata and kernel GS base.
 ///
 /// Must be called once per CPU after its scratch stacks are allocated.
 /// This sets up the GS-based per-CPU addressing used in syscall entry.
@@ -1041,9 +1041,9 @@ pub unsafe fn init_syscall_percpu(cpu_id: usize) {
     SYSCALL_PERCPU[cpu_id].scratch_top = (scratch_base + SYSCALL_SCRATCH_SIZE) as u64;
     SYSCALL_PERCPU[cpu_id].user_rsp_shadow = 0;
     SYSCALL_PERCPU[cpu_id].frame_ptr = 0;
-    // R67-11 FIX: Initialize syscall active flag to 0 (idle)
+    // Initialize syscall active flag to 0 (idle)
     SYSCALL_PERCPU[cpu_id].syscall_active = 0;
-    // R172-04: no staged TLS at init (kernel has FS/GS base 0 until a user task runs).
+    // No staged TLS at init (kernel has FS/GS base 0 until a user task runs).
     SYSCALL_PERCPU[cpu_id].pending_fs_base = 0;
     SYSCALL_PERCPU[cpu_id].pending_gs_base = 0;
     // Issue #109 §2.1: store 1-based CPU ID and direct PerCpuData pointer in the
@@ -1089,7 +1089,7 @@ pub unsafe fn init_syscall_percpu(cpu_id: usize) {
     // SYSCALL 入口的 SWAPGS 无法恢复 per-CPU 指针，引发 DOUBLE FAULT。
     asm!("swapgs", options(nostack, preserves_flags));
 
-    // P1-A: mark THIS CPU ready for GS entry-state checks (per-CPU bit).
+    // Mark THIS CPU ready for GS entry-state checks (per-CPU bit).
     if cpu_id < 64 {
         SYSCALL_GS_READY_MASK.fetch_or(1u64 << cpu_id, core::sync::atomic::Ordering::Release);
     }
@@ -1492,14 +1492,14 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // ========================================
         // 阶段 1: SMAP 安全 & SWAPGS & 保存用户 RSP
         // ========================================
-        // R101-6 FIX: Replace NOPs with CLAC for explicit SMAP defense-in-depth.
+        // Replace NOPs with CLAC for explicit SMAP defense-in-depth.
         //
         // Although SFMASK includes RFLAGS_AC (so hardware clears AC on SYSCALL entry),
         // using CLAC here provides redundant protection and makes the security intent
         // explicit for future maintainers. CLAC is part of the SMAP instruction set
         // (same as STAC) and is guaranteed to be available on any CPU with SMAP support.
         //
-        // R102-5 FIX: SMAP is a hard boot requirement for Zero-OS (enforced by
+        // SMAP is a hard boot requirement for Zero-OS (enforced by
         // `require_smap_support()` during early boot). Since SMAP support is guaranteed
         // at this point, CLAC is always a valid instruction and will never #UD.
         // The kernel uses STAC/CLAC throughout usercopy paths (UserAccessGuard) and
@@ -1520,11 +1520,11 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // User-origin entry: switch to this CPU's kernel GS base and fence
         // speculation.  The active-bit reservation is deliberately the first
         // memory operation after SWAPGS, before user-RSP/scratch metadata.
-        // R188-U33-1 FIX: `lock bts` is atomic and preserves every user GPR,
+        // `lock bts` is atomic and preserves every user GPR,
         // unlike the old `cmpxchg` sequence which had to clobber RAX/RDX.
         // A set bit means another entry owns the trampoline; return directly
         // to user mode without touching the owner's state.
-        // R67-8 FIX: After SWAPGS, GS points to this CPU's SyscallPerCpu structure
+        // After SWAPGS, GS points to this CPU's SyscallPerCpu structure
         "swapgs",
         "lfence",
 
@@ -1534,14 +1534,14 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "lock bts qword ptr gs:[{percpu_syscall_active}], 0",
         "jc 7f",
 
-        // R67-8 FIX: Use GS-relative addressing instead of hardcoded slot 0
+        // Use GS-relative addressing instead of hardcoded slot 0
         // GS:PERCPU_USER_RSP_OFFSET points to this CPU's user_rsp_shadow field
         "mov qword ptr gs:[{percpu_user_rsp}], rsp",   // 保存用户 RSP 到 per-CPU 暂存区
 
         // ========================================
         // 阶段 2: 切换到临时栈（mitigation_check 校验的 10 指令入口序言）
         // ========================================
-        // R67-8 FIX: Load this CPU's pre-computed scratch stack top via GS
+        // Load this CPU's pre-computed scratch stack top via GS
         "mov rsp, qword ptr gs:[{percpu_scratch_top}]", // 使用 per-CPU 临时栈
         "cld",                                      // 清除方向标志
 
@@ -1574,7 +1574,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         //   [TSS RSP0]        <- 内核栈顶（向下对齐到 64B 满足 XSAVE64/XRSTOR64）
         //   [FPU save area]   <- 832 字节（13 * 64），64B 对齐
         //   [syscall frame]   <- 128 字节（2 * 64），64B 对齐
-        "and rsp, -64",                             // N3.5: 保证 64B 对齐
+        "and rsp, -64",                             // 保证 64B 对齐
         "sub rsp, {fpu_save_size}",                 // 832B FPU/XSAVE 保存区
         "sub rsp, {frame_size}",                    // 128B 通用寄存器帧
 
@@ -1617,7 +1617,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // `rt_sigreturn`/`setup_rt_sigframe`, which materialize/commit hardware FPU
         // on demand under `without_interrupts`.
 
-        // R67-8 FIX: 保存 syscall 帧指针供 clone/fork 使用 (via GS)
+        // 保存 syscall 帧指针供 clone/fork 使用 (via GS)
         "mov qword ptr gs:[{percpu_frame_ptr}], r12",
 
         // ========================================
@@ -1639,14 +1639,14 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
 
         "add rsp, 16",                              // 清理栈参数 + 对齐填充
 
-        // R67-8 FIX: 清除 syscall 帧指针（syscall 处理完成）(via GS)
+        // 清除 syscall 帧指针（syscall 处理完成）(via GS)
         "mov qword ptr gs:[{percpu_frame_ptr}], 0",
 
-        // R67-11 FIX: 正常路径跳转到公共退出
+        // 正常路径跳转到公共退出
         "jmp 4f",
 
         // ========================================
-        // R67-11 FIX: 公共退出路径
+        // 公共退出路径
         // ========================================
         "4:",
 
@@ -1656,7 +1656,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "cli",                                      // 禁用中断
 
         // ========================================
-        // R67-11 FIX: release the active bit.  Nested entries never reach
+        // Release the active bit. Nested entries never reach
         // this epilogue: they use the register-only paths at labels 7/8.
         "mov qword ptr gs:[{percpu_syscall_active}], 0",  // 释放标志
 
@@ -1700,16 +1700,16 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "mov r9,  [r12 + {off_r9}]",
         "mov r10, [r12 + {off_r10}]",
 
-        // R67-9 FIX: Mask RFLAGS to remove privileged bits before SYSRET
-        // R192-6: clear RFLAGS_USER_CLEAR = IOPL(12-13), NT(14), RF(16), VM(17),
+        // Mask RFLAGS to remove privileged bits before SYSRET
+        // Clear RFLAGS_USER_CLEAR = IOPL(12-13), NT(14), RF(16), VM(17),
         // AC(18), VIF(19), VIP(20); mask ~0x1F7000 = 0xFFFFFFFFFFE08FFF
         // Set: IF(9) to enable interrupts in user mode
         // Note: x86-64 AND r64,imm only accepts 32-bit sign-extended immediates,
         // so we must load the mask into a register first (use r13 as scratch)
         "mov r11, [r12 + {off_r11}]",               // 用户 RFLAGS
-        "movabs r13, {rflags_user_mask}",           // R67-9: Load mask into scratch
-        "and r11, r13",                             // R67-9: Clear privileged bits
-        "or  r11, {rflags_if}",                     // R67-9: Ensure IF is set
+        "movabs r13, {rflags_user_mask}",           // Load mask into scratch
+        "and r11, r13",                             // Clear privileged bits
+        "or  r11, {rflags_if}",                     // Ensure IF is set
         "mov r13, [r12 + {off_r13}]",
         "mov r14, [r12 + {off_r14}]",
         "mov r15, [r12 + {off_r15}]",
@@ -1748,7 +1748,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "sysretq",                                  // 返回用户态
 
         // ========================================
-        // R35-SYSRET-1 FIX: 回退路径 - 终止进程而非尝试返回
+        // 回退路径 - 终止进程而非尝试返回
         // ========================================
         // 当检测到非规范或高半区 RIP/RSP 时，不执行 swapgs/iretq，
         // 因为使用攻击者提供的无效地址会导致 #GP 并在错误的 GS 状态下处理。
@@ -1763,7 +1763,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "call {bad_return}",                        // syscall_bad_return() 不返回
 
         // ========================================
-        // R188-U33-1: register-only nested-entry exits
+        // Register-only nested-entry exits
         // ========================================
         // Label 7 handles a second user-origin entry while the active bit is
         // owned.  The hardware left RSP on the user stack, so no stack switch
@@ -1788,22 +1788,22 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "jmp rcx",
 
         // 符号绑定
-        // R67-8 FIX: Use GS-relative offsets instead of hardcoded slot 0
+        // Use GS-relative offsets instead of hardcoded slot 0
         percpu_user_rsp = const PERCPU_USER_RSP_OFFSET,
         percpu_scratch_top = const PERCPU_SCRATCH_TOP_OFFSET,
         percpu_frame_ptr = const PERCPU_FRAME_PTR_OFFSET,
-        // R67-11 FIX: Offset for nested syscall detection flag
+        // Offset for nested syscall detection flag
         percpu_syscall_active = const PERCPU_SYSCALL_ACTIVE_OFFSET,
         // H.3 KPTI: Per-CPU dual-CR3 offsets for entry/exit CR3 switching
         percpu_kpti_kernel_cr3 = const PERCPU_KPTI_KERNEL_CR3_OFFSET,
         percpu_kpti_user_cr3 = const PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_kpti_tmp = const PERCPU_KPTI_TMP_OFFSET,
-        // R67-11 FIX: Error code for nested syscall rejection (-EBUSY = -16)
+        // Error code for nested syscall rejection (-EBUSY = -16)
         nested_err = const SYSCALL_NESTED_ERROR,
         frame_size = const SYSCALL_FRAME_SIZE,
         fpu_save_size = const FPU_SAVE_AREA_SIZE,
-        // R67-9 FIX: RFLAGS mask to clear privileged bits
-        // R192-6 FIX: the named clear set; the old literal ~0x1D3000 kept NT/VM.
+        // RFLAGS mask to clear privileged bits
+        // The named clear set; the old literal ~0x1D3000 kept NT/VM.
         rflags_user_mask = const RFLAGS_USER_MASK,
         // Ensure IF is set for user mode
         rflags_if = const 0x200u64,
@@ -1830,7 +1830,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
 }
 
 // ============================================================================
-// R35-SYSRET-1 FIX: Fatal handler for invalid SYSRET targets
+// Fatal handler for invalid SYSRET targets
 // ============================================================================
 
 /// Fatal handler for invalid SYSRET targets (non-canonical or high-half RIP/RSP).
@@ -1859,10 +1859,10 @@ extern "C" fn syscall_bad_return(user_rip: u64, user_rsp: u64) -> ! {
     // Terminate the current process with SIGSEGV-style exit code
     if let Some(pid) = kernel_core::process::current_pid() {
         // Exit code 128 + 11 = 139 (SIGSEGV)
-        // R116-3 FIX: Do NOT call cleanup_zombie() on self — it frees
+        // Do NOT call cleanup_zombie on self — it frees
         // the active CR3 page tables and kernel stack while we are still
         // executing on them. Parent will reap via waitpid.
-        // R117-1 FIX: Use centralized terminate_self_and_halt().
+        // Use centralized terminate_self_and_halt.
         kernel_core::process::terminate_self_and_halt(pid, 139);
     }
 

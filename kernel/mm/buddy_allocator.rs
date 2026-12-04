@@ -558,7 +558,7 @@ pub struct BuddyAllocator {
     /// 空闲页数
     free_pages: usize,
 
-    /// R167-B: pages permanently reserved out of the allocator.
+    /// Pages permanently reserved out of the allocator.
     ///
     /// Reserved pages are marked allocated in `bitmap` with `alloc_order == 0`,
     /// so they are never placed in a free list, never handed out by
@@ -584,7 +584,7 @@ impl BuddyAllocator {
         Self::new_with_reservations(base_addr, size, &[])
     }
 
-    /// R167-B: Create a Buddy allocator with permanent physical reservations.
+    /// Create a Buddy allocator with permanent physical reservations.
     ///
     /// Each `reserved` entry is `(absolute_phys_start, len_bytes)`. Reserved
     /// ranges are clamped to the managed window `[base_addr, base_addr + size)`
@@ -751,7 +751,7 @@ impl BuddyAllocator {
         Ok(allocator)
     }
 
-    /// R167-B: Permanently withhold reserved physical ranges from the allocator.
+    /// Permanently withhold reserved physical ranges from the allocator.
     ///
     /// Marks each reserved page allocated in `bitmap` while leaving its
     /// `alloc_order` at 0. The combination means a reserved page is (a) never
@@ -762,7 +762,7 @@ impl BuddyAllocator {
     fn mark_reserved_ranges(&mut self, reserved: &[(u64, u64)]) {
         let region_start = self.base_addr.as_u64();
         // Multiply in u64 space so the byte count cannot wrap in usize for a
-        // pathological total_pages (R167 review hardening). total_pages is bounded
+        // pathological total_pages (review hardening). total_pages is bounded
         // by the selected region size in practice, but this keeps the public
         // constructor robust for any caller.
         let region_bytes = self.total_pages as u64 * PAGE_SIZE as u64;
@@ -783,7 +783,7 @@ impl BuddyAllocator {
             // Intersect with the window and convert to in-window byte OFFSETS.
             // Both offsets lie in [0, region_bytes], so the page math below is
             // overflow-free and avoids the absolute-address `align_up` saturation
-            // edge near u64::MAX (R167 Codex review). The intersection is
+            // edge near u64::MAX (Codex review). The intersection is
             // non-empty, so rel_start < rel_end.
             let rel_start = phys_start.max(region_start) - region_start;
             let rel_end = phys_end.min(region_end) - region_start;
@@ -791,7 +791,7 @@ impl BuddyAllocator {
             // Round OUTWARD to whole pages: floor(start), ceil(end), so any frame
             // even partially covered by the reservation is fully withheld. The
             // ceil is written as div + remainder-bump (not `rel_end + page - 1`)
-            // so it cannot wrap even if rel_end were near u64::MAX (R167 review).
+            // so it cannot wrap even if rel_end were near u64::MAX (review).
             let start_idx = (rel_start / page) as usize;
             let end_idx = ((rel_end / page) as usize + usize::from(!rel_end.is_multiple_of(page)))
                 .min(self.total_pages);
@@ -809,7 +809,7 @@ impl BuddyAllocator {
 
     /// 初始化内存区域
     ///
-    /// R167-B: builds the free lists from the maximal runs of **non-reserved**
+    /// Builds the free lists from the maximal runs of **non-reserved**
     /// pages. Each run is decomposed into buddy-aligned power-of-two blocks, so
     /// no free block ever spans a reserved page. With no reservations this
     /// reproduces the original greedy decomposition exactly.
@@ -833,7 +833,7 @@ impl BuddyAllocator {
         Ok(())
     }
 
-    /// R167-B: decompose a non-reserved page run `[start_idx, end_idx)` into
+    /// Decompose a non-reserved page run `[start_idx, end_idx)` into
     /// buddy-aligned power-of-two blocks and push them onto the free lists.
     fn add_free_run(&mut self, mut start_idx: usize, end_idx: usize) -> Result<(), BuddyInitError> {
         while start_idx < end_idx {
@@ -1046,7 +1046,7 @@ impl BuddyAllocator {
     /// 调用者必须确保该帧确实是之前分配的，且未被双重释放
     pub fn free_pages(&mut self, frame: PhysFrame, order: usize) {
         if let Err(error) = self.try_free_pages(frame, order) {
-            // R188-U26-2 FIX: never silently discard a failed deallocation.
+            // Never silently discard a failed deallocation.
             // Quarantine only when the allocator's own metadata is corrupt;
             // a caller-supplied wrong order/address is a rejected request and
             // must not strand every otherwise-valid allocation.
@@ -1402,7 +1402,7 @@ impl BuddyAllocator {
         AllocatorStats {
             total_pages: self.total_pages,
             free_pages: self.free_pages,
-            // R167-B: reserved pages are unavailable, so they count as "used"
+            // Reserved pages are unavailable, so they count as "used"
             // (used_pages == total - free). Consumers reading used/free as
             // capacity therefore see reserved frames as occupied, which is
             // accurate — they can never be allocated.
@@ -1431,7 +1431,7 @@ impl BuddyAllocator {
     }
 }
 
-/// R167-B: largest buddy order whose block both fits in `remaining` pages and
+/// Largest buddy order whose block both fits in `remaining` pages and
 /// is aligned at `start_idx`. Caps at `ORDER_COUNT - 1`. Always returns a valid
 /// order (0 fits because `remaining >= 1` and every index is 1-aligned).
 fn largest_aligned_order(start_idx: usize, remaining: usize) -> usize {
@@ -1451,7 +1451,7 @@ fn largest_aligned_order(start_idx: usize, remaining: usize) -> usize {
 pub struct AllocatorStats {
     pub total_pages: usize,
     pub free_pages: usize,
-    /// R167-B: pages permanently withheld from allocation (heap, kernel image,
+    /// Pages permanently withheld from allocation (heap, kernel image,
     /// framebuffer, firmware ranges). Included in `used_pages`.
     pub reserved_pages: usize,
     pub used_pages: usize,
@@ -2250,7 +2250,7 @@ impl PcpBuddyPool {
         let (count, zeroed_mask) = refill_result?;
         self.stat_refills.fetch_add(1, Ordering::Relaxed);
 
-        // N3.1c: proactive low-watermark reclaim strictly OUTSIDE buddy locks
+        // Proactive low-watermark reclaim strictly OUTSIDE buddy locks
         // on the cold refill path (zero overhead on PCP fast path hits).
         if run_oom {
             let wm = LOW_WATERMARK_PAGES.load(Ordering::Relaxed);
@@ -2867,7 +2867,7 @@ impl PcpBuddyPool {
             return Err(AllocError::Exhausted);
         }
 
-        // N3.1c: direct reclaim of clean page-cache + cached empty slabs before
+        // Direct reclaim of clean page-cache + cached empty slabs before
         // escalating to OOM kill (runs strictly outside buddy locks).
         let reclaimed = invoke_low_watermark_reclaim(pages_needed.max(LOW_WATERMARK_RECLAIM_BATCH));
         if reclaimed > 0 {
@@ -2880,7 +2880,7 @@ impl PcpBuddyPool {
         }
 
         oom_killer::on_allocation_failure(pages_needed);
-        // RF178-4: run reclaim only after releasing BUDDY_ALLOCATOR so recovery
+        // Run reclaim only after releasing BUDDY_ALLOCATOR so recovery
         // cannot recursively acquire the allocator guard.
         oom_killer::poll_and_handle_oom();
         let _ = self.drain_all_pcp(cpu_limit);
@@ -3474,7 +3474,7 @@ fn invoke_low_watermark_reclaim(target_pages: usize) -> usize {
 /// 全局 Buddy + PCP 物理页分配器实例
 static GLOBAL_BUDDY: PcpBuddyPool = PcpBuddyPool::new();
 
-/// RF178-12: borrow the physical allocator without waiting or invoking OOM
+/// Borrow the physical allocator without waiting or invoking OOM
 /// recovery. Intended for bounded synchronous exception work that must either
 /// complete with one allocator ownership interval or fail closed. Keeping the
 /// guard across the callback also makes rollback frees infallible with respect
@@ -3593,12 +3593,12 @@ fn publish_buddy_allocator(allocator: BuddyAllocator) -> Result<(), BuddyInitErr
     let _ = configure_low_watermark(total_pages);
 
     klog_always!("Buddy allocator initialized:");
-    // R132-3 FIX: Use kprintln! (debug-only) to avoid leaking physical memory base
+    // Use kprintln! (debug-only) to avoid leaking physical memory base
     // address in release builds. Same kptr-safety policy as R130-5 and R131-8.
     kprintln!("  Base address: 0x{:x}", base_addr);
     klog_always!("  Size: {} MB", size / (1024 * 1024));
     klog_always!("  Total pages: {}", total_pages);
-    // R167-B: surface the reservation accounting so a misconfigured reservation
+    // Surface the reservation accounting so a misconfigured reservation
     // (e.g. the whole region withheld) is visible in the boot log.
     klog_always!("  Reserved pages: {}", reserved_pages);
     klog_always!("  Free pages: {}", free_pages);
@@ -3798,7 +3798,7 @@ pub fn try_free_physical_pages_nonblocking(
 }
 
 pub fn free_physical_pages(frame: PhysFrame, count: usize) {
-    // R100-4 FIX: count=0 must be a no-op; 0.next_power_of_two() == 1
+    // Count=0 must be a no-op; 0.next_power_of_two == 1
     // which would silently free 1 page.
     if count == 0 {
         return;
@@ -3911,7 +3911,7 @@ pub fn run_self_test() {
     kprintln!("All Buddy allocator tests passed!");
 }
 
-/// R167-B: Self-test for reservation-aware construction.
+/// Self-test for reservation-aware construction.
 ///
 /// Builds an allocator over a 1 MiB region with a 256 KiB reserved hole in the
 /// middle, then drains every allocatable single page. Verifies, order-

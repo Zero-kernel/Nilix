@@ -56,7 +56,7 @@ fn translate(
 }
 
 fn assert_low_mapping_safe(mapping: Option<(u64, bool)>) {
-    // RF192-2 FIX: Approach A permits user allocations at low virtual addresses.
+    // Approach A permits user allocations at low virtual addresses.
     // Only a retained supervisor alias violates this probe's boundary contract.
     assert!(
         !mapping.is_some_and(|(_, accessible)| !accessible),

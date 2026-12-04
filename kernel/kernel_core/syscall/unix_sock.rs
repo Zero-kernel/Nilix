@@ -1,4 +1,4 @@
-//! Syscall family module: `AF_UNIX` / `socketpair` / `SCM_RIGHTS` (N4.1).
+//! Syscall family module: `AF_UNIX` / `socketpair` / `SCM_RIGHTS`.
 //!
 //! Bridges Linux x86_64 socket syscalls for `AF_UNIX` descriptors to
 //! `crate::unix_socket`, preserving Nilix's exact capability, LSM, heap
@@ -229,7 +229,7 @@ pub(super) fn write_msghdr_out_fields_full(
 }
 
 // ============================================================================
-// Handle Lookup & Preflight Publication (RF180-37)
+// Handle Lookup & Preflight Publication
 // ============================================================================
 
 /// Returns `Some((cap_id, unix_id, nonblock))` iff `fd` is a `UnixSocketFile`.
@@ -834,7 +834,7 @@ pub(super) fn sys_socketpair(
         (proc.capability_table_authority(), proc.shared_credentials())
     };
 
-    // RF180-37: acquire ONE CredentialAuthorization and derive the second so
+    // Acquire ONE CredentialAuthorization and derive the second so
     // a concurrent setuid/credentials writer can never deadlock against two
     // independent begin_authorization() calls on the same thread.
     let auth0 = credentials.begin_authorization();
@@ -1233,7 +1233,7 @@ pub(super) fn sys_unix_sendto_resolved(
     // Single-allocation path for DGRAM/SEQPACKET and fallback stream sends.
     let data = if len > 0 {
         validate_user_ptr(buf, len)?;
-        // RF180/R186: pre-admit exact payload storage BEFORE allocating.
+        // Pre-admit exact payload storage BEFORE allocating.
         let mut admitted = AdmittedVec::try_zeroed(HeapClass::SocketPayload, len)
             .map_err(|_| SyscallError::ENOMEM)?;
         copy_from_user(admitted.as_mut_slice(), buf)?;

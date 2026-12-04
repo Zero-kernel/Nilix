@@ -115,7 +115,7 @@ pub struct FramebufferWriter {
     bg_pixel: u32,
     /// Whether framebuffer is initialized
     initialized: bool,
-    /// R24-8 fix: Validated framebuffer size in bytes
+    /// Validated framebuffer size in bytes
     /// All pixel writes must stay within this bound
     fb_size: usize,
     /// Logical text-cell ring buffer (O(1) scroll without MMIO VRAM reads)
@@ -165,7 +165,7 @@ impl FramebufferWriter {
 
     /// Initialize with framebuffer info
     pub fn init(&mut self, info: &FramebufferInfo) {
-        // R24-8 fix: Validate framebuffer dimensions before using
+        // Validate framebuffer dimensions before using
         // Check that stride * height (in bytes) doesn't exceed provided size
         // stride is in pixels, so multiply by 4 for bytes
         let stride_bytes = (info.stride as usize).saturating_mul(4);
@@ -223,7 +223,7 @@ impl FramebufferWriter {
         self.scroll_pending = false;
         self.last_flush_tsc = read_tsc();
         self.initialized = true;
-        // R24-8 fix: Store validated framebuffer size for bounds checking
+        // Store validated framebuffer size for bounds checking
         self.fb_size = info.size;
 
         // Store framebuffer info for security module to access
@@ -265,7 +265,7 @@ impl FramebufferWriter {
         let last_row_end = base_offset
             .saturating_add((CHAR_HEIGHT - 1).saturating_mul(stride))
             .saturating_add(CHAR_WIDTH * 4);
-        // R24-8 fix: verify entire 8x16 glyph stays within validated framebuffer bounds.
+        // Verify entire 8x16 glyph stays within validated framebuffer bounds.
         if last_row_end > self.fb_size {
             return;
         }
@@ -347,7 +347,7 @@ impl FramebufferWriter {
         // Fast fill: write entire framebuffer
         let total_bytes = self.height as usize * self.stride as usize;
 
-        // R24-8 fix: Clamp to validated framebuffer size
+        // Clamp to validated framebuffer size
         let safe_bytes = total_bytes.min(self.fb_size);
         let pixel_value = self.bg_pixel;
 
@@ -518,11 +518,11 @@ impl fmt::Write for FramebufferWriter {
 
 /// Global framebuffer writer.
 ///
-/// R190-7: lock it only inside `vga_buffer::with_display`, which detects
+/// Lock it only inside `vga_buffer::with_display`, which detects
 /// same-CPU re-entry (it keeps the caller's IRQ state).
 pub static WRITER: Mutex<FramebufferWriter> = Mutex::new(FramebufferWriter::new());
 
-/// R190-7 FIX: lock-free mirror of `WRITER.initialized`, so every print no
+/// Lock-free mirror of `WRITER.initialized`, so every print no
 /// longer takes the writer lock just to choose a backend.
 static FB_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of `WRITER.scroll_pending` for cheap 60 Hz tail flushes.
@@ -552,7 +552,7 @@ pub fn get_framebuffer_region() -> Option<(u64, usize)> {
     }
 }
 
-/// D0-ISO-1 Approach A (R192-RES-1): draw through `virt`, a high-half mapping
+/// D0-ISO-1 Approach A: draw through `virt`, a high-half mapping
 /// of the first `mapped_len` bytes of the framebuffer (at least the drawn
 /// region). Its identity address exists only in the boot page table; user
 /// address spaces carry no identity map.

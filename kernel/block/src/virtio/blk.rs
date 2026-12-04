@@ -67,7 +67,7 @@ pub fn timeout_leaked_count() -> usize {
 }
 
 // ============================================================================
-// Request wait policy (R189-1 FIX)
+// Request wait policy
 // ============================================================================
 //
 // The synchronous request loops below bounded every request with a fixed
@@ -122,7 +122,7 @@ impl RequestWait {
     }
 }
 
-/// R189-1 FIX: continue a synchronous wait only while the request can still be
+/// Continue a synchronous wait only while the request can still be
 /// completed: it is still pending, the used ring is not quarantined, and the
 /// no-progress budget is not spent.
 ///
@@ -166,7 +166,7 @@ fn request_op_name(is_write: bool) -> &'static str {
 }
 
 // ============================================================================
-// DMA Address Translation (R28-1 Fix)
+// DMA Address Translation
 // ============================================================================
 
 /// Translate a kernel virtual address to a DMA-safe physical address.
@@ -216,7 +216,7 @@ pub struct VirtQueue {
     free_head: AtomicU16,
     /// Free descriptor stack.
     free_list: Mutex<Vec<u16>>,
-    /// R66-6 FIX: Allocation bitmap for double-free detection.
+    /// Allocation bitmap for double-free detection.
     /// True = descriptor is allocated, False = descriptor is free.
     alloc_bitmap: Mutex<Vec<bool>>,
     /// Last seen used index.
@@ -242,7 +242,7 @@ impl VirtQueue {
     /// Calculate the size needed for a virtqueue.
     fn calc_size(queue_size: u16) -> usize {
         let desc_size = core::mem::size_of::<VringDesc>() * queue_size as usize;
-        // R152-18 FIX: Include +2 for used_event/avail_event per VirtIO spec
+        // Include +2 for used_event/avail_event per VirtIO spec
         let avail_size = 4 + 2 * queue_size as usize + 2; // flags + idx + ring + used_event
         let used_size = 4 + 8 * queue_size as usize + 2; // flags + idx + ring + avail_event
 
@@ -275,7 +275,7 @@ impl VirtQueue {
         notify_off: u16,
     ) -> Result<Self, BlockError> {
         let desc_size = core::mem::size_of::<VringDesc>() * queue_size as usize;
-        // R152-18 FIX: Include +2 for used_event per VirtIO spec
+        // Include +2 for used_event per VirtIO spec
         let avail_size = 4 + 2 * queue_size as usize + 2;
 
         // Calculate aligned offsets
@@ -292,7 +292,7 @@ impl VirtQueue {
         let avail = (avail_phys + mm::PHYSICAL_MEMORY_OFFSET) as *mut VringAvail;
         let used = (used_phys + mm::PHYSICAL_MEMORY_OFFSET) as *mut VringUsed;
 
-        // R180-27 FIX: construct every heap-backed queue index before device
+        // Construct every heap-backed queue index before device
         // publication. Length/capacity are then fixed for the queue lifetime.
         let mut free_list = Vec::new();
         free_list
@@ -308,7 +308,7 @@ impl VirtQueue {
             .map_err(|_| BlockError::NoMem)?;
         alloc_bitmap.resize(queue_size as usize, false);
 
-        // R66-3 FIX: Zero out entire ring structures, not just 1 byte.
+        // Zero out entire ring structures, not just 1 byte.
         // Previously only 1 byte was zeroed, leaving uninitialized memory
         // exposed to device DMA (info leak) and causing random ring state.
         core::ptr::write_bytes(desc, 0, queue_size as usize);
@@ -337,7 +337,7 @@ impl VirtQueue {
     }
 
     /// Allocate a descriptor from the free list.
-    /// R66-6 FIX: Track allocation in bitmap for double-free detection.
+    /// Track allocation in bitmap for double-free detection.
     fn alloc_desc(&self) -> Option<u16> {
         if self.fatal.load(Ordering::Acquire) {
             return None;
@@ -353,7 +353,7 @@ impl VirtQueue {
     }
 
     /// Free a descriptor back to the free list.
-    /// R66-6 FIX: Check bitmap to detect and prevent double-free.
+    /// Check bitmap to detect and prevent double-free.
     fn free_desc(&self, idx: u16) {
         // Bounds check
         if idx >= self.size {
@@ -401,7 +401,7 @@ impl VirtQueue {
 
     /// Push a descriptor chain to the available ring.
     unsafe fn push_avail(&self, head: u16) {
-        // R156-15 + R157-8 FIX: Runtime bounds check (defense-in-depth).
+        // Runtime bounds check (defense-in-depth).
         if self.fatal.load(Ordering::Acquire) || self.size == 0 || head >= self.size {
             return;
         }
@@ -421,11 +421,11 @@ impl VirtQueue {
     }
 
     /// Pop a used entry.
-    /// R66-5 FIX: Validate used.idx to detect malicious device behavior:
+    /// Validate used.idx to detect malicious device behavior:
     /// - Large jumps (more entries than queue size)
     /// - Rollback attacks (used_idx going backwards)
     fn pop_used(&self) -> Option<VringUsedElem> {
-        // R189-1 FIX: a quarantined queue yields no completions until
+        // A quarantined queue yields no completions until
         // reset_device rebuilds the ring state. Short-circuit before touching
         // the malformed device-controlled state, so a persistent violation
         // cannot re-emit its SECURITY diagnostic on every poll iteration.
@@ -442,11 +442,11 @@ impl VirtQueue {
                 return None;
             }
 
-            // R66-5 FIX: Calculate pending entries with wrapping arithmetic
+            // Calculate pending entries with wrapping arithmetic
             // pending = used_idx - last (handling u16 wrap)
             let pending = used_idx.wrapping_sub(last);
 
-            // R66-5 FIX: Validate that pending entries don't exceed queue size
+            // Validate that pending entries don't exceed queue size
             // A malicious device could set used_idx to arbitrary values
             if pending > self.size {
                 // Possible attack: device reported too many completions or rolled back
@@ -472,7 +472,7 @@ impl VirtQueue {
             let ring_ptr = used.ring.as_ptr();
             let elem = read_volatile(ring_ptr.add(ring_idx));
 
-            // R66-5 FIX: Validate that the returned descriptor ID is within bounds
+            // Validate that the returned descriptor ID is within bounds
             if elem.id >= self.size as u32 {
                 klog!(
                     Error,
@@ -513,7 +513,7 @@ impl VirtQueue {
         self.fatal.load(Ordering::Acquire)
     }
 
-    /// R189-2 FIX: reject a used-ring entry that cannot be reconciled with any
+    /// Reject a used-ring entry that cannot be reconciled with any
     /// in-flight request and quarantine the queue until `reset_device` rebuilds
     /// the ring state.
     ///
@@ -549,14 +549,14 @@ pub struct VirtioBlkDevice {
     /// PCI identity retained for fail-closed bus-master shutdown on reset failure.
     /// MMIO transports have no PCI command register and store `None`.
     pci_id: Option<PciDeviceId>,
-    /// R105-3 FIX: Owned DMA buffer for virtqueue memory.
+    /// Owned DMA buffer for virtqueue memory.
     /// Keeps the IOMMU mapping alive for the device's lifetime without mem::forget.
     /// Field is intentionally never read — held purely for RAII lifetime management.
     #[allow(dead_code)]
     virtqueue_dma: DmaBuffer,
     /// Virtqueue for requests.
     queue: VirtQueue,
-    /// KSA-019: checked byte capacity and logical-sector units.
+    /// Checked byte capacity and logical-sector units.
     geometry: BlockGeometry,
     /// Read-only flag.
     read_only: bool,
@@ -564,13 +564,13 @@ pub struct VirtioBlkDevice {
     features: u64,
     /// Lock for synchronous operations.
     lock: Mutex<()>,
-    /// R106-3: Set when the device has failed or is being reset to reject new I/O quickly.
+    /// Set when the device has failed or is being reset to reject new I/O quickly.
     device_failed: AtomicBool,
     /// Request buffers (header + status).
     req_buffers: Mutex<Vec<RequestBuffer>>,
     /// Legacy-only (no IOMMU active) single-slot reusable DMA bounce buffers
     /// avoiding per-I/O buddy alloc/scrub/free when `mm::dma::is_iommu_legacy()`.
-    /// Cleared and bypassed immediately whenever IOMMU is probing/active/failed (R94-13).
+    /// Cleared and bypassed immediately whenever IOMMU is probing/active/failed.
     legacy_dma_pool: Mutex<LegacyDmaPool>,
     /// R180-27/D1: aggregate charge for every ordinary-heap allocation owned
     /// by this device. Kept last so owned buffers are destroyed first.
@@ -611,11 +611,11 @@ struct RequestBuffer {
     status: u8,
     /// In use flag.
     in_use: bool,
-    /// R39-1 FIX: In-flight tracking metadata for safe completion handling.
+    /// In-flight tracking metadata for safe completion handling.
     pending: Option<RequestMeta>,
 }
 
-/// R39-1 FIX: Metadata tracked per in-flight request to safely pair completions.
+/// Metadata tracked per in-flight request to safely pair completions.
 ///
 /// This structure stores all information needed to correctly free resources
 /// when a completion arrives, preventing UAF on stale completions.
@@ -639,7 +639,7 @@ struct RequestMeta {
     abandoned: bool,
 }
 
-/// RF178-39 FIX: direction-safe borrowed payload for synchronous I/O.
+/// Direction-safe borrowed payload for synchronous I/O.
 /// Writes stay immutable and no longer require an infallible caller-buffer clone.
 enum SyncRequestData<'a> {
     Read(&'a mut [u8]),
@@ -756,7 +756,7 @@ impl VirtioBlkDevice {
         virt_offset: u64,
         name: &str,
     ) -> Result<Arc<Self>, BlockError> {
-        // RF180-21 FIX: BME is already enabled when PCI probing reaches this
+        // BME is already enabled when PCI probing reaches this
         // function.  Do not negotiate against a device that merely accepted a
         // one-shot status=0 write: require the reset acknowledgement before any
         // queue ownership is constructed or published.
@@ -802,7 +802,7 @@ impl VirtioBlkDevice {
             return Err(BlockError::NotSupported);
         }
 
-        // R186-6: capacity is the only mandatory virtio-blk config field. Read
+        // Capacity is the only mandatory virtio-blk config field. Read
         // exactly its eight bytes so a spec-valid minimal device-config window is
         // accepted. `blk_size` lives at offset 20 and is required/read only when
         // VIRTIO_BLK_F_BLK_SIZE was actually negotiated.
@@ -887,7 +887,7 @@ impl VirtioBlkDevice {
             }
         };
 
-        // R180-27: Finish every fallible ordinary-heap allocation before the
+        // Finish every fallible ordinary-heap allocation before the
         // queue is published to the device.  Both containers retain fixed
         // capacity for the device lifetime, so request completion and
         // descriptor return never need to grow them under pressure.
@@ -915,7 +915,7 @@ impl VirtioBlkDevice {
         // Allocate queue memory (simplified: use high physical memory)
         // In a real implementation, this would use a proper DMA allocator
         let queue_mem_size = VirtQueue::calc_size(queue_size);
-        // R105-3 FIX: Keep DmaBuffer ownership instead of extracting phys + forget.
+        // Keep DmaBuffer ownership instead of extracting phys + forget.
         let virtqueue_dma = match Self::alloc_dma_memory(queue_mem_size) {
             Ok(dma) => dma,
             Err(error) => {
@@ -1089,7 +1089,7 @@ impl VirtioBlkDevice {
 
     /// Allocate DMA-able memory using the unified DMA allocator with IOMMU mapping.
     ///
-    /// R105-3 FIX: Returns the `DmaBuffer` directly so ownership can be retained
+    /// Returns the `DmaBuffer` directly so ownership can be retained
     /// by the caller, avoiding `core::mem::forget` and ensuring the IOMMU mapping
     /// is automatically cleaned up when the device is dropped.
     fn alloc_dma_memory(size: usize) -> Result<DmaBuffer, BlockError> {
@@ -1103,7 +1103,7 @@ impl VirtioBlkDevice {
         }
     }
 
-    /// R39-1 FIX: Match a used ring entry to the correct request and complete it.
+    /// Match a used ring entry to the correct request and complete it.
     ///
     /// This method finds the request that corresponds to the given `used.id`,
     /// frees its resources correctly, and returns the completion result.
@@ -1124,7 +1124,7 @@ impl VirtioBlkDevice {
         }) {
             Some(entry) => entry,
             None => {
-                // R189-2 FIX: an unreconcilable completion is a device protocol
+                // An unreconcilable completion is a device protocol
                 // violation, not something to skip.  Skipping it drains the
                 // inner used-ring loop without charging the watchdog, so a
                 // hostile device could hold this loop (and the device lock)
@@ -1166,7 +1166,7 @@ impl VirtioBlkDevice {
         // Read status from DMA buffer
         let status = unsafe { core::ptr::read(header_status_dma.virt_ptr().add(header_size)) };
 
-        // KSA-018: only owned DMA leaves completion. Caller copy-back happens
+        // Only owned DMA leaves completion. Caller copy-back happens
         // later through do_request's still-live mutable slice, never a raw address.
         let completion = finish_request_with_recycle(kind, status, abandoned, |data_dma| {
             self.recycle_dma_buffer(data_dma, false);
@@ -1178,7 +1178,7 @@ impl VirtioBlkDevice {
         }
 
         // Recycle header DMA buffer in Legacy mode on clean completion; otherwise
-        // drop immediately so IOMMU unmapping + scrub run (R94-13).
+        // drop immediately so IOMMU unmapping + scrub run.
         if !abandoned && status == 0 {
             self.recycle_dma_buffer(header_status_dma, true);
         } else {
@@ -1203,7 +1203,7 @@ impl VirtioBlkDevice {
         completion
     }
 
-    /// R106-3: Reset and reinitialize the virtio-blk device to recover from timeouts.
+    /// Reset and reinitialize the virtio-blk device to recover from timeouts.
     ///
     /// This is called when an I/O request times out. It:
     /// 1. Sets `device_failed` to block new I/O
@@ -1224,7 +1224,7 @@ impl VirtioBlkDevice {
             self.name
         );
 
-        // R180-16 FIX: VirtIO reset must be acknowledged before DMA pages are
+        // VirtIO reset must be acknowledged before DMA pages are
         // scrubbed/dropped. The DMA contract (mm/dma.rs) states unmap does not
         // drain in-flight device writes — freeing after a one-shot status=0
         // write races a slow device. Poll status==0 with a bounded spin; if
@@ -1449,7 +1449,7 @@ impl VirtioBlkDevice {
             self.transport.set_status(status | VIRTIO_STATUS_DRIVER_OK);
         }
 
-        // RF180-21 FIX: the status write is a request, not evidence that the
+        // The status write is a request, not evidence that the
         // device accepted the recovered queue. Keep failure sticky unless a
         // readback proves DRIVER_OK and proves FAILED clear.
         mb();
@@ -1486,7 +1486,7 @@ impl VirtioBlkDevice {
     /// Acquire a DMA bounce buffer, reusing a cached Legacy-mode buffer when
     /// IOMMU is strictly inactive (`mm::dma::is_iommu_legacy()`). Any IOMMU
     /// probing/active/failed state drops cached buffers and delegates to
-    /// on-demand `alloc_dma_buffer()` (R94-13).
+    /// on-demand `alloc_dma_buffer`.
     fn acquire_dma_buffer(
         &self,
         size: usize,
@@ -1534,7 +1534,7 @@ impl VirtioBlkDevice {
 
     /// Return a cleanly retired Legacy-mode 4 KiB or 64 KiB DMA buffer to the
     /// pool. IOMMU-mapped or other-sized buffers are always dropped so
-    /// `DmaBuffer::drop()` unmaps and scrubs them immediately (R94-13).
+    /// `DmaBuffer::drop` unmaps and scrubs them immediately.
     fn recycle_dma_buffer(&self, buf: DmaBuffer, is_header: bool) {
         const LARGE_POOL_BYTES: usize = 64 * 1024;
         if !buf.is_iommu_mapped() && mm::dma::is_iommu_legacy() {
@@ -1565,7 +1565,7 @@ impl VirtioBlkDevice {
 
     /// Process a single synchronous request.
     fn do_request(&self, sector: u64, mut data: SyncRequestData<'_>) -> Result<usize, BlockError> {
-        // R106-3: Reject I/O immediately if device is failed/resetting.
+        // Reject I/O immediately if device is failed/resetting.
         if self.device_failed.load(Ordering::Acquire) {
             return Err(BlockError::Offline);
         }
@@ -1578,7 +1578,7 @@ impl VirtioBlkDevice {
         if buf_len > u32::MAX as usize {
             return Err(BlockError::Invalid);
         }
-        // KSA-019: one checked conversion from public logical LBA to wire units.
+        // One checked conversion from public logical LBA to wire units.
         let header_sector = self.geometry.virtio_header_sector(sector, buf_len)?;
 
         let _lock = self.lock.lock();
@@ -1589,7 +1589,7 @@ impl VirtioBlkDevice {
             return Err(BlockError::Offline);
         }
 
-        // RF188-3 FIX: A malformed used-ring entry poisons the queue even
+        // A malformed used-ring entry poisons the queue even
         // when no request is currently outstanding. Reset before allocating a
         // new request so a fatal queue cannot degrade into a permanent Busy
         // response with no recovery trigger.
@@ -1610,7 +1610,7 @@ impl VirtioBlkDevice {
                         blk_types::VIRTIO_BLK_T_IN
                     };
                     buffers[i].header.reserved = 0;
-                    buffers[i].header.sector = header_sector; // R32-BLK-1: Use 512-byte sector units
+                    buffers[i].header.sector = header_sector; // Use 512-byte sector units
                     buffers[i].status = 0xFF; // Invalid status
                     i
                 }
@@ -1618,7 +1618,7 @@ impl VirtioBlkDevice {
             }
         };
 
-        // DMA bounce buffer for header/status with on-demand IOMMU mapping (R94-13)
+        // DMA bounce buffer for header/status with on-demand IOMMU mapping
         let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
         let header_status_dma_size = if header_size + 1 < 32 {
             32
@@ -1653,7 +1653,7 @@ impl VirtioBlkDevice {
         let header_phys = header_status_dma.phys();
         let status_phys = header_status_dma.phys() + header_size as u64;
 
-        // DMA bounce buffer for data with on-demand IOMMU mapping (R94-13)
+        // DMA bounce buffer for data with on-demand IOMMU mapping
         let data_dma = match self.acquire_dma_buffer(buf_len, false) {
             Ok(dma) => dma,
             Err(_) => {
@@ -1750,8 +1750,8 @@ impl VirtioBlkDevice {
             },
         };
 
-        // R39-1 FIX: Store request metadata BEFORE pushing to available ring.
-        // R94-13: DmaBuffers are moved into RequestMeta, ownership transferred.
+        // Store request metadata BEFORE pushing to available ring.
+        // DmaBuffers are moved into RequestMeta, ownership transferred.
         {
             let mut buffers = self.req_buffers.lock();
             buffers[buf_idx].pending = Some(RequestMeta {
@@ -1774,7 +1774,7 @@ impl VirtioBlkDevice {
         mb();
         self.notify();
 
-        // R39-1 FIX: Poll for completion using proper request matching
+        // Poll for completion using proper request matching
         let mut wait = RequestWait::start();
         let mut completion: Option<Result<usize, BlockError>> = None;
 
@@ -1845,7 +1845,7 @@ impl VirtioBlkDevice {
             core::hint::spin_loop();
         }
 
-        // R39-1 FIX: Handle timeout by marking request as abandoned
+        // Handle timeout by marking request as abandoned
         let result = match completion {
             Some(res) => res,
             None => {
@@ -1882,13 +1882,13 @@ impl VirtioBlkDevice {
                     );
                 }
                 // Leave req_buffers[buf_idx].in_use = true to prevent reuse until device completes
-                // R106-3: Attempt device reset to recover resources.
+                // Attempt device reset to recover resources.
                 let _ = self.reset_device(&_lock);
                 return Err(BlockError::Io);
             }
         };
 
-        // R39-1 FIX: Resources are now freed by complete_used_entry()
+        // Resources are now freed by complete_used_entry
         // No need to free DMA buffers or release buffer slot here
 
         result
@@ -2347,7 +2347,7 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn durability(&self) -> crate::DurabilityGuarantee {
-        // ST-K4: flush() below returns Ok without the feature. The spec lets a
+        // Flush below returns Ok without the feature. The spec lets a
         // driver deduce write-through then, but legacy devices make that unsafe
         // to promise, so only a negotiated barrier counts.
         if self.features & blk_features::VIRTIO_BLK_F_FLUSH != 0 {
@@ -2362,7 +2362,7 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        // R106-3: Reject I/O immediately if device is failed/resetting.
+        // Reject I/O immediately if device is failed/resetting.
         if self.device_failed.load(Ordering::Acquire) {
             return Err(BlockError::Offline);
         }
@@ -2376,7 +2376,7 @@ impl BlockDevice for VirtioBlkDevice {
             return Err(BlockError::Offline);
         }
 
-        // RF188-3 FIX: Recover a poisoned queue before issuing a standalone
+        // Recover a poisoned queue before issuing a standalone
         // flush; otherwise a malformed completion with no pending I/O would
         // leave every later flush permanently Busy.
         if self.queue.is_fatal() {
@@ -2400,7 +2400,7 @@ impl BlockDevice for VirtioBlkDevice {
             }
         };
 
-        // DMA buffer for header + status with on-demand IOMMU mapping (R94-13)
+        // DMA buffer for header + status with on-demand IOMMU mapping
         let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
         let header_status_dma_size = if header_size + 1 < 32 {
             32
@@ -2465,8 +2465,8 @@ impl BlockDevice for VirtioBlkDevice {
             d1.next = 0;
         }
 
-        // R39-1 FIX: Store request metadata BEFORE pushing to available ring
-        // R94-13: DmaBuffer is moved into RequestMeta, ownership transferred
+        // Store request metadata BEFORE pushing to available ring
+        // DmaBuffer is moved into RequestMeta, ownership transferred
         {
             let mut buffers = self.req_buffers.lock();
             buffers[buf_idx].pending = Some(RequestMeta {
@@ -2489,7 +2489,7 @@ impl BlockDevice for VirtioBlkDevice {
         mb();
         self.notify();
 
-        // R39-1 FIX: Poll for completion using proper request matching
+        // Poll for completion using proper request matching
         let mut wait = RequestWait::start();
         let mut completion: Option<Result<(), BlockError>> = None;
 
@@ -2522,7 +2522,7 @@ impl BlockDevice for VirtioBlkDevice {
             core::hint::spin_loop();
         }
 
-        // R39-1 FIX: Handle timeout by marking request as abandoned
+        // Handle timeout by marking request as abandoned
         let result = match completion {
             Some(res) => res,
             None => {
@@ -2552,20 +2552,20 @@ impl BlockDevice for VirtioBlkDevice {
                         leaked
                     );
                 }
-                // R106-3: Attempt device reset to recover resources.
+                // Attempt device reset to recover resources.
                 let _ = self.reset_device(&_lock);
                 return Err(BlockError::Io);
             }
         };
 
-        // R39-1 FIX: Resources are now freed by complete_used_entry()
+        // Resources are now freed by complete_used_entry
         // No need to free DMA buffers or release buffer slot here
 
         result
     }
 
     fn rollback_unpublished(&self) -> Result<(), BlockError> {
-        // R180-27 FIX: a probe result is not a completed kernel publication.
+        // A probe result is not a completed kernel publication.
         // If block-registry or devfs admission fails after DRIVER_OK, serialize
         // against I/O, make failure sticky, and prove DMA quiescence before the
         // RAII probe guard releases queue/IOMMU ownership.
@@ -2582,7 +2582,7 @@ impl BlockDevice for VirtioBlkDevice {
             return Ok(());
         }
 
-        // RF180-22 FIX: BME clear stops new transactions but cannot prove that
+        // BME clear stops new transactions but cannot prove that
         // posted DMA writes have drained. Reset acknowledgement is the only
         // ownership-release proof, so every unacknowledged reset returns an
         // error and makes the probe guard quarantine the final Arc. We still
@@ -2685,7 +2685,7 @@ mod tests {
         assert_eq!(queue.pop_used().map(|elem| elem.id), Some(3));
         assert!(queue.pop_used().is_none());
 
-        // R189-1: a quarantined ring must yield nothing to the drain loop.
+        // A quarantined ring must yield nothing to the drain loop.
         // Otherwise every poll iteration re-reads the malformed
         // device-controlled state and re-emits its release-visible SECURITY
         // diagnostic until the budget expires, with the device lock held.

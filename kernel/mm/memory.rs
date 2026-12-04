@@ -64,27 +64,27 @@ pub struct FramebufferInfo {
 pub struct BootInfo {
     pub memory_map: MemoryMapInfo,
     pub framebuffer: FramebufferInfo,
-    /// R39-7/RF180-32: relocation slide. Randomization is reported separately
+    /// Relocation slide. Randomization is reported separately
     /// in `kaslr_flags`; zero is a valid randomly selected slot.
     pub kaslr_slide: u64,
     /// ACPI RSDP physical address (from UEFI configuration table)
     pub rsdp_address: u64,
-    /// P1-1: UEFI boot command line length in bytes (ASCII, max 256).
+    /// UEFI boot command line length in bytes (ASCII, max 256).
     pub cmdline_len: usize,
-    /// P1-1: UEFI boot command line buffer (ASCII, NUL-padded).
+    /// UEFI boot command line buffer (ASCII, NUL-padded).
     pub cmdline: [u8; 256],
-    /// R167-C: physical base where the bootloader loaded the kernel image
+    /// Physical base where the bootloader loaded the kernel image
     /// (`KERNEL_PHYS_BASE + kaslr_slide`). Used to reserve the kernel image out
     /// of the buddy pool defensively, even if a mis-typed UEFI map reported it
     /// as conventional memory.
     pub kernel_phys_base: u64,
-    /// R167-C: in-memory size of the kernel image in bytes.
+    /// In-memory size of the kernel image in bytes.
     pub kernel_phys_size: u64,
-    /// R167-C: BootInfo ABI version (must equal `BOOT_INFO_VERSION`). A mismatch
+    /// BootInfo ABI version (must equal `BOOT_INFO_VERSION`). A mismatch
     /// means a stale bootloader; the kernel must stop before using its image
     /// fields above and still applies the always-valid heap + UEFI reservations.
     pub version: u64,
-    /// RF180-32: placement provenance flags, appended after the v1 layout so a
+    /// Placement provenance flags, appended after the v1 layout so a
     /// v2 kernel can inspect the stable `version` offset before trusting them.
     pub kaslr_flags: u64,
     /// N3.1a (#67): virtual base of the linear physical direct map (`PML4[273]`).
@@ -207,14 +207,14 @@ fn validate_memory_map(map_info: &MemoryMapInfo) -> Option<usize> {
 
 /// UEFI 内存类型常量
 ///
-/// R167-A: Only `EFI_CONVENTIONAL_MEMORY` is admitted to the buddy frame
+/// Only `EFI_CONVENTIONAL_MEMORY` is admitted to the buddy frame
 /// allocator. Boot-Services Code/Data (types 3/4) are NOT admitted: although
 /// nominally free after `ExitBootServices`, firmware commonly leaves
 /// runtime-needed data in those regions, so handing them to the buddy risks
 /// corrupting live firmware memory. Only type 7 is reliably ownable.
 const EFI_CONVENTIONAL_MEMORY: u32 = 7;
 
-/// R167-C: BootInfo ABI version shared with the bootloader mirror. Bump on any
+/// BootInfo ABI version shared with the bootloader mirror. Bump on any
 /// layout change to `BootInfo`.
 const BOOT_INFO_VERSION: u64 = 3;
 
@@ -228,7 +228,7 @@ fn require_boot_info_version(version: u64) {
 /// Must match `BOOT_INFO_KASLR_RANDOMIZED` in the bootloader mirror.
 const BOOT_INFO_KASLR_RANDOMIZED: u64 = 1 << 0;
 
-/// R167-C: Upper bound on the number of physical reservations passed to the
+/// Upper bound on the number of physical reservations passed to the
 /// buddy allocator at init. Bounded to avoid heap allocation during early MM
 /// bring-up; overflow is logged (never silently truncated).
 const MAX_RESERVED_RANGES: usize = 64;
@@ -259,7 +259,7 @@ static ALLOCATOR: LockedHeap = LockedHeap::empty();
 /// excludes the emergency arena.
 static HEAP_PEAK_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// N3.1b: live used bytes currently held inside the early boot `ALLOCATOR`
+/// Live used bytes currently held inside the early boot `ALLOCATOR`
 /// (`PML4[511]/PDPT[510]`). Updated inside `ALLOCATOR`'s lock so post-boot
 /// slab allocations can read `early_used` lock-free without touching `ALLOCATOR`.
 static EARLY_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -379,7 +379,7 @@ const HEAP_ALIGNMENT: usize = 2 * 1024 * 1024;
 
 /// Heap size in bytes.
 ///
-/// R180-10 FIX: the previous 1 MiB arena could not hold one valid maximum
+/// The previous 1 MiB arena could not hold one valid maximum
 /// exec transaction (image + argv/env + initial-stack staging) together with
 /// the registered hard floors. The heap is dynamically placed in verified
 /// conventional memory, so use a 2 MiB arena and let `heap_admission` enforce
@@ -493,7 +493,7 @@ const FALLBACK_PHYS_MEM_START: u64 = 0x10000000;
 /// 物理内存管理大小（硬编码后备值，64MB）
 const FALLBACK_PHYS_MEM_SIZE: usize = 64 * 1024 * 1024;
 
-// RF178-31 / R178-6 FIX: The previous 256 MiB `MAX_MANAGED_PHYS_BYTES` cap existed
+// The previous 256 MiB `MAX_MANAGED_PHYS_BYTES` cap existed
 // solely to size a static COW refcount table. That is rejected: usable RAM is
 // limited only by the architectural high-half direct map (`HIGH_HALF_MAP_LIMIT`).
 // COW metadata is boot-reserved physical frames sized from the discovered window
@@ -546,7 +546,7 @@ const KERNEL_IMAGE_WINDOW_LIMIT: u64 = DEFAULT_DIRECT_MAP_LIMIT;
 /// # Arguments
 /// * `boot_info` - Bootloader 传递的启动信息，包含 UEFI 内存映射
 ///
-/// # R72-4 FIX: Memory Map Validation
+/// # FIX: Memory Map Validation
 /// Heap base is now validated against the UEFI memory map before selection,
 /// ensuring the chosen address falls within EFI_CONVENTIONAL_MEMORY regions.
 pub fn init_with_bootinfo(boot_info: &BootInfo) {
@@ -561,7 +561,7 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
     // F9 (review D4): remember which physical ranges hold firmware tables, so
     // ACPI reads above the direct map are confined to them.
     record_firmware_ranges(boot_info);
-    // R72-4 FIX: Select heap base with UEFI memory map validation FIRST
+    // Select heap base with UEFI memory map validation FIRST
     // This ensures the heap doesn't overlap with reserved ACPI/runtime regions
     let (heap_base, randomized, validated) =
         if let Some((base, rand)) = select_heap_base_from_bootinfo(boot_info) {
@@ -734,7 +734,7 @@ pub fn init() {
     } else {
         " (static)"
     };
-    // R148-8 FIX: Gate raw address logging behind debug_assertions.
+    // Gate raw address logging behind debug_assertions.
     #[cfg(debug_assertions)]
     klog!(
         Info,
@@ -756,7 +756,7 @@ pub fn init() {
         Warn,
         "  Warning: No BootInfo, using hardcoded memory region"
     );
-    // R167-B: reserve the heap out of the buddy region (same physical-overlap
+    // Reserve the heap out of the buddy region (same physical-overlap
     // exclusion as the BootInfo path, but via reservation so the full fallback
     // region minus the heap hole is managed). No UEFI map here, so the heap is
     // the only non-metadata reservation.
@@ -862,7 +862,7 @@ fn activate_scaled_slab_heap(total_managed_bytes: u64) {
 
 /// Initialize the heap allocator at a pre-selected address.
 ///
-/// # R72-4 FIX: Separated selection from initialization
+/// # FIX: Separated selection from initialization
 /// This allows the caller to validate the heap address against the UEFI
 /// memory map before committing to it.
 fn init_heap_allocator_at(heap_base: usize, randomized: bool) -> usize {
@@ -923,7 +923,7 @@ fn select_heap_base() -> (usize, bool) {
 
 /// Select a randomized heap base address with UEFI memory map validation.
 ///
-/// # R72-4 FIX: Memory Map Aware Heap Selection
+/// # FIX: Memory Map Aware Heap Selection
 /// This function validates that the chosen heap address falls entirely within
 /// EFI_CONVENTIONAL_MEMORY regions, preventing placement over ACPI tables,
 /// EFI runtime services, or other reserved memory.
@@ -980,7 +980,7 @@ fn select_heap_base_from_bootinfo(boot_info: &BootInfo) -> Option<(usize, bool)>
 /// A range is usable if:
 /// 1. It's within the kernel image high-half window (1 GiB, `PML4[511]/PDPT[510]`)
 /// 2. It's above MIN_SAFE_ADDRESS (1MB, protecting legacy hardware)
-/// 3. It's fully contained within an EFI_CONVENTIONAL_MEMORY region (R167-A:
+/// 3. It's fully contained within an EFI_CONVENTIONAL_MEMORY region (
 ///    Boot-Services regions are no longer treated as usable)
 fn heap_range_usable(phys_base: u64, len: usize, map_info: &MemoryMapInfo) -> bool {
     let Some(desc_count) = validate_memory_map(map_info) else {
@@ -1009,7 +1009,7 @@ fn heap_range_usable(phys_base: u64, len: usize, map_info: &MemoryMapInfo) -> bo
         };
         let desc = unsafe { &*(addr as *const EfiMemoryDescriptor) };
 
-        // R167-A: Only EFI_CONVENTIONAL_MEMORY is a safe home for the heap.
+        // Only EFI_CONVENTIONAL_MEMORY is a safe home for the heap.
         if desc.typ != EFI_CONVENTIONAL_MEMORY || desc.page_count == 0 {
             continue;
         }
@@ -1064,7 +1064,7 @@ fn rdrand64_early() -> Option<u64> {
 
 /// Check if CPU supports RDRAND (early boot, no allocations).
 ///
-/// R72-4 FIX: Properly handle CPUID's rbx clobbering without UB.
+/// Properly handle CPUID's rbx clobbering without UB.
 /// LLVM uses rbx internally, so we must save and restore it via the stack.
 /// Since we use push/pop, we cannot use `nostack` or `nomem` options
 /// (push/pop both use stack memory).
@@ -1145,7 +1145,7 @@ fn select_regions_from_bootinfo(
         // SAFETY: validate_memory_map proved every descriptor prefix fits.
         let desc = unsafe { core::ptr::read_unaligned(addr as *const EfiMemoryDescriptor) };
 
-        // R167-A: Only EFI_CONVENTIONAL_MEMORY is admitted to the buddy frame allocator.
+        // Only EFI_CONVENTIONAL_MEMORY is admitted to the buddy frame allocator.
         if desc.typ != EFI_CONVENTIONAL_MEMORY || desc.page_count == 0 {
             continue;
         }
@@ -1634,7 +1634,7 @@ pub fn managed_physical_zone_count() -> usize {
     COW_ZONE_COUNT.load(Ordering::Acquire)
 }
 
-/// RF178-31: return the boot-reserved COW refcount slot for a Zone-0 page index.
+/// Return the boot-reserved COW refcount slot for a Zone-0 page index.
 #[inline]
 pub fn cow_refcount_slot(index: usize) -> Option<&'static core::sync::atomic::AtomicU32> {
     if COW_ZONE_COUNT.load(Ordering::Acquire) == 0 {
@@ -1724,7 +1724,7 @@ pub fn cow_refcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::atom
     None
 }
 
-/// R167-C: Bounded accumulator for the buddy allocator's physical reservation
+/// Bounded accumulator for the buddy allocator's physical reservation
 /// set. Ranges that do not intersect the managed window `[pmm_base, pmm_end)`
 /// are dropped early (they would be clamped away by the buddy anyway), keeping
 /// the bounded array focused on relevant reservations. On overflow it logs once
@@ -1824,7 +1824,7 @@ fn build_buddy_reservations(
         (builder.count, builder.overflowed)
     };
 
-    // FAIL-CLOSED (R167 Codex review): if more than MAX_RESERVED_RANGES live
+    // FAIL-CLOSED (Codex review): if more than MAX_RESERVED_RANGES live
     // ranges intersect the window, we cannot prove every live frame is withheld.
     // Rather than silently drop a range (which could let the buddy hand out live
     // firmware/kernel memory — the exact class R167 closes), withhold the ENTIRE
@@ -1844,7 +1844,7 @@ fn build_buddy_reservations(
     count
 }
 
-/// R167-C: Reserve every non-`EFI_CONVENTIONAL_MEMORY` descriptor that intersects
+/// Reserve every non-`EFI_CONVENTIONAL_MEMORY` descriptor that intersects
 /// the buddy window. The builder's `push` discards disjoint ranges, so this only
 /// adds entries when a live/firmware range actually overlaps the managed region.
 fn add_non_conventional_uefi_reservations(
@@ -1957,7 +1957,7 @@ impl FrameAllocator {
     }
 }
 
-/// N3.1b: Live used bytes across the normal kernel heap (early boot arena +
+/// Live used bytes across the normal kernel heap (early boot arena +
 /// buddy-backed slab and large-page allocations). Lock-free.
 #[inline]
 pub fn heap_used_bytes() -> usize {
@@ -1966,20 +1966,20 @@ pub fn heap_used_bytes() -> usize {
         .saturating_add(crate::slab::live_bytes())
 }
 
-/// R178-11 / N3.1b: remaining normal-arena heap headroom within the runtime
+/// Remaining normal-arena heap headroom within the runtime
 /// RAM-scaled heap capacity (`runtime_normal_heap_size_bytes() - heap_used_bytes()`).
 #[inline]
 pub fn heap_free_bytes() -> usize {
     runtime_normal_heap_size_bytes().saturating_sub(heap_used_bytes())
 }
 
-/// N3.1b: observability snapshot of the buddy-backed slab allocator.
+/// Observability snapshot of the buddy-backed slab allocator.
 #[inline]
 pub fn slab_stats() -> crate::slab::SlabStats {
     crate::slab::stats()
 }
 
-/// N3.1b: flush cached empty slab pages back to the buddy allocator.
+/// Flush cached empty slab pages back to the buddy allocator.
 #[inline]
 pub fn reclaim_slab_caches() -> usize {
     crate::slab::reclaim_empty_slabs()
@@ -2042,7 +2042,7 @@ pub fn run_emergency_heap_self_test() {
     assert!(emergency_ptr >= emergency_base && emergency_ptr < heap_end);
     assert_ne!(normal_ptr, emergency_ptr);
 
-    // N3.1b: verify buddy-backed slab allocator is active and exercises both
+    // Verify buddy-backed slab allocator is active and exercises both
     // small-object slab and large-page buddy paths cleanly.
     if crate::slab::is_active() {
         assert!(

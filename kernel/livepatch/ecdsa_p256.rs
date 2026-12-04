@@ -111,7 +111,7 @@ fn ct_is_all_zero(bytes: &[u8]) -> bool {
 /// This function is idempotent and thread-safe. On first call, it runs the KAT.
 /// Subsequent calls observe the cached result. Returns `true` if KAT passed.
 ///
-/// # R94-1 FIX: Deadlock-Free KAT Execution
+/// # FIX: Deadlock-Free KAT Execution
 ///
 /// Previous implementation used `spin_loop()` to wait for a concurrent KAT runner.
 /// On single-core CPUs or with strict priority scheduling, this caused permanent
@@ -141,7 +141,7 @@ fn ensure_kat() -> bool {
 
     // Slow path: KAT not yet complete.
     //
-    // R94-1 FIX: Never spin_loop() waiting for another thread. On single-core or
+    // Never spin_loop waiting for another thread. On single-core or
     // with strict priority scheduling, spinning deadlocks the system. Instead, each
     // caller runs KAT independently and attempts to publish the result.
 
@@ -254,7 +254,7 @@ fn run_kat() -> bool {
         return false;
     }
 
-    // R94-2 FIX: Negative KATs to ensure verifier is not fail-open.
+    // Negative KATs to ensure verifier is not fail-open.
     //
     // If verify_prehash_unchecked regresses to always return Ok(), these tests catch it.
     // Both must fail for the KAT to pass.

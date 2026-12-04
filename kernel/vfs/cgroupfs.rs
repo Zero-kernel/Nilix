@@ -45,7 +45,7 @@ fn try_new_cgroupfs_arc<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>
     Arc::try_new(build(charge)).map_err(|_| FsError::NoSpace)
 }
 
-/// R154-2 FIX: Deterministic inode computation replaces unstable NEXT_INO counter.
+/// Deterministic inode computation replaces unstable NEXT_INO counter.
 /// Inode = (cgroup_id + 1) * STRIDE + file_offset.
 /// J2-SHARED-CORE: STRIDE widened 16 → 64 (1 dir + up to 63 control files). The
 /// previous 16 left only 3 spare slots; the J.2 items 7-10 add per-cgroup control
@@ -199,7 +199,7 @@ impl CtrlKind {
         ]
     }
 
-    /// R154-2 FIX: Get 0-based index of this control kind in all().
+    /// Get 0-based index of this control kind in all.
     fn index(&self) -> usize {
         CtrlKind::all().iter().position(|k| k == self).unwrap_or(0)
     }
@@ -263,11 +263,11 @@ impl CgroupFs {
 
     /// Create a new cgroupfs mounted at root cgroup
     pub fn new() -> Arc<Self> {
-        // R112-2: overflow-safe ID allocation (standardized per R105-5 pattern)
+        // Overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id().expect("cgroupfs: filesystem IDs exhausted");
 
         // Root directory maps to root cgroup (id=0)
-        // R154-2 FIX: Deterministic inode computation
+        // Deterministic inode computation
         // lint-fallible: BOUNDED(one root inode per cgroupfs mount; fixed)
         let root = Arc::new(CgroupDirInode {
             fs_id,
@@ -282,7 +282,7 @@ impl CgroupFs {
 }
 
 impl FileSystem for CgroupFs {
-    /// ST-K4: synthetic and volatile; success says nothing about persistent media.
+    /// Synthetic and volatile; success says nothing about persistent media.
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
     }
@@ -354,7 +354,7 @@ impl FileSystem for CgroupFs {
             .downcast_ref::<CgroupDirInode>()
             .ok_or(FsError::NotDir)?;
 
-        // P1-3: Require root or delegated subtree owner on parent cgroup
+        // Require root or delegated subtree owner on parent cgroup
         if !is_privileged_or_delegate(dir.cgroup_id, context.uid) {
             return Err(FsError::PermDenied);
         }
@@ -366,7 +366,7 @@ impl FileSystem for CgroupFs {
         // Create child cgroup
         match cgroup::create_cgroup(dir.cgroup_id, controllers) {
             Ok(child) => {
-                // R154-2 FIX: Deterministic inode from cgroup_id
+                // Deterministic inode from cgroup_id
                 let ino = cgroup_dir_ino(child.id());
                 // lint-fallible: BOUNDED(one inode per mkdir; live cgroup count is pids-controller bounded)
                 match try_new_cgroupfs_arc(|charge| CgroupDirInode {
@@ -413,7 +413,7 @@ impl FileSystem for CgroupFs {
             .downcast_ref::<CgroupDirInode>()
             .ok_or(FsError::NotDir)?;
 
-        // R172-X-F4-FOLLOWON: a cgroupfs control file (cgroup.procs, etc.) is never a directory
+        // A cgroupfs control file (cgroup.procs, etc.) is never a directory
         // and is not a removable entry. The cgroup-dir-only scan below would report it as
         // ENOENT, but the POSIX type gate must see it as a NON-directory: rmdir(2) on it is
         // ENOTDIR — the fidelity the deleted syscall-layer stat() used to provide. Control-file
@@ -426,7 +426,7 @@ impl FileSystem for CgroupFs {
             return Err(FsError::NotFound);
         }
 
-        // P1-3: Require root or delegated subtree owner on parent cgroup
+        // Require root or delegated subtree owner on parent cgroup
         if !is_privileged_or_delegate(dir.cgroup_id, context.uid) {
             return Err(FsError::PermDenied);
         }
@@ -445,7 +445,7 @@ impl FileSystem for CgroupFs {
             })
             .ok_or(FsError::NotFound)?;
 
-        // R172-X-F4-FOLLOWON: bind the delete to the exact inode the manager revalidated (the
+        // Bind the delete to the exact inode the manager revalidated (the
         // cgroup dir's deterministic ino) and honor the POSIX type gate. A cgroup is ALWAYS a
         // directory, so unlink(2) (must_be_dir == Some(false)) must refuse it with EISDIR
         // instead of silently deleting it; rmdir(2) (Some(true)) and None proceed.
@@ -459,7 +459,7 @@ impl FileSystem for CgroupFs {
         // Delete the cgroup
         match cgroup::delete_cgroup(child_id) {
             Ok(()) => Ok(()),
-            // M0-6 slice 2: cgroup rmdir of a non-empty cgroup is EBUSY in Linux (NOT
+            // Cgroup rmdir of a non-empty cgroup is EBUSY in Linux (NOT
             // ENOTEMPTY). Map via FsError::Busy so the global FsError::NotEmpty=>ENOTEMPTY
             // errno-fidelity fix (for real-fs rmdir/rename) does not mis-report cgroup rmdir.
             Err(CgroupError::NotEmpty) => Err(FsError::Busy),
@@ -495,7 +495,7 @@ impl CgroupDirInode {
                 }
             }
 
-            // R154-2 FIX: Deterministic inode from cgroup_id + control index
+            // Deterministic inode from cgroup_id + control index
             let ino = cgroup_ctrl_ino(self.cgroup_id, kind.index());
             // lint-fallible: BOUNDED(one inode per control-file lookup)
             return try_new_cgroupfs_arc(|charge| CgroupCtrlInode {
@@ -517,7 +517,7 @@ impl CgroupDirInode {
             // Simple matching: name could be the cgroup name or ID
             let id_str = format!("{}", child_id);
             if name == id_str {
-                // R154-2 FIX: Deterministic inode from child cgroup_id
+                // Deterministic inode from child cgroup_id
                 let ino = cgroup_dir_ino(child_id);
                 // lint-fallible: BOUNDED(one inode per child-dir lookup)
                 return try_new_cgroupfs_arc(|charge| CgroupDirInode {
@@ -567,7 +567,7 @@ impl Inode for CgroupDirInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        // P1-3: Reflect delegated owner in DAC metadata so non-root
+        // Reflect delegated owner in DAC metadata so non-root
         // delegated managers pass VFS permission checks.
         let owner = effective_owner(self.cgroup_id);
         Ok(Stat {
@@ -611,12 +611,12 @@ impl Inode for CgroupDirInode {
             return Ok(Some((
                 offset + 1,
                 DirEntry {
-                    // R186-8: was annotated BOUNDED and left infallible. The bound
+                    // Was annotated BOUNDED and left infallible. The bound
                     // is real but irrelevant — a 32-byte allocation still aborts
                     // the kernel on an exhausted heap, and unprivileged directory
                     // enumeration must return ENOMEM instead.
                     name: crate::types::try_dirent_name(kind.filename())?,
-                    // R154-2 FIX: Deterministic inode
+                    // Deterministic inode
                     ino: cgroup_ctrl_ino(self.cgroup_id, kind.index()),
                     file_type: FileType::Regular,
                 },
@@ -633,11 +633,11 @@ impl Inode for CgroupDirInode {
             return Ok(Some((
                 offset + 1,
                 DirEntry {
-                    // R186-8: `format!` allocates infallibly and cannot be made
+                    // `format!` allocates infallibly and cannot be made
                     // fallible in place; render into a stack buffer, then reserve
                     // the exact length.
                     name: crate::types::try_dirent_name_from_u64(child_id as u64)?,
-                    // R154-2 FIX: Deterministic inode
+                    // Deterministic inode
                     ino: cgroup_dir_ino(child_id),
                     file_type: FileType::Directory,
                 },
@@ -813,9 +813,9 @@ impl CgroupCtrlInode {
             return Err(FsError::PermDenied);
         }
 
-        // P1-3: Determine caller identity and delegation status.
-        // R133-1 FIX: Use host-mapped root check for cgroup governance gate.
-        // R134-2 FIX: Use host-mapped euid for delegation identity matching.
+        // Determine caller identity and delegation status.
+        // Use host-mapped root check for cgroup governance gate.
+        // Use host-mapped euid for delegation identity matching.
         // Namespace-relative euid can collide across user namespaces.
         let euid = kernel_core::current_host_euid();
         let is_root = euid == Some(0);
@@ -823,7 +823,7 @@ impl CgroupCtrlInode {
         let is_delegate = !is_root && euid.is_some_and(|uid| cgroup.is_delegated_to(uid));
         let has_cap_admin = kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
 
-        // RF180-2 FIX: root, CAP_SYS_ADMIN, and delegation are a union of
+        // Root, CAP_SYS_ADMIN, and delegation are a union of
         // independent grants.  The old outer gate rejected CAP-only callers
         // before the shared migration authorizer could apply its descendant
         // rule.
@@ -878,7 +878,7 @@ impl CgroupCtrlInode {
                     _ => FsError::PermDenied,
                 })?;
 
-                // R148-5 FIX: Block migration for tasks with CLONE_VM shared
+                // Block migration for tasks with CLONE_VM shared
                 // address spaces. Migrating one sibling transfers ALL memory
                 // charges but leaves other siblings in the source cgroup with
                 // physical memory still mapped, enabling memory.max bypass.
@@ -887,7 +887,7 @@ impl CgroupCtrlInode {
                 // iterates locking Process::inner — holding our Process::inner
                 // first inverts the documented Level 5 ordering).
                 //
-                // R181-3: this lock-free read is only the cheap PREFLIGHT. A
+                // This lock-free read is only the cheap PREFLIGHT. A
                 // CLONE_VM in the check->lock gap adds a sibling without
                 // changing memory_space, so the authoritative gate is the
                 // fail-closed try_lock re-count under the held Process lock
@@ -916,7 +916,7 @@ impl CgroupCtrlInode {
                     let mut attempt = 0usize;
                     loop {
                         let guard = proc.lock();
-                        // RF180-2 FIX: the Arc captured above can outlive table removal.
+                        // The Arc captured above can outlive table removal.
                         // Reject a reaped identity before calling raw-PID migrate_task;
                         // while this live PCB lock remains held, the reaper cannot take
                         // the slot and publish a successor until the migration finishes.
@@ -936,7 +936,7 @@ impl CgroupCtrlInode {
                         if guard.memory_space != memory_space {
                             return Err(FsError::Busy);
                         }
-                        // R181-3 FIX: authoritative recount under the held lock via the
+                        // Authoritative recount under the held lock via the
                         // fail-closed try_lock variant (never ABBA-inverting Level-5
                         // PROCESS_TABLE -> Process::inner). Genuine sharing (count > 1)
                         // rejects immediately; transient lock contention drops `guard`
@@ -973,7 +973,7 @@ impl CgroupCtrlInode {
                     return Err(FsError::Busy);
                 }
 
-                // R180-3: authoritative source under the held lock; re-auth so a
+                // Authoritative source under the held lock; re-auth so a
                 // concurrent re-home cannot swap `from` after the preflight.
                 let from_id = proc_guard.cgroup_id;
                 cgroup::authorize_cgroup_migrate(
@@ -996,7 +996,7 @@ impl CgroupCtrlInode {
                 let total_charged_bytes = process::compute_cgroup_charged_bytes(&proc_guard);
                 let fd_count = proc_guard.total_fd_charge_count();
 
-                // RF180-45: precharge destination FD + memory accounting before
+                // Precharge destination FD + memory accounting before
                 // membership publication. Failure rolls back only saturating
                 // destination uncharges; no retryable reverse migration remains.
                 // R180-23 installed FD charges and in-flight reservations move as
@@ -1040,7 +1040,7 @@ impl CgroupCtrlInode {
                 cgroup::uncharge_memory(from_id, total_charged_bytes);
                 cgroup::uncharge_fds(from_id, fd_count);
 
-                // R170-3 FIX: this `cgroup.procs` write is the THIRD live
+                // This `cgroup.procs` write is the THIRD live
                 // `cgroup_id` re-point (alongside sys_cgroup_attach and exit);
                 // land any contention-deferred CPU-quota debt on the OLD
                 // cgroup BEFORE re-pointing (take under the held proc_guard,
@@ -1062,7 +1062,7 @@ impl CgroupCtrlInode {
                 Ok(())
             }
             CtrlKind::SubtreeControl => {
-                // R188-U21-2 FIX: this kernel does not yet maintain a
+                // This kernel does not yet maintain a
                 // subtree-controller mask.  Never report success for a write
                 // that had no effect; the file is also classified read-only
                 // above so normal VFS callers fail before reaching here.
@@ -1080,7 +1080,7 @@ impl CgroupCtrlInode {
                 Ok(())
             }
             CtrlKind::CpuMax => {
-                // RF178-10 FIX: Parse exactly two tokens without materializing a
+                // Parse exactly two tokens without materializing a
                 // user-sized Vec<&str>. Collecting tiny tokens amplified a bounded
                 // write into an infallible kernel allocation.
                 let mut tokens = data.split_whitespace();
@@ -1248,7 +1248,7 @@ impl Inode for CgroupCtrlInode {
             FileMode::regular(0o644)
         };
 
-        // P1-3: Reflect delegated owner in DAC metadata so non-root
+        // Reflect delegated owner in DAC metadata so non-root
         // delegated managers pass VFS permission checks on control files.
         let owner = effective_owner(self.cgroup_id);
 
@@ -1330,7 +1330,7 @@ fn can_access_control(cgroup: &CgroupArc, host_euid: Option<u32>, has_cap_admin:
         || host_euid.is_some_and(|uid| cgroup.is_delegated_to(uid))
 }
 
-/// P1-3: Resolve the effective owner UID for a cgroup inode.
+/// Resolve the effective owner UID for a cgroup inode.
 ///
 /// Walks the ancestor chain to find the nearest delegation point.
 /// If a delegation exists, the cgroup directory (and its control files)
@@ -1341,7 +1341,7 @@ fn effective_owner(cgroup_id: CgroupId) -> u32 {
         if let Some(uid) = cg.delegate_uid() {
             return uid;
         }
-        // R169-L4 FIX: Bound the ancestor walk by MAX_CGROUP_DEPTH (mirrors the
+        // Bound the ancestor walk by MAX_CGROUP_DEPTH (mirrors the
         // other cgroup ancestor walks) so a corrupted/cyclic parent chain cannot
         // spin forever. Depth-capped at create time, so legitimate chains fit.
         let mut depth: u32 = 0;
@@ -1360,10 +1360,10 @@ fn effective_owner(cgroup_id: CgroupId) -> u32 {
     0
 }
 
-/// P1-3: Check if current process is host root OR owns the delegated subtree
+/// Check if current process is host root OR owns the delegated subtree
 /// containing `cgroup_id`.
 ///
-/// R134-2 FIX: Use host-mapped root check and host-mapped euid for delegation
+/// Use host-mapped root check and host-mapped euid for delegation
 /// identity. Namespace euid==0 is not equivalent to host root.
 fn is_privileged_or_delegate(cgroup_id: CgroupId, euid: u32) -> bool {
     if euid == 0 {
@@ -1374,7 +1374,7 @@ fn is_privileged_or_delegate(cgroup_id: CgroupId, euid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// P1-3: Apply a resource limit to a cgroup, enforcing delegation boundaries.
+/// Apply a resource limit to a cgroup, enforcing delegation boundaries.
 ///
 /// When `is_delegate` is true the caller is a non-root delegated manager.
 /// In that case we first verify that the requested limits do not exceed
@@ -1456,7 +1456,7 @@ pub fn run_cgroupfs_j2_abi_self_test() {
         );
     }
     // Append-only inode safety: ctrl_index + 1 must stay within the stride or a
-    // file's inode would alias the next cgroup's directory (R154-2).
+    // file's inode would alias the next cgroup's directory.
     assert!(
         (CtrlKind::all().len() as u64) < CGROUPFS_INO_STRIDE,
         "cgroupfs: control-file count exceeds inode stride (aliasing risk)"

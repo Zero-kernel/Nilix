@@ -4,7 +4,7 @@
 # ============================================================================
 # Boots the kernel with 2 CPUs and validates R175 D0 fixes activate properly.
 #
-# P0-B VT-1: silent skip is a defect. This harness FAILS (not warns) when:
+# Silent skip is a defect. This harness FAILS (not warns) when:
 #   - smp_online does not PASS
 #   - fewer than 3 smp_cross_* tests PASS
 #   - fewer than 2 CPUs are reported online
@@ -17,7 +17,7 @@ QEMU=qemu-system-x86_64
 source "$ROOT/scripts/ci/qemu_run.sh"
 ESP="${1:-$ROOT/esp}"
 case "$ESP" in /*) ;; *) ESP="$ROOT/$ESP" ;; esac
-# RF180-52 FIX: the expanded R180 boot/self-test path can reach AP-online at
+# The expanded R180 boot/self-test path can reach AP-online at
 # the historical 30-second boundary on the remote CI host. Keep every SMP
 # marker fail-closed, but allow the complete boot a bounded 15-minute window.
 TO="${SMP_TEST_TIMEOUT:-900}"
@@ -106,7 +106,7 @@ timeout_events=${timeout_events:-0}
 kill_events=$(grep -acF 'timeout: sending signal KILL to command' "$timeoutlog" 2>/dev/null)
 kill_events=${kill_events:-0}
 
-# RF180-54: require both ordinary runtime completion and proof that every AP
+# Require both ordinary runtime completion and proof that every AP
 # crossed the post-initialization deferred-work publication gate.
 reached=0
 if ordered_completion_seen; then
@@ -128,7 +128,7 @@ ready_summary=$(grep -xcF "$EXPECTED_READY_SUMMARY" "$ser" 2>/dev/null)
 ready_summary=${ready_summary:-0}
 pid1_exits=$(grep -cF 'Process 1 exited with code 0' "$ser" 2>/dev/null)
 pid1_exits=${pid1_exits:-0}
-# RF180-56 FIX: a fatal AP exception can occur while CS:RIP still names the
+# A fatal AP exception can occur while CS:RIP still names the
 # fixed low-memory trampoline (0x8000-0x8fff), before the AP reaches high-half
 # Rust code. Keep the CPL0/kernel-CS restriction so UEFI exceptions do not
 # poison the gate, but cover both executable kernel regions.
@@ -136,7 +136,7 @@ fatal_exceptions=$(grep -acE '^[[:space:]]*[0-9]+: v=(06|08|0d|0e) .*cpl=0 IP=00
 fatal_exceptions=${fatal_exceptions:-0}
 
 # Check SMP online + R175 D0-CROSS suite (not the broader r175_* stress set)
-# P1-B / RF178-33: also require the dedicated scheduler SMP gate PASS.
+# Also require the dedicated scheduler SMP gate PASS.
 smp_online=$(grep -cE 'smp_online.*PASS' "$ser" 2>/dev/null)
 smp_online=${smp_online:-0}
 smp_cross_tests=$(grep -cE 'smp_cross_.*PASS' "$ser" 2>/dev/null)
@@ -197,7 +197,7 @@ if [ "$reached" -ne 1 ]; then
     rc=1
 fi
 
-# P0-B VT-1: hard requirements for test-smp truth (no silent skip)
+# Hard requirements for test-smp truth (no silent skip)
 if [ "$online_cpus" -lt "$MIN_CPUS" ]; then
     echo "❌ FAIL: only ${online_cpus} CPU(s) online (need ≥${MIN_CPUS})"
     rc=1
@@ -218,7 +218,7 @@ if [ "$smp_cross_tests" -lt "$MIN_SMP_CROSS" ]; then
     echo "❌ FAIL: only ${smp_cross_tests}/${MIN_SMP_CROSS} smp_cross_* tests PASSED"
     rc=1
 fi
-# P1-B / RF178-33: dedicated scheduler SMP gate must PASS on real multi-CPU
+# Dedicated scheduler SMP gate must PASS on real multi-CPU
 if [ "$sched_smp_gate" -eq 0 ]; then
     echo "❌ FAIL: sched_smp_gate did not PASS"
     rc=1

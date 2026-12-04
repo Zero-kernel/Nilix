@@ -88,7 +88,7 @@ __zero_os_usercopy_get_u8:
 .Lex_get_u8_fixup:  .long .Lget_u8_fixup - .Lex_get_u8_fixup
     .popsection
 
-    // RF178-8: Atomically copy one aligned u32 from user space [rsi] to
+    // Atomically copy one aligned u32 from user space [rsi] to
     // kernel space [rdi]. One dword load is required for futex comparison;
     // four byte loads can synthesize a value that never existed concurrently.
     // Returns 0 on success, 1 on fault.
@@ -111,7 +111,7 @@ __zero_os_usercopy_get_u32_access:
 .Lex_get_u32_fixup: .long .Lget_u32_fixup - .Lex_get_u32_fixup
     .popsection
 
-    // RF187-U34: Atomically copy one aligned u64 from user space [rsi] to
+    // Atomically copy one aligned u64 from user space [rsi] to
     // kernel space [rdi].  Robust-list pointers and the signed futex offset
     // are naturally word-sized on the x86_64 ABI; a single load prevents a
     // concurrent userspace update from being synthesized from torn halves.
@@ -261,7 +261,7 @@ __zero_os_usercopy_put_u64x4:
 .Lex_put_u64x4_r3: .long .Lput_u64x4_fixup - .Lex_put_u64x4_r3
     .popsection
 
-    // RF187-U34: fault-tolerant atomic compare-and-exchange of one aligned
+    // Fault-tolerant atomic compare-and-exchange of one aligned
     // user u32.  Arguments are (addr=rdi, expected=rsi, desired=rdx).  The
     // low 32 bits of the return value contain the value observed by cmpxchg;
     // bit 32 is set only when the user access faulted.  This lets robust-futex
@@ -295,7 +295,7 @@ __zero_os_usercopy_cmpxchg_u32_access:
     .global __zero_os_usercopy_copy_bytes
 __zero_os_usercopy_copy_bytes:
     mov rcx, rdx            // rcx = byte count for rep movsb
-    cld                     // R65-17: guarantee forward copy (DF=0)
+    cld                     // Guarantee forward copy (DF=0)
 .Lcopy_bytes_access:
     .global __zero_os_usercopy_copy_bytes_access
 __zero_os_usercopy_copy_bytes_access:
@@ -470,17 +470,17 @@ extern "C" {
     /// Returns 0 on complete copy, or remaining uncopied byte count (> 0) on fault.
     fn __zero_os_usercopy_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> usize;
 
-    /// Perf Phase 6: Fast small-buffer copy (1..=256 bytes) avoiding `rep movsb` startup.
+    /// Fast small-buffer copy (1..=256 bytes) avoiding `rep movsb` startup.
     /// Returns 0 on success, 1 on fault.
     fn __zero_os_usercopy_copy_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
 
-    /// TD-USERCOPY-1: the user-access instructions of the two helpers the
+    /// The user-access instructions of the two helpers the
     /// no-fault readers run (labels inside the helpers; never read or called).
     static __zero_os_usercopy_get_u32_access: u8;
     static __zero_os_usercopy_cmpxchg_u32_access: u8;
 }
 
-/// TD-USERCOPY-1 FIX: whether `ip` is the user-access instruction of
+/// Whether `ip` is the user-access instruction of
 /// `__zero_os_usercopy_get_u32` or `__zero_os_usercopy_cmpxchg_u32`, the only
 /// helpers that run with `nofault` set.
 fn nofault_access_ip(ip: usize) -> bool {
@@ -614,14 +614,14 @@ fn with_smap_depth<R>(cpu_id: usize, f: impl FnOnce(&AtomicUsize) -> R) -> R {
     f(&percpu_usercopy_slot(cpu_id).smap_depth)
 }
 
-/// R162-22 FIX: Per-CPU usercopy locals now reside in fixed `.bss`
+/// Per-CPU usercopy locals now reside in fixed `.bss`
 /// (`PERCPU_USERCOPY`), so they are initialized at link time with zero lazy
 /// heap allocation. Kept as a no-op for boot call-site compatibility.
 pub fn force_init_usercopy_locals() {}
 
 /// Combined SMAP + per-CPU fault-tracking scope for hot usercopy paths.
 ///
-/// Perf Phase 6:
+///
 /// - `enter_fast`: used for small copies (`<= 256` bytes), C-string scans, and
 ///   atomic scalar loads/stores. Executes `STAC` / `CLAC` WITHOUT `pushfq` /
 ///   `cli` / `sti`, matching Linux x86-64 `user_access_begin`/`user_access_end`.
@@ -802,7 +802,7 @@ fn current_pid_raw() -> usize {
 /// the AC flag. This prevents the bug where nested guard drops would clear AC
 /// prematurely (e.g., when `copy_user_str_array` calls `copy_user_cstring`).
 ///
-/// # Interrupt Safety (R25-10 fix)
+/// # Interrupt Safety
 ///
 /// The outermost guard disables interrupts before executing STAC and restores
 /// them after CLAC. This prevents interrupt handlers from running with the AC
@@ -818,7 +818,7 @@ pub struct UserAccessGuard {
     smap_active: bool,
     /// CPU this guard was created on (per-CPU depth must be balanced on same CPU)
     cpu_id: usize,
-    /// Whether interrupts were enabled when the guard was created (R25-10 fix)
+    /// Whether interrupts were enabled when the guard was created
     /// Only meaningful for the outermost guard (when smap_active && is_outermost)
     interrupts_were_enabled: bool,
 }
@@ -831,7 +831,7 @@ impl UserAccessGuard {
     /// - First guard (depth 0→1): Disables interrupts, executes STAC to disable SMAP
     /// - Nested guards (depth >1): Only increments counter, no STAC/interrupt change
     ///
-    /// # R25-10 Fix
+    /// # Fix
     ///
     /// Interrupts are disabled before STAC to prevent interrupt handlers from
     /// running with AC=1 (user access allowed).
@@ -840,7 +840,7 @@ impl UserAccessGuard {
         let smap_active = smap_enabled_cached();
 
         if smap_active {
-            // R25-10 FIX: Disable interrupts before reading cpu_id or setting AC.
+            // Disable interrupts before reading cpu_id or setting AC.
             let mut interrupts_were_enabled = x86_64::instructions::interrupts::are_enabled();
             if interrupts_were_enabled {
                 x86_64::instructions::interrupts::disable();
@@ -943,7 +943,7 @@ impl Drop for UserAccessGuard {
     /// - Outermost guard (depth 1→0): Executes CLAC to re-enable SMAP, restores interrupts
     /// - Inner guards (depth >1): Only decrements counter, no CLAC/interrupt change
     ///
-    /// # R25-10 Fix
+    /// # Fix
     ///
     /// Interrupts are restored after CLAC to maintain the interrupt-disabled window
     /// around the AC=1 period.
@@ -951,7 +951,7 @@ impl Drop for UserAccessGuard {
     fn drop(&mut self) {
         let current_cpu = current_cpu_id();
 
-        // R106-7 FIX: Detect CPU migration and apply corrective CLAC instead of panicking.
+        // Detect CPU migration and apply corrective CLAC instead of panicking.
         // In a non-preemptible kernel this should never happen, but if preemption is added
         // in the future, a panic here would be fatal. Instead, issue a corrective CLAC on
         // the current CPU to guarantee SMAP is re-enabled, and log a warning.
@@ -986,7 +986,7 @@ impl Drop for UserAccessGuard {
         if self.smap_active {
             // Only execute CLAC when this is the outermost guard (depth 1→0)
             // V-5 fix: Use per-CPU depth counter
-            // R163-I4 FIX: Check BEFORE atomic sub to avoid leaving the counter
+            // Check BEFORE atomic sub to avoid leaving the counter
             // at usize::MAX on underflow. The assert after fetch_sub would panic
             // anyway, but the counter state would be corrupted.
             let prev_depth = with_smap_depth(current_cpu, |d| {
@@ -1000,7 +1000,7 @@ impl Drop for UserAccessGuard {
                 unsafe {
                     core::arch::asm!("clac", options(nostack, nomem));
                 }
-                // R25-10 FIX: Restore interrupts after clearing AC flag
+                // Restore interrupts after clearing AC flag
                 // Only if they were enabled when we started
                 if self.interrupts_were_enabled {
                     x86_64::instructions::interrupts::enable();
@@ -1040,7 +1040,7 @@ struct UserCopyGuard {
     cpu_id: usize,
     /// PID that owns this usercopy operation.
     ///
-    /// R108-2 FIX: Stored so migration-tolerant drop can clear the originating
+    /// Stored so migration-tolerant drop can clear the originating
     /// CPU's per-CPU state only if it still belongs to the same process.
     pid: usize,
 }
@@ -1075,8 +1075,8 @@ impl Drop for UserCopyGuard {
         compiler_fence(Ordering::SeqCst);
         let current_cpu = current_cpu_id();
 
-        // R108-2 FIX: Detect CPU migration and perform best-effort cleanup instead
-        // of panicking.  Follows the same pattern as UserAccessGuard (R106-7 FIX).
+        // Detect CPU migration and perform best-effort cleanup instead
+        // of panicking. Follows the same pattern as UserAccessGuard.
         if current_cpu != self.cpu_id {
             let s = percpu_usercopy_slot(self.cpu_id);
             let cleared =
@@ -1119,7 +1119,7 @@ impl Drop for UserCopyGuard {
 /// User space address boundary (canonical lower half on x86_64)
 pub const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
 
-/// R65-11 FIX: Minimum user-space mapping address.
+/// Minimum user-space mapping address.
 ///
 /// Prevents NULL pointer dereference exploitation by disallowing mappings
 /// at low addresses. A kernel NULL pointer bug can be exploited if user
@@ -1133,7 +1133,7 @@ pub const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
 /// This should be enforced in both mmap and pointer validation.
 pub const MMAP_MIN_ADDR: usize = 0x10000; // 64KB
 
-/// R65-10 FIX: Maximum bytes to copy before yielding to interrupts.
+/// Maximum bytes to copy before yielding to interrupts.
 ///
 /// When copying large buffers with interrupts disabled (SMAP mode), we risk
 /// starving timer interrupts and causing scheduler/watchdog timeouts.
@@ -1144,7 +1144,7 @@ pub const MMAP_MIN_ADDR: usize = 0x10000; // 64KB
 /// - Large enough to amortize the interrupt enable/disable overhead
 const USERCOPY_CHUNK_SIZE: usize = 4096;
 
-/// P1-7: Smaller chunk size for user-string copy helpers.
+/// Smaller chunk size for user-string copy helpers.
 ///
 /// String copies are byte-by-byte and run in hot syscall paths (open, exec).
 /// Using a smaller SMAP window (256 bytes vs. 4KB) reduces the time spent
@@ -1179,7 +1179,7 @@ fn is_aligned(ptr: usize, align: usize) -> bool {
 /// address. This allows validation of pointer-only operations where no
 /// actual memory access will occur.
 ///
-/// # R65-11 FIX: Minimum Address Check
+/// # FIX: Minimum Address Check
 ///
 /// Rejects pointers below MMAP_MIN_ADDR to prevent NULL dereference
 /// exploitation attacks.
@@ -1189,7 +1189,7 @@ fn validate_user_range(ptr: usize, len: usize) -> bool {
     if ptr == 0 {
         return false;
     }
-    // R65-11 FIX: Reject pointers below MMAP_MIN_ADDR
+    // Reject pointers below MMAP_MIN_ADDR
     // This prevents NULL dereference exploitation
     if ptr < MMAP_MIN_ADDR {
         return false;
@@ -1233,7 +1233,7 @@ fn is_user_address_space_active(active_cr3: u64, boot_cr3: u64) -> bool {
 /// D0-ISO-1 Approach A removed all lower-half supervisor mappings from user
 /// address spaces (verified by `PageTableManager` guards, `mitigation_probe`,
 /// and Ring-3 `test_identity_map_boundary`), and `CR0.WP=1` is enforced on BSP
-/// and every AP (R171-G1-1). Refusing `boot_cr3` (and untracked CR3 `0`) before
+/// and every AP. Refusing `boot_cr3` (and untracked CR3 `0`) before
 /// `STAC` replaces per-page 4-level software page-table walks on hot usercopy
 /// paths while closing the only address space that retains a lower-half
 /// supervisor identity map.
@@ -1245,7 +1245,7 @@ fn ensure_user_address_space_active(cpu_id: usize) -> bool {
 }
 
 // ============================================================================
-// R102-I4 FIX: UserAddr — Provenance-Safe User-Space Address Wrapper
+// UserAddr — Provenance-Safe User-Space Address Wrapper
 // ============================================================================
 
 /// Provenance-safe user-space address wrapper.
@@ -1314,7 +1314,7 @@ impl UserAddr {
         }
     }
 
-    /// R103-L1 FIX: Checked offset that returns `None` on overflow or if the
+    /// Checked offset that returns `None` on overflow or if the
     /// result would land outside user-space.  Callers that need overflow detection
     /// (e.g., buffer-end computation) should use this instead of `wrapping_offset`.
     #[inline]
@@ -1328,7 +1328,7 @@ impl UserAddr {
 
     /// Wrapping offset (matches the existing `wrapping_add` pattern in usercopy).
     ///
-    /// R103-L1 FIX: Renamed from `offset` to `wrapping_offset` to clearly
+    /// Renamed from `offset` to `wrapping_offset` to clearly
     /// communicate the wrapping semantics. The old name `offset` is retained
     /// as a deprecated alias to avoid breaking existing callers.
     #[inline]
@@ -1368,7 +1368,7 @@ pub fn copy_to_user_addr(dst: UserAddr, src: &[u8]) -> Result<(), ()> {
     copy_to_user_safe(dst.as_mut_ptr(), src)
 }
 
-/// RF178-8: fault-tolerant, atomic-width futex-word read.
+/// Fault-tolerant, atomic-width futex-word read.
 ///
 /// The aligned x86 dword load is a single-copy atomic observation. This helper
 /// performs no page-table lookup and takes no blocking lock, so callers may use
@@ -1408,7 +1408,7 @@ fn read_user_u32_atomic_inner(src: UserAddr, nofault: bool) -> Result<u32, ()> {
     }
 }
 
-/// RF187-U34: fault-tolerant, atomic-width robust-list pointer read.
+/// Fault-tolerant, atomic-width robust-list pointer read.
 ///
 /// Robust-list pointers and the futex offset are 64-bit fields on x86_64.  A
 /// single aligned load is required here for the same reason as the u32 futex
@@ -1435,7 +1435,7 @@ pub fn read_user_u64_atomic(src: UserAddr) -> Result<u64, ()> {
     }
 }
 
-/// RF187-U34: fault-tolerant atomic compare-and-exchange of a user futex word.
+/// Fault-tolerant atomic compare-and-exchange of a user futex word.
 ///
 /// `Ok(true)` means the word was replaced, `Ok(false)` means another thread
 /// changed it before the exchange, and `Err(())` means the address faulted or
@@ -1504,7 +1504,7 @@ pub fn write_user_u32_atomic(dst: UserAddr, value: u32) -> Result<(), ()> {
     }
 }
 
-/// ST-K2-P2a: make the user page holding `addr` present for a later read or,
+/// Make the user page holding `addr` present for a later read or,
 /// with `write`, write access, without changing its contents.
 ///
 /// One guarded access to the page's first word goes through the ordinary #PF
@@ -1536,7 +1536,7 @@ pub fn fault_in_user_page(addr: UserAddr, write: bool) -> Result<(), ()> {
 /// instead of panicking. It copies one byte at a time to ensure
 /// we can detect faults at any point.
 ///
-/// # R65-10 FIX: Chunked Copy
+/// # FIX: Chunked Copy
 ///
 /// For large buffers, copy in USERCOPY_CHUNK_SIZE chunks and briefly
 /// re-enable interrupts between chunks. This prevents timer starvation
@@ -1570,7 +1570,7 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
         return Err(());
     }
 
-    // Perf Phase 6: Zero-CLI fast paths for small copies (<= 256 bytes),
+    // Zero-CLI fast paths for small copies (<= 256 bytes),
     // avoiding `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
     if len <= USERCOPY_SMALL_FAST_MAX {
         let _scope = UserCopyScope::enter_fast(src_base, len, false).ok_or(())?;
@@ -1625,7 +1625,7 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
 
     let dst_ptr = dst.as_mut_ptr();
 
-    // R65-10 FIX: Copy in chunks to allow interrupt servicing.
+    // Copy in chunks to allow interrupt servicing.
     // Issue #109 §4.2: Each 4 KiB chunk uses hardware-accelerated `rep movsb`
     // with exact `.ex_table` fault recovery and O(1) non-boot-CR3 verification.
     let mut offset = 0usize;
@@ -1812,7 +1812,7 @@ pub fn check_empty_path_and_copy_to_user_on_cpu(
 
 /// Fault-tolerant copy from kernel buffer to user space
 ///
-/// # R65-10 FIX: Chunked Copy
+/// # FIX: Chunked Copy
 ///
 /// For large buffers, copy in USERCOPY_CHUNK_SIZE chunks and briefly
 /// re-enable interrupts between chunks. This prevents timer starvation
@@ -1938,7 +1938,7 @@ pub fn copy_to_user_safe_on_cpu(
 
     let src_ptr = src.as_ptr();
 
-    // R65-10 FIX: Copy in chunks to allow interrupt servicing.
+    // Copy in chunks to allow interrupt servicing.
     // Issue #109 §4.2: Each 4 KiB chunk uses hardware-accelerated `rep movsb`
     // with CR0.WP=1 write protection, CoW/shared-anon #PF resume, and `.ex_table`
     // recovery on unmapped or non-COW read-only pages.
@@ -2157,7 +2157,7 @@ pub fn try_handle_usercopy_fault(fault_addr: usize) -> bool {
 /// The page-fault handler then takes the exception-table fixup at once,
 /// without resolving copy-on-write or demand faults.
 ///
-/// TD-USERCOPY-1 FIX: only a fault raised by those helpers' access
+/// Only a fault raised by those helpers' access
 /// instruction (`fault_ip`) qualifies. Another exception-table instruction
 /// faulting on the range while the flag is set takes the ordinary path, so its
 /// fault is resolved instead of turned into a spurious `EFAULT`.
@@ -2353,20 +2353,20 @@ pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
 
     // Validate that starting address is in user space
     let start_addr = src as usize;
-    // R159-10 FIX: Reject addresses below MMAP_MIN_ADDR, matching
+    // Reject addresses below MMAP_MIN_ADDR, matching
     // validate_user_range. Prevents reads near address zero with SMAP bypassed.
     if start_addr < MMAP_MIN_ADDR || start_addr >= USER_SPACE_TOP {
         return Err(());
     }
 
-    // R160-18 FIX: Fallible allocation (with_capacity is infallible).
+    // Fallible allocation (with_capacity is infallible).
     let mut result = Vec::new();
     if result.try_reserve(256).is_err() {
         return Err(());
     }
     let mut offset = 0usize;
 
-    // P1-7: Chunked SMAP windows for string copies.  Each chunk scopes its
+    // Chunked SMAP windows for string copies. Each chunk scopes its
     // own UserAccessGuard (STAC/CLAC) and UserCopyGuard (per-CPU fault state).
     // Between chunks, interrupts are re-enabled and per-CPU state is cleared,
     // making task migration safe (same pattern as R109-1 fix for bulk copies).
@@ -2386,7 +2386,7 @@ pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
     // that need semantic validity (e.g. exec's argv/envp) MUST validate the
     // COPIED buffer, never re-read user memory (single-fetch rule).
     //
-    // R110-1 FIX: Copy bytes into a stack-local buffer inside the SMAP window,
+    // Copy bytes into a stack-local buffer inside the SMAP window,
     // then extend the Vec *outside* the window.  This avoids heap allocation
     // (Vec growth/realloc) while interrupts are disabled and SMAP is bypassed.
     while offset < MAX_CSTRING_LEN {
@@ -2431,7 +2431,7 @@ pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
             // Guards dropped here: CLAC executed, interrupts re-enabled.
         }
 
-        // R161-5 FIX: Fallible allocation before extend. The initial
+        // Fallible allocation before extend. The initial
         // try_reserve(256) only covers the first 256 bytes; strings up to
         // MAX_CSTRING_LEN (4096) caused infallible Vec growth via
         // extend_from_slice, which panics under OOM.
@@ -2579,7 +2579,7 @@ impl<T: Copy> UserPtr<T> {
             .checked_mul(elem_size as isize)
             .ok_or(UsercopyError)?;
 
-        // R161-I1 FIX: Use checked_neg to avoid overflow on isize::MIN
+        // Use checked_neg to avoid overflow on isize::MIN
         let new_addr = if offset_bytes >= 0 {
             self.addr().checked_add(offset_bytes as usize)
         } else {
@@ -2875,7 +2875,7 @@ pub fn strncpy_from_user(dst: &mut [u8], src: UserPtr<u8>) -> Result<usize, User
     let dst_ptr = dst.as_mut_ptr();
     let mut offset = 0usize;
 
-    // P1-7: Chunked SMAP windows for string copies.  Each chunk scopes its
+    // Chunked SMAP windows for string copies. Each chunk scopes its
     // own UserAccessGuard (STAC/CLAC) and UserCopyGuard (per-CPU fault state).
     // Between chunks, interrupts are re-enabled and per-CPU state is cleared,
     // making task migration safe (same pattern as R109-1 fix for bulk copies).
@@ -3048,7 +3048,7 @@ mod robust_usercopy_tests {
             assert!(dst[..dst_off].iter().all(|&b| b == 0xCC));
             assert!(dst[dst_off + len..].iter().all(|&b| b == 0xCC));
         }
-        // Also verify copy_bytes is NOT matched by nofault_access_ip (TD-USERCOPY-1).
+        // Also verify copy_bytes is NOT matched by nofault_access_ip.
         assert!(!nofault_access_ip(
             __zero_os_usercopy_copy_bytes as *const () as usize
         ));

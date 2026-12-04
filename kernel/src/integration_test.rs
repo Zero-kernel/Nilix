@@ -101,7 +101,7 @@ pub fn test_scheduler() {
 pub fn test_fork_framework() {
     klog_always!("  [TEST] Fork System Call Framework...");
     kernel_core::fork::run_cow_refcount_self_test();
-    // ST-K2-P2: this oracle drives copy_page_table_cow to an induced failure over
+    // This oracle drives copy_page_table_cow to an induced failure over
     // a deliberately synthetic page-table tree (its entry-island PML4[511] points
     // at a zeroed PDPT). KPTI is enabled unconditionally (main.rs), so that path
     // also derives a user root through create_kpti_user_pml4, and the mitigation
@@ -146,10 +146,10 @@ pub fn test_syscalls() {
     vfs::manager::run_exec_read_file_self_test();
     vfs::ProcFs::run_admission_self_test();
     klog_always!("    [PASS] RF180-40 procfs Arc admission + ENOMEM rollback");
-    // M0-6 slice 2: rename(82) atomicity + dual errno-mapper fidelity (ENOTEMPTY/EROFS/
+    // rename(82) atomicity + dual errno-mapper fidelity (ENOTEMPTY/EROFS/
     // ENAMETOOLONG) + RENAME_NOREPLACE + the half-mutation guard.
     vfs::manager::run_rename_self_test();
-    // P2-C: fallible symlink-resolution helpers (last named D2-ERR-RECOVERY instance).
+    // Fallible symlink-resolution helpers (last named D2-ERR-RECOVERY instance).
     vfs::manager::run_symlink_fallible_helpers_self_test();
     klog_always!("    ✓ P2-C symlink fallible helpers: try_reserve path/buf/utf8 joins");
     // M0 #6: RLIMIT (getrlimit/setrlimit/prlimit64) data-model + validator, and the
@@ -165,7 +165,7 @@ pub fn test_syscalls() {
     // model (mask RMW with SIGKILL/SIGSTOP strip, disposition resolver). These cover
     // the mis-wires a green boot cannot catch.
     kernel_core::signal_frame::run_signal_frame_self_test();
-    // RF178-34: shared syscall/IRQ VMA locator boundary and fail-closed cases.
+    // Shared syscall/IRQ VMA locator boundary and fail-closed cases.
     kernel_core::syscall::run_sigframe_stack_locator_self_test();
     kernel_core::signal::run_signal_self_test();
     // R188-U09-1/U09-2: IRQ-return signal delivery must use the shared
@@ -182,7 +182,7 @@ pub fn test_syscalls() {
     klog_always!(
         "    ✓ M0 #5 signals (1b-2): frame-binding predicate + arch get/set-binding round-trip"
     );
-    // R172-X-F1: EXEC-SIGNAL-SAFEPOINT-CONJUNCTION leg (b) — exec resets real handlers to
+    // EXEC-SIGNAL-SAFEPOINT-CONJUNCTION leg (b) — exec resets real handlers to
     // SIG_DFL, preserves SIG_IGN (exercises the production reset_sigactions_for_exec).
     kernel_core::syscall::run_exec_signal_safepoint_self_test();
     klog_always!("    ✓ R172-X-F1 exec-signal safepoint: handler reset / SIG_IGN preserved");
@@ -191,8 +191,8 @@ pub fn test_syscalls() {
     // PURE (a real-blocking receive/futex test would hang single-CPU at boot).
     ipc::run_ipc_eintr_self_test();
     klog_always!("    ✓ M0 #5 signals (1b-1b): IPC/PI-futex precise-EINTR errno mapping (Interrupted => EINTR)");
-    // P2-B: under-lock recheck-before-publish closes the R172 futex compare/
-    // enqueue lost-wake class (RF178-8 try_prepare_with_timeout_after).
+    // Under-lock recheck-before-publish closes the R172 futex compare/
+    // enqueue lost-wake class (try_prepare_with_timeout_after).
     ipc::run_futex_lost_wake_prepare_self_test();
     ipc::run_robust_futex_self_test();
     ipc::run_blocking_sync_failure_self_test();
@@ -203,7 +203,7 @@ pub fn test_syscalls() {
     klog_always!(
         "    ✓ P2-B futex lost-wake: prepare recheck-before-publish (fail→empty, pass→Arm+cancel)"
     );
-    // P3-A: process-generation stamp for pipe WaitQueue wake identity.
+    // Process-generation stamp for pipe WaitQueue wake identity.
     ipc::run_process_gen_stamp_self_test();
     klog_always!(
         "    ✓ P3-A pipe raw-PID residual: PROCESS_GEN_TAG stamp/unstamp + mismatch refuse"
@@ -233,7 +233,7 @@ pub fn test_syscalls() {
     klog_always!(
         "    ✓ U.S3-B fd→cap accessor: SocketFile override + same-CapId clone + None default"
     );
-    // U.S3-SLICE-2: fork reconciliation of thread-shared cap_table refcounts.
+    // Fork reconciliation of thread-shared cap_table refcounts.
     // When a CLONE_THREAD thread (sharing its cap_table Arc) calls fork(), the
     // verbatim refcount copy includes sibling-held references but the child only
     // gets the forking thread's fds → over-count. reconcile_refcounts_after_fork
@@ -243,7 +243,7 @@ pub fn test_syscalls() {
     // U.S2-SLICE-3 extends it: fd-backed orphans (0 child fds) are REVOKED
     // (CRITICAL-9 slot-leak class), Pipe rides the Socket class, and
     // non-fd-backed caps (Endpoint) stay VERBATIM (BV-3 scoping).
-    // R186-1: pin the capability-reservation half of the open/openat publication
+    // Pin the capability-reservation half of the open/openat publication
     // transaction. The production path's single Process guard prevents recursive
     // locking; this pure CapTable probe specifically verifies that a reserved slot
     // is invisible until installed, its id is stable, and cancellation cannot
@@ -256,7 +256,7 @@ pub fn test_syscalls() {
     klog_always!(
         "    ✓ RF186 capability rollback: reclaim + bounded regrowth + ledger restoration"
     );
-    // RF186 review-fix: pin the final cross-crate publication invariants. The
+    // Pin the final cross-crate publication invariants. The
     // pipe probe injects failure at the second cap reservation and proves both
     // FD/files.max reservations are returned, the first cap reservation is
     // cancelled, empty backing is reclaimed, and its consumed generation cannot
@@ -275,7 +275,7 @@ pub fn test_syscalls() {
     klog_always!(
         "    ✓ U.S3-SLICE-2/U.S2-SLICE-3 fork reconciliation: refcount correction + orphan revoke + BV-3 scoping"
     );
-    // U.S2-SLICE-3: the PipeHandle cap_id accessor contract — the exact
+    // The PipeHandle cap_id accessor contract — the exact
     // missing-override class run_fileops_cap_id_self_test pins for SocketFile
     // (kernel_core cannot construct a PipeHandle — dep direction — so the pipe
     // leg lives here where real pipes are built). A missing override or a
@@ -287,7 +287,7 @@ pub fn test_syscalls() {
     );
 }
 
-/// U.S2-SLICE-3: structural self-test for the PipeHandle cap_id contract.
+/// Structural self-test for the PipeHandle cap_id contract.
 ///
 /// Pins three load-bearing properties of the pipe cap wiring (PURE: the
 /// fabricated CapId resolves to no table — no process/cap state is touched,
@@ -511,7 +511,7 @@ pub fn test_ext2_write() {
                                     .as_any()
                                     .downcast_ref::<vfs::FileHandle>()
                                     .expect("ext3 allocation probe FileHandle");
-                                // ST-K4: a recovery boot runs on the exact crashed
+                                // A recovery boot runs on the exact crashed
                                 // disk, so this probe's own byte from the earlier boot
                                 // may already be there. The write below then takes the
                                 // mapped commit path instead of allocation.
@@ -798,7 +798,7 @@ pub fn test_fallible_map() {
     klog_always!("    ✓ from_sorted_vec O(1) adopt + try_clone independence");
 }
 
-/// RF178-11: page-cache heap/cgroup admission invariants.
+/// Page-cache heap/cgroup admission invariants.
 pub fn test_page_cache_policy() {
     klog_always!("  [TEST] Page Cache Admission Policy...");
     mm::run_page_cache_policy_self_test();
@@ -807,7 +807,7 @@ pub fn test_page_cache_policy() {
     klog_always!("    ✓ RAII charge transfer + exact final-Arc uncharge");
 }
 
-/// R180-12: allocation-free RCU callback pool state/partition/FIFO invariants.
+/// Allocation-free RCU callback pool state/partition/FIFO invariants.
 pub fn test_rcu_callback_pool() {
     klog_always!("  [TEST] RCU Callback Pool (R180-12)...");
     kernel_core::rcu::run_rcu_callback_pool_self_test();
@@ -815,14 +815,14 @@ pub fn test_rcu_callback_pool() {
     klog_always!("    ✓ cancellation, epoch gate, FIFO wrap, and state balance");
 }
 
-/// R180-20: independent TCP pseudo-header/wire checksum vectors.
+/// Independent TCP pseudo-header/wire checksum vectors.
 pub fn test_tcp_checksum_wire_oracle() {
     klog_always!("  [TEST] TCP checksum wire oracle (R180-20)...");
     net::tcp::run_tcp_checksum_self_test();
     klog_always!("    [PASS] even SYN + odd payload checksum vectors");
 }
 
-/// P2-A: kernel-heap byte-budget arbiter coexistence + query API.
+/// Kernel-heap byte-budget arbiter coexistence + query API.
 /// D1-RES: oracle coexistence proof + all 15 HeapClass boundaries.
 pub fn test_heap_budget_arbiter() {
     klog_always!("  [TEST] Heap Budget Arbiter (P2-A)...");
@@ -912,7 +912,7 @@ pub fn test_heap_budget_arbiter() {
         mm::BOOT_UNLEDGERED_FOOTPRINT_MAX_BYTES
     );
 
-    // D1-RES-HEAP-BUDGET-SCOPE: exhaustive boundary self-test (PO-RES-02).
+    // Exhaustive boundary self-test (PO-RES-02).
     mm::run_heap_admission_boundary_self_test();
     klog_always!("    ✓ all 15 HeapClass boundaries + global ceiling + exact ledger restoration");
 
@@ -1041,7 +1041,7 @@ pub fn test_cgroup_vfs_dir_budget() {
     );
 }
 
-/// RF180-L1: positioned I/O must reject every non-seekable endpoint before
+/// Positioned I/O must reject every non-seekable endpoint before
 /// invoking a consuming device operation (`/dev/console`, pipes, sockets).
 pub fn test_positioned_io_gate() {
     klog_always!("  [TEST] Positioned I/O non-seekable gate (RF180-L1)...");
@@ -1092,7 +1092,7 @@ pub fn test_cgroup_pt_kmem() {
     // requires for this teardown window.
     kernel_core::cgroup::run_cgroup_mem_pinned_clone_abort_self_test();
     klog_always!("    ✓ M2-1 SLICE-2 abnormal-clone-abort: fork lump charged to parent -> terminate_process/cleanup_zombie 4-term drain telescopes to 0 (floor never fires, tripwire==0)");
-    // M2-1 SLICE-3 (R171-S-R170-2-01 / D-R170-DELETE-GATE-LEAF closure): the
+    // M2-1 SLICE-3 (D-R170-DELETE-GATE-LEAF closure): the
     // delete_cgroup MEMORY leg now samples the origin-keyed `mem_pinned` witness,
     // not the controller-gated display counter `memory_current`. A MEMORY-disabled
     // leaf with a live keyed charge (memory_current==0 but mem_pinned>0) is held
@@ -1100,7 +1100,7 @@ pub fn test_cgroup_pt_kmem() {
     // bare-id ancestor strand. Matched sequence telescopes (tripwire==0).
     kernel_core::cgroup::run_cgroup_mem_pinned_delete_gate_self_test();
     klog_always!("    ✓ M2-1 SLICE-3 delete-gate: MEMORY-disabled leaf pins origin (display 0) + delete EBUSY until uncharge -> then deletes (tripwire==0)");
-    // R171-CG1x0 (M2-1 SLICE-0): the frame-identity ledger reconcile — the
+    // R171-CG1x0 (SLICE-0): the frame-identity ledger reconcile — the
     // anti-bypass core that makes sys_munmap uncharge a reclaimed PT frame IFF
     // this AS charged it (an UNCHARGED brk/ELF frame is never debited; mprotect
     // Path-A is charged as of M2-1 SLICE-4a).
@@ -1168,7 +1168,7 @@ pub fn test_cgroup_pt_kmem() {
 pub fn test_cgroup_port_budget() {
     klog_always!("  [TEST] Per-Cgroup Port Budget (J.2-8)...");
     kernel_core::cgroup::run_cgroup_ports_budget_self_test();
-    // R170-2: origin-pinned delete-gate (controller-disabled-leaf coverage).
+    // Origin-pinned delete-gate (controller-disabled-leaf coverage).
     kernel_core::cgroup::run_cgroup_disabled_leaf_gate_self_test();
     klog_always!("    ✓ R170-2 origin-pinned gate: disabled-leaf charge pins leaf + delete EBUSY + unpin/rollback/saturate");
     net::socket::SocketTable::run_per_cgroup_port_budget_self_test();
@@ -1214,7 +1214,7 @@ pub fn test_fragment_perns_budget() {
     );
 }
 
-/// R171-CG2x1: per-process seccomp filter-chain total-instruction cap. Installing
+/// Per-process seccomp filter-chain total-instruction cap. Installing
 /// filters in a loop must REJECT before the chain grows without bound (kernel-heap
 /// + per-syscall-CPU DoS, and an unbounded Process-lock hold time). Any failure
 /// panics, detected by `make test`.
@@ -1249,7 +1249,7 @@ pub fn test_user_stack_builder() {
     klog_always!("    ✓ auxv value whitelist (no kernel/phys address leaks via AT_*) + AT_PHDR-triple-iff-phdr!=0");
     klog_always!("    ✓ layout contiguity: argc@[RSP] + argv/envp NULLs + AT_NULL-terminated auxv + AT_RANDOM/EXECFN ptrs + zero gap");
     klog_always!("    ✓ M0-7 builder floor == guard_top: no string/ptr can land in the unmapped low guard page");
-    // M0-7: pin the loader's eager-map geometry (guard carved, +1 anti-guard removed).
+    // Pin the loader's eager-map geometry (guard carved, +1 anti-guard removed).
     kernel_core::elf_loader::run_user_stack_guard_range_self_test();
     let usable_stack_pages = (kernel_core::elf_loader::USER_STACK_SIZE
         - kernel_core::elf_loader::USER_STACK_GUARD_SIZE)

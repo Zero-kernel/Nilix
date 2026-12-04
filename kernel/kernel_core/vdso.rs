@@ -1,4 +1,4 @@
-//! N3.4: Userspace vDSO (`linux-vdso.so.1`) and read-only `vvar` timekeeping page.
+//! Userspace vDSO (`linux-vdso.so.1`) and read-only `vvar` timekeeping page.
 //!
 //! Provides a self-contained 4 KiB ELF64 `ET_DYN` shared object mapped read-only +
 //! executable into every user address space (advertised via `AT_SYSINFO_EHDR`) paired

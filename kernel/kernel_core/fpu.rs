@@ -1,4 +1,4 @@
-//! N3.5: Extended FPU/SIMD state (`XSAVE`/`XSAVEOPT`/`XRSTOR`) with transparent
+//! Extended FPU/SIMD state (`XSAVE`/`XSAVEOPT`/`XRSTOR`) with transparent
 //! `FXSAVE`/`FXRSTOR` fallback.
 //!
 //! Layout of the 64-byte-aligned 832-byte (`0x340`) save buffer:

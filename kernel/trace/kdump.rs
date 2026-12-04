@@ -36,7 +36,7 @@ use core::{
 };
 
 use compliance::{fips_state, FipsState};
-// R141-8 FIX: Use chacha20_xor_keystream instead of direct ChaCha20Rng access
+// Use chacha20_xor_keystream instead of direct ChaCha20Rng access
 // to respect the FIPS API boundary.
 use security::{chacha20_xor_keystream, kptr_strongly_seeded, try_fill_random, KptrGuard};
 
@@ -236,7 +236,7 @@ impl CrashDump {
             self.flags |= FLAG_PANIC_MSG_TRUNC;
         }
 
-        // R92-3 FIX: Redact kernel pointers that may have been formatted into the message.
+        // Redact kernel pointers that may have been formatted into the message.
         redact_ascii_hex_kernel_ptrs(&mut self.panic_msg[..self.panic_msg_len as usize]);
     }
 
@@ -306,7 +306,7 @@ static KDUMP_EMITTED: AtomicBool = AtomicBool::new(false);
 static mut KDUMP_STORAGE: CrashDump = CrashDump::empty();
 
 /// Immutable empty dump used as a safe fallback on cross-CPU contention.
-/// R92-1 FIX: Return this instead of KDUMP_STORAGE on timeout to avoid data race.
+/// Return this instead of KDUMP_STORAGE on timeout to avoid data race.
 static KDUMP_EMPTY: CrashDump = CrashDump::empty();
 
 /// Static buffer for serialized dump
@@ -328,7 +328,7 @@ pub fn capture_crash_context(info: &PanicInfo) -> &'static CrashDump {
     let state = KDUMP_STATE.load(Ordering::Acquire);
     if state == 2 {
         // Already captured - return existing dump
-        // R103-L3 FIX: Use raw pointer to avoid `static mut` reference UB.
+        // Use raw pointer to avoid `static mut` reference UB.
         return unsafe { &*core::ptr::addr_of!(KDUMP_STORAGE) };
     }
 
@@ -338,7 +338,7 @@ pub fn capture_crash_context(info: &PanicInfo) -> &'static CrashDump {
         .is_ok()
     {
         // We are the capturing CPU
-        // R103-L3 FIX: Use raw mut pointer to avoid `static mut` reference UB.
+        // Use raw mut pointer to avoid `static mut` reference UB.
         unsafe {
             (*core::ptr::addr_of_mut!(KDUMP_STORAGE)).capture(info);
         }
@@ -348,13 +348,13 @@ pub fn capture_crash_context(info: &PanicInfo) -> &'static CrashDump {
         // Another CPU is capturing - spin briefly until capture completes.
         for _ in 0..10_000 {
             if KDUMP_STATE.load(Ordering::Acquire) == 2 {
-                // R92-1 FIX: Only return KDUMP_STORAGE after confirmed complete.
-                // R103-L3 FIX: Use raw pointer to avoid `static mut` reference UB.
+                // Only return KDUMP_STORAGE after confirmed complete.
+                // Use raw pointer to avoid `static mut` reference UB.
                 return unsafe { &*core::ptr::addr_of!(KDUMP_STORAGE) };
             }
             core::hint::spin_loop();
         }
-        // R92-1 FIX: Timed out - return immutable empty dump to avoid racing KDUMP_STORAGE.
+        // Timed out - return immutable empty dump to avoid racing KDUMP_STORAGE.
         &KDUMP_EMPTY
     }
 }
@@ -373,27 +373,27 @@ pub fn capture_crash_context(info: &PanicInfo) -> &'static CrashDump {
 /// --END ZOS-KDUMP--
 /// ```
 ///
-/// # R93-8 FIX: No Plaintext Fallback
+/// # FIX: No Plaintext Fallback
 ///
 /// If encryption fails (RNG unavailable), the dump is NOT emitted at all.
 /// This prevents sensitive crash data from being leaked in plaintext.
 /// Previous behavior emitted `enc=none` which exposed kernel pointers,
 /// stack contents, and register state in cleartext over serial.
 ///
-/// # R93-15 FIX: FIPS Compliance
+/// # FIX: FIPS Compliance
 ///
 /// ChaCha20 is NOT a FIPS 140-2/140-3 approved algorithm. In FIPS mode:
 /// - The dump is suppressed entirely (fail-closed security design)
 /// - A warning is emitted indicating FIPS-compliant kdump is not yet supported
 /// - Future implementation should add AES-256-GCM for FIPS-compliant encryption
 ///
-/// # R94-9 FIX: Post-Emit Scrubbing
+/// # FIX: Post-Emit Scrubbing
 ///
 /// After successfully emitting the dump, KDUMP_STORAGE is securely zeroed
 /// to prevent crash data from lingering in memory. This is defense-in-depth
 /// against memory disclosure attacks after panic recovery.
 ///
-/// # R94-16 FIX: Empty Dump Handling
+/// # FIX: Empty Dump Handling
 ///
 /// Empty/placeholder dumps do NOT consume the emit-once flag. This allows
 /// a subsequent valid dump to be emitted if the first capture failed.
@@ -420,7 +420,7 @@ pub fn emit_encrypted_dump(dump: &CrashDump) {
     }
 
     // Now we have exclusive access to KDUMP_BUF (emit-once guarantees single writer)
-    // R103-L3 FIX: Use raw mut pointer to avoid `static mut` reference UB.
+    // Use raw mut pointer to avoid `static mut` reference UB.
     let out = unsafe { &mut *core::ptr::addr_of_mut!(KDUMP_BUF) };
     let len = dump.serialize_into(out);
     if len == 0 {
@@ -429,7 +429,7 @@ pub fn emit_encrypted_dump(dump: &CrashDump) {
         return;
     }
 
-    // R93-15 FIX: Suppress dump in FIPS mode (ChaCha20 is not FIPS-approved).
+    // Suppress dump in FIPS mode (ChaCha20 is not FIPS-approved).
     // In FIPS mode, crash dumps must use FIPS-approved algorithms (AES-GCM).
     // Until an AES implementation is added, we fail closed to maintain compliance.
     //
@@ -455,12 +455,12 @@ pub fn emit_encrypted_dump(dump: &CrashDump) {
         }
     }
 
-    // R92-4 FIX: Generate key and nonce in a single RNG call to minimize
+    // Generate key and nonce in a single RNG call to minimize
     // lock contention in panic context.
     let mut seed = [0u8; 44]; // 32 bytes key + 12 bytes nonce
     let rng_ok = try_fill_random(&mut seed).is_ok();
 
-    // R93-8 FIX: If RNG fails, do NOT emit plaintext dump.
+    // If RNG fails, do NOT emit plaintext dump.
     // Emitting unencrypted crash data leaks sensitive kernel state.
     if !rng_ok {
         secure_bzero(&mut seed);
@@ -476,12 +476,12 @@ pub fn emit_encrypted_dump(dump: &CrashDump) {
     nonce.copy_from_slice(&seed[32..]);
     secure_bzero(&mut seed);
 
-    // R141-8 FIX: Use the public chacha20_xor_keystream API instead of
+    // Use the public chacha20_xor_keystream API instead of
     // constructing ChaCha20Rng directly, respecting the FIPS boundary.
     // Key is passed by value (copied into the function), so we zero our
     // local copy immediately after the call.
     //
-    // R165-10 FIX: chacha20_xor_keystream now enforces the FIPS gate itself and
+    // chacha20_xor_keystream now enforces the FIPS gate itself and
     // returns Err under FIPS Enabled/Failed. Route that into the same
     // dump-suppression path used for an RNG failure: never emit a plaintext (or
     // partially-XORed) dump, scrub all key/output material, and abort.
@@ -494,7 +494,7 @@ pub fn emit_encrypted_dump(dump: &CrashDump) {
         );
         return;
     }
-    // R92-4 FIX: Zero key material after use to minimize exposure.
+    // Zero key material after use to minimize exposure.
     secure_bzero(&mut key);
 
     // Emit header
@@ -514,7 +514,7 @@ pub fn emit_encrypted_dump(dump: &CrashDump) {
     secure_bzero(&mut nonce);
     secure_bzero(&mut out[..len]);
 
-    // R94-9 FIX: Scrub KDUMP_STORAGE after successful emit to prevent
+    // Scrub KDUMP_STORAGE after successful emit to prevent
     // crash data from lingering in memory (defense-in-depth).
     scrub_kdump_storage_if_captured();
 }
@@ -659,14 +659,14 @@ fn read_tsc() -> u64 {
 /// Capture stack bytes from the given RSP.
 ///
 /// Returns the number of bytes captured, or 0 if RSP is invalid.
-/// R92-2 FIX: Avoids crossing page boundary to reduce risk of faulting
+/// Avoids crossing page boundary to reduce risk of faulting
 /// near unmapped stack top/guard pages.
 fn capture_stack_bytes(dst: &mut [u8], rsp: u64) -> usize {
     if rsp == 0 || !is_canonical_address(rsp) {
         return 0;
     }
 
-    // R92-2 FIX: Best-effort page boundary check to avoid faulting if RSP
+    // Best-effort page boundary check to avoid faulting if RSP
     // is near an unmapped guard page. Only read within the current page.
     const PAGE_SIZE: usize = 4096;
     let page_off = (rsp as usize) & (PAGE_SIZE - 1);
@@ -780,7 +780,7 @@ fn redact_stack_words(stack: &mut [u8]) {
 
 /// Redact kernel pointers that appear as ASCII hex literals in a buffer.
 ///
-/// R92-3 FIX: Best-effort heuristic to redact pointers that may have been
+/// Best-effort heuristic to redact pointers that may have been
 /// formatted into panic messages. Scans for `0x`/`0X` followed by 16 hex
 /// digits and obfuscates values that look like kernel virtual addresses.
 fn redact_ascii_hex_kernel_ptrs(buf: &mut [u8]) {
@@ -948,7 +948,7 @@ unsafe fn inb(port: u16) -> u8 {
     val
 }
 
-/// R154-I4 FIX: Wait for UART Transmitter Holding Register (THR) to be empty
+/// Wait for UART Transmitter Holding Register (THR) to be empty
 /// before writing each byte, preventing character drops on slow serial lines.
 /// The busy-wait is bounded to avoid infinite loops if the serial port is dead.
 #[inline]
@@ -1014,7 +1014,7 @@ fn secure_bzero(buf: &mut [u8]) {
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-/// R94-9 FIX: Securely scrub KDUMP_STORAGE after emission.
+/// Securely scrub KDUMP_STORAGE after emission.
 ///
 /// This function clears sensitive crash data from static storage after
 /// the dump has been emitted or suppressed. It is defense-in-depth against
@@ -1030,7 +1030,7 @@ fn scrub_kdump_storage_if_captured() {
     if KDUMP_STATE.load(Ordering::Acquire) == 2 {
         unsafe {
             // Zero all sensitive fields in KDUMP_STORAGE
-            // R103-L3 FIX: Use raw mut pointer to avoid `static mut` reference UB.
+            // Use raw mut pointer to avoid `static mut` reference UB.
             let storage = &mut *core::ptr::addr_of_mut!(KDUMP_STORAGE);
 
             // Zero registers

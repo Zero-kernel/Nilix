@@ -106,7 +106,7 @@ pub enum FirewallAction {
     },
 }
 
-// R159-16 FIX: Default to Drop (fail-closed). The previous Accept default was
+// Default to Drop (fail-closed). The previous Accept default was
 // a footgun: FirewallRuleBuilder::new() would silently create ACCEPT-all rules
 // if the caller forgot to call .action(). Drop-by-default ensures any
 // accidental omission is safe.
@@ -334,7 +334,7 @@ impl FirewallRuleBuilder {
                 proto: None,
                 ct_state: CtStateMask::ANY,
                 loopback: None,
-                // R160-7 FIX: Use default() (Drop) instead of Accept.
+                // Use default (Drop) instead of Accept.
                 action: FirewallAction::default(),
                 log: false,
             },
@@ -403,7 +403,7 @@ impl FirewallRuleBuilder {
 /// Packet metadata presented to the firewall for evaluation.
 #[derive(Debug, Clone, Copy)]
 pub struct FirewallPacket {
-    /// R121-1 FIX: Network namespace ID for per-namespace rule isolation.
+    /// Network namespace ID for per-namespace rule isolation.
     pub net_ns_id: u64,
     pub src_ip: Ipv4Addr,
     pub dst_ip: Ipv4Addr,
@@ -435,7 +435,7 @@ pub struct FirewallVerdict {
 // Firewall Table
 // ============================================================================
 
-/// R190-15 FIX: Maximum rules in one firewall table.
+/// Maximum rules in one firewall table.
 ///
 /// [`FirewallTable::evaluate`] walks the rule vector linearly for every packet
 /// on the RX path, under the table's read lock, so the rule count bounds
@@ -504,7 +504,7 @@ impl FirewallTable {
 
     /// Atomically replace all rules.
     ///
-    /// R190-15 FIX: an oversized vector is rejected before sorting or taking
+    /// An oversized vector is rejected before sorting or taking
     /// the write lock, so the previous rule set stays in force.
     pub fn replace_rules(&self, mut rules: Vec<FirewallRule>) -> Result<(), FirewallError> {
         Self::check_rule_count(&rules)?;
@@ -721,7 +721,7 @@ impl FirewallTable {
     /// Evaluate a packet against the rule table.
     pub fn evaluate(&self, packet: &FirewallPacket) -> FirewallVerdict {
         let rules = self.rules.read();
-        // R64-6 FIX: Batch rule evaluation counter to reduce atomic operations
+        // Batch rule evaluation counter to reduce atomic operations
         // Instead of one atomic per rule, we count locally and do one atomic per packet
         let mut evals: u64 = 0;
 
@@ -759,7 +759,7 @@ impl FirewallTable {
         }
 
         // No rule matched, use default action
-        // R64-6 FIX: Update rule evaluations count for default path
+        // Update rule evaluations count for default path
         self.stats
             .rule_evaluations
             .fetch_add(evals, AtomicOrdering::Relaxed);
@@ -848,7 +848,7 @@ fn ipv4_to_u32(addr: Ipv4Addr) -> u32 {
 
 /// Create the default stateful firewall rule set.
 ///
-/// # R94-12 FIX: Default Deny Policy
+/// # FIX: Default Deny Policy
 ///
 /// The firewall uses a "default deny" (DROP) policy for external interfaces:
 /// - INVALID packets are dropped (conntrack detected invalid state, prio 1000)
@@ -874,7 +874,7 @@ fn default_rules() -> Vec<FirewallRule> {
             .action(FirewallAction::Accept)
             .log(false)
             .build(),
-        // Rule 3: Accept loopback (lo) traffic by default (N2.8).
+        // Rule 3: Accept loopback (lo) traffic by default.
         // Below INVALID DROP (1000); external NIC (eth0) frames always set
         // `is_loopback = false`, preserving default-DROP on external wire.
         FirewallRule::builder(3)
@@ -920,10 +920,10 @@ fn default_rules_try() -> Option<Vec<FirewallRule>> {
 }
 
 // ============================================================================
-// Per-Namespace Instances (R121-1 FIX)
+// Per-Namespace Instances
 // ============================================================================
 
-/// R121-1 FIX: Per-namespace firewall tables replace the former global singleton.
+/// Per-namespace firewall tables replace the former global singleton.
 ///
 /// The map is bounded by live namespace count (max `MAX_NET_NS_COUNT` = 1024
 /// concurrent namespaces). Entries are removed by `firewall_remove_ns()` when
@@ -935,7 +935,7 @@ static FIREWALL_TABLES: RwLock<AdmittedMap<u64, Arc<FirewallTable>>> =
 
 /// Get (and lazily initialize) the firewall table for a specific network namespace.
 ///
-/// # R121-1 FIX: Per-namespace firewall isolation
+/// # FIX: Per-namespace firewall isolation
 ///
 /// Each network namespace gets its own `FirewallTable` instance, initialized
 /// with the default deny policy and `default_rules()`. Rules in namespace A
@@ -979,7 +979,7 @@ pub fn firewall_table_for_ns(ns_id: u64) -> Arc<FirewallTable> {
 
 /// Get the root-namespace (namespace 0) firewall table.
 ///
-/// # R94-12 FIX: Default Deny Policy
+/// # FIX: Default Deny Policy
 ///
 /// Uses `FirewallAction::Drop` as the default policy. All traffic not matching
 /// an explicit ACCEPT rule will be dropped. This is fail-closed security design.
@@ -1019,10 +1019,10 @@ pub fn firewall_remove_ns(ns_id: u64) {
 
 /// Simple log rate limiter for firewall (100 logs/sec burst).
 ///
-/// R64-4 FIX: Rate limit firewall logs to prevent console flooding
+/// Rate limit firewall logs to prevent console flooding
 /// from invalid traffic or DoS attempts.
 ///
-/// R65-1 FIX: Use CAS loop for atomic token decrement to prevent race condition
+/// Use CAS loop for atomic token decrement to prevent race condition
 /// where multiple threads can simultaneously pass the `current > 0` check and
 /// underflow the counter to u64::MAX, effectively disabling rate limiting.
 static FW_LOG_TOKENS: AtomicU64 = AtomicU64::new(100);
@@ -1030,14 +1030,14 @@ static FW_LOG_WINDOW_START: AtomicU64 = AtomicU64::new(0);
 
 /// Check if we can log (simple token bucket, 100/sec).
 ///
-/// R65-1 FIX: Uses atomic compare-and-swap to safely decrement tokens.
+/// Uses atomic compare-and-swap to safely decrement tokens.
 /// This prevents race conditions where multiple threads could consume
 /// the "last" token simultaneously, causing counter underflow.
 fn can_log(now_ms: u64) -> bool {
     const LOG_RATE_LIMIT: u64 = 100;
     const LOG_RATE_WINDOW_MS: u64 = 1000;
 
-    // R154-I7 FIX: Use compare_exchange instead of store() for window reset.
+    // Use compare_exchange instead of store for window reset.
     // On SMP, two CPUs can both observe an expired window and both call store(),
     // causing a double-refill that admits up to 2x the intended rate. CAS ensures
     // only one CPU wins the reset; the loser harmlessly proceeds with existing tokens.
@@ -1056,7 +1056,7 @@ fn can_log(now_ms: u64) -> bool {
         }
     }
 
-    // R65-1 FIX: Use fetch_update with CAS loop to atomically check and decrement.
+    // Use fetch_update with CAS loop to atomically check and decrement.
     // This ensures only one thread can consume each token, preventing underflow.
     // If current is 0, the closure returns None and fetch_update returns Err,
     // indicating no token was available.
@@ -1086,7 +1086,7 @@ pub fn log_match(verdict: &FirewallVerdict, packet: &FirewallPacket, now_ms: u64
         return;
     }
 
-    // R64-4 FIX: Rate limit firewall logs
+    // Rate limit firewall logs
     if !can_log(now_ms) {
         return;
     }

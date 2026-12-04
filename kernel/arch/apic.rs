@@ -59,7 +59,7 @@ use x86_64::instructions::port::{Port, PortWriteOnly};
 
 /// Default LAPIC base address (x2APIC mode uses MSRs instead).
 ///
-/// R169-L7 FIX: derived from the single source of truth in `cpu_local` rather
+/// Derived from the single source of truth in `cpu_local` rather
 /// than re-declaring the `0xFEE0_0000` literal. The runtime authority for the
 /// LAPIC MMIO base lives in `cpu_local::LAPIC_MMIO_BASE`.
 pub const LAPIC_DEFAULT_BASE: u64 = cpu_local::LAPIC_MMIO_DEFAULT_BASE as u64;
@@ -430,7 +430,7 @@ pub unsafe fn lapic_read(reg: u32) -> u32 {
         );
         return rdmsr(x2apic_msr_for_offset(reg)) as u32;
     }
-    // R169-L7 FIX: read through the single authoritative base in `cpu_local`.
+    // Read through the single authoritative base in `cpu_local`.
     let base = cpu_local::lapic_mmio_base();
     let addr = (base + reg as u64) as *const u32;
     read_volatile(addr)
@@ -453,7 +453,7 @@ pub unsafe fn lapic_write(reg: u32, value: u32) {
         wrmsr(x2apic_msr_for_offset(reg), value as u64);
         return;
     }
-    // R169-L7 FIX: write through the single authoritative base in `cpu_local`.
+    // Write through the single authoritative base in `cpu_local`.
     let base = cpu_local::lapic_mmio_base();
     let addr = (base + reg as u64) as *mut u32;
     write_volatile(addr, value);
@@ -541,7 +541,7 @@ pub fn get_lapic_timer_init_count() -> u32 {
 ///
 /// Panics if called with interrupts enabled.
 pub unsafe fn calibrate_lapic_timer() -> Result<u32, &'static str> {
-    // R70-7 FIX: Assert interrupts are disabled to prevent measurement skew.
+    // Assert interrupts are disabled to prevent measurement skew.
     // If an IRQ fires during calibration, the measured LAPIC frequency would
     // be lower than actual, causing timer ticks to fire too slowly.
     assert!(
@@ -862,7 +862,7 @@ pub unsafe fn enable_x2apic_for_ap_if_active() -> bool {
     (msr_value & (APIC_BASE_EN_BIT | APIC_BASE_EXTD_BIT)) == (APIC_BASE_EN_BIT | APIC_BASE_EXTD_BIT)
 }
 
-/// R169-L7 FIX: detect the LAPIC operating mode and MMIO base from
+/// Detect the LAPIC operating mode and MMIO base from
 /// `IA32_APIC_BASE` and publish them to `cpu_local` — the single runtime
 /// authority that `current_cpu_id()` and `lapic_read`/`lapic_write` share.
 ///
@@ -949,7 +949,7 @@ pub unsafe fn map_lapic_mmio() -> Result<(), mm::MapError> {
 /// - Must be called early in boot before enabling interrupts
 /// - LAPIC MMIO region must be identity-mapped or properly mapped
 pub unsafe fn init_lapic() {
-    // R169-L7 FIX: publish/validate the LAPIC base + mode to cpu_local before any
+    // Publish/validate the LAPIC base + mode to cpu_local before any
     // MMIO read or current_cpu_id() slot access. Runs on the BSP path inside
     // arch::apic::init(), before arch::init_bsp, so the global x2APIC flag is set
     // for every CPU. Done before the early-return so re-entry is still validated.
@@ -1037,7 +1037,7 @@ pub unsafe fn init_lapic() {
 /// - Must be called from AP context (not BSP)
 /// - LAPIC MMIO region must be accessible
 pub unsafe fn init_lapic_for_ap() {
-    // R169-L7 FIX: re-validate that this AP's IA32_APIC_BASE operating mode
+    // Re-validate that this AP's IA32_APIC_BASE operating mode
     // (and MMIO base in xAPIC mode) agrees with the BSP before cpu_local::init_ap.
     validate_ap_lapic_state();
 
@@ -1117,7 +1117,7 @@ unsafe fn wait_icr_idle() {
     // Bit 12 of ICR_LOW is the delivery status
     let mut spins = 0u64;
     while lapic_read(lapic::ICR_LOW) & icr_flags::DELIVERY_PENDING != 0 {
-        // RF180-58 FIX: the readiness wakeup path must not turn a stuck LAPIC
+        // The readiness wakeup path must not turn a stuck LAPIC
         // delivery into an unbounded pre-acknowledgement hang. Fail closed so
         // the BSP never admits Ring-3 work without a completed wakeup attempt.
         spins = spins.saturating_add(1);

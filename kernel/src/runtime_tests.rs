@@ -18,7 +18,7 @@
 //! - **Scheduler**: Starvation prevention
 //! - **Process**: Creation and lifecycle
 //! - **Security**: W^X, RNG, kptr validation
-//! - **P0 Regression**: 25 security-critical tests (R172-R174 findings)
+//! - **P0 Regression**: 25 security-critical tests (findings)
 //!
 //! # Framework Integration
 //!
@@ -597,7 +597,7 @@ impl RuntimeTest for VmaHeapAdmissionPressureTest {
         let class = mm::HeapClass::CoreProcess;
         let outer_baseline = mm::heap_class_snapshot(class);
         let result: Result<(), String> = (|| {
-            // N3.1b: On >256 MiB systems CoreProcess scales with RAM; hold any
+            // On >256 MiB systems CoreProcess scales with RAM; hold any
             // headroom above the 1x baseline window so the bounded loop below
             // still exercises the exact live class ceiling without allocating
             // tens of megabytes during boot self-tests.
@@ -761,7 +761,7 @@ impl RuntimeTest for VmaForkCombinedLoadTest {
             for key in 0..OVERSIZED_SNAPSHOT_ENTRIES {
                 huge_entries.push((key, key));
             }
-            // N3.1b: hold any RAM-scaled CoreProcess headroom above the 1x
+            // Hold any RAM-scaled CoreProcess headroom above the 1x
             // ceiling so the 40,000-entry (~640 KiB) snapshot still trips
             // CoreProcess ClassLimit on >256 MiB guests without needing a
             // multi-megabyte temporary vector during boot.
@@ -837,7 +837,7 @@ impl RuntimeTest for VmaForkCombinedLoadTest {
 /// `ParentEntryHugePage` on EVERY frame-backed anonymous mmap (booted E6-tag
 /// evidence, docs/review/design/st-k3-mmap-enomem-design.md). Indices are
 /// DERIVED from the live constants so the gate follows any future window
-/// move. Hard-FAIL polarity (P1-A): a failed AS creation is a red result,
+/// move. Hard-FAIL polarity: a failed AS creation is a red result,
 /// never a Warning.
 struct MmapWindowClearTest;
 
@@ -1428,7 +1428,7 @@ impl NetworkLoopbackTest {
         let now_ms = 1000u64;
 
         // Process the frame
-        // R90-2 FIX: Pass root namespace ID for test
+        // Pass root namespace ID for test
         // D3 NETNS-DATAPLANE: ARP cache is now resolved per-namespace inside process_frame
         let result =
             net::process_frame(&frame, our_mac, our_ip, &stats, NamespaceId::new(0), now_ms);
@@ -1439,7 +1439,7 @@ impl NetworkLoopbackTest {
         match result {
             ProcessResult::Handled => Ok(()),
             ProcessResult::Reply(_) => Ok(()), // ICMP port unreachable or firewall REJECT
-            // R94-12: Default policy drop is valid - NEW packets hit default-deny.
+            // Default policy drop is valid - NEW packets hit default-deny.
             // Match specifically: rule_id=None (default policy), rejected=false (DROP not REJECT)
             ProcessResult::Dropped(net::stack::DropReason::Firewall {
                 rule_id: None,
@@ -1508,7 +1508,7 @@ impl NetworkLoopbackTest {
         let now_ms = 2000u64;
 
         // Process the frame
-        // R90-2 FIX: Pass root namespace ID for test
+        // Pass root namespace ID for test
         // D3 NETNS-DATAPLANE: ARP cache is now resolved per-namespace inside process_frame
         let result =
             net::process_frame(&frame, our_mac, our_ip, &stats, NamespaceId::new(0), now_ms);
@@ -1617,7 +1617,7 @@ impl NetworkLoopbackTest {
         let now_ms = 3000u64;
 
         // Process the frame
-        // R90-2 FIX: Pass root namespace ID for test
+        // Pass root namespace ID for test
         // D3 NETNS-DATAPLANE: ARP cache is now resolved per-namespace inside process_frame
         let result =
             net::process_frame(&frame, our_mac, our_ip, &stats, NamespaceId::new(0), now_ms);
@@ -1745,7 +1745,7 @@ impl RuntimeTest for SchedulerStarvationTest {
             100, // priority: u8 (lower = higher priority, 100 is low)
         );
 
-        // RF178-33: give the base priority real boost headroom. A task already
+        // Give the base priority real boost headroom. A task already
         // at its static-priority floor must retain wait evidence, not fake a
         // boost by clearing the counter.
         process.base_dynamic_priority = 105;
@@ -1782,7 +1782,7 @@ impl RuntimeTest for SchedulerStarvationTest {
     }
 }
 
-/// C3 (#90): a task that only this CPU may run is woken in another CPU's
+/// A task that only this CPU may run is woken in another CPU's
 /// queue; the wake reaches the work-stealing hint and this CPU's next pass
 /// takes the task.
 struct StealHintPinnedWakeTest;
@@ -2379,7 +2379,7 @@ impl RuntimeTest for SmpOnlineTest {
         "smp_online"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -2408,7 +2408,7 @@ impl RuntimeTest for IpiPingPongTest {
         "ipi_ping_pong"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -2667,7 +2667,7 @@ impl RuntimeTest for TlbShootdownCoherencyTest {
         "tlb_shootdown_coherency"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -2836,7 +2836,7 @@ impl RuntimeTest for TlbShootdownTargetedNegativeControlTest {
         "tlb_shootdown_targeted_negative_control"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -3436,7 +3436,7 @@ impl RuntimeTest for CpusetIsolationTest {
             Some(root) => root,
             None => return TestResult::Fail(String::from("Cpuset subsystem not initialized")),
         };
-        // R190-4: management requires the privileged, LSM-mediated proof.
+        // Management requires the privileged, LSM-mediated proof.
         let admin = match CpusetAdmin::authorize() {
             Ok(admin) => admin,
             Err(e) => {
@@ -3656,7 +3656,7 @@ impl RuntimeTest for SchedulerAffinityTest {
         "scheduler_affinity"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -3676,7 +3676,7 @@ impl RuntimeTest for SchedulerAffinityTest {
             ));
         }
 
-        // Verify cpu_allowed() helper treats 0 as "all CPUs" (R70-3 fix)
+        // Verify cpu_allowed helper treats 0 as "all CPUs"
         // and correctly identifies allowed CPUs
         let self_cpu = current_cpu_id();
 
@@ -3723,7 +3723,7 @@ impl RuntimeTest for SchedulerAffinityTest {
 // R175 SMP Stress Tests - Validate D0 Fixes Under Multi-Core Load
 // ============================================================================
 
-/// R175 D0-CROSS-2: TLB Shootdown Memory Ordering Stress Test
+/// TLB Shootdown Memory Ordering Stress Test
 ///
 /// Validates the explicit Release fence in wait_for_acks() under SMP contention.
 /// This is a structural validation that the fence mechanism is present.
@@ -3734,7 +3734,7 @@ impl RuntimeTest for SmpCrossTlbFenceTest {
         "smp_cross_tlb_fence"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -3758,7 +3758,7 @@ impl RuntimeTest for SmpCrossTlbFenceTest {
     }
 }
 
-/// R175 D0-CROSS-1: Signal Frame Pointer Cross-CPU Safety Test
+/// Signal Frame Pointer Cross-CPU Safety Test
 ///
 /// Validates task-bound frame pointer storage (not per-CPU).
 /// This is a structural validation that the PCB fields exist.
@@ -3769,7 +3769,7 @@ impl RuntimeTest for SmpCrossFramePtrTest {
         "smp_cross_frame_ptr"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -3793,7 +3793,7 @@ impl RuntimeTest for SmpCrossFramePtrTest {
     }
 }
 
-/// R175 D0-CROSS-3: Scheduler Atomicity Stress Test
+/// Scheduler Atomicity Stress Test
 ///
 /// Validates exact-identity, in-place resume during namespace teardown.
 struct SmpCrossSchedAtomicTest;
@@ -3803,7 +3803,7 @@ impl RuntimeTest for SmpCrossSchedAtomicTest {
         "smp_cross_sched_atomic"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -3828,7 +3828,7 @@ impl RuntimeTest for SmpCrossSchedAtomicTest {
     }
 }
 
-/// RF178-33 / P1-B: multi-CPU executable gate for the hardened scheduler.
+/// Multi-CPU executable gate for the hardened scheduler.
 ///
 /// Requires ≥2 CPUs online (harness hard-fails silent single-CPU). Re-runs the
 /// pure selector + identity-cleanup probes and verifies per-CPU online mask
@@ -3840,7 +3840,7 @@ impl RuntimeTest for SchedulerSmpGateTest {
         "sched_smp_gate"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -4118,7 +4118,7 @@ pub fn run_test(name: &str) -> Option<TestOutcome> {
 // R74 Security Fix Tests
 // ============================================================================
 
-/// R74-4 FIX: Test buddy allocator rejects partial block frees
+/// Test buddy allocator rejects partial block frees
 struct BuddyPartialFreeTest;
 
 impl RuntimeTest for BuddyPartialFreeTest {
@@ -4191,7 +4191,7 @@ impl RuntimeTest for BuddyPartialFreeTest {
     }
 }
 
-/// R74-5 FIX: Test TCP SYN flood limit enforcement
+/// Test TCP SYN flood limit enforcement
 struct TcpSynFloodLimitTest;
 
 impl RuntimeTest for TcpSynFloodLimitTest {
@@ -4288,7 +4288,7 @@ impl RuntimeTest for TcpSynFloodLimitTest {
     }
 }
 
-/// R74-2 FIX: Test mount namespace materialization callback
+/// Test mount namespace materialization callback
 struct MountNamespaceMaterializeTest;
 
 impl RuntimeTest for MountNamespaceMaterializeTest {
@@ -4331,7 +4331,7 @@ impl RuntimeTest for MountNamespaceMaterializeTest {
     }
 }
 
-/// R74-3 FIX: Test multithreaded unshare rejection
+/// Test multithreaded unshare rejection
 struct MultithreadedUnshareTest;
 
 impl RuntimeTest for MultithreadedUnshareTest {
@@ -4404,7 +4404,7 @@ impl RuntimeTest for MultithreadedUnshareTest {
     }
 }
 
-/// R74-1 FIX: Test TLB shootdown always flushes
+/// Test TLB shootdown always flushes
 struct TlbShootdownPcidTest;
 
 impl RuntimeTest for TlbShootdownPcidTest {
@@ -4412,7 +4412,7 @@ impl RuntimeTest for TlbShootdownPcidTest {
         "tlb_shootdown_pcid"
     }
 
-    // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
+    // An SMP check, not applicable below two online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -4552,7 +4552,7 @@ impl RuntimeTest for MountNamespaceIsolationTest {
             ));
         }
 
-        // Test 8: Arc-based reference counting (R112-1: manual refcount removed)
+        // Test 8: Arc-based reference counting (manual refcount removed)
         let initial_arc_refs = Arc::strong_count(&child_ns);
         let child_ns_clone = child_ns.clone();
         if Arc::strong_count(&child_ns) != initial_arc_refs + 1 {
@@ -7494,7 +7494,7 @@ impl RuntimeTest for NetNsRxIngressTest {
         // Leg 2: reply egress — an ARP request for our IP makes the loop
         // build a reply and transmit it through the namespace-gated prepared-
         // reply path onto eth0 (observed as exactly one driver enqueue).
-        // R65-7: the REQUESTER's mapping must NOT be learned.
+        // The REQUESTER's mapping must NOT be learned.
         let now2 = 420_100u64;
         let req = arp::build_arp_request(requester_mac, requester_ip, cfg.our_ip);
         if req.is_empty() {

@@ -1,5 +1,5 @@
 // Crash triage system - deduplication and minimization
-// Phase 7: CI Integration & Continuous Fuzzing
+// CI Integration & Continuous Fuzzing
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};

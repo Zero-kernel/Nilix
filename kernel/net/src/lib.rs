@@ -65,7 +65,7 @@
 #![allow(clippy::nonminimal_bool)]
 #![allow(unreachable_patterns)]
 #![allow(clippy::doc_overindented_list_items)]
-// R180-11: Arc::try_new for fallible socket publication.
+// Arc::try_new for fallible socket publication.
 #![feature(allocator_api)]
 
 extern crate alloc;
@@ -637,7 +637,7 @@ impl Drop for ProbedPciNetDevice {
         if proof.ownership_can_be_released() {
             return;
         }
-        // RF186-21 FIX: the forced kernel logger performs VGA/serial I/O that
+        // The forced kernel logger performs VGA/serial I/O that
         // is valid in the kernel but faults in the hosted `cargo test`
         // process before `catch_unwind` can observe the fail-stop panic.
         // Suppress only that diagnostic in the crate's host-test build; real
@@ -857,7 +857,7 @@ pub fn init(iommu_required: bool) -> usize {
 
     let mut registered = 0;
 
-    // Probe PCI for virtio-net devices (R171-G5-01-C: iommu_required => Secure
+    // Probe PCI for virtio-net devices (iommu_required => Secure
     // refuses bus-master for a device that cannot be IOMMU-isolated).
     let pci_devices = pci::probe_virtio_net(iommu_required);
 
@@ -873,7 +873,7 @@ pub fn init(iommu_required: bool) -> usize {
             let mapping = match unsafe { map_virtio_pci_regions(&pci_dev.addrs) } {
                 Ok(mapping) => mapping,
                 Err(e) => {
-                    // R82-4 FIX: Disable bus mastering on MMIO mapping failure
+                    // Disable bus mastering on MMIO mapping failure
                     pci::disable_bus_master(&pci_dev.slot);
                     klog!(Error,
                         "      ! MMIO mapping failed for {:02x}:{:02x}.{}: {:?} (bus master disabled)",
@@ -981,7 +981,7 @@ pub fn init(iommu_required: bool) -> usize {
 // D3-NETNS-DATAPLANE: RX Ingress Lifecycle Contract
 // ============================================================================
 
-/// D3-NETNS-DATAPLANE RX-WIRING CONTRACT (Phase I.3 revocation leg): any
+/// D3-NETNS-DATAPLANE RX-WIRING CONTRACT (revocation leg): any
 /// production RX loop (IRQ handler, polling task, or otherwise) that will call
 /// `process_frame` with non-root namespace IDs MUST:
 ///

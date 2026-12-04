@@ -68,7 +68,7 @@ pub struct ReceivedMessage {
 pub enum IpcError {
     /// 没有当前进程上下文
     NoCurrentProcess,
-    /// R106-1 FIX: 目标进程不存在（无法查询 generation）
+    /// 目标进程不存在（无法查询 generation）
     ProcessNotFound,
     /// 端点不存在
     EndpointNotFound,
@@ -84,7 +84,7 @@ pub enum IpcError {
     TooManySenders,
     /// IPC 操作所需内存分配失败
     NoMemory,
-    /// R105-5 FIX: 全局端点 ID 空间耗尽
+    /// 全局端点 ID 空间耗尽
     EndpointIdExhausted,
     /// M0-5 1b-1b: a pending kill or a deliverable HANDLER signal interrupted a blocking
     /// `receive_message_blocking` (the M0-5 1b wake) → maps to EINTR, replacing the
@@ -97,15 +97,15 @@ pub enum IpcError {
 /// 每个端点属于一个进程（owner），只有owner可以接收消息。
 /// 发送权限通过allowed_senders白名单控制。
 ///
-/// R106-1 FIX: 授权现在使用 (ProcessId, generation) 二元组而非裸 PID，
+/// 授权现在使用 (ProcessId, generation) 二元组而非裸 PID，
 /// 防止 PID 复用后新进程继承旧进程的 IPC 发送权限。
 #[derive(Debug)]
 struct Endpoint {
     /// 端点所有者进程ID
     owner: ProcessId,
-    /// R106-1 FIX: 端点所有者的 generation
+    /// 端点所有者的 generation
     owner_generation: u64,
-    /// R106-1 FIX: 允许发送消息的进程 (pid -> generation)
+    /// 允许发送消息的进程 (pid -> generation)
     allowed_senders: BTreeMap<ProcessId, u64>,
     /// 消息队列
     queue: VecDeque<Message>,
@@ -114,7 +114,7 @@ struct Endpoint {
 impl Endpoint {
     /// 创建新端点
     ///
-    /// R106-1 FIX: 接受预解析的 (pid, generation) 对，避免在持有 ENDPOINTS 锁时
+    /// 接受预解析的 (pid, generation) 对，避免在持有 ENDPOINTS 锁时
     /// 访问 PROCESS_TABLE（防止锁序反转死锁）。
     fn new(owner: ProcessId, owner_generation: u64, resolved_senders: &[(ProcessId, u64)]) -> Self {
         let mut allowed = BTreeMap::new();
@@ -137,14 +137,14 @@ impl Endpoint {
 
     /// 检查进程是否有发送权限
     ///
-    /// R106-1 FIX: 同时验证 PID 和 generation，防止 PID 复用后的越权发送。
+    /// 同时验证 PID 和 generation，防止 PID 复用后的越权发送。
     fn can_send(&self, sender: ProcessId, sender_generation: u64) -> bool {
         self.allowed_senders.get(&sender).copied() == Some(sender_generation)
     }
 
     /// 授权另一个进程发送
     ///
-    /// R106-1 FIX: 接受预查询的 generation 值，避免在持有 ENDPOINTS 锁时
+    /// 接受预查询的 generation 值，避免在持有 ENDPOINTS 锁时
     /// 访问 PROCESS_TABLE（防止锁序反转死锁）。
     ///
     /// MEDIUM-5 FIX: 强制执行 MAX_ALLOWED_SENDERS 限制，防止授权后无界增长。
@@ -188,7 +188,7 @@ impl Endpoint {
 
 /// 全局端点注册表
 ///
-/// R75-2 FIX: 按 IPC 命名空间分区，提供真正的 IPC 隔离。
+/// 按 IPC 命名空间分区，提供真正的 IPC 隔离。
 /// 不同命名空间的端点互不可见、互不可访问。
 #[derive(Default)]
 struct EndpointRegistry {
@@ -201,9 +201,9 @@ struct EndpointRegistry {
 impl EndpointRegistry {
     /// 注册新端点
     ///
-    /// R75-2 FIX: 端点注册在调用者的 IPC 命名空间内
+    /// 端点注册在调用者的 IPC 命名空间内
     ///
-    /// R106-1 FIX: 接受预解析的 (pid, generation) 对，所有 PROCESS_TABLE 查询
+    /// 接受预解析的 (pid, generation) 对，所有 PROCESS_TABLE 查询
     /// 必须在获取 ENDPOINTS 锁之前完成（防止锁序反转死锁）。
     fn register_endpoint(
         &mut self,
@@ -223,7 +223,7 @@ impl EndpointRegistry {
             return Err(IpcError::TooManyEndpoints);
         }
 
-        // R105-5 FIX: Use fetch_update with checked_add to prevent wrapping to 0
+        // Use fetch_update with checked_add to prevent wrapping to 0
         // on u64 overflow.  In practice u64 exhaustion is unreachable, but
         // correctness should not depend on probabilistic arguments.
         let endpoint_id = NEXT_ENDPOINT_ID
@@ -239,7 +239,7 @@ impl EndpointRegistry {
 
     /// 获取端点的可变引用
     ///
-    /// R75-2 FIX: 只返回同命名空间内的端点
+    /// 只返回同命名空间内的端点
     fn endpoint_mut(
         &mut self,
         ns_id: NamespaceId,
@@ -258,7 +258,7 @@ impl EndpointRegistry {
 
     /// 获取端点的不可变引用
     ///
-    /// R75-2 FIX: 只返回同命名空间内的端点
+    /// 只返回同命名空间内的端点
     fn endpoint(&self, ns_id: NamespaceId, endpoint_id: EndpointId) -> Option<&Endpoint> {
         let (stored_ns, owner) = *self.owner_index.get(&endpoint_id)?;
         if stored_ns != ns_id {
@@ -273,7 +273,7 @@ impl EndpointRegistry {
 
     /// 删除端点
     ///
-    /// R75-2 FIX: 只能删除同命名空间内的端点
+    /// 只能删除同命名空间内的端点
     fn remove_endpoint(&mut self, ns_id: NamespaceId, endpoint_id: EndpointId) -> bool {
         if let Some((stored_ns, owner)) = self.owner_index.get(&endpoint_id).copied() {
             if stored_ns != ns_id {
@@ -295,8 +295,8 @@ impl EndpointRegistry {
 
     /// 清理进程的所有端点（进程退出时调用）
     ///
-    /// R75-2 FIX: 只清理指定命名空间内该进程的端点
-    /// R180-5 FIX: only remove endpoints whose `owner_generation` matches the
+    /// 只清理指定命名空间内该进程的端点
+    /// Only remove endpoints whose `owner_generation` matches the
     /// reaped identity. A successor may already own `(ns, pid)` after slot
     /// recycle; its endpoints carry a different generation and must survive.
     fn remove_one_process_endpoint(
@@ -305,7 +305,7 @@ impl EndpointRegistry {
         pid: ProcessId,
         generation: u64,
     ) -> Option<EndpointId> {
-        // RF180-3 FIX: stream one bounded endpoint removal at a time.  The
+        // Stream one bounded endpoint removal at a time. The
         // previous repair collected the same ID set twice with infallible Vec
         // allocation in exit cleanup, reopening teardown-OOM panic exposure.
         let endpoint_id = self
@@ -351,7 +351,7 @@ pub fn init() {
 ///
 /// 当前进程成为端点的所有者，只有所有者可以接收消息。
 ///
-/// R75-2 FIX: 端点注册在调用者的 IPC 命名空间内
+/// 端点注册在调用者的 IPC 命名空间内
 ///
 /// # Arguments
 ///
@@ -378,7 +378,7 @@ pub fn register_endpoint(allowed_senders: &[ProcessId]) -> Result<EndpointId, Ip
         return Err(IpcError::TooManySenders);
     }
 
-    // R106-1 FIX: 在获取 ENDPOINTS 锁之前解析所有 sender 的 generation，
+    // 在获取 ENDPOINTS 锁之前解析所有 sender 的 generation，
     // 避免在持有 ENDPOINTS 锁时访问 PROCESS_TABLE（防止锁序反转死锁）。
     let mut resolved_senders = Vec::new();
     resolved_senders
@@ -413,7 +413,7 @@ pub fn register_endpoint(allowed_senders: &[ProcessId]) -> Result<EndpointId, Ip
 ///
 /// 发送者身份自动从当前进程获取，不可伪造。
 ///
-/// R75-2 FIX: 只能发送到同一 IPC 命名空间内的端点
+/// 只能发送到同一 IPC 命名空间内的端点
 ///
 /// # Arguments
 ///
@@ -447,7 +447,7 @@ pub fn send_message(endpoint_id: EndpointId, data: Vec<u8>) -> Result<(), IpcErr
         .endpoint_mut(ns_id, endpoint_id)
         .ok_or(IpcError::EndpointNotFound)?;
 
-    // R106-1 FIX: 检查发送权限（PID + generation 双重验证）
+    // 检查发送权限（PID + generation 双重验证）
     if !endpoint.can_send(sender, sender_generation) {
         return Err(IpcError::AccessDenied);
     }
@@ -462,7 +462,7 @@ pub fn send_message(endpoint_id: EndpointId, data: Vec<u8>) -> Result<(), IpcErr
 ///
 /// 只有端点所有者可以接收消息。
 ///
-/// R75-2 FIX: 只能从同一 IPC 命名空间内的端点接收
+/// 只能从同一 IPC 命名空间内的端点接收
 ///
 /// # Arguments
 ///
@@ -489,7 +489,7 @@ pub fn receive_message(endpoint_id: EndpointId) -> Result<Option<ReceivedMessage
         .endpoint_mut(ns_id, endpoint_id)
         .ok_or(IpcError::EndpointNotFound)?;
 
-    // R106-1 FIX: 只有所有者可以接收（PID + generation 双重验证）
+    // 只有所有者可以接收（PID + generation 双重验证）
     if endpoint.owner != receiver || endpoint.owner_generation != receiver_generation {
         return Err(IpcError::AccessDenied);
     }
@@ -509,7 +509,7 @@ pub fn receive_message(endpoint_id: EndpointId) -> Result<Option<ReceivedMessage
 ///
 /// 只有端点所有者可以授权。
 ///
-/// R75-2 FIX: 只能授权同一 IPC 命名空间内的端点
+/// 只能授权同一 IPC 命名空间内的端点
 ///
 /// # Arguments
 ///
@@ -524,7 +524,7 @@ pub fn grant_access(endpoint_id: EndpointId, pid: ProcessId) -> Result<(), IpcEr
     let owner_generation = process::current_generation().ok_or(IpcError::ProcessNotFound)?;
     let ns_id = current_ipc_ns_id().ok_or(IpcError::NoCurrentProcess)?;
 
-    // R106-1 FIX: 在获取 ENDPOINTS 锁之前查询目标进程的 generation，
+    // 在获取 ENDPOINTS 锁之前查询目标进程的 generation，
     // 避免锁序反转死锁（ENDPOINTS → PROCESS_TABLE vs PROCESS_TABLE → ENDPOINTS）。
     let target_proc = process::get_process(pid).ok_or(IpcError::ProcessNotFound)?;
     let target_generation = target_proc.lock().generation;
@@ -535,7 +535,7 @@ pub fn grant_access(endpoint_id: EndpointId, pid: ProcessId) -> Result<(), IpcEr
         .endpoint_mut(ns_id, endpoint_id)
         .ok_or(IpcError::EndpointNotFound)?;
 
-    // R106-1 FIX: 所有者验证包含 generation
+    // 所有者验证包含 generation
     if endpoint.owner != owner || endpoint.owner_generation != owner_generation {
         return Err(IpcError::AccessDenied);
     }
@@ -547,7 +547,7 @@ pub fn grant_access(endpoint_id: EndpointId, pid: ProcessId) -> Result<(), IpcEr
 ///
 /// 只有端点所有者可以撤销。所有者自身的权限不可撤销。
 ///
-/// R75-2 FIX: 只能撤销同一 IPC 命名空间内端点的权限
+/// 只能撤销同一 IPC 命名空间内端点的权限
 ///
 /// # Arguments
 ///
@@ -563,7 +563,7 @@ pub fn revoke_access(endpoint_id: EndpointId, pid: ProcessId) -> Result<(), IpcE
         .endpoint_mut(ns_id, endpoint_id)
         .ok_or(IpcError::EndpointNotFound)?;
 
-    // R106-1 FIX: 所有者验证包含 generation
+    // 所有者验证包含 generation
     if endpoint.owner != owner || endpoint.owner_generation != owner_generation {
         return Err(IpcError::AccessDenied);
     }
@@ -576,7 +576,7 @@ pub fn revoke_access(endpoint_id: EndpointId, pid: ProcessId) -> Result<(), IpcE
 ///
 /// 只有端点所有者可以删除。
 ///
-/// R75-2 FIX: 只能删除同一 IPC 命名空间内的端点
+/// 只能删除同一 IPC 命名空间内的端点
 ///
 /// # X-6 安全修复
 ///
@@ -596,7 +596,7 @@ pub fn destroy_endpoint(endpoint_id: EndpointId) -> Result<(), IpcError> {
         .endpoint(ns_id, endpoint_id)
         .ok_or(IpcError::EndpointNotFound)?;
 
-    // R106-1 FIX: 所有者验证包含 generation
+    // 所有者验证包含 generation
     if endpoint.owner != owner || endpoint.owner_generation != owner_generation {
         return Err(IpcError::AccessDenied);
     }
@@ -617,8 +617,8 @@ pub fn destroy_endpoint(endpoint_id: EndpointId) -> Result<(), IpcError> {
 ///
 /// 此函数应在进程终止时由进程管理子系统调用。
 ///
-/// R75-2 FIX: 接受 IPC 命名空间 ID 用于按命名空间清理端点
-/// R180-5 FIX: `generation` filters which endpoints are reaped so a recycled
+/// 接受 IPC 命名空间 ID 用于按命名空间清理端点
+/// `generation` filters which endpoints are reaped so a recycled
 /// PID's successor cannot lose freshly-created endpoints.
 ///
 /// # X-6 安全修复
@@ -649,7 +649,7 @@ pub fn cleanup_process_endpoints(ns_id: NamespaceId, pid: ProcessId, generation:
 
 /// 获取端点队列中的消息数量
 ///
-/// R75-2 FIX: 只能查询同一 IPC 命名空间内的端点
+/// 只能查询同一 IPC 命名空间内的端点
 pub fn get_queue_length(endpoint_id: EndpointId) -> Result<usize, IpcError> {
     let receiver = process::current_pid().ok_or(IpcError::NoCurrentProcess)?;
     let receiver_generation = process::current_generation().ok_or(IpcError::ProcessNotFound)?;
@@ -660,7 +660,7 @@ pub fn get_queue_length(endpoint_id: EndpointId) -> Result<usize, IpcError> {
         .endpoint(ns_id, endpoint_id)
         .ok_or(IpcError::EndpointNotFound)?;
 
-    // R106-1 FIX: 只有所有者可以查看队列状态（PID + generation 双重验证）
+    // 只有所有者可以查看队列状态（PID + generation 双重验证）
     if endpoint.owner != receiver || endpoint.owner_generation != receiver_generation {
         return Err(IpcError::AccessDenied);
     }
@@ -1033,7 +1033,7 @@ pub fn send_message_notify(endpoint_id: EndpointId, data: Vec<u8>) -> Result<(),
 /// 如果端点在等待期间被销毁，返回 EndpointNotFound 错误。
 pub fn receive_message_blocking(endpoint_id: EndpointId) -> Result<ReceivedMessage, IpcError> {
     loop {
-        // R156-4 FIX: Use prepare_to_wait/cancel_wait/finish_wait to
+        // Use prepare_to_wait/cancel_wait/finish_wait to
         // close the lost-wakeup window. Previously, a sender could call
         // wake_one() between receive_message() returning None and the
         // internal prepare_to_wait inside wq.wait() — losing the signal.
@@ -1102,7 +1102,7 @@ pub fn receive_message_blocking(endpoint_id: EndpointId) -> Result<ReceivedMessa
             }
             Err(e) => {
                 wq.cancel_wait();
-                // R160-5 FIX: Remove stale WaitQueue entry when endpoint
+                // Remove stale WaitQueue entry when endpoint
                 // doesn't exist. Without this, repeated blocking receives on
                 // non-existent endpoints leak WaitQueue entries in the global
                 // BTreeMap, causing unbounded memory growth.
@@ -1154,7 +1154,7 @@ pub fn receive_message_with_retries(
 /// 1. 设置 closed 标志，阻止新的等待者加入
 /// 2. 唤醒所有现有等待者
 /// 3. 等待者被唤醒后会检查 is_closed() 并返回错误
-/// R156-6 + R180-5 FIX: Remove stale WaitQueue entries for a reaped identity.
+/// Remove stale WaitQueue entries for a reaped identity.
 ///
 /// `generation` is the reaped process's PCB generation captured under the PCB
 /// lock before the table slot was cleared. Entries stamped with a process
@@ -1165,7 +1165,7 @@ pub fn cleanup_waitqueues_for_pid(pid: ProcessId, generation: u64) {
     if !ENDPOINT_WQS_EVER_CREATED.load(Ordering::Acquire) {
         return;
     }
-    // RF180-3 FIX: bound the allocation-free walk to queues that existed at
+    // Bound the allocation-free walk to queues that existed at
     // entry. Endpoint IDs are monotonic and never reused, so a cursor through
     // this upper bound cannot miss an old queue or loop on concurrent creation.
     let upper = {

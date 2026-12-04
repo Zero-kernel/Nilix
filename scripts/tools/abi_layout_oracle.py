@@ -507,7 +507,7 @@ STRUCT_REFS = {
         c_fields=[("d_ino", 0), ("d_off", 8), ("d_reclen", 16), ("d_type", 18)],
         # glibc `struct dirent64` embeds `char d_name[256]` inline (sizeof 280), so
         # its sizeof is NOT the kernel wire header size 24. Only the header field
-        # OFFSETS are a meaningful glibc cross-check (R180-25). The Rust side's
+        # OFFSETS are a meaningful glibc cross-check. The Rust side's
         # sizeof==24 is still validated in Leg A vs Leg B.
         c_skip_size=True,
     ),

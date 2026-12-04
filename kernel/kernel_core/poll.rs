@@ -595,21 +595,21 @@ pub enum PollArm {
     },
     /// A socket fd; resolved to `Arc<SocketState>` fresh in the probe pass.
     Socket { cap_id: cap::CapId, socket_id: u64 },
-    /// N4.1: An AF_UNIX socket fd; resolved to `Arc<UnixSocketState>` fresh in
+    /// An AF_UNIX socket fd; resolved to `Arc<UnixSocketState>` fresh in
     /// the probe pass (Copy-only, never holds Drop-bearing state under Process lock).
     UnixSocket { cap_id: cap::CapId, unix_id: u64 },
-    /// N4.2: An epoll fd; resolved to `Arc<EpollInstance>` fresh in the probe pass.
+    /// An epoll fd; resolved to `Arc<EpollInstance>` fresh in the probe pass.
     Epoll { cap_id: cap::CapId, epoll_id: u64 },
-    /// N4.3: An eventfd; resolved to `Arc<EventFdInstance>` fresh in the probe pass.
+    /// An eventfd; resolved to `Arc<EventFdInstance>` fresh in the probe pass.
     EventFd { cap_id: cap::CapId, eventfd_id: u64 },
-    /// N4.3: A timerfd; resolved to `Arc<TimerFdInstance>` fresh in the probe pass.
+    /// A timerfd; resolved to `Arc<TimerFdInstance>` fresh in the probe pass.
     TimerFd { cap_id: cap::CapId, timerfd_id: u64 },
-    /// N4.3: A signalfd; resolved to `Arc<SignalFdInstance>` fresh in the probe pass.
+    /// A signalfd; resolved to `Arc<SignalFdInstance>` fresh in the probe pass.
     SignalFd {
         cap_id: cap::CapId,
         signalfd_id: u64,
     },
-    /// Wave 3: A pidfd; resolved to `Arc<PidFdInstance>` fresh in the probe pass.
+    /// A pidfd; resolved to `Arc<PidFdInstance>` fresh in the probe pass.
     PidFd {
         cap_id: cap::CapId,
         pidfd_id: u64,

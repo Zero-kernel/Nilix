@@ -1,4 +1,4 @@
-//! R192-RES-2: eager population of a reserved user range in bounded
+//! Eager population of a reserved user range in bounded
 //! page-table holds.
 //!
 //! `brk` grow, private `mmap`, `mprotect` Path A and the `mremap` grow tail
@@ -79,7 +79,7 @@ pub trait PopulateBackend {
     /// one hold: flush them, free their frames and prune the tables of the
     /// range.
     fn unmap_hold(&mut self, first: usize, count: usize);
-    /// N3.6: Voluntary preemption safepoint invoked between bounded chunks,
+    /// Voluntary preemption safepoint invoked between bounded chunks,
     /// with no page-table or VMA lock held and interrupts enabled.
     fn maybe_resched(&mut self) {}
 }

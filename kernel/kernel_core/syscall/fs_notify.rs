@@ -1,4 +1,4 @@
-//! Wave 6: `inotify_*` (253, 254, 255, 294) and `fanotify_*` (300, 301) syscall handlers.
+//! `inotify_*` (253, 254, 255, 294) and `fanotify_*` (300, 301) syscall handlers.
 
 use super::*;
 use crate::fs_notify::{

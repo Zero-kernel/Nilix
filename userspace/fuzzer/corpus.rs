@@ -1,5 +1,5 @@
 // Corpus management for coverage-guided fuzzing
-// Phase 4: Stores test cases that increase coverage
+// Stores test cases that increase coverage
 
 // `main.rs` owns the crate-level `#![no_std]` contract. Keeping this as a
 // normal module also lets the host regression harness compile the real types.

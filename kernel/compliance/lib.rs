@@ -30,7 +30,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use security::SecurityConfig;
 use spin::Once;
 
-// R140-6 FIX: FipsState and fips_state() now live in security::fips so that
+// FipsState and fips_state now live in security::fips so that
 // the RNG module can enforce FIPS policy without a circular dependency.
 pub use security::fips::{fips_state, FipsState};
 
@@ -358,7 +358,7 @@ pub fn lock_profile() {
 
 /// Get the currently active hardening profile.
 ///
-/// # R94-4 FIX: Fail-Closed Fallback
+/// # FIX: Fail-Closed Fallback
 ///
 /// Unknown/corrupted atomic values now fall back to `Secure` instead of `Balanced`.
 /// In memory corruption scenarios, this tightens security posture rather than
@@ -368,7 +368,7 @@ pub fn current_profile() -> HardeningProfile {
         0 => HardeningProfile::Secure,
         1 => HardeningProfile::Balanced,
         2 => HardeningProfile::Performance,
-        // R94-4 FIX: Fail-closed — corrupted value falls back to most restrictive profile.
+        // Fail-closed — corrupted value falls back to most restrictive profile.
         _ => HardeningProfile::Secure,
     }
 }
@@ -386,7 +386,7 @@ pub fn is_profile_locked() -> bool {
 // FIPS Mode
 // ============================================================================
 
-/// R93-1 FIX: Serialize FIPS enable attempts to avoid races between callers.
+/// Serialize FIPS enable attempts to avoid races between callers.
 static FIPS_ENABLING: AtomicBool = AtomicBool::new(false);
 
 /// Maximum number of bounded waits for another FIPS enable attempt.  FIPS
@@ -425,14 +425,14 @@ pub enum FipsError {
 /// Returns `FipsError::SelfTestFailed` if cryptographic self-tests fail.
 /// Returns `FipsError::EnableFailed` if FIPS mode previously failed.
 pub fn enable_fips_mode() -> Result<(), FipsError> {
-    // R93-1 FIX: Fast-path: already enabled or permanently failed.
+    // Fast-path: already enabled or permanently failed.
     match fips_state() {
         FipsState::Enabled => return Err(FipsError::AlreadyEnabled),
         FipsState::Failed => return Err(FipsError::EnableFailed),
         FipsState::Disabled => {}
     }
 
-    // R93-1 FIX: Serialize enable attempts (prevents races between self-tests and state updates).
+    // Serialize enable attempts (prevents races between self-tests and state updates).
     let mut waits = 0usize;
     while FIPS_ENABLING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -461,7 +461,7 @@ pub fn enable_fips_mode() -> Result<(), FipsError> {
     }
     let _guard = EnableGuard;
 
-    // R93-1 FIX: Re-check after acquiring the enable lock to avoid TOCTOU races.
+    // Re-check after acquiring the enable lock to avoid TOCTOU races.
     match fips_state() {
         FipsState::Enabled => return Err(FipsError::AlreadyEnabled),
         FipsState::Failed => return Err(FipsError::EnableFailed),
@@ -484,7 +484,7 @@ pub fn enable_fips_mode() -> Result<(), FipsError> {
 
 /// Check if FIPS mode is currently enabled.
 ///
-/// # R94-3 FIX (v2): Consistent Fail-Closed Behavior
+/// # (v2): Consistent Fail-Closed Behavior
 ///
 /// Uses `fips_state()` to get fail-closed semantics. If FIPS_MODE is corrupted
 /// to an unknown value, `fips_state()` returns `Failed`, and this function
@@ -501,12 +501,12 @@ pub fn is_fips_enabled() -> bool {
 /// Check if an algorithm is permitted under current FIPS policy.
 ///
 /// In FIPS mode, only FIPS-approved algorithms are allowed.
-/// R93-1 FIX: Fail closed if FIPS self-tests failed.
+/// Fail closed if FIPS self-tests failed.
 pub fn is_algorithm_permitted(algorithm: CryptoAlgorithm) -> bool {
     match fips_state() {
         FipsState::Disabled => return true, // All algorithms permitted when FIPS is off
         FipsState::Enabled => {}
-        // R93-1 FIX: Fail closed if FIPS self-tests failed.
+        // Fail closed if FIPS self-tests failed.
         FipsState::Failed => return false,
     }
 
@@ -518,7 +518,7 @@ pub fn is_algorithm_permitted(algorithm: CryptoAlgorithm) -> bool {
         CryptoAlgorithm::HmacSha256 => true,
         CryptoAlgorithm::EcdsaP256 => true,
         CryptoAlgorithm::EcdsaP384 => true,
-        // R188-U48-1 FIX: AES-GCM has no implemented KAT in this build.
+        // AES-GCM has no implemented KAT in this build.
         // Do not attest an algorithm as approved merely because its enum is
         // present; keep the policy fail-closed until a validated AES-GCM KAT
         // is added to `run_all()` and passes during FIPS enablement.
@@ -563,7 +563,7 @@ pub enum CryptoAlgorithm {
 
 /// Run FIPS cryptographic self-tests.
 ///
-/// # R93-14 FIX: Real FIPS 140-2/140-3 Known Answer Tests
+/// # FIX: Real FIPS 140-2/140-3 Known Answer Tests
 ///
 /// This function runs NIST-specified Known Answer Tests (KAT) to verify
 /// correct implementation of cryptographic algorithms before enabling FIPS mode.
@@ -581,7 +581,7 @@ fn run_fips_self_tests() -> bool {
 }
 
 // ============================================================================
-// R93-14: FIPS Known Answer Tests (KAT)
+// FIPS Known Answer Tests (KAT)
 // ============================================================================
 
 mod fips_kat {
@@ -850,7 +850,7 @@ fn emit_profile_validation_audit_event(surface: &PolicySurface, validated: bool)
     );
 }
 
-/// P1-1: Re-emit the policy surface validation audit event.
+/// Re-emit the policy surface validation audit event.
 ///
 /// The initial emission during [`init_policy_surface`] is typically dropped
 /// because the audit subsystem is not yet initialised at that point. This

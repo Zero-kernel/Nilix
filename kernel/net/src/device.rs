@@ -431,7 +431,7 @@ pub trait NetDevice: Send {
     }
 
     /// Get the number of RX packets dropped due to queue overflow.
-    /// R66-8: Added to track bounded RX queue drops.
+    /// Added to track bounded RX queue drops.
     fn rx_dropped(&self) -> u64 {
         0
     }

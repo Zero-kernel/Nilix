@@ -1,4 +1,4 @@
-//! Per-namespace IPv4 and IPv6 routing table & interface configuration (N4.5).
+//! Per-namespace IPv4 and IPv6 routing table & interface configuration.
 //!
 //! Provides bounded, longest-prefix-match (LPM) routing tables with lowest-metric
 //! tie-breaking for both IPv4 and IPv6, plus Linux-compatible netmask/prefix

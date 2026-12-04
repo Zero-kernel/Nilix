@@ -148,7 +148,7 @@ pub trait LsmPolicy: Send + Sync {
         Ok(())
     }
 
-    /// R165-17: Called when a task creates new namespaces via `unshare(2)`,
+    /// Called when a task creates new namespaces via `unshare(2)`,
     /// after basic flag validation and capability checks but BEFORE any
     /// namespace state change. `flags` is the `CLONE_NEW*` set being unshared.
     /// Lets a policy mediate (deny/audit) privilege-relevant namespace creation.
@@ -156,7 +156,7 @@ pub trait LsmPolicy: Send + Sync {
         Ok(())
     }
 
-    /// R165-17: Called when a task joins an existing namespace via `setns(2)`,
+    /// Called when a task joins an existing namespace via `setns(2)`,
     /// after capability checks but BEFORE the namespace switch. `nstype` is the
     /// namespace type (`CLONE_NEW*`); `target_ns_id` identifies the namespace
     /// being joined so a policy can confine cross-namespace moves.
@@ -206,10 +206,10 @@ pub trait LsmPolicy: Send + Sync {
     }
 
     // ========================================================================
-    // Memory Hooks (R29-3 FIX)
+    // Memory Hooks
     // ========================================================================
 
-    /// R29-3 FIX: Called for anonymous mmap operations.
+    /// Called for anonymous mmap operations.
     ///
     /// This hook is invoked for memory mappings that are not backed by a file.
     /// Policies can use this to enforce memory protection rules (e.g., W^X).
@@ -231,7 +231,7 @@ pub trait LsmPolicy: Send + Sync {
         Ok(())
     }
 
-    /// R29-3 FIX: Called for mprotect operations.
+    /// Called for mprotect operations.
     ///
     /// This hook is invoked when a process changes memory protection.
     /// Policies can use this to enforce W^X or other memory protection rules.
@@ -245,7 +245,7 @@ pub trait LsmPolicy: Send + Sync {
         Ok(())
     }
 
-    /// R29-3 FIX: Called for brk (heap) operations.
+    /// Called for brk (heap) operations.
     ///
     /// This hook is invoked when a process extends or shrinks its heap.
     /// Policies can use this to monitor heap growth.
@@ -257,7 +257,7 @@ pub trait LsmPolicy: Send + Sync {
         Ok(())
     }
 
-    /// R30-3 FIX: Called for munmap operations.
+    /// Called for munmap operations.
     ///
     /// This hook is invoked when a process unmaps a memory region.
     /// Policies can use this to audit or control memory unmapping.
@@ -460,7 +460,7 @@ pub trait LsmPolicy: Send + Sync {
         Ok(())
     }
 
-    /// R62-7 FIX: Called for control-plane network operations (ARP, ICMP).
+    /// Called for control-plane network operations (ARP, ICMP).
     ///
     /// This hook gates control-plane traffic that bypasses the socket layer,
     /// allowing policies to deny or audit ARP cache updates and ICMP replies.
@@ -493,10 +493,10 @@ pub trait LsmPolicy: Send + Sync {
     }
 
     // ========================================================================
-    // Scheduler Isolation Hooks (R190-4)
+    // Scheduler Isolation Hooks
     // ========================================================================
 
-    /// R190-4: called for every cpuset management operation (`cpuset_op`).
+    /// Called for every cpuset management operation (`cpuset_op`).
     ///
     /// The kernel has already required host root or `CapRights::ADMIN`
     /// (`sched::cpuset::CpusetAdmin`), as it does for cgroup management, so
@@ -506,7 +506,7 @@ pub trait LsmPolicy: Send + Sync {
     }
 
     // ========================================================================
-    // Livepatch Hooks (R102-13)
+    // Livepatch Hooks
     // ========================================================================
 
     /// Called when a livepatch module is loaded from userspace.
@@ -514,7 +514,7 @@ pub trait LsmPolicy: Send + Sync {
     /// This is the most security-sensitive livepatch operation: it introduces
     /// new executable code into the kernel. Policies should verify the caller
     /// holds an equivalent of `CAP_SYS_MODULE`.
-    /// R104-6 FIX: Default-deny for livepatch operations.  Live patching
+    /// Default-deny for livepatch operations. Live patching
     /// injects executable code into the kernel, so the secure default MUST be
     /// denial.  Only a concrete policy that has verified the caller holds an
     /// equivalent of `CAP_SYS_MODULE` should override these to `Ok(())`.
@@ -522,17 +522,17 @@ pub trait LsmPolicy: Send + Sync {
         Err(LsmError::Denied)
     }
 
-    /// R104-6 FIX: Default-deny for patch activation.
+    /// Default-deny for patch activation.
     fn kpatch_enable(&self, task: &ProcessCtx, patch_id: u64) -> LsmResult {
         Err(LsmError::Denied)
     }
 
-    /// R104-6 FIX: Default-deny for patch deactivation.
+    /// Default-deny for patch deactivation.
     fn kpatch_disable(&self, task: &ProcessCtx, patch_id: u64) -> LsmResult {
         Err(LsmError::Denied)
     }
 
-    /// R104-6 FIX: Default-deny for patch unloading.
+    /// Default-deny for patch unloading.
     fn kpatch_unload(&self, task: &ProcessCtx, patch_id: u64) -> LsmResult {
         Err(LsmError::Denied)
     }
@@ -557,7 +557,7 @@ impl LsmPolicy for PermissivePolicy {
         u32::MAX // Lowest priority
     }
 
-    // R104-6: Trait defaults for kpatch_* now deny.  PermissivePolicy must
+    // Trait defaults for kpatch_* now deny. PermissivePolicy must
     // explicitly allow them to maintain its "allow everything" contract.
     fn has_syscall_hooks(&self) -> bool {
         false
@@ -625,7 +625,7 @@ impl LsmPolicy for DenyAllPolicy {
         Err(LsmError::Denied)
     }
 
-    // R165-17: DenyAllPolicy must explicitly deny namespace operations too.
+    // DenyAllPolicy must explicitly deny namespace operations too.
     fn task_unshare(&self, _task: &ProcessCtx, _flags: u64) -> LsmResult {
         Err(LsmError::Denied)
     }
@@ -667,7 +667,7 @@ impl LsmPolicy for DenyAllPolicy {
         Err(LsmError::Denied)
     }
 
-    // R29-3 FIX: Memory hooks for DenyAllPolicy
+    // Memory hooks for DenyAllPolicy
     fn memory_mmap(
         &self,
         _task: &ProcessCtx,
@@ -850,7 +850,7 @@ impl LsmPolicy for DenyAllPolicy {
         Err(LsmError::Denied)
     }
 
-    // Livepatch hooks (R102-13)
+    // Livepatch hooks
     fn sched_cpuset(&self, _task: &ProcessCtx, _op: u32, _cpuset_id: u64, _cpus: u64) -> LsmResult {
         Err(LsmError::Denied)
     }
@@ -908,7 +908,7 @@ fn deny_user_wx(prot: u32) -> LsmResult {
 ///    are called from the mmap/mprotect syscall handlers
 ///    (`kernel_core/syscall.rs`). No simultaneous PROT_WRITE|PROT_EXEC user
 ///    mapping; kernel mappings are covered separately by `strict_wxorx`.
-/// 2. **Livepatch** — TRAIT-COMPLETE, dormant (R190-1 correction): inherits
+/// 2. **Livepatch** — TRAIT-COMPLETE, dormant (correction): inherits
 ///    the trait's R104-6 default-DENY for all `kpatch_*` hooks, so the Secure
 ///    profile would keep live-patching denied even for root (unlike
 ///    PermissivePolicy, which overrides to allow). No production
@@ -920,7 +920,7 @@ fn deny_user_wx(prot: u32) -> LsmResult {
 ///    currently have no caller. The arms are implemented now so the second
 ///    layer exists the day the syscalls land (a DAC bypass bug then still
 ///    cannot mint root); the self-test pins their semantics.
-/// 4. **Ptrace confinement** (Yama-like) — LIVE for `get_robust_list` (R191-3):
+/// 4. **Ptrace confinement** (Yama-like) — LIVE for `get_robust_list`:
 ///    a non-root tracer may only inspect same-euid targets and never a root
 ///    process. The syscall calls the hook for a target outside the caller's
 ///    thread group after its ADMIN/host-root DAC check, so the arm is a second
@@ -994,7 +994,7 @@ impl LsmPolicy for SecureBaselinePolicy {
     }
 
     // kpatch_load / kpatch_enable / kpatch_disable / kpatch_unload:
-    // deliberately NOT overridden — the trait defaults (R104-6) deny them,
+    // deliberately NOT overridden — the trait defaults deny them,
     // and the Secure profile keeps that denial even for root.
 }
 
@@ -1081,7 +1081,7 @@ pub fn run_secure_baseline_self_test() {
     );
 }
 
-/// TD-LSM-1: the guest oracle's policy, compiled only into `syscall_test`
+/// The guest oracle's policy, compiled only into `syscall_test`
 /// kernels.
 ///
 /// Denies its six oracle hooks for the pid marked with

@@ -51,7 +51,7 @@ extern crate mm;
 extern crate net;
 extern crate sched;
 extern crate security;
-extern crate vfs; // R101-4: Boot-time ECDSA key validation
+extern crate vfs; // Boot-time ECDSA key validation
 #[macro_use]
 extern crate audit;
 extern crate compliance;
@@ -78,7 +78,7 @@ use trace::counters::{increment_counter, TraceCounter};
 /// only increments the counter when this flag is `true`.
 static COUNTERS_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// R109-4 FIX: Flag to distinguish early-boot context from post-boot kernel threads.
+/// Flag to distinguish early-boot context from post-boot kernel threads.
 ///
 /// Set to `true` just before enabling interrupts (`sti`).  Audit authorizer
 /// closures use this flag to reject `current_credentials() == None` requests
@@ -133,7 +133,7 @@ unsafe fn serial_write_str(s: &str) {
     }
 }
 
-/// P1-1: Parse the hardening profile from the UEFI boot command line.
+/// Parse the hardening profile from the UEFI boot command line.
 ///
 /// Invalid explicit security policy is a boot error, never a default downgrade.
 fn parse_hardening_profile_from_cmdline(
@@ -255,7 +255,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
 
     // 初始化 framebuffer 控制台（现代 GOP 方式，必须在第一个 println! 之前）
     if let Some(info) = boot_info {
-        // C3 (#90): a firmware that hands over a GOP framebuffer has left the
+        // A firmware that hands over a GOP framebuffer has left the
         // display adapter in a graphics mode. The legacy VGA text buffer is
         // then not the display, whether or not the framebuffer is accepted
         // below, so console output must not be mirrored into it.
@@ -264,7 +264,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
             drivers::vga_buffer::disable_text_display();
         }
         if !mm::validate_framebuffer_region(&info.framebuffer, &info.memory_map) {
-            // R188-U51-2 FIX: do not trust a GOP pointer solely because its
+            // Do not trust a GOP pointer solely because its
             // dimensions fit.  The physical range must also be covered by an
             // allowed firmware memory descriptor before any pixel write.
             unsafe {
@@ -295,7 +295,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
                 }
             }
         }
-        // C3 (#90): whichever check refused the framebuffer, this boot has no
+        // Whichever check refused the framebuffer, this boot has no
         // display. Say so once.
         if !drivers::vga_buffer::has_display() {
             unsafe {
@@ -307,7 +307,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     // 初始化VGA驱动（后备，framebuffer 初始化后 VGA 输出会被跳过）
     drivers::vga_buffer::init();
 
-    // P1-1: Wire klog profile as early as possible — before the first
+    // Wire klog profile as early as possible — before the first
     // klog_always! banner — so Secure profile suppresses all boot output.
     // This parse happens before the heap is ready, so it uses only stack
     // and BootInfo data.  The profile is set again after PolicySurface
@@ -333,7 +333,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     klog_always!("==============================");
     klog_always!();
 
-    // R169-L7 FIX: latch the LAPIC MMIO base + APIC mode into cpu_local BEFORE the
+    // Latch the LAPIC MMIO base + APIC mode into cpu_local BEFORE the
     // IDT is installed. After the IDT loads, an early exception handler can reach
     // current_cpu_id()/current_pid() (per-CPU lookup), so publishing here makes the
     // x2APIC/relocated-base fail-closed guard cover the very first such access. The
@@ -359,7 +359,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
         klog_always!("      ✓ Heap and Buddy allocator ready (fallback mode)");
     }
 
-    // P2-A: publish the kernel-heap byte-budget arbiter immediately after the
+    // Publish the kernel-heap byte-budget arbiter immediately after the
     // heap is live and BEFORE any subsystem that sizes retained metadata from
     // these budgets allocates (page cache, conntrack, futex, audit, exec).
     // Fail-closed: over-committed hard floors panic here rather than OOM later.
@@ -386,7 +386,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     }
     relocate_framebuffer();
 
-    // RF180-24: prove all guarded-stack data and page-table frames roll back
+    // Prove all guarded-stack data and page-table frames roll back
     // under zero, upper-level, and partial-mapping allocation failures before
     // KPTI creates peer roots that would make upper-table detachment unsafe.
     unsafe {
@@ -412,7 +412,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
         }
     }
 
-    // D0-ISO-1 Approach A (R192-RES-1): leave the firmware stack. It is an
+    // D0-ISO-1 Approach A: leave the firmware stack. It is an
     // identity-mapped address, and user address spaces carry no identity map,
     // so the BSP must not be on it when it first loads a process root.
     let bsp_stack_top = unsafe { stack_guard::install_bsp_stack() }
@@ -455,7 +455,7 @@ const FRAMEBUFFER_VIRT_BASE: u64 = 0xFFFF_FFFF_6400_0000;
 const _: () = assert!(FRAMEBUFFER_VIRT_BASE >= mm::KSTACK_REGION_END);
 const FRAMEBUFFER_VIRT_SIZE: usize = 0x0A00_0000;
 
-/// D0-ISO-1 Approach A (R192-RES-1): a framebuffer above the 1 GiB direct map
+/// D0-ISO-1 Approach A: a framebuffer above the 1 GiB direct map
 /// (OVMF puts it at 2 GiB) was drawn through the identity map, which user
 /// address spaces no longer carry. Map it in the high half before the first
 /// process root exists; without such a mapping the console is turned off.
@@ -524,7 +524,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         let mut frame_allocator = mm::memory::FrameAllocator::new();
 
         // G.fin.1: Initialize boot-time locked PolicySurface as single source of truth.
-        // P1-1: Profile is now wired from the UEFI boot command line ("profile=secure").
+        // Profile is now wired from the UEFI boot command line ("profile=secure").
         // Balanced is the default only when no profile= token was supplied.
         let (profile, profile_source) = boot_info
             .and_then(|info| parse_hardening_profile_from_cmdline(info))
@@ -571,10 +571,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 if report.rng_ready {
                     klog_always!("        - CSPRNG ready (ChaCha20 + RDRAND/RDSEED)");
-                    // R102-L5 FIX: Validate RNG without printing raw output.
+                    // Validate RNG without printing raw output.
                     // Printing raw entropy values is unnecessary and could be
                     // sensitive if RNG is not fully initialized.
-                    // R149-5 FIX: Use fill_random (FIPS boundary pub API).
+                    // Use fill_random (FIPS boundary pub API).
                     let mut rng_test_buf = [0u8; 8];
                     match security::fill_random(&mut rng_test_buf) {
                         Ok(()) => klog!(Info, "        - RNG self-test: passed"),
@@ -607,7 +607,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 // minimal enforcing secure-baseline policy under the Secure
                 // profile — fail closed if the installation did not take.
                 lsm::init();
-                // TD-LSM-1: the ring-3 oracle's test policy (denies six hooks for
+                // The ring-3 oracle's test policy (denies six hooks for
                 // a reserved real uid, otherwise permissive); syscall_test kernels
                 // only, never under Secure.
                 #[cfg(feature = "syscall_test")]
@@ -622,7 +622,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             lsm::active_policy_name()
                         );
                     }
-                    // R186-11 FIX: Enforce is_secure() predicate under Secure profile.
+                    // Enforce is_secure predicate under Secure profile.
                     // The SecurityReport::is_secure() method validates that all required
                     // protections (NX, W^X, identity cleanup, RNG, kptr guard, Spectre
                     // mitigations, security tests) are active with zero violations. Under
@@ -643,7 +643,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     lsm::active_policy_name()
                 );
 
-                // P1-1 FIX: Log PolicySurface enforcement summary so operators
+                // Log PolicySurface enforcement summary so operators
                 // can verify which security features are active at boot.
                 let ps = compliance::policy();
                 klog_always!("      PolicySurface enforcement:");
@@ -664,9 +664,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 klog_always!("        - audit_ring_capacity:  {}", ps.audit_ring_capacity);
             }
             Err(e) => {
-                // P1-1: klog_force! — hardening failure must be visible in all profiles.
+                // klog_force! — hardening failure must be visible in all profiles.
                 klog_force!("      ! Security hardening failed: {:?}", e);
-                // R102-2 FIX: Secure profile must not boot without core mitigations.
+                // Secure profile must not boot without core mitigations.
                 // A single hardware/config anomaly should not silently disable all
                 // security hardening (W^X, NX, CSPRNG, Spectre mitigations).
                 if policy.profile == compliance::HardeningProfile::Secure {
@@ -680,7 +680,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
 
-        // RF180-53 FIX: install BSP and every possible AP IST guard only after
+        // Install BSP and every possible AP IST guard only after
         // the kernel page tables are available and the normal hardening pass has
         // had the opportunity to demote section mappings. The guard installer
         // independently demotes any remaining huge parents (including the
@@ -689,7 +689,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         arch::gdt::install_ist_guard_pages_before_smp(&mut frame_allocator);
         klog_always!("      ✓ BSP/AP IST guard pages installed (double-fault + NMI)");
 
-        // R192-2: the page-table manager refuses the identity map (map,
+        // The page-table manager refuses the identity map (map,
         // unmap, reprotect), proven on the boot root before any user space.
         if unsafe { mm::page_table::run_kernel_owned_guard_self_test() } {
             klog_always!("      ✓ R192 page-table guards refuse the kernel-owned lower half");
@@ -698,7 +698,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         }
     }
 
-    // KSA-009: report the capability actually available to callers.
+    // Report the capability actually available to callers.
     if !livepatch::SUPPORTED {
         klog_force!(
             "      Livepatch: unsupported ({})",
@@ -711,7 +711,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     }
 
     // KASLR/KPTI/PCID initialization
-    // R39-7/RF180-32: pass relocation separately from version-validated
+    // Pass relocation separately from version-validated
     // randomization provenance. A deterministic non-zero slide is not KASLR.
     klog_always!("[2.65/3] Initializing KASLR/KPTI/PCID...");
     security::init_kaslr(boot_info.map(|info| security::BootKaslrState {
@@ -719,7 +719,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         randomized: info.kaslr_randomized(),
     }));
 
-    // P1-1 FIX: PolicySurface-driven KASLR/KPTI fail-closed enforcement.
+    // PolicySurface-driven KASLR/KPTI fail-closed enforcement.
     // When kaslr_fail_closed is true (Secure profile), the kernel must not
     // boot with a fully deterministic layout. If full text KASLR is
     // unavailable, we allow boot only when Partial KASLR is active.
@@ -728,7 +728,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // Check partial KASLR as a fallback: if partial randomization is
         // active we log a warning but allow boot (defense-in-depth).
         if security::is_partial_kaslr_enabled() {
-            // P1-1: klog_force! — policy enforcement messages must be visible
+            // klog_force! — policy enforcement messages must be visible
             // even in Secure profile so operators can diagnose boot issues.
             klog_force!(
                 "[POLICY] {} profile: full KASLR not active; partial KASLR in use",
@@ -758,7 +758,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     klog_always!("[2.7/3] Enabling CPU protection features...");
     {
         let cpu_status = arch::cpu_protection::enable_protections();
-        // R188-U32-5 FIX: a supported protection that remains disabled is an
+        // A supported protection that remains disabled is an
         // initialization failure, not a warning.  Unsupported CPUs are still
         // handled explicitly by the helper.
         arch::cpu_protection::require_supported_protections(cpu_status);
@@ -796,7 +796,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // clac_if_smap() now reads CR4 directly for SMP safety.
     }
 
-    // R102-5 FIX: Enforce SMAP as a hard boot requirement.
+    // Enforce SMAP as a hard boot requirement.
     // The kernel unconditionally uses CLAC/STAC in syscall entry and usercopy paths.
     // Without SMAP these instructions may #UD, crashing every syscall.
     // NOTE: When building with --features kcov for fuzzing on QEMU (which lacks SMAP),
@@ -807,7 +807,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     #[cfg(feature = "kcov")]
     klog_always!("      ! SMAP requirement SKIPPED (kcov fuzzing mode)");
 
-    // Phase 6: 初始化 SYSCALL/SYSRET 快速系统调用机制
+    // 初始化 SYSCALL/SYSRET 快速系统调用机制
     klog_always!("[2.8/3] Initializing SYSCALL/SYSRET...");
     {
         // GDT 必须在此之前初始化（由 arch::interrupts::init() 完成）
@@ -824,13 +824,13 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // CR3 pair in sync during context switches.
         kernel_core::register_kpti_cr3_callback(arch::arch_set_kpti_cr3s);
 
-        // R118-3 FIX: Enable KPTI now that the arch-level CR3 updater is registered.
+        // Enable KPTI now that the arch-level CR3 updater is registered.
         //
         // This makes fork/exec create dual page table roots and activates CR3
         // switching in syscall entry/exit and enter_usermode() IRETQ paths.
-        // All pre-requisite bugs (R118-2, R118-4, R118-5, R118-7) are fixed.
+        // All pre-requisite bugs are fixed.
         //
-        // R118-3 / Phase 2: Linux-aligned Meltdown mitigation gate.
+        // Linux-aligned Meltdown mitigation gate.
         //
         // Enable KPTI on every CPU that does NOT explicitly advertise
         // IA32_ARCH_CAPABILITIES.RDCL_NO == 1 (fail-closed: always enabled on
@@ -889,7 +889,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     klog_always!("      ✓ System calls framework ready");
     klog_always!("      ✓ Fork/COW implementation compiled");
 
-    // Phase E: APIC and SMP Initialization
+    // APIC and SMP Initialization
     klog_always!("[5.5/8] Initializing APIC and SMP...");
     {
         // Pass ACPI RSDP address from bootloader to SMP module (required for UEFI systems)
@@ -913,7 +913,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             apic_mode
         );
 
-        // E.1: Initialize HPET (High Precision Event Timer) if available
+        // Initialize HPET (High Precision Event Timer) if available
         // HPET provides a high-resolution counter for precise timing and
         // can be used as an alternative reference for LAPIC calibration.
         match arch::hpet::init() {
@@ -938,7 +938,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 );
             }
         }
-        // N2.6b: Seed CLOCK_REALTIME wall-clock offset from MC146818 CMOS RTC.
+        // Seed CLOCK_REALTIME wall-clock offset from MC146818 CMOS RTC.
         if let Some(epoch_secs) = arch::hpet::read_cmos_rtc_unix_secs() {
             kernel_core::time::set_wall_clock_epoch_secs(epoch_secs);
             klog_always!(
@@ -984,17 +984,17 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // C3 repair 2 (#90): publish the BSP's id in IA32_TSC_AUX. Every lookup
         // still reads the LAPIC until start_aps selects the method.
         arch::publish_identity(0);
-        // R151-5 FIX: Force-initialize IRQ-path CpuLocal statics before interrupts
+        // Force-initialize IRQ-path CpuLocal statics before interrupts
         // are enabled. Without this, the first IRQ triggering irq_save_fpu() can
         // deadlock if Once::call_once() heap-allocates while the heap lock is held.
         arch::interrupts::force_init_irq_cpu_locals();
         kernel_core::force_init_resched_locals();
-        // R165-3 FIX: Force-init the usercopy CpuLocal statics (SMAP_GUARD_DEPTH +
+        // Force-init the usercopy CpuLocal statics (SMAP_GUARD_DEPTH +
         // USER_COPY_STATE) before interrupts are enabled. R163-6 added this helper
         // but never wired it into either boot path (falsely "verified" in R164), so
         // the page-fault handler's first USER_COPY_STATE.with() could lazily heap-
         // allocate in IRQ/fault context and deadlock against the heap lock. Must run
-        // here in process context, mirroring force_init_irq_cpu_locals (R151-5).
+        // here in process context, mirroring force_init_irq_cpu_locals.
         kernel_core::force_init_usercopy_locals();
         // M4-1 (force-init): three MORE lazy per-CPU CpuLocals are reachable from the
         // FIRST AP timer IRQ — PER_CPU_COUNTERS (increment_counter in the raw timer ISR),
@@ -1016,11 +1016,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         }
         klog_always!("      ✓ BSP per-CPU data initialized");
 
-        // R67-8 FIX: Initialize per-CPU syscall metadata and GS base for BSP
+        // Initialize per-CPU syscall metadata and GS base for BSP
         unsafe {
             arch::syscall::init_syscall_percpu(0);
         }
-        // P1-A: confirm kernel GS is live after boot SWAPGS (Gate #5 self-test).
+        // Confirm kernel GS is live after boot SWAPGS (Gate #5 self-test).
         arch::run_entry_state_gs_self_test();
         // Issue #109 §2.1: publish BSP's GS-base per-CPU identity (gs:[80] / gs:[88])
         // after both PER_CPU_DATA[0] and SYSCALL_PERCPU[0] are live.
@@ -1029,7 +1029,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
         // Attempt to bring up Application Processors (APs)
         // This will enumerate CPUs via ACPI MADT and send INIT-SIPI-SIPI
-        // RF178-23 FIX: arch cannot depend on security. Register the AP-local
+        // Arch cannot depend on security. Register the AP-local
         // Spectre/MSR initializer before any AP is allowed to start, and
         // intersect SHA-NI capability across BSP and every admitted AP before
         // publishing hardware SHA-NI acceleration.
@@ -1080,7 +1080,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     sched::enhanced_scheduler::init(); // 注册定时器和重调度回调
     klog_always!("      ✓ Enhanced scheduler initialized");
 
-    // E.5: Initialize cpuset subsystem after CPU enumeration
+    // Initialize cpuset subsystem after CPU enumeration
     sched::cpuset::init();
     klog_always!("      ✓ Cpuset CPU isolation initialized");
 
@@ -1121,7 +1121,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // init() fails SAFE on no-DMAR, so this wiring is boot-neutral where no DMAR
     // table exists (incl. default QEMU, which presents no intel-iommu).
     klog_always!("[7.53/8] Initializing IOMMU (DMA isolation)...");
-    // R171-G5-01-B: pass the bootloader-provided RSDP so iommu can actually
+    // Pass the bootloader-provided RSDP so iommu can actually
     // discover the ACPI DMAR table (same source the arch RSDP publish uses).
     let rsdp_phys = boot_info.map(|i| i.rsdp_address).unwrap_or(0);
     #[cfg(feature = "iommu_device_probe")]
@@ -1171,7 +1171,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     }
     klog_always!("      - IOMMU enabled: {}", iommu::is_enabled());
 
-    // R171-G5-01-C: in the Secure profile, a DMA-capable device that cannot be
+    // In the Secure profile, a DMA-capable device that cannot be
     // IOMMU-isolated must be REFUSED bus-mastering (fail closed) rather than run
     // legacy-unprotected. Compute the policy here (where `compliance` is a dep) and
     // thread it into the device probes (net/block stay compliance-agnostic).
@@ -1180,7 +1180,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         compliance::HardeningProfile::Secure
     );
 
-    // Phase D: Network Layer
+    // Network Layer
     klog_always!("[7.54/8] Initializing Network Layer...");
     net::tcp::register_weak_isn_audit_hook(audit_weak_isn_observation);
     let net_devices = net::init(iommu_required);
@@ -1188,7 +1188,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         klog_always!("      ! No network devices detected");
     }
 
-    // Phase C: Block Layer and Storage Foundation
+    // Block Layer and Storage Foundation
     klog_always!("[7.55/8] Initializing Block Layer...");
     block::init();
     #[cfg(feature = "block_probe")]
@@ -1200,7 +1200,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         let name = probed.name();
         let device_for_registration = probed.device();
 
-        // R180-27 FIX: DRIVER_OK-to-publication is one rollbackable
+        // DRIVER_OK-to-publication is one rollbackable
         // transaction. Both registries allocate fallibly; the probe guard
         // resets (or quarantines) DMA ownership unless both commits succeed.
         let registry_result = block::register_device(device_for_registration.clone());
@@ -1229,8 +1229,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 debug_assert_eq!(committed_name, name);
                 klog_always!("      ✓ Registered /dev/{} in devfs", name);
 
-                // Phase C: Test block write path (uses last sectors, outside filesystem)
-                // P1-1 FIX: Gate destructive block test by debug_interfaces_enabled.
+                // Test block write path (uses last sectors, outside filesystem)
+                // Gate destructive block test by debug_interfaces_enabled.
                 if compliance::policy().debug_interfaces_enabled {
                     klog_always!("      [TEST] Block device write/read verification:");
                     if test_block_write(&device) {
@@ -1240,7 +1240,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
 
-                // Phase C: Try to mount as ext2 filesystem
+                // Try to mount as ext2 filesystem
                 match vfs::Ext2Fs::mount(device) {
                     Ok(fs) => match vfs::VFS.mount_in_namespace(
                         &kernel_core::ROOT_MNT_NAMESPACE,
@@ -1297,15 +1297,15 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             );
             klog_always!("      ✓ Hash-chained tamper evidence enabled");
 
-            // R148-I8 FIX: Register kernel timestamp provider so audit events
+            // Register kernel timestamp provider so audit events
             // get real timestamps instead of 0.
             audit::register_timestamp_callback(kernel_core::time::current_timestamp_ms);
 
             // A.3: Register audit snapshot authorizer (capability gate)
             // Policy: Allow root (euid == 0) OR holders of CAP_AUDIT_READ
-            // R72-HMAC FIX: During early boot (no process context), allow kernel init code
+            // During early boot (no process context), allow kernel init code
             audit::register_snapshot_authorizer(|| {
-                // R109-4 FIX: Only allow credential-less access during the boot phase.
+                // Only allow credential-less access during the boot phase.
                 // Post-boot, kernel threads and interrupt handlers also have None
                 // credentials and must not bypass capability gates.
                 let creds = current_credentials();
@@ -1316,7 +1316,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     return Err(audit::AuditError::AccessDenied);
                 }
 
-                // R133-1 FIX: Use host-mapped root check for host-global gate
+                // Use host-mapped root check for host-global gate
                 if current_is_host_root() {
                     return Ok(());
                 }
@@ -1328,11 +1328,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             });
             klog_always!("      ✓ Audit capability gate registered (CAP_AUDIT_READ)");
 
-            // R66-10 FIX: Register HMAC key authorizer (capability gate for audit config)
+            // Register HMAC key authorizer (capability gate for audit config)
             // Policy: Allow root (euid == 0) OR holders of CAP_AUDIT_WRITE
-            // R72-HMAC FIX: During early boot (no process context), allow kernel init code
+            // During early boot (no process context), allow kernel init code
             audit::register_hmac_key_authorizer(|| {
-                // R109-4 FIX: Only allow credential-less access during the boot phase.
+                // Only allow credential-less access during the boot phase.
                 // Same rationale as snapshot authorizer above.
                 let creds = current_credentials();
                 if creds.is_none() {
@@ -1342,7 +1342,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     return Err(audit::AuditError::AccessDenied);
                 }
 
-                // R133-1 FIX: Use host-mapped root check for host-global gate
+                // Use host-mapped root check for host-global gate
                 if current_is_host_root() {
                     return Ok(());
                 }
@@ -1355,7 +1355,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             });
             klog_always!("      ✓ Audit HMAC key gate registered (CAP_AUDIT_WRITE)");
 
-            // R178-24 FIX: Install HMAC key BEFORE any audit events are emitted.
+            // Install HMAC key BEFORE any audit events are emitted.
             // This ensures a uniform HMAC-SHA256 chain from the very first event,
             // preventing mixed SHA-256/HMAC-SHA256 chains that are unverifiable.
             //
@@ -1363,7 +1363,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             // was installed, creating a mixed chain that neither verify_chain() nor
             // verify_chain_hmac() could validate.
             //
-            // R72-HMAC: Generate and install audit HMAC key for integrity protection.
+            // Generate and install audit HMAC key for integrity protection.
             // Uses CSPRNG to generate a 32-byte cryptographically secure key.
             // The key is zeroed from stack memory after use to minimize exposure.
             //
@@ -1390,7 +1390,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                         );
                     }
                 }
-                // R72-HMAC: Zero key material from stack to limit exposure window
+                // Zero key material from stack to limit exposure window
                 // Use volatile writes to prevent the compiler from eliding the wipe
                 for byte in audit_hmac_key.iter_mut() {
                     unsafe { core::ptr::write_volatile(byte, 0) };
@@ -1413,7 +1413,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 "HMAC install flag out of sync with audit::has_hmac_key()"
             );
 
-            // R178-24 FIX: Now that HMAC key is installed (or Secure halted), emit boot event.
+            // Now that HMAC key is installed (or Secure halted), emit boot event.
             // This event will be HMAC-protected when the key is present.
             let _ = audit::emit(
                 audit::AuditKind::Internal,
@@ -1425,14 +1425,14 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 0, // timestamp 0 = boot
             );
 
-            // P1-1: Re-emit the profile validation audit event now that audit is
+            // Re-emit the profile validation audit event now that audit is
             // initialised. The initial emission during init_policy_surface() was
             // silently dropped because audit::init() hadn't run yet.
-            // R178-24: This event is also HMAC-protected when key is installed.
+            // This event is also HMAC-protected when key is installed.
             compliance::emit_deferred_policy_audit();
             klog_always!("      ✓ Deferred profile audit event recorded");
 
-            // R106-8: Register OOM killer audit callback for tamper-evident event recording.
+            // Register OOM killer audit callback for tamper-evident event recording.
             // OOM kill events are now fed into the hash-chained audit ring buffer.
             mm::register_oom_audit_callback(|pid, uid, needed, rss, adj, timestamp| {
                 let pid32 = pid.min(u32::MAX as u64) as u32;
@@ -1453,7 +1453,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             });
             klog_always!("      ✓ OOM killer audit callback registered (R106-8)");
 
-            // P1-4: Register livepatch audit callback for tamper-evident lifecycle recording.
+            // Register livepatch audit callback for tamper-evident lifecycle recording.
             // Livepatch state transitions (load/enable/disable/unload) are now fed into
             // the hash-chained audit ring buffer alongside OOM events.
             livepatch::register_audit_callback(
@@ -1488,7 +1488,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         }
     }
 
-    // Phase G.1: Observability subsystem (tracepoints, counters, watchdog)
+    // Observability subsystem (tracepoints, counters, watchdog)
     klog_always!("[7.7/8] Initializing observability subsystem...");
     trace::init();
     // G.1: Force-initialize per-CPU counter storage and mark counters as ready.
@@ -1497,16 +1497,16 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     increment_counter(TraceCounter::Custom0, 0); // no-op increment to trigger init
     COUNTERS_READY.store(true, core::sync::atomic::Ordering::Release);
     // Install read guard for metrics export (CAP_TRACE_READ or root).
-    // R190-9 FIX: export is fail-closed until this guard exists, and a guard
+    // Export is fail-closed until this guard exists, and a guard
     // installed by anyone else first would be an unreviewed policy, so a
     // failed install halts boot instead of being ignored.
     let guard_install = trace::install_read_guard(|| {
-        // R109-4 FIX: Only allow credential-less access during the boot phase.
+        // Only allow credential-less access during the boot phase.
         let creds = current_credentials();
         if creds.is_none() {
             return !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire);
         }
-        // R133-1 FIX: Use host-mapped root check for host-global gate
+        // Use host-mapped root check for host-global gate
         if current_is_host_root() {
             return true;
         }
@@ -1525,7 +1525,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     klog_always!("      ✓ Page table manager compiled");
     klog_always!("      ✓ mmap/munmap available");
 
-    // P1-1 FIX: Gate debug test interfaces by PolicySurface.
+    // Gate debug test interfaces by PolicySurface.
     // In Secure profile, debug_interfaces_enabled is false — skip integration,
     // runtime, and Ring 3 usermode tests to reduce the attack surface and
     // eliminate test-only code paths in production deployments.
@@ -1604,19 +1604,19 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // 启用串口接收中断（在 sti 前，最小化中断禁用期间积压数据的窗口）
     arch::interrupts::enable_serial_interrupts();
 
-    // R109-4 FIX: Mark boot phase as complete before enabling interrupts.
+    // Mark boot phase as complete before enabling interrupts.
     // After this point, credential-less contexts (kernel threads, interrupt
     // handlers) must not bypass audit/trace capability gates.
     BOOT_PHASE_COMPLETE.store(true, core::sync::atomic::Ordering::Release);
 
     unsafe {
-        // RF180-52: this is also the compiler barrier before the readiness
+        // This is also the compiler barrier before the readiness
         // Release store below. Do not add `nomem`: LLVM must not move the
         // publication above the point where the BSP becomes IRQ-responsive.
         core::arch::asm!("sti", options(nostack));
     }
 
-    // RF180-52 FIX: all scheduler, IPC, IOMMU soft-progress, network/socket,
+    // All scheduler, IPC, IOMMU soft-progress, network/socket,
     // cgroup, RCU, and boot-quiescent self-test dependencies used by the full
     // process-context deferred drain are now initialized, and the boot-only
     // credential bypass is closed. Publish only after the BSP can service
@@ -1626,7 +1626,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // while the reschedule IPI promptly wakes every online AP from HLT. The
     // periodic LAPIC timer remains a backstop, not the publication mechanism.
     arch::ipi::broadcast_ipi(arch::ipi::IpiType::Reschedule);
-    // RF180-54 FIX: do not expose runnable Ring-3 work until every online AP has
+    // Do not expose runnable Ring-3 work until every online AP has
     // completed one full post-publication deferred drain. The bounded BSP wait
     // runs with interrupts enabled and fails closed on a missing/invalid ACK.
     #[cfg(feature = "trace_phase_probe")]
@@ -1668,7 +1668,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         kernel_core::fork::arm_shared_fault_busy_usercopy_probe();
         #[cfg(feature = "syscall_test")]
         kernel_core::usercopy::verify_nofault_bindings();
-        // R192-RES-2: one injected data-frame failure for the ring3-mm rollback leg.
+        // One injected data-frame failure for the ring3-mm rollback leg.
         #[cfg(feature = "syscall_test")]
         kernel_core::syscall::arm_populate_fault_probe();
         // The syscall oracle exercises real cgroup migration. create_process
@@ -1722,7 +1722,7 @@ fn alloc_error_handler(layout: alloc::alloc::Layout) -> ! {
         increment_counter(TraceCounter::AllocFailures, 1);
     }
 
-    // TD-SERIAL-1: keep other CPUs' console chunks out of the failure text.
+    // Keep other CPUs' console chunks out of the failure text.
     // The claim is never released, so mask IRQs first (this path always
     // panics): an IRQ handler here spinning on a lock whose owner waits for the
     // serial port would otherwise never let the panic run.
@@ -1765,7 +1765,7 @@ fn panic(info: &PanicInfo) -> ! {
         // further state changes. Safe to call multiple times (atomic guard).
         let crash_dump = trace::kdump::capture_crash_context(info);
 
-        // TD-SERIAL-1: claim the serial console for this CPU for good, so other
+        // Claim the serial console for this CPU for good, so other
         // CPUs' console chunks cannot land inside the panic text or the kdump
         // (nothing stops them). Bounded; on failure the raw writes go unlocked.
         drivers::vga_buffer::claim_serial_for_panic();
@@ -1814,7 +1814,7 @@ fn panic(info: &PanicInfo) -> ! {
         }
         serial_write_str("\n");
 
-        // R93-16 FIX: Only print full panic message in non-Secure profiles.
+        // Only print full panic message in non-Secure profiles.
         // Panic messages can contain formatted kernel pointers, stack traces,
         // and other sensitive information that could aid exploitation.
         if !suppress_details {
@@ -1857,7 +1857,7 @@ fn panic(info: &PanicInfo) -> ! {
 }
 
 // ============================================================================
-// R148-I4 FIX: Stack canary support (__stack_chk_fail / __stack_chk_guard)
+// Stack canary support (__stack_chk_fail / __stack_chk_guard)
 //
 // When the compiler is configured with -fstack-protector (or equivalent Rust
 // flags), it inserts a canary value at function entry and checks it at exit.

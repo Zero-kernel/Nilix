@@ -31,13 +31,13 @@ const PRETCODE_SIZE: u64 = 8;
 /// ucontext = uc_flags(8) + uc_link(8) + uc_stack(24) + sigcontext(256) + uc_sigmask(8).
 const UC_SIZE: u64 = 304;
 const SIGINFO_SIZE: u64 = 128;
-/// N3.5: Unified 832-byte FPU/XSAVE area (512B FXSAVE + 64B XSAVE header + 256B AVX YMM_Hi128).
+/// Unified 832-byte FPU/XSAVE area (512B FXSAVE + 64B XSAVE header + 256B AVX YMM_Hi128).
 pub const FXSAVE_SIZE: usize = 832;
 const _: () = assert!(FXSAVE_SIZE == crate::fpu::FPU_STATE_SIZE);
 /// Total frame size (pretcode + ucontext + siginfo + fpstate).
 const FRAME_SIZE: u64 = PRETCODE_SIZE + UC_SIZE + SIGINFO_SIZE + FXSAVE_SIZE as u64; // 1272
 
-/// D1RES-R1: byte size of the caller-provided in-place staging buffer for
+/// Byte size of the caller-provided in-place staging buffer for
 /// `assemble_sigframe`. Derived from `FRAME_SIZE` (single source of truth — no
 /// duplicated `952`) so a layout-constant change cannot desynchronize the buffer.
 pub const SIGFRAME_SIZE: usize = FRAME_SIZE as usize;
@@ -189,7 +189,7 @@ pub struct SigframeLayout {
     pub len: usize,
 }
 
-/// RF178-34 FIX: provenance of the interrupted user stack.
+/// Provenance of the interrupted user stack.
 ///
 /// A numeric floor alone cannot distinguish the growable architectural main
 /// stack from an ordinary writable mmap. That distinction is load-bearing:
@@ -204,7 +204,7 @@ pub enum SigframeStack {
     Mmap {
         floor: u64,
     },
-    /// N2.6a: explicit `sigaltstack(2)` range `[floor, top)`. Backed by any
+    /// Explicit `sigaltstack(2)` range `[floor, top)`. Backed by any
     /// writable user memory (mmap, brk heap, `.bss`, or main stack); page-table
     /// writability is enforced by faultable `copy_to_user`.
     AltStack {
@@ -317,7 +317,7 @@ fn put_u32(buf: &mut [u8], off: u64, val: u32) {
 }
 
 /// Assemble the full `rt_sigframe` IN PLACE into the caller-provided kernel buffer
-/// (pure; heap-free — D1RES-R1). The function zero-fills the ENTIRE buffer before any
+/// (pure; heap-free). The function zero-fills the ENTIRE buffer before any
 /// field write; the zero fill is LOAD-BEARING — it provides the siginfo/ucontext
 /// padding, the FXSAVE reserved-tail zeroing, and prevents any kernel-stack residue
 /// (including the caller's own dead stack bytes when the buffer is reused) from
@@ -833,7 +833,7 @@ fn selftest_assemble_roundtrip() {
     assert_eq!(layout.uc_va + SIGRETURN_FPSTATE_FROM_UC, layout.fpstate_va);
 }
 
-/// D1RES-R1 — info-leak oracle + length gate for the heap-free in-place builder.
+/// Info-leak oracle + length gate for the heap-free in-place builder.
 /// (a) Residue: assembling IDENTICAL inputs into a 0xA5-poisoned buffer and a fresh
 /// zeroed buffer must produce byte-identical frames AND leave no 0xA5 sentinel —
 /// proving every padding gap (uc_link, uc_stack tail, uc_sigmask, mcontext reserved,
@@ -905,7 +905,7 @@ fn selftest_mxcsr_and_rflags() {
     assert_eq!(clean & 0x400, 0, "DF must be cleared");
     assert_eq!(clean & 0x3000, 0, "IOPL must be cleared");
     assert_eq!(clean & 0x1, 0x1, "user CF preserved");
-    // R192-6: NT, RF, VM, AC, VIF and VIP are cleared too (the old mask kept NT/VM).
+    // NT, RF, VM, AC, VIF and VIP are cleared too (the old mask kept NT/VM).
     for (bit, name) in [
         (14, "NT"),
         (16, "RF"),
@@ -1018,7 +1018,7 @@ fn selftest_mcontext_roundtrip() {
 
 /// Run all rt_sigframe builder/validator self-tests. Any failure panics (surfaced by
 /// the serial Test Summary).
-/// R172-25 / RF178-34: pin stack provenance, floor resolution, and the
+/// Pin stack provenance, floor resolution, and the
 /// main-growth policy so a numeric-floor-only regression fails `make test`.
 fn selftest_sigframe_floor() {
     let main_floor = crate::elf_loader::user_stack_usable_floor();
@@ -1094,7 +1094,7 @@ fn selftest_sigframe_floor() {
 }
 
 fn selftest_xsave_inbound_sanitize() {
-    // N3.5: Forged XSAVE headers from hostile rt_sigreturn must never reach XRSTOR.
+    // Forged XSAVE headers from hostile rt_sigreturn must never reach XRSTOR.
     let mut fx = [0xFFu8; FXSAVE_SIZE];
     sanitize_inbound_fxsave(&mut fx, 0);
     let xcr0 = crate::fpu::xcr0_mask();

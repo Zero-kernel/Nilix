@@ -1,6 +1,6 @@
-//! P2-A: Kernel-heap byte-budget arbiter.
+//! Kernel-heap byte-budget arbiter.
 //!
-//! # Problem class (R178 synthesis / INV-RES-03)
+//! # Problem class (synthesis / INV-RES-03)
 //!
 //! Subsystem retained-metadata budgets (conntrack, futex buckets, page-cache
 //! index, audit ring, …) were each independently derived from the same
@@ -59,7 +59,7 @@
 //! MAX_SOCKETS_PER_NS 8192, MAX_RW_SIZE == HEAP) are now residual-derived so
 //! declared limits cannot alone exceed GENERAL_RESIDUAL_BYTES. Full runtime
 //! aggregate admission for every PCB/cap/RCU/RAMFS path remains D1 design work
-//! (D1-RES-HEAP-BUDGET-SCOPE). This closes the "cap >> residual" subclass.
+//! . This closes the "cap >> residual" subclass.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -133,7 +133,7 @@ pub const AUDIT_RING_HARD_BYTES: usize = 64 * 1024;
 /// larger aggregate transaction reservation below.
 pub const EXEC_IMAGE_PEAK_BYTES: usize = 256 * 1024;
 
-/// R180-10 FIX: conservative admission for the complete exec staging lifetime.
+/// Conservative admission for the complete exec staging lifetime.
 /// This covers a maximum image, both 128 KiB string sets and their nested Vec
 /// metadata, pathname/execfn, loader ledgers, and initial-stack serialization.
 /// It is admission, not eagerly allocated memory.
@@ -278,7 +278,7 @@ pub const fn transient_peak_bytes() -> usize {
 /// sum fits. The counter is observability and an underflow tripwire, not the
 /// admission decision.
 static TRANSIENT_PEAK_HOLDERS: AtomicUsize = AtomicUsize::new(0);
-/// N3.7: Short syscall-context lock serializing `TransientPeakGuard` acquire/drop
+/// Short syscall-context lock serializing `TransientPeakGuard` acquire/drop
 /// transitions so concurrent `execve()` callers never observe a half-acquired
 /// `budget.total` charge while `TRANSIENT_PEAK_HOLDERS == 0` (which would
 /// misreport contention as `UidLimit` / spurious `ENOMEM`).
@@ -296,7 +296,7 @@ impl TransientPeakGuard {
         Self::try_acquire_bytes_detailed(TRANSIENT_PEAK_BYTES).map_err(|_| ())
     }
 
-    /// N3.7: Try to admit one complete exec transaction, preserving the exact
+    /// Try to admit one complete exec transaction, preserving the exact
     /// [`heap_admission::HeapAdmissionError`] so callers can distinguish
     /// concurrent `Exec`-class contention (`ClassLimit` / `UidClassLimit` /
     /// `OwnerClassLimit`) from genuine heap exhaustion without race windows.
@@ -355,7 +355,7 @@ pub const fn hard_floors_sum_bytes() -> usize {
     HARD_FLOORS_SUM_BYTES
 }
 
-/// N3.1c: Runtime RAM-scaled page-cache metadata budget (`64 KiB * scale`).
+/// Runtime RAM-scaled page-cache metadata budget (`64 KiB * scale`).
 /// Scales linearly with `admission_scale()` so >256 MiB guests can cache
 /// proportionally more file pages while staying <= 1/32 of total runtime heap.
 #[inline]
@@ -363,7 +363,7 @@ pub fn runtime_page_cache_meta_bytes() -> usize {
     PAGE_CACHE_META_HARD_BYTES * heap_admission::admission_scale()
 }
 
-/// N3.1c: Runtime sum of registered hard floors (including scaled PageCacheMeta).
+/// Runtime sum of registered hard floors (including scaled PageCacheMeta).
 #[inline]
 pub fn runtime_hard_floors_sum_bytes() -> usize {
     HARD_FLOORS_SUM_BYTES + (runtime_page_cache_meta_bytes() - PAGE_CACHE_META_HARD_BYTES)
@@ -375,7 +375,7 @@ pub const fn general_residual_bytes() -> usize {
     GENERAL_RESIDUAL_BYTES
 }
 
-/// N3.1b: runtime RAM-scaled residual for non-registered general use.
+/// Runtime RAM-scaled residual for non-registered general use.
 #[inline]
 pub fn runtime_general_residual_bytes() -> usize {
     heap_admission::runtime_admitted_heap_bytes()

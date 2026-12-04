@@ -1,4 +1,4 @@
-//! Syscall family module: `seccomp` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `seccomp` (split from monolithic `syscall.rs`).
 
 use super::*;
 
@@ -6,7 +6,7 @@ use super::*;
 // Seccomp/Prctl 系统调用
 // ============================================================================
 
-// R26-3: Helper functions to manage seccomp installation state
+// Helper functions to manage seccomp installation state
 //
 // These functions set/clear the `seccomp_installing` flag to prevent TOCTOU
 // race conditions between seccomp filter installation and thread creation.
@@ -52,7 +52,7 @@ pub(super) fn to_u8_checked(val: u64) -> Result<u8, SyscallError> {
     Ok(val as u8)
 }
 
-// R186-15 FIX: Validate shift amounts at translation time to prevent
+// Validate shift amounts at translation time to prevent
 // arithmetic overflow in overflow-checked kernel builds. Shr(64..=255)
 // would panic in debug/checked builds when executing `acc >>= shift` with
 // a 64-bit accumulator. The semantic constraint is 0..=63, not just u8 range.
@@ -135,7 +135,7 @@ pub(super) fn load_user_seccomp_filter(
         return Err(SyscallError::EINVAL);
     }
 
-    // R28-8 Fix: Reject NEW_THREADS flag since we don't implement per-new-thread filtering
+    // Reject NEW_THREADS flag since we don't implement per-new-thread filtering
     // Accepting this flag would make callers believe new threads are sandboxed when they're not.
     if flags & seccomp::SeccompFlags::NEW_THREADS.bits() != 0 {
         kprintln!("[sys_seccomp] NEW_THREADS not implemented, rejecting");
@@ -172,8 +172,8 @@ pub(super) fn load_user_seccomp_filter(
     let total = insn_size.checked_mul(len).ok_or(SyscallError::EFAULT)?;
     validate_user_ptr(insn_ptr as *const u8, total)?;
 
-    // R158-3 FIX: Fallible allocation — user-controlled len can exhaust kernel heap.
-    // RF180-18 FIX: bounded stack staging leaves retained allocation to the
+    // Fallible allocation — user-controlled len can exhaust kernel heap.
+    // Bounded stack staging leaves retained allocation to the
     // admitted SeccompFilter constructor.
     let mut raw_insns = [UserSeccompInsn::default(); seccomp::MAX_INSNS];
     let raw_bytes =
@@ -183,7 +183,7 @@ pub(super) fn load_user_seccomp_filter(
     // Decode default action
     let default_action = decode_user_action(prog.default_action, 0)?;
 
-    // R158-3 FIX: Fallible allocation for translated program.
+    // Fallible allocation for translated program.
     let mut program = [seccomp::SeccompInsn::Ret(seccomp::SeccompAction::Kill); seccomp::MAX_INSNS];
     for (slot, insn) in program[..len].iter_mut().zip(raw_insns[..len].iter()) {
         *slot = translate_user_insn(insn)?;
@@ -195,7 +195,7 @@ pub(super) fn load_user_seccomp_filter(
 }
 
 /// Get current seccomp mode for PR_GET_SECCOMP
-// R159-I3 FIX: Cache strict_filter ID to avoid heap allocation on every
+// Cache strict_filter ID to avoid heap allocation on every
 // PR_GET_SECCOMP call. Computed once on first use.
 pub(super) fn current_seccomp_mode(state: &seccomp::SeccompState) -> usize {
     if state.filter_count() == 0 {
@@ -232,7 +232,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-            // R142-8 FIX: Reject STRICT mode in multi-threaded processes or when
+            // Reject STRICT mode in multi-threaded processes or when
             // CLONE_VM siblings exist. Without this, only the calling thread is
             // sandboxed while other threads sharing the address space retain full
             // syscall access — defeating the purpose of strict sandboxing.
@@ -242,7 +242,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // acquire PROCESS_TABLE lock). PROCESS_TABLE → Process ordering preserved.
             let (tgid, memory_space) = {
                 let proc = proc_arc.lock();
-                // R26-3 FIX: Check if another thread is already installing
+                // Check if another thread is already installing
                 if proc.seccomp_installing {
                     return Err(SyscallError::EBUSY);
                 }
@@ -275,7 +275,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let filter = seccomp::try_strict_filter().map_err(seccomp_error_to_syscall)?;
             let mut proc = proc_arc.lock();
 
-            // R26-3 FIX: Re-check after reacquiring lock (race window between
+            // Re-check after reacquiring lock (race window between
             // the initial check above and the re-acquire here).
             if proc.seccomp_installing {
                 return Err(SyscallError::EBUSY);
@@ -286,7 +286,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // ONLY seccomp_installing (fail-open for the isolation predicate). STRICT
             // sandboxes the WHOLE address space, so re-verify via the registry txn
             // using proc.tgid/proc.memory_space re-read under THIS lock (authoritative,
-            // not the stale preflight tuple). DEFENSE-IN-DEPTH (R181-3 uniformity):
+            // not the stale preflight tuple). DEFENSE-IN-DEPTH (uniformity):
             // the 0-sibling preflight admits only the caller (mid-syscall), so no live
             // actor can clone into the space — this is not a confirmed exploit fix, it
             // removes the implicit non-local liveness assumption.
@@ -306,13 +306,13 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 return Err(SyscallError::EOVERFLOW);
             }
 
-            // R26-3 FIX: Mark installation in progress
+            // Mark installation in progress
             proc.seccomp_installing = true;
 
-            // R171-CG2x1 FIX: failure-atomic install — run the now-cap-fallible
+            // Failure-atomic install — run the now-cap-fallible
             // add_filter FIRST; commit the sticky no_new_privs only on success so
             // a reject leaves no seccomp state drift.
-            // R159-6 FIX: Fallible add_filter.
+            // Fallible add_filter.
             if proc.seccomp_state.add_filter(filter).is_err() {
                 proc.seccomp_installing = false;
                 return Err(SyscallError::ENOMEM);
@@ -324,11 +324,11 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // filter is installed and BEFORE releasing the PCB lock.
             proc.sync_seccomp_or_pledge_flag();
 
-            // RF180-1: publish the new committed filter revision before the
+            // Publish the new committed filter revision before the
             // installing flag is cleared.
             proc.seccomp_generation += 1;
 
-            // R26-3 FIX: Mark installation complete
+            // Mark installation complete
             proc.seccomp_installing = false;
 
             klog!(Info, "[sys_seccomp] PID={} installed STRICT mode", pid);
@@ -341,7 +341,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-            // R142-8 FIX: Read tgid/memory_space under process lock, then drop
+            // Read tgid/memory_space under process lock, then drop
             // before calling thread_group_size/non_thread_group_vm_share_count
             // (which acquire PROCESS_TABLE lock). Holding process lock while
             // calling those helpers is a latent self-deadlock: the helpers
@@ -349,14 +349,14 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // the caller's own entry → spin forever.
             let (tgid, memory_space) = {
                 let proc = proc_arc.lock();
-                // R26-3 FIX: Check if another thread is already installing
+                // Check if another thread is already installing
                 if proc.seccomp_installing {
                     return Err(SyscallError::EBUSY);
                 }
                 (proc.tgid, proc.memory_space)
             }; // Process lock dropped
 
-            // R25-6 FIX: Reject seccomp in multi-threaded processes without TSYNC
+            // Reject seccomp in multi-threaded processes without TSYNC
             // R37-1 FIX (Codex review): Correctly distinguish CLONE_THREAD vs pure CLONE_VM siblings.
             // - CLONE_THREAD siblings (same tgid) can be synchronized with TSYNC
             // - Pure CLONE_VM siblings (different tgid) cannot be synchronized with TSYNC
@@ -376,7 +376,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 return Err(SyscallError::EPERM);
             }
 
-            // R37-1 FIX: If pure CLONE_VM siblings exist, reject regardless of TSYNC.
+            // If pure CLONE_VM siblings exist, reject regardless of TSYNC.
             // TSYNC only synchronizes CLONE_THREAD siblings (same tgid), not CLONE_VM processes.
             if pure_vm_siblings > 0 {
                 klog!(Warn,
@@ -389,7 +389,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             let mut proc = proc_arc.lock();
 
-            // R26-3 FIX: Re-check after reacquiring lock
+            // Re-check after reacquiring lock
             if proc.seccomp_installing {
                 return Err(SyscallError::EBUSY);
             }
@@ -405,7 +405,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // TSYNC sibling can still clone a pure-VM task (TSYNC does not fan the
             // filter out). R37-1 TSYNC residual stays OPEN (clone-side space-member
             // gate). Defense-in-depth. Errno mirrors the preflight ORDER: threads-
-            // without-TSYNC → EPERM (R25-6) before vm_siblings → EBUSY (R37-1);
+            // without-TSYNC → EPERM before vm_siblings → EBUSY;
             // contention → EBUSY.
             match crate::process::try_seccomp_isolation_recount_holding(
                 pid,
@@ -427,17 +427,17 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 return Err(SyscallError::EOVERFLOW);
             }
 
-            // R26-3 FIX: Mark installation in progress
+            // Mark installation in progress
             proc.seccomp_installing = true;
 
-            // R171-CG2x1 FIX: make the install failure-atomic. Capture the LOG
+            // Make the install failure-atomic. Capture the LOG
             // intent, run the now-cap-fallible add_filter FIRST, and commit the
             // sticky no_new_privs / log_violations state ONLY on success — so a
             // chain-cap reject (ENOMEM) leaves no observable seccomp state drift
             // (previously log_violations/no_new_privs were flipped before the
             // fallible add_filter, persisting on a now attacker-reachable reject).
             let wants_log = filter.flags().contains(seccomp::SeccompFlags::LOG);
-            // R159-6 FIX: Fallible add_filter.
+            // Fallible add_filter.
             if proc.seccomp_state.add_filter(filter).is_err() {
                 proc.seccomp_installing = false;
                 return Err(SyscallError::ENOMEM);
@@ -452,11 +452,11 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // filter is installed and BEFORE releasing the PCB lock.
             proc.sync_seccomp_or_pledge_flag();
 
-            // RF180-1: publish the new committed filter revision before the
+            // Publish the new committed filter revision before the
             // installing flag is cleared.
             proc.seccomp_generation += 1;
 
-            // R26-3 FIX: Mark installation complete
+            // Mark installation complete
             proc.seccomp_installing = false;
 
             klog!(
@@ -490,7 +490,7 @@ pub(super) fn sys_prctl(
     _arg5: u64,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    // R165-16 FIX: Invoke the dedicated task-level LSM hook for prctl. It was
+    // Invoke the dedicated task-level LSM hook for prctl. It was
     // defined (lsm::hook_task_prctl) but never called from this syscall, so an
     // LSM policy could not mediate security-relevant prctl options (NO_NEW_PRIVS,
     // SET_SECCOMP, …). Evaluate up front, before any state change; deny -> EPERM.
@@ -552,7 +552,7 @@ pub(super) fn sys_prctl(
         crate::shared_fault_reentry_probe::PR_SHARED_FAULT_REENTRY_PROBE => {
             crate::shared_fault_reentry_probe::run(arg2, arg3)
         }
-        // TD-LSM-1: the guest oracle marks its own pid for one LSM arm.
+        // The guest oracle marks its own pid for one LSM arm.
         #[cfg(feature = "syscall_test")]
         lsm::syscall_test::PR_SYSCALL_TEST_LSM_MARK => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -840,7 +840,7 @@ pub(super) fn is_canonical(addr: u64) -> bool {
     sign_extended == 0 || sign_extended == 0x1FFFF
 }
 
-/// R190-5 FIX: validate a user FS/GS base for `arch_prctl(ARCH_SET_FS/GS)`.
+/// Validate a user FS/GS base for `arch_prctl(ARCH_SET_FS/GS)`.
 ///
 /// Canonical form alone admitted the kernel half: an unprivileged caller could
 /// load a kernel address into FS/GS base, gaining a fault-versus-no-fault probe
@@ -874,7 +874,7 @@ pub(super) fn sys_arch_prctl(code: i32, addr: u64) -> SyscallResult {
 
     // MSR 寄存器常量
     const MSR_FS_BASE: u32 = 0xC000_0100;
-    // R100-1 FIX: 系统调用入口已执行 SWAPGS，此时：
+    // 系统调用入口已执行 SWAPGS，此时：
     //   IA32_GS_BASE (0xC0000101) = 内核 per-CPU 指针（不可触碰）
     //   IA32_KERNEL_GS_BASE (0xC0000102) = 用户态 GS 基址
     // 因此 ARCH_SET_GS / ARCH_GET_GS 必须操作 0xC0000102
@@ -888,7 +888,7 @@ pub(super) fn sys_arch_prctl(code: i32, addr: u64) -> SyscallResult {
         ARCH_SET_FS => {
             validate_user_segment_base(addr)?;
 
-            // R102-10 FIX: Gate TLS base address log behind debug_assertions.
+            // Gate TLS base address log behind debug_assertions.
             // Leaks userspace TLS base which aids exploitation.
             kprintln!("[arch_prctl] PID={} ARCH_SET_FS addr=0x{:x}", pid, addr);
 
@@ -958,7 +958,7 @@ pub(super) fn sys_arch_prctl(code: i32, addr: u64) -> SyscallResult {
                 return Err(SyscallError::EFAULT);
             }
 
-            // R100-1 FIX: 直接从 IA32_KERNEL_GS_BASE 读取用户态 GS 基址。
+            // 直接从 IA32_KERNEL_GS_BASE 读取用户态 GS 基址。
             // 用户态可能通过 wrgsbase 指令修改了 GS，PCB 中的缓存值可能过期。
             let gs_base = unsafe { Msr::new(MSR_KERNEL_GS_BASE).read() };
 

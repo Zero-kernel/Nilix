@@ -1,4 +1,4 @@
-//! TCP (Transmission Control Protocol) for Zero-OS (Phase D.2)
+//! TCP (Transmission Control Protocol) for Zero-OS
 //!
 //! This module provides RFC 793 compliant TCP implementation with security-first design.
 //!
@@ -212,7 +212,7 @@ pub const TCP_MAX_RTO_MS: u64 = 120_000;
 /// TIME-WAIT duration (2*MSL = 2*60 seconds per RFC 793)
 pub const TCP_TIME_WAIT_MS: u64 = 120_000;
 
-/// R65-5 FIX: FIN_WAIT_2 idle timeout (60 seconds).
+/// FIN_WAIT_2 idle timeout (60 seconds).
 ///
 /// RFC 793 does not specify a timeout for FIN_WAIT_2, but without one, connections
 /// can remain in this state indefinitely if the peer never sends FIN. This creates
@@ -225,7 +225,7 @@ pub const TCP_TIME_WAIT_MS: u64 = 120_000;
 /// We follow the same approach for consistency and security.
 pub const TCP_FIN_WAIT_2_TIMEOUT_MS: u64 = 60_000;
 
-/// R52-1 FIX: SYN timeout for half-open connections in SYN queue.
+/// SYN timeout for half-open connections in SYN queue.
 ///
 /// Half-open connections (SYN received, SYN-ACK sent, awaiting final ACK) are
 /// evicted from the SYN queue after this timeout to prevent SYN flood attacks
@@ -245,21 +245,21 @@ pub const TCP_FIN_TIMEOUT_MS: u64 = TCP_INITIAL_RTO_MS;
 /// Maximum FIN retransmission attempts before giving up
 pub const TCP_MAX_FIN_RETRIES: u8 = 5;
 
-/// Maximum SYN backlog per listening socket (N4.5: raised 128 -> 512 for nginx/redis)
+/// Maximum SYN backlog per listening socket (raised 128 -> 512 for nginx/redis)
 pub const TCP_MAX_SYN_BACKLOG: usize = 512;
 
-/// Maximum pending connections per listening socket (N4.5: raised 128 -> 512 for nginx/redis)
+/// Maximum pending connections per listening socket (raised 128 -> 512 for nginx/redis)
 pub const TCP_MAX_ACCEPT_BACKLOG: usize = 512;
 
-/// R50-5 FIX: Maximum active TCP connections (all states) to prevent resource exhaustion
+/// Maximum active TCP connections (all states) to prevent resource exhaustion
 pub const TCP_MAX_ACTIVE_CONNECTIONS: usize = 4096;
 
-/// R51-2 FIX: Maximum TCP send size (bounds kernel allocations).
+/// Maximum TCP send size (bounds kernel allocations).
 /// Limits per-send payload to 64KB to align with default receive window.
 /// Enforced in tcp_send() to protect all send paths from OOM DoS.
 pub const TCP_MAX_SEND_SIZE: usize = 64 * 1024;
 
-/// R115-3 FIX: Maximum per-connection buffered TX bytes (4 MB).
+/// Maximum per-connection buffered TX bytes (4 MB).
 ///
 /// Bounds total memory usage of `send_buffer` per TCP socket. Prevents a sustained
 /// sender (especially with peer-controlled large window or delayed ACKs) from growing
@@ -267,7 +267,7 @@ pub const TCP_MAX_SEND_SIZE: usize = 64 * 1024;
 /// since those iterate the buffer.
 pub const TCP_MAX_SEND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
-/// R158-10 FIX: Explicit per-connection receive buffer cap (256 KB).
+/// Explicit per-connection receive buffer cap (256 KB).
 ///
 /// Matches TCP_DEFAULT_RCV_WINDOW_BYTES. The receive window already prevents
 /// remote peers from sending more than rcv_wnd bytes, but this constant
@@ -363,7 +363,7 @@ impl TcpState {
 
     /// Check if the connection can receive data
     ///
-    /// R145-3 FIX: Include CloseWait — the receive buffer may still contain
+    /// Include CloseWait — the receive buffer may still contain
     /// data buffered before the peer's FIN.  POSIX requires recv() to drain
     /// the buffer and then return 0 (EOF) in CLOSE_WAIT.
     pub fn can_receive(&self) -> bool {
@@ -439,7 +439,7 @@ pub enum CongestionAction {
     None,
     /// Trigger fast retransmit of the first unacknowledged segment.
     FastRetransmit,
-    /// R56-1: RFC 3042 Limited Transmit - request sending new data on early dup ACKs.
+    /// RFC 3042 Limited Transmit - request sending new data on early dup ACKs.
     ///
     /// On the first or second duplicate ACK (before fast retransmit threshold),
     /// if FlightSize + SMSS <= cwnd + 2*SMSS, send one new segment to help
@@ -447,7 +447,7 @@ pub enum CongestionAction {
     LimitedTransmit,
     /// Retransmit next unacknowledged segment after partial ACK (NewReno).
     ///
-    /// R55-1: NewReno partial ACK handling - stay in fast recovery and
+    /// NewReno partial ACK handling - stay in fast recovery and
     /// retransmit the next unacked segment instead of exiting FR.
     RetransmitNext,
 }
@@ -742,7 +742,7 @@ fn write_tcp_option(option: &TcpOptionKind, output: &mut [u8]) -> usize {
     len
 }
 
-/// RF180-41 FIX: one option serialization owns an admitted wire allocation for
+/// One option serialization owns an admitted wire allocation for
 /// its complete lifetime. No intermediate uncharged `Vec` is constructed.
 pub fn serialize_tcp_option(option: &TcpOptionKind) -> WirePacket {
     let len = tcp_option_wire_len(option);
@@ -764,7 +764,7 @@ pub fn serialize_tcp_option(option: &TcpOptionKind) -> WirePacket {
 /// Returns an empty packet if no options are provided (no padding needed for
 /// the minimal header), or if aggregate admission rejects the allocation.
 ///
-/// R163-10 FIX: TCP options are bounded by TCP_HEADER_MAX_LEN (60) minus the
+/// TCP options are bounded by TCP_HEADER_MAX_LEN (60) minus the
 /// minimum header (20), leaving at most 40 bytes of option space.
 ///
 /// Safety guarantees:
@@ -927,7 +927,7 @@ pub struct TcpControlBlock {
     pub dup_ack_count: u8,
     /// Current congestion control state.
     pub congestion_state: TcpCongestionState,
-    /// R55-1: Recovery point for NewReno partial ACK handling.
+    /// Recovery point for NewReno partial ACK handling.
     ///
     /// Set to snd_nxt when entering fast recovery. A full ACK (ack >= recover)
     /// exits fast recovery; a partial ACK (ack < recover) triggers retransmit
@@ -999,18 +999,18 @@ pub struct TcpControlBlock {
     // === Buffers ===
     /// Send buffer (unacknowledged segments)
     pub(crate) send_buffer: AdmittedVec<TcpSegment>,
-    /// R115-3 FIX: Total bytes currently buffered in `send_buffer`.
+    /// Total bytes currently buffered in `send_buffer`.
     /// Maintained by tcp_send() (increment) and handle_ack() (decrement).
     /// Bounded by `TCP_MAX_SEND_BUFFER_BYTES` to prevent OOM.
     pub send_buffer_bytes: usize,
-    /// J2-6 (Phase J.2 per-tenant quotas): per-TCB mirror of how many send bytes
+    /// J2-6 (per-tenant quotas): per-TCB mirror of how many send bytes
     /// THIS connection currently has charged to its namespace's aggregate
     /// `per_ns_send_bytes` budget. Kept equal to `send_buffer_bytes` by the
     /// socket layer's reconcile (charge at tcp_send, uncharge via handle_ack). The
     /// teardown path uncharges exactly this amount, so an abruptly-freed TCB
     /// cannot leak per-namespace TX accounting. Init 0; never mutated by tcp.rs.
     pub ns_charged_send_bytes: usize,
-    /// J2-4 (Phase J.2 per-tenant quotas): per-TCB mirror of how many recv bytes
+    /// J2-4 (per-tenant quotas): per-TCB mirror of how many recv bytes
     /// THIS connection currently has charged to its namespace's aggregate
     /// `per_ns_recv_bytes` budget. The recv footprint is F = recv_buffer.len() +
     /// ooo_bytes; this mirror is kept equal to F by the socket layer's
@@ -1043,7 +1043,7 @@ pub struct TcpControlBlock {
     pub last_activity: u64,
     /// TIME_WAIT start timestamp (for 2MSL timer)
     pub time_wait_start: u64,
-    /// R65-5 FIX: FIN_WAIT_2 start timestamp (for idle timeout)
+    /// FIN_WAIT_2 start timestamp (for idle timeout)
     pub fin_wait2_start: u64,
 
     // === R148-I3 FIX: TCP Keepalive ===
@@ -1133,7 +1133,7 @@ pub struct OooSegment {
     pub seq: u32,
     /// Contiguous received data
     pub(crate) data: AdmittedVec<u8>,
-    /// R133-3 FIX: True if this segment carries a FIN at the end of the data.
+    /// True if this segment carries a FIN at the end of the data.
     /// FIN occupies one sequence number after the data payload.
     pub fin: bool,
 }
@@ -1208,7 +1208,7 @@ impl TcpControlBlock {
             last_activity: 0,
             time_wait_start: 0,
             fin_wait2_start: 0,
-            // R148-I3 FIX: TCP keepalive defaults per RFC 1122 §4.2.3.6.
+            // TCP keepalive defaults per RFC 1122 §4.2.3.6.
             // Disabled by default; applications opt in via socket option.
             keepalive_enabled: false,
             keepalive_idle_ms: 7_200_000,  // 2 hours
@@ -1232,7 +1232,7 @@ impl TcpControlBlock {
         let mut tcb = Self::new_client(local_ip, local_port, remote_ip, remote_port, iss);
         tcb.irs = irs;
         tcb.rcv_nxt = irs.wrapping_add(1);
-        // R146-NET-1 FIX: Advance snd_nxt past the SYN-ACK sequence number.
+        // Advance snd_nxt past the SYN-ACK sequence number.
         // Per RFC 793, sending SYN-ACK consumes one sequence number, so
         // snd_nxt must be ISS+1. Without this, the SynReceived handler's
         // `ack_num == snd_nxt` check rejects compliant clients that send
@@ -1246,7 +1246,7 @@ impl TcpControlBlock {
 
     /// Create a TCB for a listening socket without a peer.
     ///
-    /// R51-1: Used for TCP passive open (listen/accept).
+    /// Used for TCP passive open (listen/accept).
     pub fn new_listen(local_ip: Ipv4Addr, local_port: u16) -> Self {
         let mut tcb = Self::new_client(local_ip, local_port, Ipv4Addr([0, 0, 0, 0]), 0, 0);
         tcb.state = TcpState::Listen;
@@ -1334,7 +1334,7 @@ impl TcpControlBlock {
             return 0;
         }
 
-        // R113-2 FIX: Enforce advertised receive window for OOO buffering.
+        // Enforce advertised receive window for OOO buffering.
         // Without this check, an attacker can send OOO segments that exceed the
         // advertised window, inflating per-connection memory unboundedly.
         let consumed = (self.recv_buffer.len() as u32).saturating_add(self.ooo_bytes);
@@ -1345,14 +1345,14 @@ impl TcpControlBlock {
 
         // Trim payload to the remaining window budget so a single large
         // OOO segment cannot overshoot the advertised receive window.
-        // R133-3 FIX: If we trim, drop FIN because it is beyond the retained bytes.
+        // If we trim, drop FIN because it is beyond the retained bytes.
         let (data, fin) = if (data.len() as u32) > available {
             (&data[..available as usize], false)
         } else {
             (data, fin)
         };
 
-        // R180-11 FIX: copy the incoming payload privately first. Queue growth
+        // Copy the incoming payload privately first. Queue growth
         // is prepared only after we know whether existing entries will be
         // removed by the merge (a full queue can still absorb an overlap).
         let seg_data = match AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, data) {
@@ -1532,12 +1532,12 @@ impl TcpControlBlock {
                     // Some new data past rcv_nxt
                     let skip = self.rcv_nxt.wrapping_sub(front.seq) as usize;
                     let useful = &self.ooo_queue.front().unwrap().data.as_slice()[skip..];
-                    // R158-10 FIX: Cap recv_buffer to prevent unbounded growth.
+                    // Cap recv_buffer to prevent unbounded growth.
                     let room = TCP_MAX_RECV_BUFFER_BYTES.saturating_sub(self.recv_buffer.len());
                     if useful.len() > room {
                         break;
                     }
-                    // R180-11 FIX: detached admitted growth means the in-order
+                    // Detached admitted growth means the in-order
                     // buffer cannot allocate during publication.
                     if self.recv_buffer.try_extend_from_slice(useful).is_err() {
                         break;
@@ -1550,7 +1550,7 @@ impl TcpControlBlock {
                 let removed = self.ooo_queue.pop_front().unwrap();
                 self.ooo_bytes = self.ooo_bytes.saturating_sub(removed.data.len() as u32);
 
-                // R133-3 FIX: Process FIN received in OOO segment.
+                // Process FIN received in OOO segment.
                 // FIN occupies one sequence number after the data payload.
                 let removed_end = removed.seq.wrapping_add(removed.data.len() as u32);
                 if removed.fin && removed_end == self.rcv_nxt {
@@ -1588,7 +1588,7 @@ impl TcpControlBlock {
     /// ranges in the OOO queue. The most recently inserted range is placed
     /// first (RFC 2018 Section 3 recommendation), followed by earlier ranges.
     ///
-    /// R163-10 FIX: Reserve SACK block storage fallibly before the loop so
+    /// Reserve SACK block storage fallibly before the loop so
     /// the OOO receive path returns an empty block list instead of panicking
     /// on OOM. TCP_SACK_MAX_BLOCKS is always 4, so this is a bounded heap
     /// reservation. Callers already handle the empty-blocks case as a plain
@@ -1596,7 +1596,7 @@ impl TcpControlBlock {
     pub fn generate_sack_blocks(&self) -> SackBlocks {
         let mut blocks = SackBlocks::new();
         for seg in self.ooo_queue.iter().rev().take(TCP_SACK_MAX_BLOCKS) {
-            // R145-5 FIX: FIN occupies one sequence number after the data
+            // FIN occupies one sequence number after the data
             // payload.  Include it in right_edge so the peer doesn't
             // unnecessarily retransmit the FIN position.
             let fin_len: u32 = if seg.fin { 1 } else { 0 };
@@ -1618,7 +1618,7 @@ impl TcpControlBlock {
     /// Process incoming SACK blocks from the peer and update the sender-side
     /// scoreboard.
     ///
-    /// R115-3 FIX: Rewrote from O(n*m) nested iteration to O(n + m log m)
+    /// Rewrote from O(n*m) nested iteration to O(n + m log m)
     /// single-pass algorithm. SACK blocks are clamped to `[snd_una, snd_nxt)`,
     /// normalized to relative offsets, sorted, and merged (eliminating overlaps).
     /// Then a single sweep of `send_buffer` marks covered segments as SACKed.
@@ -1630,7 +1630,7 @@ impl TcpControlBlock {
             return;
         }
 
-        // Phase 1: Clamp blocks to [snd_una, snd_nxt) and normalize to offsets
+        // Clamp blocks to [snd_una, snd_nxt) and normalize to offsets
         // from snd_una so we can sort/merge safely even when sequence numbers wrap.
         let mut rel_blocks = [(0u32, 0u32); TCP_SACK_MAX_BLOCKS];
         let mut rel_len = 0usize;
@@ -1663,7 +1663,7 @@ impl TcpControlBlock {
             return;
         }
 
-        // Phase 2: Sort by left edge, then merge overlapping/adjacent blocks.
+        // Sort by left edge, then merge overlapping/adjacent blocks.
         rel_blocks[..rel_len].sort_by_key(|(l, _)| *l);
 
         let mut merged = [(0u32, 0u32); TCP_SACK_MAX_BLOCKS];
@@ -1683,7 +1683,7 @@ impl TcpControlBlock {
             merged_len += 1;
         }
 
-        // Phase 3: Update highest_sacked (guaranteed <= snd_nxt after clamping).
+        // Update highest_sacked (guaranteed <= snd_nxt after clamping).
         for &(_, r_rel) in &merged[..merged_len] {
             let right = self.snd_una.wrapping_add(r_rel);
             if seq_gt(right, self.highest_sacked) {
@@ -1691,7 +1691,7 @@ impl TcpControlBlock {
             }
         }
 
-        // Phase 4: Single-pass mark of fully-covered TX segments.
+        // Single-pass mark of fully-covered TX segments.
         // Both send_buffer (sorted by seq) and merged blocks (sorted by left)
         // are traversed left-to-right, yielding O(n + m) after the sort.
         let mut bi = 0usize;
@@ -1986,7 +1986,7 @@ pub fn update_rtt(tcb: &mut TcpControlBlock, sample_us: u64) {
 pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUpdate {
     let mut update = AckUpdate::default();
 
-    // R188-U14-1 FIX: enforce the RFC 793 acceptability boundary at this
+    // Enforce the RFC 793 acceptability boundary at this
     // shared helper as well as at callers.  A future or corrupted ACK must not
     // advance `snd_una` past `snd_nxt` or clear live send-buffer data merely
     // because a new caller forgot the outer precondition.
@@ -1994,7 +1994,7 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
         return update;
     }
 
-    // R148-I3 FIX: Any ACK from the peer (including duplicate ACKs from keepalive
+    // Any ACK from the peer (including duplicate ACKs from keepalive
     // responses) proves the connection is alive — reset the keepalive probe count
     // and update last_activity so the idle timer restarts.
     tcb.keepalive_probes_sent = 0;
@@ -2023,7 +2023,7 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
 
             // Pop the acknowledged segment
             let seg = tcb.send_buffer.pop_front().unwrap();
-            // R115-3 FIX: Decrement byte counter to track cumulative buffer size.
+            // Decrement byte counter to track cumulative buffer size.
             tcb.send_buffer_bytes = tcb.send_buffer_bytes.saturating_sub(seg.data.len());
 
             // Karn's algorithm: only sample RTT from non-retransmitted segments
@@ -2114,7 +2114,7 @@ pub fn update_congestion_control(
                 tcb.cwnd = tcb.cwnd.saturating_add(increment.max(1));
             }
             TcpCongestionState::FastRecovery => {
-                // R55-1: NewReno partial ACK handling
+                // NewReno partial ACK handling
                 if seq_ge(ack_num, tcb.recover) {
                     // Full ACK: all data sent before entering FR is acknowledged
                     // Exit fast recovery and deflate cwnd
@@ -2143,11 +2143,11 @@ pub fn update_congestion_control(
         tcb.dup_ack_count = tcb.dup_ack_count.saturating_add(1);
         let mss = tcb.snd_mss as u32;
 
-        // R55-2 FIX: Only enter fast recovery if not already in it (RFC 6582).
+        // Only enter fast recovery if not already in it (RFC 6582).
         // After a partial ACK, dup_ack_count resets to 0, so subsequent dup ACKs
         // would hit this branch again. The state check prevents re-cutting ssthresh.
         if tcb.congestion_state != TcpCongestionState::FastRecovery {
-            // R56-1: RFC 3042 Limited Transmit on first/second duplicate ACK.
+            // RFC 3042 Limited Transmit on first/second duplicate ACK.
             //
             // For small-window connections that may never accumulate 3 dup ACKs,
             // send new data on the first two dup ACKs if:
@@ -2173,14 +2173,14 @@ pub fn update_congestion_control(
                 tcb.cwnd = tcb.ssthresh.saturating_add(3 * mss);
                 tcb.congestion_state = TcpCongestionState::FastRecovery;
 
-                // R55-1: Set recovery point for NewReno partial ACK detection
+                // Set recovery point for NewReno partial ACK detection
                 tcb.recover = tcb.snd_nxt;
 
                 return CongestionAction::FastRetransmit;
             }
         }
 
-        // R55-3 FIX: Window inflation on any dup ACK during fast recovery (RFC 6582).
+        // Window inflation on any dup ACK during fast recovery (RFC 6582).
         // Changed from dup_ack_count > 3 to > 0 so dup ACKs after partial ACK
         // (when dup_ack_count restarts from 0) still inflate cwnd to keep pipe full.
         if tcb.congestion_state == TcpCongestionState::FastRecovery && tcb.dup_ack_count > 0 {
@@ -2201,17 +2201,17 @@ pub fn update_congestion_control(
 /// - cwnd = 1*SMSS (back to slow start)
 /// - congestion_state = SlowStart
 /// - dup_ack_count = 0
-/// - recover = snd_nxt (R55-1: reset recovery point)
+/// - recover = snd_nxt (reset recovery point)
 pub fn handle_retransmission_timeout(tcb: &mut TcpControlBlock) {
     let flight = tcb.bytes_in_flight().max(tcb.snd_mss as u32);
     tcb.ssthresh = core::cmp::max(flight / 2, 2 * tcb.snd_mss as u32);
     tcb.cwnd = tcb.snd_mss as u32; // Back to 1 SMSS
     tcb.congestion_state = TcpCongestionState::SlowStart;
-    tcb.recover = tcb.snd_nxt; // R55-1: Reset recovery point
+    tcb.recover = tcb.snd_nxt; // Reset recovery point
     tcb.dup_ack_count = 0;
 }
 
-/// R57-1: RFC 2861 idle cwnd validation to prevent stale bursts.
+/// RFC 2861 idle cwnd validation to prevent stale bursts.
 ///
 /// A TCP connection is considered "idle" when no data is in flight and no
 /// data has been sent for at least one RTO period. After idle periods, cwnd
@@ -2463,7 +2463,7 @@ pub fn parse_tcp_options(data: &[u8], header: &TcpHeader) -> TcpOptions {
                 // MSS
                 if i + 4 <= opts_data.len() && opts_data[i + 1] == 4 {
                     let raw_mss = u16::from_be_bytes([opts_data[i + 2], opts_data[i + 3]]);
-                    // R66-1 FIX: Clamp to RFC 879 minimum of 536 bytes to prevent
+                    // Clamp to RFC 879 minimum of 536 bytes to prevent
                     // tiny-MSS DoS attacks (CPU/memory amplification via micro-segments)
                     options.mss = Some(raw_mss.max(TCP_DEFAULT_MSS));
                     i += 4;
@@ -2474,7 +2474,7 @@ pub fn parse_tcp_options(data: &[u8], header: &TcpHeader) -> TcpOptions {
             3 => {
                 // Window Scale
                 if i + 3 <= opts_data.len() && opts_data[i + 1] == 3 {
-                    // R66-2 FIX: RFC 7323 mandates maximum shift count of 14.
+                    // RFC 7323 mandates maximum shift count of 14.
                     // Values > 14 are treated as 14 to prevent overflow in window calculations.
                     options.window_scale = Some(opts_data[i + 2].min(TCP_MAX_WINDOW_SCALE));
                     i += 3;
@@ -2566,7 +2566,7 @@ pub fn parse_tcp_options(data: &[u8], header: &TcpHeader) -> TcpOptions {
                 }
             }
             _ => {
-                // R50-6 FIX: Unknown option - skip based on length field with overflow-safe math
+                // Unknown option - skip based on length field with overflow-safe math
                 if i + 1 < opts_data.len() {
                     let len = opts_data[i + 1] as usize;
                     // Minimum option length is 2 (kind + length bytes)
@@ -2615,7 +2615,7 @@ pub fn try_compute_tcp_checksum(
     tcp_data: &[u8],
 ) -> TcpResult<u16> {
     // Build pseudo-header
-    // R157-9 FIX: Checked conversion — reject oversized segments instead of
+    // Checked conversion — reject oversized segments instead of
     // silent truncation (IPv4 prevents >65535 in practice, defense-in-depth).
     let tcp_len = u16::try_from(tcp_data.len()).map_err(|_| TcpError::SegmentTooLong)?;
     let mut pseudo = [0u8; 12];
@@ -2625,7 +2625,7 @@ pub fn try_compute_tcp_checksum(
     pseudo[9] = TCP_PROTO;
     pseudo[10..12].copy_from_slice(&tcp_len.to_be_bytes());
 
-    // R180-20 FIX: accumulate the pseudo-header and complete TCP segment as
+    // Accumulate the pseudo-header and complete TCP segment as
     // raw one's-complement words, then complement exactly once.  The previous
     // implementation added two already-complemented partial checksums and
     // complemented that result again, producing the complement of the wire
@@ -2648,7 +2648,7 @@ pub fn verify_tcp_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, tcp_data: &[u8]) 
     matches!(try_compute_tcp_checksum(src_ip, dst_ip, tcp_data), Ok(0))
 }
 
-/// N4.5: Compute TCP checksum over an IPv6 pseudo-header (RFC 8200 §8.1).
+/// Compute TCP checksum over an IPv6 pseudo-header (RFC 8200 §8.1).
 pub fn compute_tcp_checksum_v6(
     src_ip: crate::ipv6::Ipv6Addr,
     dst_ip: crate::ipv6::Ipv6Addr,
@@ -2657,7 +2657,7 @@ pub fn compute_tcp_checksum_v6(
     crate::ipv6::compute_ipv6_upper_checksum(src_ip, dst_ip, crate::ipv6::IPV6_NEXT_TCP, tcp_data)
 }
 
-/// N4.5: Verify TCP checksum over IPv6.
+/// Verify TCP checksum over IPv6.
 pub fn verify_tcp_checksum_v6(
     src_ip: crate::ipv6::Ipv6Addr,
     dst_ip: crate::ipv6::Ipv6Addr,
@@ -2666,7 +2666,7 @@ pub fn verify_tcp_checksum_v6(
     tcp_data.len() >= TCP_HEADER_MIN_LEN && compute_tcp_checksum_v6(src_ip, dst_ip, tcp_data) == 0
 }
 
-/// N4.5: Build a TCP segment with RFC 8200 §8.1 IPv6 pseudo-header checksum.
+/// Build a TCP segment with RFC 8200 §8.1 IPv6 pseudo-header checksum.
 #[allow(clippy::too_many_arguments)]
 pub fn build_tcp_segment_v6(
     src_ip: crate::ipv6::Ipv6Addr,
@@ -2780,7 +2780,7 @@ pub fn try_build_tcp_segment(
     payload: &[u8],
 ) -> TcpResult<WirePacket> {
     let header = TcpHeader::new(src_port, dst_port, seq_num, ack_num, flags, window);
-    // R163-10 FIX: Use checked_add to guard against theoretical usize overflow
+    // Use checked_add to guard against theoretical usize overflow
     // (e.g. payload near usize::MAX). The checked API preserves allocation and
     // admission failures; the compatibility wrapper converts them into the
     // empty-packet sentinel that downstream transmit paths drop fail-closed.
@@ -2790,7 +2790,7 @@ pub fn try_build_tcp_segment(
     if segment_len > u16::MAX as usize {
         return Err(TcpError::SegmentTooLong);
     }
-    // RF180-41 FIX: the complete SYN/data/control segment is admitted before
+    // The complete SYN/data/control segment is admitted before
     // its allocator request and keeps the charge through transmit/drop.
     let mut segment =
         WirePacket::try_zeroed(segment_len).map_err(|_| TcpError::AllocationFailed)?;
@@ -2807,7 +2807,7 @@ pub fn try_build_tcp_segment(
 /// Build a serialized segment whose backing allocation remains charged until
 /// the caller has transmitted and destroyed it.
 ///
-/// RF180-25 FIX: timer and close work cannot use a merely fallible `Vec`:
+/// Timer and close work cannot use a merely fallible `Vec`:
 /// allocation must also participate in the whole-kernel socket-payload ledger.
 /// The complete admitted packet is constructed before callers advance TCP
 /// sequence, retry, or state fields.
@@ -2906,7 +2906,7 @@ pub fn try_build_tcp_segment_with_options(
     header.data_offset = (header_len / 4) as u8;
 
     // Build segment: header + options + payload
-    // R163-10 FIX: Compute and validate the complete option-bearing segment
+    // Compute and validate the complete option-bearing segment
     // length before its single admitted allocation. The checked API preserves
     // allocation errors; its compatibility wrapper returns an empty packet.
     let segment_len = header_len
@@ -2935,7 +2935,7 @@ pub fn try_build_tcp_segment_with_options(
 /// Global ISN generator state
 static ISN_COUNTER: AtomicU32 = AtomicU32::new(0);
 
-/// R54-1 FIX: ISN secret key with auto-upgrade capability.
+/// ISN secret key with auto-upgrade capability.
 ///
 /// Initially may use a weak RDTSC-based fallback during early boot before
 /// CSPRNG is seeded. Once CSPRNG is ready, the secret is transparently
@@ -2944,13 +2944,13 @@ static ISN_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// Uses AtomicU64 instead of Once<u64> to enable runtime upgrade.
 static ISN_SECRET: AtomicU64 = AtomicU64::new(0);
 
-/// R54-1 FIX: Tracks whether current ISN_SECRET is from weak entropy source.
+/// Tracks whether current ISN_SECRET is from weak entropy source.
 ///
 /// When true, subsequent calls to isn_secret() will attempt to upgrade
 /// to strong entropy from CSPRNG.
 static ISN_SECRET_WEAK: AtomicBool = AtomicBool::new(true);
 
-/// R62-3 FIX: Counter for connections established with weak ISN entropy.
+/// Counter for connections established with weak ISN entropy.
 /// Used for monitoring/auditing purposes.
 static ISN_WEAK_CONNECTIONS: AtomicU32 = AtomicU32::new(0);
 static ISN_WEAK_AUDIT_EMITTED: AtomicBool = AtomicBool::new(false);
@@ -2994,7 +2994,7 @@ fn isn_secret() -> u64 {
     }
 
     // Try to install or upgrade to strong entropy from CSPRNG
-    // R149-5 FIX: Use fill_random (FIPS boundary pub API).
+    // Use fill_random (FIPS boundary pub API).
     let strong_result = {
         let mut buf = [0u8; 8];
         security::fill_random(&mut buf)
@@ -3054,7 +3054,7 @@ fn isn_secret() -> u64 {
 
 /// Generate an Initial Sequence Number (ISN) per RFC 6528
 ///
-/// R50-1 FIX: Uses keyed hash over 4-tuple + counter for security.
+/// Uses keyed hash over 4-tuple + counter for security.
 /// The secret key is initialized at boot from CSPRNG entropy.
 ///
 /// # Security
@@ -3084,7 +3084,7 @@ pub fn generate_isn(
     let counter = ISN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let secret = isn_secret();
 
-    // R62-3 FIX: Track connections established with weak entropy for auditing
+    // Track connections established with weak entropy for auditing
     // This allows monitoring of security posture during early boot
     if ISN_SECRET_WEAK.load(Ordering::Relaxed) {
         let count = ISN_WEAK_CONNECTIONS
@@ -3119,19 +3119,19 @@ pub fn generate_isn(
     let mut v0 = secret;
     let mut v1 = tuple_ip;
 
-    // Round 1: Mix secret with IP tuple
+    // Mix secret with IP tuple
     v0 = v0.wrapping_add(v1);
     v1 = v1.rotate_left(13);
     v1 ^= v0;
     v0 = v0.rotate_left(32);
 
-    // Round 2: Mix with port tuple
+    // Mix with port tuple
     v0 = v0.wrapping_add(tuple_port);
     v1 = v1.rotate_left(17);
     v0 ^= v1;
     v1 = v1.rotate_left(21);
 
-    // Round 3: Final diffusion with golden ratio prime
+    // Final diffusion with golden ratio prime
     let mixed = v0.wrapping_add(v1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let final_mix = mixed.rotate_left(23);
 
@@ -3239,7 +3239,7 @@ fn syn_cookie_state(now_ms: u64) -> &'static Mutex<SynCookieSecrets> {
 /// Attempts to use CSPRNG; falls back to ISN secret if unavailable.
 #[inline]
 fn syn_cookie_get_key() -> u64 {
-    // R149-5 FIX: Use fill_random (FIPS boundary pub API).
+    // Use fill_random (FIPS boundary pub API).
     let mut buf = [0u8; 8];
     if security::fill_random(&mut buf).is_ok() {
         u64::from_le_bytes(buf)
@@ -3307,11 +3307,11 @@ fn syn_cookie_compute_mac(secret: u64, params: &SynCookieMacParams) -> u32 {
     let mut v0 = secret.rotate_left(7) ^ params.tuple_ip ^ ((params.time_slot as u64) << 24);
     let mut v1 = secret.rotate_right(11) ^ params.tuple_ports ^ ((params.mss_index as u64) << 8);
 
-    // Round 1
+    //
     v0 = v0.wrapping_add(v1 ^ 0x9E37_79B9_7F4A_7C15).rotate_left(17);
     v1 ^= v0.rotate_right(19);
 
-    // Round 2
+    //
     let mix = v0.wrapping_add(v1).rotate_left(23) ^ v1;
 
     // Fold to 23 bits
@@ -3456,7 +3456,7 @@ pub fn validate_syn_cookie(
     let time_slot = (cookie_isn >> TCP_SYN_COOKIE_MSS_BITS) & TCP_SYN_COOKIE_TIME_MASK;
     let received_mac = cookie_isn >> (TCP_SYN_COOKIE_TIME_BITS + TCP_SYN_COOKIE_MSS_BITS);
 
-    // R62-1 FIX: Check age with wraparound protection.
+    // Check age with wraparound protection.
     // The 6-bit time field wraps after 64 slots (256 seconds). Without this fix,
     // a cookie from slot 63 validated at slot 1 would compute age_slots = 2 after
     // masking, incorrectly passing the age check despite being ~252 seconds old.
@@ -3485,7 +3485,7 @@ pub fn validate_syn_cookie(
         guard.get_secrets(now_ms)
     };
 
-    // R160-10 FIX: Constant-time MAC comparison (XOR-accumulate pattern).
+    // Constant-time MAC comparison (XOR-accumulate pattern).
     // While the 23-bit MAC makes timing attacks impractical over a network,
     // constant-time comparison is defense-in-depth best practice.
     let expected_mac = syn_cookie_compute_mac(current_secret, &params);

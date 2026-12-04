@@ -52,11 +52,11 @@ pub const MAX_IPC_NS_LEVEL: u8 = 32;
 /// CLONE_NEWIPC flag for clone/unshare
 pub const CLONE_NEWIPC: u64 = 0x0800_0000;
 
-/// R76-2 FIX: Maximum number of IPC namespaces allowed system-wide.
+/// Maximum number of IPC namespaces allowed system-wide.
 /// Prevents DoS via namespace exhaustion.
 pub const MAX_IPC_NS_COUNT: u32 = 1024;
 
-/// R76-2 FIX: Current IPC namespace count (root starts at 1).
+/// Current IPC namespace count (root starts at 1).
 static IPC_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 
 // ============================================================================
@@ -68,7 +68,7 @@ static IPC_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 pub enum IpcNsError {
     /// Maximum namespace depth exceeded
     MaxDepthExceeded,
-    /// R76-2 FIX: Maximum system-wide namespace count exceeded
+    /// Maximum system-wide namespace count exceeded
     MaxNamespaces,
     /// Namespace not found
     NotFound,
@@ -76,9 +76,9 @@ pub enum IpcNsError {
     PermissionDenied,
     /// Invalid namespace state
     InvalidState,
-    /// R112-2 FIX: Namespace ID counter overflow (u64 exhausted)
+    /// Namespace ID counter overflow (u64 exhausted)
     NamespaceIdOverflow,
-    /// R112-2 FIX: IPC key counter overflow (u64 exhausted)
+    /// IPC key counter overflow (u64 exhausted)
     KeyOverflow,
     /// Namespace object admission/allocation failed.
     OutOfMemory,
@@ -250,7 +250,7 @@ impl IpcNamespace {
         self.refcount.load(Ordering::Acquire)
     }
 
-    /// Increment reference count (R112-2: overflow-safe).
+    /// Increment reference count (overflow-safe).
     #[inline]
     pub fn inc_ref(&self) {
         self.refcount
@@ -374,12 +374,12 @@ impl FileOps for IpcNamespaceFd {
         self
     }
 
-    /// U.S2-SLICE-3B: IPC namespace fds are NOT cap-bearing (default None is correct).
+    /// IPC namespace fds are NOT cap-bearing (default None is correct).
     fn cap_id(&self) -> Option<cap::CapId> {
         None
     }
 
-    /// U.S2-SLICE-3B: IPC namespace fds are NOT cap-bearing (no-op is correct).
+    /// IPC namespace fds are NOT cap-bearing (no-op is correct).
     fn set_cap_id(&self, _id: cap::CapId) {
         // No-op: namespace fds don't carry capabilities
     }

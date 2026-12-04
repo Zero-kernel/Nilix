@@ -1,9 +1,9 @@
-//! Syscall family module: `helpers` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `helpers` (split from monolithic `syscall.rs`).
 
 use super::*;
 
 // ============================================================================
-// R23-5 fix: stdin 阻塞等待支持
+// Stdin 阻塞等待支持
 // ============================================================================
 
 pub(super) use alloc::collections::VecDeque;
@@ -57,7 +57,7 @@ pub fn init_blocking_waiter_registries() -> Result<(), ()> {
     Ok(())
 }
 
-/// R149-1 FIX: Deferred stdin wake flag for IRQ handlers.
+/// Deferred stdin wake flag for IRQ handlers.
 ///
 /// Keyboard/serial IRQ handlers must NOT acquire PROCESS_TABLE or Process
 /// locks (deterministic deadlock if the interrupted context holds them).
@@ -105,7 +105,7 @@ pub(super) fn stdin_prepare_to_wait() -> StdinWaitPrepare {
         // 将进程状态设为阻塞
         if let Some(proc_arc) = get_process(pid) {
             let mut proc = proc_arc.lock();
-            // R172-12 FIX: close the gate->commit lost-wakeup window — do NOT publish Blocked
+            // Close the gate->commit lost-wakeup window — do NOT publish Blocked
             // if a kill/handler-signal raced in under the proc lock the wakers take (the bare
             // state-flip wake fires only on state==Blocked, so it would be lost). Leaving the
             // task Running makes stdin_finish_wait's HLT loop recheck wait_should_abort /
@@ -121,7 +121,7 @@ pub(super) fn stdin_prepare_to_wait() -> StdinWaitPrepare {
     })
 }
 
-/// R158-8 FIX: Cancel a prepared wait when data arrives on the double-check path.
+/// Cancel a prepared wait when data arrives on the double-check path.
 /// Removes PID from STDIN_WAITERS and resets state to Ready.
 pub(super) fn stdin_cancel_wait() {
     if let Some(pid) = current_pid() {
@@ -147,7 +147,7 @@ pub(super) fn stdin_finish_wait() -> bool {
     // 尝试切换到其他进程
     crate::force_reschedule();
 
-    // R171-F3: track whether a pending kill or signal ended the wait.
+    // Track whether a pending kill or signal ended the wait.
     let mut aborted_by_kill = false;
     let mut aborted_by_signal = false;
 
@@ -155,7 +155,7 @@ pub(super) fn stdin_finish_wait() -> bool {
     // 当前进程已被标记为 Blocked，需要等待中断（键盘/串口）唤醒
     // 进入 HLT 循环，避免忙等消耗 CPU
     loop {
-        // R149-1 FIX: Drain deferred stdin wakes before checking state.
+        // Drain deferred stdin wakes before checking state.
         // This handles the case where the system is idle (no other runnable
         // processes) and force_reschedule returned without switching — the
         // only progress path is draining the flag here after HLT returns.
@@ -164,7 +164,7 @@ pub(super) fn stdin_finish_wait() -> bool {
         // 必须在关中断状态下检查进程状态，避免与中断处理程序竞争
         // enable_and_hlt 后中断是开启的，需要先关闭再检查
         let should_continue = x86_64::instructions::interrupts::without_interrupts(|| {
-            // R171-F3 FIX: a pending kill interrupts the blocking stdin read.
+            // A pending kill interrupts the blocking stdin read.
             // Dequeue from STDIN_WAITERS + mark Ready, flag aborted, and break so
             // the caller returns EINTR instead of HLT-looping unkillably.
             if let Some(pid) = current_pid() {
@@ -244,7 +244,7 @@ pub(super) fn stdin_finish_wait() -> bool {
 /// 唤醒一个等待 stdin 的进程 (IRQ-safe fast path).
 ///
 /// 由键盘/串口中断处理器调用。
-/// R149-1 FIX: No locks acquired — just sets a deferred flag. The actual
+/// No locks acquired — just sets a deferred flag. The actual
 /// wake (which requires PROCESS_TABLE + Process locks) is performed by
 /// `drain_deferred_stdin_wakes()` in process context.
 pub fn wake_stdin_waiters() {
@@ -253,7 +253,7 @@ pub fn wake_stdin_waiters() {
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
 }
 
-/// R149-1 FIX: Drain deferred stdin wakeups in safe (non-IRQ) process context.
+/// Drain deferred stdin wakeups in safe (non-IRQ) process context.
 ///
 /// Called from:
 /// - `scheduler_hook::reschedule_if_needed()` on syscall return
@@ -273,7 +273,7 @@ pub fn drain_deferred_stdin_wakes() {
         return;
     }
 
-    // N4.2: Notify event-driven poll/select and epoll watchers of ConsoleStdin
+    // Notify event-driven poll/select and epoll watchers of ConsoleStdin
     // using non-blocking try_lock semantics (re-arm flag if contended).
     if !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin) {
         STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
@@ -282,7 +282,7 @@ pub fn drain_deferred_stdin_wakes() {
         );
     }
 
-    // R173: Use try_lock instead of blocking lock to avoid IRQ deadlock
+    // Use try_lock instead of blocking lock to avoid IRQ deadlock
     let mut waiters = match STDIN_WAITERS.try_lock() {
         Some(w) => w,
         None => {
@@ -297,10 +297,10 @@ pub fn drain_deferred_stdin_wakes() {
 
     // 清理已退出的进程并唤醒第一个有效等待者
     while let Some(pid) = waiters.pop_front() {
-        // R173: Use try_get_process to avoid blocking on PROCESS_TABLE
+        // Use try_get_process to avoid blocking on PROCESS_TABLE
         match crate::process::try_get_process(pid) {
             Some(Some(proc_arc)) => {
-                // R173: Use try_lock on PCB to avoid deadlock
+                // Use try_lock on PCB to avoid deadlock
                 if let Some(mut proc) = proc_arc.try_lock() {
                     if proc.state == ProcessState::Blocked {
                         proc.enter_ready_at(crate::get_ticks());
@@ -453,7 +453,7 @@ pub fn run_fileops_cap_id_self_test() {
     );
 }
 
-/// R186-1: self-test for the open/openat publication transaction.
+/// Self-test for the open/openat publication transaction.
 ///
 /// The CRITICAL bug was that `sys_open_internal` held `process.lock()` across
 /// `FdPublicationReservation::install`, which re-acquired the same non-reentrant
@@ -550,7 +550,7 @@ pub fn run_fd_publication_transaction_self_test() {
         .expect("R186-1 self-test: revoke published capability");
 }
 
-/// U.S3-SLICE-2: self-test for fork reconciliation of thread-shared cap_table.
+/// Self-test for fork reconciliation of thread-shared cap_table.
 ///
 /// When a CLONE_THREAD thread (sharing its cap_table Arc with siblings) calls
 /// fork(), CapSlot::clone copies refcounts VERBATIM including sibling-held
@@ -591,7 +591,7 @@ pub fn run_fork_reconcile_refcount_self_test() {
             cap::CapRights::WRITE,
         ))
         .expect("allocate cap C");
-    // U.S2-SLICE-3: cap D = NON-fd-backed (Endpoint) — reconcile must leave it
+    // Cap D = NON-fd-backed (Endpoint) — reconcile must leave it
     // VERBATIM (BV-3 scoping): no refcount rewrite, no revoke.
     let cap_d = parent_table
         .allocate(cap::CapEntry::new(
@@ -599,7 +599,7 @@ pub fn run_fork_reconcile_refcount_self_test() {
             cap::CapRights::READ,
         ))
         .expect("allocate cap D (Endpoint)");
-    // U.S2-SLICE-3: cap E = fd-backed Pipe variant, parent/sibling-only (child
+    // Cap E = fd-backed Pipe variant, parent/sibling-only (child
     // holds 0 fds) — must be REVOKED by reconcile exactly like a Socket orphan.
     let cap_e = parent_table
         .allocate(cap::CapEntry::new(
@@ -708,7 +708,7 @@ pub fn run_fork_reconcile_refcount_self_test() {
         parent_table.get_refcount(cap_c) == Some(1),
         "post-reconcile: parent cap C refcount must stay 1 (fork reconciles child only)"
     );
-    // U.S2-SLICE-3: the child-side orphan revoke must NOT leak into the parent
+    // The child-side orphan revoke must NOT leak into the parent
     // (separate table object), and the parent's non-fd-backed cap is untouched.
     assert!(
         parent_table.get_refcount(cap_e) == Some(1),
@@ -733,7 +733,7 @@ pub(super) const MAX_ARG_STRLEN: usize = 4096;
 /// - OOM panic 或堆耗尽
 /// - 任意用户进程可 DoS 整个系统
 ///
-/// R180-10 FIX: preserve the historical 1 MiB per-call contract, while every
+/// Preserve the historical 1 MiB per-call contract, while every
 /// live buffer is aggregate-admitted below. Per-thread-group total and blocking
 /// I/O budgets additionally reject requests that would monopolize the shared
 /// pool; a syntactically valid size can therefore return ENOMEM.
@@ -1089,7 +1089,7 @@ pub(super) fn get_current_syscall_frame() -> Option<&'static SyscallFrame> {
     }
 }
 
-/// R102-6 FIX: Execute a closure with the current syscall frame.
+/// Execute a closure with the current syscall frame.
 ///
 /// Prevents the frame reference from escaping the active syscall window.
 /// The internal callback still returns `&'static SyscallFrame` for ABI
@@ -1130,7 +1130,7 @@ pub fn materialize_current_syscall_fpu() {
     }
 }
 
-/// N3.5: Lock-free read-only access to both the active `SyscallFrame` and its
+/// Lock-free read-only access to both the active `SyscallFrame` and its
 /// adjacent 64B-aligned 832-byte FPU/XSAVE area on the kernel stack.
 ///
 /// Callers (`fork`, `clone`) MUST invoke [`materialize_current_syscall_fpu`]
@@ -1201,7 +1201,7 @@ pub fn register_set_frame_binding_callback(cb: SetFrameBindingCallback) {
     SET_FRAME_BINDING_CALLBACK.call_once(|| cb);
 }
 
-/// R172-04: callback (registered by arch) staging this CPU's pending FS/GS bases that
+/// Callback (registered by arch) staging this CPU's pending FS/GS bases that
 /// the SYSRET epilogue commits to the MSRs. Used by arch_prctl (W3) and exec TLS reset
 /// (W4); kernel_core cannot depend on `arch` directly.
 pub type StagePendingTlsBasesCallback = fn(fs_base: u64, gs_base: u64);
@@ -1211,7 +1211,7 @@ pub(super) static STAGE_PENDING_TLS_BASES_CALLBACK: spin::Once<StagePendingTlsBa
 pub fn register_stage_pending_tls_bases_callback(cb: StagePendingTlsBasesCallback) {
     STAGE_PENDING_TLS_BASES_CALLBACK.call_once(|| cb);
 }
-/// R172-04: stage and commit the running task's FS/GS bases (returns `true` if
+/// Stage and commit the running task's FS/GS bases (returns `true` if
 /// the arch callback ran and committed the live MSRs; `false` only before arch
 /// registers the callback).
 #[inline]
@@ -1320,7 +1320,7 @@ pub fn with_current_syscall_frame_mut<F, R>(expected_pid: ProcessId, f: F) -> Op
 where
     F: FnOnce(&mut SyscallFrame, &mut [u8; crate::fpu::FPU_STATE_SIZE]) -> R,
 {
-    // R175 D0-CROSS-1 FIX: Read frame pointer from PCB (task-bound), not per-CPU slot.
+    // Read frame pointer from PCB (task-bound), not per-CPU slot.
     // This requires locking the Process, which all call sites can do safely.
     let proc_arc = crate::process::get_process(expected_pid)?;
     let proc = proc_arc.lock();
@@ -1463,7 +1463,7 @@ pub type PipeCreateCallback =
 /// 文件描述符读取回调类型
 ///
 /// 由 ipc 模块注册，处理管道等文件描述符的读取
-/// R180-L1: the callback owns source commit ordering. It must copy the produced
+/// The callback owns source commit ordering. It must copy the produced
 /// bytes through `copyout` and advance/dequeue the source only after copyout
 /// succeeds. This closes sibling-unmap races that bounds preflight cannot pin.
 pub type FdReadCallback = fn(
@@ -1609,7 +1609,7 @@ pub type VfsOpenWithResolveCallback = fn(
 /// 参数: (path) -> (size, mode, ino, dev, nlink, uid, gid, rdev, atime, mtime, ctime) 或错误
 pub type VfsStatCallback = fn(&str) -> Result<VfsStat, SyscallError>;
 
-/// M0-4: VFS read-whole-file-by-path-for-exec callback.
+/// VFS read-whole-file-by-path-for-exec callback.
 ///
 /// Registered by the vfs module. Resolves `path` to ONE inode (following
 /// symlinks + per-component +x traverse), rejects directories (EISDIR) and
@@ -1635,7 +1635,7 @@ pub struct ExecReadResult {
 /// 参数: (path, max_bytes) -> `ExecReadResult` 或错误
 pub type VfsReadFileCallback = fn(&str, usize) -> Result<ExecReadResult, SyscallError>;
 
-/// Wave 3: VFS read-whole-file-for-execat callback (`dirfd`, `path`, `follow`, `empty_path`, `max_bytes`).
+/// VFS read-whole-file-for-execat callback (`dirfd`, `path`, `follow`, `empty_path`, `max_bytes`).
 pub type VfsReadFileAtCallback =
     fn(i32, &str, bool, bool, usize) -> Result<ExecReadResult, SyscallError>;
 
@@ -1659,7 +1659,7 @@ pub type VfsCreateCallback = fn(&str, u32, bool) -> Result<(), SyscallError>;
 /// must_be_dir: None = 任意类型, Some(true) = 必须是目录 (rmdir), Some(false) = 必须不是目录 (unlink)。
 pub type VfsUnlinkCallback = fn(&str, Option<bool>) -> Result<(), SyscallError>;
 
-/// VFS 重命名回调类型 (M0-6 slice 2)
+/// VFS 重命名回调类型
 ///
 /// 由 vfs 模块注册；参数: (old_path, new_path, noreplace) -> () 或错误。
 /// `noreplace` 来自 renameat2 的 RENAME_NOREPLACE 标志。
@@ -1668,11 +1668,11 @@ pub type VfsRenameCallback = fn(&str, &str, bool) -> Result<(), SyscallError>;
 /// VFS 读取目录项回调类型
 ///
 /// 由 vfs 模块注册，处理目录内容读取
-/// R114-2 FIX: Added `max_bytes` parameter to enforce kernel-side memory budget.
+/// Added `max_bytes` parameter to enforce kernel-side memory budget.
 /// The callback MUST stop collecting entries once the estimated serialized size
 /// (header + name + NUL + alignment) exceeds `max_bytes`. This prevents unbounded
 /// kernel heap allocation from large directories, which could trigger OOM panic.
-/// R180-L1: the VFS callback keeps the shared directory offset uncommitted
+/// The VFS callback keeps the shared directory offset uncommitted
 /// until this serializer/copyout callback succeeds.
 pub type VfsDirCopyout = fn(*mut u8, usize, &[DirEntry]) -> Result<usize, SyscallError>;
 pub type VfsReaddirCallback = fn(i32, usize, *mut u8, VfsDirCopyout) -> Result<usize, SyscallError>;
@@ -1699,20 +1699,20 @@ pub type VfsPreadCallback = fn(i32, &mut [u8], u64) -> Result<usize, SyscallErro
 /// Writes to fd at offset without changing the fd's offset.
 pub type VfsPwriteCallback = fn(i32, &[u8], u64) -> Result<usize, SyscallError>;
 
-/// VFS symlink creation callback type (M0-6 SLICE 3).
+/// VFS symlink creation callback type (SLICE 3).
 /// Creates a symbolic link at linkpath pointing to target.
 pub type VfsSymlinkCallback = fn(&str, &str) -> Result<(), SyscallError>;
 
-/// VFS readlink callback type (M0-6 SLICE 3).
+/// VFS readlink callback type (SLICE 3).
 /// Reads the target path of a symbolic link.
 /// Returns the target string (not null-terminated).
 pub type VfsReadlinkCallback = fn(&str) -> Result<alloc::string::String, SyscallError>;
 
-/// VFS lstat callback type (M0-6 SLICE 3).
+/// VFS lstat callback type (SLICE 3).
 /// Stat the LINK itself (no-follow) — backs lstat / fstatat(AT_SYMLINK_NOFOLLOW).
 pub type VfsStatNofollowCallback = fn(&str) -> Result<VfsStat, SyscallError>;
 
-/// R74-2 FIX: Mount namespace materialization callback type.
+/// Mount namespace materialization callback type.
 ///
 /// Registered by vfs module to force eager materialization of mount tables.
 /// This prevents security vulnerabilities where lazy materialization allows
@@ -1721,7 +1721,7 @@ pub type VfsStatNofollowCallback = fn(&str) -> Result<VfsStat, SyscallError>;
 /// Parameter: Arc<MountNamespace> to materialize
 pub type MountNsMaterializeCallback =
     fn(&alloc::sync::Arc<crate::mount_namespace::MountNamespace>) -> Result<(), ()>;
-/// R180-22: remove an eagerly materialized table for a namespace that never
+/// Remove an eagerly materialized table for a namespace that never
 /// reached PCB publication. Namespace IDs are globally unique and are the VFS
 /// table identity, so rollback cannot target a successor.
 pub type MountNsMaterializeRollbackCallback =
@@ -1745,7 +1745,7 @@ pub struct DirEntry {
     pub name: alloc::string::String,
     pub ino: u64,
     pub file_type: FileType,
-    /// RF180-14: filesystem-provided resume cookie for the next readdir call.
+    /// Filesystem-provided resume cookie for the next readdir call.
     /// Stored in the exact signed Linux ABI domain before serialization.
     pub next_cookie: i64,
 }
@@ -1793,7 +1793,7 @@ pub struct VfsStat {
 const _: [(); 144] = [(); core::mem::size_of::<VfsStat>()];
 const _: [(); 8] = [(); core::mem::align_of::<VfsStat>()];
 
-/// N2.3: Linux x86_64 `struct statfs` (120 bytes) payload passed across VFS boundary.
+/// Linux x86_64 `struct statfs` (120 bytes) payload passed across VFS boundary.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VfsStatFs {
     pub f_type: i64,
@@ -1830,7 +1830,7 @@ impl VfsStatFs {
     }
 }
 
-/// N2.3: Timestamp update specification for `utimensat(2)`.
+/// Timestamp update specification for `utimensat(2)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VfsUtimeSpec {
     Omit,
@@ -1838,7 +1838,7 @@ pub enum VfsUtimeSpec {
     Set { sec: i64, nsec: i64 },
 }
 
-/// N2.3: Consolidated VFS callbacks for general `dirfd` `*at` syscalls,
+/// Consolidated VFS callbacks for general `dirfd` `*at` syscalls,
 /// `fchdir`, `truncate`, `setattr` (`chmod`/`chown`/`utimensat`), `link`/`linkat`,
 /// `mknod`/`mknodat`, `statx`, and `statfs`/`fstatfs`.
 #[derive(Clone, Copy)]
@@ -1874,16 +1874,16 @@ pub struct VfsExtendedCallbacks {
     pub link_at: fn(i32, &str, i32, &str, bool, bool) -> Result<(), SyscallError>,
     pub statfs: fn(&str) -> Result<VfsStatFs, SyscallError>,
     pub fstatfs: fn(i32) -> Result<VfsStatFs, SyscallError>,
-    /// N4.4: Create an anonymous `memfd_create(2)` regular file descriptor.
+    /// Create an anonymous `memfd_create(2)` regular file descriptor.
     pub create_memfd: fn(
         bool,
         bool,
         &crate::process::CredentialAuthorization,
     ) -> Result<PreparedVfsOpen, SyscallError>,
-    /// Wave 4: Linux `mount(2)` callback.
+    /// Linux `mount(2)` callback.
     pub mount:
         fn(Option<&str>, &str, Option<&str>, u64, Option<&str>, bool) -> Result<(), SyscallError>,
-    /// Wave 4: Linux `umount2(2)` callback.
+    /// Linux `umount2(2)` callback.
     pub umount2: fn(&str, u32, bool) -> Result<(), SyscallError>,
 }
 
@@ -1955,7 +1955,7 @@ pub(super) fn get_vfs_fast_abs_callbacks() -> Option<&'static VfsFastAbsCallback
     VFS_FAST_ABS_CALLBACKS.get()
 }
 
-/// Wave 6: VFS callbacks for `xattr(7)` (16 syscalls) and `inotify`/`fanotify`
+/// VFS callbacks for `xattr(7)` (16 syscalls) and `inotify`/`fanotify`
 /// target inode resolution and fanotify event FD materialization.
 pub struct VfsXattrNotifyCallbacks {
     pub setxattr: fn(i32, Option<&str>, i32, &str, &[u8], u32) -> Result<(), SyscallError>,
@@ -1985,7 +1985,7 @@ pub(crate) fn get_vfs_xattr_notify_callbacks(
     VFS_XATTR_NOTIFY_CALLBACKS.get().ok_or(SyscallError::ENOSYS)
 }
 
-/// Wave 8: Linux 6.17 `struct file_attr` (24 bytes, `FILE_ATTR_SIZE_VER0`).
+/// Linux 6.17 `struct file_attr` (24 bytes, `FILE_ATTR_SIZE_VER0`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VfsFileAttr {
@@ -1998,7 +1998,7 @@ pub struct VfsFileAttr {
 
 const _: () = assert!(core::mem::size_of::<VfsFileAttr>() == 24);
 
-/// Wave 8: VFS callbacks for New Mount API (`mount_setattr`, `statmount`,
+/// VFS callbacks for New Mount API (`mount_setattr`, `statmount`,
 /// `listmount`, `open_tree`/`fspick`/`move_mount`), `file_getattr`/`file_setattr`,
 /// and `fchroot`.
 pub struct VfsModernMountCallbacks {
@@ -2041,7 +2041,7 @@ pub struct VfsModernMountCallbacks {
     ) -> Result<(), SyscallError>,
     /// Query page-cache residency statistics for an open regular file descriptor.
     pub cachestat: fn(i32, u64, u64) -> Result<(u64, u64, u64, u64, u64), SyscallError>,
-    /// Wave 10: Legacy `getdents(78)` (`struct linux_dirent`) directory reader.
+    /// Legacy `getdents(78)` (`struct linux_dirent`) directory reader.
     pub readdir_legacy: fn(i32, usize, *mut u8) -> Result<usize, SyscallError>,
 }
 
@@ -2237,7 +2237,7 @@ pub(super) fn get_vfs_stat_nofollow_callback() -> Option<VfsStatNofollowCallback
 }
 
 lazy_static::lazy_static! {
-    /// R74-2 FIX: Mount namespace materialization callback
+    /// Mount namespace materialization callback
     pub(super) static ref MOUNT_NS_MATERIALIZE_CALLBACK: spin::Mutex<Option<MountNsMaterializeCallback>> = spin::Mutex::new(None);
     pub(super) static ref MOUNT_NS_MATERIALIZE_ROLLBACK_CALLBACK: spin::Mutex<Option<MountNsMaterializeRollbackCallback>> = spin::Mutex::new(None);
 }
@@ -2299,12 +2299,12 @@ pub fn register_vfs_stat_callback(cb: VfsStatCallback) {
     VFS_STAT_CALLBACK.call_once(|| cb);
 }
 
-/// M0-4: 注册 VFS read-whole-file-for-exec 回调
+/// 注册 VFS read-whole-file-for-exec 回调
 pub fn register_vfs_read_file_callback(cb: VfsReadFileCallback) {
     VFS_READ_FILE_CALLBACK.call_once(|| cb);
 }
 
-/// Wave 3: 注册 VFS read-whole-file-for-execat 回调 (`execveat(322)`)
+/// 注册 VFS read-whole-file-for-execat 回调 (`execveat(322)`)
 pub fn register_vfs_read_file_at_callback(cb: VfsReadFileAtCallback) {
     VFS_READ_FILE_AT_CALLBACK.call_once(|| cb);
 }
@@ -2324,7 +2324,7 @@ pub fn register_vfs_unlink_callback(cb: VfsUnlinkCallback) {
     VFS_UNLINK_CALLBACK.call_once(|| cb);
 }
 
-/// 注册 VFS 重命名回调 (M0-6 slice 2)
+/// 注册 VFS 重命名回调
 pub fn register_vfs_rename_callback(cb: VfsRenameCallback) {
     VFS_RENAME_CALLBACK.call_once(|| cb);
 }
@@ -2339,7 +2339,7 @@ pub fn register_vfs_truncate_callback(cb: VfsTruncateCallback) {
     VFS_TRUNCATE_CALLBACK.call_once(|| cb);
 }
 
-/// ST-K4: register fsync/fdatasync, sync and sync_file_range.
+/// Register fsync/fdatasync, sync and sync_file_range.
 pub fn register_vfs_durability_callbacks(
     fsync: fn(i32) -> Result<(), SyscallError>,
     sync: fn() -> Result<(), SyscallError>,
@@ -2384,28 +2384,28 @@ pub fn register_vfs_fallocate_callback(cb: fn(i32, i32, u64, u64) -> Result<(), 
     VFS_FALLOCATE_CALLBACK.call_once(|| cb);
 }
 
-/// 注册 VFS symlink 创建回调 (M0-6 SLICE 3)
+/// 注册 VFS symlink 创建回调 (SLICE 3)
 pub fn register_vfs_symlink_callback(cb: VfsSymlinkCallback) {
     VFS_SYMLINK_CALLBACK.call_once(|| cb);
 }
 
-/// 注册 VFS readlink 回调 (M0-6 SLICE 3)
+/// 注册 VFS readlink 回调 (SLICE 3)
 pub fn register_vfs_readlink_callback(cb: VfsReadlinkCallback) {
     VFS_READLINK_CALLBACK.call_once(|| cb);
 }
 
-/// 注册 VFS lstat (no-follow) 回调 (M0-6 SLICE 3)
+/// 注册 VFS lstat (no-follow) 回调 (SLICE 3)
 pub fn register_vfs_stat_nofollow_callback(cb: VfsStatNofollowCallback) {
     VFS_STAT_NOFOLLOW_CALLBACK.call_once(|| cb);
 }
 
-/// R74-2 FIX: Register mount namespace materialization callback.
+/// Register mount namespace materialization callback.
 ///
 /// The VFS module **must** call this at initialization to register the function
 /// that materializes mount namespace tables. This forces eager table creation
 /// to prevent parent namespace mounts from leaking into child namespaces.
 ///
-/// # R74-2 Enhancement
+/// # Enhancement
 ///
 /// Missing registration will panic during namespace creation to avoid silent
 /// isolation bypasses. This enforces proper initialization order: VFS callbacks
@@ -2426,12 +2426,12 @@ pub fn test_is_mount_ns_callback_registered() -> bool {
     MOUNT_NS_MATERIALIZE_CALLBACK.lock().is_some()
 }
 
-/// R74-2 FIX: Mandatory mount namespace materialization.
+/// Mandatory mount namespace materialization.
 ///
 /// Private helper used by sys_clone and sys_unshare to ensure mount tables are
 /// eagerly materialized when namespaces are created.
 ///
-/// # R74-2 Enhancement: Panic if Callback Absent
+/// # Enhancement: Panic if Callback Absent
 ///
 /// This function will panic if the VFS has not registered the materialization
 /// callback. This prevents silent isolation bypasses where namespace operations
@@ -2441,7 +2441,7 @@ pub fn test_is_mount_ns_callback_registered() -> bool {
 /// # Returns
 ///
 /// `Err(())` if the VFS callback could not materialize the table (OOM); the caller maps it to
-/// ENOMEM (R172-22-FOLLOWON). A silently-dropped failure would reintroduce the R74-2
+/// ENOMEM. A silently-dropped failure would reintroduce the R74-2
 /// lazy-materialization namespace mount-leak, so the error MUST propagate.
 ///
 /// # Panics
@@ -2515,7 +2515,7 @@ pub(super) fn is_directory_mode(mode: u32) -> bool {
 /// 内核空间使用高半区（0xFFFF_8000_0000_0000 - 0xFFFF_FFFF_FFFF_FFFF）
 pub(super) const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
 
-/// N2.1: sys_exec / sys_spawn_image maximum executable image size (16 MiB).
+/// sys_exec / sys_spawn_image maximum executable image size (16 MiB).
 ///
 /// Images above `EXEC_IMAGE_HEAP_FAST_BYTES` (64 KiB) are staged in physical
 /// 4 KiB frames (`ExecImage::Paged`), so a full 16 MiB binary consumes only
@@ -2531,7 +2531,7 @@ pub(super) const MAX_SHEBANG_DEPTH: usize = 4;
 /// Hard cap (PATH_MAX-class) on an execve pathname / shebang interpreter token.
 pub(super) const MAX_EXEC_PATH_LEN: usize = 4096;
 
-/// R41-4 FIX: 用于 LSM 策略检查的 ELF 前缀哈希长度
+/// 用于 LSM 策略检查的 ELF 前缀哈希长度
 ///
 /// 对 ELF 二进制内容的前 4KB 计算 SHA-256 哈希，替代使用 argv[0] 路径。
 /// 这防止了攻击者通过伪造 argv[0] 绕过 LSM 策略。
@@ -2566,7 +2566,7 @@ pub(super) fn validate_user_ptr(ptr: *const u8, len: usize) -> Result<(), Syscal
 
     let start = ptr as usize;
 
-    // R101-7 FIX: Reject pointers below MMAP_MIN_ADDR to prevent NULL dereference
+    // Reject pointers below MMAP_MIN_ADDR to prevent NULL dereference
     // exploitation. If a kernel NULL pointer dereference bug exists and a user can
     // map page 0 through a path that bypasses sys_mmap(), validate_user_ptr() would
     // otherwise accept the low address. This provides defense-in-depth matching the
@@ -2582,7 +2582,7 @@ pub(super) fn validate_user_ptr(ptr: *const u8, len: usize) -> Result<(), Syscal
     };
 
     // 用户空间边界检查：确保整个缓冲区都在用户空间内
-    // R154-I5 FIX: This uses `>` (end > USER_SPACE_TOP) while usercopy::validate_user_range()
+    // This uses `>` (end > USER_SPACE_TOP) while usercopy::validate_user_range
     // uses `<` (end < USER_SPACE_TOP). The difference is intentional:
     //   - validate_user_ptr: `end > USER_SPACE_TOP` rejects end == TOP+1 but allows end == TOP.
     //     Since len >= 1 is enforced above, end == TOP means the last byte is at TOP-1 (valid).
@@ -2629,7 +2629,7 @@ pub(super) fn get_audit_subject() -> AuditSubject {
 
 /// Map LSM errors to syscall errno values.
 #[inline]
-/// U.S2-SLICE-3: `pub` for the same reason as `lsm_process_ctx_from` — one
+/// `pub` for the same reason as `lsm_process_ctx_from` — one
 /// canonical LsmError→errno mapping shared with out-of-crate cap-install sites.
 pub fn lsm_error_to_syscall(err: lsm::LsmError) -> SyscallError {
     match err {
@@ -2638,12 +2638,12 @@ pub fn lsm_error_to_syscall(err: lsm::LsmError) -> SyscallError {
     }
 }
 
-/// R26-6 FIX: Map capability errors to syscall errno values.
+/// Map capability errors to syscall errno values.
 ///
 /// This ensures proper error reporting when capability operations fail,
 /// rather than silently swallowing errors.
 ///
-/// U.S2-SLICE-3: `pub` — the pipe cap-install site (ipc crate) maps CapError
+/// `pub` — the pipe cap-install site (ipc crate) maps CapError
 /// through this same canonical table (TableFull→EMFILE, OutOfMemory→ENOMEM).
 #[inline]
 pub fn cap_error_to_syscall(err: cap::CapError) -> SyscallError {
@@ -2655,7 +2655,7 @@ pub fn cap_error_to_syscall(err: cap::CapError) -> SyscallError {
         cap::CapError::InsufficientRights => SyscallError::EPERM,
         cap::CapError::InvalidOperation => SyscallError::EINVAL,
         cap::CapError::NoCurrentProcess => SyscallError::ESRCH,
-        // R172-06: table-grow OOM is memory pressure (ENOMEM), distinct from the EMFILE
+        // Table-grow OOM is memory pressure (ENOMEM), distinct from the EMFILE
         // MAX_CAP_SLOTS ceiling.
         cap::CapError::OutOfMemory => SyscallError::ENOMEM,
     }
@@ -2685,15 +2685,15 @@ pub(super) fn socket_error_to_syscall(err: net::SocketError) -> SyscallError {
         net::SocketError::InProgress => SyscallError::EINPROGRESS,
         net::SocketError::WouldBlock => SyscallError::EAGAIN,
         net::SocketError::InvalidState => SyscallError::ENOTCONN,
-        // R76-3 FIX: Per-namespace socket quota exceeded maps to EAGAIN (retriable)
+        // Per-namespace socket quota exceeded maps to EAGAIN (retriable)
         net::SocketError::QuotaExceeded => SyscallError::EAGAIN,
         net::SocketError::Udp(net::UdpError::PayloadTooLarge) => SyscallError::EMSGSIZE,
         net::SocketError::Udp(_) => SyscallError::EINVAL,
-        // R107-5 FIX: Socket ID counter overflow (u64 exhaustion) maps to ENOSPC
+        // Socket ID counter overflow (u64 exhaustion) maps to ENOSPC
         net::SocketError::IdExhausted => SyscallError::ENOSPC,
         net::SocketError::Lsm(e) => lsm_error_to_syscall(e),
         net::SocketError::NoMemory => SyscallError::ENOMEM,
-        // R171-F3: a blocking socket op interrupted by a pending kill -> EINTR.
+        // A blocking socket op interrupted by a pending kill -> EINTR.
         net::SocketError::Interrupted => SyscallError::EINTR,
     }
 }
@@ -2731,7 +2731,7 @@ pub(super) fn lsm_current_process_ctx() -> Option<lsm::ProcessCtx> {
 
 /// Build an LSM ProcessCtx from a locked Process struct.
 #[inline]
-/// U.S2-SLICE-3: `pub` so cap-allocating fd-install sites OUTSIDE kernel_core
+/// `pub` so cap-allocating fd-install sites OUTSIDE kernel_core
 /// (ipc::pipe_create_callback) build the LSM subject from the SAME canonical
 /// constructor as the in-crate sites (sys_socket/sys_accept) — a locked-proc
 /// snapshot of the CURRENT credentials (CRITICAL-3: never VFS-cached values).
@@ -2744,7 +2744,7 @@ pub fn lsm_process_ctx_from(
 
 /// Build an LSM subject from credentials whose read guard is already held.
 ///
-/// R186 review-fix: authorization transactions use this form so the same
+/// Authorization transactions use this form so the same
 /// credential state remains immutable through capability/FD publication.
 #[inline]
 pub fn lsm_process_ctx_from_credentials(
@@ -2829,7 +2829,7 @@ pub(super) fn enforce_lsm_task_fork_with(
     child_credentials: &Arc<crate::process::SharedCredentials>,
     hook: impl FnOnce(&lsm::ProcessCtx, &lsm::ProcessCtx) -> Result<(), SyscallError>,
 ) -> Result<(), SyscallError> {
-    // KSA-010: the prepared Arc is the exact identity installed after scheduler
+    // The prepared Arc is the exact identity installed after scheduler
     // reservation. Before that boundary the child's default credentials must
     // neither authorize the clone nor be replaced while its state is Ready.
     // Every lookup/read/hook error shares the same post-lock cleanup envelope.
@@ -2931,7 +2931,7 @@ mod clone_credential_lsm_tests {
 }
 
 // ============================================================================
-// R65-13 FIX: Capability Operation Wrappers with LSM/Audit Integration
+// Capability Operation Wrappers with LSM/Audit Integration
 // ============================================================================
 
 /// Allocate a capability with LSM check and audit logging.
@@ -2952,7 +2952,7 @@ mod clone_credential_lsm_tests {
 ///
 /// * `Ok(CapId)` - The allocated capability ID
 /// * `Err(SyscallError)` - LSM denied or allocation failed
-/// U.S2-SLICE-3: `pub` — the pipe cap-install site (ipc::pipe_create_callback)
+/// `pub` — the pipe cap-install site (ipc::pipe_create_callback)
 /// allocates both pipe-end caps through this same LSM-gated, audit-emitting
 /// composition instead of hand-rolling the hook/allocate/audit sequence.
 /// Opaque two-phase capability mint. The reservation owns the authorization

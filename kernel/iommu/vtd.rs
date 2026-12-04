@@ -148,7 +148,7 @@ const GSTS_IRTPS: u32 = 1 << 24;
 /// Queued Invalidation Enable Status (GSTS.QIES) — mirror of GCMD.QIE.
 const GSTS_QIES: u32 = 1 << 26;
 
-/// R180-18: map persistent GSTS feature status bits back to GCMD enables.
+/// Map persistent GSTS feature status bits back to GCMD enables.
 ///
 /// GCMD is write-only; software must reconstruct the desired command from GSTS
 /// before OR-ing new bits, or previously enabled features (IRE) are cleared.
@@ -870,7 +870,7 @@ impl PendingFaultQueue {
         if max_attempts == 0 {
             return 0;
         }
-        // RF180-29 FIX: the drain budget is intentionally one SID per unit and
+        // The drain budget is intentionally one SID per unit and
         // progress pass. A word-granular cursor therefore lets a repeatedly
         // republished low SID starve every higher SID in the same word. Keep a
         // source-granular round-robin cursor and visit the starting word in two
@@ -1165,7 +1165,7 @@ pub struct VtdUnit {
 
     /// Attached devices (source ID -> domain ID).
     ///
-    /// RF180-20: this is the authoritative software ownership record. An entry
+    /// This is the authoritative software ownership record. An entry
     /// is published before the hardware context-present bit and is removed only
     /// after both cache invalidations have completed. Thus `has_domain()` also
     /// covers in-progress and poisoned hardware state.
@@ -1186,7 +1186,7 @@ pub struct VtdUnit {
     /// bounded detail slots retain raw FRCD words when capacity permits.
     pending_faults: PendingFaultQueue,
 
-    /// R180-15/RF180-12: serializes complete IOTLB, CCMD, and GCMD
+    /// Serializes complete IOTLB, CCMD, and GCMD
     /// command/acknowledgement transactions so one completion cannot satisfy a
     /// competing submitter and pending GCMD commands cannot clobber each other.
     cmd_lock: Mutex<()>,
@@ -1447,7 +1447,7 @@ impl VtdUnit {
         core::sync::atomic::fence(Ordering::SeqCst);
         queue.tail = next;
         unsafe { Self::write_reg64(self.reg_base, VTD_REG_IQT, next as u64) };
-        // P3-2-F1: head consumption alone is not an invalidation completion.
+        // Head consumption alone is not an invalidation completion.
         let completed = qi_poll_completion(next, queue.marker, || unsafe {
             (
                 Self::read_reg64(self.reg_base, VTD_REG_IQH),
@@ -1623,7 +1623,7 @@ impl VtdUnit {
     /// 4. Set SIRTP and await IRTPS before enabling IRE
     /// 5. Poll GSTS.IRES until set (hardware acknowledgment)
     pub fn setup_interrupt_remapping(&self, required: bool) -> Result<bool, VtdError> {
-        // R84-1 FIX: Serialize setup to avoid double-programming IRTA/GCMD
+        // Serialize setup to avoid double-programming IRTA/GCMD
         // and dropping a live table while hardware is racing.
         // Hold the mutex across the entire setup to prevent concurrent callers.
         let mut ir_slot = self.ir_table.lock();
@@ -1996,7 +1996,7 @@ impl VtdUnit {
         // Build context entry based on domain type
         let ctx_entry = match domain.domain_type() {
             DomainType::Identity => {
-                // R94-13 FIX: Identity domains use VT-d pass-through translation,
+                // Identity domains use VT-d pass-through translation,
                 // which allows devices to DMA into arbitrary physical memory.
                 // Only permit this when explicitly opted in via feature flag.
                 #[cfg(not(feature = "unsafe_identity_passthrough"))]
@@ -2006,7 +2006,7 @@ impl VtdUnit {
 
                 #[cfg(feature = "unsafe_identity_passthrough")]
                 {
-                    // R81-2 FIX: Check pass-through support before using TT_PASSTHROUGH
+                    // Check pass-through support before using TT_PASSTHROUGH
                     // If hardware doesn't support pass-through, fail closed
                     if !self.supports_passthrough() {
                         return Err(IommuError::HardwareInitFailed);
@@ -2016,7 +2016,7 @@ impl VtdUnit {
                 }
             }
             DomainType::PageTable => {
-                // R83-4 FIX: Validate domain AGAW against hardware CAP.SAGAW
+                // Validate domain AGAW against hardware CAP.SAGAW
                 //
                 // If the domain's address width is not supported by hardware, the context
                 // entry's AW field would be undefined, leading to DMA faults or translation
@@ -2151,7 +2151,7 @@ impl VtdUnit {
 
         // Disable bus mastering BEFORE clearing the context entry
         // This prevents any DMA from completing after we remove the translation
-        // R87-2 FIX: Continue with detach even if bus mastering disable fails on non-zero segments
+        // Continue with detach even if bus mastering disable fails on non-zero segments
         let _bus_master_disabled = match self.disable_bus_mastering(device) {
             Ok(()) => true,
             Err(error) => {
@@ -2523,7 +2523,7 @@ impl VtdUnit {
 
     /// Invalidate IOTLB entries for a domain.
     ///
-    /// R180-15 FIX: IOTLB command register is single-submission. Concurrent
+    /// IOTLB command register is single-submission. Concurrent
     /// writers can both observe the same IVT completion and free DMA pages
     /// while a device still holds a stale translation. Serialize under
     /// `cmd_lock` and poll busy (IVT clear) before every write.
@@ -2703,7 +2703,7 @@ impl VtdUnit {
     /// * `Err(VtdError)` - Hardware error or allocation failed
     /// Enable DMA translation.
     ///
-    /// R180-18 FIX: every GCMD write is built from GSTS so previously-enabled
+    /// Every GCMD write is built from GSTS so previously-enabled
     /// features (notably IRE from `setup_interrupt_remapping`) are preserved.
     /// The prior code wrote `GCMD_SRTP | GCMD_TE` alone and silently cleared IRE.
     pub fn enable_translation(&self) -> Result<(), VtdError> {
@@ -2873,7 +2873,7 @@ impl VtdUnit {
         Ok(())
     }
 
-    /// RF180-12 FIX: update GCMD and retain `cmd_lock` until GSTS acknowledges
+    /// Update GCMD and retain `cmd_lock` until GSTS acknowledges
     /// that exact command. GCMD is write-only, so updates are reconstructed from
     /// the current GSTS feature state before the requested bits are changed.
     fn write_gcmd_and_wait(&self, update: GcmdUpdate, ack: GcmdAck) -> Result<(), VtdError> {

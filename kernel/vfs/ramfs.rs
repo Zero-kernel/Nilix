@@ -34,7 +34,7 @@
 //! non-empty directory compaction remains best-effort. No cgroup/DAC ownership
 //! or file access permissions are changed by an accounting transfer.
 
-// R172-22: ramfs directory entries use the allocation-fallible `FallibleOrderedMap`
+// Ramfs directory entries use the allocation-fallible `FallibleOrderedMap`
 // (mm/fallible_map.rs) instead of `BTreeMap` — stable no_std `BTreeMap::insert` allocates a
 // B-tree node infallibly on leaf-split, so OOM aborts the kernel via `handle_alloc_error`.
 // `FallibleOrderedMap::try_insert` returns `Err` (-> ENOSPC) instead. Read-side API is
@@ -98,7 +98,7 @@ const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 /// Global counter tracking total bytes used by all ramfs instances
 static TOTAL_BYTES_USED: AtomicUsize = AtomicUsize::new(0);
 
-/// N3.2c: Globally unique Page Cache inode-ID space for RamFS regular files
+/// Globally unique Page Cache inode-ID space for RamFS regular files
 /// (top bit set so it is strictly disjoint from Ext2's `1..` cache IDs).
 static NEXT_RAMFS_CACHE_ID: AtomicU64 = AtomicU64::new((1u64 << 63) | 1);
 
@@ -344,7 +344,7 @@ struct SymlinkState {
     _heap_charge: HeapCharge,
 }
 
-/// N2.3: Bounded FIFO (named pipe) ring buffer capacity.
+/// Bounded FIFO (named pipe) ring buffer capacity.
 const FIFO_CAPACITY: usize = 4096;
 
 struct FifoBuffer {
@@ -356,7 +356,7 @@ struct FifoBuffer {
     writers: usize,
 }
 
-/// N2.3: Shared FIFO channel owned by a `NodeKind::Fifo` inode and all open
+/// Shared FIFO channel owned by a `NodeKind::Fifo` inode and all open
 /// `FifoEnd` handles referencing it.
 pub(crate) struct FifoChannel {
     key_id: u64,
@@ -441,7 +441,7 @@ impl FifoChannel {
     }
 }
 
-/// N2.3: Open endpoint guard for a named FIFO. Cloning increments active
+/// Open endpoint guard for a named FIFO. Cloning increments active
 /// reader/writer counts; dropping decrements them.
 pub(crate) struct FifoEnd {
     channel: Arc<FifoChannel>,
@@ -713,7 +713,7 @@ enum NodeKind {
         channel: Arc<FifoChannel>,
         _heap_charge: HeapCharge,
     },
-    /// N4.1: Unix domain socket filesystem anchor (`S_IFSOCK`).
+    /// Unix domain socket filesystem anchor (`S_IFSOCK`).
     Socket {
         _heap_charge: HeapCharge,
     },
@@ -934,7 +934,7 @@ fn prepare_directory_compaction(
     }
 }
 
-/// N4.4: Linux `fcntl(F_ADD_SEALS / F_GET_SEALS)` seal bits for `memfd_create(2)`.
+/// Linux `fcntl(F_ADD_SEALS / F_GET_SEALS)` seal bits for `memfd_create(2)`.
 pub const F_SEAL_SEAL: u32 = 0x0001;
 pub const F_SEAL_SHRINK: u32 = 0x0002;
 pub const F_SEAL_GROW: u32 = 0x0004;
@@ -944,7 +944,7 @@ pub const F_SEAL_EXEC: u32 = 0x0020;
 const F_SEAL_ALL_KNOWN: u32 =
     F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC;
 
-/// N4.4: Per-memfd seal and active writable `MAP_SHARED` mapping state.
+/// Per-memfd seal and active writable `MAP_SHARED` mapping state.
 /// Serialized by a per-inode mutex so `F_ADD_SEALS(F_SEAL_WRITE)` and
 /// `mmap(MAP_SHARED, PROT_WRITE)` / `mprotect(..., PROT_WRITE)` cannot race.
 struct MemfdSealState {
@@ -956,9 +956,9 @@ struct MemfdSealState {
 pub struct RamFsInode {
     fs_id: u64,
     ino: u64,
-    /// N3.2c: Disjoint page-cache key for `MAP_SHARED` file mappings.
+    /// Disjoint page-cache key for `MAP_SHARED` file mappings.
     cache_id: u64,
-    /// N3.2c: Fast-path gate; stays `false` until a shared mapping loads a page.
+    /// Fast-path gate; stays `false` until a shared mapping loads a page.
     has_cached_pages: AtomicBool,
     meta: RwLock<Meta>,
     /// Lock-free atomic mirrors of `meta.mode.perm` and `(meta.uid, meta.gid)`
@@ -970,7 +970,7 @@ pub struct RamFsInode {
     /// (`u64::MAX` = invalidated) so same-ms in-place overwrites skip `meta.write()`.
     cached_write_ms: AtomicU64,
     kind: NodeKind,
-    /// RF178-16 FIX: A removed directory may remain alive through an open file
+    /// A removed directory may remain alive through an open file
     /// description, but it is no longer a valid topology parent.
     detached: AtomicBool,
     parent: RwLock<Option<ParentState>>,
@@ -978,7 +978,7 @@ pub struct RamFsInode {
     retirement: Option<Arc<Retirement<RamFsInode>>>,
     /// Weak parent references retain this charge through the allocation's tail.
     allocation_owner: Option<Arc<spin::Mutex<HeapCharge>>>,
-    /// N4.4: Present only on `memfd_create(2)` anonymous inodes (`None` for ordinary RamFS).
+    /// Present only on `memfd_create(2)` anonymous inodes (`None` for ordinary RamFS).
     memfd_seals: Option<spin::Mutex<MemfdSealState>>,
 }
 
@@ -1036,7 +1036,7 @@ impl DirectoryOwnerTransfer {
 }
 
 impl RamFsInode {
-    /// N3.2c: Propagate bytes written via `write_at`/`append_write` into any
+    /// Propagate bytes written via `write_at`/`append_write` into any
     /// resident `PAGE_CACHE` pages so `MAP_SHARED` mappings observe them immediately.
     #[inline(always)]
     fn publish_write_to_page_cache(&self, offset: usize, data: &[u8]) {
@@ -1072,7 +1072,7 @@ impl RamFsInode {
         }
     }
 
-    /// N3.2c: Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate.
+    /// Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate.
     fn zero_page_cache_range(&self, start: usize, end: usize) {
         if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 || start >= end {
             return;
@@ -1221,7 +1221,7 @@ impl RamFsInode {
         Ok(inode)
     }
 
-    /// N4.4: Create an anonymous `memfd_create(2)` regular-file inode with sealing state.
+    /// Create an anonymous `memfd_create(2)` regular-file inode with sealing state.
     pub fn new_memfd(
         fs_id: u64,
         ino: u64,
@@ -1270,7 +1270,7 @@ impl RamFsInode {
         Ok(inode)
     }
 
-    /// N2.3: Create a new FIFO (named pipe) inode.
+    /// Create a new FIFO (named pipe) inode.
     pub fn new_fifo(
         fs_id: u64,
         ino: u64,
@@ -1308,7 +1308,7 @@ impl RamFsInode {
         Ok(inode)
     }
 
-    /// N4.1: Create a new Unix domain socket (`S_IFSOCK`) inode.
+    /// Create a new Unix domain socket (`S_IFSOCK`) inode.
     pub fn new_socket(
         fs_id: u64,
         ino: u64,
@@ -1440,7 +1440,7 @@ impl RamFsInode {
 
         match &self.kind {
             NodeKind::Dir { state } => {
-                // R180-13 FIX: key bytes and any new map backing are reserved
+                // Key bytes and any new map backing are reserved
                 // and allocated while detached and without a directory spin
                 // lock held. Revalidate under the write lock before the
                 // allocation-free publication step; retry if a nonstandard
@@ -1541,7 +1541,7 @@ impl RamFsInode {
         meta.ctime = now;
     }
 
-    /// M0-6 slice 2: borrow the raw directory `entries` lock so the atomic rename can hold
+    /// Borrow the raw directory `entries` lock so the atomic rename can hold
     /// a SINGLE spanning write guard across the whole transaction (the self-locking
     /// add_child/remove_child each take their own lock — a two-lock atomicity gap that
     /// allowed a half-mutation when an insert failed after a remove). Returns None for files.
@@ -1572,13 +1572,13 @@ impl RamFsInode {
     }
 }
 
-/// RF178-16 FIX: Serialize every RAMFS topology mutation. This is the authority
+/// Serialize every RAMFS topology mutation. This is the authority
 /// for directory emptiness, detach, and ancestry, so callers never need to nest
 /// a child `entries` lock under a parent lock. It also linearizes the detached
 /// tombstone with mutations through retained directory handles.
 static RAMFS_TOPOLOGY_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
-/// M0-6 slice 2: under the spanning lock, bind the manager's DAC/sticky/LSM decision (made
+/// Under the spanning lock, bind the manager's DAC/sticky/LSM decision (made
 /// on `expected_src_ino` / `expected_dest_ino`) to the inode actually moved. A concurrent
 /// create/unlink could swap a name between the manager's revalidation and this lock; if the
 /// identity no longer matches, fail closed (PermDenied) rather than mutate an unauthorized
@@ -1599,7 +1599,7 @@ fn verify_rename_identity(
     }
 }
 
-/// M0-6 slice 2: the rename commit decision, computed UNDER the spanning lock from the
+/// The rename commit decision, computed UNDER the spanning lock from the
 /// source inode + the (optional) destination inode, so the type/emptiness/noreplace checks
 /// and the move are one atomic observation (no TOCTOU between the check and the mutation).
 enum RenameDecision {
@@ -1626,7 +1626,7 @@ fn rename_decide(
     match dest {
         None => Ok(RenameDecision::Move),
         Some(existing) => {
-            // R172-28 FIX: RENAME_NOREPLACE rejects ANY existing destination NAME, even the
+            // RENAME_NOREPLACE rejects ANY existing destination NAME, even the
             // same inode (Linux gates the flag in may_create/vfs_rename BEFORE the
             // source==target no-op). Hoisted ABOVE the ptr_eq no-op so a self-target
             // renameat2(RENAME_NOREPLACE) returns EEXIST, not 0.
@@ -1637,7 +1637,7 @@ fn rename_decide(
             if Arc::ptr_eq(inode, &existing) {
                 return Ok(RenameDecision::NoOp);
             }
-            // R172-14 FIX: overwriting either parent would orphan or cycle the
+            // Overwriting either parent would orphan or cycle the
             // subtree. Reject it by identity, independent of lexical path checks.
             let ep: *const RamFsInode = Arc::as_ptr(&existing);
             if core::ptr::eq(ep, old_parent as *const RamFsInode)
@@ -1650,7 +1650,7 @@ fn rename_decide(
                 if !inode_is_dir {
                     return Err(FsError::IsDir);
                 }
-                // RF178-16 FIX: Emptiness was sampled before parent write locks
+                // Emptiness was sampled before parent write locks
                 // under RAMFS_TOPOLOGY_LOCK. Do not nest a child read here.
                 if dest_dir_empty != Some(true) {
                     return Err(FsError::NotEmpty);
@@ -1664,7 +1664,7 @@ fn rename_decide(
     }
 }
 
-/// R172-15: does the directory `root` CONTAIN `target_ino` in its subtree (or IS it
+/// Does the directory `root` CONTAIN `target_ino` in its subtree (or IS it
 /// `target_ino`)? Iterative DFS holding AT MOST ONE `entries` read-lock at a time
 /// (snapshot-clone the child Arcs, DROP the lock, then descend) so it never lock-couples /
 /// ABBAs with create/unlink (each takes a single parent write). ino-based: inos are unique
@@ -1749,11 +1749,11 @@ impl Drop for RamFsInode {
             DROP_STACK_LOW.fetch_min(address, Ordering::Relaxed);
             DROP_STACK_HIGH.fetch_max(address, Ordering::Relaxed);
         }
-        // Wave 6: Purge in-memory xattrs and retire fs-notify watches only when
+        // Purge in-memory xattrs and retire fs-notify watches only when
         // the inode itself is truly reclaimed (last link and last open handle gone).
         crate::xattr::purge_inode_xattrs(self.fs_id, self.ino);
         kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, self.ino);
-        // N3.2c: Retire any resident page-cache pages before dropping file data.
+        // Retire any resident page-cache pages before dropping file data.
         if self.has_cached_pages.load(Ordering::Acquire) && self.cache_id != 0 {
             mm::PAGE_CACHE.retire_inode(self.cache_id);
         }
@@ -1934,7 +1934,7 @@ impl Inode for RamFsInode {
                     return Ok(Some((
                         1,
                         DirEntry {
-                            // R186-8: fallible even for a 1-byte literal — a small
+                            // Fallible even for a 1-byte literal — a small
                             // allocation still aborts on an exhausted heap, and
                             // "bounded" is not the same property as "fallible".
                             name: crate::types::try_dirent_name(".")?,
@@ -1971,7 +1971,7 @@ impl Inode for RamFsInode {
                         Ok(Some((
                             offset + 1,
                             DirEntry {
-                                // R186-8: attacker-influenced length — the old
+                                // Attacker-influenced length — the old
                                 // String::clone aborted the kernel on OOM.
                                 name: crate::types::try_dirent_name(name)?,
                                 ino: inode.ino,
@@ -2114,7 +2114,7 @@ impl Inode for RamFsInode {
                 if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 {
                     buf[..to_read].copy_from_slice(&data[offset..offset + to_read]);
                 } else {
-                    // N3.2c: Prefer resident PageCacheEntry frames so `read(2)`
+                    // Prefer resident PageCacheEntry frames so `read(2)`
                     // observes live `MAP_SHARED` writes immediately.
                     let mut done = 0usize;
                     while done < to_read {
@@ -2286,7 +2286,7 @@ impl Inode for RamFsInode {
                 // Expand file if needed (with checked addition)
                 let required_len = offset.checked_add(data_in.len()).ok_or(FsError::Invalid)?;
 
-                // N4.4: Enforce memfd write/grow seals atomically under FileState write lock.
+                // Enforce memfd write/grow seals atomically under FileState write lock.
                 if let Some(ref seal_lock) = self.memfd_seals {
                     let seals = seal_lock.lock().seals;
                     if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
@@ -2339,7 +2339,7 @@ impl Inode for RamFsInode {
         }
     }
 
-    // R178-21 FIX: Atomic append write with inode-level serialization
+    // Atomic append write with inode-level serialization
     fn append_write(&self, data_in: &[u8]) -> Result<(usize, u64), FsError> {
         match &self.kind {
             NodeKind::File { state } => {
@@ -2348,7 +2348,7 @@ impl Inode for RamFsInode {
                 let offset = state.data.len();
                 let required_len = offset.checked_add(data_in.len()).ok_or(FsError::Invalid)?;
 
-                // N4.4: Enforce memfd write/grow seals atomically under FileState write lock.
+                // Enforce memfd write/grow seals atomically under FileState write lock.
                 if let Some(ref seal_lock) = self.memfd_seals {
                     let seals = seal_lock.lock().seals;
                     if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
@@ -2402,7 +2402,7 @@ impl Inode for RamFsInode {
                 let mut state = state.write();
                 let old_len = state.data.len();
 
-                // N4.4: Enforce memfd shrink/grow seals atomically under FileState write lock.
+                // Enforce memfd shrink/grow seals atomically under FileState write lock.
                 if let Some(ref seal_lock) = self.memfd_seals {
                     let seals = seal_lock.lock().seals;
                     if new_len < old_len && (seals & F_SEAL_SHRINK) != 0 {
@@ -2511,7 +2511,7 @@ impl Inode for RamFsInode {
     fn setattr(&self, attr: &SetAttr, _context: &MutationContext<'_>) -> Result<(), FsError> {
         let mut meta = self.meta.write();
         if let Some(mode) = attr.mode {
-            // N4.4: F_SEAL_EXEC prevents changing execute permission bits on a memfd.
+            // F_SEAL_EXEC prevents changing execute permission bits on a memfd.
             if let Some(ref seal_lock) = self.memfd_seals {
                 if (seal_lock.lock().seals & F_SEAL_EXEC) != 0
                     && (mode & 0o111) != (meta.mode.perm & 0o111)
@@ -2777,7 +2777,7 @@ impl RamFs {
     ) -> Result<Arc<Self>, FsError> {
         let fs_arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
         let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, fs_arc_bytes))?;
-        // R112-2: overflow-safe ID allocation (standardized per R105-5 pattern)
+        // Overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
         let retirement = Retirement::try_new(HeapClass::RamFs)?;
         let root = RamFsInode::new_dir(fs_id, 1, (mode & 0o7777) as u16, uid, gid, &retirement)?;
@@ -2795,14 +2795,14 @@ impl RamFs {
         .map_err(|_| FsError::NoSpace)
     }
 
-    /// Allocate a new inode number (R112-2: overflow-safe)
+    /// Allocate a new inode number (overflow-safe)
     fn alloc_ino(&self) -> Result<u64, FsError> {
         self.next_ino
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map_err(|_| FsError::NoSpace)
     }
 
-    /// N4.4: Create an anonymous, unlinked `memfd_create(2)` regular-file inode
+    /// Create an anonymous, unlinked `memfd_create(2)` regular-file inode
     /// backed by this RamFs instance's `fs_id` and `ino` space.
     pub fn create_memfd_inode(
         &self,
@@ -2825,7 +2825,7 @@ impl RamFs {
 }
 
 impl FileSystem for RamFs {
-    /// ST-K4: RAM-backed and volatile; success says nothing about persistent media.
+    /// RAM-backed and volatile; success says nothing about persistent media.
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
     }
@@ -2990,7 +2990,7 @@ impl FileSystem for RamFs {
             RamFsInode::new_file(self.fs_id, ino, final_perm, uid, gid)?
         };
 
-        // RF178-16 FIX: Publication is serialized with detach, and retained
+        // Publication is serialized with detach, and retained
         // handles to an unlinked directory cannot acquire new children.
         let _topology_guard = RAMFS_TOPOLOGY_LOCK.lock();
         parent.ensure_attached_dir()?;
@@ -3024,7 +3024,7 @@ impl FileSystem for RamFs {
             return Err(FsError::Invalid);
         }
 
-        // RF178-16 FIX: Serialize emptiness validation and detach without
+        // Serialize emptiness validation and detach without
         // parent/child lock coupling; read locks can participate in ABBA too.
         let _topology_guard = RAMFS_TOPOLOGY_LOCK.lock();
         parent.ensure_attached_dir()?;
@@ -3046,7 +3046,7 @@ impl FileSystem for RamFs {
             _ => {}
         }
 
-        // RF178-16 FIX: No topology mutator can add a child while the mutex is
+        // No topology mutator can add a child while the mutex is
         // held. Observe the child with a transient lock, release it, then detach
         // from the parent. No parent/child lock nesting is required.
         if let NodeKind::Dir { state } = &current.kind {
@@ -3318,13 +3318,13 @@ impl FileSystem for RamFs {
         };
         drop(parent_meta);
 
-        // R180-13: target bytes, inode Arc, and quota are one private,
+        // Target bytes, inode Arc, and quota are one private,
         // fallible construction transaction. Parent key/backing admission is
         // handled independently by `add_child`; failure drops this inode and
         // rolls both lifetime charges back exactly once.
         let inode = RamFsInode::new_symlink(self.fs_id, ino, 0o777, uid, gid, target)?;
 
-        // RF178-16 FIX: Publication is serialized with directory detach.
+        // Publication is serialized with directory detach.
         let _topology_guard = RAMFS_TOPOLOGY_LOCK.lock();
         parent.ensure_attached_dir()?;
         parent.add_child(name, inode.clone())?;

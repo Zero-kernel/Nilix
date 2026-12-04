@@ -3043,7 +3043,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 ))
             };
 
-        // Phase 1: DAC & subject snapshot.
+        // DAC & subject snapshot.
         let (target_ctx1, snap1, dac1) = {
             let t = target_arc.lock();
             capture_auth(
@@ -3090,7 +3090,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         };
         let has_cap_sys_ptrace2 = (caller_cap_eff2 & CAP_SYS_PTRACE_BIT) != 0 || caller_has_admin;
 
-        // Phase 2: TOCTOU re-verification & atomic attach commit.
+        // TOCTOU re-verification & atomic attach commit.
         enum AttachStopAction {
             None,
             KickTraceeOnly,
@@ -3767,7 +3767,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
 }
 
 // ============================================================================
-// Wave 5: process_vm_readv(310) / process_vm_writev(311)
+// process_vm_readv(310) / process_vm_writev(311)
 // ============================================================================
 
 /// Maximum `iovec` entries accepted by Linux `process_vm_readv`/`writev` (`UIO_MAXIOV`).
@@ -5069,7 +5069,7 @@ mod ptrace_tests {
         assert_eq!(irq_regs.words[18], RFLAGS_BASE, "hardware RFLAGS");
         let mut edited_irq = irq_regs;
         edited_irq.words[11] = 0xdead_beef_cafe_0001; // RCX
-        edited_irq.words[6] = 0xdead_beef_cafe_0002; // R11
+        edited_irq.words[6] = 0xdead_beef_cafe_0002;
         edited_irq.words[16] = 0x40_3000; // RIP
         edited_irq.words[18] = RFLAGS_BASE | 0x41; // RFLAGS
         write_tracee_regs(&mut proc, &edited_irq).expect("write #DB/IRQ regs");

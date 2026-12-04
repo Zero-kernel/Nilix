@@ -1,4 +1,4 @@
-//! N4.2: Linux-compatible `epoll(7)` core engine backed by unified `WaitKey`.
+//! Linux-compatible `epoll(7)` core engine backed by unified `WaitKey`.
 //!
 //! # Architecture & Safety Invariants
 //!
@@ -835,7 +835,7 @@ impl EpollInstance {
             return Ok(0);
         }
 
-        // Phase 2: Atomically claim ready events under ONE short inner lock so
+        // Atomically claim ready events under ONE short inner lock so
         // concurrent `epoll_wait` threads can never double-deliver `EPOLLONESHOT`
         // or the same `EPOLLET` edge. Save prior state for rollback on `EFAULT`.
         let zero_rb = RollbackEntry {
@@ -945,7 +945,7 @@ impl EpollInstance {
             return Ok(0);
         }
 
-        // Phase 3: Run usercopy / commit callback strictly OUTSIDE all locks.
+        // Run usercopy / commit callback strictly OUTSIDE all locks.
         // On error (e.g., EFAULT), roll back claimed ET/ONESHOT state unless
         // a concurrent `EPOLL_CTL_MOD` already re-armed the watch.
         if let Err(err) = commit_fn(&out[..delivered_count]) {
@@ -1614,7 +1614,7 @@ pub fn detach_watches_for_wait_key(wait_key: WaitKey) {
 }
 
 // ============================================================================
-// Hosted Unit Tests (N4.2)
+// Hosted Unit Tests
 // ============================================================================
 
 #[cfg(test)]

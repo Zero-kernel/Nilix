@@ -180,7 +180,7 @@ static HPET_STATE: Once<HpetInfo> = Once::new();
 /// Cached HPET virtual base address for fast counter reads
 static HPET_VIRT: AtomicU64 = AtomicU64::new(0);
 
-/// E.1 FIX: Serialization lock for init() to prevent race conditions.
+/// Serialization lock for init to prevent race conditions.
 /// Without this, concurrent callers could both call init_internal() and
 /// attempt to double-map HPET_VIRT_BASE, causing a page fault or corruption.
 static HPET_INIT_LOCK: Mutex<()> = Mutex::new(());
@@ -207,7 +207,7 @@ static HPET_INIT_LOCK: Mutex<()> = Mutex::new(());
 ///
 /// # Thread Safety
 ///
-/// E.1 FIX: Uses HPET_INIT_LOCK to serialize concurrent init() calls,
+/// Uses HPET_INIT_LOCK to serialize concurrent init calls,
 /// preventing double-mapping of HPET_VIRT_BASE.
 pub fn init() -> Result<HpetInfo, HpetInitError> {
     // Fast path: return cached state if already initialized
@@ -215,7 +215,7 @@ pub fn init() -> Result<HpetInfo, HpetInitError> {
         return Ok(*info);
     }
 
-    // E.1 FIX: Acquire lock to serialize initialization attempts
+    // Acquire lock to serialize initialization attempts
     let _guard = HPET_INIT_LOCK.lock();
 
     // Double-check after acquiring lock (another thread may have completed init)
@@ -298,7 +298,7 @@ pub fn frequency_hz() -> Option<u64> {
     HPET_STATE.get().map(|info| info.frequency_hz)
 }
 
-/// N2.6b: Read monotonic nanoseconds elapsed since HPET initialization.
+/// Read monotonic nanoseconds elapsed since HPET initialization.
 ///
 /// Only uses 64-bit HPET counters so counter wraparound (~40,000+ years at
 /// 14.318 MHz) cannot regress monotonic time. Returns `None` if HPET is
@@ -314,7 +314,7 @@ pub fn elapsed_ns() -> Option<u64> {
     Some(((counter as u128).saturating_mul(info.period_fs as u128) / 1_000_000) as u64)
 }
 
-/// N2.6b: Effective HPET clock resolution in nanoseconds (at least 1 ns).
+/// Effective HPET clock resolution in nanoseconds (at least 1 ns).
 #[inline]
 pub fn resolution_ns() -> Option<u64> {
     let info = HPET_STATE.get()?;
@@ -325,7 +325,7 @@ pub fn resolution_ns() -> Option<u64> {
 }
 
 // ============================================================================
-// N2.6b: MC146818 CMOS RTC Wall-Clock Reader (x86_64 ports 0x70 / 0x71)
+// MC146818 CMOS RTC Wall-Clock Reader (x86_64 ports 0x70 / 0x71)
 // ============================================================================
 
 /// Convert a Gregorian calendar UTC date/time to Unix epoch seconds (1970-01-01).
@@ -504,7 +504,7 @@ unsafe fn init_internal() -> Result<HpetInfo, HpetInitError> {
     }
 
     let total_len = header.length as usize;
-    // R192-9 FIX: bound the firmware length before reading the table.
+    // Bound the firmware length before reading the table.
     if total_len < core::mem::size_of::<HpetTable>() || total_len > MAX_ACPI_CHILD_TABLE_BYTES {
         return Err(HpetInitError::InvalidLength);
     }
@@ -566,7 +566,7 @@ unsafe fn init_internal() -> Result<HpetInfo, HpetInitError> {
     config &= !config_bits::ENABLE_CNF;
     write_reg64(base_virt, regs::CONFIG, config);
 
-    // E.1 FIX: Disarm all comparator timers that may have been armed by firmware.
+    // Disarm all comparator timers that may have been armed by firmware.
     // Without this, firmware-configured timers could fire unexpected interrupts
     // or interfere with our use of the main counter.
     for i in 0..comparator_count {

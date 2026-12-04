@@ -1,4 +1,4 @@
-//! Syscall family module: `abi` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `abi` (split from monolithic `syscall.rs`).
 
 use super::*;
 
@@ -150,7 +150,7 @@ pub(super) struct TimeSpec {
 // H.0.1-3: Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<TimeSpec>()];
 
-/// struct itimerval (Linux x86_64 ABI, 32 bytes, N2.6b)
+/// struct itimerval (Linux x86_64 ABI, 32 bytes)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ITimerVal {
@@ -165,7 +165,7 @@ const _: [(); 8] = [(); core::mem::align_of::<ITimerVal>()];
 const _: [(); 0] = [(); core::mem::offset_of!(ITimerVal, it_interval_sec)];
 const _: [(); 16] = [(); core::mem::offset_of!(ITimerVal, it_value_sec)];
 
-/// struct itimerspec (Linux x86_64 ABI, 32 bytes, N2.6b)
+/// struct itimerspec (Linux x86_64 ABI, 32 bytes)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ITimerSpec {
@@ -180,7 +180,7 @@ const _: [(); 8] = [(); core::mem::align_of::<ITimerSpec>()];
 const _: [(); 0] = [(); core::mem::offset_of!(ITimerSpec, it_interval_sec)];
 const _: [(); 16] = [(); core::mem::offset_of!(ITimerSpec, it_value_sec)];
 
-/// struct sigevent (Linux x86_64 ABI, 64 bytes, N2.6b)
+/// struct sigevent (Linux x86_64 ABI, 64 bytes)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SigEvent {
@@ -255,13 +255,13 @@ pub(super) struct LinuxDirent64 {
 
 // The Rust object includes five bytes of tail padding, but Linux places the
 // flexible `d_name[]` tail immediately after `d_type` at byte offset 19.
-// R180-25: never use size_of::<LinuxDirent64>() as the wire tail offset.
+// Never use size_of::<LinuxDirent64> as the wire tail offset.
 const _: [(); 24] = [(); core::mem::size_of::<LinuxDirent64>()];
 pub const LINUX_DIRENT64_NAME_OFFSET: usize = core::mem::offset_of!(LinuxDirent64, d_type) + 1;
 const _: [(); 19] = [(); LINUX_DIRENT64_NAME_OFFSET];
 
 // ============================================================================
-// Signal Stack ABI (Linux x86_64 stack_t, N2.6a)
+// Signal Stack ABI (Linux x86_64 stack_t)
 // ============================================================================
 
 /// Linux x86_64 `stack_t` wire layout for `sigaltstack(2)` (24 bytes, explicit padding).
@@ -327,13 +327,13 @@ pub(super) const TCP_NODELAY: i32 = 1;
 /// IPPROTO_IP option names (Linux x86_64 ABI)
 pub(super) const IP_TTL: i32 = 2;
 
-/// IPPROTO_IPV6 option names (Linux x86_64 ABI, N4.5)
+/// IPPROTO_IPV6 option names (Linux x86_64 ABI)
 pub(super) const IPV6_UNICAST_HOPS: i32 = 16;
 pub(super) const IPV6_V6ONLY: i32 = 26;
 pub(super) const IPV6_RECVPKTINFO: i32 = 49;
 pub(super) const IPV6_TCLASS: i32 = 67;
 
-/// Socket/interface/route ioctl commands (Linux x86_64 ABI, N4.5)
+/// Socket/interface/route ioctl commands (Linux x86_64 ABI)
 pub(super) const SIOCADDRT: u64 = 0x890b;
 pub(super) const SIOCDELRT: u64 = 0x890c;
 pub(super) const SIOCGIFNAME: u64 = 0x8910;
@@ -463,7 +463,7 @@ pub fn run_linux_wire_abi_self_test() {
     assert_eq!(LINUX_DIRENT64_NAME_OFFSET, 19);
 }
 
-/// struct sockaddr_in6 (Linux x86_64 ABI, 28 bytes, N4.5)
+/// struct sockaddr_in6 (Linux x86_64 ABI, 28 bytes)
 #[repr(C, align(4))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SockAddrIn6 {
@@ -504,7 +504,7 @@ impl SockAddrIn6 {
     }
 }
 
-/// struct ifreq (Linux x86_64 ABI, 40 bytes, N4.5)
+/// struct ifreq (Linux x86_64 ABI, 40 bytes)
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct IfReq {
@@ -528,7 +528,7 @@ impl Default for IfReq {
     }
 }
 
-/// struct ifconf (Linux x86_64 ABI, 16 bytes, N4.5)
+/// struct ifconf (Linux x86_64 ABI, 16 bytes)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct IfConf {
@@ -584,7 +584,7 @@ const _: [(); 96] = [(); core::mem::offset_of!(RtEntry, rt_mtu)];
 const _: [(); 104] = [(); core::mem::offset_of!(RtEntry, rt_window)];
 const _: [(); 112] = [(); core::mem::offset_of!(RtEntry, rt_irtt)];
 
-/// struct sockaddr_un (Linux x86_64 ABI, 110 bytes, N4.1)
+/// struct sockaddr_un (Linux x86_64 ABI, 110 bytes)
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SockAddrUn {
@@ -597,7 +597,7 @@ const _: [(); 2] = [(); core::mem::align_of::<SockAddrUn>()];
 const _: [(); 0] = [(); core::mem::offset_of!(SockAddrUn, sun_family)];
 const _: [(); 2] = [(); core::mem::offset_of!(SockAddrUn, sun_path)];
 
-/// struct cmsghdr (Linux x86_64 ABI, 16 bytes, N4.1)
+/// struct cmsghdr (Linux x86_64 ABI, 16 bytes)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct CMsgHdr {
@@ -793,7 +793,7 @@ impl crate::process::FileOps for SocketFile {
     }
 
     fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
-        // RF180-37: allocate/admit the exact-lifetime outer owner before
+        // Allocate/admit the exact-lifetime outer owner before
         // incrementing socket ownership. Finalization is infallible, so no
         // compensating refcount rollback is needed under Process.
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
@@ -914,7 +914,7 @@ impl Drop for SocketFile {
     }
 }
 
-/// N4.1: `AF_UNIX` socket file descriptor wrapper for `fd_table`.
+/// `AF_UNIX` socket file descriptor wrapper for `fd_table`.
 ///
 /// 24 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
 /// Caches a `Weak<UnixSocketState>` so hot `read`/`write`/`sendto`/`recvfrom`
@@ -1104,7 +1104,7 @@ impl Drop for UnixSocketFile {
     }
 }
 
-/// N4.2: `epoll(7)` file descriptor wrapper for `fd_table`.
+/// `epoll(7)` file descriptor wrapper for `fd_table`.
 ///
 /// 24 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
 /// Carries a cached `Option<Arc<EpollInstance>>` so `epoll_wait`/`epoll_ctl`
@@ -1276,7 +1276,7 @@ impl Drop for EpollFile {
     }
 }
 
-/// N4.3: `eventfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
+/// `eventfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
 pub struct EventFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub eventfd_id: u64,
@@ -1453,7 +1453,7 @@ impl Drop for EventFdFile {
     }
 }
 
-/// N4.3: `timerfd(2)` file descriptor wrapper for `fd_table` (16B inline SBO).
+/// `timerfd(2)` file descriptor wrapper for `fd_table` (16B inline SBO).
 pub struct TimerFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub timerfd_id: u64,
@@ -1617,7 +1617,7 @@ impl Drop for TimerFdFile {
     }
 }
 
-/// N4.3: `signalfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
+/// `signalfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
 pub struct SignalFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub signalfd_id: u64,
@@ -1794,7 +1794,7 @@ impl Drop for SignalFdFile {
     }
 }
 
-/// Wave 3: File descriptor wrapper for `pidfd_open(2)` instances.
+/// File descriptor wrapper for `pidfd_open(2)` instances.
 pub struct PidFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub pidfd_id: u64,
@@ -1944,7 +1944,7 @@ impl Drop for PidFdFile {
     }
 }
 
-/// N4.4: Linux `struct rseq` 32-byte fixed header prefix (`ORIG_RSEQ_SIZE = 32`,
+/// Linux `struct rseq` 32-byte fixed header prefix (`ORIG_RSEQ_SIZE = 32`,
 /// 32-byte aligned, `<linux/rseq.h>`).
 ///
 /// Field offsets match Linux x86-64 ABI (`cpu_id_start@0`, `cpu_id@4`,
@@ -1964,7 +1964,7 @@ pub struct RseqAbi {
 const _: () = assert!(core::mem::size_of::<RseqAbi>() == 32);
 const _: () = assert!(core::mem::align_of::<RseqAbi>() == 32);
 
-/// N4.4: Linux `struct rseq_cs` (32 bytes, 32-byte aligned, `<linux/rseq.h>`).
+/// Linux `struct rseq_cs` (32 bytes, 32-byte aligned, `<linux/rseq.h>`).
 #[repr(C, align(32))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RseqCs {
@@ -1978,7 +1978,7 @@ pub struct RseqCs {
 const _: () = assert!(core::mem::size_of::<RseqCs>() == 32);
 const _: () = assert!(core::mem::align_of::<RseqCs>() == 32);
 
-/// N4.4: Linux `struct clone_args` for `clone3(2)` (88 bytes, align 8, `<linux/sched.h>`).
+/// Linux `struct clone_args` for `clone3(2)` (88 bytes, align 8, `<linux/sched.h>`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CloneArgs {
@@ -1999,7 +1999,7 @@ const _: () = assert!(core::mem::size_of::<CloneArgs>() == 88);
 const _: () = assert!(core::mem::align_of::<CloneArgs>() == 8);
 
 // ============================================================================
-// Wave 6: InotifyFile & FanotifyFile (FileOps + OwnedPollProbe + OwnedDirectRw)
+// InotifyFile & FanotifyFile (FileOps + OwnedPollProbe + OwnedDirectRw)
 // ============================================================================
 
 /// File descriptor wrapper for an `inotify(7)` instance.
@@ -2373,7 +2373,7 @@ impl Drop for FanotifyFile {
 }
 
 // ============================================================================
-// Wave 7: MqFile (POSIX Message Queue FD with FileOps + OwnedPollProbe)
+// MqFile (POSIX Message Queue FD with FileOps + OwnedPollProbe)
 // ============================================================================
 
 /// Open file description for a POSIX message queue (`mq_open(2)`).
@@ -2536,7 +2536,7 @@ impl Drop for MqFile {
 }
 
 // ============================================================================
-// Wave 8: New Mount API File Descriptors (`FsContextFile`, `MountTreeFile`)
+// New Mount API File Descriptors (`FsContextFile`, `MountTreeFile`)
 // ============================================================================
 
 /// Mutable configuration state behind an `fsopen(430)` / `fspick(433)` FD.

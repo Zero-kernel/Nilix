@@ -1,6 +1,6 @@
 //! Shared cryptographic primitives for Zero-OS kernel.
 //!
-//! R148-I9 FIX: Consolidates duplicate SHA-256 implementations from the audit
+//! Consolidates duplicate SHA-256 implementations from the audit
 //! and livepatch subsystems into a single canonical FIPS 180-4 implementation.
 //! This eliminates maintenance drift risk and ensures both subsystems use the
 //! same KAT-validated code path.
@@ -185,7 +185,7 @@ pub mod sha256 {
                 core::mem::MaybeUninit::uninit()
             }
 
-            /// R94-10: volatile-scrub saved XMM and SHA chaining buffers.
+            /// Volatile-scrub saved XMM and SHA chaining buffers.
             #[inline]
             pub fn scrub(slot: &mut core::mem::MaybeUninit<Self>) {
                 let p = slot.as_mut_ptr().cast::<u64>();
@@ -684,7 +684,7 @@ pub mod sha256 {
             };
             // Construct the guard in-place at function scope and save `xmm0..xmm7`
             // directly into `_cr0_guard.xmm_save` so no by-value move can leave an
-            // unscrubbed stack copy of caller XMM state (R94-10).
+            // unscrubbed stack copy of caller XMM state.
             #[cfg(target_os = "none")]
             let mut _cr0_guard = Cr0TsRestoreGuard {
                 xmm_save: core::mem::MaybeUninit::uninit(),
@@ -1256,7 +1256,7 @@ pub mod sha256 {
     /// Reuses aligned chaining states and the 64-word message schedule
     /// across every event in a single IRQ-disabled batch, then performs one
     /// volatile zeroization of all key-derived intermediates plus one
-    /// [`scrub_crypto_stack`] on [`Drop`] (R94-10).
+    /// [`scrub_crypto_stack`] on [`Drop`].
     #[repr(align(8))]
     pub struct SwHmacBatchScratch {
         inner_state: [u32; 8],
@@ -1443,7 +1443,7 @@ pub mod sha256 {
         /// Scrubs all working state AND invokes [`scrub_crypto_stack`] before
         /// returning so compressor spill frames directly below this frame are
         /// always within `scrub_crypto_stack`'s exact coverage window in both
-        /// debug and release builds (R94-10).
+        /// debug and release builds.
         ///
         /// `padded_blocks` MUST be a non-empty multiple of 64 bytes already
         /// terminated with `0x80`, zero padding, and the big-endian total bit
@@ -1470,7 +1470,7 @@ pub mod sha256 {
 
         /// Variant of [`Self::hmac_from_midstates_padded`] using a caller-owned
         /// [`ShaNiScratch`] slot so lock-holding callers can release their lock
-        /// before running [`ShaNiScratch::scrub`] (R94-10).
+        /// before running [`ShaNiScratch::scrub`].
         ///
         /// Returns `(digest, used_sha_ni)`. When `used_sha_ni` is `true`, the
         /// caller MUST invoke [`ShaNiScratch::scrub`] on `scratch` before
@@ -1536,7 +1536,7 @@ pub mod sha256 {
                 chunk.copy_from_slice(&outer_state.0[i].to_be_bytes());
             }
 
-            // R94-10: scrub every key-derived chaining state and message schedule
+            // Scrub every key-derived chaining state and message schedule
             // using aligned 64-bit volatile stores where guaranteed.
             let inner_ptr = inner_state.as_mut_ptr();
             let w_ptr = w.as_mut_ptr();
@@ -1640,7 +1640,7 @@ pub mod sha256 {
         /// Batched variant of [`Self::hmac_from_midstates_padded_with_session`]
         /// that also amortizes software HMAC working-buffer zeroization and
         /// [`scrub_crypto_stack`] across an entire IRQ-disabled drain batch via
-        /// [`SwHmacBatchScratch`] (R94-10: `SwHmacBatchScratch::drop` scrubs
+        /// [`SwHmacBatchScratch`] (`SwHmacBatchScratch::drop` scrubs
         /// all intermediates and the compressor spill region before the batch
         /// returns).
         #[inline]
@@ -1844,7 +1844,7 @@ pub mod sha256 {
 
         #[inline(never)]
         fn compress_words(state: &mut [u32; 8], w: &mut [u32; 64]) {
-            // Phase 1: expand W[16..64] and fold K[0..64] into W[0..64] in place
+            // Expand W[16..64] and fold K[0..64] into W[0..64] in place
             // before loading the 8 working state variables into registers.
             // Unrolling by 4 exposes ILP between independent W[i] and W[i+1]
             // (since W[i] depends on W[i-2]).
@@ -1978,7 +1978,7 @@ pub mod sha256 {
 
 /// Constant-time byte-slice equality for MACs, digests and other authenticators.
 ///
-/// R190-8 FIX: one shared helper instead of per-crate copies. The loop always
+/// One shared helper instead of per-crate copies. The loop always
 /// visits every byte and folds differences with OR, so the running time
 /// depends only on the lengths, never on where the first mismatch is.
 /// `black_box` keeps the optimizer from turning the fold into an early exit.

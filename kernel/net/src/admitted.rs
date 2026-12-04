@@ -50,7 +50,7 @@ std::thread_local! {
 /// An owned serialized packet whose allocator backing remains aggregate-admitted
 /// for its exact lifetime.
 ///
-/// RF180-41 FIX: production protocol builders must not return a merely fallible
+/// Production protocol builders must not return a merely fallible
 /// `Vec<u8>`. A successful allocator request is charged to `SocketPayload`
 /// before allocation, and the nested [`AdmittedVec`] destroys its backing before
 /// releasing that charge. The type intentionally does not implement `Clone`:

@@ -24,7 +24,7 @@ use mm::{
 use spin::Mutex;
 
 // ============================================================================
-// Charged Seccomp Filter Arc Allocator (RF180-28)
+// Charged Seccomp Filter Arc Allocator
 // ============================================================================
 
 /// Every Arc charge is at least the two Arc counters plus allocator-link slack,
@@ -46,7 +46,7 @@ static NEXT_SECCOMP_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Allocator capability carried by every strong and weak filter handle.
 ///
-/// RF180-28 FIX: `SeccompFilter` is destroyed at the last strong reference,
+/// `SeccompFilter` is destroyed at the last strong reference,
 /// but the Arc control block remains allocated while any Weak exists. Keeping
 /// the charge in this fixed slot until `Allocator::deallocate` accounts for the
 /// complete physical lifetime without allocating bookkeeping recursively.
@@ -169,7 +169,7 @@ fn try_new_filter_arc(value: SeccompFilter) -> Result<SeccompFilterArc, ()> {
 }
 
 // ============================================================================
-// N2.0b: Syscall number constants are sourced from `crate::syscall_table`.
+// Syscall number constants are sourced from `crate::syscall_table`.
 // ============================================================================
 #[allow(unused_imports)]
 pub(crate) use crate::syscall_table::*;
@@ -306,7 +306,7 @@ pub enum SeccompInsn {
 /// Maximum program length to prevent DoS.
 pub const MAX_INSNS: usize = 64;
 
-/// R169-12 FIX: Instruction bound for TRUSTED, kernel-generated filters
+/// Instruction bound for TRUSTED, kernel-generated filters
 /// (`pledge_to_filter` / `strict_filter`).
 ///
 /// `MAX_INSNS` (64) is a DoS guard for UNTRUSTED, user-supplied programs copied
@@ -321,7 +321,7 @@ pub const MAX_INSNS: usize = 64;
 /// the seccomp crate's lib.rs).
 pub const MAX_TRUSTED_INSNS: usize = 256;
 
-/// R171-CG2x1 FIX: hard cap on the TOTAL number of BPF instructions across a
+/// Hard cap on the TOTAL number of BPF instructions across a
 /// process's ENTIRE seccomp filter chain (all installed filters combined).
 ///
 /// `MAX_INSNS` bounds a SINGLE filter, but `seccomp(SET_MODE_FILTER)` stacks
@@ -357,7 +357,7 @@ bitflags! {
 }
 
 /// A compiled seccomp filter.
-// R171-CG1x2 FIX: the fields are PRIVATE so a `SeccompFilter` can ONLY be built
+// The fields are PRIVATE so a `SeccompFilter` can ONLY be built
 // via `new`/`new_trusted` (which run `validate_program` / `validate_program_with_limit`).
 // Previously every field was `pub` and the struct is re-exported (lib.rs), so an
 // out-of-crate caller could assemble a filter via a struct literal carrying an
@@ -391,7 +391,7 @@ impl SeccompFilter {
         Self::new_from_slice(&prog, default_action, flags)
     }
 
-    /// RF180-18 FIX: construct an admitted retained program from stack or
+    /// Construct an admitted retained program from stack or
     /// caller-owned bytes. Admission precedes both Vec and Arc allocation.
     pub fn new_from_slice(
         prog: &[SeccompInsn],
@@ -402,14 +402,14 @@ impl SeccompFilter {
         Self::new_validated_from_slice(prog, default_action, flags)
     }
 
-    /// R169-12 FIX: Create a filter from a TRUSTED, kernel-generated program,
+    /// Create a filter from a TRUSTED, kernel-generated program,
     /// validating its length against `MAX_TRUSTED_INSNS` instead of the
     /// untrusted `MAX_INSNS`. Use ONLY for in-kernel generators
     /// (`pledge_to_filter`, `strict_filter`) whose length is bounded by the
     /// fixed promise vocabulary; NEVER for user-supplied programs — those must
     /// use [`SeccompFilter::new`], which keeps the `MAX_INSNS` DoS guard.
     ///
-    /// R170-I1 FIX: sealed `pub(crate)` so the trusted/untrusted split is
+    /// Sealed `pub(crate)` so the trusted/untrusted split is
     /// TYPE-enforced, not doc-convention: an out-of-crate caller (e.g. a future
     /// syscall path) physically cannot route a user-supplied program past the
     /// `MAX_INSNS` guard. All legitimate callers are this crate's generators
@@ -486,7 +486,7 @@ impl SeccompFilter {
         compute_filter_id(prog)
     }
 
-    /// R171-CG1x2 FIX: public accessors for the now-private sealed fields that
+    /// Public accessors for the now-private sealed fields that
     /// out-of-crate code legitimately reads — `id` (seccomp-mode detection) and
     /// `flags` (the LOG bit). Read-only by construction; there is no setter, so
     /// the validated `prog`/`fast_allow` cannot be swapped after construction.
@@ -509,7 +509,7 @@ impl SeccompFilter {
 
     /// Evaluate this filter against a syscall.
     ///
-    /// R180-2: the fast_allow bit is set only when the full interpreter proves
+    /// The fast_allow bit is set only when the full interpreter proves
     /// `Allow` for every arg vector (or for zeros when the program never reads
     /// args). The bit is never a second, looser policy.
     pub fn evaluate(&self, syscall_nr: u64, args: &[u64; 6]) -> SeccompAction {
@@ -529,7 +529,7 @@ impl SeccompFilter {
 
 /// Single source of truth for seccomp BPF evaluation (no fast_allow).
 ///
-/// R180-2 FIX: extracted from `SeccompFilter::evaluate` so install-time
+/// Extracted from `SeccompFilter::evaluate` so install-time
 /// `compute_fast_allow` and runtime evaluation cannot diverge.
 fn interpret_program(
     prog: &[SeccompInsn],
@@ -575,7 +575,7 @@ fn interpret_program(
                 acc = shifted;
                 pc += 1;
             }
-            // R32-SECCOMP-2 FIX: All jump instructions must validate pc bounds
+            // All jump instructions must validate pc bounds
             // after increment. If pc escapes program bounds, fail-closed with Trap.
             SeccompInsn::JmpEq(val, t, f) => {
                 pc += 1 + if acc == val { t as usize } else { f as usize };
@@ -786,7 +786,7 @@ impl PledgeState {
 pub struct SeccompState {
     /// Stack of filters (evaluated in order, most restrictive wins).
     ///
-    /// R171-CG2x1 FIX: PRIVATE so the only way to grow the chain is through
+    /// PRIVATE so the only way to grow the chain is through
     /// `add_filter`, which enforces `MAX_FILTER_INSNS_TOTAL`. Were this `pub`, an
     /// out-of-crate caller could `state.filters.push(..)` directly and bypass the
     /// per-process chain-instruction cap (the bound is now type-enforced, not just
@@ -835,10 +835,10 @@ impl SeccompState {
         result
     }
 
-    // R159-6 FIX: Fallible filter addition. The old infallible push + Arc::new
+    // Fallible filter addition. The old infallible push + Arc::new
     // could panic under OOM when a user installs many seccomp filters.
     //
-    // R171-CG2x1 FIX: enforce the per-process TOTAL-instruction cap BEFORE
+    // Enforce the per-process TOTAL-instruction cap BEFORE
     // committing the filter, so the chain can never grow without bound (heap DoS)
     // and the per-syscall `evaluate()` cost / Process-lock hold time stay bounded.
     // The sum is O(chain), but the chain is itself bounded by this very cap and
@@ -850,7 +850,7 @@ impl SeccompState {
         if current_total.saturating_add(filter.prog_len()) > MAX_FILTER_INSNS_TOTAL {
             return Err(());
         }
-        // RF180-18/RF180-28 FIX: reserve the chain backing and outer Arc before
+        // Reserve the chain backing and outer Arc before
         // either becomes visible. The Arc allocator owns its charge until the
         // final strong and weak handle release the control block.
         let prepared = self.filters.prepare_capacity_for(1).map_err(|_| ())?;
@@ -874,7 +874,7 @@ impl SeccompState {
         !self.filters.is_empty()
     }
 
-    /// R171-CG2x1 FIX: read-only view of the installed filter chain. The backing
+    /// Read-only view of the installed filter chain. The backing
     /// `Vec` is private (see the field doc) so the only mutation path is
     /// `add_filter`, which enforces `MAX_FILTER_INSNS_TOTAL`.
     #[inline]
@@ -898,7 +898,7 @@ impl SeccompState {
         }
     }
 
-    // R161-3 FIX: Fallible clone for fork/clone path. The derived Clone
+    // Fallible clone for fork/clone path. The derived Clone
     // uses infallible Vec::clone which panics under OOM. Arc<SeccompFilter>
     // clone is just a refcount bump (cheap), but the Vec growth is the issue.
     pub fn try_clone(&self) -> Result<Self, ()> {
@@ -967,7 +967,7 @@ impl fmt::Display for SeccompError {
 
 /// Validate a seccomp program.
 ///
-/// # Security (R32-SECCOMP-1 fix)
+/// # Security
 ///
 /// Jump targets must be strictly less than prog.len() to ensure they
 /// land on a valid instruction. Allowing target == prog.len() enables
@@ -976,7 +976,7 @@ fn validate_program(prog: &[SeccompInsn]) -> Result<(), SeccompError> {
     validate_program_with_limit(prog, MAX_INSNS)
 }
 
-/// R169-12 FIX: Validate a program against a caller-chosen instruction limit so
+/// Validate a program against a caller-chosen instruction limit so
 /// trusted kernel generators can validate against `MAX_TRUSTED_INSNS` while the
 /// untrusted `sys_seccomp` path keeps the `MAX_INSNS` DoS guard. All other
 /// checks (terminator, jump-target bounds, argument indices) are identical.
@@ -1005,14 +1005,14 @@ fn validate_program_with_limit(prog: &[SeccompInsn], max_insns: usize) -> Result
             | SeccompInsn::JmpGe(_, t, f) => {
                 let true_target = i + 1 + *t as usize;
                 let false_target = i + 1 + *f as usize;
-                // R32-SECCOMP-1 FIX: Use >= instead of > to prevent jumping past program end
+                // Use >= instead of > to prevent jumping past program end
                 if true_target >= prog.len() || false_target >= prog.len() {
                     return Err(SeccompError::InvalidJump);
                 }
             }
             SeccompInsn::Jmp(offset) => {
                 let target = i + 1 + *offset as usize;
-                // R32-SECCOMP-1 FIX: Use >= instead of > to prevent jumping past program end
+                // Use >= instead of > to prevent jumping past program end
                 if target >= prog.len() {
                     return Err(SeccompError::InvalidJump);
                 }
@@ -1033,7 +1033,7 @@ fn validate_program_with_limit(prog: &[SeccompInsn], max_insns: usize) -> Result
 
 /// Compute fast_allow bitmap from program.
 ///
-/// # R180-2 FIX (class-eliminating semantic equivalence)
+/// # (class-eliminating semantic equivalence)
 ///
 /// INV-SEC-01: `fast_allow.get(n)` ⇒ `∀args. interpret(n, args) == Allow`.
 ///
@@ -1068,7 +1068,7 @@ fn compute_fast_allow(prog: &[SeccompInsn], default_action: SeccompAction) -> Fa
 
 /// Compute filter ID from program.
 ///
-/// R100-6 FIX: Uses structured field hashing instead of raw enum byte slicing
+/// Uses structured field hashing instead of raw enum byte slicing
 /// to avoid undefined behavior from uninitialized padding bytes.
 fn compute_filter_id(prog: &[SeccompInsn]) -> u64 {
     /// FNV-1a byte fold
@@ -1180,7 +1180,7 @@ fn compute_filter_id(prog: &[SeccompInsn]) -> u64 {
     hash
 }
 
-/// Check if a pledge promise set allows a syscall (N2.0b: driven directly from
+/// Check if a pledge promise set allows a syscall (driven directly from
 /// `crate::syscall_table::SYSCALL_TABLE`).
 ///
 /// Membership is resolved from the same single table that generates
@@ -1270,11 +1270,11 @@ fn check_guarded_syscall_args(promises: PledgePromises, syscall_nr: u64, args: &
         }
         SYS_CLONE => {
             let clone_flags = args[0];
-            // R147-2 / R154-11: Always reject namespace-creating flags under PROC/THREAD.
+            // Always reject namespace-creating flags under PROC/THREAD.
             if (clone_flags & NS_DISALLOWED) != 0 {
                 return false;
             }
-            // R151-2: CLONE_VM requires THREAD plus full thread-sharing flags.
+            // CLONE_VM requires THREAD plus full thread-sharing flags.
             if (clone_flags & CLONE_VM) != 0 {
                 return promises.contains(PledgePromises::THREAD)
                     && (clone_flags & THREAD_REQUIRED) == THREAD_REQUIRED;
@@ -1288,7 +1288,7 @@ fn check_guarded_syscall_args(promises: PledgePromises, syscall_nr: u64, args: &
     }
 }
 
-/// M0-6: public probe of the semantic pledge gate for the divergence-prevention
+/// Public probe of the semantic pledge gate for the divergence-prevention
 /// parity self-test. Uses all-zero args (a permissive probe for the unconditional
 /// allow paths). Arg-sensitive gating (open flags, mmap PROT_EXEC) is approximated
 /// at args=0; the headline parity check is over the arg-insensitive BPF union.

@@ -93,7 +93,7 @@ impl FileMode {
         Self::new(FileType::Fifo, perm)
     }
 
-    /// N4.1: Create mode for Unix domain socket (`S_IFSOCK`) with given permissions
+    /// Create mode for Unix domain socket (`S_IFSOCK`) with given permissions
     pub const fn socket(perm: u16) -> Self {
         Self::new(FileType::Socket, perm)
     }
@@ -128,13 +128,13 @@ impl FileMode {
         self.file_type == FileType::Fifo
     }
 
-    /// N4.1: Check if this is a Unix domain socket (`S_IFSOCK`)
+    /// Check if this is a Unix domain socket (`S_IFSOCK`)
     pub fn is_socket(&self) -> bool {
         self.file_type == FileType::Socket
     }
 }
 
-/// N2.3: Inode attribute update payload for `chmod`/`chown`/`utimensat`.
+/// Inode attribute update payload for `chmod`/`chown`/`utimensat`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SetAttr {
     /// New permission + special bits (`0o7777` mask).
@@ -151,7 +151,7 @@ pub struct SetAttr {
     pub clear_setid: bool,
 }
 
-/// N2.3: Filesystem statistics for `statfs(2)` / `fstatfs(2)` (Linux x86_64 ABI).
+/// Filesystem statistics for `statfs(2)` / `fstatfs(2)` (Linux x86_64 ABI).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FsStat {
     pub f_type: i64,
@@ -344,7 +344,7 @@ impl FsError {
 }
 
 // ============================================================================
-// R41-1 FIX: Type conversions for fstat support
+// Type conversions for fstat support
 // ============================================================================
 
 /// Convert VFS Stat to kernel_core VfsStat for syscall interface.
@@ -398,7 +398,7 @@ impl From<FsError> for SyscallError {
             FsError::Exists => SyscallError::EEXIST,
             FsError::NotDir => SyscallError::ENOTDIR,
             FsError::IsDir => SyscallError::EISDIR,
-            // M0-6 slice 2: errno fidelity — NotEmpty=>ENOTEMPTY (Linux rmdir/rename of a
+            // Errno fidelity — NotEmpty=>ENOTEMPTY (Linux rmdir/rename of a
             // non-empty dir), ReadOnly=>EROFS, NameTooLong=>ENAMETOOLONG. Cross-checked
             // against FsError::to_errno (the correct reference: -39/-30/-36). The cgroupfs
             // EBUSY case is preserved by mapping its producer to FsError::Busy instead.
@@ -478,7 +478,7 @@ impl OpenFlags {
 
     /// Check if readable
     pub fn is_readable(&self) -> bool {
-        // R130-6 FIX: O_PATH fds are path-only references — no read/write
+        // O_PATH fds are path-only references — no read/write
         // operations allowed (only fstat, close, dup per POSIX).
         if self.is_path() {
             return false;
@@ -489,7 +489,7 @@ impl OpenFlags {
 
     /// Check if writable
     pub fn is_writable(&self) -> bool {
-        // R130-6 FIX: O_PATH fds are path-only references — no write allowed.
+        // O_PATH fds are path-only references — no write allowed.
         if self.is_path() {
             return false;
         }
@@ -543,7 +543,7 @@ impl OpenFlags {
         self.0 & Self::O_ACCMODE
     }
 
-    /// R180-4 FIX: reject reserved access mode 3 for non-`O_PATH` opens.
+    /// Reject reserved access mode 3 for non-`O_PATH` opens.
     ///
     /// Linux: without `O_PATH`, access mode must be `O_RDONLY`/`O_WRONLY`/`O_RDWR`.
     /// Mode 3 made both `is_readable` and `is_writable` false, so open DAC was
@@ -560,8 +560,8 @@ impl OpenFlags {
 
     /// Whether this description may perform directory enumeration (`getdents`).
     ///
-    /// R180-4: requires a readable (non-`O_PATH`) description — generalizes the
-    /// earlier O_PATH-only getdents reject (R131-5).
+    /// Requires a readable (non-`O_PATH`) description — generalizes the
+    /// earlier O_PATH-only getdents reject.
     #[inline]
     pub fn allows_readdir(self) -> bool {
         !self.is_path() && self.is_readable()
@@ -679,7 +679,7 @@ pub struct DirEntry {
     pub file_type: FileType,
 }
 
-/// R186-8: fallibly build a `DirEntry` name from a `&str`.
+/// Fallibly build a `DirEntry` name from a `&str`.
 ///
 /// `DirEntry::name` is a heap `String`, so every `Inode::readdir` implementation
 /// allocates once per entry. Those allocations used `to_string` / `String::from` /
@@ -700,7 +700,7 @@ pub fn try_dirent_name(name: &str) -> Result<String, FsError> {
     Ok(out)
 }
 
-/// R186-8: fallibly render an unsigned integer as a `DirEntry` name.
+/// Fallibly render an unsigned integer as a `DirEntry` name.
 ///
 /// Replaces `format!("{}", n)` in the procfs/cgroupfs readdir bodies. `format!`
 /// allocates infallibly and cannot be made fallible in place, so the digits are

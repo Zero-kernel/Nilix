@@ -1,4 +1,4 @@
-//! Syscall family module: `ns` (split from monolithic `syscall.rs`, N2.0a).
+//! Syscall family module: `ns` (split from monolithic `syscall.rs`).
 
 use super::*;
 
@@ -42,7 +42,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    // R165-17 FIX: Invoke the dedicated task-level LSM hook for namespace
+    // Invoke the dedicated task-level LSM hook for namespace
     // creation. Previously sys_unshare had only DAC cap/root gates and no MAC
     // mediation point. Evaluate after flag validation, before any cap check or
     // namespace mutation; deny => EPERM. Build ctx from the locked proc and drop
@@ -85,7 +85,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     ))
     .ok_or(SyscallError::EAGAIN)?;
 
-    // R74-3: validate the NEWNS thread-group contract before allocating either
+    // Validate the NEWNS thread-group contract before allocating either
     // requested namespace.  A mixed NEWPID|NEWNS failure is therefore a pure
     // prepare failure with no visible state change.
     if flags & CLONE_NEWNS != 0 {
@@ -142,7 +142,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                     }
                 })?;
 
-            // R74-2: materialization is part of PREPARE.  If either snapshot fails,
+            // Materialization is part of PREPARE. If either snapshot fails,
             // both local namespace Arcs are dropped and the process remains unchanged.
             materialize_namespace(&current_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
             materialize_namespace(&new_ns).map_err(|_| SyscallError::ENOMEM)?;
@@ -182,7 +182,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     // only after acquiring the PCB so a concurrent unshare cannot commit stale
     // snapshots. No allocation/materialization remains after the first assignment.
     let publish = || -> Result<Option<Arc<crate::fs_context::FsContextHandle>>, SyscallError> {
-        // RF180-15 FIX: namespace sources -> PROCESS_TABLE -> PCB. The held
+        // Namespace sources -> PROCESS_TABLE -> PCB. The held
         // table makes same-tgid recount and namespace publication indivisible
         // with CLONE_THREAD identity publication.
         let table = crate::process::PROCESS_TABLE.lock();
@@ -324,9 +324,9 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
 
     // F.1 Security: Require CAP_SYS_ADMIN (CapRights::ADMIN) or root
     let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-    // R83-2 FIX: Fail-closed - if euid cannot be determined, deny access
+    // Fail-closed - if euid cannot be determined, deny access
     // Previously used unwrap_or(true) which would grant root access on None
-    // R135-3 FIX: Use host-mapped root check. Namespace root must NOT be
+    // Use host-mapped root check. Namespace root must NOT be
     // able to join arbitrary mount namespaces.
     let is_root = crate::current_is_host_root();
     if !is_root && !has_cap_admin {
@@ -343,7 +343,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
         (proc.tgid, proc.mount_ns.clone(), proc.fs.state())
     };
 
-    // R74-3: Early thread-count validation (non-authoritative, just fail-fast)
+    // Early thread-count validation (non-authoritative, just fail-fast)
     // The authoritative recount happens under PROCESS_TABLE lock at publication
     let thread_count = crate::thread_group_size(tgid);
     if thread_count > 1 {
@@ -369,11 +369,11 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
         }
     };
 
-    // R165-17 FIX: Invoke the dedicated task-level LSM hook for joining a
+    // Invoke the dedicated task-level LSM hook for joining a
     // namespace. Previously sys_setns had only DAC cap/root gates and no MAC
     // mediation point. Evaluate after the cap + thread-group checks and target
     // resolution, before the namespace switch; deny => EPERM. Build ctx from the
-    // locked proc and drop the lock before the hook (R131-1 re-entrancy pattern).
+    // locked proc and drop the lock before the hook (re-entrancy pattern).
     {
         let ctx = {
             let proc = proc_arc.lock();
@@ -397,7 +397,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     // Get old namespace for audit (from snapshot, avoids re-locking)
     let old_ns_id = current_mount_ns.id().raw();
 
-    // R186-9 FIX: make the authoritative recount and the namespace publication ONE
+    // Make the authoritative recount and the namespace publication ONE
     // transaction, using the sanctioned fail-closed registry primitive.
     //
     // The bug: `thread_group_size` above is advisory. It releases every lock before
@@ -407,7 +407,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     //
     // Why `with_process_registry_txn` and not `PROCESS_TABLE.lock()`: taking the
     // table lock and then BLOCKING on each `Process::inner` inverts the Level-5
-    // order that other paths acquire in the opposite direction (R181-3 / D2-ARC),
+    // order that other paths acquire in the opposite direction (D2-ARC),
     // which is an ABBA deadlock, not merely a style issue. The transaction is
     // try-only throughout and fails CLOSED — any contention aborts having mutated
     // nothing, and the caller reports EAGAIN so userspace retries.

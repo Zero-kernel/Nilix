@@ -7,7 +7,7 @@
 //! - TSS 提供特权级栈切换 (Ring 3 -> Ring 0)
 //! - IST (中断栈表) 为双重错误提供独立栈
 //!
-//! ## SMP Support (R70-3)
+//! ## SMP Support
 //! - Each CPU has its own TSS (required because TSS is marked "busy" after LTR)
 //! - Each CPU has its own GDT (because TSS descriptor points to per-CPU TSS)
 //! - Segment selectors are identical across all CPUs
@@ -31,7 +31,7 @@ const MAX_CPUS: usize = 64;
 /// IST 索引：双重错误处理程序使用的栈
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
-/// R148-I5 FIX: IST index for NMI handler.
+/// IST index for NMI handler.
 /// NMI can fire at any point (including inside other exception handlers).
 /// Without a dedicated stack, an NMI during a near-full kernel stack path
 /// (e.g., page fault handler) could overflow and corrupt the interrupted
@@ -47,12 +47,12 @@ pub const KERNEL_STACK_SIZE: usize = 16 * 4096;
 /// 双重错误 IST 栈大小 (32 KB)
 pub const DOUBLE_FAULT_STACK_SIZE: usize = 8 * 4096;
 
-/// R148-I5 FIX: NMI IST stack size (32 KB, matches double-fault for consistency)
+/// NMI IST stack size (32 KB, matches double-fault for consistency)
 pub const NMI_STACK_SIZE: usize = 8 * 4096;
 
 /// Page-aligned kernel stack structure.
 ///
-/// R148-4 FIX: Changed from 16-byte to 4096-byte alignment so that the
+/// Changed from 16-byte to 4096-byte alignment so that the
 /// bottom page of AP IST stacks can be unmapped as a guard page without
 /// affecting adjacent .bss data.
 #[repr(C, align(4096))]
@@ -65,10 +65,10 @@ static mut BSP_KERNEL_STACK: AlignedStack<KERNEL_STACK_SIZE> = AlignedStack([0; 
 static mut BSP_DOUBLE_FAULT_STACK: AlignedStack<DOUBLE_FAULT_STACK_SIZE> =
     AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]);
 
-/// R148-I5 FIX: BSP NMI IST stack
+/// BSP NMI IST stack
 static mut BSP_NMI_STACK: AlignedStack<NMI_STACK_SIZE> = AlignedStack([0; NMI_STACK_SIZE]);
 
-/// R145-6 FIX: Per-AP dedicated double-fault IST stacks.  Without these,
+/// Per-AP dedicated double-fault IST stacks. Without these,
 /// APs reuse their kernel stack for #DF handling, so a stack overflow
 /// triggers #PF → #DF on the same corrupted stack → triple fault.
 /// Uses AlignedStack to guarantee 16-byte alignment for x86-interrupt ABI.
@@ -77,7 +77,7 @@ static mut AP_DOUBLE_FAULT_STACKS: [AlignedStack<DOUBLE_FAULT_STACK_SIZE>; MAX_C
     [INIT; MAX_CPUS]
 };
 
-/// R148-I5 FIX: Per-AP dedicated NMI IST stacks.
+/// Per-AP dedicated NMI IST stacks.
 static mut AP_NMI_STACKS: [AlignedStack<NMI_STACK_SIZE>; MAX_CPUS] = {
     const INIT: AlignedStack<NMI_STACK_SIZE> = AlignedStack([0; NMI_STACK_SIZE]);
     [INIT; MAX_CPUS]
@@ -99,7 +99,7 @@ pub struct Selectors {
 }
 
 // ============================================================================
-// Per-CPU TSS and GDT Storage (R70-3 FIX)
+// Per-CPU TSS and GDT Storage
 // ============================================================================
 
 /// Per-CPU TSS storage.
@@ -128,7 +128,7 @@ static PER_CPU_INIT: [AtomicBool; MAX_CPUS] = {
     [INIT; MAX_CPUS]
 };
 
-/// RF180-53 FIX: publication that every BSP/AP IST guard PTE was installed by
+/// Publication that every BSP/AP IST guard PTE was installed by
 /// the BSP before any AP could inherit the shared kernel page tables.
 static IST_GUARDS_PREPARED: AtomicBool = AtomicBool::new(false);
 
@@ -155,7 +155,7 @@ unsafe fn init_per_cpu_gdt(
     let tss = &mut PER_CPU_TSS[cpu_id];
     tss.privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] = VirtAddr::new(kernel_stack_top);
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::new(df_stack_top);
-    // R148-I5 FIX: Configure dedicated NMI IST stack
+    // Configure dedicated NMI IST stack
     tss.interrupt_stack_table[NMI_IST_INDEX as usize] = VirtAddr::new(nmi_stack_top);
 
     // Create this CPU's GDT with its TSS
@@ -231,7 +231,7 @@ pub fn init() {
         let stack_start = VirtAddr::from_ptr(unsafe { &raw const BSP_DOUBLE_FAULT_STACK.0 });
         (stack_start + DOUBLE_FAULT_STACK_SIZE as u64).as_u64()
     };
-    // R148-I5 FIX: BSP NMI IST stack
+    // BSP NMI IST stack
     let nmi_stack_top = {
         let stack_start = VirtAddr::from_ptr(unsafe { &raw const BSP_NMI_STACK.0 });
         (stack_start + NMI_STACK_SIZE as u64).as_u64()
@@ -381,7 +381,7 @@ fn verify_guard_page(
     }
 }
 
-/// RF180-53 FIX: install every BSP and AP IST guard before SMP publication.
+/// Install every BSP and AP IST guard before SMP publication.
 ///
 /// The old BSP calls ran before W^X demotion and silently ignored
 /// `ParentEntryHugePage`; the old AP path then mutated shared page tables after
@@ -438,7 +438,7 @@ pub unsafe fn set_ist_stack(index: usize, stack_top: VirtAddr) {
 
 /// 获取当前 CPU 的默认内核栈顶地址
 ///
-/// R70-3 FIX: Returns the current CPU's kernel stack, not just BSP's.
+/// Returns the current CPU's kernel stack, not just BSP's.
 /// Each CPU has its own kernel stack set during initialization.
 /// When a process doesn't have a dedicated kernel stack, use the
 /// current CPU's default stack.
@@ -456,7 +456,7 @@ pub fn default_kernel_stack_top() -> u64 {
 
 /// Initialize GDT and TSS for an Application Processor (AP).
 ///
-/// R70-3 FIX: Each AP gets its own TSS and GDT to enable proper
+/// Each AP gets its own TSS and GDT to enable proper
 /// privilege level transitions and interrupt handling.
 ///
 /// # Arguments
@@ -479,18 +479,18 @@ pub unsafe fn init_for_ap(cpu_id: usize, kernel_stack_top: u64) {
         panic!("RF180-53: AP entered before BSP IST guards were published");
     }
 
-    // R145-6 FIX: APs use a dedicated per-CPU IST stack for double-fault
+    // APs use a dedicated per-CPU IST stack for double-fault
     // handling so that a kernel stack overflow does not corrupt the #DF
     // handler's stack (which would escalate to a triple fault).
     let df_stack_start =
         x86_64::VirtAddr::from_ptr(unsafe { &raw const AP_DOUBLE_FAULT_STACKS[cpu_id].0 });
     let df_stack_top = (df_stack_start + DOUBLE_FAULT_STACK_SIZE as u64).as_u64();
 
-    // R148-I5 FIX: Per-AP dedicated NMI IST stack.
+    // Per-AP dedicated NMI IST stack.
     let nmi_stack_start = x86_64::VirtAddr::from_ptr(unsafe { &raw const AP_NMI_STACKS[cpu_id].0 });
     let nmi_stack_top = (nmi_stack_start + NMI_STACK_SIZE as u64).as_u64();
 
-    // RF180-53: APs never mutate the shared kernel page tables. Verify the
+    // APs never mutate the shared kernel page tables. Verify the
     // BSP-prepared guards before loading a TSS that depends on those stacks.
     unsafe {
         mm::page_table::with_kernel_manager(VirtAddr::new(0), |manager| {

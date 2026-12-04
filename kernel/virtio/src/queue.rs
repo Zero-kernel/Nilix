@@ -30,7 +30,7 @@ pub struct VirtQueue {
     used: *mut VringUsed,
     /// Free descriptor stack.
     free_list: Mutex<Vec<u16>>,
-    /// R44-8 FIX: Allocation bitmap to track which descriptors are in use.
+    /// Allocation bitmap to track which descriptors are in use.
     /// Prevents freeing descriptors that were never allocated (forged next pointers).
     alloc_bitmap: Mutex<Vec<bool>>,
     /// Last seen used index.
@@ -60,7 +60,7 @@ impl VirtQueue {
     /// each aligned to 4KB for DMA compatibility.
     pub fn layout_size(queue_size: u16) -> usize {
         let desc_size = core::mem::size_of::<VringDesc>() * queue_size as usize;
-        // R152-18 FIX: Include +2 for used_event/avail_event per VirtIO spec
+        // Include +2 for used_event/avail_event per VirtIO spec
         let avail_size = 4 + 2 * queue_size as usize + 2; // flags + idx + ring + used_event
         let used_size = 4 + 8 * queue_size as usize + 2; // flags + idx + ring + avail_event
 
@@ -91,7 +91,7 @@ impl VirtQueue {
         notify_off: u16,
     ) -> Self {
         let desc_size = core::mem::size_of::<VringDesc>() * queue_size as usize;
-        // R152-18 FIX: Include +2 for used_event per VirtIO spec
+        // Include +2 for used_event per VirtIO spec
         let avail_size = 4 + 2 * queue_size as usize + 2;
 
         // Calculate aligned offsets
@@ -113,10 +113,10 @@ impl VirtQueue {
             free_list.push(i);
         }
 
-        // R44-8 FIX: Initialize allocation bitmap (all descriptors start as free)
+        // Initialize allocation bitmap (all descriptors start as free)
         let alloc_bitmap = vec![false; queue_size as usize];
 
-        // R44-4 FIX: Zero out ALL ring memory, not just the header structs
+        // Zero out ALL ring memory, not just the header structs
         // This prevents info leaks from stale memory and ensures consistent state.
         // Descriptor table: queue_size * sizeof(VringDesc)
         core::ptr::write_bytes(desc, 0, queue_size as usize);
@@ -186,19 +186,19 @@ impl VirtQueue {
         let mut free = self.free_list.lock();
 
         let idx = free.pop()?;
-        // R44-8 FIX: Mark descriptor as allocated
+        // Mark descriptor as allocated
         alloc[idx as usize] = true;
         Some(idx)
     }
 
     /// Free a descriptor back to the free list.
     ///
-    /// # R43-3 + R44-8 FIX: Added bounds check, allocation tracking, and double-free detection
+    /// # FIX: Added bounds check, allocation tracking, and double-free detection
     /// - Validates index is within queue bounds
     /// - Checks descriptor was actually allocated before freeing
     /// - Ignores duplicate free attempts to prevent descriptor aliasing
     pub fn free_desc(&self, idx: u16) {
-        // R43-3 FIX: Bounds check
+        // Bounds check
         if idx >= self.size {
             return;
         }
@@ -207,14 +207,14 @@ impl VirtQueue {
         let mut alloc = self.alloc_bitmap.lock();
         let mut free = self.free_list.lock();
 
-        // R44-8 FIX: Check if descriptor was allocated
+        // Check if descriptor was allocated
         // This prevents freeing forged descriptors from malicious device
         if !alloc.get(idx as usize).copied().unwrap_or(false) {
             // Was not allocated - reject (forged free or double-free)
             return;
         }
 
-        // R43-3 FIX: Detect double-free (redundant with above, but extra safety)
+        // Detect double-free (redundant with above, but extra safety)
         if free.contains(&idx) {
             return;
         }
@@ -269,7 +269,7 @@ impl VirtQueue {
     ///
     /// Returns `None` if no used entries are available.
     ///
-    /// # R44-5 FIX: Validates used.idx jumps to prevent reading stale ring slots.
+    /// # FIX: Validates used.idx jumps to prevent reading stale ring slots.
     /// A malformed jump poisons the queue; the owner must reset before reuse.
     pub fn pop_used(&self) -> Option<VringUsedElem> {
         unsafe {
@@ -283,11 +283,11 @@ impl VirtQueue {
                 return None;
             }
 
-            // R44-5 FIX: Reject implausible jumps in used.idx
+            // Reject implausible jumps in used.idx
             // A malicious device could jump used.idx far ahead to make us read
             // stale ring slots and free unrelated descriptor chains.
             //
-            // R48-1/R48-4 FIX: Also reject backward movement (rewind) to prevent
+            // Also reject backward movement (rewind) to prevent
             // stale-slot replay attacks. When used_idx moves backward without a
             // proper wrap, a malicious device could cause us to re-read old slots
             // and double-free descriptors we already processed.
@@ -299,7 +299,7 @@ impl VirtQueue {
             // - If forward jump (wrapped or too far ahead), poison the queue
             if available > self.size {
                 if used_idx < last {
-                    // RF188-1 FIX: A rewind is just as unreconcilable as an oversized
+                    // A rewind is just as unreconcilable as an oversized
                     // forward jump: retaining the cursor would permanently
                     // stall the queue while leaving any outstanding chains
                     // allocated.  Quarantine until the owner resets it.
@@ -320,7 +320,7 @@ impl VirtQueue {
             let ring_ptr = used.ring.as_ptr();
             let elem = read_volatile(ring_ptr.add(ring_idx));
 
-            // R148-I7 FIX: Validate descriptor ID returned by the device.
+            // Validate descriptor ID returned by the device.
             // A malicious or buggy device could provide an out-of-bounds ID,
             // causing callers' desc_mut(elem.id) to access memory beyond the
             // descriptor table. Poison the queue and leave the cursor

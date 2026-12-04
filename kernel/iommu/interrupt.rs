@@ -354,7 +354,7 @@ impl InterruptRemappingTable {
             .ok_or(IommuError::InvalidRange)?;
         let pages = bytes.checked_add(4095).ok_or(IommuError::InvalidRange)? / 4096;
 
-        // RF180-23: admit and allocate every byte of retained heap metadata
+        // Admit and allocate every byte of retained heap metadata
         // before acquiring physical pages or publishing an IRTA. The bounded
         // bitmap is then populated allocation-free.
         let bitmap_qwords = aligned.checked_add(63).ok_or(IommuError::InvalidRange)? / 64;
@@ -395,7 +395,7 @@ impl InterruptRemappingTable {
         let virt = mm::phys_to_virt(frame.start_address());
         let virt_ptr = virt.as_mut_ptr::<Irte>();
 
-        // R84-3 FIX: Zero the entire allocation (all pages), not just the entries.
+        // Zero the entire allocation (all pages), not just the entries.
         // This prevents information disclosure through uninitialized memory if
         // the allocation ever drifts from the exact size needed for entries.
         let zero_len = allocation_bytes;

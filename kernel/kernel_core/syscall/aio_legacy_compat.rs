@@ -1,4 +1,4 @@
-//! Wave 11: Final 31 Linux x86-64 P3 syscalls (`355/386 -> 386/386` = 100% parity!):
+//! Final 31 Linux x86-64 P3 syscalls (`355/386 -> 386/386` = 100% parity!):
 //! - Linux AIO (6): `io_setup(206)`, `io_destroy(207)`, `io_getevents(208)`,
 //!   `io_submit(209)`, `io_cancel(210)`, `io_pgetevents(333)`
 //! - LDT / 32-bit TLS (3): `modify_ldt(154)`, `set_thread_area(205)`, `get_thread_area(211)`

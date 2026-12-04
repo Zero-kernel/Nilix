@@ -1,4 +1,4 @@
-//! C3 (#90): the hint that lets a work-stealing scan skip a ready queue
+//! The hint that lets a work-stealing scan skip a ready queue
 //! without taking its lock.
 //!
 //! A ready queue holds every task placed on its CPU, in every state, so its
@@ -14,7 +14,7 @@
 //!
 //! "Seen" is kept per scanning CPU, not per queue. A queue can hold a Ready
 //! task that only CPU 3 may run; CPU 5 finding nothing there for itself says
-//! nothing about CPU 3 (GAP-6 F11).
+//! nothing about CPU 3 (F11).
 //!
 //! # Why no publication is missed
 //!
@@ -300,7 +300,7 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
     // ------------------------------------------------------------------
 
     /// One timer tick on `cpu`: an atomic add and, every `period` ticks, a
-    /// store. No lock and no allocation (M4-1).
+    /// store. No lock and no allocation.
     #[inline]
     pub fn tick(&self, cpu: usize, period: u64) {
         let Some(ticks) = self.ticks.get(cpu) else {

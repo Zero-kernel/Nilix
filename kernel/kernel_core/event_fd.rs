@@ -1,4 +1,4 @@
-//! N4.3: Linux-compatible `eventfd(2)`, `timerfd(2)`, and `signalfd(2)` core engines.
+//! Linux-compatible `eventfd(2)`, `timerfd(2)`, and `signalfd(2)` core engines.
 //!
 //! All three descriptors integrate directly with Nilix's unified [`WaitKey`]
 //! notification hub so `poll(2)`, `select(2)`, `epoll_wait(2)`, and blocking
@@ -1705,7 +1705,7 @@ pub const fn nonblock_to_o_flags(nonblock: bool) -> u32 {
 }
 
 // ============================================================================
-// 4. PidFd Engine (Wave 3: pidfd_open / pidfd_send_signal / pidfd_getfd)
+// 4. PidFd Engine (pidfd_open / pidfd_send_signal / pidfd_getfd)
 // ============================================================================
 
 /// `pidfd_open(2)` flags (Linux x86-64 ABI).
@@ -1854,7 +1854,7 @@ pub fn close_pidfd(id: u64) {
 }
 
 // ============================================================================
-// Hosted Unit Tests (N4.3)
+// Hosted Unit Tests
 // ============================================================================
 
 #[cfg(test)]
