@@ -832,15 +832,6 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// Leaf-safe zero-Arc-clone legacy `getdents(78)` under `FilesTable` lock for
-    /// in-memory directories supporting direct wire serialization (`RamFs`).
-    fn try_getdents_fast(
-        &self,
-        _dst: &mut [core::mem::MaybeUninit<u8>],
-    ) -> Option<Result<(usize, u64), SyscallError>> {
-        None
-    }
-
     fn try_pread_fast_uninit(
         &self,
         _offset: u64,
@@ -12834,8 +12825,6 @@ pub(crate) fn syscall_safe_point_locked(proc: &mut Process, frame_bound: bool) -
 #[repr(align(64))]
 struct SyscallSlowEventSeq(AtomicU64);
 
-static SYSCALL_SLOW_EVENT_SEQ: SyscallSlowEventSeq = SyscallSlowEventSeq(AtomicU64::new(1));
-
 /// Monotonic epoch bumped whenever a strictly blocked (non-deliverable) signal
 /// is queued without bumping `SYSCALL_SLOW_EVENT_SEQ`. Checked by cached
 /// `rt_sigpending(127)` fast paths so they never observe stale zero masks while
@@ -12854,16 +12843,17 @@ pub fn blocked_signal_seq() -> u64 {
 }
 
 /// Advance the global syscall slow-event epoch (`SeqCst`).
+/// Backed by `cpu_local::GLOBAL_SYSCALL_FAST_STATE` so `blockers` and
+/// `slow_event_seq` share one 64-byte cache line on Tier-0/Tier-1 syscalls.
 #[inline]
 pub fn bump_syscall_slow_event_seq() {
-    // Monotonic invalidation sequence for lock-free syscall fast paths, never an identity. lint-fetch-add: allow
-    SYSCALL_SLOW_EVENT_SEQ.0.fetch_add(1, Ordering::SeqCst);
+    cpu_local::bump_syscall_slow_event_seq();
 }
 
-/// Read the current global syscall slow-event epoch (`SeqCst`).
-#[inline]
+/// Read the current global syscall slow-event epoch (`Acquire`).
+#[inline(always)]
 pub fn syscall_slow_event_seq() -> u64 {
-    SYSCALL_SLOW_EVENT_SEQ.0.load(Ordering::SeqCst)
+    cpu_local::syscall_slow_event_seq()
 }
 
 /// Monotonic global epoch bumped whenever any task's filesystem context
@@ -13020,6 +13010,7 @@ struct SyscallEntryLine2 {
     thread_group_ptr: usize,
     net_ns_id: u64,
     sigactions_non_dfl_mask: u64,
+    personality: u64,
 }
 
 /// 192-byte (3 cache lines, 64-byte aligned) per-CPU seqlock cache for clean
@@ -13072,6 +13063,7 @@ struct SyscallEntryCacheSlot {
     net_ns_id: AtomicU64,
     blocked_sig_seq: AtomicU64,
     sigactions_non_dfl_mask: AtomicU64,
+    personality: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 256);
@@ -13110,6 +13102,7 @@ impl SyscallEntryCacheSlot {
             net_ns_id: AtomicU64::new(0),
             blocked_sig_seq: AtomicU64::new(0),
             sigactions_non_dfl_mask: AtomicU64::new(u64::MAX),
+            personality: AtomicU64::new(0),
         }
     }
 }
@@ -13407,6 +13400,8 @@ fn populate_syscall_entry_cache(
                 .store(blocked_signal_seq(), Ordering::Relaxed);
             slot.sigactions_non_dfl_mask
                 .store(line2.sigactions_non_dfl_mask, Ordering::Relaxed);
+            slot.personality
+                .store(line2.personality, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -13949,6 +13944,30 @@ impl FastLeafSlot {
     }
 
     #[inline(always)]
+    pub fn personality(&self) -> u32 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.personality.load(Ordering::Relaxed) as u32
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn slot_event_seq(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.event_seq.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
     pub fn to_ext_cache(&self) -> SyscallEntryFastCache {
         #[cfg(target_os = "none")]
         {
@@ -14007,6 +14026,32 @@ impl FastLeafSlot {
                 rlim_nofile_max: u32::MAX,
             }
         }
+    }
+}
+
+/// Lock-free per-CPU seqlock borrow for Tier-0 leaf syscalls that validates
+/// `slot.event_seq == syscall_slow_event_seq()` ONCE at exit (same cache line
+/// as `blockers`) rather than loading `slow_event_seq` twice.
+#[inline(always)]
+pub fn try_borrow_fast_leaf_slot_tier0(cpu: usize, pid: ProcessId) -> Option<FastLeafSlot> {
+    #[cfg(target_os = "none")]
+    {
+        let slot = SYSCALL_ENTRY_CACHE.get(cpu)?;
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 || slot.pid.load(Ordering::Relaxed) != pid as u64 {
+            return None;
+        }
+        let slot_event_seq = slot.event_seq.load(Ordering::Relaxed);
+        Some(FastLeafSlot {
+            slot,
+            seq: s1,
+            event_seq: slot_event_seq,
+        })
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = (cpu, pid);
+        None
     }
 }
 
@@ -14502,6 +14547,7 @@ pub fn syscall_entry_prepare(
                     thread_group_ptr: Arc::as_ptr(&proc.thread_group) as usize,
                     net_ns_id: proc.net_ns.id().0,
                     sigactions_non_dfl_mask: proc.sigactions.non_dfl_mask(),
+                    personality: proc.personality as u64,
                 };
                 let is_root_user_ns = proc.user_ns.is_root();
                 let root_abs_fast = is_root_user_ns
@@ -21012,24 +21058,19 @@ static ACTIVE_PTRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Global count of tasks carrying a divergent `PtraceRipRflags::Syscall`
 /// overlay requiring an `IRETQ` syscall exit so normal syscalls pay a single
 /// atomic load and untaken branch.
-static PENDING_SYSCALL_IRETQ_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-#[inline]
+#[inline(always)]
 pub fn has_pending_syscall_iretq() -> bool {
-    PENDING_SYSCALL_IRETQ_COUNT.load(Ordering::Acquire) != 0
+    cpu_local::has_pending_syscall_iretq()
 }
 
 #[inline]
 fn inc_pending_syscall_iretq() {
-    let _ = PENDING_SYSCALL_IRETQ_COUNT
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+    cpu_local::inc_pending_syscall_iretq();
 }
 
 #[inline]
 fn dec_pending_syscall_iretq() {
-    let _ = PENDING_SYSCALL_IRETQ_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-        Some(n.saturating_sub(1))
-    });
+    cpu_local::dec_pending_syscall_iretq();
 }
 
 /// Independent `(rip, rflags)` overlay separated from `SyscallFrame.{rcx, r11}`.

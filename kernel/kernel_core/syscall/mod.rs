@@ -419,7 +419,6 @@ pub fn init() {
 /// executed and returned `Err(err)`. Routes through errno-aware auditing and
 /// the normal syscall return tail WITHOUT re-executing the handler.
 #[cfg(not(feature = "kcov"))]
-#[cold]
 #[inline(never)]
 fn finish_fast_leaf_err(
     cpu: usize,
@@ -428,21 +427,44 @@ fn finish_fast_leaf_err(
     slot: crate::process::FastLeafSlot,
     err: SyscallError,
 ) -> i64 {
-    let result: SyscallResult = Err(err);
-    audit_syscall_exit(
-        syscall_num,
-        &args,
-        slot.tgid() as ProcessId,
-        slot.creds(),
-        None,
-        &result,
-    );
+    let errno = err.as_i64() as i32;
+    let outcome = match err {
+        SyscallError::EPERM | SyscallError::EACCES => AuditOutcome::Denied,
+        _ => AuditOutcome::Error,
+    };
+    let tgid = slot.tgid();
+    let euid_egid = slot.euid_egid();
+    if audit::is_active() {
+        let _ = audit::emit_syscall_fast_on_cpu(
+            cpu,
+            syscall_num,
+            &args,
+            false,
+            outcome,
+            errno,
+            tgid as u32,
+            euid_egid as u32,
+            (euid_egid >> 32) as u32,
+            crate::time::get_ticks(),
+        );
+    }
     let ret = err.as_i64();
     if crate::process::syscall_slow_event_seq() != slot.event_seq {
         increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
         return finish_syscall_tail_raw(ret, false, None, None, false, slot.event_seq);
     }
-    crate::scheduler_hook::reschedule_if_needed_syscall_return();
+    let exit_idle = (cpu_local::syscall_fast_blockers()
+        & (cpu_local::SYSCALL_BLOCKER_DEFERRED_MASK | cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE))
+        == 0
+        && cpu_local::try_current_cpu_id_and_data_gs_unchecked().is_some_and(|(_, p)| {
+            !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
+                && p.sched_pending_flags
+                    .load(core::sync::atomic::Ordering::Acquire)
+                    == 0
+        });
+    if !exit_idle {
+        crate::scheduler_hook::reschedule_if_needed_syscall_return();
+    }
     trace::increment_syscall_entry_and_exit_on_cpu(cpu);
     ret
 }
@@ -454,6 +476,96 @@ fn finish_fast_leaf_err(
 ///
 /// Keeping zero non-cold function calls on the hot hit path lets LLVM emit a
 /// true zero-spill leaf path inside `syscall_dispatcher`.
+/// Compact tag table (`0` = not Tier-0, `1..=35` = Tier-0 leaf handler) so
+/// `syscall_dispatcher_bridge` decides Tier-0 vs Tier-1/full in 2 instructions
+/// with zero callee-saved register spills and `try_dispatch_tier0_leaf` runs a
+/// single dense `match` with zero non-tail function calls.
+#[cfg(not(feature = "kcov"))]
+const TIER0_TABLE_LEN: usize = 480;
+
+#[cfg(not(feature = "kcov"))]
+const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
+    let mut t = [0u8; TIER0_TABLE_LEN];
+    // Tag 1: unconditional ENOSYS legacy/compat stubs
+    t[134] = 1;
+    t[156] = 1;
+    t[174] = 1;
+    t[177] = 1;
+    t[178] = 1;
+    t[180] = 1;
+    t[181] = 1;
+    t[182] = 1;
+    t[183] = 1;
+    t[184] = 1;
+    t[185] = 1;
+    t[205] = 1;
+    t[211] = 1;
+    t[212] = 1;
+    t[214] = 1;
+    t[215] = 1;
+    t[236] = 1;
+    t[336] = 1;
+    // Tag 2..4: unconditional constant returns
+    t[219] = 2; // restart_syscall -> EINTR
+    t[331] = 3; // pkey_free -> EINVAL
+    t[471] = 4; // rseq_slice_yield -> 0
+    // Tag 5..21: FastLeafSlot pure read / umask / membarrier / modify_ldt
+    t[39] = 5; // getpid
+    t[186] = 6; // gettid
+    t[102] = 7; // getuid
+    t[104] = 8; // getgid
+    t[107] = 9; // geteuid
+    t[108] = 10; // getegid
+    t[110] = 11; // getppid
+    t[111] = 12; // getpgrp
+    t[121] = 13; // getpgid(0)
+    t[124] = 14; // getsid(0)
+    t[140] = 15; // getpriority(0, 0)
+    t[12] = 16; // brk(0)
+    t[115] = 17; // getgroups (empty)
+    t[95] = 18; // umask
+    t[324] = 19; // membarrier(QUERY, 0)
+    t[135] = 20; // personality(0xffffffff)
+    t[154] = 21; // modify_ldt(0|2)
+    // Tag 22..41: pure-argument validation rejects (non-EPERM/EACCES)
+    t[151] = 22;
+    t[172] = 23;
+    t[173] = 24;
+    t[179] = 25;
+    t[210] = 26;
+    t[216] = 27;
+    t[227] = 28;
+    t[300] = 29;
+    t[301] = 30;
+    t[323] = 31;
+    t[330] = 32;
+    t[334] = 33;
+    t[430] = 34;
+    t[431] = 35;
+    t[432] = 36;
+    t[433] = 37;
+    t[442] = 38;
+    t[443] = 39;
+    t[446] = 40;
+    t[447] = 41;
+    t[448] = 42;
+    t[453] = 43;
+    t[472] = 44;
+    t
+};
+
+#[cfg(feature = "kcov")]
+#[inline(always)]
+pub fn is_tier0_candidate(_syscall_num: u64) -> bool {
+    false
+}
+
+#[cfg(not(feature = "kcov"))]
+#[inline(always)]
+pub fn is_tier0_candidate(syscall_num: u64) -> bool {
+    (syscall_num as usize) < TIER0_TABLE_LEN && TIER0_TAG[syscall_num as usize] != 0
+}
+
 #[cfg(feature = "kcov")]
 #[inline(always)]
 pub fn try_dispatch_tier0_leaf(
@@ -465,214 +577,196 @@ pub fn try_dispatch_tier0_leaf(
     None
 }
 
-/// Ultra-compact Tier-0 inline fast path for zero-call register-only leaf
-/// syscalls plus unconditional ENOSYS/EINTR compat stubs and pure-argument
-/// validation rejects (4-arg signature to avoid register spills in
-/// `syscall_dispatcher_bridge`).
+/// Ultra-compact zero-spill, zero-call Tier-0 inline fast path.
+///
+/// Checks ALL 6 global fast-path blockers (GS identity, LSM permissive, audit
+/// mode != All, deferred work == 0, port uncharges == 0, pending IRETQ == 0) in
+/// ONE single 64-bit load (`cpu_local::syscall_fast_blockers() == 0`) on the
+/// exact same cache line as `slow_event_seq`.
 #[cfg(not(feature = "kcov"))]
 #[inline(always)]
 pub fn try_dispatch_tier0_leaf(syscall_num: u64, arg0: u64, arg1: u64, arg2: u64) -> Option<i64> {
-    if !lsm::is_permissive_noop() || audit::syscall_audit_mode() == audit::SyscallAuditMode::All {
+    if (syscall_num as usize) >= TIER0_TABLE_LEN {
         return None;
     }
-    let pure_ret: Option<i64> = match syscall_num {
-        12 | 39 | 95 | 102 | 104 | 107 | 108 | 110 | 111 | 115 | 121 | 124 | 140 | 186 | 201
-        | 324 => None,
-        134 | 156 | 174 | 177 | 178 | 180 | 181 | 182 | 183 | 184 | 185 | 205 | 211 | 212 | 214
-        | 215 | 236 | 336 => Some(SyscallError::ENOSYS.as_i64()),
-        219 => Some(SyscallError::EINTR.as_i64()),
-        151 if (arg0 as i32) == 0 || ((arg0 as i32) & !7) != 0 => {
-            Some(SyscallError::EINVAL.as_i64())
+    let tag = TIER0_TAG[syscall_num as usize];
+    if tag == 0 || cpu_local::syscall_fast_blockers() != 0 {
+        return None;
+    }
+    let (cpu, per_cpu) = cpu_local::try_current_cpu_id_and_data_gs_unchecked()?;
+    let pid = crate::process::current_pid_on_cpu(cpu)?;
+    let slot = crate::process::try_borrow_fast_leaf_slot_tier0(cpu, pid)?;
+    let ret: i64 = match tag {
+        1 => SyscallError::ENOSYS.as_i64(),
+        2 => SyscallError::EINTR.as_i64(),
+        3 => SyscallError::EINVAL.as_i64(),
+        4 => 0,
+        5 => {
+            let v = slot.ns_tgid();
+            if v == 0 {
+                return None;
+            }
+            v as i64
         }
-        172 if (arg0 as u32) > 3 => Some(SyscallError::EINVAL.as_i64()),
-        172 if (arg0 as u32) == 0 => Some(0),
-        173 if (arg0 as usize)
+        6 => {
+            let v = slot.ns_tid();
+            if v == 0 {
+                return None;
+            }
+            v as i64
+        }
+        7 => (slot.uid_gid() as u32) as i64,
+        8 => ((slot.uid_gid() >> 32) as u32) as i64,
+        9 => (slot.euid_egid() as u32) as i64,
+        10 => ((slot.euid_egid() >> 32) as u32) as i64,
+        11 => {
+            let v = slot.ns_ppid();
+            if v == u32::MAX {
+                return None;
+            }
+            v as i64
+        }
+        12 => {
+            let v = slot.ns_pgid();
+            if v == u32::MAX {
+                return None;
+            }
+            v as i64
+        }
+        13 if arg0 == 0 => {
+            let v = slot.ns_pgid();
+            if v == u32::MAX {
+                return None;
+            }
+            v as i64
+        }
+        14 if arg0 == 0 => {
+            let v = slot.ns_sid();
+            if v == u32::MAX {
+                return None;
+            }
+            v as i64
+        }
+        15 if arg0 == 0 && arg1 == 0 => (20i32 - slot.nice() as i32) as i64,
+        16 if arg0 == 0 => {
+            let brk = slot.brk_current();
+            if brk == 0 {
+                return None;
+            }
+            brk as i64
+        }
+        17 if (arg0 as i32) >= 0 && slot.groups_empty() => 0,
+        18 => {
+            // Mutating arm: MUST validate event_seq + seqlock BEFORE dereferencing `fs_ctx_ptr`.
+            let fs_ptr = slot.fs_ctx_ptr();
+            if fs_ptr == 0
+                || !slot.verify_seqlock()
+                || cpu_local::syscall_slow_event_seq() != slot.event_seq
+            {
+                return None;
+            }
+            // SAFETY: Non-preemptible Ring-0 execution on `cpu` for running task `pid`;
+            // `fs_ctx_ptr` points to the live `Arc<FsContext>` held by `pid`'s PCB,
+            // invalidated before any `unshare(CLONE_FS)` or task exit via
+            // `SYSCALL_SLOW_EVENT_SEQ`.
+            let old = unsafe {
+                (*(fs_ptr as *const crate::fs_context::FsContextHandle))
+                    .set_umask((arg0 & 0o777) as u16)
+            };
+            old as i64
+        }
+        19 if (arg0 as i32) == modern::MEMBARRIER_CMD_QUERY && (arg1 as u32) == 0 => {
+            modern::MEMBARRIER_SUPPORTED_CMDS as i64
+        }
+        20 if (arg0 as u32) == u32::MAX => slot.personality() as i64,
+        21 if matches!(arg0 as i32, 0 | 2) => {
+            if (arg2 as usize) > 0 && arg1 == 0 {
+                SyscallError::EFAULT.as_i64()
+            } else {
+                0
+            }
+        }
+        22 if (arg0 as i32) == 0 || ((arg0 as i32) & !7) != 0 => SyscallError::EINVAL.as_i64(),
+        23 if (arg0 as u32) > 3 => SyscallError::EINVAL.as_i64(),
+        23 if (arg0 as u32) == 0 => 0,
+        24 if (arg0 as usize)
             .checked_add(arg1 as usize)
             .is_none_or(|e| e > 0x10000) =>
         {
-            Some(SyscallError::EINVAL.as_i64())
+            SyscallError::EINVAL.as_i64()
         }
-        173 if (arg2 as i32) == 0 => Some(0),
-        179 if arg1 == 0
+        24 if (arg2 as i32) == 0 => 0,
+        25 if arg1 == 0
             && !matches!(
                 (arg0 as u32) >> 8,
                 0x800002 | 0x800003 | 0x800006 | 0x800008
             ) =>
         {
-            Some(SyscallError::ENOSYS.as_i64())
+            SyscallError::ENOSYS.as_i64()
         }
-        210 if arg0 == 0 => Some(SyscallError::EINVAL.as_i64()),
-        216 => Some(if arg2 != 0 || (arg0 & 0xfff) != 0 || (arg1 & 0xfff) != 0 {
+        26 if arg0 == 0 => SyscallError::EINVAL.as_i64(),
+        27 => {
+            if arg2 != 0 || (arg0 & 0xfff) != 0 || (arg1 & 0xfff) != 0 {
+                SyscallError::EINVAL.as_i64()
+            } else {
+                SyscallError::EOPNOTSUPP.as_i64()
+            }
+        }
+        28 if (arg0 as i32) != 0 => SyscallError::EINVAL.as_i64(),
+        28 if arg1 == 0 => SyscallError::EFAULT.as_i64(),
+        29 if ((arg0 as u32) & !crate::fs_notify::FAN_VALID_INIT_FLAGS) != 0 => {
             SyscallError::EINVAL.as_i64()
-        } else {
-            SyscallError::EOPNOTSUPP.as_i64()
-        }),
-        227 if (arg0 as i32) != 0 => Some(SyscallError::EINVAL.as_i64()),
-        227 if arg1 == 0 => Some(SyscallError::EFAULT.as_i64()),
-        300 if ((arg0 as u32) & !crate::fs_notify::FAN_VALID_INIT_FLAGS) != 0 => {
-            Some(SyscallError::EINVAL.as_i64())
         }
-        301 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
-        323 if ((arg0 as u32) & !(0o2000000 | 0o4000 | 1)) != 0 => {
-            Some(SyscallError::EINVAL.as_i64())
+        30 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
+        31 if ((arg0 as u32) & !(0o2000000 | 0o4000 | 1)) != 0 => SyscallError::EINVAL.as_i64(),
+        32 => {
+            if (arg0 as u32) != 0 || ((arg1 as u32) & !0x3) != 0 {
+                SyscallError::EINVAL.as_i64()
+            } else {
+                SyscallError::ENOSPC.as_i64()
+            }
         }
-        330 => Some(if (arg0 as u32) != 0 || ((arg1 as u32) & !0x3) != 0 {
+        33 if arg0 == 0 && (arg2 as i32) == 0 => SyscallError::EINVAL.as_i64(),
+        34 if ((arg1 as u32) & !1) != 0 => SyscallError::EINVAL.as_i64(),
+        35 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
+        36 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
+        36 if ((arg1 as u32) & !1) != 0 => SyscallError::EINVAL.as_i64(),
+        37 if ((arg2 as u32) & !0xf) != 0 => SyscallError::EINVAL.as_i64(),
+        38 if ((arg2 as u32) & !(0x1000 | 0x100 | 0x800 | 0x8000)) != 0 => {
             SyscallError::EINVAL.as_i64()
-        } else {
-            SyscallError::ENOSPC.as_i64()
-        }),
-        331 => Some(SyscallError::EINVAL.as_i64()),
-        334 if arg0 == 0 && (arg2 as i32) == 0 => Some(SyscallError::EINVAL.as_i64()),
-        430 if ((arg1 as u32) & !1) != 0 => Some(SyscallError::EINVAL.as_i64()),
-        431 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
-        432 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
-        432 if ((arg1 as u32) & !1) != 0 => Some(SyscallError::EINVAL.as_i64()),
-        433 if ((arg2 as u32) & !0xf) != 0 => Some(SyscallError::EINVAL.as_i64()),
-        442 if ((arg2 as u32) & !(0x1000 | 0x100 | 0x800 | 0x8000)) != 0 => {
-            Some(SyscallError::EINVAL.as_i64())
         }
-        443 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
-        446 if (arg1 as u32) != 0 => Some(SyscallError::EINVAL.as_i64()),
-        446 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
-        447 => Some(if ((arg0 as u32) & !0o2000000) != 0 {
-            SyscallError::EINVAL.as_i64()
-        } else {
-            SyscallError::EOPNOTSUPP.as_i64()
-        }),
-        448 if (arg1 as u32) != 0 => Some(SyscallError::EINVAL.as_i64()),
-        448 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
-        453 if ((arg2 as u32) & !1) != 0
+        39 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
+        40 if (arg1 as u32) != 0 => SyscallError::EINVAL.as_i64(),
+        40 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
+        41 => {
+            if ((arg0 as u32) & !0o2000000) != 0 {
+                SyscallError::EINVAL.as_i64()
+            } else {
+                SyscallError::EOPNOTSUPP.as_i64()
+            }
+        }
+        42 if (arg1 as u32) != 0 => SyscallError::EINVAL.as_i64(),
+        42 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
+        43 if ((arg2 as u32) & !1) != 0
             || (arg1 as usize) < 8
             || ((arg1 as usize) & 7) != 0
             || (arg0 != 0 && (arg0 & 0xfff) != 0) =>
         {
-            Some(SyscallError::EINVAL.as_i64())
+            SyscallError::EINVAL.as_i64()
         }
-        471 => Some(0),
-        472 if (arg0 as i32) < 0 => Some(SyscallError::EBADF.as_i64()),
+        44 if (arg0 as i32) < 0 => SyscallError::EBADF.as_i64(),
         _ => return None,
     };
-    let cpu = cpu_local::try_current_cpu_id_gs_fast()?;
-    let pid = crate::process::current_pid_on_cpu(cpu)?;
-    let slot = crate::process::try_borrow_fast_leaf_slot_on_cpu(cpu, pid)?;
-    let ret: i64 = if let Some(r) = pure_ret {
-        r
-    } else {
-        match syscall_num {
-            39 => {
-                let v = slot.ns_tgid();
-                if v == 0 || !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            186 => {
-                let v = slot.ns_tid();
-                if v == 0 || !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            102 => {
-                let v = slot.uid_gid() as u32;
-                if !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            104 => {
-                let v = (slot.uid_gid() >> 32) as u32;
-                if !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            107 => {
-                let v = slot.euid_egid() as u32;
-                if !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            108 => {
-                let v = (slot.euid_egid() >> 32) as u32;
-                if !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            110 => {
-                let v = slot.ns_ppid();
-                if v == u32::MAX || !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            111 => {
-                let v = slot.ns_pgid();
-                if v == u32::MAX || !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            121 if arg0 == 0 => {
-                let v = slot.ns_pgid();
-                if v == u32::MAX || !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            124 if arg0 == 0 => {
-                let v = slot.ns_sid();
-                if v == u32::MAX || !slot.verify_seqlock() {
-                    return None;
-                }
-                v as i64
-            }
-            140 if arg0 == 0 && arg1 == 0 => {
-                let nice = slot.nice();
-                if !slot.verify_seqlock() {
-                    return None;
-                }
-                (20i32 - nice as i32) as i64
-            }
-            12 if arg0 == 0 => {
-                let brk = slot.brk_current();
-                if brk == 0 || !slot.verify_seqlock() {
-                    return None;
-                }
-                brk as i64
-            }
-            115 => {
-                if !slot.groups_empty() || !slot.verify_seqlock() || (arg0 as i32) < 0 {
-                    return None;
-                }
-                0
-            }
-            95 => {
-                let fs_ptr = slot.fs_ctx_ptr();
-                if fs_ptr == 0 || !slot.verify_seqlock() {
-                    return None;
-                }
-                // SAFETY: Non-preemptible Ring-0 execution on `cpu` for running task `pid`;
-                // `fs_ctx_ptr` points to the live `Arc<FsContext>` held by `pid`'s PCB,
-                // invalidated before any `unshare(CLONE_FS)` or task exit via
-                // `SYSCALL_SLOW_EVENT_SEQ`.
-                let old = unsafe {
-                    (*(fs_ptr as *const crate::fs_context::FsContextHandle))
-                        .set_umask((arg0 & 0o777) as u16)
-                };
-                old as i64
-            }
-            201 if arg0 == 0 => (crate::time::realtime_ns() / 1_000_000_000) as i64,
-            324 if (arg0 as i32) == modern::MEMBARRIER_CMD_QUERY && (arg1 as u32) == 0 => {
-                modern::MEMBARRIER_SUPPORTED_CMDS as i64
-            }
-            _ => return None,
-        }
-    };
-    if crate::process::syscall_slow_event_seq() != slot.event_seq
-        || !crate::scheduler_hook::syscall_return_is_idle_gs_fast()
+    // Post-check: `IF=0` on bare-metal Tier-0 prevents local IRQ interleaving;
+    // checking `verify_seqlock`, `slow_event_seq`, and `per_cpu` flags ONCE here
+    // (after the tag dispatch) keeps live register pressure low (zero spills).
+    if !slot.verify_seqlock()
+        || cpu_local::syscall_slow_event_seq() != slot.event_seq
+        || per_cpu.need_resched.load(core::sync::atomic::Ordering::Acquire)
+        || per_cpu
+            .sched_pending_flags
+            .load(core::sync::atomic::Ordering::Acquire)
+            != 0
     {
         return None;
     }
@@ -846,6 +940,40 @@ fn tier1_futex_requeue_v2_fast(waiters_ptr: *const u8) -> Option<SyscallResult> 
     }
 }
 
+/// Single-cache-line 512-bit membership bitmap for Tier-1 leaf syscalls,
+/// replacing the 240-arm `if !matches!(syscall_num, ...)` pre-filter with a
+/// 3-instruction `bt` check.
+#[cfg(not(feature = "kcov"))]
+const TIER1_BITMAP: [u64; 8] = {
+    const N: &[usize] = &[
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27,
+        28, 31, 32, 33, 36, 37, 38, 40, 41, 44, 45, 46, 47, 51, 52, 54, 55, 62, 63, 65, 66, 69, 70,
+        71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 86, 87, 89, 90, 91, 92, 93, 94, 95,
+        96, 97, 98, 99, 100, 101, 103, 105, 106, 109, 112, 113, 114, 116, 117, 118, 119, 120, 122,
+        123, 125, 126, 127, 128, 129, 131, 132, 134, 135, 136, 137, 138, 139, 141, 142, 143, 144,
+        145, 146, 147, 148, 151, 152, 153, 154, 155, 156, 157, 158, 160, 161, 163, 164, 165, 166,
+        167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184,
+        185, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203,
+        204, 205, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+        224, 225, 226, 227, 228, 229, 232, 233, 234, 235, 236, 237, 238, 239, 242, 243, 244, 245,
+        246, 247, 248, 249, 250, 251, 252, 253, 257, 258, 260, 261, 262, 263, 264, 265, 267, 268,
+        269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286,
+        287, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 306, 307, 308,
+        309, 310, 311, 312, 313, 314, 315, 317, 318, 320, 321, 323, 324, 326, 327, 328, 329, 330,
+        331, 332, 333, 334, 336, 424, 426, 427, 428, 429, 430, 431, 432, 433, 434, 436, 437, 438,
+        439, 441, 442, 443, 444, 446, 447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458,
+        459, 460, 461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472,
+    ];
+    let mut bm = [0u64; 8];
+    let mut i = 0;
+    while i < N.len() {
+        let nr = N[i];
+        bm[nr >> 6] |= 1u64 << (nr & 63);
+        i += 1;
+    }
+    bm
+};
+
 /// Tier-1 out-of-line fast path for non-blocking usercopy, FD, VFS, MM, pipe,
 /// poll/select/epoll, socket-meta, and timerfd leaf syscalls on clean cached tasks.
 #[cfg(not(feature = "kcov"))]
@@ -861,336 +989,13 @@ fn try_dispatch_tier1_leaf(
     arg4: u64,
     arg5: u64,
 ) -> Option<i64> {
-    if !matches!(
-        syscall_num,
-        0 | 1
-            | 2
-            | 3
-            | 4
-            | 5
-            | 6
-            | 7
-            | 8
-            | 9
-            | 10
-            | 11
-            | 13
-            | 14
-            | 17
-            | 18
-            | 19
-            | 20
-            | 21
-            | 22
-            | 23
-            | 24
-            | 27
-            | 28
-            | 31
-            | 32
-            | 33
-            | 40
-            | 41
-            | 44
-            | 45
-            | 51
-            | 54
-            | 55
-            | 62
-            | 63
-            | 65
-            | 66
-            | 69
-            | 70
-            | 71
-            | 72
-            | 73
-            | 74
-            | 77
-            | 78
-            | 79
-            | 82
-            | 83
-            | 84
-            | 86
-            | 87
-            | 89
-            | 90
-            | 95
-            | 96
-            | 97
-            | 98
-            | 99
-            | 100
-            | 118
-            | 120
-            | 125
-            | 127
-            | 131
-            | 132
-            | 135
-            | 137
-            | 138
-            | 139
-            | 142
-            | 143
-            | 144
-            | 145
-            | 146
-            | 147
-            | 148
-            | 154
-            | 157
-            | 187
-            | 188
-            | 189
-            | 190
-            | 191
-            | 192
-            | 193
-            | 194
-            | 195
-            | 196
-            | 197
-            | 198
-            | 199
-            | 201
-            | 202
-            | 204
-            | 208
-            | 209
-            | 217
-            | 220
-            | 221
-            | 228
-            | 229
-            | 232
-            | 233
-            | 235
-            | 237
-            | 238
-            | 239
-            | 242
-            | 243
-            | 244
-            | 245
-            | 248
-            | 249
-            | 250
-            | 251
-            | 252
-            | 253
-            | 257
-            | 258
-            | 261
-            | 262
-            | 263
-            | 264
-            | 265
-            | 267
-            | 268
-            | 270
-            | 271
-            | 275
-            | 276
-            | 278
-            | 279
-            | 280
-            | 281
-            | 285
-            | 286
-            | 287
-            | 292
-            | 293
-            | 294
-            | 295
-            | 296
-            | 299
-            | 302
-            | 306
-            | 307
-            | 309
-            | 310
-            | 311
-            | 312
-            | 314
-            | 315
-            | 318
-            | 324
-            | 326
-            | 327
-            | 328
-            | 329
-            | 332
-            | 333
-            | 424
-            | 426
-            | 427
-            | 434
-            | 436
-            | 437
-            | 438
-            | 439
-            | 441
-            | 444
-            | 449
-            | 451
-            | 452
-            | 454
-            | 455
-            | 456
-            | 457
-            | 458
-            | 459
-            | 461
-            | 462
-            | 463
-            | 464
-            | 465
-            | 466
-            | 468
-            | 470
-            | 16
-            | 26
-            | 36
-            | 37
-            | 38
-            | 46
-            | 47
-            | 52
-            | 75
-            | 76
-            | 78
-            | 80
-            | 81
-            | 91
-            | 92
-            | 93
-            | 94
-            | 101
-            | 103
-            | 105
-            | 106
-            | 109
-            | 112
-            | 113
-            | 114
-            | 116
-            | 117
-            | 119
-            | 122
-            | 123
-            | 126
-            | 128
-            | 129
-            | 134
-            | 136
-            | 141
-            | 151
-            | 152
-            | 153
-            | 155
-            | 156
-            | 158
-            | 160
-            | 161
-            | 163
-            | 164
-            | 165
-            | 166
-            | 167
-            | 168
-            | 169
-            | 170
-            | 171
-            | 172
-            | 173
-            | 174
-            | 175
-            | 176
-            | 177
-            | 178
-            | 179
-            | 180
-            | 181
-            | 182
-            | 183
-            | 184
-            | 185
-            | 200
-            | 203
-            | 205
-            | 210
-            | 211
-            | 212
-            | 213
-            | 214
-            | 215
-            | 216
-            | 218
-            | 219
-            | 222
-            | 223
-            | 224
-            | 225
-            | 226
-            | 227
-            | 234
-            | 236
-            | 246
-            | 247
-            | 260
-            | 269
-            | 272
-            | 273
-            | 274
-            | 277
-            | 282
-            | 283
-            | 284
-            | 291
-            | 297
-            | 298
-            | 300
-            | 301
-            | 303
-            | 304
-            | 308
-            | 313
-            | 317
-            | 320
-            | 321
-            | 323
-            | 330
-            | 331
-            | 334
-            | 336
-            | 428
-            | 429
-            | 430
-            | 431
-            | 432
-            | 433
-            | 442
-            | 443
-            | 446
-            | 447
-            | 448
-            | 450
-            | 453
-            | 460
-            | 467
-            | 469
-            | 471
-            | 472
-    ) {
+    if syscall_num >= 512
+        || (TIER1_BITMAP[(syscall_num as usize) >> 6] & (1u64 << (syscall_num & 63))) == 0
+    {
         return None;
     }
-    // Every syscall arm below is non-security-relevant on `Ok` (verified against
-    // `audit::is_security_relevant_syscall`: prlimit64 requires arg2==0, prctl
-    // requires PR_GET_NAME=16). On `Err`, `finish_fast_leaf_err` runs full
-    // errno-aware auditing (catching EPERM/EACCES).
-    if !lsm::is_permissive_noop() || audit::syscall_audit_mode() == audit::SyscallAuditMode::All {
+    // Single-load entry check for `!GS_IDENTITY | !LSM_PERMISSIVE | AUDIT_ALL`.
+    if (cpu_local::syscall_fast_blockers() & cpu_local::SYSCALL_BLOCKER_ENTRY_MASK) != 0 {
         return None;
     }
     let pid = crate::process::current_pid_on_cpu(cpu)?;
@@ -1205,7 +1010,7 @@ fn try_dispatch_tier1_leaf(
             let mut comm = [0u8; 16];
             comm[0..8].copy_from_slice(&lo.to_ne_bytes());
             comm[8..16].copy_from_slice(&hi.to_ne_bytes());
-            crate::usercopy::copy_to_user_safe(arg1 as *mut u8, &comm)
+            crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg1 as *mut u8, &comm)
                 .map(|()| 0)
                 .map_err(|_| SyscallError::EFAULT)
         }
@@ -2420,7 +2225,7 @@ fn try_dispatch_tier1_leaf(
         }
         95 => sys_umask_fast_on_cpu(cpu, pid, arg0 as u32),
         98 if arg0 == 0 => sys_getrusage(0, arg1 as *mut u8, None),
-        100 => sys_times(arg0 as *mut u8),
+        100 => sys_times_on_cpu(cpu, pid, arg0 as *mut u8),
         202 => {
             let op_masked = (arg1 as u32) & !0x80;
             if op_masked == 1 {
@@ -2477,10 +2282,10 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
         }
-        228 => sys_clock_gettime(arg0 as i32, arg1 as *mut TimeSpec),
+        228 => sys_clock_gettime_on_cpu(cpu, pid, arg0 as i32, arg1 as *mut TimeSpec),
         229 => sys_clock_getres(arg0 as i32, arg1 as *mut TimeSpec),
         96 => sys_gettimeofday(arg0 as *mut TimeVal, arg1 as usize),
-        309 => sys_getcpu(arg0 as *mut u32, arg1 as *mut u32, arg2 as usize),
+        309 => sys_getcpu_on_cpu(cpu, pid, arg0 as *mut u32, arg1 as *mut u32),
         62 => {
             let non_dfl = slot.sigactions_non_dfl_mask();
             let blocked = slot.blocked();
@@ -2548,11 +2353,11 @@ fn try_dispatch_tier1_leaf(
             }
         }
         99 => {
-            let ext = slot.to_ext_cache();
+            let cg = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
             }
-            sys_sysinfo(arg0 as *mut u8, Some(&ext))
+            sys_sysinfo_on_cpu(cpu, pid, arg0 as *mut u8, cg)
         }
         127 if arg1 == 8 => {
             if slot.blocked_sig_seq() != crate::process::blocked_signal_seq()
@@ -2578,7 +2383,9 @@ fn try_dispatch_tier1_leaf(
             if arg0 == 0 || arg1 == 0 || arg2 == 0 {
                 Err(SyscallError::EFAULT)
             } else {
-                crate::usercopy::copy_to_user_u32_triple(
+                crate::usercopy::copy_to_user_u32_triple_on_cpu(
+                    cpu,
+                    pid,
                     arg0 as *mut u32,
                     uid_gid as u32,
                     arg1 as *mut u32,
@@ -2600,7 +2407,9 @@ fn try_dispatch_tier1_leaf(
             if arg0 == 0 || arg1 == 0 || arg2 == 0 {
                 Err(SyscallError::EFAULT)
             } else {
-                crate::usercopy::copy_to_user_u32_triple(
+                crate::usercopy::copy_to_user_u32_triple_on_cpu(
+                    cpu,
+                    pid,
                     arg0 as *mut u32,
                     (uid_gid >> 32) as u32,
                     arg1 as *mut u32,
@@ -2624,7 +2433,7 @@ fn try_dispatch_tier1_leaf(
                     let mut raw = [0u8; 16];
                     raw[0..8].copy_from_slice(&(cur as u64).to_ne_bytes());
                     raw[8..16].copy_from_slice(&(max as u64).to_ne_bytes());
-                    crate::usercopy::copy_to_user_safe(arg1 as *mut u8, &raw)
+                    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg1 as *mut u8, &raw)
                         .map(|()| 0)
                         .map_err(|_| SyscallError::EFAULT)
                 } else {
@@ -2657,7 +2466,7 @@ fn try_dispatch_tier1_leaf(
                         let mut raw = [0u8; 16];
                         raw[0..8].copy_from_slice(&(cur as u64).to_ne_bytes());
                         raw[8..16].copy_from_slice(&(max as u64).to_ne_bytes());
-                        crate::usercopy::copy_to_user_safe(arg3 as *mut u8, &raw)
+                        crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg3 as *mut u8, &raw)
                             .map(|()| 0)
                             .map_err(|_| SyscallError::EFAULT)
                     }
@@ -4004,12 +3813,18 @@ fn try_dispatch_tier1_leaf(
             }
         }
         151 => sys_mlockall(arg0 as i32),
-        152 => sys_munlockall(),
+        152 => sys_munlockall_on_cpu(cpu, pid),
         158 if (arg0 as i32) == 0x1003 || (arg0 as i32) == 0x1004 => {
-            sys_arch_prctl(arg0 as i32, arg1)
+            sys_arch_prctl_get_on_cpu(cpu, pid, arg0 as i32, arg1)
         }
         203 => sys_sched_setaffinity(arg0 as i32, arg1 as usize, arg2 as *const u8),
-        218 => sys_set_tid_address(arg0 as *mut i32, None),
+        218 => {
+            let ns_tid = slot.ns_tid();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            sys_set_tid_address_on_cpu(cpu, pid, arg0 as *mut i32, ns_tid)
+        }
         222 => sys_timer_create(arg0 as i32, arg1 as *const SigEvent, arg2 as *mut i32),
         223 => {
             let tgid = slot.tgid() as ProcessId;
@@ -4029,7 +3844,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            sys_timer_gettime_with_tgid(tgid, arg0 as i32, arg1 as *mut ITimerSpec)
+            sys_timer_gettime_on_cpu(cpu, pid, tgid, arg0 as i32, arg1 as *mut ITimerSpec)
         }
         225 => {
             let tgid = slot.tgid() as ProcessId;
@@ -4048,7 +3863,7 @@ fn try_dispatch_tier1_leaf(
         247 if ((arg3 as i32) & 1) != 0 => {
             sys_waitid(arg0 as i32, arg1 as i32, arg2 as *mut u8, arg3 as i32)
         }
-        273 => sys_set_robust_list(arg0 as *const u8, arg1 as usize),
+        273 => sys_set_robust_list_on_cpu(cpu, pid, arg0 as *const u8, arg1 as usize),
         274 => sys_get_robust_list(arg0 as i32, arg1 as *mut u64, arg2 as *mut u64),
         334 => sys_rseq(arg0, arg1 as u32, arg2 as i32, arg3 as u32),
         450 => {
@@ -4361,7 +4176,33 @@ fn try_dispatch_tier1_leaf(
                         sys_setpriority(which, who, prio)
                     }
                 }
-                160 => sys_setrlimit(arg0 as u32, arg1 as *const u8, None),
+                160 => {
+                    if arg0 as u32 == crate::process::RLIMIT_NOFILE as u32 && arg1 != 0 {
+                        let packed = slot.rlim_nofile_packed();
+                        let cur_cached = packed as u32;
+                        let max_cached = (packed >> 32) as u32;
+                        if cur_cached != u32::MAX && max_cached != u32::MAX {
+                            let mut raw = [0u8; 16];
+                            if crate::usercopy::copy_from_user_safe(&mut raw, arg1 as *const u8)
+                                .is_err()
+                            {
+                                Err(SyscallError::EFAULT)
+                            } else {
+                                let new_cur = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                                let new_max = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                                if new_cur == cur_cached as u64 && new_max == max_cached as u64 {
+                                    Ok(0)
+                                } else {
+                                    sys_setrlimit(arg0 as u32, arg1 as *const u8, None)
+                                }
+                            }
+                        } else {
+                            sys_setrlimit(arg0 as u32, arg1 as *const u8, None)
+                        }
+                    } else {
+                        sys_setrlimit(arg0 as u32, arg1 as *const u8, None)
+                    }
+                }
                 101 => {
                     let req = arg0 as i64;
                     let target = arg1 as i32;
@@ -4838,14 +4679,23 @@ fn try_dispatch_tier1_leaf(
             arg4 as usize,
         ),
         472 => sys_fchroot(arg0 as i32),
-        210 => sys_io_cancel(arg0, arg1 as *const u8, arg2 as *mut u8),
-        298 => sys_perf_event_open(
-            arg0 as *const u8,
-            arg1 as i32,
-            arg2 as i32,
-            arg3 as i32,
-            arg4,
-        ),
+        210 => sys_io_cancel_on_cpu(cpu, pid, arg0, arg1 as *const u8, arg2 as *mut u8),
+        298 => {
+            // PERF_VALID_FLAGS = 0x0f (FD_NO_GROUP|FD_OUTPUT|PID_CGROUP|FD_CLOEXEC)
+            if (arg4 & !0x0f) != 0 || ((arg1 as i32) == -1 && (arg2 as i32) == -1) {
+                Err(SyscallError::EINVAL)
+            } else if arg0 == 0 {
+                Err(SyscallError::EFAULT)
+            } else {
+                sys_perf_event_open(
+                    arg0 as *const u8,
+                    arg1 as i32,
+                    arg2 as i32,
+                    arg3 as i32,
+                    arg4,
+                )
+            }
+        }
         300 => sys_fanotify_init(arg0 as u32, arg1 as u32),
         301 => sys_fanotify_mark(
             arg0 as i32,
@@ -4911,7 +4761,14 @@ fn try_dispatch_tier1_leaf(
             slot.event_seq,
         ));
     }
-    if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
+    let exit_idle = (cpu_local::syscall_fast_blockers()
+        & (cpu_local::SYSCALL_BLOCKER_DEFERRED_MASK | cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE))
+        == 0
+        && cpu_local::try_current_cpu_id_and_data_gs_unchecked().is_some_and(|(_, p)| {
+            !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
+                && p.sched_pending_flags.load(core::sync::atomic::Ordering::Acquire) == 0
+        });
+    if !exit_idle {
         crate::scheduler_hook::reschedule_if_needed_syscall_return();
     }
     trace::increment_syscall_entry_and_exit_on_cpu(cpu);

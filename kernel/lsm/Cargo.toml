@@ -17,12 +17,14 @@ spin = "0.9"
 # Callbacks are used to get current process context
 cap = { path = "../cap" }
 audit = { path = "../audit" }
+cpu_local = { path = "../cpu_local" }
 drivers = { path = "../drivers" }
 
 # TD-LSM-1: hosted tests link `mm` (through `cap`) without its kernel
 # #[global_allocator].
 [dev-dependencies]
 mm = { path = "../mm", features = ["host_harness"] }
+cpu_local = { path = "../cpu_local", features = ["host_harness"] }
 
 [features]
 default = []

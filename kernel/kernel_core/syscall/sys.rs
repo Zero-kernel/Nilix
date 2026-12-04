@@ -1342,7 +1342,9 @@ fn build_sysinfo(cached_cgroup_id: Option<crate::cgroup::CgroupId>) -> SysInfo {
         }
     }
 
-    let (free_pages, total_pages) = mm::buddy_allocator::free_and_total_pages().unwrap_or((0, 0));
+    let (free_pages, total_pages) = mm::buddy_allocator::free_and_total_pages_fast()
+        .or_else(mm::buddy_allocator::free_and_total_pages)
+        .unwrap_or((0, 0));
     let totalram = (total_pages as u64).saturating_mul(4096);
     let freeram = (free_pages as u64).saturating_mul(4096);
     let bufferram = mm::page_cache::PAGE_CACHE.nr_pages().saturating_mul(4096);
@@ -1366,6 +1368,23 @@ fn build_sysinfo(cached_cgroup_id: Option<crate::cgroup::CgroupId>) -> SysInfo {
     }
 }
 
+/// `sysinfo(info)` (Linux x86_64 syscall 99) fast `on_cpu` variant.
+pub(super) fn sys_sysinfo_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    info_ptr: *mut u8,
+    cgroup_id: crate::cgroup::CgroupId,
+) -> SyscallResult {
+    if info_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let info = build_sysinfo(Some(cgroup_id));
+    let bytes = info.to_le_bytes();
+    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, info_ptr, &bytes)
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
+}
+
 /// `sysinfo(info)` (Linux x86_64 syscall 99).
 pub(super) fn sys_sysinfo(
     info_ptr: *mut u8,
@@ -1378,6 +1397,39 @@ pub(super) fn sys_sysinfo(
     let bytes = info.to_le_bytes();
     crate::usercopy::copy_to_user_safe(info_ptr, &bytes).map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
+}
+
+/// `times(buf)` (Linux x86_64 syscall 100) fast `on_cpu` variant.
+pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> SyscallResult {
+    let now_ticks = crate::time::get_ticks();
+    if !buf_ptr.is_null() {
+        let (tgid, self_ticks, single_member) =
+            crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
+                (p.tgid, p.cpu_time, p.thread_group.members() <= 1)
+            })
+            .or_else(|| {
+                crate::process::with_process_ref(pid, |proc_arc| {
+                    let p = proc_arc.lock();
+                    (p.tgid, p.cpu_time, p.thread_group.members() <= 1)
+                })
+            })
+            .ok_or(SyscallError::ESRCH)?;
+        let group_ticks = if single_member {
+            self_ticks
+        } else {
+            thread_group_cpu_ticks(tgid)
+        };
+        let tms = Tms {
+            tms_utime: group_ticks as i64,
+            tms_stime: 0,
+            tms_cutime: 0,
+            tms_cstime: 0,
+        };
+        let bytes = tms.to_le_bytes();
+        crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf_ptr, &bytes)
+            .map_err(|_| SyscallError::EFAULT)?;
+    }
+    Ok(now_ticks as usize)
 }
 
 /// `times(buf)` (Linux x86_64 syscall 100).
@@ -1697,6 +1749,44 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
 ///
 /// Writes the current logical CPU ID to `*cpu` (if non-NULL) and NUMA node `0`
 /// to `*node` (if non-NULL). `tcache` is deprecated and ignored per Linux ABI.
+#[inline]
+pub(super) fn sys_getcpu_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    cpu_ptr: *mut u32,
+    node_ptr: *mut u32,
+) -> SyscallResult {
+    let cpu_id = cpu as u32;
+    let node_id = 0u32;
+
+    if !cpu_ptr.is_null() && !node_ptr.is_null() {
+        crate::usercopy::copy_to_user_u32_pair_on_cpu(
+            cpu, pid, cpu_ptr, cpu_id, node_ptr, node_id,
+        )
+        .map_err(|_| SyscallError::EFAULT)?;
+        return Ok(0);
+    }
+    if !cpu_ptr.is_null() {
+        crate::usercopy::copy_to_user_safe_on_cpu(
+            cpu,
+            pid,
+            cpu_ptr as *mut u8,
+            &cpu_id.to_le_bytes(),
+        )
+        .map_err(|_| SyscallError::EFAULT)?;
+    }
+    if !node_ptr.is_null() {
+        crate::usercopy::copy_to_user_safe_on_cpu(
+            cpu,
+            pid,
+            node_ptr as *mut u8,
+            &node_id.to_le_bytes(),
+        )
+        .map_err(|_| SyscallError::EFAULT)?;
+    }
+    Ok(0)
+}
+
 pub(super) fn sys_getcpu(cpu_ptr: *mut u32, node_ptr: *mut u32, _tcache: usize) -> SyscallResult {
     let cpu_id = cpu_local::current_cpu_id() as u32;
     let node_id = 0u32;

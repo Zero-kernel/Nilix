@@ -1579,6 +1579,54 @@ fn run_ap_test_probe_if_targeted(this_cpu: usize) {
     }
 }
 
+/// Optional idle-loop background work callback (e.g. parallel audit HMAC batch
+/// draining on idle APs without stealing time from busy user tasks).
+static IDLE_BG_WORK_PENDING_CB: spin::Once<fn() -> bool> = spin::Once::new();
+static IDLE_BG_WORK_RUN_CB: spin::Once<fn()> = spin::Once::new();
+
+pub fn register_idle_background_work(pending: fn() -> bool, run: fn()) {
+    IDLE_BG_WORK_PENDING_CB.call_once(|| pending);
+    IDLE_BG_WORK_RUN_CB.call_once(|| run);
+}
+
+#[inline(always)]
+fn idle_bg_work_pending() -> bool {
+    IDLE_BG_WORK_PENDING_CB.get().is_some_and(|cb| cb())
+}
+
+#[inline(always)]
+fn run_idle_bg_work_if_pending() {
+    if idle_bg_work_pending() {
+        if let Some(&run) = IDLE_BG_WORK_RUN_CB.get() {
+            run();
+        }
+    }
+}
+
+/// Wake an idle peer CPU (excluding `self_cpu`) via reschedule IPI so it can
+/// service registered idle background work (e.g. audit batch drain).
+/// Returns `true` iff an idle peer CPU was found and kicked.
+pub fn kick_idle_peer_for_background_work(self_cpu: usize) -> bool {
+    if let Some(peer) = cpu_local::pick_idle_helper_peer(self_cpu) {
+        crate::ipi::send_ipi(peer, crate::ipi::IpiType::Reschedule);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+pub fn mark_current_cpu_idle_helper() -> usize {
+    let cpu = cpu_local::current_cpu_id();
+    cpu_local::mark_cpu_idle_helper(cpu);
+    cpu
+}
+
+#[inline(always)]
+pub fn clear_cpu_idle_helper(cpu: usize) {
+    cpu_local::clear_cpu_idle_helper(cpu);
+}
+
 fn ap_idle_loop() -> ! {
     let mut process_deferred_ready_acknowledged = false;
     loop {
@@ -1647,14 +1695,18 @@ fn ap_idle_loop() -> ! {
         // published for this CPU's queue since the snapshot (C3 repair 3) or
         // the check below finds work; the loop then runs again.
         if process_deferred_ready {
+            run_idle_bg_work_if_pending();
+            cpu_local::mark_cpu_idle_helper(this_cpu);
             kernel_core::wait_kick::halt_until_event(
                 snapshot,
                 kernel_core::wait_kick::HaltSite::Idle,
                 || {
                     cpu_local::current_cpu().need_resched.load(Ordering::SeqCst)
+                        || idle_bg_work_pending()
                         || AP_TEST_PROBE_TARGET_CPU.load(Ordering::SeqCst) == this_cpu
                 },
             );
+            cpu_local::clear_cpu_idle_helper(this_cpu);
         } else {
             // close the publication-to-halt race. If readiness
             // became visible after the IRQ-enabled check above, loop back

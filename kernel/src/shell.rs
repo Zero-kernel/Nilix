@@ -219,18 +219,19 @@ impl Shell {
                 // uncharges) and yield to any Ready user process before
                 // halting until the next interrupt.
                 kernel_core::reschedule_if_needed();
-                // G8: a task that exits or is killed while another is
-                // Ready hands the CPU back here with need_resched set; loop to
-                // the drain and that task at once instead of waiting a tick.
-                // C3 repair 3: the check and the halt are now atomic (as on
-                // the APs), so an IPI between them is no longer lost until the
-                // next tick, and a wake for this CPU's queue since the
-                // snapshot also stops the halt.
+                if audit::has_background_drain_requested() {
+                    audit::try_background_drain();
+                }
+                let this_cpu = arch::smp::mark_current_cpu_idle_helper();
                 kernel_core::wait_kick::halt_until_event(
                     snapshot,
                     kernel_core::wait_kick::HaltSite::Idle,
-                    || arch::current_cpu().need_resched.load(Ordering::SeqCst),
+                    || {
+                        arch::current_cpu().need_resched.load(Ordering::SeqCst)
+                            || audit::has_background_drain_requested()
+                    },
                 );
+                arch::smp::clear_cpu_idle_helper(this_cpu);
             }
         }
 
@@ -687,11 +688,18 @@ pub fn init_and_run() -> ! {
     loop {
         let snapshot = kernel_core::wait_kick::snapshot();
         kernel_core::reschedule_if_needed();
-        // C3 repair 3 (#90): an atomic check and halt, as in the shell loop.
+        if audit::has_background_drain_requested() {
+            audit::try_background_drain();
+        }
+        let this_cpu = arch::smp::mark_current_cpu_idle_helper();
         kernel_core::wait_kick::halt_until_event(
             snapshot,
             kernel_core::wait_kick::HaltSite::Idle,
-            || arch::current_cpu().need_resched.load(Ordering::SeqCst),
+            || {
+                arch::current_cpu().need_resched.load(Ordering::SeqCst)
+                    || audit::has_background_drain_requested()
+            },
         );
+        arch::smp::clear_cpu_idle_helper(this_cpu);
     }
 }

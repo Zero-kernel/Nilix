@@ -197,28 +197,38 @@ pub(super) fn sys_personality_fast_on_cpu(
     pid: ProcessId,
     persona: u64,
 ) -> Option<SyscallResult> {
-    let prev = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+    let (prev, changed) = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
         let old = proc.personality;
-        if (persona as u32) != u32::MAX {
+        let mut mutated = false;
+        if (persona as u32) != u32::MAX && old != persona as u32 {
             proc.personality = persona as u32;
+            mutated = true;
         }
-        old
+        (old, mutated)
     })?;
+    if changed {
+        crate::process::bump_syscall_slow_event_seq();
+    }
     Some(Ok(prev as usize))
 }
 
 /// personality(135) - get or set the process execution domain.
 pub(super) fn sys_personality(persona: u64) -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let prev = crate::process::with_process_ref(pid, |process| {
+    let (prev, changed) = crate::process::with_process_ref(pid, |process| {
         let mut proc = process.lock();
         let old = proc.personality;
-        if (persona as u32) != u32::MAX {
+        let mut mutated = false;
+        if (persona as u32) != u32::MAX && old != persona as u32 {
             proc.personality = persona as u32;
+            mutated = true;
         }
-        old
+        (old, mutated)
     })
     .ok_or(SyscallError::ESRCH)?;
+    if changed {
+        crate::process::bump_syscall_slow_event_seq();
+    }
     Ok(prev as usize)
 }
 

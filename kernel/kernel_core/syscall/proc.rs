@@ -4852,6 +4852,28 @@ pub(super) fn sys_gettid() -> SyscallResult {
 /// 返回调用进程的 TID（当前等于 PID）
 ///
 /// PID Namespace: Returns the namespace-local TID.
+pub(super) fn sys_set_tid_address_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tidptr: *mut i32,
+    cached_ns_tid: u64,
+) -> SyscallResult {
+    if !tidptr.is_null() {
+        validate_user_ptr_mut(tidptr as *mut u8, mem::size_of::<i32>())?;
+    }
+    if let Some(ns_tid) = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        proc.clear_child_tid = tidptr as u64;
+        if cached_ns_tid != 0 {
+            Some(cached_ns_tid as ProcessId)
+        } else {
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+        }
+    }) {
+        return ns_tid.ok_or(SyscallError::EFAULT);
+    }
+    sys_set_tid_address(tidptr, None)
+}
+
 pub(super) fn sys_set_tid_address(
     tidptr: *mut i32,
     entry_proc: Option<&ProcessArc>,
@@ -4993,6 +5015,39 @@ pub(super) fn sys_get_robust_list(
 /// # Returns
 ///
 /// 成功返回 0
+pub(super) fn sys_set_robust_list_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    head: *const u8,
+    len: usize,
+) -> SyscallResult {
+    const ROBUST_LIST_HEAD_SIZE: usize = 24;
+    if head.is_null() {
+        if crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+            proc.robust_list_head = 0;
+            proc.robust_list_len = 0;
+        })
+        .is_some()
+        {
+            return Ok(0);
+        }
+        return sys_set_robust_list(head, len);
+    }
+    if len != ROBUST_LIST_HEAD_SIZE {
+        return Err(SyscallError::EINVAL);
+    }
+    validate_user_ptr(head, len)?;
+    if crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        proc.robust_list_head = head as u64;
+        proc.robust_list_len = len;
+    })
+    .is_some()
+    {
+        return Ok(0);
+    }
+    sys_set_robust_list(head, len)
+}
+
 pub(super) fn sys_set_robust_list(head: *const u8, len: usize) -> SyscallResult {
     /// Linux robust_list_head 结构大小
     /// struct robust_list_head {

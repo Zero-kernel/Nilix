@@ -1300,6 +1300,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             // Register kernel timestamp provider so audit events
             // get real timestamps instead of 0.
             audit::register_timestamp_callback(kernel_core::time::current_timestamp_ms);
+            arch::smp::register_idle_background_work(
+                audit::has_background_drain_requested,
+                audit::try_background_drain,
+            );
+            audit::register_background_drain_kick(arch::smp::kick_idle_peer_for_background_work);
 
             // A.3: Register audit snapshot authorizer (capability gate)
             // Policy: Allow root (euid == 0) OR holders of CAP_AUDIT_READ

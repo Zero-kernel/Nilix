@@ -4122,7 +4122,7 @@ pub(super) fn sys_ftruncate(fd: i32, length: i64) -> SyscallResult {
 /// Non-blocking Tier-1 `flock(73)` probe (never sleeps; returns `None` when contended or slow).
 #[inline(never)]
 pub(super) fn sys_try_flock_nonblock_fast(fd: i32, operation: i32) -> Option<SyscallResult> {
-    let cb = get_vfs_wave8_callbacks().ok()?;
+    let cb = get_vfs_modern_mount_callbacks().ok()?;
     (cb.try_flock_nonblock)(fd, operation).map(|r| r.map(|()| 0))
 }
 
@@ -5630,6 +5630,7 @@ pub(super) fn sys_sendfile_fast_on_cpu(
                 return Some(Ok((0usize, 0u64)));
             }
             // SAFETY: `try_pread_fast_uninit` initialized `stack[..n]`.
+            // lint-repr-c-copy: allow (raw initialized byte buffer)
             let bytes = core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n);
             if let Some(res) = out_desc.try_write_pipe_fast(bytes) {
                 return Some(res);
@@ -5706,6 +5707,7 @@ pub(super) fn sys_copy_file_range_fast_on_cpu(
                 return Some(Ok(0usize));
             }
             // SAFETY: `try_pread_fast_uninit` initialized `stack[..n]`.
+            // lint-repr-c-copy: allow (raw initialized byte buffer)
             let bytes = core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n);
             out_desc.try_pwrite_fast(off_out, bytes, true)
         })
@@ -5769,6 +5771,7 @@ pub(super) fn sys_splice_fast_on_cpu(
                 return Some(Ok((0usize, 0u64)));
             }
             // SAFETY: `try_pread_fast_uninit` initialized `stack[..n]`.
+            // lint-repr-c-copy: allow (raw initialized byte buffer)
             let bytes = core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n);
             out_desc.try_write_pipe_fast(bytes)
         })
@@ -5824,6 +5827,7 @@ pub(super) fn sys_tee_fast_on_cpu(
                 return Some(Ok((0usize, 0u64)));
             }
             // SAFETY: `try_peek_pipe_fast_uninit` initialized `stack[..n]`.
+            // lint-repr-c-copy: allow (raw initialized byte buffer)
             let bytes = core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n);
             out_desc.try_write_pipe_fast(bytes)
         })
@@ -5903,6 +5907,7 @@ pub(super) fn sys_vmsplice_fast_on_cpu(
         return Some(Ok(0));
     }
     // SAFETY: `copy_from_user_uninit` initialized `stack[..off]`.
+    // lint-repr-c-copy: allow (raw initialized byte buffer)
     let bytes = unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), off) };
     let step = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {

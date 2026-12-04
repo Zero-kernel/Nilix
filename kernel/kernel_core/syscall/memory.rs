@@ -10461,6 +10461,28 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
 }
 
 /// `munlockall(2)` - unlock all process mappings.
+pub(super) fn sys_munlockall_on_cpu(cpu: usize, pid: ProcessId) -> SyscallResult {
+    if let Some(res) = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let mut mm = proc.mm.lock();
+        if mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
+        if mm.locked_vm_bytes != 0 {
+            for (_, slot) in mm.mmap_regions.iter_mut() {
+                if slot.is_mlocked() {
+                    *slot = slot.without_mlocked();
+                }
+            }
+            mm.locked_vm_bytes = 0;
+        }
+        mm.mlockall_flags = 0;
+        Ok(0)
+    }) {
+        return res;
+    }
+    sys_munlockall()
+}
+
 pub(super) fn sys_munlockall() -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;

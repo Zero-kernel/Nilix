@@ -426,6 +426,7 @@ version = "0.1.0"
 dependencies = [
  "audit",
  "cap",
+ "cpu_local",
  "drivers",
  "mm",
  "spin 0.9.9",

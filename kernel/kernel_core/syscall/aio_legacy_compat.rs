@@ -1004,6 +1004,35 @@ pub(super) fn sys_io_pgetevents(
 }
 
 /// io_cancel(210) - attempt to cancel an in-flight AIO operation.
+pub(super) fn sys_io_cancel_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    ctx_id: u64,
+    iocb_ptr: *const u8,
+    result_ptr: *mut u8,
+) -> SyscallResult {
+    if ctx_id == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let found = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let mm = proc.mm.lock();
+        mm.aio_contexts.as_slice().iter().any(|(id, _)| *id == ctx_id)
+    });
+    match found {
+        Some(true) => {}
+        Some(false) => return Err(SyscallError::EINVAL),
+        None => {
+            let _ctx = lookup_aio_ctx(ctx_id)?;
+        }
+    }
+    if iocb_ptr.is_null() || result_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let mut probe = [0u8; 64];
+    crate::usercopy::copy_from_user_safe(&mut probe, iocb_ptr).map_err(|_| SyscallError::EFAULT)?;
+    Err(SyscallError::EAGAIN)
+}
+
 pub(super) fn sys_io_cancel(
     ctx_id: u64,
     iocb_ptr: *const u8,

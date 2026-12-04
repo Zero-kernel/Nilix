@@ -989,6 +989,7 @@ static ACTIVE_IS_PERMISSIVE: core::sync::atomic::AtomicBool =
 fn publish_policy_slot(slot_ptr: *mut PolicySlot, has_syscall_hooks: bool, is_permissive: bool) {
     if !is_permissive {
         ACTIVE_IS_PERMISSIVE.store(false, Ordering::SeqCst);
+        cpu_local::set_syscall_fast_blocker(cpu_local::SYSCALL_BLOCKER_LSM_NON_PERMISSIVE);
     }
     if has_syscall_hooks {
         ACTIVE_HAS_SYSCALL_HOOKS.store(true, Ordering::SeqCst);
@@ -999,6 +1000,7 @@ fn publish_policy_slot(slot_ptr: *mut PolicySlot, has_syscall_hooks: bool, is_pe
     }
     if is_permissive {
         ACTIVE_IS_PERMISSIVE.store(true, Ordering::SeqCst);
+        cpu_local::clear_syscall_fast_blocker(cpu_local::SYSCALL_BLOCKER_LSM_NON_PERMISSIVE);
     }
 }
 
@@ -2456,6 +2458,10 @@ pub fn init() {
         let slot_ptr = &PERMISSIVE_SLOT as *const PolicySlot as *mut PolicySlot;
         let _guard = USER_POLICY_SLOT.lock();
         publish_policy_slot(slot_ptr, PERMISSIVE.has_syscall_hooks(), true);
+    }
+    #[cfg(not(feature = "lsm"))]
+    {
+        cpu_local::clear_syscall_fast_blocker(cpu_local::SYSCALL_BLOCKER_LSM_NON_PERMISSIVE);
     }
 }
 

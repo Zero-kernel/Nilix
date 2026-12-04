@@ -3877,6 +3877,7 @@ impl SocketTable {
         let enqueued = &self.port_uncharge_seq;
         if self.port_uncharge_pending.lock().enqueue(cgid, n, enqueued) {
             GLOBAL_PORT_UNCHARGE_PENDING.store(true, Ordering::Release);
+            cpu_local::set_syscall_fast_blocker(cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE);
             return;
         }
         if self
@@ -3885,6 +3886,7 @@ impl SocketTable {
             .enqueue(cgid, n, enqueued)
         {
             GLOBAL_PORT_UNCHARGE_PENDING.store(true, Ordering::Release);
+            cpu_local::set_syscall_fast_blocker(cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE);
             return;
         }
         PORT_UNCHARGE_ACCOUNTING_FAULT.store(true, Ordering::Release);
@@ -3912,8 +3914,10 @@ impl SocketTable {
         self.drain_port_uncharge_tiers();
         self.port_uncharge_drain_finish(enqueued);
         GLOBAL_PORT_UNCHARGE_PENDING.store(false, Ordering::SeqCst);
+        cpu_local::clear_syscall_fast_blocker(cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE);
         if self.has_pending_port_uncharges() {
             GLOBAL_PORT_UNCHARGE_PENDING.store(true, Ordering::Release);
+            cpu_local::set_syscall_fast_blocker(cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE);
         }
     }
 

@@ -227,6 +227,32 @@ pub(super) fn startup_clockid_supported(clockid: i32) -> bool {
 /// `CLOCK_REALTIME` / `CLOCK_REALTIME_COARSE` return wall-clock Unix
 /// epoch nanoseconds (seeded from CMOS RTC at boot); monotonic/boottime clocks
 /// return nanosecond monotonic uptime (HPET 64-bit counter with 1 kHz fallback).
+#[inline]
+pub(super) fn sys_clock_gettime_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    clockid: i32,
+    tp: *mut TimeSpec,
+) -> SyscallResult {
+    if tp.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let ns = read_clock_ns(clockid)?;
+    let timespec = timespec_from_ns(ns);
+
+    // lint-repr-c-copy: allow (no-padding: TimeSpec {i64,i64} = 16 bytes)
+    let tp_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &timespec as *const TimeSpec as *const u8,
+            core::mem::size_of::<TimeSpec>(),
+        )
+    };
+    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, tp as *mut u8, tp_bytes)
+        .map_err(|_| SyscallError::EFAULT)?;
+
+    Ok(0)
+}
+
 pub(super) fn sys_clock_gettime(clockid: i32, tp: *mut TimeSpec) -> SyscallResult {
     if tp.is_null() {
         return Err(SyscallError::EFAULT);
@@ -815,6 +841,30 @@ pub(super) fn sys_timer_gettime(timerid: i32, curr_value: *mut ITimerSpec) -> Sy
 }
 
 #[inline]
+pub(super) fn sys_timer_gettime_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: ProcessId,
+    timerid: i32,
+    curr_value: *mut ITimerSpec,
+) -> SyscallResult {
+    if curr_value.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let (iv_ns, rem_ns) = crate::time::gettime_posix_timer(tgid, timerid)?;
+    let out = itimerspec_from_ns(iv_ns, rem_ns);
+    // lint-repr-c-copy: allow (ITimerSpec is 32B #[repr(C)] no padding; kernel→user)
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &out as *const ITimerSpec as *const u8,
+            core::mem::size_of::<ITimerSpec>(),
+        )
+    };
+    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, curr_value as *mut u8, bytes)
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
+}
+
 pub(super) fn sys_timer_gettime_with_tgid(
     tgid: ProcessId,
     timerid: i32,

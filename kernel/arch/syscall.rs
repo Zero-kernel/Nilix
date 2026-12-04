@@ -1242,6 +1242,12 @@ extern "C" fn syscall_dispatcher_bridge_slow(
     arg4: u64,
     arg5: u64,
 ) -> i64 {
+    // Re-enable interrupts for Tier-1 / full syscalls (deferred past Tier-0
+    // zero-call, zero-fault, zero-lock leaves to avoid a ~20 ns `sti`+`cli`
+    // round-trip on ~10 ns register-only syscalls).
+    unsafe {
+        asm!("sti", options(nomem, nostack, preserves_flags));
+    }
     let ret = kernel_core::syscall::syscall_dispatcher_tier1_or_full(
         syscall_num,
         arg0,
@@ -1257,10 +1263,53 @@ extern "C" fn syscall_dispatcher_bridge_slow(
     syscall_return_check_tf_inline(ret)
 }
 
+/// Cold reload path for rare Tier-0 bailouts (cache miss, pending signal/resched,
+/// or non-zero arg0). Taking zero arguments lets `syscall_dispatcher_bridge_tier0`
+/// use all 9 caller-saved registers without spilling any callee-saved registers.
+#[cold]
+#[inline(never)]
+extern "C" fn syscall_dispatcher_bridge_reload_slow() -> i64 {
+    let fp: u64;
+    unsafe {
+        asm!(
+            "mov {fp}, qword ptr gs:[{off_fp}]",
+            fp = out(reg) fp,
+            off_fp = const PERCPU_FRAME_PTR_OFFSET,
+            options(nostack, readonly, preserves_flags),
+        );
+        let f = &*(fp as *const SyscallFrame);
+        syscall_dispatcher_bridge_slow(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9)
+    }
+}
+
+/// Zero-spill Tier-0 leaf handler: runs with `IF=0` (~10 ns, zero locks, zero
+/// user memory accesses, zero faults); `try_dispatch_tier0_leaf` already verified
+/// `cpu_local::syscall_fast_blockers() == 0` (which proves `PENDING_SYSCALL_IRETQ_COUNT == 0`),
+/// so on hit only the `RFLAGS.TF` check runs before returning.
+///
+/// Shares the exact 7-arg C ABI signature with `syscall_dispatcher_bridge` so
+/// LLVM emits pure sibling `jmp` tail-calls for BOTH `tier0` and `slow`.
+#[inline(never)]
+extern "C" fn syscall_dispatcher_bridge_tier0(
+    syscall_num: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    _arg3: u64,
+    _arg4: u64,
+    _arg5: u64,
+) -> i64 {
+    if let Some(ret) = kernel_core::syscall::try_dispatch_tier0_leaf(syscall_num, arg0, arg1, arg2)
+    {
+        return syscall_return_check_tf_inline(ret);
+    }
+    syscall_dispatcher_bridge_reload_slow()
+}
+
 /// 系统调用分发器桥接
 ///
-/// 将 C ABI 调用转发到 Rust 的 syscall_dispatcher；Tier-0 零调用叶子系统调用
-/// 以零压栈/零栈帧内联返回，其余系统调用通过同 ABI 尾调用 `jmp` 进入慢路径。
+/// 将 C ABI 调用转发到 Rust 的 syscall_dispatcher；仅查单表判断 Tier-0 候选后
+/// 零压栈尾调用 `syscall_dispatcher_bridge_tier0` 或 `syscall_dispatcher_bridge_slow`。
 ///
 /// # Safety
 ///
@@ -1275,12 +1324,16 @@ extern "C" fn syscall_dispatcher_bridge(
     arg4: u64,
     arg5: u64,
 ) -> i64 {
-    if let Some(ret) = kernel_core::syscall::try_dispatch_tier0_leaf(syscall_num, arg0, arg1, arg2)
-    {
-        if kernel_core::process::has_pending_syscall_iretq() {
-            return syscall_return_pending_iretq_cold(ret);
-        }
-        return syscall_return_check_tf_inline(ret);
+    if kernel_core::syscall::is_tier0_candidate(syscall_num) {
+        return syscall_dispatcher_bridge_tier0(
+            syscall_num,
+            arg0,
+            arg1,
+            arg2,
+            arg3,
+            arg4,
+            arg5,
+        );
     }
     syscall_dispatcher_bridge_slow(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
 }
@@ -1626,8 +1679,8 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         // ========================================
         // System V AMD64 ABI: rdi, rsi, rdx, rcx, r8, r9, [stack]
         // syscall_dispatcher(num, arg0, arg1, arg2, arg3, arg4, arg5)
-
-        "sti",                                      // 启用中断
+        // Note: `sti` is deferred into `syscall_dispatcher_bridge_slow` so
+        // ~10 ns lock-free/fault-free Tier-0 leaves avoid `sti`+`cli` round-trip.
 
         // Z-2 fix: 栈对齐修复
         // 当前 RSP 是 16B 对齐（frame 和 FPU 区都是 16 的倍数）

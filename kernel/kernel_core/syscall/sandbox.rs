@@ -869,6 +869,40 @@ pub(super) fn validate_user_segment_base(addr: u64) -> Result<(), SyscallError> 
 /// # Returns
 ///
 /// 成功返回 0，失败返回错误码
+/// Fast `on_cpu` path for `arch_prctl(ARCH_GET_FS | ARCH_GET_GS)` avoiding
+/// global `PROCESS_TABLE` RwLock acquisition.
+pub(super) fn sys_arch_prctl_get_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    code: i32,
+    addr: u64,
+) -> SyscallResult {
+    if addr == 0 || addr >= USER_SPACE_TOP as u64 {
+        return Err(SyscallError::EFAULT);
+    }
+    let base = crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
+        if code == ARCH_GET_FS {
+            p.fs_base
+        } else {
+            p.gs_base
+        }
+    })
+    .or_else(|| {
+        crate::process::with_process_ref(pid, |p| {
+            let proc = p.lock();
+            if code == ARCH_GET_FS {
+                proc.fs_base
+            } else {
+                proc.gs_base
+            }
+        })
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, addr as *mut u8, &base.to_ne_bytes())
+        .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
+}
+
 pub(super) fn sys_arch_prctl(code: i32, addr: u64) -> SyscallResult {
     use x86_64::registers::model_specific::Msr;
 

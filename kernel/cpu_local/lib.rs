@@ -641,7 +641,11 @@ pub fn select_identity_method() -> IdentityMethod {
         Ordering::AcqRel,
         Ordering::Acquire,
     );
-    identity_method()
+    let chosen = identity_method();
+    if chosen == IdentityMethod::GsBase {
+        clear_syscall_fast_blocker(SYSCALL_BLOCKER_NOT_GS_IDENTITY);
+    }
+    chosen
 }
 
 /// The timer tick's cross-check: the id the lookup gives must be the CPU the
@@ -1445,6 +1449,187 @@ pub fn try_current_cpu_gs_fast() -> Option<&'static PerCpuData> {
     #[cfg(feature = "host_harness")]
     {
         PER_CPU_DATA.get_cpu(0)
+    }
+}
+
+/// Pure inline `GsBase` `(cpu_id, &'static PerCpuData)` lookup for callers that
+/// have already verified `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0` (so `GsBase`
+/// identity is guaranteed active without re-loading `IDENTITY_METHOD`).
+#[inline(always)]
+pub fn try_current_cpu_id_and_data_gs_unchecked() -> Option<(usize, &'static PerCpuData)> {
+    #[cfg(not(feature = "host_harness"))]
+    {
+        let cpu = identity_value_cpu(read_gs_encoded_cpu_id())?;
+        let ptr = read_gs_per_cpu_data_ptr();
+        if !ptr.is_null() {
+            // SAFETY: `publish_gs_identity` verified `gs:[GS_PER_CPU_DATA_PTR_OFFSET]`
+            // equals `PER_CPU_DATA.get_cpu(cpu_id)` (immortal heap-allocated slot).
+            return Some((cpu, unsafe { &*ptr }));
+        }
+        None
+    }
+    #[cfg(feature = "host_harness")]
+    {
+        Some((0, PER_CPU_DATA.get_cpu(0)?))
+    }
+}
+
+/// Bitmask constants packed into `GLOBAL_SYSCALL_FAST_STATE.blockers`:
+/// - Bits `0..31`: `DEFERRED_WORK_BITS` (bit 31 = `DEFERRED_BIT_NOT_READY`)
+/// - Bit `32`: `SYSCALL_BLOCKER_NOT_GS_IDENTITY` (1 until `IdentityMethod::GsBase` active)
+/// - Bit `33`: `SYSCALL_BLOCKER_LSM_NON_PERMISSIVE` (1 unless LSM is `PermissivePolicy`)
+/// - Bit `34`: `SYSCALL_BLOCKER_AUDIT_ALL` (1 when `SyscallAuditMode::All`)
+/// - Bit `35`: `SYSCALL_BLOCKER_PORT_UNCHARGE` (1 when deferred port uncharges pending)
+/// - Bits `40..63`: `PENDING_SYSCALL_IRETQ_COUNT` (24-bit saturating counter)
+pub const SYSCALL_BLOCKER_DEFERRED_MASK: u64 = 0xFFFF_FFFF;
+pub const SYSCALL_BLOCKER_DEFERRED_NOT_READY: u64 = 1u64 << 31;
+pub const SYSCALL_BLOCKER_NOT_GS_IDENTITY: u64 = 1u64 << 32;
+pub const SYSCALL_BLOCKER_LSM_NON_PERMISSIVE: u64 = 1u64 << 33;
+pub const SYSCALL_BLOCKER_AUDIT_ALL: u64 = 1u64 << 34;
+pub const SYSCALL_BLOCKER_PORT_UNCHARGE: u64 = 1u64 << 35;
+pub const SYSCALL_BLOCKER_ENTRY_MASK: u64 =
+    SYSCALL_BLOCKER_NOT_GS_IDENTITY | SYSCALL_BLOCKER_LSM_NON_PERMISSIVE | SYSCALL_BLOCKER_AUDIT_ALL;
+pub const SYSCALL_BLOCKER_IRETQ_SHIFT: u32 = 40;
+const SYSCALL_BLOCKER_IRETQ_UNIT: u64 = 1u64 << SYSCALL_BLOCKER_IRETQ_SHIFT;
+const SYSCALL_BLOCKER_IRETQ_MAX: u64 = 0x00FF_FFFFu64 << SYSCALL_BLOCKER_IRETQ_SHIFT;
+
+/// Coalesced single-cache-line global fast-path gate state for Tier-0 / Tier-1
+/// syscall entry and exit. When `blockers == 0`, GS identity is active, LSM is
+/// permissive no-op, audit mode != All, deferred work == 0, port uncharges == 0,
+/// and pending syscall IRETQ count == 0 — checked in ONE single 64-bit load,
+/// with `slow_event_seq` on the exact same 64-byte cache line.
+#[repr(C, align(64))]
+struct GlobalSyscallFastState {
+    blockers: AtomicU64,
+    slow_event_seq: AtomicU64,
+}
+
+#[cfg(not(feature = "host_harness"))]
+const INITIAL_SYSCALL_BLOCKERS: u64 = SYSCALL_BLOCKER_DEFERRED_NOT_READY
+    | SYSCALL_BLOCKER_NOT_GS_IDENTITY
+    | SYSCALL_BLOCKER_LSM_NON_PERMISSIVE;
+
+#[cfg(feature = "host_harness")]
+const INITIAL_SYSCALL_BLOCKERS: u64 = SYSCALL_BLOCKER_DEFERRED_NOT_READY;
+
+static GLOBAL_SYSCALL_FAST_STATE: GlobalSyscallFastState = GlobalSyscallFastState {
+    blockers: AtomicU64::new(INITIAL_SYSCALL_BLOCKERS),
+    slow_event_seq: AtomicU64::new(1),
+};
+
+#[inline(always)]
+pub fn syscall_fast_blockers() -> u64 {
+    GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub fn set_syscall_fast_blocker(bits: u64) {
+    GLOBAL_SYSCALL_FAST_STATE
+        .blockers
+        .fetch_or(bits, Ordering::SeqCst);
+}
+
+#[inline(always)]
+pub fn clear_syscall_fast_blocker(bits: u64) {
+    GLOBAL_SYSCALL_FAST_STATE
+        .blockers
+        .fetch_and(!bits, Ordering::SeqCst);
+}
+
+#[inline(always)]
+pub fn deferred_work_bits_raw() -> u32 {
+    (GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire) & SYSCALL_BLOCKER_DEFERRED_MASK)
+        as u32
+}
+
+#[inline(always)]
+pub fn claim_deferred_work_bits(clear_mask: u32) -> u32 {
+    (GLOBAL_SYSCALL_FAST_STATE
+        .blockers
+        .fetch_and(!(clear_mask as u64), Ordering::SeqCst)
+        & SYSCALL_BLOCKER_DEFERRED_MASK) as u32
+}
+
+#[inline(always)]
+pub fn has_pending_syscall_iretq() -> bool {
+    (GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire) >> SYSCALL_BLOCKER_IRETQ_SHIFT)
+        != 0
+}
+
+#[inline]
+pub fn inc_pending_syscall_iretq() {
+    let _ = GLOBAL_SYSCALL_FAST_STATE.blockers.fetch_update(
+        Ordering::AcqRel,
+        Ordering::Acquire,
+        |v| {
+            let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
+            if cnt < SYSCALL_BLOCKER_IRETQ_MAX {
+                Some(v + SYSCALL_BLOCKER_IRETQ_UNIT)
+            } else {
+                None
+            }
+        },
+    );
+}
+
+#[inline]
+pub fn dec_pending_syscall_iretq() {
+    let _ = GLOBAL_SYSCALL_FAST_STATE.blockers.fetch_update(
+        Ordering::AcqRel,
+        Ordering::Acquire,
+        |v| {
+            let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
+            if cnt >= SYSCALL_BLOCKER_IRETQ_UNIT {
+                Some(v - SYSCALL_BLOCKER_IRETQ_UNIT)
+            } else {
+                Some(v)
+            }
+        },
+    );
+}
+
+#[inline(always)]
+pub fn syscall_slow_event_seq() -> u64 {
+    GLOBAL_SYSCALL_FAST_STATE
+        .slow_event_seq
+        .load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn bump_syscall_slow_event_seq() {
+    // Monotonic invalidation sequence for lock-free syscall fast paths, never an identity. lint-fetch-add: allow
+    GLOBAL_SYSCALL_FAST_STATE
+        .slow_event_seq
+        .fetch_add(1, Ordering::SeqCst);
+}
+
+/// Bitmask of CPUs currently parked in their idle loop (`HaltSite::Idle`).
+/// Used by background offload producers (such as per-CPU audit batch drains)
+/// to target a genuinely idle peer CPU without stealing time from busy CPUs.
+static IDLE_HELPER_CPU_MASK: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+pub fn mark_cpu_idle_helper(cpu_id: usize) {
+    if cpu_id < 64 {
+        IDLE_HELPER_CPU_MASK.fetch_or(1u64 << cpu_id, Ordering::Release);
+    }
+}
+
+#[inline(always)]
+pub fn clear_cpu_idle_helper(cpu_id: usize) {
+    if cpu_id < 64 {
+        IDLE_HELPER_CPU_MASK.fetch_and(!(1u64 << cpu_id), Ordering::Release);
+    }
+}
+
+#[inline(always)]
+pub fn pick_idle_helper_peer(self_cpu: usize) -> Option<usize> {
+    let exclude = if self_cpu < 64 { 1u64 << self_cpu } else { 0 };
+    let mask = IDLE_HELPER_CPU_MASK.load(Ordering::Acquire) & !exclude;
+    if mask == 0 {
+        None
+    } else {
+        Some(mask.trailing_zeros() as usize)
     }
 }
 
