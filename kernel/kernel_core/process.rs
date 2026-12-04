@@ -4183,7 +4183,7 @@ impl FdState {
 
     /// Fast direct lookup inside an already-locked `FdState`.
     #[inline(always)]
-    pub(crate) fn get_fd_direct(&self, fd: i32) -> Option<&FileDescriptor> {
+    pub fn get_fd_direct(&self, fd: i32) -> Option<&FileDescriptor> {
         if fd < 0 || self.fd_is_reserved(fd) {
             return None;
         }

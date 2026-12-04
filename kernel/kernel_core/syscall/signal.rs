@@ -1414,13 +1414,89 @@ pub(super) fn sys_rt_sigpending(
     Ok(0)
 }
 
-/// sys_rt_sigsuspend - atomically replace the signal mask and wait for a signal (130).
+/// Block the current task until a deliverable signal, fatal abort, or ptrace
+/// stop event arrives.
 ///
-/// Reuses the `poll_restore_blocked` (TIF_RESTORE_SIGMASK) contract: the temporary
-/// mask stays active across the syscall-return safe point so the interrupting
-/// handler is delivered under it while `saved_blocked` records the caller's
-/// original mask (restored by `rt_sigreturn`). Always returns `EINTR` and is
-/// never restarted by `SA_RESTART`.
+/// Truly transitions the task into `ProcessState::Blocked`, yields to other
+/// runnable tasks via `force_reschedule()`, and uses Dekker-ordered
+/// `wait_kick::halt_blocked_wait` when this CPU is idle so
+/// `send_signal_inner_with_arc()` wakes the target immediately via a targeted
+/// cross-CPU kick IPI rather than waiting for the next timer tick.
+fn block_until_signal(pid: ProcessId) {
+    loop {
+        if wait_should_abort(pid) {
+            break;
+        }
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::None => {}
+            super::ptrace::WaitPtraceAction::ContinueWait => continue,
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => break,
+        }
+        if crate::signal::has_deliverable_signal(pid) {
+            break;
+        }
+
+        // Phase 1: Atomically commit `Blocked` under IRQs-off + PCB lock after
+        // rechecking pending kill/signal/ptrace (closing the lost-wakeup window
+        // against concurrent `send_signal`).
+        let (armed, vanished) = x86_64::instructions::interrupts::without_interrupts(|| {
+            let Some(proc_arc) = get_process(pid) else {
+                return (false, true);
+            };
+            let mut proc = proc_arc.lock();
+            if crate::signal::should_abort_pending_block(&proc) {
+                return (false, false);
+            }
+            proc.enter_blocked_at(crate::get_ticks());
+            (true, false)
+        });
+        if vanished {
+            break;
+        }
+        if !armed {
+            continue;
+        }
+
+        // Phase 2 + 3: Service process-context deferred work (e.g. expired
+        // alarm/itimer SIGALRM delivery) and reschedule on every pass with
+        // interrupts enabled, then snapshot `wait_kick` and recheck the wait
+        // condition under IRQs-off before halting.
+        loop {
+            debug_assert!(
+                x86_64::instructions::interrupts::are_enabled(),
+                "block_until_signal must drain and reschedule with IRQs enabled"
+            );
+            crate::drain_and_force_reschedule();
+            let snapshot = crate::wait_kick::snapshot();
+            let keep_waiting = x86_64::instructions::interrupts::without_interrupts(|| {
+                let Some(proc_arc) = get_process(pid) else {
+                    return false;
+                };
+                let mut proc = proc_arc.lock();
+                if crate::signal::should_abort_pending_block(&proc) {
+                    if proc.state == ProcessState::Blocked {
+                        proc.enter_ready_at(crate::get_ticks());
+                    }
+                    return false;
+                }
+                proc.state == ProcessState::Blocked
+            });
+            if !keep_waiting {
+                break;
+            }
+            crate::wait_kick::halt_blocked_wait(snapshot);
+        }
+    }
+}
+
+/// sys_rt_sigsuspend - atomically replace the signal mask and sleep until a
+/// deliverable signal arrives (syscall 130).
+///
+/// The temporary mask stays active while blocked and across the syscall-return
+/// safe point so the interrupting handler is delivered under it while
+/// `saved_blocked` records the caller's original mask (restored by
+/// `rt_sigreturn`). Always returns `EINTR` and is never restarted by
+/// `SA_RESTART`.
 pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> SyscallResult {
     if sigsetsize != LINUX_KERNEL_SIGSET_SIZE {
         return Err(SyscallError::EINVAL);
@@ -1448,27 +1524,7 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
         crate::process::retarget_shared_signals(pid, &group);
     }
 
-    loop {
-        if wait_should_abort(pid) {
-            break;
-        }
-        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-            super::ptrace::WaitPtraceAction::None => {}
-            super::ptrace::WaitPtraceAction::ContinueWait => continue,
-            super::ptrace::WaitPtraceAction::AbortToSyscallExit => break,
-        }
-        if crate::signal::has_deliverable_signal(pid) {
-            break;
-        }
-        crate::reschedule_if_needed();
-        debug_assert!(
-            x86_64::instructions::interrupts::are_enabled(),
-            "rt_sigsuspend wait loop must hlt with IRQs enabled"
-        );
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
-    }
+    block_until_signal(pid);
 
     let retarget_after = if let Some(proc_arc) = get_process(pid) {
         let mut p = proc_arc.lock();
@@ -1498,27 +1554,7 @@ pub(super) fn sys_rt_sigsuspend(unewset: *const u8, sigsetsize: usize) -> Syscal
 /// restarted by `SA_RESTART`, matching Linux).
 pub(super) fn sys_pause() -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    loop {
-        if wait_should_abort(pid) {
-            break;
-        }
-        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-            super::ptrace::WaitPtraceAction::None => {}
-            super::ptrace::WaitPtraceAction::ContinueWait => continue,
-            super::ptrace::WaitPtraceAction::AbortToSyscallExit => break,
-        }
-        if crate::signal::has_deliverable_signal(pid) {
-            break;
-        }
-        crate::reschedule_if_needed();
-        debug_assert!(
-            x86_64::instructions::interrupts::are_enabled(),
-            "sys_pause wait loop must hlt with IRQs enabled"
-        );
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
-    }
+    block_until_signal(pid);
     Err(SyscallError::EINTR)
 }
 

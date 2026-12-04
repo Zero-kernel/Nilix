@@ -647,6 +647,7 @@ fn try_dispatch_tier1_leaf(
             | 72
             | 74
             | 77
+            | 78
             | 79
             | 82
             | 83
@@ -990,6 +991,25 @@ fn try_dispatch_tier1_leaf(
         }
         22 => sys_pipe2_on_cpu(cpu, pid, arg0 as *mut i32, 0),
         293 => sys_pipe2_on_cpu(cpu, pid, arg0 as *mut i32, arg1 as i32),
+        78 => {
+            let vfs_cg = slot.cgroup_id();
+            let files_ptr = slot.files_table_ptr();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_getdents_fast_on_cpu(
+                cpu,
+                pid,
+                arg0 as i32,
+                arg1 as *mut u8,
+                (arg2 as u32) as usize,
+                vfs_cg,
+                files_ptr,
+            ) {
+                Some(r) => r,
+                None => sys_getdents(arg0 as u32, arg1 as *mut u8, arg2 as u32),
+            }
+        }
         217 => {
             let vfs_cg = slot.cgroup_id();
             let files_ptr = slot.files_table_ptr();
