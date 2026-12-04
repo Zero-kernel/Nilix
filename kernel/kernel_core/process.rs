@@ -795,6 +795,17 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Leaf-safe zero-Arc-clone legacy `getdents(2)` (`struct linux_dirent`)
+    /// under `FilesTable` lock for in-memory directories (`RamFs`).
+    /// Returns `Some(Ok((bytes_written, old_offset)))` on success; on
+    /// `copy_to_user` fault the caller rolls back via `try_rollback_read_offset`.
+    fn try_getdents_legacy_fast(
+        &self,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        None
+    }
+
     fn try_pread_fast_uninit(
         &self,
         _offset: u64,

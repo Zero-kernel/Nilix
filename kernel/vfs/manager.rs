@@ -1582,6 +1582,27 @@ fn vfs_readdir_legacy_callback(
 
     let mut offset_guard = shared_offset.lock();
     let mut offset = usize::try_from(*offset_guard).map_err(|_| SyscallError::EOVERFLOW)?;
+    if inode.supports_dirent64_batch() {
+        const FAST_WIRE_CAP: usize = 4096;
+        let fast_cap = max_bytes.min(FAST_WIRE_CAP);
+        let mut fast_wire = [core::mem::MaybeUninit::<u8>::uninit(); FAST_WIRE_CAP];
+        if let Some(batch_res) =
+            inode.readdir_dirent_legacy_batch(offset, &mut fast_wire[..fast_cap])
+        {
+            let (written, next_offset) = batch_res.map_err(fs_error_to_syscall)?;
+            if written == 0 {
+                return Ok(0);
+            }
+            // SAFETY: `readdir_dirent_legacy_batch` initialized `fast_wire[..written]`.
+            // lint-repr-c-copy: allow (raw initialized linux_dirent wire buffer)
+            let bytes =
+                unsafe { core::slice::from_raw_parts(fast_wire.as_ptr().cast::<u8>(), written) };
+            kernel_core::usercopy::copy_to_user_safe(user_dst, bytes)
+                .map_err(|_| SyscallError::EFAULT)?;
+            *offset_guard = next_offset as u64;
+            return Ok(written);
+        }
+    }
     let cap = max_bytes.min(64 * 1024);
     let mut wire = mm::AdmittedVec::new(mm::HeapClass::Vfs);
     let mut last_next = offset;

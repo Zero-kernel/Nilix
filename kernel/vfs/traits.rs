@@ -398,6 +398,16 @@ pub trait Inode: Send + Sync {
         None
     }
 
+    /// Optional zero-allocation O(N) legacy Linux `struct linux_dirent` batch
+    /// serializer for `getdents(78)`. Matches `readdir_dirent64_batch` contract.
+    fn readdir_dirent_legacy_batch(
+        &self,
+        _start_offset: usize,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        None
+    }
+
     /// True if this inode's file type is eligible for `fsync`/`fdatasync`
     /// (`Regular`, `Directory`, or `Symlink`) without consulting `stat()`.
     fn is_fsync_eligible(&self) -> bool {
@@ -2420,6 +2430,37 @@ impl FileOps for FileHandle {
                 return Some(Err(SyscallError::EOVERFLOW));
             };
             let batch_res = self.inode.readdir_dirent64_batch(start_offset, dst)?;
+            match batch_res {
+                Ok((written, next_offset)) => {
+                    if written > 0 {
+                        *offset = next_offset as u64;
+                    }
+                    Some(Ok((written, old_offset)))
+                }
+                Err(e) => Some(Err(SyscallError::from(e))),
+            }
+        })
+    }
+
+    fn try_getdents_legacy_fast(
+        &self,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        if !self.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        if !self.flags.allows_readdir() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.is_dir_cached() {
+            return Some(Err(SyscallError::ENOTDIR));
+        }
+        self.offset.with_offset_mut(|offset| {
+            let old_offset = *offset;
+            let Ok(start_offset) = usize::try_from(old_offset) else {
+                return Some(Err(SyscallError::EOVERFLOW));
+            };
+            let batch_res = self.inode.readdir_dirent_legacy_batch(start_offset, dst)?;
             match batch_res {
                 Ok((written, next_offset)) => {
                     if written > 0 {
