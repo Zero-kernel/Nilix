@@ -1482,9 +1482,8 @@ pub(super) fn exec_from_bytes(
         {
             let mut actions = proc.sigactions.lock();
             reset_sigactions_for_exec(&mut actions);
+            proc.sigactions.finish_exec_reset_locked(&actions);
         }
-        proc.sigactions.clear_custom_handler();
-        proc.sigactions.note_mutation();
         proc.saved_blocked = 0;
         // Keep the active task-owned kernel-stack frame. Exec replaces user
         // memory, but SYSRET and return-time signal delivery still consume it.

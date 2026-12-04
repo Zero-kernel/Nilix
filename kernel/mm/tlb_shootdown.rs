@@ -189,6 +189,61 @@ const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 /// Statistics for optimized TLB shootdowns
 static STATS_TARGETED_SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
 static STATS_TARGETED_ZERO_IPI: AtomicU64 = AtomicU64::new(0);
+
+/// Cache-line isolated per-CPU counters for the zero-IPI single-mm local flush
+/// fast path, avoiding 4 global `LOCK XADD` cache-line bounces on every 4 KiB
+/// `madvise(MADV_DONTNEED)` / `munmap` / `mprotect`.
+#[repr(align(64))]
+struct PerCpuLocalTlbStats {
+    range_flushes: AtomicU64,
+    pages_flushed: AtomicU64,
+    targeted_shootdowns: AtomicU64,
+    targeted_zero_ipi: AtomicU64,
+}
+
+impl PerCpuLocalTlbStats {
+    const fn new() -> Self {
+        Self {
+            range_flushes: AtomicU64::new(0),
+            pages_flushed: AtomicU64::new(0),
+            targeted_shootdowns: AtomicU64::new(0),
+            targeted_zero_ipi: AtomicU64::new(0),
+        }
+    }
+}
+
+static PER_CPU_LOCAL_TLB_STATS: [PerCpuLocalTlbStats; cpu_local::MAX_CPUS] =
+    [const { PerCpuLocalTlbStats::new() }; cpu_local::MAX_CPUS];
+
+#[inline]
+fn record_local_range_flush_stats(cpu_id: usize, pages: u64) {
+    if let Some(slot) = PER_CPU_LOCAL_TLB_STATS.get(cpu_id) {
+        // Same-CPU Ring-0 non-preemptible counter updates: plain load+store avoids
+        // 4 serializing `LOCK XADD`s while remaining monotonic and race-free.
+        slot.range_flushes.store(
+            slot.range_flushes.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+        slot.pages_flushed.store(
+            slot.pages_flushed
+                .load(Ordering::Relaxed)
+                .wrapping_add(pages),
+            Ordering::Relaxed,
+        );
+        slot.targeted_shootdowns.store(
+            slot.targeted_shootdowns
+                .load(Ordering::Relaxed)
+                .wrapping_add(1),
+            Ordering::Relaxed,
+        );
+        slot.targeted_zero_ipi.store(
+            slot.targeted_zero_ipi
+                .load(Ordering::Relaxed)
+                .wrapping_add(1),
+            Ordering::Relaxed,
+        );
+    }
+}
 static STATS_BROADCAST_FALLBACK: AtomicU64 = AtomicU64::new(0);
 /// C3 E1 (#90): shootdown IPIs sent; divided by the two counters above, the
 /// mean fanout of a remote dispatch.
@@ -1612,10 +1667,7 @@ pub fn flush_current_as_range(start: VirtAddr, len: usize) {
 
             if can_use_single_mm_local_flush(_pin.cpu_id()) {
                 flush_range_local(aligned_start, aligned_len);
-                STATS_TARGETED_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
-                STATS_TARGETED_ZERO_IPI.fetch_add(1, Ordering::Relaxed);
-                STATS_RANGE_FLUSHES.fetch_add(1, Ordering::Relaxed);
-                STATS_PAGES_FLUSHED.fetch_add(pages, Ordering::Relaxed);
+                record_local_range_flush_stats(_pin.cpu_id(), pages);
                 return;
             }
 
@@ -1706,10 +1758,7 @@ pub fn flush_current_as_pages(addrs: &[VirtAddr]) {
             let aligned = VirtAddr::new(va.as_u64() & !(PAGE_SIZE - 1));
             flush_page_local(aligned);
         }
-        STATS_TARGETED_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
-        STATS_TARGETED_ZERO_IPI.fetch_add(1, Ordering::Relaxed);
-        STATS_RANGE_FLUSHES.fetch_add(1, Ordering::Relaxed);
-        STATS_PAGES_FLUSHED.fetch_add(addrs.len() as u64, Ordering::Relaxed);
+        record_local_range_flush_stats(_pin.cpu_id(), addrs.len() as u64);
         return;
     }
     let target_cr3 = canonical_shootdown_cr3(_pin.cpu_id());
@@ -1734,13 +1783,25 @@ pub fn flush_current_as_pages(addrs: &[VirtAddr]) {
 ///
 /// Returns a snapshot of the current statistics. Thread-safe due to atomic loads.
 pub fn get_stats() -> TlbShootdownStats {
+    let mut range_flushes = STATS_RANGE_FLUSHES.load(Ordering::Relaxed);
+    let mut pages_flushed = STATS_PAGES_FLUSHED.load(Ordering::Relaxed);
+    let mut targeted_shootdowns = STATS_TARGETED_SHOOTDOWNS.load(Ordering::Relaxed);
+    let mut targeted_zero_ipi = STATS_TARGETED_ZERO_IPI.load(Ordering::Relaxed);
+    for slot in &PER_CPU_LOCAL_TLB_STATS {
+        range_flushes = range_flushes.wrapping_add(slot.range_flushes.load(Ordering::Relaxed));
+        pages_flushed = pages_flushed.wrapping_add(slot.pages_flushed.load(Ordering::Relaxed));
+        targeted_shootdowns =
+            targeted_shootdowns.wrapping_add(slot.targeted_shootdowns.load(Ordering::Relaxed));
+        targeted_zero_ipi =
+            targeted_zero_ipi.wrapping_add(slot.targeted_zero_ipi.load(Ordering::Relaxed));
+    }
     TlbShootdownStats {
         full_flushes: STATS_FULL_FLUSHES.load(Ordering::Relaxed),
-        range_flushes: STATS_RANGE_FLUSHES.load(Ordering::Relaxed),
-        pages_flushed: STATS_PAGES_FLUSHED.load(Ordering::Relaxed),
+        range_flushes,
+        pages_flushed,
         coalesced_fallbacks: STATS_COALESCED_FALLBACKS.load(Ordering::Relaxed),
-        targeted_shootdowns: STATS_TARGETED_SHOOTDOWNS.load(Ordering::Relaxed),
-        targeted_zero_ipi: STATS_TARGETED_ZERO_IPI.load(Ordering::Relaxed),
+        targeted_shootdowns,
+        targeted_zero_ipi,
         broadcast_fallbacks: STATS_BROADCAST_FALLBACK.load(Ordering::Relaxed),
         shootdown_ipis: STATS_SHOOTDOWN_IPIS.load(Ordering::Relaxed),
     }

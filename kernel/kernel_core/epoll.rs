@@ -1295,6 +1295,12 @@ fn check_nested_epoll_acyclic_and_depth(parent_id: u64, child_id: u64) -> Result
     Ok(())
 }
 
+/// Monotonic latch set once any nested `epoll` watch (`EpollTarget::Epoll`) is
+/// ever added, letting non-nested `epoll_ctl(ADD/MOD)` skip global `WAIT_KEY_HUB`
+/// notifications for `WaitKey::Epoll(ep.id)`.
+static NESTED_EPOLL_USED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Add a new watch `(fd, wait_key)` to `ep` (`EPOLL_CTL_ADD`).
 pub fn epoll_ctl_add(
     ep: &Arc<EpollInstance>,
@@ -1325,6 +1331,7 @@ pub fn epoll_ctl_add(
 
     if let EpollTarget::Epoll { epoll_id: child_id } = target {
         check_nested_epoll_acyclic_and_depth(ep.id, child_id)?;
+        NESTED_EPOLL_USED.store(true, Ordering::Release);
     }
 
     // Subscribe in WAIT_KEY_HUB before pushing into ep.watches so no event can
@@ -1377,8 +1384,12 @@ pub fn epoll_ctl_add(
 
     // Wake any blocked epoll_wait in case the newly added FD is already ready.
     ep.bump_notify_seq();
-    ep.wait_q.wake_all();
-    wait_key::notify_wait_key(WaitKey::Epoll(ep.id));
+    if ep.wait_q.has_waiters() {
+        ep.wait_q.wake_all();
+    }
+    if NESTED_EPOLL_USED.load(Ordering::Acquire) {
+        wait_key::notify_wait_key(WaitKey::Epoll(ep.id));
+    }
     Ok(())
 }
 
@@ -1419,8 +1430,12 @@ pub fn epoll_ctl_mod(
     }
 
     ep.bump_notify_seq();
-    ep.wait_q.wake_all();
-    wait_key::notify_wait_key(WaitKey::Epoll(ep.id));
+    if ep.wait_q.has_waiters() {
+        ep.wait_q.wake_all();
+    }
+    if NESTED_EPOLL_USED.load(Ordering::Acquire) {
+        wait_key::notify_wait_key(WaitKey::Epoll(ep.id));
+    }
     Ok(())
 }
 

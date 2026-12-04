@@ -60,6 +60,28 @@ use crate::types::{
 };
 use kernel_core::{current_credentials, FileDescriptor};
 
+/// Single-instruction ERMS `rep movsb` copy for non-overlapping kernel buffers
+/// `>= 64` bytes on bare-metal x86_64, avoiding `compiler_builtins::memcpy`'s
+/// out-of-line call and 3-stage `rep` startup overhead on 4 KiB RamFS I/O.
+#[inline(always)]
+unsafe fn fast_copy_bytes_nonoverlapping(dst: *mut u8, src: *const u8, len: usize) {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if len >= 64 {
+            core::arch::asm!(
+                "cld",
+                "rep movsb",
+                inout("rdi") dst => _,
+                inout("rsi") src => _,
+                inout("rcx") len => _,
+                options(nostack),
+            );
+            return;
+        }
+    }
+    core::ptr::copy_nonoverlapping(src, dst, len);
+}
+
 /// V-3 fix: Maximum allowed file size in ramfs (bytes)
 ///
 /// Prevents memory exhaustion DoS by limiting individual file sizes.
@@ -290,6 +312,7 @@ impl FileState {
 
     /// In-place writes must adopt existing boot capacity as well. All fallible
     /// preparation is complete before the caller changes any file bytes.
+    #[inline(always)]
     fn claim_for_write(&mut self) -> Result<(), FsError> {
         let cur = mm::heap_admission::current_owner_key();
         if cur == 0 || cur == self.heap_charge.owner_key() {
@@ -1015,6 +1038,7 @@ impl DirectoryOwnerTransfer {
 impl RamFsInode {
     /// N3.2c: Propagate bytes written via `write_at`/`append_write` into any
     /// resident `PAGE_CACHE` pages so `MAP_SHARED` mappings observe them immediately.
+    #[inline(always)]
     fn publish_write_to_page_cache(&self, offset: usize, data: &[u8]) {
         if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 || data.is_empty() {
             return;
@@ -1785,6 +1809,39 @@ impl Inode for RamFsInode {
     }
 
     #[inline]
+    fn stat_into_vfs(
+        &self,
+        out: &mut kernel_core::VfsStat,
+    ) -> Result<(), kernel_core::SyscallError> {
+        let meta = self.meta.read();
+        let blocks = (meta.size + 511) / 512;
+        if meta.size > i64::MAX as u64 || blocks > i64::MAX as u64 {
+            return Err(kernel_core::SyscallError::EOVERFLOW);
+        }
+        out.dev = self.fs_id;
+        out.ino = self.ino;
+        out.nlink = u64::from(meta.nlink);
+        out.mode = meta.mode.to_raw();
+        out.uid = meta.uid;
+        out.gid = meta.gid;
+        out.pad0 = 0;
+        out.rdev = 0;
+        out.size = meta.size as i64;
+        out.blksize = 4096;
+        out.blocks = blocks as i64;
+        out.atime_sec = meta.atime.sec;
+        out.atime_nsec = meta.atime.nsec;
+        out.mtime_sec = meta.mtime.sec;
+        out.mtime_nsec = meta.mtime.nsec;
+        out.ctime_sec = meta.ctime.sec;
+        out.ctime_nsec = meta.ctime.nsec;
+        out.unused0 = 0;
+        out.unused1 = 0;
+        out.unused2 = 0;
+        Ok(())
+    }
+
+    #[inline]
     fn stat_is_leaf_safe(&self) -> bool {
         true
     }
@@ -2150,9 +2207,9 @@ impl Inode for RamFsInode {
                 if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 {
                     // SAFETY: `to_read <= dst.len()` and `offset + to_read <= data.len()`.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            data.as_ptr().add(offset),
+                        fast_copy_bytes_nonoverlapping(
                             dst.as_mut_ptr().cast::<u8>(),
+                            data.as_ptr().add(offset),
                             to_read,
                         );
                     }
@@ -2252,7 +2309,13 @@ impl Inode for RamFsInode {
                 }
 
                 // Write data (in-place, no allocation)
-                state.data[offset..offset + data_in.len()].copy_from_slice(data_in);
+                unsafe {
+                    fast_copy_bytes_nonoverlapping(
+                        state.data.as_mut_ptr().add(offset),
+                        data_in.as_ptr(),
+                        data_in.len(),
+                    );
+                }
                 self.publish_write_to_page_cache(offset, data_in);
 
                 // Update metadata (skip `meta.write()` on same-ms in-place overwrites).
@@ -2992,16 +3055,30 @@ impl FileSystem for RamFs {
             }
         }
 
-        // Try to compact before the destructive unlink, but never make a
-        // resource-releasing operation depend on additional heap capacity.
-        let target_len = entries
-            .read()
-            .entries
-            .len()
-            .checked_sub(1)
-            .ok_or(FsError::NotFound)?;
-        let owner = entries.read().heap_charge.owner();
-        let prepared = prepare_directory_compaction(target_len, owner);
+        // Try to compact only when empty or when capacity exceeds 2x target_len
+        // (min 16) so oscillating link/unlink loops do not reallocate & copy the
+        // entire directory map on every single unlink.
+        let (needs_compact, target_len, owner) = {
+            let state = entries.read();
+            let target_len = state
+                .entries
+                .len()
+                .checked_sub(1)
+                .ok_or(FsError::NotFound)?;
+            let cap = state.entries.capacity();
+            let needs = target_len == 0 || cap > target_len.saturating_mul(2).max(16);
+            let owner = if needs {
+                state.heap_charge.owner()
+            } else {
+                None
+            };
+            (needs, target_len, owner)
+        };
+        let prepared = if needs_compact {
+            prepare_directory_compaction(target_len, owner)
+        } else {
+            None
+        };
         let mut parent_state = entries.write();
         let removed = commit_directory_remove(&mut parent_state, name, prepared);
         drop(parent_state);
@@ -3111,18 +3188,27 @@ impl FileSystem for RamFs {
         let old_compact = if same_parent && is_move {
             None
         } else {
-            let (target, owner) = {
+            let (needs_compact, target, owner) = {
                 let state = old_entries.read();
-                (
-                    state
-                        .entries
-                        .len()
-                        .checked_sub(1)
-                        .ok_or(FsError::NotFound)?,
-                    state.heap_charge.owner(),
-                )
+                let target = state
+                    .entries
+                    .len()
+                    .checked_sub(1)
+                    .ok_or(FsError::NotFound)?;
+                let cap = state.entries.capacity();
+                let needs = target == 0 || cap > target.saturating_mul(2).max(16);
+                let owner = if needs {
+                    state.heap_charge.owner()
+                } else {
+                    None
+                };
+                (needs, target, owner)
             };
-            prepare_directory_compaction(target, owner)
+            if needs_compact {
+                prepare_directory_compaction(target, owner)
+            } else {
+                None
+            }
         };
         let victim = if same_parent {
             let mut state = old_entries.write();

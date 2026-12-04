@@ -2353,22 +2353,24 @@ impl Vfs {
             return Ok(None);
         };
         let victim = parent.mount.fs.lookup(&parent.inode, leaf)?;
-        let parent_stat = parent.inode.stat()?;
-        let child_stat = victim.stat()?;
-        if trailing && !child_stat.mode.is_dir() {
+        let victim_is_dir = victim.is_dir();
+        if trailing && !victim_is_dir {
             return Err(FsError::NotDir);
         }
-        if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
-            return Err(FsError::PermDenied);
+        if euid != 0 {
+            let parent_stat = parent.inode.stat()?;
+            let child_stat = victim.stat()?;
+            if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
+                return Err(FsError::PermDenied);
+            }
+            if parent_stat.mode.perm & 0o1000 != 0
+                && euid != parent_stat.uid
+                && euid != child_stat.uid
+            {
+                return Err(FsError::PermDenied);
+            }
         }
-        if parent_stat.mode.perm & 0o1000 != 0
-            && euid != 0
-            && euid != parent_stat.uid
-            && euid != child_stat.uid
-        {
-            return Err(FsError::PermDenied);
-        }
-        if victim.is_dir() && self.covered_in_any_namespace(&victim) {
+        if victim_is_dir && self.covered_in_any_namespace(&victim) {
             return Err(FsError::Busy);
         }
         parent.mount.clear_expire_mark();
@@ -2526,16 +2528,55 @@ impl Vfs {
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
         }
-        let Some((old_parent, old_name, old_trailing)) =
-            path::resolve_parent_abs_root_fast(&view, oldpath, euid, egid)?
-        else {
-            return Ok(None);
-        };
-        let Some((new_parent, new_name, new_trailing)) =
-            path::resolve_parent_abs_root_fast(&view, newpath, euid, egid)?
-        else {
-            return Ok(None);
-        };
+        let (old_parent, old_name, old_trailing, new_parent, new_name, new_trailing) =
+            if let (Some((old_dir, old_leaf)), Some((new_dir, _))) =
+                (oldpath.rsplit_once('/'), newpath.rsplit_once('/'))
+            {
+                if old_dir == new_dir
+                    && !old_leaf.is_empty()
+                    && old_leaf != "."
+                    && old_leaf != ".."
+                    && !old_leaf.contains('\0')
+                {
+                    let Some((shared_parent, new_name, new_trailing)) =
+                        path::resolve_parent_abs_root_fast(&view, newpath, euid, egid)?
+                    else {
+                        return Ok(None);
+                    };
+                    (
+                        shared_parent.clone(),
+                        old_leaf,
+                        false,
+                        shared_parent,
+                        new_name,
+                        new_trailing,
+                    )
+                } else {
+                    let Some((op, on, ot)) =
+                        path::resolve_parent_abs_root_fast(&view, oldpath, euid, egid)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some((np, nn, nt)) =
+                        path::resolve_parent_abs_root_fast(&view, newpath, euid, egid)?
+                    else {
+                        return Ok(None);
+                    };
+                    (op, on, ot, np, nn, nt)
+                }
+            } else {
+                let Some((op, on, ot)) =
+                    path::resolve_parent_abs_root_fast(&view, oldpath, euid, egid)?
+                else {
+                    return Ok(None);
+                };
+                let Some((np, nn, nt)) =
+                    path::resolve_parent_abs_root_fast(&view, newpath, euid, egid)?
+                else {
+                    return Ok(None);
+                };
+                (op, on, ot, np, nn, nt)
+            };
         if old_parent.mount.id != new_parent.mount.id
             || !Arc::ptr_eq(&old_parent.mount.state, &new_parent.mount.state)
         {
@@ -2548,35 +2589,36 @@ impl Vfs {
             Err(FsError::NotFound) => None,
             Err(error) => return Err(error),
         };
-        let source_stat = source.stat()?;
-        if (old_trailing || new_trailing) && !source_stat.mode.is_dir() {
+        if (old_trailing || new_trailing) && !source.is_dir() {
             return Err(FsError::NotDir);
         }
-        let old_stat = old_parent.inode.stat()?;
-        let new_stat = new_parent.inode.stat()?;
-        if !permission_bits_allow(euid, egid, &[], &old_stat, false, true, true)
-            || !permission_bits_allow(euid, egid, &[], &new_stat, false, true, true)
-        {
-            return Err(FsError::PermDenied);
-        }
-        if old_stat.mode.perm & 0o1000 != 0
-            && euid != 0
-            && euid != old_stat.uid
-            && euid != source_stat.uid
-        {
-            return Err(FsError::PermDenied);
-        }
-        if let Some(dest_inode) = &dest {
-            let dest_stat = dest_inode.stat()?;
-            if new_stat.mode.perm & 0o1000 != 0
-                && euid != 0
-                && euid != new_stat.uid
-                && euid != dest_stat.uid
+        if euid == 0 {
+            if let Some(dest_inode) = &dest {
+                if dest_inode.is_dir() && self.covered_in_any_namespace(dest_inode) {
+                    return Err(FsError::Busy);
+                }
+            }
+        } else {
+            let source_stat = source.stat()?;
+            let old_stat = old_parent.inode.stat()?;
+            let new_stat = new_parent.inode.stat()?;
+            if !permission_bits_allow(euid, egid, &[], &old_stat, false, true, true)
+                || !permission_bits_allow(euid, egid, &[], &new_stat, false, true, true)
             {
                 return Err(FsError::PermDenied);
             }
-            if dest_inode.is_dir() && self.covered_in_any_namespace(dest_inode) {
-                return Err(FsError::Busy);
+            if old_stat.mode.perm & 0o1000 != 0 && euid != old_stat.uid && euid != source_stat.uid {
+                return Err(FsError::PermDenied);
+            }
+            if let Some(dest_inode) = &dest {
+                let dest_stat = dest_inode.stat()?;
+                if new_stat.mode.perm & 0o1000 != 0 && euid != new_stat.uid && euid != dest_stat.uid
+                {
+                    return Err(FsError::PermDenied);
+                }
+                if dest_inode.is_dir() && self.covered_in_any_namespace(dest_inode) {
+                    return Err(FsError::Busy);
+                }
             }
         }
         old_parent.mount.clear_expire_mark();

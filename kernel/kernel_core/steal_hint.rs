@@ -234,6 +234,15 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
             .unwrap_or(0)
     }
 
+    /// Current monotonic publication sequence for `cpu`'s ready queue.
+    #[inline]
+    pub fn wake_seq(&self, cpu: usize) -> u64 {
+        self.wake_seq
+            .get(cpu)
+            .map(|seq| seq.0.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
     // ------------------------------------------------------------------
     // The scan
     // ------------------------------------------------------------------

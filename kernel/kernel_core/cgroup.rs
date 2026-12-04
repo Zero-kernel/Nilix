@@ -2509,6 +2509,48 @@ impl CgroupNode {
                 continue;
             }
 
+            // Fast path for root cgroup (`depth == 0`): no parent ancestors exist,
+            // avoiding `[Option<CgroupArc>; MAX_CGROUP_DEPTH + 1]` init and parent walk.
+            if self.depth == 0 {
+                let self_limit = if self.controllers.contains(CgroupControllers::PIDS) {
+                    self.limits.lock().pids_max
+                } else {
+                    None
+                };
+                if try_increment_pids(&self.stats, self_limit).is_err() {
+                    self.stats.record_pids_max_event();
+                    drop(procs);
+                    return Err(CgroupError::PidsLimitExceeded);
+                }
+                let mut retired = None;
+                if procs.capacity() < required {
+                    retired = Some(
+                        procs
+                            .install_prepared_deferred(
+                                prepared_membership
+                                    .take()
+                                    .expect("validated cgroup task backing disappeared"),
+                            )
+                            .expect("validated cgroup task backing rejected"),
+                    );
+                }
+                if procs.insert_reserved(task).is_err() {
+                    self.stats.decrement_pids();
+                    let retired = retired.map(|old| {
+                        procs
+                            .restore_retired_deferred(old)
+                            .unwrap_or_else(|_| panic!("cgroup task backing rollback failed"))
+                    });
+                    drop(procs);
+                    drop(retired);
+                    return Err(CgroupError::OutOfMemory);
+                }
+                drop(procs);
+                drop(retired);
+                drop(prepared_membership);
+                return Ok(());
+            }
+
             // R83-3 + R90-3 FIX: hierarchical PIDs enforcement with atomic
             // charging. The fixed ancestor storage and all limit snapshots are
             // allocation-free while membership is serialized.
@@ -2939,6 +2981,31 @@ pub fn lookup_cgroup(id: CgroupId) -> Option<CgroupArc> {
         return Some(ROOT_CGROUP.clone());
     }
     CGROUP_REGISTRY.read().get(&id).cloned()
+}
+
+/// Zero-`Arc::clone` task attach for root cgroup (`id == 0`) on fork/clone hot paths.
+#[inline]
+pub fn attach_task_by_id(id: CgroupId, task: TaskId) -> Result<(), CgroupError> {
+    if id == 0 {
+        return ROOT_CGROUP.attach_task(task);
+    }
+    if let Some(cg) = lookup_cgroup(id) {
+        cg.attach_task(task)
+    } else {
+        Ok(())
+    }
+}
+
+/// Zero-`Arc::clone` task detach for root cgroup (`id == 0`) on exit hot paths.
+#[inline]
+pub fn detach_task_by_id(id: CgroupId, task: TaskId) {
+    if id == 0 {
+        let _ = ROOT_CGROUP.detach_task(task);
+        return;
+    }
+    if let Some(cg) = lookup_cgroup(id) {
+        let _ = cg.detach_task(task);
+    }
 }
 
 /// Zero-`Arc::clone` stats snapshot for `sys_cgroup_get_stats` / `sys_cgroup_get_stats2`.

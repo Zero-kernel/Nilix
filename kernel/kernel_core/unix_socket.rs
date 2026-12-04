@@ -420,11 +420,11 @@ impl StagedUnixRecv {
 // Socket Inner & State
 // ============================================================================
 
-/// Default capacity of the per-socket `SOCK_STREAM` byte ring buffer (64 KiB,
-/// matching `UNIX_DEFAULT_RCVBUF`). Allocated lazily on first plain stream write
-/// and admitted once under `HeapClass::SocketPayload` so subsequent 4 KiB writes
-/// and reads perform zero heap allocations.
-const UNIX_STREAM_RING_CAP: usize = 64 * 1024;
+/// Default capacity of the per-socket `SOCK_STREAM` byte ring buffer (128 KiB,
+/// allowing 2× 64 KiB messages in flight concurrently for pipelined streaming).
+/// Allocated lazily on first plain stream write and admitted once under
+/// `HeapClass::SocketPayload` so subsequent writes/reads perform zero heap allocations.
+const UNIX_STREAM_RING_CAP: usize = 128 * 1024;
 
 /// Fast-path atomic state flags on `UnixSocketState` (`fast_flags: AtomicU8`).
 ///

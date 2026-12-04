@@ -667,8 +667,23 @@ impl HeapOwner {
 // local CPU accesses its slot, with interrupts disabled to exclude scheduling
 // and IRQ reentry. No PCB/table lock is acquired from an allocation path.
 #[cfg(not(feature = "host_harness"))]
+#[repr(align(64))]
+struct CachePaddedOwnerKey(AtomicUsize);
+
+#[cfg(not(feature = "host_harness"))]
+impl CachePaddedOwnerKey {
+    const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+}
+
+#[cfg(not(feature = "host_harness"))]
 static CURRENT_OWNERS: [spin::Mutex<Option<Arc<HeapOwner>>>; cpu_local::MAX_CPUS] =
     [const { spin::Mutex::new(None) }; cpu_local::MAX_CPUS];
+
+#[cfg(not(feature = "host_harness"))]
+static CURRENT_OWNER_KEYS: [CachePaddedOwnerKey; cpu_local::MAX_CPUS] =
+    [const { CachePaddedOwnerKey::new() }; cpu_local::MAX_CPUS];
 
 fn with_owner_slot<R>(f: impl FnOnce(&spin::Mutex<Option<Arc<HeapOwner>>>) -> R) -> R {
     #[cfg(feature = "host_harness")]
@@ -691,7 +706,17 @@ fn with_owner_slot<R>(f: impl FnOnce(&spin::Mutex<Option<Arc<HeapOwner>>>) -> R)
 pub fn set_current_owner(owner: Option<Arc<HeapOwner>>) {
     // Drop the old reference outside the slot lock: its last release may itself
     // release an admitted owner allocation.
-    let old = with_owner_slot(|slot| core::mem::replace(&mut *slot.lock(), owner));
+    let key = owner.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+    let old = with_owner_slot(|slot| {
+        let mut guard = slot.lock();
+        #[cfg(not(feature = "host_harness"))]
+        CURRENT_OWNER_KEYS[cpu_local::current_cpu_id()]
+            .0
+            .store(key, Ordering::Relaxed);
+        #[cfg(feature = "host_harness")]
+        let _ = key;
+        core::mem::replace(&mut *guard, owner)
+    });
     drop(old);
 }
 
@@ -705,17 +730,29 @@ pub fn current_host_uid() -> Option<u32> {
 /// context), avoiding an `Arc::clone` + `Arc::drop` on fast-path cache checks.
 #[inline]
 pub fn current_owner_key() -> usize {
-    with_owner_slot(|slot| {
-        let guard = slot.lock();
-        let Some(owner) = guard.as_ref() else {
-            return 0;
-        };
+    #[cfg(not(feature = "host_harness"))]
+    {
         let cpu = cpu_local::current_cpu();
         if cpu.in_irq() || cpu.in_soft_progress() {
             return 0;
         }
-        Arc::as_ptr(owner) as usize
-    })
+        let cpu_id = cpu.cpu_id.load(Ordering::Relaxed);
+        CURRENT_OWNER_KEYS[cpu_id].0.load(Ordering::Relaxed)
+    }
+    #[cfg(feature = "host_harness")]
+    {
+        with_owner_slot(|slot| {
+            let guard = slot.lock();
+            let Some(owner) = guard.as_ref() else {
+                return 0;
+            };
+            let cpu = cpu_local::current_cpu();
+            if cpu.in_irq() || cpu.in_soft_progress() {
+                return 0;
+            }
+            Arc::as_ptr(owner) as usize
+        })
+    }
 }
 
 /// Fixed lock-free registry of callbacks invoked when heap admission hits a

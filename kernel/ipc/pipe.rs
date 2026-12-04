@@ -24,8 +24,8 @@ use kernel_core::process::{
 };
 use kernel_core::{FileDescriptor, FileOps, PreparedFileDescriptor, SyscallError, VfsStat};
 
-/// 默认管道缓冲区大小（4KB）
-pub const DEFAULT_PIPE_CAPACITY: usize = 4096;
+/// 默认管道缓冲区大小（16 KiB = 4× PIPE_BUF，允许读写双端跨核流水线吞吐）
+pub const DEFAULT_PIPE_CAPACITY: usize = 16384;
 
 /// 最大管道缓冲区大小（1MB），防止无界内核内存分配
 pub const MAX_PIPE_CAPACITY: usize = 1024 * 1024;
@@ -492,7 +492,7 @@ struct PreparedPipeStorage {
 // ============================================================================
 
 const PIPE_STORAGE_POOL_CAP: usize = 4;
-const PIPE_STORAGE_POOL_GLOBAL_CAP: usize = 16;
+const PIPE_STORAGE_POOL_GLOBAL_CAP: usize = 8;
 
 enum RecycledPipeEntry {
     Arc(PipeArc),
@@ -1246,10 +1246,14 @@ impl Pipe {
                 inner.finish_read_transaction(count, true);
                 self.readable_len.store(inner.len, Ordering::Release);
                 let data_left = inner.len > 0 && !inner.read_inflight;
+                let has_write_waiters = self.write_wait.has_waiters();
+                let has_read_waiters = data_left && self.read_wait.has_waiters();
                 drop(inner);
-                self.notify_wait_key();
-                let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
-                if data_left && self.read_wait.wake_one_after_seqcst().is_some() {
+                if kernel_core::wait_key::has_active_waiters() {
+                    self.notify_wait_key();
+                }
+                let mut woke = has_write_waiters && self.write_wait.wake_all_after_seqcst() > 0;
+                if has_read_waiters && self.read_wait.wake_one_after_seqcst().is_some() {
                     woke = true;
                 }
                 if woke {
@@ -2671,6 +2675,35 @@ impl FileOps for PipeHandle {
         }
     }
 
+    fn try_write_pipe_fast(&self, data: &[u8]) -> Option<Result<(usize, u64), SyscallError>> {
+        if self.end_type != PipeEndType::Write {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if data.is_empty() {
+            return Some(Ok((0, 0)));
+        }
+        if data.len() > PIPE_BUF {
+            return None;
+        }
+        let mut inner = self.pipe.inner.lock();
+        if self.pipe.readers.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        if inner.space() < data.len() {
+            if self.is_nonblock() {
+                return Some(Err(SyscallError::EAGAIN));
+            }
+            return None;
+        }
+        if self.pipe.read_wait.has_waiters() {
+            return None;
+        }
+        let written = inner.write(data);
+        self.pipe.readable_len.store(inner.len, Ordering::Release);
+        drop(inner);
+        Some(Ok((written, self.pipe.id() as u64)))
+    }
+
     /// U.S2-SLICE-3: pipe fds are cap-BEARING — expose the CapId allocated at
     /// the sys_pipe install site so the generic fd→cap lifecycle (dup bump,
     /// close/exec/exit decrement via `decrement_fd_cap`) covers pipes without
@@ -2795,6 +2828,24 @@ impl FileOps for PipeHandle {
             unused1: 0,
             unused2: 0,
         })
+    }
+
+    fn try_pipe_read_arm(&self) -> Option<kernel_core::poll::OwnedDirectRw> {
+        if self.end_type == PipeEndType::Read
+            && (self.pipe.readable_len.load(Ordering::Acquire) > 0
+                || self.pipe.writers.load(Ordering::Acquire) == 0)
+        {
+            self.direct_rw_arm()
+        } else {
+            None
+        }
+    }
+
+    fn try_poll_wait_key_fast(&self) -> Option<(kernel_core::wait_key::WaitKey, bool)> {
+        Some((
+            kernel_core::wait_key::WaitKey::Pipe(self.pipe.id as u64),
+            self.end_type == PipeEndType::Write,
+        ))
     }
 
     fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {

@@ -1096,6 +1096,16 @@ static MIGRATION_SELECTION_CURSOR: [QueueSelectionCursor; cpu_local::max_cpus()]
 static QUEUE_MUTATION_EPOCH: [AtomicU64; cpu_local::max_cpus()] =
     [const { AtomicU64::new(0) }; cpu_local::max_cpus()];
 
+/// Per-CPU cache-aligned proof that a full local ready-queue scan in
+/// `prepare_switch` conclusively found zero other runnable peers on this CPU.
+/// Stores `steal_hint::hint().wake_seq(cpu).wrapping_add(1)` when valid, or `0`
+/// when invalidated (initial state or after any context switch on this CPU).
+#[repr(align(64))]
+struct LocalNoPeerSeq(AtomicU64);
+
+static LOCAL_NO_PEER_SEEN_SEQ: [LocalNoPeerSeq; cpu_local::max_cpus()] =
+    [const { LocalNoPeerSeq(AtomicU64::new(0)) }; cpu_local::max_cpus()];
+
 struct SelectionResult {
     candidate: Option<(Pid, ProcessControlBlock, Priority)>,
     visited: usize,
@@ -3521,6 +3531,7 @@ impl Scheduler {
             None => None,
         };
 
+        let local_wake_seq = steal_hint::hint().wake_seq(local_cpu);
         let selection = Self::select_next_result_locked(&queue, local_cpu, local_cpu, old_pid);
         // GAP-5 G8: a task ended at a timer interrupt is terminated, and an
         // exited non-leader thread is reaped, by deferred drains that run only
@@ -3686,9 +3697,26 @@ impl Scheduler {
                         old.enter_running_at(kernel_core::get_ticks());
                     }
                 } else {
+                    LOCAL_NO_PEER_SEEN_SEQ[local_cpu]
+                        .0
+                        .store(0, Ordering::Release);
                     current_cpu().set_need_resched();
                     return None;
                 }
+            }
+            if old_pid.is_some()
+                && !force_idle_for_drain
+                && selection.complete_cycle
+                && !selection.transient_reject
+                && selection.visited >= queue.len()
+            {
+                LOCAL_NO_PEER_SEEN_SEQ[local_cpu]
+                    .0
+                    .store(local_wake_seq.wrapping_add(1), Ordering::Release);
+            } else {
+                LOCAL_NO_PEER_SEEN_SEQ[local_cpu]
+                    .0
+                    .store(0, Ordering::Release);
             }
             if !selection.complete_cycle {
                 current_cpu().set_need_resched();
@@ -3876,6 +3904,12 @@ impl Scheduler {
     /// Complete a switch prepared by `prepare_switch`; no PCB/cpuset/table
     /// lock is acquired on this path.
     fn execute_switch(prepared: PreparedSwitch) {
+        let local_cpu = current_cpu_id();
+        if local_cpu < max_cpus() {
+            LOCAL_NO_PEER_SEEN_SEQ[local_cpu]
+                .0
+                .store(0, Ordering::Release);
+        }
         let effective_kstack_top = if prepared.next_kstack_top != 0 {
             prepared.next_kstack_top
         } else {
@@ -3997,6 +4031,15 @@ impl Scheduler {
     /// Checks if preemption is allowed (irq_count and preempt_count must be zero).
     /// If not preemptible, defers the reschedule by setting need_resched flag.
     ///
+    #[inline]
+    fn local_no_peer_verified(local_cpu: usize) -> bool {
+        if local_cpu >= max_cpus() {
+            return false;
+        }
+        let seen = LOCAL_NO_PEER_SEEN_SEQ[local_cpu].0.load(Ordering::Acquire);
+        seen != 0 && seen == steal_hint::hint().wake_seq(local_cpu).wrapping_add(1)
+    }
+
     /// Lock-free check for fast-leaf `sched_yield(2)`: returns `true` iff this
     /// CPU is running a task with no other local runnable peer and no pending
     /// scheduler bookkeeping that requires entering `reschedule_now`.
@@ -4004,7 +4047,8 @@ impl Scheduler {
     pub fn can_fast_voluntary_yield_noop(local_cpu: usize) -> bool {
         interrupts::are_enabled()
             && !Self::cpu_is_idle(local_cpu)
-            && Self::published_queue_len(local_cpu) <= 1
+            && (Self::published_queue_len(local_cpu) <= 1
+                || Self::local_no_peer_verified(local_cpu))
             && !BALANCE_DUE.load(Ordering::Relaxed)
             && PENDING_PREV_ON_CPU.with(|s| s.pid.load(Ordering::Acquire) == 0)
             && !PENDING_AFFINITY_MIGRATE.with(|slot| slot.pending.load(Ordering::Acquire))
@@ -4046,10 +4090,15 @@ impl Scheduler {
                     .unwrap_or(false);
                 let has_pending_prev =
                     PENDING_PREV_ON_CPU.with(|s| s.pid.load(Ordering::Acquire) != 0);
+                let effective_qlen = if Self::local_no_peer_verified(local_cpu) {
+                    1
+                } else {
+                    Self::published_queue_len(local_cpu)
+                };
                 if kernel_core::wait_kick::can_short_circuit_voluntary_yield(
                     cpu_is_idle,
                     need_resched,
-                    Self::published_queue_len(local_cpu),
+                    effective_qlen,
                     old_needs_drain || has_pending_prev,
                 ) {
                     return;

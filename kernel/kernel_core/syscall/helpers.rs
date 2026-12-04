@@ -2776,6 +2776,52 @@ pub(super) fn enforce_lsm_task_fork(
     })
 }
 
+/// Fast path for `sys_clone` that already holds `parent_arc` and `child_arc`,
+/// avoiding two `PROCESS_TABLE.read()` acquisitions and skipping `ProcessCtx`
+/// construction when LSM is permissive-noop (still preserving credential-busy
+/// `EAGAIN` checks via `try_read()`).
+pub(super) fn enforce_lsm_task_fork_arcs(
+    parent_arc: &ProcessArc,
+    child_arc: &ProcessArc,
+    parent_pid: ProcessId,
+    child_pid: ProcessId,
+    child_credentials: &Arc<crate::process::SharedCredentials>,
+) -> Result<(), SyscallError> {
+    let result = if lsm::is_permissive_noop() {
+        let _cred_guard = child_credentials.try_read().ok_or(SyscallError::EAGAIN);
+        if _cred_guard.is_err() {
+            Err(SyscallError::EAGAIN)
+        } else {
+            let parent = parent_arc.lock();
+            if parent.try_credentials_read().is_none() {
+                Err(SyscallError::EAGAIN)
+            } else {
+                Ok(())
+            }
+        }
+    } else {
+        (|| {
+            let (parent_ctx, child_ctx) = {
+                let parent = parent_arc.lock();
+                let child = child_arc.lock();
+                let credentials = child_credentials.try_read().ok_or(SyscallError::EAGAIN)?;
+                (
+                    lsm_process_ctx_from(&parent)?,
+                    lsm_process_ctx_from_credentials(&child, &credentials),
+                )
+            };
+            lsm::hook_task_fork(&parent_ctx, &child_ctx).map_err(lsm_error_to_syscall)
+        })()
+    };
+
+    if result.is_err() {
+        parent_arc.lock().children.retain(|&pid| pid != child_pid);
+        let _ = parent_pid;
+        cleanup_unscheduled_process(child_pid);
+    }
+    result
+}
+
 pub(super) fn enforce_lsm_task_fork_with(
     parent_pid: ProcessId,
     child_pid: ProcessId,

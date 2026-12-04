@@ -680,6 +680,36 @@ impl UtsStrings {
 
 static UTS_STRINGS: spin::RwLock<UtsStrings> = spin::RwLock::new(UtsStrings::default_init());
 
+/// Set once `sethostname(2)` or `setdomainname(2)` mutates `UTS_STRINGS`.
+static UTS_MODIFIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+const fn build_default_uts_bytes() -> [u8; 390] {
+    const fn put_field(buf: &mut [u8; 390], offset: usize, src: &[u8]) {
+        let mut i = 0;
+        let len = if src.len() < 64 { src.len() } else { 64 };
+        while i < len {
+            buf[offset + i] = src[i];
+            i += 1;
+        }
+    }
+    let mut out = [0u8; 390];
+    put_field(&mut out, 0, b"Zero-OS");
+    put_field(&mut out, 65, b"zero-node");
+    put_field(&mut out, 130, b"0.6.5");
+    put_field(&mut out, 195, b"Security Foundation Phase A");
+    put_field(&mut out, 260, b"x86_64");
+    put_field(&mut out, 325, b"(none)");
+    out
+}
+
+/// Pre-baked wire representation of the default `UtsName` (6 × 65 bytes = 390 bytes).
+pub(super) static DEFAULT_UTS_BYTES: [u8; 390] = build_default_uts_bytes();
+
+#[inline(always)]
+pub(super) fn is_uts_modified() -> bool {
+    UTS_MODIFIED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Linux `CAP_SYS_ADMIN` / `CAP_SYS_BOOT` / `CAP_SYSLOG` numbers.
 const CAP_SYS_ADMIN_NUM: u32 = 21;
 const CAP_SYS_BOOT_NUM: u32 = 22;
@@ -710,6 +740,14 @@ pub(super) fn sys_uname(buf: *mut UtsName) -> SyscallResult {
         #[cfg(feature = "kcov")]
         coverage::trace_pc(1301); // null destination rejection
         return Err(SyscallError::EFAULT);
+    }
+
+    if !is_uts_modified() {
+        crate::usercopy::copy_to_user_safe(buf as *mut u8, &DEFAULT_UTS_BYTES)
+            .map_err(|_| SyscallError::EFAULT)?;
+        #[cfg(feature = "kcov")]
+        coverage::trace_pc(1302); // complete UTS copyout
+        return Ok(0);
     }
 
     fn fill_field(target: &mut [u8; 65], src: &str) {
@@ -763,6 +801,7 @@ fn set_uts_string(name: *const u8, len: usize, set_domain: bool) -> SyscallResul
         crate::usercopy::copy_from_user_safe(&mut buf[..len], name)
             .map_err(|_| SyscallError::EFAULT)?;
     }
+    UTS_MODIFIED.store(true, core::sync::atomic::Ordering::Release);
     let mut strings = UTS_STRINGS.write();
     if set_domain {
         strings.domainname = buf;

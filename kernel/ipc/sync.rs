@@ -252,6 +252,14 @@ impl WaitQueue {
         }
     }
 
+    /// Lock-free check for whether any waiter is queued or arming on this queue.
+    /// Safe without an extra fence when the caller holds the condition lock
+    /// (e.g., `Pipe::inner`) that serializes `try_prepare_to_wait_with_capacity`.
+    #[inline]
+    pub fn has_waiters(&self) -> bool {
+        self.queued_len.load(Ordering::Acquire) != 0 || self.arming.load(Ordering::Acquire) != 0
+    }
+
     fn prepare_queue_capacity_for_pid(
         &self,
         pid: Option<ProcessId>,

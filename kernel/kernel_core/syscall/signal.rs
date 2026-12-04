@@ -40,7 +40,7 @@ pub(super) enum KillTarget {
 /// a validated `FastLeafSlot` with `all_sigactions_dfl`, `tg_ptr != 0`, and
 /// `(blocked & signal.bit()) != 0`. Directly enqueues into `ThreadGroup` with
 /// zero `Process.lock()` and zero `credentials` lock.
-#[inline(never)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_kill_self_blocked_direct(
     tg_ptr: usize,
@@ -70,7 +70,7 @@ pub(super) fn sys_kill_self_blocked_direct(
     if let Err(err) = tg.queue_shared_info_for_blocked(signal, Some(si), false) {
         return Some((Err(err.into()), true));
     }
-    if crate::event_fd::has_active_signalfds() {
+    if crate::event_fd::has_active_signalfd_waiters() {
         crate::event_fd::notify_signalfds_for_signal(signal);
     }
     Some((Ok(0), true))
@@ -3445,12 +3445,9 @@ fn try_deliver_signal_on_irq_return_inner(
     proc.in_signal_handler = true;
     crate::process::bump_syscall_slow_event_seq();
     if sa_flags & crate::signal::SA_RESETHAND != 0 {
-        actions[index] = crate::signal::SigAction::default_action();
-        drop(actions);
-        sigactions.note_mutation();
-    } else {
-        drop(actions);
+        sigactions.clear_action_locked(&mut actions, index);
     }
+    drop(actions);
     drop(proc);
     // The PCB still owns a reference, so this is never the final drop.
     drop(sigactions);
@@ -3836,12 +3833,9 @@ fn deliver_exception_signal_on_return_inner(
                 proc.in_signal_handler = true;
                 crate::process::bump_syscall_slow_event_seq();
                 if sa.flags & crate::signal::SA_RESETHAND != 0 {
-                    actions[index] = crate::signal::SigAction::default_action();
-                    drop(actions);
-                    sigactions.note_mutation();
-                } else {
-                    drop(actions);
+                    sigactions.clear_action_locked(&mut actions, index);
                 }
+                drop(actions);
                 let retarget = proc
                     .recalc_shared_signals(false)
                     .then(|| Arc::clone(&proc.thread_group));

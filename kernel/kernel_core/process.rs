@@ -784,6 +784,17 @@ pub trait FileOps: Send + Sync {
     /// Roll back an offset advanced by [`try_read_fast_uninit`] on user-copy `EFAULT`.
     fn try_rollback_read_offset(&self, _old_offset: u64) {}
 
+    /// Leaf-safe zero-Arc-clone `getdents64(2)` under `FilesTable` lock for
+    /// in-memory directories supporting direct wire serialization (`RamFs`).
+    /// Returns `Some(Ok((bytes_written, old_offset)))` on success; on `copy_to_user`
+    /// fault the caller rolls back via `try_rollback_read_offset(old_offset)`.
+    fn try_getdents64_fast(
+        &self,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        None
+    }
+
     fn try_pread_fast_uninit(
         &self,
         _offset: u64,
@@ -810,6 +821,15 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Single-lock fast path for ready non-blocking `write(2)` on a pipe end
+    /// (`data.len() <= PIPE_BUF`, no sleeping `read_wait` waiters, live reader).
+    /// Returns `Some(Ok((written, pipe_id)))` so the caller can invoke
+    /// `wait_key::notify_wait_key(WaitKey::Pipe(pipe_id))` strictly outside
+    /// `FilesTable` lock when poll/epoll waiters exist.
+    fn try_write_pipe_fast(&self, _data: &[u8]) -> Option<Result<(usize, u64), SyscallError>> {
+        None
+    }
+
     /// True iff `direct_rw_arm()` returns a strictly non-blocking leaf-safe
     /// in-memory regular file (never pipes, sockets, consoles, or FIFOs).
     fn is_leaf_safe_direct_rw(&self) -> bool {
@@ -819,6 +839,31 @@ pub trait FileOps: Send + Sync {
     /// Leaf-safe fast path for `ftruncate(2)` under `FilesTable` lock (pure
     /// in-memory `RamFsInode` under permissive LSM).
     fn try_ftruncate_fast(&self, _len: u64) -> Option<Result<(), SyscallError>> {
+        None
+    }
+
+    /// Fast-path `stat` directly into a caller-provided `VfsStat`, avoiding
+    /// 144-byte `Option<Result<VfsStat, SyscallError>>` return-by-value copies.
+    fn try_stat_into_fast(&self, out: &mut VfsStat) -> Option<Result<(), SyscallError>> {
+        match self.try_stat_fast()? {
+            Ok(st) => {
+                *out = st;
+                Some(Ok(()))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Single-vcall pipe-read fast path: returns `Some(OwnedDirectRw)` iff this
+    /// descriptor is a pipe read end that is immediately ready (`POLLIN | POLLHUP`),
+    /// eliminating a separate `try_poll_ready_fast` virtual call before `direct_rw_arm`.
+    fn try_pipe_read_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+        None
+    }
+
+    /// Zero-Arc-clone `(WaitKey, write_end)` lookup for `epoll_ctl(DEL/MOD)` on
+    /// descriptors whose key does not require capability validation (`PipeHandle`).
+    fn try_poll_wait_key_fast(&self) -> Option<(crate::wait_key::WaitKey, bool)> {
         None
     }
 
@@ -2171,7 +2216,22 @@ pub fn allocate_kernel_stack(
                 // `NEXT_PID_HINT` and all KSTACK_PAGES leaves are already installed,
                 // so no concurrent reader/unmapper can observe this slot while zeroing.
                 unsafe {
-                    core::ptr::write_bytes(stack_base.as_mut_ptr::<u8>(), 0, stack_size);
+                    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                    {
+                        let qwords = stack_size / 8;
+                        core::arch::asm!(
+                            "cld",
+                            "rep stosq",
+                            inout("rdi") stack_base.as_mut_ptr::<u64>() => _,
+                            inout("rcx") qwords => _,
+                            in("rax") 0u64,
+                            options(nostack),
+                        );
+                    }
+                    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+                    {
+                        core::ptr::write_bytes(stack_base.as_mut_ptr::<u8>(), 0, stack_size);
+                    }
                 }
             } else {
                 #[cfg(debug_assertions)]
@@ -3525,13 +3585,29 @@ impl FilesTable {
     /// recycle pool, optionally reinstalling an already-emptied small
     /// `fd_table` backing allocation whose charge belongs to the same parent
     /// `HeapOwner`.
-    fn reset_for_recycle(&self, reused_fd_table: Option<AdmittedMap<i32, FileDescriptor>>) {
+    fn reset_for_recycle(
+        &self,
+        reused_fd_table: Option<AdmittedMap<i32, FileDescriptor>>,
+        expected_owner_key: usize,
+        max_retain_cap: usize,
+    ) {
         let old_fds = {
             let mut state = self.inner.lock();
-            let old_fds = core::mem::replace(
-                &mut state.fd_table,
-                reused_fd_table.unwrap_or_else(|| AdmittedMap::new(HeapClass::CoreProcess)),
-            );
+            let old_fds = if let Some(reused) = reused_fd_table {
+                Some(core::mem::replace(&mut state.fd_table, reused))
+            } else if state.fd_table.is_empty()
+                && state.fd_table.capacity() > 0
+                && state.fd_table.capacity() <= max_retain_cap
+                && state.fd_table.charge_owner_key() == expected_owner_key
+            {
+                // Keep small pre-retained admitted backing already emptied during exit_process.
+                None
+            } else {
+                Some(core::mem::replace(
+                    &mut state.fd_table,
+                    AdmittedMap::new(HeapClass::CoreProcess),
+                ))
+            };
             state.cloexec_fds.clear();
             state.fd_reservations.fill(0);
             state.fd_cloexec_reservations.fill(0);
@@ -4219,9 +4295,6 @@ impl FdState {
         {
             return None;
         }
-        if self.fd_table.contains_key(&newfd) {
-            return None;
-        }
         let src = match self.get_fd_direct(oldfd) {
             Some(d) => d,
             None => return Some(Err(SyscallError::EBADF)),
@@ -4248,9 +4321,11 @@ impl FdState {
             *rejected_out = Some(cloned);
             return Some(Err(SyscallError::ENOMEM));
         };
+        // Single-pass non-displacing insert: O(1) tail push when `newfd > last_k`;
+        // on duplicate key (`newfd` already occupied) fall back to slow displacing path.
         if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(newfd, cloned) {
             *rejected_out = Some(rejected);
-            return Some(Err(SyscallError::EMFILE));
+            return None;
         }
         if cloexec {
             let _ = self.cloexec_fds.insert_reserved(newfd);
@@ -5740,34 +5815,45 @@ impl Process {
         name: ProcessNameSnapshot,
         priority: Priority,
     ) -> Result<ProcessArc, ProcessCreateError> {
-        Self::try_new_pcb_inner(pid, ppid, name, priority, true)
+        Self::try_new_pcb_inner(pid, ppid, name, priority, true, None)
     }
 
     /// Internal constructor allowing child-creation paths (`ppid != 0`, whose
     /// `cap_table` is immediately replaced by `fork` or `clone`) to avoid
-    /// allocating and immediately dropping 64-slot capability vectors.
+    /// allocating and immediately dropping 64-slot capability vectors, and
+    /// allowing `CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND` to
+    /// install shared parent sub-Arcs directly with zero discarded allocations.
     fn try_new_pcb_inner(
         pid: ProcessId,
         ppid: ProcessId,
         name: ProcessNameSnapshot,
         priority: Priority,
         prealloc_cap_slots: bool,
+        shared: Option<ThreadSharedSubArcs>,
     ) -> Result<ProcessArc, ProcessCreateError> {
         let process_arc_bytes = arc_charge_bytes::<OwnerCpuMutex<Process>>()
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
         let mut fixed_total = 0usize;
-        for bytes in [
-            arc_charge_bytes::<OwnerCpuMutex<MmState>>(),
-            arc_charge_bytes::<ThreadGroup>(),
-            arc_charge_bytes::<FilesTable>(),
-            arc_charge_bytes::<crate::signal::SignalTable>(),
-            arc_charge_bytes::<crate::fs_context::FsContextHandle>(),
-            arc_charge_bytes::<SharedCredentials>(),
-        ] {
-            let bytes = bytes.map_err(|_| ProcessCreateError::OutOfMemory)?;
+        if shared.is_some() {
+            let bytes = arc_charge_bytes::<SharedCredentials>()
+                .map_err(|_| ProcessCreateError::OutOfMemory)?;
             fixed_total = fixed_total
                 .checked_add(bytes)
                 .ok_or(ProcessCreateError::OutOfMemory)?;
+        } else {
+            for bytes in [
+                arc_charge_bytes::<OwnerCpuMutex<MmState>>(),
+                arc_charge_bytes::<ThreadGroup>(),
+                arc_charge_bytes::<FilesTable>(),
+                arc_charge_bytes::<crate::signal::SignalTable>(),
+                arc_charge_bytes::<crate::fs_context::FsContextHandle>(),
+                arc_charge_bytes::<SharedCredentials>(),
+            ] {
+                let bytes = bytes.map_err(|_| ProcessCreateError::OutOfMemory)?;
+                fixed_total = fixed_total
+                    .checked_add(bytes)
+                    .ok_or(ProcessCreateError::OutOfMemory)?;
+            }
         }
         let estimated_name = vec_charge_bytes::<u8>(name.as_str().len())
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
@@ -5800,42 +5886,56 @@ impl Process {
         }
         owned_name.push_str(name.as_str());
 
-        // Fork/clone children (`!prealloc_cap_slots`, `ppid != 0`) unconditionally
-        // overwrite `child.mm` from the parent before publication; skip the
-        // `GLOBAL_RNG` / ChaCha20 call for a discarded placeholder `next_mmap_addr`.
-        let initial_mmap_base = if prealloc_cap_slots {
-            security::randomized_mmap_base(DEFAULT_MMAP_BASE)
-        } else {
-            DEFAULT_MMAP_BASE
+        let (mm, thread_group, cap_table, files, sigactions, fs) = match shared {
+            Some(s) => (
+                s.mm,
+                s.thread_group,
+                s.cap_table.table,
+                s.files,
+                s.sigactions,
+                s.fs,
+            ),
+            None => {
+                // Fork/clone children (`!prealloc_cap_slots`, `ppid != 0`) unconditionally
+                // overwrite `child.mm` from the parent before publication; skip the
+                // `GLOBAL_RNG` / ChaCha20 call for a discarded placeholder `next_mmap_addr`.
+                let initial_mmap_base = if prealloc_cap_slots {
+                    security::randomized_mmap_base(DEFAULT_MMAP_BASE)
+                } else {
+                    DEFAULT_MMAP_BASE
+                };
+                let mm = Arc::try_new(OwnerCpuMutex::new(MmState::new(initial_mmap_base)))
+                    .map_err(|_| ProcessCreateError::OutOfMemory)?;
+                let thread_group = Arc::try_new(
+                    ThreadGroup::try_new_for_uid(if ppid == 0 {
+                        0
+                    } else {
+                        mm::heap_admission::current_host_uid().unwrap_or(65534)
+                    })
+                    .map_err(|_| ProcessCreateError::OutOfMemory)?,
+                )
+                .map_err(|_| ProcessCreateError::OutOfMemory)?;
+                let cap_table = if prealloc_cap_slots {
+                    CapTable::try_new_arc().map_err(|_| ProcessCreateError::OutOfMemory)?
+                } else {
+                    CapTable::try_new_empty_arc().map_err(|_| ProcessCreateError::OutOfMemory)?
+                };
+                let files =
+                    Arc::try_new(FilesTable::new()).map_err(|_| ProcessCreateError::OutOfMemory)?;
+                let sigactions = crate::signal::SignalTable::try_new_arc()
+                    .map_err(|_| ProcessCreateError::OutOfMemory)?;
+                let fs = Arc::try_new(crate::fs_context::FsContextHandle::new(
+                    if prealloc_cap_slots {
+                        crate::fs_context::FsContextState::default()
+                    } else {
+                        crate::fs_context::FsContextState::empty()
+                    },
+                    0o022,
+                ))
+                .map_err(|_| ProcessCreateError::OutOfMemory)?;
+                (mm, thread_group, cap_table, files, sigactions, fs)
+            }
         };
-        let mm = Arc::try_new(OwnerCpuMutex::new(MmState::new(initial_mmap_base)))
-            .map_err(|_| ProcessCreateError::OutOfMemory)?;
-        let cap_table = if prealloc_cap_slots {
-            CapTable::try_new_arc().map_err(|_| ProcessCreateError::OutOfMemory)?
-        } else {
-            CapTable::try_new_empty_arc().map_err(|_| ProcessCreateError::OutOfMemory)?
-        };
-        let thread_group = Arc::try_new(
-            ThreadGroup::try_new_for_uid(if ppid == 0 {
-                0
-            } else {
-                mm::heap_admission::current_host_uid().unwrap_or(65534)
-            })
-            .map_err(|_| ProcessCreateError::OutOfMemory)?,
-        )
-        .map_err(|_| ProcessCreateError::OutOfMemory)?;
-        let files = Arc::try_new(FilesTable::new()).map_err(|_| ProcessCreateError::OutOfMemory)?;
-        let sigactions = crate::signal::SignalTable::try_new_arc()
-            .map_err(|_| ProcessCreateError::OutOfMemory)?;
-        let fs = Arc::try_new(crate::fs_context::FsContextHandle::new(
-            if prealloc_cap_slots {
-                crate::fs_context::FsContextState::default()
-            } else {
-                crate::fs_context::FsContextState::empty()
-            },
-            0o022,
-        ))
-        .map_err(|_| ProcessCreateError::OutOfMemory)?;
         let credentials = Arc::try_new(SharedCredentials::new(Credentials::with_ids(
             65534, 65534, 65534, 65534,
         )))
@@ -9093,7 +9193,24 @@ fn try_recycle_reaped_pcb(
             // are released before verifying `heap_owner` uniqueness and emptiness.
             proc.cap_table
                 .clear_for_recycle(owner_key, PCB_RECYCLE_MAX_CAP_SLOTS);
-            *proc.mm.lock() = MmState::new(DEFAULT_MMAP_BASE);
+            {
+                let mut mm = proc.mm.lock();
+                let mut retained_mmap = core::mem::replace(
+                    &mut mm.mmap_regions,
+                    AdmittedMap::new(HeapClass::CoreProcess),
+                );
+                retained_mmap.clear_retaining_capacity();
+                let mut fresh_mm = MmState::new(DEFAULT_MMAP_BASE);
+                if retained_mmap.capacity() > 0
+                    && retained_mmap.capacity() <= 64
+                    && retained_mmap.charge_owner_key() == owner_key
+                {
+                    fresh_mm.mmap_regions = retained_mmap;
+                } else {
+                    drop(retained_mmap);
+                }
+                *mm = fresh_mm;
+            }
             proc.sigactions.reset_for_recycle();
             proc.fs.clear_for_recycle();
             proc.credentials.reset_for_recycle();
@@ -9126,7 +9243,8 @@ fn try_recycle_reaped_pcb(
             } else {
                 None
             };
-            proc.files.reset_for_recycle(reused_fd_table);
+            proc.files
+                .reset_for_recycle(reused_fd_table, owner_key, PCB_RECYCLE_MAX_FD_CAP);
 
             // Atomically verify the child's own `HeapOwner` has no remaining
             // strong/weak references AND zero live charges before recycling.
@@ -9144,16 +9262,50 @@ fn try_recycle_reaped_pcb(
                     init_default_rlimits_in_place(&mut proc.rlimits as *mut _);
                 }
                 proc.fpu_used = false;
-                // Detach non-root namespaces so container namespaces are never pinned.
-                proc.pid_ns_for_children = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
-                proc.mount_ns = crate::mount_namespace::ROOT_MNT_NAMESPACE.clone();
-                proc.mount_ns_for_children = crate::mount_namespace::ROOT_MNT_NAMESPACE.clone();
-                proc.ipc_ns = crate::ipc_namespace::ROOT_IPC_NAMESPACE.clone();
-                proc.ipc_ns_for_children = crate::ipc_namespace::ROOT_IPC_NAMESPACE.clone();
-                proc.net_ns = crate::net_namespace::ROOT_NET_NAMESPACE.clone();
-                proc.net_ns_for_children = crate::net_namespace::ROOT_NET_NAMESPACE.clone();
-                proc.user_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
-                proc.user_ns_for_children = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+                // Detach non-root namespaces so container namespaces are never pinned,
+                // skipping root Arc clone/drop RMW bounces when already on root.
+                if !Arc::ptr_eq(
+                    &proc.pid_ns_for_children,
+                    &crate::pid_namespace::ROOT_PID_NAMESPACE,
+                ) {
+                    proc.pid_ns_for_children = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(&proc.mount_ns, &crate::mount_namespace::ROOT_MNT_NAMESPACE) {
+                    proc.mount_ns = crate::mount_namespace::ROOT_MNT_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(
+                    &proc.mount_ns_for_children,
+                    &crate::mount_namespace::ROOT_MNT_NAMESPACE,
+                ) {
+                    proc.mount_ns_for_children = crate::mount_namespace::ROOT_MNT_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(&proc.ipc_ns, &crate::ipc_namespace::ROOT_IPC_NAMESPACE) {
+                    proc.ipc_ns = crate::ipc_namespace::ROOT_IPC_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(
+                    &proc.ipc_ns_for_children,
+                    &crate::ipc_namespace::ROOT_IPC_NAMESPACE,
+                ) {
+                    proc.ipc_ns_for_children = crate::ipc_namespace::ROOT_IPC_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(&proc.net_ns, &crate::net_namespace::ROOT_NET_NAMESPACE) {
+                    proc.net_ns = crate::net_namespace::ROOT_NET_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(
+                    &proc.net_ns_for_children,
+                    &crate::net_namespace::ROOT_NET_NAMESPACE,
+                ) {
+                    proc.net_ns_for_children = crate::net_namespace::ROOT_NET_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(&proc.user_ns, &crate::user_namespace::ROOT_USER_NAMESPACE) {
+                    proc.user_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+                }
+                if !Arc::ptr_eq(
+                    &proc.user_ns_for_children,
+                    &crate::user_namespace::ROOT_USER_NAMESPACE,
+                ) {
+                    proc.user_ns_for_children = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+                }
                 (true, owner_key, child_uid.unwrap(), proc.name.capacity())
             }
         }
@@ -9877,7 +10029,7 @@ fn cleanup_unpublished_process_resources(
     stack_base: VirtAddr,
     stack_phys: PhysFrame<Size4KiB>,
 ) {
-    let (chain, permit) = {
+    let (chain, permit, wd_handle) = {
         let mut proc = process.lock();
         (
             core::mem::replace(
@@ -9887,8 +10039,12 @@ fn cleanup_unpublished_process_resources(
             proc.kernel_stack_rcu
                 .take()
                 .expect("kernel stack missing RCU reclaim permit"),
+            proc.watchdog_handle.take(),
         )
     };
+    if let Some(handle) = wd_handle {
+        let _ = unregister_watchdog(&handle);
+    }
     if !chain.is_empty() {
         crate::pid_namespace::detach_pid_chain(&chain, pid);
     }
@@ -9917,12 +10073,25 @@ pub fn create_process<N: IntoProcessNameSnapshot>(
 
 /// Internal counterpart to [`create_process`] that also returns the published
 /// `ProcessArc` so `sys_fork` avoids an extra `PROCESS_TABLE` lookup.
+/// Pre-shared parent sub-Arcs for `CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND`
+/// threads, eliminating 7 discarded heap allocations (`MmState`, `ThreadGroup`, `HeapOwner`,
+/// `CapTable`, `FilesTable`, 2 KiB `SignalTable`, `FsContextHandle`), admission charges,
+/// and displacement drops per `pthread_create`.
+pub(crate) struct ThreadSharedSubArcs {
+    pub mm: Arc<OwnerCpuMutex<MmState>>,
+    pub thread_group: Arc<ThreadGroup>,
+    pub cap_table: CapabilityTableInheritance,
+    pub files: Arc<FilesTable>,
+    pub sigactions: Arc<crate::signal::SignalTable>,
+    pub fs: Arc<crate::fs_context::FsContextHandle>,
+}
+
 pub(crate) fn create_process_arc<N: IntoProcessNameSnapshot>(
     name: N,
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None, false)
+    create_process_arc_inner(name, ppid, priority, None, None, false, None)
 }
 
 /// N4: Counterpart to [`create_process`] for `sys_clone` that marks the child
@@ -9934,7 +10103,7 @@ pub(crate) fn create_process_for_clone<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<ProcessId, ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None, true).map(|(pid, _)| pid)
+    create_process_arc_inner(name, ppid, priority, None, None, true, None).map(|(pid, _)| pid)
 }
 
 /// Fast path for `sys_fork_with_parent` which already holds `parent_process`
@@ -9957,6 +10126,32 @@ pub(crate) fn create_process_arc_for_fork<N: IntoProcessNameSnapshot>(
         Some(parent_process),
         Some(parent_ns),
         true,
+        None,
+    )
+}
+
+/// Fast path for `sys_clone(CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND)`:
+/// installs shared `cap_table`, `files`, `sigactions`, and `fs` directly on PCB
+/// creation (and atomically pairs `files.add_owner()` with `PROCESS_TABLE` publication).
+pub(crate) fn create_process_arc_for_thread<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+    parent_process: &ProcessArc,
+    parent_ns: (
+        crate::pid_namespace::PidNamespaceArc,
+        Arc<crate::mount_namespace::MountNamespace>,
+    ),
+    shared: ThreadSharedSubArcs,
+) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
+    create_process_arc_inner(
+        name,
+        ppid,
+        priority,
+        Some(parent_process),
+        Some(parent_ns),
+        true,
+        Some(shared),
     )
 }
 
@@ -9970,6 +10165,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         Arc<crate::mount_namespace::MountNamespace>,
     )>,
     procfs_unpublished: bool,
+    shared_thread_arcs: Option<ThreadSharedSubArcs>,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
     let name = name.into_process_name_snapshot();
     // R158-4 FIX: Reserve parent child slot BEFORE allocating any resources.
@@ -10063,11 +10259,23 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         }
     };
 
-    let process = if ppid != 0 {
+    let shared_files_for_owner = shared_thread_arcs.as_ref().map(|s| Arc::clone(&s.files));
+    let shared_tg_for_join = shared_thread_arcs
+        .as_ref()
+        .map(|s| Arc::clone(&s.thread_group));
+    let process = if shared_thread_arcs.is_some() {
+        match Process::try_new_pcb_inner(pid, ppid, name, priority, false, shared_thread_arcs) {
+            Ok(process) => process,
+            Err(error) => {
+                free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
+                return Err(error);
+            }
+        }
+    } else if ppid != 0 {
         if let Some(recycled) = try_pop_recycled_pcb_for_fork(pid, ppid, &name, priority) {
             recycled
         } else {
-            match Process::try_new_pcb_inner(pid, ppid, name, priority, false) {
+            match Process::try_new_pcb_inner(pid, ppid, name, priority, false, None) {
                 Ok(process) => process,
                 Err(error) => {
                     free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
@@ -10076,7 +10284,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             }
         }
     } else {
-        match Process::try_new_pcb_inner(pid, ppid, name, priority, true) {
+        match Process::try_new_pcb_inner(pid, ppid, name, priority, true, None) {
             Ok(process) => process,
             Err(error) => {
                 free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
@@ -10134,20 +10342,46 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                     cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
                     return Err(ProcessCreateError::NamespaceError);
                 };
+                // G.1 Observability: Register watchdog before taking `process.lock()`
+                // so `watchdog_handle` installs under the SAME PCB lock (avoiding an
+                // extra post-publish `process.lock()` on every fork/clone). On any
+                // publish failure, `cleanup_unpublished_process_resources` unregisters it.
+                let now_ms = time::current_timestamp_ms();
+                let cfg = WatchdogConfig {
+                    task_id: pid as u64,
+                    timeout_ms: WATCHDOG_TIMEOUT_MS,
+                };
+                let wd_handle = match register_watchdog(cfg, now_ms) {
+                    Ok(handle) => Some(handle),
+                    Err(_) => {
+                        kprintln!(
+                            "  Warning: Failed to register watchdog for PID {} (slots full)",
+                            pid
+                        );
+                        None
+                    }
+                };
                 let mut proc = process.lock();
                 proc.kernel_stack = stack_base;
                 proc.kernel_stack_top = stack_top;
                 proc.kernel_stack_phys = Some(stack_phys);
                 proc.kernel_stack_rcu = Some(stack_rcu);
+                proc.watchdog_handle = wd_handle;
                 if ppid == 0 {
                     proc.credentials
                         .replace_unpublished(Credentials::with_ids(0, 0, 0, 0));
                 }
                 proc.pid_ns_chain = chain;
-                proc.pid_ns_for_children = target_ns;
-                proc.mount_ns = target_mnt_ns.clone();
+                if !Arc::ptr_eq(&proc.pid_ns_for_children, &target_ns) {
+                    proc.pid_ns_for_children = target_ns;
+                }
+                if !Arc::ptr_eq(&proc.mount_ns, &target_mnt_ns) {
+                    proc.mount_ns = target_mnt_ns.clone();
+                }
                 bump_fs_ctx_mutation_seq();
-                proc.mount_ns_for_children = target_mnt_ns;
+                if !Arc::ptr_eq(&proc.mount_ns_for_children, &target_mnt_ns) {
+                    proc.mount_ns_for_children = target_mnt_ns;
+                }
                 proc.procfs_unpublished = procfs_unpublished;
                 publication_sources
             }
@@ -10170,6 +10404,12 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     // PROCESS_TABLE -> parent PCB. Init teardown takes only one source lock,
     // releases it before PROCESS_TABLE lookup, and therefore cannot deadlock:
     // publication-first is enumerated; shutdown-first rejects publication.
+    if let Some(ref files) = shared_files_for_owner {
+        files.lock().add_owner();
+    }
+    if let Some(ref tg) = shared_tg_for_join {
+        tg.join_locked();
+    }
     if let Err(error) = publish_process_with_pid_sources(
         &pid_publication_sources,
         &process,
@@ -10177,6 +10417,13 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         ppid,
         &mut slot_guard,
     ) {
+        if let Some(ref tg) = shared_tg_for_join {
+            let _ = tg.leave_locked();
+            let _ = tg.leave_live();
+        }
+        if let Some(ref files) = shared_files_for_owner {
+            let _ = files.lock().release_owner();
+        }
         cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
         return Err(error);
     }
@@ -10189,28 +10436,6 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     if ppid == 0 {
         let cpuset_id = process.lock().cpuset_id;
         notify_cpuset_task_joined(cpuset_id);
-    }
-
-    // G.1 Observability: Register watchdog for hung-task detection.
-    // Best-effort registration - failure is logged but doesn't fail process creation.
-    // The 10-second timeout catches true hangs while allowing normal blocking operations.
-    let now_ms = time::current_timestamp_ms();
-    let cfg = WatchdogConfig {
-        task_id: pid as u64,
-        timeout_ms: WATCHDOG_TIMEOUT_MS,
-    };
-    match register_watchdog(cfg, now_ms) {
-        Ok(handle) => {
-            process.lock().watchdog_handle = Some(handle);
-        }
-        Err(_) => {
-            // Watchdog slots full - system under heavy load but not fatal
-            // R104-2 FIX: Gate diagnostic println behind debug_assertions.
-            kprintln!(
-                "  Warning: Failed to register watchdog for PID {} (slots full)",
-                pid
-            );
-        }
     }
 
     // R104-2 FIX: Gate diagnostic println behind debug_assertions and avoid
@@ -10336,7 +10561,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
         if let Some(recycled) = try_pop_recycled_pcb_for_fork(pid, ppid, &name, priority) {
             recycled
         } else {
-            match Process::try_new_pcb_inner(pid, ppid, name, priority, false) {
+            match Process::try_new_pcb_inner(pid, ppid, name, priority, false, None) {
                 Ok(process) => process,
                 Err(error) => {
                     free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
@@ -10345,7 +10570,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
             }
         }
     } else {
-        match Process::try_new_pcb_inner(pid, ppid, name, priority, true) {
+        match Process::try_new_pcb_inner(pid, ppid, name, priority, true, None) {
             Ok(process) => process,
             Err(error) => {
                 free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
@@ -12688,6 +12913,7 @@ struct SyscallEntryLine2 {
     fs_ctx_ptr: usize,
     thread_group_ptr: usize,
     net_ns_id: u64,
+    sigactions_non_dfl_mask: u64,
 }
 
 /// 192-byte (3 cache lines, 64-byte aligned) per-CPU seqlock cache for clean
@@ -12739,6 +12965,7 @@ struct SyscallEntryCacheSlot {
     thread_group_ptr: AtomicUsize,
     net_ns_id: AtomicU64,
     blocked_sig_seq: AtomicU64,
+    sigactions_non_dfl_mask: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 256);
@@ -12776,6 +13003,7 @@ impl SyscallEntryCacheSlot {
             thread_group_ptr: AtomicUsize::new(0),
             net_ns_id: AtomicU64::new(0),
             blocked_sig_seq: AtomicU64::new(0),
+            sigactions_non_dfl_mask: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -13071,6 +13299,8 @@ fn populate_syscall_entry_cache(
             slot.net_ns_id.store(line2.net_ns_id, Ordering::Relaxed);
             slot.blocked_sig_seq
                 .store(blocked_signal_seq(), Ordering::Relaxed);
+            slot.sigactions_non_dfl_mask
+                .store(line2.sigactions_non_dfl_mask, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -13511,6 +13741,18 @@ impl FastLeafSlot {
         #[cfg(not(target_os = "none"))]
         {
             0
+        }
+    }
+
+    #[inline(always)]
+    pub fn sigactions_non_dfl_mask(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.sigactions_non_dfl_mask.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            u64::MAX
         }
     }
 
@@ -14067,6 +14309,7 @@ pub fn syscall_entry_prepare(
                     fs_ctx_ptr: Arc::as_ptr(&proc.fs) as usize,
                     thread_group_ptr: Arc::as_ptr(&proc.thread_group) as usize,
                     net_ns_id: proc.net_ns.id().0,
+                    sigactions_non_dfl_mask: proc.sigactions.non_dfl_mask(),
                 };
                 let is_root_user_ns = proc.user_ns.is_root();
                 let root_abs_fast = is_root_user_ns
@@ -15360,11 +15603,12 @@ impl SharedCredentials {
     /// nobody defaults (`generation == 0`) before parking its PCB in the
     /// recycle pool.
     fn reset_for_recycle(&self) {
+        // Called only on an exclusively-owned (`Arc::get_mut`) reaped dead PCB
+        // before parking in `PCB_RECYCLE_POOL`; no live task can observe it, so
+        // do not invalidate active CPUs' syscall entry caches.
         self.authorization_state.store(0, Ordering::Release);
         *self.credentials.write() = Credentials::with_ids(65534, 65534, 65534, 65534);
         self.generation.store(0, Ordering::Release);
-        bump_syscall_slow_event_seq();
-        bump_fs_ctx_mutation_seq();
     }
 }
 
@@ -19408,7 +19652,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let mut dropped_handoff: Option<Box<ExecHandoff>> = None;
         let retarget_group: Option<Arc<ThreadGroup>>;
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
-        let exit_fds: AdmittedMap<i32, FileDescriptor>;
+        let exit_fds: ExtractedExitFds;
         let vfork_parent: Option<ProcessId>;
         let detached_tracer: Option<(
             ProcessId,
@@ -19421,6 +19665,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let mut creds_for_exit_uid: Option<Arc<SharedCredentials>> = None;
         let mut captured_exit_uid: Option<u32> = None;
         let had_ptrace_attachments: bool;
+        let has_robust_list: bool;
         // RF184-1: Removed mmap_snapshot (allocation-free validation)
 
         {
@@ -19516,6 +19761,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 core::mem::replace(&mut proc.children, AdmittedVec::new(HeapClass::CoreProcess));
             // 获取 clear_child_tid 信息用于线程退出通知
             clear_child_tid = proc.clear_child_tid;
+            has_robust_list = proc.robust_list_head != 0;
             tgid = proc.tgid;
             generation = proc.generation;
             robust_owner_tid =
@@ -19595,10 +19841,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // command substitution and popen()). `files_released` keeps
             // `free_process_resources()` idempotent at reap time.
             exit_fds = if core::mem::replace(&mut proc.files_released, true) {
-                AdmittedMap::new(HeapClass::CoreProcess)
+                ExtractedExitFds::Empty
             } else {
                 let files = Arc::clone(&proc.files);
-                release_files_owner_locked(&proc, &files)
+                release_files_owner_locked_for_exit(&proc, &files)
             };
             own_group = Arc::clone(&proc.thread_group);
             pid_ns_chain = if !last_live && proc.tgid == pid {
@@ -19680,15 +19926,19 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // dying task's address space is still retained. This callback is
         // deliberately before deferred reaping/free_process_resources(); the
         // post-reap IPC callback cannot safely dereference the user list.
-        notify_robust_futex_cleanup(pid, tgid, generation, robust_owner_tid);
+        if has_robust_list {
+            notify_robust_futex_cleanup(pid, tgid, generation, robust_owner_tid);
+        }
 
         // R170-3 FIX: land the taken contention-deferred quota debt on its
         // origin cgroup (process context — the blocking walk is legal here).
-        crate::cgroup::flush_cpu_quota_debt(
-            quota_debt.0,
-            quota_debt.1,
-            time::current_timestamp_ms().saturating_mul(1_000_000),
-        );
+        if quota_debt.1 > 0 {
+            crate::cgroup::flush_cpu_quota_debt(
+                quota_debt.0,
+                quota_debt.1,
+                time::current_timestamp_ms().saturating_mul(1_000_000),
+            );
+        }
 
         // G.1 Observability: Unregister watchdog before any other cleanup.
         // This must happen early to prevent false hung-task alerts during teardown.
@@ -19700,14 +19950,14 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
 
         // R25-7 FIX: Call LSM task_exit hook for forced terminations (kill/seccomp paths)
         // This ensures policy can track ALL process exits, not just normal sys_exit
-        let lsm_ctx = LsmProcessCtx::new(pid, tgid, lsm_uid, lsm_gid, lsm_euid, lsm_egid);
-        let _ = lsm::hook_task_exit(&lsm_ctx, exit_code);
+        if !lsm::is_permissive_noop() {
+            let lsm_ctx = LsmProcessCtx::new(pid, tgid, lsm_uid, lsm_gid, lsm_euid, lsm_egid);
+            let _ = lsm::hook_task_exit(&lsm_ctx, exit_code);
+        }
 
         // F.2: Detach from cgroup (decrement task count)
         // This must happen before other cleanup to maintain correct stats
-        if let Some(cgroup) = crate::cgroup::lookup_cgroup(cgroup_id) {
-            let _ = cgroup.detach_task(pid as u64);
-        }
+        crate::cgroup::detach_task_by_id(cgroup_id, pid as u64);
 
         // R69-2 FIX: Clear FPU ownership on all CPUs to prevent use-after-free.
         // If this process was the FPU owner on any CPU, its FPU state would be saved
@@ -19767,7 +20017,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // leader), never when the first of several threads does.
         if last_live {
             // Wake any poll/select/epoll waiters watching a pidfd for this thread group.
-            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));
+            if crate::wait_key::has_active_waiters() {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));
+            }
             // N2.6b: Reclaim all interval timers and POSIX timers owned by this process.
             crate::time::cleanup_all_timers_for_process(tgid);
             // N2.5: Clear unreported stop/continue events and release console ctty
@@ -19845,30 +20097,38 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // its own TID in it.
         if clear_child_tid != 0 && memory_space != 0 {
             let tid_addr = clear_child_tid as usize;
+            let self_exit = current_pid() == Some(pid);
 
             // R24-3 fix: 写入 0 到 clear_child_tid 地址（SMAP + fault-tolerant）
-            // 注意：需要在正确的地址空间中执行
-            let cleared = unsafe {
-                use x86_64::structures::paging::PhysFrame;
-                use x86_64::PhysAddr;
+            // Self-exiting threads are already executing on their own `memory_space`,
+            // skipping `with_temporary_address_space` (`TEMP_AS_ACTIVE_COUNT` SeqCst
+            // bounce + IRQ disable + CR3 read).
+            let cleared =
+                if self_exit && mm::tlb_shootdown::current_cpu_cr3() == memory_space as u64 {
+                    store_user_tid_word(tid_addr, 0).is_ok()
+                } else {
+                    unsafe {
+                        use x86_64::structures::paging::PhysFrame;
+                        use x86_64::PhysAddr;
 
-                let target = PhysAddr::try_new(memory_space as u64)
-                    .ok()
-                    .filter(|_| memory_space & 0xfff == 0)
-                    .map(PhysFrame::containing_address);
-                target.is_some_and(|target| {
-                    mm::tlb_shootdown::with_temporary_address_space(target, || {
-                        store_user_tid_word(tid_addr, 0).is_ok()
-                    })
-                })
-            };
+                        let target = PhysAddr::try_new(memory_space as u64)
+                            .ok()
+                            .filter(|_| memory_space & 0xfff == 0)
+                            .map(PhysFrame::containing_address);
+                        target.is_some_and(|target| {
+                            mm::tlb_shootdown::with_temporary_address_space(target, || {
+                                store_user_tid_word(tid_addr, 0).is_ok()
+                            })
+                        })
+                    }
+                };
 
             // Perf Phase 7: For a self-exiting non-leader CLONE_VM thread, switch
             // this CPU off the shared CR3 STRICTLY BEFORE waking the joining parent
             // via `clear_child_tid` futex. This ensures `TRACKED_CR3[this_cpu]` is
             // already `boot_cr3` when the woken parent immediately calls `munmap`
             // on the exited thread's stack, avoiding an unnecessary SMP TLB shootdown IPI.
-            if tgid != pid && current_pid() == Some(pid) {
+            if tgid != pid && self_exit {
                 activate_memory_space(0, Some(0));
             }
 
@@ -22389,6 +22649,77 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
 /// so exactly one owner tears down. The extracted descriptors must be dropped
 /// after the caller releases the PCB lock (R154-3: socket destructors can lock
 /// other PCBs).
+/// Extracted file descriptors from `exit_process` to drop strictly outside
+/// `FilesTable` and `Process` locks. For small tables (`<= 8` FDs, `cap <= 16`),
+/// descriptors are moved into an inline stack array so `files.fd_table` retains
+/// its admitted heap backing for `PCB_RECYCLE_POOL` reuse on the next `fork()`.
+#[allow(clippy::large_enum_variant)]
+enum ExtractedExitFds {
+    Empty,
+    Inline([Option<FileDescriptor>; 8], usize),
+    Map(AdmittedMap<i32, FileDescriptor>),
+}
+
+fn release_files_owner_locked_for_exit(
+    proc: &Process,
+    files: &Arc<FilesTable>,
+) -> ExtractedExitFds {
+    let mut files = files.lock();
+    if !files.release_owner() {
+        return ExtractedExitFds::Empty;
+    }
+    let fd_count = files.fd_table.len();
+    let extracted = if fd_count == 0 {
+        ExtractedExitFds::Empty
+    } else if fd_count <= 8 && files.fd_table.capacity() <= PCB_RECYCLE_MAX_FD_CAP {
+        let mut keys = [0i32; 8];
+        let mut n = 0usize;
+        for &k in files.fd_table.keys() {
+            keys[n] = k;
+            n += 1;
+        }
+        let mut items: [Option<FileDescriptor>; 8] = [const { None }; 8];
+        for i in (0..n).rev() {
+            if let Some(desc) = files.fd_table.remove_retaining_capacity(&keys[i]) {
+                decrement_fd_cap(&proc.cap_table, desc.as_ref());
+                items[i] = Some(desc);
+            }
+        }
+        ExtractedExitFds::Inline(items, n)
+    } else {
+        let extracted_fds = core::mem::replace(
+            &mut files.fd_table,
+            AdmittedMap::new(HeapClass::CoreProcess),
+        );
+        for desc in extracted_fds.values() {
+            decrement_fd_cap(&proc.cap_table, desc.as_ref());
+        }
+        ExtractedExitFds::Map(extracted_fds)
+    };
+    files.cloexec_fds.clear();
+    debug_assert_eq!(
+        files.charge_cgroup, proc.cgroup_id,
+        "GAP-5: fd charge owner diverged from cgroup membership"
+    );
+    let total_fd_charges = files.total_fd_charge_count();
+    if total_fd_charges > 0 {
+        crate::cgroup::uncharge_fds(files.charge_cgroup, total_fd_charges);
+    }
+    files.fds_charged_count = 0;
+    files.fd_reservations_charged_count = 0;
+    files.fd_reservations.fill(0);
+    files.fd_cloexec_reservations.fill(0);
+    drop(files);
+    if fd_count > 0 {
+        kprintln!(
+            "  Closed {} file descriptors for process {}",
+            fd_count,
+            proc.pid
+        );
+    }
+    extracted
+}
+
 fn release_files_owner_locked(
     proc: &Process,
     files: &Arc<FilesTable>,
