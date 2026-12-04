@@ -843,6 +843,13 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Lock-free `(fs_id, ino)` inode identity for leaf-safe regular files
+    /// (used by `copy_file_range` fast path to detect same-inode overlap across
+    /// identical or distinct FDs).
+    fn try_inode_identity_fast(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     fn try_pread_fast_uninit(
         &self,
         _offset: u64,

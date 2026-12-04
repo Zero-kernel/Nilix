@@ -5761,17 +5761,42 @@ pub(super) fn sys_copy_file_range_fast_on_cpu(
         crate::process::with_files_ptr_locked(files_ptr, |files| {
             let in_desc = files.get_fd_direct(fd_in)?;
             let out_desc = files.get_fd_direct(fd_out)?;
-            if let Ok(out_flags) = out_desc.status_flags() {
-                if (out_flags & O_APPEND_FLAG) != 0 {
-                    return Some(Err(SyscallError::EBADF));
-                }
+            let in_id = in_desc.try_inode_identity_fast()?;
+            let out_id = out_desc.try_inode_identity_fast()?;
+            let in_flags = in_desc.status_flags().ok()?;
+            let out_flags = out_desc.status_flags().ok()?;
+            if let Err(e) = check_fd_access(in_flags, true, false) {
+                return Some(Err(e));
+            }
+            if let Err(e) = check_fd_access(out_flags, false, true) {
+                return Some(Err(e));
+            }
+            if (out_flags & O_APPEND_FLAG) != 0 {
+                return Some(Err(SyscallError::EBADF));
             }
             let n = match in_desc.try_pread_fast_uninit(off_in, &mut stack[..len])? {
                 Ok(n) => n.min(len),
                 Err(e) => return Some(Err(e)),
             };
             if n == 0 {
-                return Some(Ok(0usize));
+                // Fall back to `sys_copy_file_range` so `out_desc` writability /
+                // file-type checks still run on EOF copies.
+                return None;
+            }
+            if in_id == out_id && ranges_overlap(off_in, off_out, n as u64) {
+                return Some(Err(SyscallError::EINVAL));
+            }
+            if off_out
+                .checked_add(n as u64)
+                .is_none_or(|e| e > i64::MAX as u64)
+            {
+                return Some(Err(SyscallError::EFBIG));
+            }
+            if off_in
+                .checked_add(n as u64)
+                .is_none_or(|e| e > i64::MAX as u64)
+            {
+                return Some(Err(SyscallError::EOVERFLOW));
             }
             // SAFETY: `try_pread_fast_uninit` initialized `stack[..n]`.
             // lint-repr-c-copy: allow (raw initialized byte buffer)

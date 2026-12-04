@@ -2596,6 +2596,19 @@ impl FileOps for FileHandle {
         })
     }
 
+    fn try_inode_identity_fast(&self) -> Option<(u64, u64)> {
+        if !self.is_leaf_safe_cached()
+            || !self.seekable
+            || self.is_dir_cached()
+            || self.is_special_cached()
+            || self.flags.is_path()
+            || self.offset.fifo_end().is_some()
+        {
+            return None;
+        }
+        Some((self.inode.fs_id(), self.inode.ino()))
+    }
+
     fn try_pread_fast_uninit(
         &self,
         offset: u64,
