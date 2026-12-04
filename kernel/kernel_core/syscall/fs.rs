@@ -4090,6 +4090,14 @@ pub(super) fn sys_ftruncate(fd: i32, length: i64) -> SyscallResult {
 }
 
 /// BSD `flock(2)` (syscall 73) — advisory open-file-description locking.
+/// Non-blocking Tier-1 `flock(73)` probe (never sleeps; returns `None` when contended or slow).
+#[inline(never)]
+pub(super) fn sys_try_flock_nonblock_fast(fd: i32, operation: i32) -> Option<SyscallResult> {
+    let cb = get_vfs_wave8_callbacks().ok()?;
+    (cb.try_flock_nonblock)(fd, operation).map(|r| r.map(|()| 0))
+}
+
+#[inline(never)]
 pub(super) fn sys_flock(fd: i32, operation: i32) -> SyscallResult {
     let flock_fn = get_vfs_flock_callback().ok_or(SyscallError::ENOSYS)?;
     flock_fn(fd, operation)?;
@@ -4097,6 +4105,7 @@ pub(super) fn sys_flock(fd: i32, operation: i32) -> SyscallResult {
 }
 
 /// Linux `fallocate(2)` (syscall 285) — file space preallocation / hole punching / zero range.
+#[inline(never)]
 pub(super) fn sys_fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> SyscallResult {
     if fd < 0 {
         return Err(SyscallError::EBADF);
@@ -5324,17 +5333,545 @@ pub(super) fn sys_syncfs(fd: i32) -> SyscallResult {
         return Err(SyscallError::EBADF);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let valid = crate::process::with_process_ref(pid, |process| {
+    let step = crate::process::with_process_ref(pid, |process| {
         let proc = process.lock();
-        let has_fd = proc.get_fd(fd).is_some();
-        has_fd
+        let Some(desc) = proc.get_fd(fd) else {
+            return Err(SyscallError::EBADF);
+        };
+        // Memory-backed filesystems (RamFS/TmpFS/memfd) require no disk flush.
+        Ok(matches!(desc.try_fsync_fast(), Some(Ok(()))))
     })
-    .ok_or(SyscallError::ESRCH)?;
-    if !valid {
-        return Err(SyscallError::EBADF);
+    .ok_or(SyscallError::ESRCH)??;
+    if step {
+        return Ok(0);
     }
     (durability_callbacks()?.sync)()?;
     Ok(0)
+}
+
+/// Fast-leaf `syncfs(fd)` (306) for memory-backed filesystems using `files_ptr`.
+#[inline(never)]
+pub(super) fn sys_syncfs_fast_on_cpu(files_ptr: usize, fd: i32) -> Option<SyscallResult> {
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if files_ptr == 0 {
+        return None;
+    }
+    unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(desc) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            match desc.try_fsync_fast() {
+                Some(Ok(())) => Some(Ok(0)),
+                _ => None,
+            }
+        })
+    }
+}
+
+/// Fast-leaf `fadvise64(fd, offset, len, advice)` (221) using `files_ptr`.
+#[inline(never)]
+pub(super) fn sys_fadvise64_fast_on_cpu(
+    files_ptr: usize,
+    fd: i32,
+    len: i64,
+    advice: i32,
+) -> Option<SyscallResult> {
+    const POSIX_FADV_NOREUSE: i32 = 5;
+    const S_IFMT: u32 = 0o170000;
+    const S_IFIFO: u32 = 0o010000;
+    const S_IFSOCK: u32 = 0o140000;
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if len < 0 || !(0..=POSIX_FADV_NOREUSE).contains(&advice) {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if files_ptr == 0 {
+        return None;
+    }
+    unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(fd_obj) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            if let Some((kind, _)) = fd_obj.try_fadvise_readahead_kind_fast() {
+                return if kind == 2 {
+                    Some(Err(SyscallError::ESPIPE))
+                } else {
+                    Some(Ok(0))
+                };
+            }
+            if fd_obj.as_any().is::<SocketFile>() || fd_obj.as_any().is::<UnixSocketFile>() {
+                return Some(Err(SyscallError::ESPIPE));
+            }
+            let st = match fd_obj.try_stat_fast()? {
+                Ok(st) => st,
+                Err(e) => return Some(Err(e)),
+            };
+            let ftype = st.mode & S_IFMT;
+            if ftype == S_IFIFO || ftype == S_IFSOCK {
+                Some(Err(SyscallError::ESPIPE))
+            } else {
+                Some(Ok(0))
+            }
+        })
+    }
+}
+
+/// Fast-leaf `readahead(fd, offset, count)` (187) using `files_ptr`.
+#[inline(never)]
+pub(super) fn sys_readahead_fast_on_cpu(
+    files_ptr: usize,
+    fd: i32,
+    offset: i64,
+) -> Option<SyscallResult> {
+    const O_ACCMODE: u32 = 0o3;
+    const O_WRONLY_U32: u32 = 0o1;
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if offset < 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if files_ptr == 0 {
+        return None;
+    }
+    unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(fd_obj) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            if let Some((kind, readable)) = fd_obj.try_fadvise_readahead_kind_fast() {
+                if !readable {
+                    return Some(Err(SyscallError::EBADF));
+                }
+                return if kind == 0 {
+                    Some(Ok(0))
+                } else {
+                    Some(Err(SyscallError::EINVAL))
+                };
+            }
+            if let Ok(flags) = fd_obj.status_flags() {
+                if (flags & O_ACCMODE) == O_WRONLY_U32 {
+                    return Some(Err(SyscallError::EBADF));
+                }
+            }
+            if fd_obj.as_any().is::<SocketFile>()
+                || fd_obj.as_any().is::<UnixSocketFile>()
+                || fd_obj.as_any().is::<crate::process::ConsoleFile>()
+            {
+                return Some(Err(SyscallError::EINVAL));
+            }
+            let st = match fd_obj.try_stat_fast()? {
+                Ok(st) => st,
+                Err(e) => return Some(Err(e)),
+            };
+            if (st.mode & S_IFMT) != S_IFREG {
+                Some(Err(SyscallError::EINVAL))
+            } else {
+                Some(Ok(0))
+            }
+        })
+    }
+}
+
+/// Fast-leaf `close_range(first, last, 0)` (436) for small ranges when no epoll
+/// instances are active, operating directly on `files_ptr` and `cap_ptr`.
+#[inline(never)]
+pub(super) fn sys_close_range_fast_on_cpu(
+    first: u32,
+    last: u32,
+    flags: u32,
+    files_ptr: usize,
+    cap_ptr: usize,
+) -> Option<SyscallResult> {
+    if flags != 0 || files_ptr == 0 || cap_ptr == 0 {
+        return None;
+    }
+    if first > last {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if first > i32::MAX as u32 {
+        return Some(Ok(0));
+    }
+    let lo = first as i32;
+    let hi = last.min(i32::MAX as u32) as i32;
+    let span = (hi - lo) as usize;
+    if span >= 32 || crate::epoll::has_active_instances() {
+        return None;
+    }
+    if span < 8 {
+        let mut removed: [Option<crate::process::FileDescriptor>; 8] = [const { None }; 8];
+        let mut count = 0usize;
+        unsafe {
+            crate::process::with_files_and_cap_ptrs_locked(
+                files_ptr,
+                cap_ptr,
+                |files, cap_table| {
+                    for fd in lo..=hi {
+                        if let Ok(desc) = files.remove_fd_fast(fd, cap_table) {
+                            removed[count] = Some(desc);
+                            count += 1;
+                        }
+                    }
+                },
+            );
+        }
+        for slot in removed.iter_mut().take(count) {
+            drop(slot.take());
+        }
+        return Some(Ok(0));
+    }
+    let mut removed: [Option<crate::process::FileDescriptor>; 32] = [const { None }; 32];
+    let mut count = 0usize;
+    unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            for fd in lo..=hi {
+                if let Ok(desc) = files.remove_fd_fast(fd, cap_table) {
+                    removed[count] = Some(desc);
+                    count += 1;
+                }
+            }
+        });
+    }
+    for slot in removed.iter_mut().take(count) {
+        drop(slot.take());
+    }
+    Some(Ok(0))
+}
+
+/// Fast-leaf `sendfile(out_fd, in_fd, offset_ptr, count)` (40) for `<= 4 KiB`
+/// transfers between leaf-safe RamFS regular files or from RamFS into a ready pipe.
+#[inline(never)]
+pub(super) fn sys_sendfile_fast_on_cpu(
+    files_ptr: usize,
+    out_fd: i32,
+    in_fd: i32,
+    offset_ptr: *mut i64,
+    count: usize,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || out_fd < 0 || in_fd < 0 || count == 0 || count > 4096 {
+        return None;
+    }
+    let user_off = if offset_ptr.is_null() {
+        return None;
+    } else {
+        match read_user_opt_offset(offset_ptr) {
+            Ok(Some(off)) => off,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        }
+    };
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    let step = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let in_desc = files.get_fd_direct(in_fd)?;
+            let out_desc = files.get_fd_direct(out_fd)?;
+            let n = match in_desc.try_pread_fast_uninit(user_off, &mut stack[..count])? {
+                Ok(n) => n.min(count),
+                Err(e) => return Some(Err(e)),
+            };
+            if n == 0 {
+                return Some(Ok((0usize, 0u64)));
+            }
+            // SAFETY: `try_pread_fast_uninit` initialized `stack[..n]`.
+            let bytes = core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n);
+            if let Some(res) = out_desc.try_write_pipe_fast(bytes) {
+                return Some(res);
+            }
+            match out_desc.try_write_fast(bytes)? {
+                Ok(w) => Some(Ok((w, 0u64))),
+                Err(e) => Some(Err(e)),
+            }
+        })
+    }?;
+    match step {
+        Ok((written, pipe_id)) => {
+            if pipe_id != 0 && crate::epoll::has_active_instances() {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
+            }
+            if let Err(e) = write_user_offset(offset_ptr, user_off.saturating_add(written as u64)) {
+                return Some(Err(e));
+            }
+            Some(Ok(written))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Fast-leaf `copy_file_range(fd_in, off_in, fd_out, off_out, len, 0)` (326)
+/// for `<= 4 KiB` copies between leaf-safe RamFS regular files with explicit offsets.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_copy_file_range_fast_on_cpu(
+    files_ptr: usize,
+    fd_in: i32,
+    off_in_ptr: *mut i64,
+    fd_out: i32,
+    off_out_ptr: *mut i64,
+    len: usize,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if flags != 0
+        || files_ptr == 0
+        || fd_in < 0
+        || fd_out < 0
+        || len == 0
+        || len > 4096
+        || off_in_ptr.is_null()
+        || off_out_ptr.is_null()
+    {
+        return None;
+    }
+    let off_in = match read_user_opt_offset(off_in_ptr) {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let off_out = match read_user_opt_offset(off_out_ptr) {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    let step = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let in_desc = files.get_fd_direct(fd_in)?;
+            let out_desc = files.get_fd_direct(fd_out)?;
+            if let Ok(out_flags) = out_desc.status_flags() {
+                if (out_flags & O_APPEND_FLAG) != 0 {
+                    return Some(Err(SyscallError::EBADF));
+                }
+            }
+            let n = match in_desc.try_pread_fast_uninit(off_in, &mut stack[..len])? {
+                Ok(n) => n.min(len),
+                Err(e) => return Some(Err(e)),
+            };
+            if n == 0 {
+                return Some(Ok(0usize));
+            }
+            // SAFETY: `try_pread_fast_uninit` initialized `stack[..n]`.
+            let bytes = core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n);
+            out_desc.try_pwrite_fast(off_out, bytes, true)
+        })
+    }?;
+    match step {
+        Ok(written) => {
+            if let Err(e) = write_user_offset(off_in_ptr, off_in.saturating_add(written as u64)) {
+                return Some(Err(e));
+            }
+            if let Err(e) = write_user_offset(off_out_ptr, off_out.saturating_add(written as u64)) {
+                return Some(Err(e));
+            }
+            Some(Ok(written))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Fast-leaf `splice(fd_in, off_in, fd_out, off_out, len, flags)` (275) for
+/// `<= 4 KiB` non-blocking file->pipe transfers with an explicit input offset.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_splice_fast_on_cpu(
+    files_ptr: usize,
+    fd_in: i32,
+    off_in_ptr: *mut i64,
+    fd_out: i32,
+    off_out_ptr: *mut i64,
+    len: usize,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if validate_splice_flags(flags).is_err()
+        || files_ptr == 0
+        || fd_in < 0
+        || fd_out < 0
+        || len == 0
+        || len > 4096
+        || off_in_ptr.is_null()
+        || !off_out_ptr.is_null()
+    {
+        return None;
+    }
+    let off_in = match read_user_opt_offset(off_in_ptr) {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    let step = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let in_desc = files.get_fd_direct(fd_in)?;
+            let out_desc = files.get_fd_direct(fd_out)?;
+            if out_desc.pipe_is_read_end() != Some(false) {
+                return None;
+            }
+            let n = match in_desc.try_pread_fast_uninit(off_in, &mut stack[..len])? {
+                Ok(n) => n.min(len),
+                Err(e) => return Some(Err(e)),
+            };
+            if n == 0 {
+                return Some(Ok((0usize, 0u64)));
+            }
+            // SAFETY: `try_pread_fast_uninit` initialized `stack[..n]`.
+            let bytes = core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n);
+            out_desc.try_write_pipe_fast(bytes)
+        })
+    }?;
+    match step {
+        Ok((written, pipe_id)) => {
+            if pipe_id != 0 && crate::epoll::has_active_instances() {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
+            }
+            if let Err(e) = write_user_offset(off_in_ptr, off_in.saturating_add(written as u64)) {
+                return Some(Err(e));
+            }
+            Some(Ok(written))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Fast-leaf `tee(fd_in, fd_out, len, flags)` (276) for `<= 4 KiB` non-blocking
+/// pipe-to-pipe duplication without cloning `FileDescriptor`s.
+#[inline(never)]
+pub(super) fn sys_tee_fast_on_cpu(
+    files_ptr: usize,
+    fd_in: i32,
+    fd_out: i32,
+    len: usize,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if validate_splice_flags(flags).is_err()
+        || files_ptr == 0
+        || fd_in < 0
+        || fd_out < 0
+        || len == 0
+        || len > 4096
+    {
+        return None;
+    }
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    let step = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let in_desc = files.get_fd_direct(fd_in)?;
+            let out_desc = files.get_fd_direct(fd_out)?;
+            let in_pipe = in_desc.pipe_id()?;
+            let out_pipe = out_desc.pipe_id()?;
+            if in_pipe == out_pipe {
+                return Some(Err(SyscallError::EINVAL));
+            }
+            let n = match in_desc.try_peek_pipe_fast_uninit(&mut stack[..len])? {
+                Ok(n) => n.min(len),
+                Err(e) => return Some(Err(e)),
+            };
+            if n == 0 {
+                return Some(Ok((0usize, 0u64)));
+            }
+            // SAFETY: `try_peek_pipe_fast_uninit` initialized `stack[..n]`.
+            let bytes = core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n);
+            out_desc.try_write_pipe_fast(bytes)
+        })
+    }?;
+    match step {
+        Ok((written, pipe_id)) => {
+            if pipe_id != 0 && crate::epoll::has_active_instances() {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
+            }
+            Some(Ok(written))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Fast-leaf `vmsplice(fd, iov, nr_segs, flags)` (278) for `1..=8` iovecs
+/// totaling `<= 4 KiB` written into a pipe without heap allocations.
+#[inline(never)]
+pub(super) fn sys_vmsplice_fast_on_cpu(
+    files_ptr: usize,
+    fd: i32,
+    iov_ptr: *const u8,
+    nr_segs: usize,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if validate_splice_flags(flags).is_err()
+        || files_ptr == 0
+        || fd < 0
+        || nr_segs == 0
+        || nr_segs > 8
+        || iov_ptr.is_null()
+    {
+        return None;
+    }
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    let mut off = 0usize;
+    if nr_segs == 1 {
+        let mut raw_iov = [0u8; 16];
+        if copy_from_user(&mut raw_iov, iov_ptr).is_err() {
+            return None;
+        }
+        let base = usize::from_ne_bytes(raw_iov[0..8].try_into().unwrap());
+        let len = usize::from_ne_bytes(raw_iov[8..16].try_into().unwrap());
+        if len > 4096 {
+            return None;
+        }
+        if len > 0 {
+            if crate::usercopy::copy_from_user_uninit(&mut stack[..len], base as *const u8).is_err()
+            {
+                return None;
+            }
+            off = len;
+        }
+    } else {
+        let mut raw_iovs = [0u8; 8 * 16];
+        if copy_from_user(&mut raw_iovs[..nr_segs * 16], iov_ptr).is_err() {
+            return None;
+        }
+        for i in 0..nr_segs {
+            let base = usize::from_ne_bytes(raw_iovs[i * 16..i * 16 + 8].try_into().unwrap());
+            let len = usize::from_ne_bytes(raw_iovs[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+            let next = off.checked_add(len)?;
+            if next > 4096 {
+                return None;
+            }
+            if len > 0 {
+                if crate::usercopy::copy_from_user_uninit(&mut stack[off..next], base as *const u8)
+                    .is_err()
+                {
+                    return None;
+                }
+                off = next;
+            }
+        }
+    }
+    if off == 0 {
+        return Some(Ok(0));
+    }
+    // SAFETY: `copy_from_user_uninit` initialized `stack[..off]`.
+    let bytes = unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), off) };
+    let step = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let desc = files.get_fd_direct(fd)?;
+            if desc.pipe_is_read_end() != Some(false) {
+                return None;
+            }
+            desc.try_write_pipe_fast(bytes)
+        })
+    }?;
+    match step {
+        Ok((written, pipe_id)) => {
+            if pipe_id != 0 && crate::epoll::has_active_instances() {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
+            }
+            Some(Ok(written))
+        }
+        Err(e) => Some(Err(e)),
+    }
 }
 
 /// fadvise64(221) - predeclare an access pattern for file data.
@@ -6183,6 +6720,32 @@ pub(super) fn sys_dup_fast_on_cpu(
     Some(res)
 }
 
+/// Fast-leaf `dup` with `O_CLOEXEC` (used by self-target `pidfd_getfd`).
+#[inline(never)]
+pub(super) fn sys_dup_cloexec_fast_on_cpu(
+    _cpu: usize,
+    _pid: ProcessId,
+    oldfd: i32,
+    rlim_nofile_cur: u32,
+    files_ptr: usize,
+    cap_ptr: usize,
+) -> Option<SyscallResult> {
+    if oldfd < 0 || files_ptr == 0 || cap_ptr == 0 {
+        return None;
+    }
+    let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
+    let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
+    let fast_res = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            files.dup_cloexec_fast(oldfd, limit, cap_table, &mut rejected_fd)
+        })
+    };
+    if rejected_fd.is_some() {
+        drop(rejected_fd);
+    }
+    Some(fast_res.map(|n| n as usize))
+}
+
 /// Fast-leaf `dup2(oldfd, newfd)` / `dup3(oldfd, newfd, flags)` using the pre-validated
 /// `FilesTable -> CapTable` pointers for non-displacing dups.
 #[inline(never)]
@@ -6632,6 +7195,7 @@ pub(super) fn sys_fstat_empty_path_fast_on_cpu(
 pub(super) fn sys_preadv_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    files_ptr: usize,
     fd: i32,
     iov_ptr: *const Iovec,
     iovcnt: i32,
@@ -6672,12 +7236,23 @@ pub(super) fn sys_preadv_fast_on_cpu(
         return None;
     }
     let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
-    let step = crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
-        let Some(fd_ref) = files.get_fd_direct(fd) else {
-            return Some(Err(SyscallError::EBADF));
-        };
-        fd_ref.try_pread_fast_uninit(offset as u64, &mut stack[..total])
-    })??;
+    let step = if files_ptr != 0 {
+        unsafe {
+            crate::process::with_files_ptr_locked(files_ptr, |files| {
+                let Some(fd_ref) = files.get_fd_direct(fd) else {
+                    return Some(Err(SyscallError::EBADF));
+                };
+                fd_ref.try_pread_fast_uninit(offset as u64, &mut stack[..total])
+            })
+        }?
+    } else {
+        crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
+            let Some(fd_ref) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            fd_ref.try_pread_fast_uninit(offset as u64, &mut stack[..total])
+        })??
+    };
     match step {
         Ok(n) => {
             let n = n.min(total);
@@ -6714,6 +7289,7 @@ pub(super) fn sys_preadv_fast_on_cpu(
 pub(super) fn sys_pwritev_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    files_ptr: usize,
     fd: i32,
     iov_ptr: *const Iovec,
     iovcnt: i32,
@@ -6765,12 +7341,23 @@ pub(super) fn sys_pwritev_fast_on_cpu(
     // SAFETY: `copy_from_user_uninit` initialized `stack[..off]`.
     // lint-repr-c-copy: allow (raw initialized byte buffer, no struct padding)
     let bytes = unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), off) };
-    let step = crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
-        let Some(fd_ref) = files.get_fd_direct(fd) else {
-            return Some(Err(SyscallError::EBADF));
-        };
-        fd_ref.try_pwrite_fast(offset as u64, bytes, noappend)
-    })??;
+    let step = if files_ptr != 0 {
+        unsafe {
+            crate::process::with_files_ptr_locked(files_ptr, |files| {
+                let Some(fd_ref) = files.get_fd_direct(fd) else {
+                    return Some(Err(SyscallError::EBADF));
+                };
+                fd_ref.try_pwrite_fast(offset as u64, bytes, noappend)
+            })
+        }?
+    } else {
+        crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
+            let Some(fd_ref) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            fd_ref.try_pwrite_fast(offset as u64, bytes, noappend)
+        })??
+    };
     Some(step)
 }
 
@@ -7903,6 +8490,115 @@ pub(super) fn sys_utimensat_abs_fast(
         egid,
         event_seq,
     ) {
+        Ok(Some(())) => Some(Ok(0)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Fast-leaf `utime(filename, times)` (132) on absolute paths.
+#[inline(never)]
+pub(super) fn sys_utime_abs_fast(
+    path: *const u8,
+    times: *const u8,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    if path.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let (atime, mtime) = if times.is_null() {
+        (VfsUtimeSpec::Now, VfsUtimeSpec::Now)
+    } else {
+        let mut raw = [0u8; 16];
+        if crate::usercopy::copy_from_user_safe(&mut raw, times).is_err() {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        let actime = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let modtime = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+        (
+            VfsUtimeSpec::Set {
+                sec: actime,
+                nsec: 0,
+            },
+            VfsUtimeSpec::Set {
+                sec: modtime,
+                nsec: 0,
+            },
+        )
+    };
+    let cb = get_vfs_fast_abs_callbacks()?;
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let slice = match crate::usercopy::copy_user_cstring_into_uninit(path, &mut stack) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(()) => return Some(Err(SyscallError::EFAULT)),
+    };
+    if slice.is_empty() || slice[0] != b'/' {
+        return None;
+    }
+    let Ok(path_str) = core::str::from_utf8(slice) else {
+        return Some(Err(SyscallError::EINVAL));
+    };
+    match (cb.fast_utimens_abs)(path_str, atime, mtime, false, euid, egid, event_seq) {
+        Ok(Some(())) => Some(Ok(0)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Fast-leaf `utimes(235)` / `futimesat(261, AT_FDCWD)` on absolute paths.
+#[inline(never)]
+pub(super) fn sys_utimes_abs_fast(
+    path: *const u8,
+    times: *const u8,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> Option<SyscallResult> {
+    if path.is_null() {
+        return None;
+    }
+    let (atime, mtime) = if times.is_null() {
+        (VfsUtimeSpec::Now, VfsUtimeSpec::Now)
+    } else {
+        let mut raw = [0u8; 32];
+        if crate::usercopy::copy_from_user_safe(&mut raw, times).is_err() {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        let a_sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let a_usec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let m_sec = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let m_usec = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+        if !(0..1_000_000).contains(&a_usec) || !(0..1_000_000).contains(&m_usec) {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        (
+            VfsUtimeSpec::Set {
+                sec: a_sec,
+                nsec: a_usec * 1_000,
+            },
+            VfsUtimeSpec::Set {
+                sec: m_sec,
+                nsec: m_usec * 1_000,
+            },
+        )
+    };
+    let cb = get_vfs_fast_abs_callbacks()?;
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let slice = match crate::usercopy::copy_user_cstring_into_uninit(path, &mut stack) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(()) => return Some(Err(SyscallError::EFAULT)),
+    };
+    if slice.is_empty() || slice[0] != b'/' {
+        return None;
+    }
+    let Ok(path_str) = core::str::from_utf8(slice) else {
+        return Some(Err(SyscallError::EINVAL));
+    };
+    match (cb.fast_utimens_abs)(path_str, atime, mtime, false, euid, egid, event_seq) {
         Ok(Some(())) => Some(Ok(0)),
         Ok(None) => None,
         Err(e) => Some(Err(e)),

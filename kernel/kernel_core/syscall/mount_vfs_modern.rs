@@ -851,9 +851,15 @@ pub(super) fn sys_statmount(
     let req: MntIdReq = copy_extensible_struct_in(req_ptr, req_size, MNT_ID_REQ_SIZE_VER0)?;
 
     let capped = bufsize.min(16 * 1024);
+    let cb = get_vfs_modern_mount_callbacks()?;
+    if capped <= 1024 {
+        let mut stack_buf = [0u8; 1024];
+        let written = (cb.statmount)(req.mnt_id, req.param, &mut stack_buf[..capped])?;
+        copy_to_user(buf, &stack_buf[..written])?;
+        return Ok(0);
+    }
     let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, capped)
         .map_err(|_| SyscallError::ENOMEM)?;
-    let cb = get_vfs_modern_mount_callbacks()?;
     let written = (cb.statmount)(req.mnt_id, req.param, kbuf.as_mut_slice())?;
     copy_to_user(buf, &kbuf.as_slice()[..written])?;
     Ok(0)
@@ -883,12 +889,29 @@ pub(super) fn sys_listmount(
         return Ok(0);
     }
     let cap_n = nr_mnt_ids.min(1024);
+    let cb = get_vfs_modern_mount_callbacks()?;
+    if cap_n <= 64 {
+        let mut out = [0u64; 64];
+        let count = (cb.listmount)(
+            req.mnt_id,
+            req.param,
+            (flags & LISTMOUNT_REVERSE) != 0,
+            &mut out[..cap_n],
+        )?;
+        if count > 0 {
+            let mut raw = [0u8; 64 * 8];
+            for (i, &id) in out[..count].iter().enumerate() {
+                raw[i * 8..i * 8 + 8].copy_from_slice(&id.to_ne_bytes());
+            }
+            copy_to_user(mnt_ids as *mut u8, &raw[..count * 8])?;
+        }
+        return Ok(count);
+    }
     let mut out: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
     out.try_reserve(cap_n).map_err(|_| SyscallError::ENOMEM)?;
     for _ in 0..cap_n {
         out.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
     }
-    let cb = get_vfs_modern_mount_callbacks()?;
     let count = (cb.listmount)(
         req.mnt_id,
         req.param,
@@ -1236,7 +1259,7 @@ pub(super) fn sys_listns(
         if req.ns_type != 0 && (req.ns_type & ns_type) == 0 {
             continue;
         }
-        if id <= req.ns_id {
+        if req.ns_id != 0 && id <= req.ns_id {
             continue;
         }
         if !ids[..len].contains(&id) {

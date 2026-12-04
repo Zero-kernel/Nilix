@@ -839,6 +839,487 @@ pub(super) fn sys_mq_notify(mqdes: i32, sevp: *const u8) -> SyscallResult {
     Ok(0)
 }
 
+/// Fast-leaf `semop(65)` / `semtimedop(220)` for single-op non-blocking calls.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_semop_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: usize,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+    semid: i32,
+    sops: *const u8,
+    nsops: usize,
+    timeout: *const u8,
+) -> Option<SyscallResult> {
+    if nsops != 1 || sops.is_null() {
+        return None;
+    }
+    if !timeout.is_null() && copy_user_timespec_rel_ns(timeout).is_err() {
+        return None;
+    }
+    let op: Sembuf = match copy_from_user_struct(sops) {
+        Ok(o) => o,
+        Err(e) => return Some(Err(e)),
+    };
+    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if !proc.user_ns.is_root() {
+            return None;
+        }
+        Some(proc.ipc_ns.id().raw())
+    })??;
+    ipc_sysv::try_sem_op_single_nonblock(ipc_ns_id, semid, op, tgid, euid, egid, has_cap_ipc_owner)
+        .map(|r| r.map(|()| 0))
+}
+
+/// Fast-leaf `msgsnd(69)` for small payloads (`<= 256B`) when non-blocking.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_msgsnd_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: usize,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+    msqid: i32,
+    msgp: *const u8,
+    msgsz: usize,
+    msgflg: i32,
+) -> Option<SyscallResult> {
+    if msgp.is_null() || msgsz > ipc_sysv::INLINE_IPC_PAYLOAD_CAP {
+        return None;
+    }
+    let mut mtype_bytes = [0u8; 8];
+    if copy_from_user_slice(msgp, &mut mtype_bytes).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let mtype = i64::from_ne_bytes(mtype_bytes);
+    if mtype <= 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); ipc_sysv::INLINE_IPC_PAYLOAD_CAP];
+    let payload_slice: &[u8] = if msgsz > 0 {
+        let Some(data_ptr) = (msgp as usize).checked_add(8) else {
+            return Some(Err(SyscallError::EFAULT));
+        };
+        if crate::usercopy::copy_from_user_uninit(&mut stack[..msgsz], data_ptr as *const u8)
+            .is_err()
+        {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        // SAFETY: `copy_from_user_uninit` initialized `stack[..msgsz]`.
+        unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), msgsz) }
+    } else {
+        &[]
+    };
+    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if !proc.user_ns.is_root() {
+            return None;
+        }
+        Some(proc.ipc_ns.id().raw())
+    })??;
+    ipc_sysv::try_msg_send_nonblock(
+        ipc_ns_id,
+        msqid,
+        mtype,
+        payload_slice,
+        msgflg,
+        tgid as i32,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+    )
+    .map(|r| r.map(|()| 0))
+}
+
+/// Fast-leaf `msgrcv(70)` when a matching message is immediately available.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_msgrcv_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: usize,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+    msqid: i32,
+    msgp: *mut u8,
+    msgsz: usize,
+    msgtyp: i64,
+    msgflg: i32,
+) -> Option<SyscallResult> {
+    if msgp.is_null() || msgsz > ipc_sysv::MSG_HARD_QBYTES {
+        return None;
+    }
+    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if !proc.user_ns.is_root() {
+            return None;
+        }
+        Some(proc.ipc_ns.id().raw())
+    })??;
+    let res = ipc_sysv::try_msg_recv_nonblock(
+        ipc_ns_id,
+        msqid,
+        msgsz,
+        msgtyp,
+        msgflg,
+        tgid as i32,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+    )?;
+    match res {
+        Ok((mtype, data)) => {
+            if let Err(e) = copy_to_user_slice(msgp, &mtype.to_ne_bytes()) {
+                return Some(Err(e));
+            }
+            if !data.is_empty() {
+                let Some(data_ptr) = (msgp as usize).checked_add(8) else {
+                    return Some(Err(SyscallError::EFAULT));
+                };
+                if let Err(e) = copy_to_user_slice(data_ptr as *mut u8, data.as_slice()) {
+                    return Some(Err(e));
+                }
+            }
+            Some(Ok(data.len()))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Fast-leaf `mq_timedsend(242)` via `files_ptr` (zero heap alloc for `<= 256B`).
+#[inline(never)]
+pub(super) fn sys_mq_timedsend_fast_on_cpu(
+    files_ptr: usize,
+    mqdes: i32,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    msg_prio: u32,
+    abs_timeout: *const u8,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || mqdes < 0 || msg_len > ipc_sysv::INLINE_IPC_PAYLOAD_CAP {
+        return None;
+    }
+    if msg_len > 0 && msg_ptr.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if !abs_timeout.is_null() && copy_user_timespec_abs_ns(abs_timeout).is_err() {
+        return None;
+    }
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); ipc_sysv::INLINE_IPC_PAYLOAD_CAP];
+    let payload_slice: &[u8] = if msg_len > 0 {
+        if crate::usercopy::copy_from_user_uninit(&mut stack[..msg_len], msg_ptr).is_err() {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        // SAFETY: `copy_from_user_uninit` initialized `stack[..msg_len]`.
+        unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), msg_len) }
+    } else {
+        &[]
+    };
+    let (mq_opt, writable, nonblock) = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let desc = files.get_fd_direct(mqdes)?;
+            let mq_file = desc.as_any().downcast_ref::<MqFile>()?;
+            Some((mq_file.mq.clone(), mq_file.writable, mq_file.is_nonblock()))
+        })
+    }?;
+    if !writable {
+        return Some(Err(SyscallError::EBADF));
+    }
+    let mq = mq_opt?;
+    mq.try_send_nonblock(payload_slice, msg_prio, nonblock)
+        .map(|r| r.map(|()| 0))
+}
+
+/// Fast-leaf `mq_timedreceive(243)` via `files_ptr` (zero heap alloc for `<= 256B`).
+#[inline(never)]
+pub(super) fn sys_mq_timedreceive_fast_on_cpu(
+    files_ptr: usize,
+    mqdes: i32,
+    msg_ptr: *mut u8,
+    msg_len: usize,
+    msg_prio: *mut u32,
+    abs_timeout: *const u8,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || mqdes < 0 {
+        return None;
+    }
+    if msg_len > 0 && msg_ptr.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if !abs_timeout.is_null() && copy_user_timespec_abs_ns(abs_timeout).is_err() {
+        return None;
+    }
+    let (mq_opt, readable, nonblock) = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let desc = files.get_fd_direct(mqdes)?;
+            let mq_file = desc.as_any().downcast_ref::<MqFile>()?;
+            Some((mq_file.mq.clone(), mq_file.readable, mq_file.is_nonblock()))
+        })
+    }?;
+    if !readable {
+        return Some(Err(SyscallError::EBADF));
+    }
+    let mq = mq_opt?;
+    let res = mq.try_receive_nonblock(msg_len, nonblock)?;
+    match res {
+        Ok((prio, data)) => {
+            if !data.is_empty() {
+                if let Err(e) = copy_to_user_slice(msg_ptr, data.as_slice()) {
+                    return Some(Err(e));
+                }
+            }
+            if !msg_prio.is_null() {
+                if let Err(e) = copy_to_user_slice(msg_prio as *mut u8, &prio.to_ne_bytes()) {
+                    return Some(Err(e));
+                }
+            }
+            Some(Ok(data.len()))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Fast-leaf `mq_getsetattr(245)` via `files_ptr` (zero `current_ipc_auth` / double lock).
+#[inline(never)]
+pub(super) fn sys_mq_getsetattr_fast_on_cpu(
+    files_ptr: usize,
+    mqdes: i32,
+    newattr: *const u8,
+    oldattr: *mut u8,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || mqdes < 0 || !newattr.is_null() {
+        return None;
+    }
+    let (mq_opt, old_nonblock) = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let desc = files.get_fd_direct(mqdes)?;
+            let mq_file = desc.as_any().downcast_ref::<MqFile>()?;
+            Some((mq_file.mq.clone(), mq_file.is_nonblock()))
+        })
+    }?;
+    let mq = mq_opt?;
+    let attr = mq.getattr(old_nonblock);
+    if !oldattr.is_null() {
+        // lint-repr-c-copy: allow (MqAttr is 64B Linux ABI struct with explicit zeroed _pad)
+        if let Err(e) = copy_to_user_struct(oldattr, &attr) {
+            return Some(Err(e));
+        }
+    }
+    Some(Ok(0))
+}
+
+/// Fast-leaf `mq_notify(244)` via `files_ptr` (zero `current_ipc_auth` / double lock).
+#[inline(never)]
+pub(super) fn sys_mq_notify_fast_on_cpu(
+    files_ptr: usize,
+    tgid: usize,
+    mqdes: i32,
+    sevp: *const u8,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || mqdes < 0 {
+        return None;
+    }
+    let ev: Option<SigEvent> = if sevp.is_null() {
+        None
+    } else {
+        // lint-repr-c-copy: allow (SigEvent is 64B Linux ABI struct)
+        match copy_from_user_struct(sevp) {
+            Ok(v) => Some(v),
+            Err(e) => return Some(Err(e)),
+        }
+    };
+    let mq_opt = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let desc = files.get_fd_direct(mqdes)?;
+            let mq_file = desc.as_any().downcast_ref::<MqFile>()?;
+            Some(mq_file.mq.clone())
+        })
+    }?;
+    let mq = mq_opt?;
+    Some(mq.set_notify(tgid, ev).map(|()| 0))
+}
+
+/// Fast-leaf `semget(64)` under root user_ns + permissive LSM.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_semget_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+    key: i32,
+    nsems: i32,
+    semflg: i32,
+) -> Option<SyscallResult> {
+    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if !proc.user_ns.is_root() {
+            return None;
+        }
+        Some(proc.ipc_ns.id().raw())
+    })??;
+    Some(
+        ipc_sysv::sem_get(ipc_ns_id, key, nsems, semflg, euid, egid, has_cap_ipc_owner)
+            .map(|id| id as usize),
+    )
+}
+
+/// Fast-leaf `semctl(66)` for common single-sem / stat / rmid operations under root user_ns.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_semctl_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: usize,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+    has_cap_sys_admin: bool,
+    semid: i32,
+    semnum: i32,
+    cmd: i32,
+    arg: usize,
+) -> Option<SyscallResult> {
+    let raw_cmd = cmd & !0x100;
+    if !matches!(
+        raw_cmd,
+        GETVAL | GETPID | GETNCNT | GETZCNT | SETVAL | IPC_RMID
+    ) {
+        return None;
+    }
+    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if !proc.user_ns.is_root() {
+            return None;
+        }
+        Some(proc.ipc_ns.id().raw())
+    })??;
+    let res = match raw_cmd {
+        IPC_RMID => ipc_sysv::sem_ctl_rmid(ipc_ns_id, semid, euid, has_cap_sys_admin).map(|()| 0),
+        _ => ipc_sysv::sem_ctl_single(
+            ipc_ns_id,
+            semid,
+            semnum,
+            raw_cmd,
+            arg as i32,
+            tgid as i32,
+            euid,
+            egid,
+            has_cap_ipc_owner,
+        ),
+    };
+    Some(res)
+}
+
+/// Fast-leaf `shmctl(31)` for `IPC_STAT` / `IPC_RMID` under root user_ns + permissive LSM.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_shmctl_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+    has_cap_sys_admin: bool,
+    shmid: i32,
+    cmd: i32,
+    buf: *mut u8,
+) -> Option<SyscallResult> {
+    let raw_cmd = cmd & !0x100;
+    if !matches!(raw_cmd, IPC_STAT | IPC_RMID) {
+        return None;
+    }
+    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if !proc.user_ns.is_root() {
+            return None;
+        }
+        Some(proc.ipc_ns.id().raw())
+    })??;
+    let res = match raw_cmd {
+        IPC_STAT => {
+            if buf.is_null() {
+                Err(SyscallError::EFAULT)
+            } else {
+                match ipc_sysv::shm_stat(ipc_ns_id, shmid, euid, egid, has_cap_ipc_owner) {
+                    Ok(ds) => copy_to_user_struct(buf, &ds).map(|()| 0),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        IPC_RMID => ipc_sysv::shm_rmid(ipc_ns_id, shmid, euid, has_cap_sys_admin).map(|()| 0),
+        _ => unreachable!(),
+    };
+    Some(res)
+}
+
+/// Fast-leaf `msgget(68)` under root user_ns + permissive LSM.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_msgget_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+    key: i32,
+    msgflg: i32,
+) -> Option<SyscallResult> {
+    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if !proc.user_ns.is_root() {
+            return None;
+        }
+        Some(proc.ipc_ns.id().raw())
+    })??;
+    Some(
+        ipc_sysv::msg_get(ipc_ns_id, key, msgflg, euid, egid, has_cap_ipc_owner)
+            .map(|id| id as usize),
+    )
+}
+
+/// Fast-leaf `msgctl(71)` for `IPC_STAT` / `IPC_RMID` under root user_ns + permissive LSM.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_msgctl_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+    has_cap_sys_admin: bool,
+    msqid: i32,
+    cmd: i32,
+    buf: *mut u8,
+) -> Option<SyscallResult> {
+    let raw_cmd = cmd & !0x100;
+    if !matches!(raw_cmd, IPC_STAT | IPC_RMID) {
+        return None;
+    }
+    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if !proc.user_ns.is_root() {
+            return None;
+        }
+        Some(proc.ipc_ns.id().raw())
+    })??;
+    let res = match raw_cmd {
+        IPC_STAT => {
+            if buf.is_null() {
+                Err(SyscallError::EFAULT)
+            } else {
+                match ipc_sysv::msg_ctl_stat(ipc_ns_id, msqid, euid, egid, has_cap_ipc_owner) {
+                    Ok(ds) => copy_to_user_struct(buf, &ds).map(|()| 0),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        IPC_RMID => ipc_sysv::msg_ctl_rmid(ipc_ns_id, msqid, euid, has_cap_sys_admin).map(|()| 0),
+        _ => unreachable!(),
+    };
+    Some(res)
+}
+
 /// mq_getsetattr(245) - get and/or set POSIX message queue attributes.
 pub(super) fn sys_mq_getsetattr(mqdes: i32, newattr: *const u8, oldattr: *mut u8) -> SyscallResult {
     let auth = current_ipc_auth()?;

@@ -591,7 +591,38 @@ fn execute_io_uring_sqe(sqe: &IoUringSqe) -> i32 {
     }
 }
 
+/// Fast-leaf `io_uring_enter(fd, 0, 0, 0, ...)` (426) via `files_ptr` (zero `PROCESS_TABLE` / `Arc::clone`).
+#[inline(never)]
+pub(super) fn sys_io_uring_enter_noop_fast_on_cpu(
+    files_ptr: usize,
+    fd: u32,
+) -> Option<SyscallResult> {
+    let fd_i32 = fd as i32;
+    if fd_i32 < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if files_ptr == 0 {
+        return None;
+    }
+    let res = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(fd_obj) = files.get_fd_direct(fd_i32) else {
+                return Err(SyscallError::EBADF);
+            };
+            let Some(uring) = fd_obj.as_any().downcast_ref::<IoUringFile>() else {
+                return Err(SyscallError::EOPNOTSUPP);
+            };
+            if uring.state.disabled.load(Ordering::Acquire) {
+                return Err(SyscallError::EBADF);
+            }
+            Ok(0)
+        })
+    };
+    Some(res)
+}
+
 /// io_uring_enter(426) - submit SQEs and optionally wait for `min_complete` CQEs.
+#[inline(never)]
 pub(super) fn sys_io_uring_enter(
     fd: u32,
     to_submit: u32,
@@ -858,7 +889,69 @@ pub(super) fn sys_io_uring_enter(
     Ok(submitted)
 }
 
+/// Fast-leaf `io_uring_register(fd, IORING_REGISTER_PROBE, arg, nr_args <= 64)` (427)
+/// via `files_ptr` and stack buffer (zero heap alloc, zero `PROCESS_TABLE`).
+#[inline(never)]
+pub(super) fn sys_io_uring_register_probe_fast_on_cpu(
+    files_ptr: usize,
+    fd: u32,
+    opcode: u32,
+    arg: *mut u8,
+    nr_args: u32,
+) -> Option<SyscallResult> {
+    if opcode != IORING_REGISTER_PROBE || nr_args > 64 || files_ptr == 0 {
+        return None;
+    }
+    let fd_i32 = fd as i32;
+    if fd_i32 < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    if arg.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let valid = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(fd_obj) = files.get_fd_direct(fd_i32) else {
+                return Err(SyscallError::EBADF);
+            };
+            if fd_obj.as_any().downcast_ref::<IoUringFile>().is_none() {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            Ok(())
+        })
+    };
+    if let Err(e) = valid {
+        return Some(Err(e));
+    }
+    let ops_len = (nr_args as usize).min(IORING_OP_LAST_KNOWN);
+    let total_bytes = 16 + (nr_args as usize) * 8;
+    let mut stack = [0u8; 16 + 64 * 8];
+    let slice = &mut stack[..total_bytes];
+    slice[0] = (IORING_OP_LAST_KNOWN - 1) as u8;
+    slice[1] = ops_len as u8;
+    for op in 0..ops_len {
+        let off = 16 + op * 8;
+        slice[off] = op as u8;
+        let supported = matches!(
+            op as u8,
+            IORING_OP_NOP
+                | IORING_OP_READV
+                | IORING_OP_WRITEV
+                | IORING_OP_FSYNC
+                | IORING_OP_OPENAT
+                | IORING_OP_CLOSE
+                | IORING_OP_STATX
+                | IORING_OP_READ
+                | IORING_OP_WRITE
+        );
+        let flags: u16 = if supported { IO_URING_OP_SUPPORTED } else { 0 };
+        slice[off + 2..off + 4].copy_from_slice(&flags.to_ne_bytes());
+    }
+    Some(copy_to_user(arg, slice).map(|()| 0))
+}
+
 /// io_uring_register(427) - register resources or probe supported opcodes on an `io_uring` FD.
+#[inline(never)]
 pub(super) fn sys_io_uring_register(
     fd: u32,
     opcode: u32,

@@ -4676,6 +4676,72 @@ where
     Ok(total)
 }
 
+/// Fast-leaf same-process `process_vm_readv(310)` / `process_vm_writev(311)` for
+/// a single local/remote iovec totaling `<= 4 KiB` without page-table walks or heap allocs.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_process_vm_rw_self_fast_on_cpu(
+    target_pid: i32,
+    self_ns_tgid: u64,
+    local_iov: *const u8,
+    liovcnt: usize,
+    remote_iov: *const u8,
+    riovcnt: usize,
+    flags: usize,
+    is_write: bool,
+) -> Option<SyscallResult> {
+    if flags != 0
+        || target_pid <= 0
+        || target_pid as u64 != self_ns_tgid
+        || liovcnt != 1
+        || riovcnt != 1
+        || local_iov.is_null()
+        || remote_iov.is_null()
+    {
+        return None;
+    }
+    let mut raw_l = [0u8; 16];
+    let mut raw_r = [0u8; 16];
+    if copy_from_user(&mut raw_l, local_iov).is_err()
+        || copy_from_user(&mut raw_r, remote_iov).is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let lbase = usize::from_ne_bytes(raw_l[0..8].try_into().unwrap());
+    let llen = usize::from_ne_bytes(raw_l[8..16].try_into().unwrap());
+    let rbase = usize::from_ne_bytes(raw_r[0..8].try_into().unwrap());
+    let rlen = usize::from_ne_bytes(raw_r[8..16].try_into().unwrap());
+    let to_copy = llen.min(rlen);
+    if to_copy == 0 {
+        return Some(Ok(0));
+    }
+    if to_copy > 4096 {
+        return None;
+    }
+    let (src_addr, dst_addr) = if is_write {
+        (lbase, rbase)
+    } else {
+        (rbase, lbase)
+    };
+    if validate_user_ptr(src_addr as *const u8, to_copy).is_err()
+        || validate_user_ptr_mut(dst_addr as *mut u8, to_copy).is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    if crate::usercopy::copy_from_user_uninit(&mut stack[..to_copy], src_addr as *const u8).is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    // SAFETY: `copy_from_user_uninit` initialized `stack[..to_copy]`.
+    // lint-repr-c-copy: allow (raw initialized byte buffer, no struct padding)
+    let bytes = unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), to_copy) };
+    if crate::usercopy::copy_to_user_safe(dst_addr as *mut u8, bytes).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    Some(Ok(to_copy))
+}
+
 /// process_vm_readv(310) - read from another process's address space.
 pub(super) fn sys_process_vm_readv(
     pid: i32,

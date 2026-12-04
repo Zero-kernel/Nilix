@@ -4639,7 +4639,128 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)
     }
 
-    /// `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
+    /// Fast xattr target metadata resolved without `OperationContext` or heap
+    /// allocations when LSM is permissive no-op and the caller runs in the root
+    /// user namespace with empty supplementary groups.
+    fn try_resolve_xattr_target_fast(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+    ) -> Result<Option<(u64, u64, u32, u32, u32, bool, bool, u32, u32, bool)>, FsError> {
+        if !lsm::is_permissive_noop() {
+            return Ok(None);
+        }
+        let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() else {
+            return Ok(None);
+        };
+        if !slot.is_root_user_ns() || !slot.groups_empty() {
+            return Ok(None);
+        }
+        let euid_egid = slot.euid_egid();
+        let euid = euid_egid as u32;
+        let egid = (euid_egid >> 32) as u32;
+        let (cap_eff, _, _) = slot.caps();
+        let is_root_admin = (cap_eff & (1u64 << 21)) != 0; // CAP_SYS_ADMIN
+        let files_ptr = slot.files_table_ptr();
+        let root_abs_fast = slot.root_abs_fast();
+        let event_seq = slot.event_seq;
+        if !slot.verify_seqlock() {
+            return Ok(None);
+        }
+
+        // Fast path A: FD-based (`fgetxattr`/`fsetxattr`/`flistxattr`/`fremovexattr`).
+        if path.is_none() && empty_path && files_ptr != 0 {
+            let found = unsafe {
+                kernel_core::process::try_xattr_fd_target_from_files_ptr(files_ptr, dirfd)
+            };
+            return match found {
+                Some(Ok((fs_id, ino, mode_bits, uid, gid, is_ro, supports))) => Ok(Some((
+                    fs_id,
+                    ino,
+                    mode_bits,
+                    uid,
+                    gid,
+                    is_ro,
+                    supports,
+                    euid,
+                    egid,
+                    is_root_admin,
+                ))),
+                Some(Err(_)) => Err(FsError::BadFd),
+                None => Ok(None),
+            };
+        }
+
+        // Fast path B: Absolute path in root mount namespace (`AT_FDCWD`).
+        const AT_FDCWD_I32: i32 = -100;
+        if dirfd == AT_FDCWD_I32 && root_abs_fast {
+            if let Some(name) = path {
+                if name.starts_with('/') {
+                    let Some(table) = self.root_mount_table.get() else {
+                        return Ok(None);
+                    };
+                    let final_link = if follow {
+                        FinalLink::Follow
+                    } else {
+                        FinalLink::Return
+                    };
+                    let _topology = topology::read();
+                    let view = table.view.read();
+                    if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                        return Ok(None);
+                    }
+                    let Some(resolved) =
+                        Self::resolve_abs_root_cached(&view, name, final_link, euid, egid)?
+                    else {
+                        return Ok(None);
+                    };
+                    resolved.mount.clear_expire_mark();
+                    let stat = resolved.inode.stat()?;
+                    return Ok(Some((
+                        resolved.inode.fs_id(),
+                        stat.ino,
+                        stat.mode.to_raw(),
+                        stat.uid,
+                        stat.gid,
+                        resolved.mount.is_readonly(),
+                        resolved.mount.fs.supports_in_memory_xattr(),
+                        euid,
+                        egid,
+                        is_root_admin,
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    fn fast_xattr_dac_allows(
+        euid: u32,
+        egid: u32,
+        mode_bits: u32,
+        uid: u32,
+        gid: u32,
+        need_read: bool,
+        need_write: bool,
+    ) -> bool {
+        if euid == 0 {
+            return true;
+        }
+        let shift = if euid == uid {
+            6
+        } else if egid == gid {
+            3
+        } else {
+            0
+        };
+        let perms = (mode_bits >> shift) & 0o7;
+        (!need_read || (perms & 0o4) != 0) && (!need_write || (perms & 0o2) != 0)
+    }
+
+    /// Set an extended attribute via `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
     pub fn xattr_set_at(
         &self,
         dirfd: i32,
@@ -4655,6 +4776,51 @@ impl Vfs {
         let ns = classify_xattr_name(name)?;
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+
+        if !kernel_core::fs_notify::has_active_watches() {
+            if let Some((
+                fs_id,
+                ino,
+                mode_bits,
+                uid,
+                gid,
+                is_readonly,
+                supports_xattr,
+                euid,
+                egid,
+                is_root_admin,
+            )) = self
+                .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+                .map_err(crate::manager::fs_error_to_syscall)?
+            {
+                if !supports_xattr {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                if is_readonly {
+                    return Err(SyscallError::EROFS);
+                }
+                match ns {
+                    XattrNamespace::Trusted | XattrNamespace::Security | XattrNamespace::System => {
+                        if !is_root_admin {
+                            return Err(SyscallError::EPERM);
+                        }
+                    }
+                    XattrNamespace::User => {
+                        let ftype = mode_bits & 0o170000;
+                        if ftype != 0o100000 && ftype != 0o040000 {
+                            return Err(SyscallError::EPERM);
+                        }
+                        if !Self::fast_xattr_dac_allows(
+                            euid, egid, mode_bits, uid, gid, false, true,
+                        ) {
+                            return Err(SyscallError::EACCES);
+                        }
+                    }
+                }
+                return store_setxattr(fs_id, ino, name, value, flags);
+            }
+        }
+
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4685,21 +4851,23 @@ impl Vfs {
                 .map_err(|_| SyscallError::EACCES)?;
         }
         store_setxattr(resolved.inode.fs_id(), stat.ino, name, value, flags)?;
-        let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
-        kernel_core::fs_notify::emit_vfs_event_with_object(
-            resolved.inode.fs_id(),
-            resolved.mount.id,
-            stat.ino,
-            None,
-            kernel_core::fs_notify::IN_ATTRIB,
-            0,
-            None,
-            obj,
-        );
+        if kernel_core::fs_notify::has_active_watches() {
+            let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                resolved.inode.fs_id(),
+                resolved.mount.id,
+                stat.ino,
+                None,
+                kernel_core::fs_notify::IN_ATTRIB,
+                0,
+                None,
+                obj,
+            );
+        }
         Ok(())
     }
 
-    /// `getxattr` / `lgetxattr` / `fgetxattr` / `getxattrat`.
+    /// Read an extended attribute via `getxattr` / `lgetxattr` / `fgetxattr` / `getxattrat`.
     pub fn xattr_get_at(
         &self,
         dirfd: i32,
@@ -4714,6 +4882,45 @@ impl Vfs {
         let ns = classify_xattr_name(name)?;
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+
+        if let Some((
+            fs_id,
+            ino,
+            mode_bits,
+            uid,
+            gid,
+            _is_readonly,
+            supports_xattr,
+            euid,
+            egid,
+            is_root_admin,
+        )) = self
+            .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?
+        {
+            if !supports_xattr {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            match ns {
+                XattrNamespace::Trusted => {
+                    if !is_root_admin {
+                        return Err(SyscallError::ENODATA);
+                    }
+                }
+                XattrNamespace::User => {
+                    let ftype = mode_bits & 0o170000;
+                    if ftype != 0o100000 && ftype != 0o040000 {
+                        return Err(SyscallError::ENODATA);
+                    }
+                    if !Self::fast_xattr_dac_allows(euid, egid, mode_bits, uid, gid, true, false) {
+                        return Err(SyscallError::EACCES);
+                    }
+                }
+                XattrNamespace::Security | XattrNamespace::System => {}
+            }
+            return store_getxattr(fs_id, ino, name, dst);
+        }
+
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4744,7 +4951,7 @@ impl Vfs {
         store_getxattr(resolved.inode.fs_id(), stat.ino, name, dst)
     }
 
-    /// `listxattr` / `llistxattr` / `flistxattr` / `listxattrat`.
+    /// List extended attributes via `listxattr` / `llistxattr` / `flistxattr` / `listxattrat`.
     pub fn xattr_list_at(
         &self,
         dirfd: i32,
@@ -4757,6 +4964,28 @@ impl Vfs {
 
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+
+        if let Some((
+            fs_id,
+            ino,
+            _mode_bits,
+            _uid,
+            _gid,
+            _is_readonly,
+            supports_xattr,
+            _euid,
+            _egid,
+            is_root_admin,
+        )) = self
+            .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?
+        {
+            if !supports_xattr {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            return store_listxattr(fs_id, ino, is_root_admin, dst);
+        }
+
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4771,7 +5000,7 @@ impl Vfs {
         store_listxattr(resolved.inode.fs_id(), stat.ino, include_trusted, dst)
     }
 
-    /// `removexattr` / `lremovexattr` / `fremovexattr` / `removexattrat`.
+    /// Remove an extended attribute via `removexattr` / `lremovexattr` / `fremovexattr` / `removexattrat`.
     pub fn xattr_remove_at(
         &self,
         dirfd: i32,
@@ -4785,6 +5014,51 @@ impl Vfs {
         let ns = classify_xattr_name(name)?;
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+
+        if !kernel_core::fs_notify::has_active_watches() {
+            if let Some((
+                fs_id,
+                ino,
+                mode_bits,
+                uid,
+                gid,
+                is_readonly,
+                supports_xattr,
+                euid,
+                egid,
+                is_root_admin,
+            )) = self
+                .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+                .map_err(crate::manager::fs_error_to_syscall)?
+            {
+                if !supports_xattr {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                if is_readonly {
+                    return Err(SyscallError::EROFS);
+                }
+                match ns {
+                    XattrNamespace::Trusted | XattrNamespace::Security | XattrNamespace::System => {
+                        if !is_root_admin {
+                            return Err(SyscallError::EPERM);
+                        }
+                    }
+                    XattrNamespace::User => {
+                        let ftype = mode_bits & 0o170000;
+                        if ftype != 0o100000 && ftype != 0o040000 {
+                            return Err(SyscallError::EPERM);
+                        }
+                        if !Self::fast_xattr_dac_allows(
+                            euid, egid, mode_bits, uid, gid, false, true,
+                        ) {
+                            return Err(SyscallError::EACCES);
+                        }
+                    }
+                }
+                return store_removexattr(fs_id, ino, name);
+            }
+        }
+
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4815,17 +5089,19 @@ impl Vfs {
                 .map_err(|_| SyscallError::EACCES)?;
         }
         store_removexattr(resolved.inode.fs_id(), stat.ino, name)?;
-        let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
-        kernel_core::fs_notify::emit_vfs_event_with_object(
-            resolved.inode.fs_id(),
-            resolved.mount.id,
-            stat.ino,
-            None,
-            kernel_core::fs_notify::IN_ATTRIB,
-            0,
-            None,
-            obj,
-        );
+        if kernel_core::fs_notify::has_active_watches() {
+            let obj = crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode);
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                resolved.inode.fs_id(),
+                resolved.mount.id,
+                stat.ino,
+                None,
+                kernel_core::fs_notify::IN_ATTRIB,
+                0,
+                None,
+                obj,
+            );
+        }
         Ok(())
     }
 
@@ -5889,6 +6165,65 @@ impl Vfs {
         out: &mut [u64],
     ) -> Result<usize, FsError> {
         const LSMT_ROOT: u64 = u64::MAX;
+
+        // Fast path: caller is in the root mount namespace with no pending slow events.
+        if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
+            if slot.root_abs_fast() {
+                let event_seq = slot.event_seq;
+                if slot.verify_seqlock() {
+                    if let Some(table) = self.root_mount_table.get() {
+                        let _topology = topology::read();
+                        let view = table.view.read();
+                        if kernel_core::process::syscall_slow_event_seq() == event_seq {
+                            let target_parent = if mnt_id == LSMT_ROOT {
+                                view.root.ok_or(FsError::NotFound)?
+                            } else {
+                                if !view.mounts.contains_key(&mnt_id) {
+                                    return Err(FsError::NotFound);
+                                }
+                                mnt_id
+                            };
+                            let mut written = 0usize;
+                            if !reverse {
+                                for (&id, m) in view.mounts.iter() {
+                                    if mnt_id != LSMT_ROOT
+                                        && !(m.parent_id == target_parent && id != target_parent)
+                                    {
+                                        continue;
+                                    }
+                                    if last_mnt_id != 0 && id <= last_mnt_id {
+                                        continue;
+                                    }
+                                    if written >= out.len() {
+                                        break;
+                                    }
+                                    out[written] = id;
+                                    written += 1;
+                                }
+                            } else {
+                                for (&id, m) in view.mounts.iter().rev() {
+                                    if mnt_id != LSMT_ROOT
+                                        && !(m.parent_id == target_parent && id != target_parent)
+                                    {
+                                        continue;
+                                    }
+                                    if last_mnt_id != 0 && id >= last_mnt_id {
+                                        continue;
+                                    }
+                                    if written >= out.len() {
+                                        break;
+                                    }
+                                    out[written] = id;
+                                    written += 1;
+                                }
+                            }
+                            return Ok(written);
+                        }
+                    }
+                }
+            }
+        }
+
         let context = OperationContext::current()?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::read();
@@ -5968,6 +6303,153 @@ impl Vfs {
         if out.len() < STATMOUNT_HDR_SIZE {
             return Err(SyscallError::EINVAL);
         }
+
+        // Fast path: caller is in the root mount namespace and does not request
+        // mountpoint path reconstruction (zero `OperationContext`, zero heap allocs).
+        if (req_mask & STATMOUNT_MNT_POINT) == 0 {
+            if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
+                if slot.root_abs_fast() {
+                    let event_seq = slot.event_seq;
+                    if slot.verify_seqlock() {
+                        if let Some(table) = self.root_mount_table.get() {
+                            let _topology = topology::read();
+                            let view = table.view.read();
+                            if kernel_core::process::syscall_slow_event_seq() == event_seq {
+                                let resolved_id = if mnt_id == u64::MAX {
+                                    view.root.ok_or(SyscallError::ENOENT)?
+                                } else {
+                                    mnt_id
+                                };
+                                let mount =
+                                    view.mounts.get(&resolved_id).ok_or(SyscallError::ENOENT)?;
+                                let fs_type = mount.fs.fs_type();
+                                let sb_source = mount
+                                    .state
+                                    .source
+                                    .as_ref()
+                                    .map(|s| s.as_str())
+                                    .unwrap_or(fs_type);
+                                out[..STATMOUNT_HDR_SIZE].fill(0);
+                                let mut str_cursor = 0usize;
+                                let append_str =
+                                    |buf: &mut [u8],
+                                     cursor: &mut usize,
+                                     s: &str|
+                                     -> Result<u32, SyscallError> {
+                                        let bytes = s.as_bytes();
+                                        let need = bytes
+                                            .len()
+                                            .checked_add(1)
+                                            .ok_or(SyscallError::ENOMEM)?;
+                                        let start = STATMOUNT_HDR_SIZE + *cursor;
+                                        if start.checked_add(need).is_none_or(|e| e > buf.len()) {
+                                            return Err(SyscallError::EOVERFLOW);
+                                        }
+                                        buf[start..start + bytes.len()].copy_from_slice(bytes);
+                                        buf[start + bytes.len()] = 0;
+                                        let off = *cursor as u32;
+                                        *cursor += need;
+                                        Ok(off)
+                                    };
+                                let mut got_mask = 0u64;
+                                if (req_mask & STATMOUNT_SB_BASIC) != 0 {
+                                    got_mask |= STATMOUNT_SB_BASIC;
+                                    let magic: u64 = match fs_type {
+                                        "ramfs" => 0x8584_58f6,
+                                        "tmpfs" => 0x0102_1994,
+                                        "ext2" => 0xef53,
+                                        "proc" | "procfs" => 0x9fa0,
+                                        "sysfs" => 0x6265_6572,
+                                        "cgroup2" => 0x6367_7270,
+                                        _ => 0x0102_1994,
+                                    };
+                                    let sb_flags: u32 = if mount.is_readonly() { 1 } else { 0 };
+                                    out[24..32].copy_from_slice(&magic.to_ne_bytes());
+                                    out[32..36].copy_from_slice(&sb_flags.to_ne_bytes());
+                                }
+                                if (req_mask & STATMOUNT_MNT_BASIC) != 0 {
+                                    got_mask |= STATMOUNT_MNT_BASIC;
+                                    let parent_id = if mount.parent_id == 0 {
+                                        mount.id
+                                    } else {
+                                        mount.parent_id
+                                    };
+                                    let mflags = mount.flags();
+                                    let mut mnt_attr = 0u64;
+                                    if (mflags & crate::path::MOUNT_FLAG_RDONLY) != 0 {
+                                        mnt_attr |= 0x1;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NOSUID) != 0 {
+                                        mnt_attr |= 0x2;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NODEV) != 0 {
+                                        mnt_attr |= 0x4;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NOEXEC) != 0 {
+                                        mnt_attr |= 0x8;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NOATIME) != 0 {
+                                        mnt_attr |= 0x10;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NODIRATIME) != 0 {
+                                        mnt_attr |= 0x80;
+                                    }
+                                    if (mflags & crate::path::MOUNT_FLAG_NOSYMFOLLOW) != 0 {
+                                        mnt_attr |= 0x0020_0000;
+                                    }
+                                    let prop_flag: u64 = if mount
+                                        .state
+                                        .propagation
+                                        .load(core::sync::atomic::Ordering::Acquire)
+                                        == crate::path::MOUNT_PROP_UNBINDABLE
+                                    {
+                                        1u64 << 17
+                                    } else {
+                                        1u64 << 18
+                                    };
+                                    out[40..48].copy_from_slice(&mount.id.to_ne_bytes());
+                                    out[48..56].copy_from_slice(&parent_id.to_ne_bytes());
+                                    out[56..60].copy_from_slice(&(mount.id as u32).to_ne_bytes());
+                                    out[60..64].copy_from_slice(&(parent_id as u32).to_ne_bytes());
+                                    out[64..72].copy_from_slice(&mnt_attr.to_ne_bytes());
+                                    out[72..80].copy_from_slice(&prop_flag.to_ne_bytes());
+                                }
+                                if (req_mask & STATMOUNT_FS_TYPE) != 0 {
+                                    let off = append_str(out, &mut str_cursor, fs_type)?;
+                                    out[36..40].copy_from_slice(&off.to_ne_bytes());
+                                    got_mask |= STATMOUNT_FS_TYPE;
+                                }
+                                if (req_mask & STATMOUNT_MNT_ROOT) != 0 {
+                                    let off = append_str(out, &mut str_cursor, "/")?;
+                                    out[104..108].copy_from_slice(&off.to_ne_bytes());
+                                    got_mask |= STATMOUNT_MNT_ROOT;
+                                }
+                                if (req_mask & STATMOUNT_MNT_NS_ID) != 0 {
+                                    let ns_id =
+                                        kernel_core::mount_namespace::ROOT_MNT_NAMESPACE.id().raw();
+                                    out[112..120].copy_from_slice(&ns_id.to_ne_bytes());
+                                    got_mask |= STATMOUNT_MNT_NS_ID;
+                                }
+                                if (req_mask & STATMOUNT_SB_SOURCE) != 0 {
+                                    let off = append_str(out, &mut str_cursor, sb_source)?;
+                                    out[124..128].copy_from_slice(&off.to_ne_bytes());
+                                    got_mask |= STATMOUNT_SB_SOURCE;
+                                }
+                                if (req_mask & STATMOUNT_SUPPORTED_MASK) != 0 {
+                                    out[144..152].copy_from_slice(&SUPPORTED.to_ne_bytes());
+                                    got_mask |= STATMOUNT_SUPPORTED_MASK;
+                                }
+                                let total_size = STATMOUNT_HDR_SIZE + str_cursor;
+                                out[0..4].copy_from_slice(&(total_size as u32).to_ne_bytes());
+                                out[8..16].copy_from_slice(&got_mask.to_ne_bytes());
+                                return Ok(total_size);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
         let table = self
             .ensure_namespace_table(context.mount_namespace())
@@ -6157,6 +6639,12 @@ impl Vfs {
     ) -> Result<kernel_core::syscall::VfsFileAttr, kernel_core::syscall::SyscallError> {
         let follow = (at_flags & 0x100) == 0;
         let empty_path = (at_flags & 0x1000) != 0;
+        if let Some((fs_id, ino, _, _, _, _, _, _, _, _)) = self
+            .try_resolve_xattr_target_fast(dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?
+        {
+            return Ok(crate::xattr::store_file_getattr(fs_id, ino));
+        }
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -6658,6 +7146,43 @@ impl Vfs {
         len: u64,
     ) -> Result<(u64, u64, u64, u64, u64), kernel_core::syscall::SyscallError> {
         use kernel_core::syscall::SyscallError;
+
+        let compute_pages = |file_size: u64| -> u64 {
+            if off >= file_size {
+                0
+            } else {
+                let end = if len == 0 {
+                    file_size
+                } else {
+                    off.saturating_add(len).min(file_size)
+                };
+                if end <= off {
+                    0
+                } else {
+                    let first_pg = off / 4096;
+                    let last_pg = (end - 1) / 4096;
+                    last_pg.saturating_sub(first_pg).saturating_add(1)
+                }
+            }
+        };
+
+        if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
+            let files_ptr = slot.files_table_ptr();
+            if files_ptr != 0 && slot.verify_seqlock() {
+                if let Some(res) =
+                    unsafe { kernel_core::process::try_cachestat_fd_from_files_ptr(files_ptr, fd) }
+                {
+                    let (file_size, is_regular, supports_ram_cache) = res?;
+                    if !is_regular {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    if !supports_ram_cache {
+                        return Err(SyscallError::EOPNOTSUPP);
+                    }
+                    return Ok((compute_pages(file_size), 0, 0, 0, 0));
+                }
+            }
+        }
 
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
         let handle =

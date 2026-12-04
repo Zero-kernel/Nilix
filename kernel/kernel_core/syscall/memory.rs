@@ -6441,6 +6441,7 @@ fn elf_segments_cover(segments: &[(usize, usize)], addr: usize, end: usize) -> b
     }
 }
 
+#[inline(never)]
 pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult {
     use mm::page_table::with_current_manager;
     use x86_64::structures::paging::{Page, PageTableFlags};
@@ -10001,6 +10002,101 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
 /// Writes one byte per 4 KiB page to `vec` (`1` if present PTE, `0` otherwise).
 /// Returns `EINVAL` if `addr` is not page-aligned, `ENOMEM` if any part of the
 /// range is unmapped, and `EFAULT` if `vec` is not writable.
+/// Single-pass Tier-1 fast path for `mincore(27)` on ranges `<= 256` pages (`<= 1 MiB`).
+#[inline(never)]
+pub(super) fn sys_mincore_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    addr: usize,
+    length: usize,
+    vec: *mut u8,
+) -> Option<SyscallResult> {
+    if (addr & 0xfff) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if length == 0 {
+        return Some(Ok(0));
+    }
+    if vec.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let pages = match length.checked_add(0xfff) {
+        Some(v) => v >> 12,
+        None => return Some(Err(SyscallError::ENOMEM)),
+    };
+    if pages > 256 {
+        return None;
+    }
+    let byte_len = match pages.checked_mul(0x1000) {
+        Some(v) => v,
+        None => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let end = match addr.checked_add(byte_len) {
+        Some(e) if e <= USER_SPACE_TOP => e,
+        _ => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let _ = end;
+
+    let mut chunk_buf = [0u8; 256];
+    let walk_res = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let root_phys = proc.memory_space as u64;
+        if root_phys == 0 {
+            return Err(SyscallError::ENOMEM);
+        }
+        let mm = proc.mm.lock();
+        let walked = unsafe {
+            mm::page_table::with_user_root_manager(root_phys, |mgr| -> Result<(), SyscallError> {
+                for (i, slot) in chunk_buf.iter_mut().take(pages).enumerate() {
+                    let va = addr + (i << 12);
+                    let page = x86_64::structures::paging::Page::containing_address(
+                        x86_64::VirtAddr::new(va as u64),
+                    );
+                    let present_user = matches!(
+                        mgr.lookup_present_leaf_mut(page),
+                        Ok(leaf)
+                            if leaf.flags().contains(
+                                PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
+                            )
+                    );
+                    if present_user {
+                        *slot = 1;
+                    } else {
+                        let covered = (mm.vvar_va != 0 && va == mm.vvar_va)
+                            || (mm.vdso_va != 0 && va == mm.vdso_va)
+                            || (mm.brk_start != 0
+                                && mm.brk > mm.brk_start
+                                && va >= (mm.brk_start & !0xfff)
+                                && va < ((mm.brk.saturating_add(0xfff)) & !0xfff))
+                            || mm.mmap_regions.range(..=va).next_back().is_some_and(
+                                |(&start, &entry)| {
+                                    va < start.saturating_add(mmap_region_len(entry))
+                                },
+                            );
+                        if !covered {
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        *slot = 0;
+                    }
+                }
+                Ok(())
+            })
+        };
+        match walked {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => Err(e),
+            None => Err(SyscallError::ENOMEM),
+        }
+    })?;
+    if let Err(e) = walk_res {
+        return Some(Err(e));
+    }
+    match crate::usercopy::copy_to_user_safe(vec, &chunk_buf[..pages]) {
+        Ok(()) => Some(Ok(0)),
+        Err(_) => Some(Err(SyscallError::EFAULT)),
+    }
+}
+
+#[inline(never)]
 pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallResult {
     if (addr & 0xfff) != 0 {
         return Err(SyscallError::EINVAL);
@@ -10193,6 +10289,46 @@ pub(super) fn sys_mseal(addr: usize, len: usize, flags: u64) -> SyscallResult {
     verify_vma_coverage(&mm, addr, end)?;
     mm.seal_range(addr, end)?;
     Ok(0)
+}
+
+/// Fast-leaf `mseal(addr, len, flags)` (462) avoiding `get_process` and `Arc::clone(&proc.mm)`.
+#[inline(never)]
+pub(super) fn sys_mseal_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    addr: usize,
+    len: usize,
+    flags: u64,
+) -> Option<SyscallResult> {
+    if flags != 0 || (addr & 0xfff) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if len == 0 {
+        return Some(Ok(0));
+    }
+    let Some(len_aligned) = len.checked_add(0xfff).map(|v| v & !0xfff) else {
+        return Some(Err(SyscallError::EINVAL));
+    };
+    let Some(end) = addr
+        .checked_add(len_aligned)
+        .filter(|&e| e <= USER_SPACE_TOP)
+    else {
+        return Some(Err(SyscallError::ENOMEM));
+    };
+    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+    if addr < win_end && end > win_start {
+        return Some(Err(SyscallError::ENOMEM));
+    }
+    let res = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let mut mm = proc.mm.lock();
+        if mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
+        verify_vma_coverage(&mm, addr, end)?;
+        mm.seal_range(addr, end)?;
+        Ok(0)
+    })?;
+    Some(res)
 }
 
 /// `mlockall(2)` - lock current and/or future process mappings in RAM.

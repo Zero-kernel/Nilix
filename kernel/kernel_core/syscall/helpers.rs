@@ -2047,6 +2047,8 @@ pub struct VfsModernMountCallbacks {
     /// shared directory offset locked through `copy_to_user_safe_on_cpu`.
     pub readdir_legacy_fast:
         fn(usize, ProcessId, usize, i32, usize, *mut u8) -> Option<Result<usize, SyscallError>>,
+    /// Non-blocking Tier-1 `flock(73)` probe (returns `None` only when lock is contended or non-leaf).
+    pub try_flock_nonblock: fn(i32, i32) -> Option<Result<(), SyscallError>>,
 }
 
 static VFS_MODERN_MOUNT_CALLBACKS: spin::Once<VfsModernMountCallbacks> = spin::Once::new();

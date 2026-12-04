@@ -190,6 +190,23 @@ pub(super) fn sys_getdents(fd: u32, dirp: *mut u8, count: u32) -> SyscallResult 
     (cb.readdir_legacy)(fd_i32, count as usize, dirp)
 }
 
+/// Fast-leaf `personality(persona)` (135) using `with_current_process_locked_on_cpu`.
+#[inline(never)]
+pub(super) fn sys_personality_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    persona: u64,
+) -> Option<SyscallResult> {
+    let prev = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let old = proc.personality;
+        if (persona as u32) != u32::MAX {
+            proc.personality = persona as u32;
+        }
+        old
+    })?;
+    Some(Ok(prev as usize))
+}
+
 /// personality(135) - get or set the process execution domain.
 pub(super) fn sys_personality(persona: u64) -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -374,6 +391,35 @@ pub(super) fn sys_ioperm(from: usize, num: usize, turn_on: i32) -> SyscallResult
     Err(SyscallError::EOPNOTSUPP)
 }
 
+/// Fast-leaf `ioprio_set(IOPRIO_WHO_PROCESS, 0, ioprio)` (251) for non-RT classes.
+#[inline(never)]
+pub(super) fn sys_ioprio_set_self_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    which: i32,
+    who: i32,
+    ioprio: i32,
+) -> Option<SyscallResult> {
+    const IOPRIO_WHO_PROCESS: i32 = 1;
+    const IOPRIO_CLASS_RT: i32 = 1;
+    const IOPRIO_CLASS_IDLE: i32 = 3;
+    if which != IOPRIO_WHO_PROCESS || who != 0 {
+        return None;
+    }
+    let class = (ioprio >> 13) & 0x7;
+    let data = ioprio & 0x1fff;
+    if !(0..=IOPRIO_CLASS_IDLE).contains(&class) || (class != 0 && data > 7) {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if class == IOPRIO_CLASS_RT {
+        return None;
+    }
+    crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        proc.ioprio = ioprio as u16;
+    })?;
+    Some(Ok(0))
+}
+
 /// ioprio_set(251) - set I/O scheduling class and priority.
 pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult {
     const IOPRIO_WHO_PROCESS: i32 = 1;
@@ -539,6 +585,22 @@ pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult
     }
 }
 
+/// Fast-leaf `ioprio_get(IOPRIO_WHO_PROCESS, 0)` (252) avoiding credential/namespace locks.
+#[inline(never)]
+pub(super) fn sys_ioprio_get_self_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    which: i32,
+    who: i32,
+) -> Option<SyscallResult> {
+    const IOPRIO_WHO_PROCESS: i32 = 1;
+    if which != IOPRIO_WHO_PROCESS || who != 0 {
+        return None;
+    }
+    let val = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| proc.ioprio)?;
+    Some(Ok(val as usize))
+}
+
 /// ioprio_get(252) - query I/O scheduling class and priority.
 pub(super) fn sys_ioprio_get(which: i32, who: i32) -> SyscallResult {
     const IOPRIO_WHO_PROCESS: i32 = 1;
@@ -673,6 +735,23 @@ pub(super) fn kcmp_order(a: usize, b: usize) -> usize {
     } else {
         2
     }
+}
+
+/// Fast-leaf self-comparison for `kcmp(pid, pid, type, 0, 0)` (312).
+#[inline(never)]
+pub(super) fn sys_kcmp_self_fast(
+    pid1: i32,
+    pid2: i32,
+    ktype: i32,
+    self_ns_tgid: u64,
+) -> Option<SyscallResult> {
+    if pid1 <= 0 || pid1 != pid2 || pid1 as u64 != self_ns_tgid {
+        return None;
+    }
+    if matches!(ktype, 1..=6) {
+        return Some(Ok(0));
+    }
+    None
 }
 
 /// kcmp(312) - compare whether two processes share a kernel resource.
@@ -906,7 +985,34 @@ pub(super) fn validate_mpol_mode(mode: i32) -> Result<u32, SyscallError> {
     Ok(pure_mode as u32)
 }
 
+/// Fast-leaf `set_mempolicy(238)` without `PROCESS_TABLE` lookup.
+#[inline(never)]
+pub(super) fn sys_set_mempolicy_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    mode: i32,
+    nodemask: *const u64,
+    maxnode: usize,
+) -> Option<SyscallResult> {
+    let pure = match validate_mpol_mode(mode) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let has_node0 = match validate_single_node_mask(nodemask, maxnode) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if (pure == 2 || pure == 3) && !has_node0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        proc.numa_mempolicy = pure;
+    })?;
+    Some(Ok(0))
+}
+
 /// set_mempolicy(238) - set default NUMA memory allocation policy for calling thread.
+#[inline(never)]
 pub(super) fn sys_set_mempolicy(mode: i32, nodemask: *const u64, maxnode: usize) -> SyscallResult {
     let pure = validate_mpol_mode(mode)?;
     let has_node0 = validate_single_node_mask(nodemask, maxnode)?;
@@ -922,7 +1028,82 @@ pub(super) fn sys_set_mempolicy(mode: i32, nodemask: *const u64, maxnode: usize)
     Ok(0)
 }
 
+/// Fast-leaf `get_mempolicy(239)` without `PROCESS_TABLE` lookup.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_get_mempolicy_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    mode_ptr: *mut i32,
+    nodemask_ptr: *mut u64,
+    maxnode: usize,
+    addr: usize,
+    flags: u64,
+) -> Option<SyscallResult> {
+    const MPOL_F_NODE: u64 = 1 << 0;
+    const MPOL_F_ADDR: u64 = 1 << 1;
+    const MPOL_F_MEMS_ALLOWED: u64 = 1 << 2;
+    const VALID_FLAGS: u64 = MPOL_F_NODE | MPOL_F_ADDR | MPOL_F_MEMS_ALLOWED;
+
+    if (flags & !VALID_FLAGS) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if (flags & MPOL_F_MEMS_ALLOWED) != 0 && (flags & (MPOL_F_ADDR | MPOL_F_NODE)) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if (flags & MPOL_F_ADDR) == 0 && addr != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let (policy, addr_mapped) =
+        crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+            if (flags & MPOL_F_ADDR) != 0 {
+                let mm = proc.mm.lock();
+                let found = mm
+                    .mmap_regions
+                    .range(..=addr)
+                    .next_back()
+                    .is_some_and(|(&s, &e)| s.saturating_add(mmap_region_len(e)) > addr);
+                let range_mode = mm
+                    .mbind_policies
+                    .as_slice()
+                    .iter()
+                    .rev()
+                    .find(|&&(s, e, _)| addr >= s && addr < e)
+                    .map(|&(_, _, m)| m)
+                    .unwrap_or(proc.numa_mempolicy);
+                (range_mode, found)
+            } else {
+                (proc.numa_mempolicy, true)
+            }
+        })?;
+    if !addr_mapped {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if !mode_ptr.is_null() {
+        let out_mode = if (flags & MPOL_F_NODE) != 0 {
+            0i32
+        } else {
+            policy as i32
+        };
+        if let Err(e) = copy_to_user(mode_ptr as *mut u8, &out_mode.to_ne_bytes()) {
+            return Some(Err(e));
+        }
+    }
+    if !nodemask_ptr.is_null() && maxnode > 0 {
+        let words = (maxnode - 1).div_ceil(64).max(1).min(16);
+        let mut out_words = [0u64; 16];
+        out_words[0] = 1;
+        let bytes =
+            unsafe { core::slice::from_raw_parts(out_words.as_ptr().cast::<u8>(), words * 8) };
+        if let Err(e) = copy_to_user(nodemask_ptr as *mut u8, bytes) {
+            return Some(Err(e));
+        }
+    }
+    Some(Ok(0))
+}
+
 /// get_mempolicy(239) - query NUMA memory policy on single-node (node 0) system.
+#[inline(never)]
 pub(super) fn sys_get_mempolicy(
     mode_ptr: *mut i32,
     nodemask_ptr: *mut u64,
@@ -993,7 +1174,133 @@ pub(super) fn sys_get_mempolicy(
     Ok(0)
 }
 
+/// Fast-leaf `mbind(237)` with in-place exact-range policy update (zero heap alloc).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_mbind_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    addr: usize,
+    len: usize,
+    mode: u64,
+    nodemask: *const u64,
+    maxnode: usize,
+    flags: u32,
+) -> Option<SyscallResult> {
+    const MPOL_MF_STRICT: u32 = 1 << 0;
+    const MPOL_MF_MOVE: u32 = 1 << 1;
+    const MPOL_MF_MOVE_ALL: u32 = 1 << 2;
+    const VALID_FLAGS: u32 = MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL;
+    const MAX_MBIND_RANGES: usize = 64;
+
+    if (flags & !VALID_FLAGS) != 0 || (addr & 0xfff) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if (flags & MPOL_MF_MOVE_ALL) != 0 {
+        return None;
+    }
+    let pure = match validate_mpol_mode(mode as i32) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let has_node0 = match validate_single_node_mask(nodemask, maxnode) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if (pure == 2 || pure == 3) && !has_node0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if len == 0 {
+        return Some(Ok(0));
+    }
+    let len_aligned = match len.checked_add(0xfff) {
+        Some(v) => v & !0xfff,
+        None => return Some(Err(SyscallError::EINVAL)),
+    };
+    let end = match addr
+        .checked_add(len_aligned)
+        .filter(|&e| e <= USER_SPACE_TOP)
+    {
+        Some(e) => e,
+        None => return Some(Err(SyscallError::ENOMEM)),
+    };
+
+    let res = crate::process::with_current_process_locked_on_cpu(
+        cpu,
+        pid,
+        |proc| -> Result<(), SyscallError> {
+            let mut mm = proc.mm.lock();
+            let mut cur = addr;
+            while cur < end {
+                let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back() else {
+                    return Err(SyscallError::ENOMEM);
+                };
+                let vma_end = vma_start.saturating_add(mmap_region_len(entry));
+                if vma_end <= cur {
+                    return Err(SyscallError::ENOMEM);
+                }
+                cur = vma_end;
+            }
+            // Fast in-place path: exact existing interval match or completely non-overlapping.
+            let mut exact_idx = None;
+            let mut any_overlap = false;
+            for (idx, &(s, e, _)) in mm.mbind_policies.as_slice().iter().enumerate() {
+                if s == addr && e == end && !any_overlap {
+                    exact_idx = Some(idx);
+                    any_overlap = true;
+                } else if !(e <= addr || s >= end) {
+                    exact_idx = None;
+                    any_overlap = true;
+                    break;
+                }
+            }
+            if let Some(idx) = exact_idx {
+                mm.mbind_policies.as_mut_slice()[idx].2 = pure;
+                return Ok(());
+            }
+            if !any_overlap {
+                if mm.mbind_policies.len() >= MAX_MBIND_RANGES {
+                    return Err(SyscallError::ENOMEM);
+                }
+                mm.mbind_policies
+                    .try_push((addr, end, pure))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                return Ok(());
+            }
+            let mut updated = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            for &(s, e, m) in mm.mbind_policies.as_slice() {
+                if e <= addr || s >= end {
+                    updated
+                        .try_push((s, e, m))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                } else {
+                    if s < addr {
+                        updated
+                            .try_push((s, addr, m))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                    if e > end {
+                        updated
+                            .try_push((end, e, m))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+            }
+            if updated.len() >= MAX_MBIND_RANGES {
+                return Err(SyscallError::ENOMEM);
+            }
+            updated
+                .try_push((addr, end, pure))
+                .map_err(|_| SyscallError::ENOMEM)?;
+            mm.mbind_policies = updated;
+            Ok(())
+        },
+    )?;
+    Some(res.map(|()| 0))
+}
+
 /// mbind(237) - set NUMA memory policy for a virtual address range on single-node system.
+#[inline(never)]
 pub(super) fn sys_mbind(
     addr: usize,
     len: usize,
@@ -1094,7 +1401,102 @@ pub(super) fn sys_migrate_pages(
     Ok(0)
 }
 
+/// Fast-leaf `move_pages(0, count <= 16, ...)` (279) with single lock and batched usercopy.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_move_pages_self_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    target_pid_raw: i32,
+    count: usize,
+    pages: *const usize,
+    nodes: *const i32,
+    status: *mut i32,
+    flags: i32,
+) -> Option<SyscallResult> {
+    const MPOL_MF_MOVE: i32 = 1 << 1;
+    const MPOL_MF_MOVE_ALL: i32 = 1 << 2;
+    if target_pid_raw != 0 || (flags & MPOL_MF_MOVE_ALL) != 0 || count > 16 {
+        return None;
+    }
+    if (flags & !(MPOL_MF_MOVE | MPOL_MF_MOVE_ALL)) != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if count == 0 {
+        return Some(Ok(0));
+    }
+    if pages.is_null() || status.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let mut addrs = [0usize; 16];
+    let addrs_bytes =
+        unsafe { core::slice::from_raw_parts_mut(addrs.as_mut_ptr().cast::<u8>(), count * 8) };
+    if let Err(e) = copy_from_user(addrs_bytes, pages as *const u8) {
+        return Some(Err(e));
+    }
+    let mut req_nodes = [0i32; 16];
+    if !nodes.is_null() {
+        let nodes_bytes = unsafe {
+            core::slice::from_raw_parts_mut(req_nodes.as_mut_ptr().cast::<u8>(), count * 4)
+        };
+        if let Err(e) = copy_from_user(nodes_bytes, nodes as *const u8) {
+            return Some(Err(e));
+        }
+    }
+    let mut out_status = [0i32; 16];
+    crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let root_phys = proc.memory_space as u64;
+        if root_phys == 0 {
+            for s in out_status.iter_mut().take(count) {
+                *s = SyscallError::ENOENT as i32;
+            }
+            return;
+        }
+        let walked = unsafe {
+            mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                for i in 0..count {
+                    let addr = addrs[i];
+                    let resident = if addr >= USER_SPACE_TOP {
+                        false
+                    } else {
+                        let page = x86_64::structures::paging::Page::containing_address(
+                            x86_64::VirtAddr::new((addr & !0xfff) as u64),
+                        );
+                        matches!(
+                            mgr.lookup_present_leaf_mut(page),
+                            Ok(leaf)
+                                if leaf.flags().contains(
+                                    x86_64::structures::paging::PageTableFlags::PRESENT
+                                        | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE
+                                )
+                        )
+                    };
+                    out_status[i] = if !resident {
+                        SyscallError::ENOENT as i32
+                    } else if !nodes.is_null() && req_nodes[i] != 0 {
+                        SyscallError::EINVAL as i32
+                    } else {
+                        0
+                    };
+                }
+            })
+        };
+        if walked.is_none() {
+            for s in out_status.iter_mut().take(count) {
+                *s = SyscallError::ENOENT as i32;
+            }
+        }
+    })?;
+    let status_bytes =
+        unsafe { core::slice::from_raw_parts(out_status.as_ptr().cast::<u8>(), count * 4) };
+    match copy_to_user(status as *mut u8, status_bytes) {
+        Ok(()) => Some(Ok(0)),
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// move_pages(279) - query or move individual pages of a process on single-node UMA.
+#[inline(never)]
 pub(super) fn sys_move_pages(
     pid: i32,
     count: usize,
@@ -1610,7 +2012,167 @@ fn link_key_into_ring(
     Ok(new_ses)
 }
 
+fn key_caller_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: ProcessId,
+    euid: u32,
+    egid: u32,
+    cap_sys_admin: bool,
+) -> Option<KeyCaller> {
+    crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| KeyCaller {
+        pid,
+        tgid,
+        user_ns_id: p.user_ns.id().raw(),
+        uid: euid,
+        gid: egid,
+        session_keyring: p.session_keyring,
+        is_admin: p.user_ns.is_root() && cap_sys_admin,
+    })
+}
+
+/// Fast-leaf `add_key(248)` with zero heap allocations on in-place updates (`plen <= 512`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_add_key_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: ProcessId,
+    euid: u32,
+    egid: u32,
+    cap_sys_admin: bool,
+    type_ptr: *const u8,
+    desc_ptr: *const u8,
+    payload_ptr: *const u8,
+    plen: usize,
+    keyring_id: i32,
+) -> Option<SyscallResult> {
+    if plen > 512 {
+        return None;
+    }
+    if plen > 0 && payload_ptr.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let mut caller = key_caller_fast_on_cpu(cpu, pid, tgid, euid, egid, cap_sys_admin)?;
+    let kind = match with_user_path_str(type_ptr, KeyKind::from_name) {
+        Ok(k) => k,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut payload_stack = [0u8; 512];
+    if plen > 0 {
+        if let Err(e) = copy_from_user(&mut payload_stack[..plen], payload_ptr) {
+            return Some(Err(e));
+        }
+    }
+    let res = with_user_path_str(desc_ptr, |desc_str| {
+        if desc_str.is_empty() || desc_str.len() > 256 {
+            return Err(SyscallError::EINVAL);
+        }
+        let (result, new_ses) = {
+            let mut store = KEYRING_STORE.lock();
+            let (ring_serial, new_ses) =
+                resolve_ring_serial(&mut store, &mut caller, keyring_id, true)?;
+            let mut links_stack = [0i32; KEYRING_MAX_LINKS];
+            let links_len = {
+                let ring = store.find_key(ring_serial).ok_or(SyscallError::ENOKEY)?;
+                check_key_access(ring, caller)?;
+                if ring.kind != KeyKind::Keyring {
+                    return Err(SyscallError::ENOTDIR);
+                }
+                let src = ring.links.as_slice();
+                let n = src.len().min(KEYRING_MAX_LINKS);
+                links_stack[..n].copy_from_slice(&src[..n]);
+                n
+            };
+
+            for &linked_serial in &links_stack[..links_len] {
+                if let Some(existing) = store.find_key_mut(linked_serial) {
+                    if existing.kind == kind
+                        && existing.description.as_str() == desc_str
+                        && !KeyringStore::is_dead(existing)
+                    {
+                        if existing.payload.len() == plen {
+                            existing
+                                .payload
+                                .as_mut_slice()
+                                .copy_from_slice(&payload_stack[..plen]);
+                        } else {
+                            existing.payload = mm::AdmittedVec::try_copy_from_slice(
+                                mm::HeapClass::CoreProcess,
+                                &payload_stack[..plen],
+                            )
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                        let s = existing.serial as usize;
+                        drop(store);
+                        if let Some(ses) = new_ses {
+                            set_caller_session_keyring(caller.pid, ses);
+                        }
+                        return Ok(s);
+                    }
+                }
+            }
+
+            if store.keys.len() >= KEYRING_MAX_KEYS {
+                store.gc_dead_keys();
+            }
+            if store.keys.len() >= KEYRING_MAX_KEYS {
+                return Err(SyscallError::ENOMEM);
+            }
+            let desc = mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, desc_str)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let payload = mm::AdmittedVec::try_copy_from_slice(
+                mm::HeapClass::CoreProcess,
+                &payload_stack[..plen],
+            )
+            .map_err(|_| SyscallError::ENOMEM)?;
+            {
+                let ring = store
+                    .find_key_mut(ring_serial)
+                    .ok_or(SyscallError::ENOKEY)?;
+                if ring.links.len() >= KEYRING_MAX_LINKS {
+                    return Err(SyscallError::ENOMEM);
+                }
+                ring.links
+                    .try_reserve(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            store
+                .keys
+                .try_reserve(1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+
+            let serial = next_key_serial()?;
+            store
+                .keys
+                .try_push(KernelKey {
+                    serial,
+                    user_ns_id: caller.user_ns_id,
+                    owner_uid: caller.uid,
+                    owner_gid: caller.gid,
+                    kind,
+                    description: desc,
+                    payload,
+                    links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    revoked: false,
+                    expiry_ns: None,
+                })
+                .map_err(|_| SyscallError::ENOMEM)?;
+            if let Some(ring) = store.find_key_mut(ring_serial) {
+                let _ = ring.links.try_push(serial);
+            }
+            (serial as usize, new_ses)
+        };
+        if let Some(ses) = new_ses {
+            set_caller_session_keyring(caller.pid, ses);
+        }
+        Ok(result)
+    });
+    Some(res)
+}
+
 /// add_key(248) - create or update a key in the kernel keyring.
+#[inline(never)]
 pub(super) fn sys_add_key(
     type_ptr: *const u8,
     desc_ptr: *const u8,
@@ -1724,7 +2286,87 @@ pub(super) fn sys_add_key(
     Ok(result)
 }
 
+/// Fast-leaf `request_key(249)` with zero heap allocations.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_request_key_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: ProcessId,
+    euid: u32,
+    egid: u32,
+    cap_sys_admin: bool,
+    type_ptr: *const u8,
+    desc_ptr: *const u8,
+    callout_info: *const u8,
+    dest_keyring: i32,
+) -> Option<SyscallResult> {
+    let mut caller = key_caller_fast_on_cpu(cpu, pid, tgid, euid, egid, cap_sys_admin)?;
+    let kind = match with_user_path_str(type_ptr, KeyKind::from_name) {
+        Ok(k) => k,
+        Err(e) => return Some(Err(e)),
+    };
+    if !callout_info.is_null() {
+        if let Err(e) = with_user_path_str(callout_info, |_| Ok(())) {
+            return Some(Err(e));
+        }
+    }
+    let res = with_user_path_str(desc_ptr, |desc_str| {
+        let (serial, new_ses) = {
+            let mut store = KEYRING_STORE.lock();
+            let specs = [
+                KEY_SPEC_THREAD_KEYRING,
+                KEY_SPEC_PROCESS_KEYRING,
+                KEY_SPEC_SESSION_KEYRING,
+                KEY_SPEC_USER_KEYRING,
+                KEY_SPEC_USER_SESSION_KEYRING,
+            ];
+            let mut found_serial: Option<i32> = None;
+            for &spec in &specs {
+                let Ok((ring_serial, _)) =
+                    resolve_ring_serial(&mut store, &mut caller, spec, false)
+                else {
+                    continue;
+                };
+                let Some(ring) = store.find_key(ring_serial) else {
+                    continue;
+                };
+                if check_key_access(ring, caller).is_err() {
+                    continue;
+                }
+                for &cid in ring.links.as_slice() {
+                    if let Some(k) = store.find_key(cid) {
+                        if k.kind == kind
+                            && k.description.as_str() == desc_str
+                            && check_key_access(k, caller).is_ok()
+                        {
+                            found_serial = Some(cid);
+                            break;
+                        }
+                    }
+                }
+                if found_serial.is_some() {
+                    break;
+                }
+            }
+            let serial = found_serial.ok_or(SyscallError::ENOKEY)?;
+            let new_ses = if dest_keyring != 0 {
+                link_key_into_ring(&mut store, &mut caller, serial, dest_keyring)?
+            } else {
+                None
+            };
+            (serial, new_ses)
+        };
+        if let Some(ses) = new_ses {
+            set_caller_session_keyring(caller.pid, ses);
+        }
+        Ok(serial as usize)
+    });
+    Some(res)
+}
+
 /// request_key(249) - search caller's keyrings for a matching key.
+#[inline(never)]
 pub(super) fn sys_request_key(
     type_ptr: *const u8,
     desc_ptr: *const u8,
@@ -1791,7 +2433,75 @@ pub(super) fn sys_request_key(
     Ok(serial as usize)
 }
 
+/// Fast-leaf `keyctl(KEYCTL_READ, ...)` (250) with zero heap allocation (`<= 512B`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_keyctl_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tgid: ProcessId,
+    euid: u32,
+    egid: u32,
+    cap_sys_admin: bool,
+    option: i32,
+    arg2: usize,
+    arg3: usize,
+    arg4: usize,
+) -> Option<SyscallResult> {
+    if option != KEYCTL_READ {
+        return None;
+    }
+    let id = arg2 as i32;
+    let buf_ptr = arg3 as *mut u8;
+    let buflen = arg4;
+    if buflen > 0 && buf_ptr.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let mut caller = key_caller_fast_on_cpu(cpu, pid, tgid, euid, egid, cap_sys_admin)?;
+    let mut stack = [0u8; 512];
+    let copied = {
+        let mut store = KEYRING_STORE.lock();
+        let (serial, _) = match resolve_ring_serial(&mut store, &mut caller, id, false) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(key) = store.find_key(serial) else {
+            return Some(Err(SyscallError::ENOKEY));
+        };
+        if let Err(e) = check_key_access(key, caller) {
+            return Some(Err(e));
+        }
+        if key.kind == KeyKind::Logon {
+            return Some(Err(SyscallError::EACCES));
+        }
+        if key.kind == KeyKind::Keyring {
+            return None;
+        }
+        let total = key.payload.len();
+        if total > stack.len() {
+            return None;
+        }
+        let n = if !buf_ptr.is_null() && buflen > 0 {
+            buflen.min(total)
+        } else {
+            0
+        };
+        if n > 0 {
+            stack[..n].copy_from_slice(&key.payload.as_slice()[..n]);
+        }
+        (total, n)
+    };
+    let (total, n) = copied;
+    if n > 0 {
+        if let Err(e) = copy_to_user(buf_ptr, &stack[..n]) {
+            return Some(Err(e));
+        }
+    }
+    Some(Ok(total))
+}
+
 /// keyctl(250) - manipulate kernel keys and keyrings.
+#[inline(never)]
 pub(super) fn sys_keyctl(
     option: i32,
     arg2: usize,

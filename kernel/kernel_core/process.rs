@@ -766,6 +766,43 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Leaf-safe fast xattr target metadata:
+    /// `(fs_id, ino, mode_bits, uid, gid, is_readonly, supports_xattr)`.
+    fn try_xattr_target_fast(&self) -> Option<(u64, u64, u32, u32, u32, bool, bool)> {
+        None
+    }
+
+    /// Leaf-safe fast `cachestat(2)` target metadata: `(file_size, is_regular, supports_ram_cache)`.
+    fn try_cachestat_target_fast(&self) -> Option<(u64, bool, bool)> {
+        None
+    }
+
+    /// Leaf-safe fast `flock(2)` target metadata: `(fs_id, ino, owner_id)`.
+    /// Returns `Some((fs_id, ino, owner_id))` when this is a non-`O_PATH` leaf-safe VFS handle
+    /// under permissive LSM, initializing `owner_id` if `init_owner` is true.
+    fn try_flock_target_fast(
+        &self,
+        _init_owner: bool,
+    ) -> Option<Result<(u64, u64, u64), SyscallError>> {
+        None
+    }
+
+    /// Leaf-safe fast `fallocate(2)` directly on the underlying inode without cloning the handle.
+    fn try_fallocate_fast(
+        &self,
+        _mode: i32,
+        _offset: u64,
+        _len: u64,
+    ) -> Option<Result<(), SyscallError>> {
+        None
+    }
+
+    /// Cached descriptor kind for fast `fadvise64`/`readahead`:
+    /// `0` = regular readable/writable VFS file, `1` = directory, `2` = FIFO/pipe/socket.
+    fn try_fadvise_readahead_kind_fast(&self) -> Option<(u8, bool)> {
+        None
+    }
+
     /// Leaf-safe fast path for `pread64(2)` into an uninitialized caller stack
     /// buffer under `Process.lock()` (pure in-memory `RamFsInode` only; never
     /// blocks or touches `PROCESS_TABLE`).
@@ -827,6 +864,14 @@ pub trait FileOps: Send + Sync {
     /// `wait_key::notify_wait_key(WaitKey::Pipe(pipe_id))` strictly outside
     /// `FilesTable` lock when poll/epoll waiters exist.
     fn try_write_pipe_fast(&self, _data: &[u8]) -> Option<Result<(usize, u64), SyscallError>> {
+        None
+    }
+
+    /// Leaf-safe non-blocking pipe peek into an uninitialized caller buffer.
+    fn try_peek_pipe_fast_uninit(
+        &self,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<usize, SyscallError>> {
         None
     }
 
@@ -2798,6 +2843,9 @@ impl MmState {
         let mut merged_start = start;
         let mut merged_end = end;
         if let Some((&ps, &pe)) = self.sealed_ranges.range(..=start).next_back() {
+            if pe >= end {
+                return Ok(());
+            }
             if pe >= start {
                 merged_start = ps;
                 merged_end = merged_end.max(pe);
@@ -4200,6 +4248,27 @@ impl FdState {
         cap_table: &CapTable,
         rejected_out: &mut Option<FileDescriptor>,
     ) -> Result<i32, SyscallError> {
+        self.dup_fast_with_cloexec(oldfd, limit, false, cap_table, rejected_out)
+    }
+
+    pub(crate) fn dup_cloexec_fast(
+        &mut self,
+        oldfd: i32,
+        limit: i32,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<i32, SyscallError> {
+        self.dup_fast_with_cloexec(oldfd, limit, true, cap_table, rejected_out)
+    }
+
+    fn dup_fast_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        limit: i32,
+        cloexec: bool,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<i32, SyscallError> {
         let src = match self.get_fd_direct(oldfd) {
             Some(d) => d,
             None => return Err(SyscallError::EBADF),
@@ -4210,7 +4279,7 @@ impl FdState {
         };
         let cid = cloned.cap_id();
         if self.charge_cgroup != 0 {
-            return match self.allocate_fd_from_with_cloexec(cloned, 0, false, limit) {
+            return match self.allocate_fd_from_with_cloexec(cloned, 0, cloexec, limit) {
                 Ok(fd) => {
                     if let Some(cid) = cid {
                         let _ = cap_table.increment_refcount(cid);
@@ -13683,7 +13752,93 @@ impl FastLeafSlot {
             0
         }
     }
+}
 
+/// Borrow the current CPU's `FastLeafSlot` for the currently executing task.
+#[inline(always)]
+pub fn try_current_fast_leaf_slot() -> Option<FastLeafSlot> {
+    let cpu = cpu_local::try_current_cpu_id_gs_fast()?;
+    let pid = current_pid_on_cpu(cpu)?;
+    try_borrow_fast_leaf_slot_on_cpu(cpu, pid)
+}
+
+/// Look up leaf-safe xattr target metadata directly from a cached `FilesTable` pointer.
+///
+/// # Safety
+/// `files_ptr` must be a valid pointer obtained from a seqlock-verified `FastLeafSlot`
+/// for the currently running task on this CPU.
+#[inline]
+pub unsafe fn try_xattr_fd_target_from_files_ptr(
+    files_ptr: usize,
+    fd: i32,
+) -> Option<Result<(u64, u64, u32, u32, u32, bool, bool), SyscallError>> {
+    with_files_ptr_locked(files_ptr, |files| {
+        let Some(desc) = files.get_fd_direct(fd) else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        desc.try_xattr_target_fast().map(Ok)
+    })
+}
+
+/// Look up leaf-safe `cachestat(2)` target metadata directly from a cached `FilesTable` pointer.
+///
+/// # Safety
+/// `files_ptr` must be a valid pointer obtained from a seqlock-verified `FastLeafSlot`
+/// for the currently running task on this CPU.
+#[inline]
+pub unsafe fn try_cachestat_fd_from_files_ptr(
+    files_ptr: usize,
+    fd: i32,
+) -> Option<Result<(u64, bool, bool), SyscallError>> {
+    with_files_ptr_locked(files_ptr, |files| {
+        let Some(desc) = files.get_fd_direct(fd) else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        desc.try_cachestat_target_fast().map(Ok)
+    })
+}
+
+/// Look up leaf-safe `flock(2)` target metadata directly from a cached `FilesTable` pointer.
+///
+/// # Safety
+/// `files_ptr` must be a valid pointer obtained from a seqlock-verified `FastLeafSlot`
+/// for the currently running task on this CPU.
+#[inline]
+pub unsafe fn try_flock_fd_from_files_ptr(
+    files_ptr: usize,
+    fd: i32,
+    init_owner: bool,
+) -> Option<Result<(u64, u64, u64), SyscallError>> {
+    with_files_ptr_locked(files_ptr, |files| {
+        let Some(desc) = files.get_fd_direct(fd) else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        desc.try_flock_target_fast(init_owner)
+    })
+}
+
+/// Run leaf-safe `fallocate(2)` directly via a cached `FilesTable` pointer without cloning.
+///
+/// # Safety
+/// `files_ptr` must be a valid pointer obtained from a seqlock-verified `FastLeafSlot`
+/// for the currently running task on this CPU.
+#[inline]
+pub unsafe fn try_fallocate_fd_from_files_ptr(
+    files_ptr: usize,
+    fd: i32,
+    mode: i32,
+    offset: u64,
+    len: u64,
+) -> Option<Result<(), SyscallError>> {
+    with_files_ptr_locked(files_ptr, |files| {
+        let Some(desc) = files.get_fd_direct(fd) else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        desc.try_fallocate_fast(mode, offset, len)
+    })
+}
+
+impl FastLeafSlot {
     #[inline(always)]
     pub fn cap_table_ptr(&self) -> usize {
         #[cfg(target_os = "none")]

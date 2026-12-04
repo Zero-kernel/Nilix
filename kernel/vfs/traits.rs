@@ -2364,6 +2364,99 @@ impl FileOps for FileHandle {
         }))
     }
 
+    fn try_xattr_target_fast(&self) -> Option<(u64, u64, u32, u32, u32, bool, bool)> {
+        if self.flags.is_path() || !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        let st = self.inode.stat().ok()?;
+        let is_readonly = self.pinned_mount().is_some_and(|mount| mount.is_readonly());
+        let supports_xattr = self.filesystem().supports_in_memory_xattr();
+        Some((
+            self.inode.fs_id(),
+            st.ino,
+            st.mode.to_raw(),
+            st.uid,
+            st.gid,
+            is_readonly,
+            supports_xattr,
+        ))
+    }
+
+    fn try_cachestat_target_fast(&self) -> Option<(u64, bool, bool)> {
+        if self.flags.is_path() || !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        let st = self.inode.stat().ok()?;
+        let supports_ram_cache = self
+            .pinned_mount()
+            .is_some_and(|mount| mount.fs.supports_in_memory_xattr());
+        Some((st.size, st.mode.is_file(), supports_ram_cache))
+    }
+
+    fn try_flock_target_fast(
+        &self,
+        init_owner: bool,
+    ) -> Option<Result<(u64, u64, u64), SyscallError>> {
+        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        if self.flags.is_path() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        let owner_id = if init_owner {
+            match self.offset.get_or_init_flock_owner_id() {
+                Ok(id) => id,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            self.offset.flock_owner_id()
+        };
+        Some(Ok((self.inode.fs_id(), self.inode.ino(), owner_id)))
+    }
+
+    fn try_fadvise_readahead_kind_fast(&self) -> Option<(u8, bool)> {
+        if !self.is_leaf_safe_cached() {
+            return None;
+        }
+        let readable = !self.flags.is_path() && self.flags.is_readable();
+        let kind = if self.offset.fifo_end().is_some() {
+            2
+        } else if self.is_dir_cached() {
+            1
+        } else {
+            0
+        };
+        Some((kind, readable))
+    }
+
+    fn try_fallocate_fast(
+        &self,
+        mode: i32,
+        offset: u64,
+        len: u64,
+    ) -> Option<Result<(), SyscallError>> {
+        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        if self.flags.is_path() || !self.flags.is_writable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+            return Some(Err(SyscallError::EROFS));
+        }
+        if self.is_dir_cached() {
+            return Some(Err(SyscallError::EISDIR));
+        }
+        if self.offset.fifo_end().is_some() {
+            return Some(Err(SyscallError::ESPIPE));
+        }
+        Some(
+            self.inode
+                .fallocate(mode, offset, len)
+                .map_err(|e| e.into()),
+        )
+    }
+
     fn try_read_fast_uninit(
         &self,
         dst: &mut [core::mem::MaybeUninit<u8>],

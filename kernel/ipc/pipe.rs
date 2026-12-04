@@ -2704,6 +2704,45 @@ impl FileOps for PipeHandle {
         Some(Ok((written, self.pipe.id() as u64)))
     }
 
+    fn try_peek_pipe_fast_uninit(
+        &self,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<usize, SyscallError>> {
+        if self.end_type != PipeEndType::Read {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if dst.is_empty() {
+            return Some(Ok(0));
+        }
+        let inner = self.pipe.inner.lock();
+        if inner.len == 0 {
+            if self.pipe.writers.load(Ordering::Acquire) == 0 {
+                return Some(Ok(0));
+            }
+            return None;
+        }
+        let n = inner.len.min(dst.len());
+        let cap = inner.buffer.len();
+        let first = n.min(cap - inner.read_pos);
+        // SAFETY: `inner.buffer` is initialized and `first + second == n <= dst.len()`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                inner.buffer.as_ptr().add(inner.read_pos),
+                dst.as_mut_ptr().cast::<u8>(),
+                first,
+            );
+            let second = n - first;
+            if second > 0 {
+                core::ptr::copy_nonoverlapping(
+                    inner.buffer.as_ptr(),
+                    dst.as_mut_ptr().cast::<u8>().add(first),
+                    second,
+                );
+            }
+        }
+        Some(Ok(n))
+    }
+
     /// U.S2-SLICE-3: pipe fds are cap-BEARING — expose the CapId allocated at
     /// the sys_pipe install site so the generic fd→cap lifecycle (dup bump,
     /// close/exec/exit decrement via `decrement_fd_cap`) covers pipes without

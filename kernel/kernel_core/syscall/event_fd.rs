@@ -468,6 +468,78 @@ pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
     Ok(fd as usize)
 }
 
+/// Fast-leaf `pidfd_send_signal(pidfd, 0, NULL, 0)` (424) targeting the caller's own
+/// thread group (liveness check). Caller emits `audit::emit_syscall_fast` on `Ok`.
+#[inline(never)]
+pub(super) fn sys_pidfd_send_signal_self0_fast_on_cpu(
+    files_ptr: usize,
+    self_tgid: ProcessId,
+    pidfd: i32,
+    sig: i32,
+    uinfo: *const u8,
+    flags: u32,
+) -> Option<SyscallResult> {
+    if sig != 0 || !uinfo.is_null() || flags != 0 || pidfd < 0 || files_ptr == 0 {
+        return None;
+    }
+    let target_tgid = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let desc = files.get_fd_direct(pidfd)?;
+            let pfd = desc.as_any().downcast_ref::<PidFdFile>()?;
+            Some(pfd.target_tgid)
+        })
+    }?;
+    if target_tgid != self_tgid {
+        return None;
+    }
+    Some(Ok(0))
+}
+
+/// Fast-leaf `pidfd_getfd(pidfd, targetfd, 0)` (438) when `pidfd` targets the caller's
+/// own thread group under permissive LSM. Duplicates `targetfd` with `O_CLOEXEC`.
+/// Caller emits `audit::emit_syscall_fast` on `Ok`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_pidfd_getfd_self_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    self_tgid: ProcessId,
+    pidfd: i32,
+    targetfd: i32,
+    flags: u32,
+    nofile: u32,
+    files_ptr: usize,
+    cap_ptr: usize,
+) -> Option<SyscallResult> {
+    if flags != 0 || pidfd < 0 || targetfd < 0 || files_ptr == 0 || cap_ptr == 0 {
+        return None;
+    }
+    let is_self_and_xfer = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let pdesc = files.get_fd_direct(pidfd)?;
+            let pfd = pdesc.as_any().downcast_ref::<PidFdFile>()?;
+            if pfd.target_tgid != self_tgid {
+                return None;
+            }
+            let tdesc = files.get_fd_direct(targetfd)?;
+            if let Some(cid) = tdesc.cap_id() {
+                let noxfer = cap_table
+                    .with_entry(cid, |e| e.flags.contains(cap::CapFlags::NOXFER))
+                    .unwrap_or(true);
+                if noxfer {
+                    return None;
+                }
+            }
+            Some(true)
+        })
+    }?;
+    if !is_self_and_xfer {
+        return None;
+    }
+    // Duplicate `targetfd` with `O_CLOEXEC` using the existing fast dup path.
+    super::fs::sys_dup_cloexec_fast_on_cpu(cpu, pid, targetfd, nofile, files_ptr, cap_ptr)
+}
+
 /// `pidfd_send_signal(pidfd, sig, info, flags)` (Linux x86_64 syscall 424).
 ///
 /// Delivers `sig` (with optional `siginfo_t`) to the process referenced by

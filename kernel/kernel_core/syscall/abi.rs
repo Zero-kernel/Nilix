@@ -2379,6 +2379,7 @@ impl Drop for FanotifyFile {
 /// Open file description for a POSIX message queue (`mq_open(2)`).
 pub struct MqFile {
     pub mq_id: u64,
+    pub mq: Option<alloc::sync::Arc<crate::ipc_sysv::PosixMq>>,
     pub readable: bool,
     pub writable: bool,
     nonblock: core::sync::atomic::AtomicBool,
@@ -2388,6 +2389,7 @@ impl MqFile {
     pub fn new(mq_id: u64, readable: bool, writable: bool, nonblock: bool) -> Self {
         Self {
             mq_id,
+            mq: crate::ipc_sysv::get_mq(mq_id),
             readable,
             writable,
             nonblock: core::sync::atomic::AtomicBool::new(nonblock),
@@ -2416,12 +2418,13 @@ impl crate::process::FileOps for MqFile {
     fn clone_box(&self) -> Result<FileDescriptor, ()> {
         let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
         crate::ipc_sysv::mq_retain_handle(self.mq_id);
-        Ok(prepared.finalize(Self::new(
-            self.mq_id,
-            self.readable,
-            self.writable,
-            self.is_nonblock(),
-        )))
+        Ok(prepared.finalize(Self {
+            mq_id: self.mq_id,
+            mq: self.mq.clone(),
+            readable: self.readable,
+            writable: self.writable,
+            nonblock: core::sync::atomic::AtomicBool::new(self.is_nonblock()),
+        }))
     }
 
     fn as_any(&self) -> &dyn core::any::Any {

@@ -75,6 +75,13 @@ impl XattrKey {
     }
 }
 
+impl core::borrow::Borrow<str> for XattrKey {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl PartialEq for XattrKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -197,64 +204,66 @@ pub fn store_setxattr(
     if value.len() > XATTR_SIZE_MAX {
         return Err(SyscallError::E2BIG);
     }
-    let key_str = XattrKey::try_from_str(name)?;
-    let val_vec = AdmittedVec::try_copy_from_slice(HeapClass::Vfs, value)
-        .map_err(|_| SyscallError::ENOMEM)?;
 
-    let mut store = XATTR_STORE.write();
-    let existing_val_len = store
-        .inodes
-        .get(&(fs_id, ino))
-        .and_then(|m| m.get(&key_str))
-        .map(|v| v.len());
-
-    match existing_val_len {
-        Some(old_len) => {
-            if (flags & XATTR_CREATE) != 0 {
-                return Err(SyscallError::EEXIST);
-            }
-            let delta = value.len().saturating_sub(old_len);
-            if store.total_bytes.saturating_add(delta) > MAX_TOTAL_XATTR_BYTES {
-                return Err(SyscallError::ENOSPC);
-            }
-            if let Some(inode_map) = store.inodes.get_mut(&(fs_id, ino)) {
-                inode_map
-                    .try_insert(key_str, val_vec)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
-            store.total_bytes = store
-                .total_bytes
-                .saturating_sub(old_len)
-                .saturating_add(value.len());
-        }
-        None => {
-            if (flags & XATTR_REPLACE) != 0 {
-                return Err(SyscallError::ENODATA);
-            }
-            let add_bytes = name.len().saturating_add(value.len());
-            if store.total_bytes.saturating_add(add_bytes) > MAX_TOTAL_XATTR_BYTES {
-                return Err(SyscallError::ENOSPC);
-            }
-            if let Some(inode_map) = store.inodes.get_mut(&(fs_id, ino)) {
-                if inode_map.len() >= MAX_XATTRS_PER_INODE {
+    // Fast path: update an existing key in place without allocating a new key
+    // or value buffer when the existing allocation already has enough capacity.
+    {
+        let mut store = XATTR_STORE.write();
+        let total_bytes = store.total_bytes;
+        if let Some(inode_map) = store.inodes.get_mut(&(fs_id, ino)) {
+            if let Some(existing) = inode_map.get_mut(name) {
+                if (flags & XATTR_CREATE) != 0 {
+                    return Err(SyscallError::EEXIST);
+                }
+                let old_len = existing.len();
+                let delta = value.len().saturating_sub(old_len);
+                if total_bytes.saturating_add(delta) > MAX_TOTAL_XATTR_BYTES {
                     return Err(SyscallError::ENOSPC);
                 }
-                inode_map
-                    .try_insert(key_str, val_vec)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            } else {
-                let mut inode_map = AdmittedMap::new(HeapClass::Vfs);
-                inode_map
-                    .try_insert(key_str, val_vec)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                store
-                    .inodes
-                    .try_insert((fs_id, ino), inode_map)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
+                if old_len == value.len() {
+                    existing.as_mut_slice().copy_from_slice(value);
+                } else {
+                    let val_vec = AdmittedVec::try_copy_from_slice(HeapClass::Vfs, value)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    *existing = val_vec;
+                }
+                store.total_bytes = total_bytes
+                    .saturating_sub(old_len)
+                    .saturating_add(value.len());
+                return Ok(());
             }
-            store.total_bytes = store.total_bytes.saturating_add(add_bytes);
         }
+        if (flags & XATTR_REPLACE) != 0 {
+            return Err(SyscallError::ENODATA);
+        }
+        let add_bytes = name.len().saturating_add(value.len());
+        if store.total_bytes.saturating_add(add_bytes) > MAX_TOTAL_XATTR_BYTES {
+            return Err(SyscallError::ENOSPC);
+        }
+        if let Some(inode_map) = store.inodes.get(&(fs_id, ino)) {
+            if inode_map.len() >= MAX_XATTRS_PER_INODE {
+                return Err(SyscallError::ENOSPC);
+            }
+        }
+        let key_str = XattrKey::try_from_str(name)?;
+        let val_vec = AdmittedVec::try_copy_from_slice(HeapClass::Vfs, value)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        if let Some(inode_map) = store.inodes.get_mut(&(fs_id, ino)) {
+            inode_map
+                .try_insert(key_str, val_vec)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        } else {
+            let mut inode_map = AdmittedMap::new(HeapClass::Vfs);
+            inode_map
+                .try_insert(key_str, val_vec)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            store
+                .inodes
+                .try_insert((fs_id, ino), inode_map)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
+        }
+        store.total_bytes = store.total_bytes.saturating_add(add_bytes);
     }
     Ok(())
 }
@@ -272,12 +281,11 @@ pub fn store_getxattr(
     if XATTR_ACTIVE_INODES.load(Ordering::Acquire) == 0 {
         return Err(SyscallError::ENODATA);
     }
-    let key_str = XattrKey::try_from_str(name)?;
     let store = XATTR_STORE.read();
     let val = store
         .inodes
         .get(&(fs_id, ino))
-        .and_then(|m| m.get(&key_str))
+        .and_then(|m| m.get(name))
         .ok_or(SyscallError::ENODATA)?;
     let needed = val.len();
     if let Some(buf) = dst {
@@ -340,14 +348,13 @@ pub fn store_removexattr(fs_id: u64, ino: u64, name: &str) -> Result<(), Syscall
     if XATTR_ACTIVE_INODES.load(Ordering::Acquire) == 0 {
         return Err(SyscallError::ENODATA);
     }
-    let key_str = XattrKey::try_from_str(name)?;
     let mut store = XATTR_STORE.write();
     let mut remove_inode_bucket = false;
     let freed = {
         let Some(inode_map) = store.inodes.get_mut(&(fs_id, ino)) else {
             return Err(SyscallError::ENODATA);
         };
-        let removed = inode_map.remove(&key_str).ok_or(SyscallError::ENODATA)?;
+        let removed = inode_map.remove(name).ok_or(SyscallError::ENODATA)?;
         if inode_map.is_empty() {
             remove_inode_bucket = true;
         }

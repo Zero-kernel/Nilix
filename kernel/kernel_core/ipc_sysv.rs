@@ -903,6 +903,83 @@ pub fn sem_get(
     Ok(id)
 }
 
+/// Single-operation uncontended fast path for `semop`/`semtimedop` (zero 1 KiB
+/// stack array init, zero blocking, safe for Tier-1 dispatch).
+/// Returns `None` if the operation would block or requires multi-op/SEM_UNDO handling.
+#[allow(clippy::too_many_arguments)]
+pub fn try_sem_op_single_nonblock(
+    ipc_ns_id: u64,
+    semid: i32,
+    op: Sembuf,
+    tgid: usize,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+) -> Option<Result<(), SyscallError>> {
+    if (op.sem_flg & (SEM_UNDO as i16)) != 0 {
+        return None;
+    }
+    let arr = match SEM_TABLE.read().get(&semid).cloned() {
+        Some(a) => a,
+        None => return Some(Err(SyscallError::EINVAL)),
+    };
+    let need_write = op.sem_op != 0;
+    let need_read = op.sem_op == 0;
+    let mut inner = arr.inner.lock();
+    if inner.removed {
+        return Some(Err(SyscallError::EIDRM));
+    }
+    if inner.ipc_ns_id != ipc_ns_id {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if let Err(e) = check_ipc_dac(
+        &inner.perm,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+        need_read,
+        need_write,
+        false,
+    ) {
+        return Some(Err(e));
+    }
+    let idx = op.sem_num as usize;
+    if idx >= inner.sems.len() {
+        return Some(Err(SyscallError::EFBIG));
+    }
+    let cur = inner.sems.as_slice()[idx].val;
+    if op.sem_op == 0 {
+        if cur != 0 {
+            return if (op.sem_flg & (IPC_NOWAIT as i16)) != 0 {
+                Some(Err(SyscallError::EAGAIN))
+            } else {
+                None
+            };
+        }
+    } else {
+        let next = cur.saturating_add(op.sem_op as i32);
+        if next < 0 {
+            return if (op.sem_flg & (IPC_NOWAIT as i16)) != 0 {
+                Some(Err(SyscallError::EAGAIN))
+            } else {
+                None
+            };
+        }
+        if next > SEM_VMX {
+            return Some(Err(SyscallError::ERANGE));
+        }
+        let s = &mut inner.sems.as_mut_slice()[idx];
+        s.val = next;
+        s.pid = tgid as i32;
+    }
+    inner.otime = now_unix_sec();
+    drop(inner);
+    if arr.wait_q.has_waiters() {
+        arr.wait_q.wake_all();
+    }
+    Some(Ok(()))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sem_timedop(
     ipc_ns_id: u64,
@@ -1552,9 +1629,71 @@ pub fn sem_info(ipc_ns_id: u64, stats: bool) -> SemInfo {
 // 3. SysV Message Queues (`msgget`, `msgsnd`, `msgrcv`, `msgctl`)
 // ============================================================================
 
+/// Inline small payload buffer (`<= 128` bytes) avoiding heap allocations and
+/// tail zeroing on hot SysV `msgsnd`/`msgrcv` and POSIX `mq_timedsend`/`mq_timedreceive`.
+pub const INLINE_IPC_PAYLOAD_CAP: usize = 128;
+
+pub enum SmallIpcPayload {
+    Inline {
+        len: u16,
+        buf: [core::mem::MaybeUninit<u8>; INLINE_IPC_PAYLOAD_CAP],
+    },
+    Heap(AdmittedVec<u8>),
+}
+
+impl SmallIpcPayload {
+    #[inline]
+    pub fn try_from_slice(src: &[u8]) -> Result<Self, SyscallError> {
+        if src.len() <= INLINE_IPC_PAYLOAD_CAP {
+            let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); INLINE_IPC_PAYLOAD_CAP];
+            // SAFETY: copying `src.len() <= INLINE_IPC_PAYLOAD_CAP` initialized bytes into `buf`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    buf.as_mut_ptr().cast::<u8>(),
+                    src.len(),
+                );
+            }
+            Ok(Self::Inline {
+                len: src.len() as u16,
+                buf,
+            })
+        } else {
+            let mut data = AdmittedVec::try_zeroed(HeapClass::CoreProcess, src.len())
+                .map_err(|_| SyscallError::ENOMEM)?;
+            data.as_mut_slice().copy_from_slice(src);
+            Ok(Self::Heap(data))
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => {
+                // SAFETY: `try_from_slice` initialized the first `*len` bytes.
+                unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), *len as usize) }
+            }
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 struct SysvMsg {
     mtype: i64,
-    data: AdmittedVec<u8>,
+    data: SmallIpcPayload,
 }
 
 struct MsgQueueInner {
@@ -1702,6 +1841,72 @@ pub fn msg_get(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Non-blocking fast path for `msgsnd(69)` (returns `None` if queue is full and blocking).
+#[allow(clippy::too_many_arguments)]
+pub fn try_msg_send_nonblock(
+    ipc_ns_id: u64,
+    msqid: i32,
+    mtype: i64,
+    payload: &[u8],
+    msgflg: i32,
+    pid: i32,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+) -> Option<Result<(), SyscallError>> {
+    if mtype <= 0 || payload.len() > MSG_MAX_SIZE {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let q = match MSG_TABLE.read().get(&msqid).cloned() {
+        Some(q) => q,
+        None => return Some(Err(SyscallError::EINVAL)),
+    };
+    let nowait = (msgflg & IPC_NOWAIT) != 0;
+    let data = match SmallIpcPayload::try_from_slice(payload) {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut inner = q.inner.lock();
+    if inner.removed {
+        return Some(Err(SyscallError::EIDRM));
+    }
+    if inner.ipc_ns_id != ipc_ns_id {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if let Err(e) = check_ipc_dac(
+        &inner.perm,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+        false,
+        true,
+        false,
+    ) {
+        return Some(Err(e));
+    }
+    let fits =
+        inner.cbytes.saturating_add(payload.len()) <= inner.qbytes && inner.msgs.len() < 1024;
+    if !fits {
+        return if nowait {
+            Some(Err(SyscallError::EAGAIN))
+        } else {
+            None
+        };
+    }
+    if inner.msgs.try_push(SysvMsg { mtype, data }).is_err() {
+        return Some(Err(SyscallError::ENOMEM));
+    }
+    inner.cbytes = inner.cbytes.saturating_add(payload.len());
+    inner.stime = now_unix_sec();
+    inner.lspid = pid;
+    drop(inner);
+    if q.rx_wait.has_waiters() {
+        q.rx_wait.wake_all();
+    }
+    Some(Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn msg_send(
     ipc_ns_id: u64,
     msqid: i32,
@@ -1723,9 +1928,7 @@ pub fn msg_send(
         .ok_or(SyscallError::EINVAL)?;
     let nowait = (msgflg & IPC_NOWAIT) != 0;
 
-    let mut data = AdmittedVec::try_zeroed(HeapClass::CoreProcess, payload.len())
-        .map_err(|_| SyscallError::ENOMEM)?;
-    data.as_mut_slice().copy_from_slice(payload);
+    let data = SmallIpcPayload::try_from_slice(payload)?;
     let mut pending_msg = Some(SysvMsg { mtype, data });
 
     loop {
@@ -1756,7 +1959,9 @@ pub fn msg_send(
                 inner.stime = now_unix_sec();
                 inner.lspid = pid;
                 drop(inner);
-                q.rx_wait.wake_all();
+                if q.rx_wait.has_waiters() {
+                    q.rx_wait.wake_all();
+                }
                 return Ok(());
             }
         }
@@ -1774,6 +1979,119 @@ pub fn msg_send(
     }
 }
 
+/// Non-blocking fast path for `msgrcv(70)` (returns `None` if no matching message and blocking).
+#[allow(clippy::too_many_arguments)]
+pub fn try_msg_recv_nonblock(
+    ipc_ns_id: u64,
+    msqid: i32,
+    max_sz: usize,
+    msgtyp: i64,
+    msgflg: i32,
+    pid: i32,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+) -> Option<Result<(i64, SmallIpcPayload), SyscallError>> {
+    let q = match MSG_TABLE.read().get(&msqid).cloned() {
+        Some(q) => q,
+        None => return Some(Err(SyscallError::EINVAL)),
+    };
+    let nowait = (msgflg & IPC_NOWAIT) != 0;
+    let noerror = (msgflg & MSG_NOERROR) != 0;
+    let except = (msgflg & MSG_EXCEPT) != 0;
+    let copy_mode = (msgflg & MSG_COPY) != 0;
+    if copy_mode && (!nowait || except) {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let mut inner = q.inner.lock();
+    if inner.removed {
+        return Some(Err(SyscallError::EIDRM));
+    }
+    if inner.ipc_ns_id != ipc_ns_id {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    if let Err(e) = check_ipc_dac(
+        &inner.perm,
+        euid,
+        egid,
+        has_cap_ipc_owner,
+        true,
+        false,
+        false,
+    ) {
+        return Some(Err(e));
+    }
+    let found_idx: Option<usize> = if copy_mode {
+        if msgtyp < 0 {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        let idx = msgtyp as usize;
+        (idx < inner.msgs.len()).then_some(idx)
+    } else if msgtyp == 0 {
+        (!inner.msgs.is_empty()).then_some(0)
+    } else if msgtyp > 0 {
+        inner.msgs.as_slice().iter().position(|m| {
+            if except {
+                m.mtype != msgtyp
+            } else {
+                m.mtype == msgtyp
+            }
+        })
+    } else {
+        let limit = msgtyp.saturating_neg();
+        let mut best: Option<(usize, i64)> = None;
+        for (i, m) in inner.msgs.as_slice().iter().enumerate() {
+            if m.mtype <= limit && best.is_none_or(|(_, best_type)| m.mtype < best_type) {
+                best = Some((i, m.mtype));
+            }
+        }
+        best.map(|(i, _)| i)
+    };
+
+    let Some(idx) = found_idx else {
+        return if nowait {
+            Some(Err(SyscallError::ENOMSG))
+        } else {
+            None
+        };
+    };
+    let msg_len = inner.msgs.as_slice()[idx].data.len();
+    if msg_len > max_sz && !noerror {
+        return Some(Err(SyscallError::E2BIG));
+    }
+    let copy_len = msg_len.min(max_sz);
+    if !copy_mode && copy_len == msg_len {
+        let removed_msg = inner.msgs.remove_retaining_capacity(idx)?;
+        inner.cbytes = inner.cbytes.saturating_sub(removed_msg.data.len());
+        inner.rtime = now_unix_sec();
+        inner.lrpid = pid;
+        drop(inner);
+        if q.tx_wait.has_waiters() {
+            q.tx_wait.wake_all();
+        }
+        return Some(Ok((removed_msg.mtype, removed_msg.data)));
+    }
+    let out = match SmallIpcPayload::try_from_slice(
+        &inner.msgs.as_slice()[idx].data.as_slice()[..copy_len],
+    ) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    let mtype = inner.msgs.as_slice()[idx].mtype;
+    if !copy_mode {
+        if let Some(removed_msg) = inner.msgs.remove_retaining_capacity(idx) {
+            inner.cbytes = inner.cbytes.saturating_sub(removed_msg.data.len());
+        }
+        inner.rtime = now_unix_sec();
+        inner.lrpid = pid;
+        drop(inner);
+        if q.tx_wait.has_waiters() {
+            q.tx_wait.wake_all();
+        }
+    }
+    Some(Ok((mtype, out)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn msg_recv(
     ipc_ns_id: u64,
@@ -1785,7 +2103,7 @@ pub fn msg_recv(
     euid: u32,
     egid: u32,
     has_cap_ipc_owner: bool,
-) -> Result<(i64, AdmittedVec<u8>), SyscallError> {
+) -> Result<(i64, SmallIpcPayload), SyscallError> {
     let q = MSG_TABLE
         .read()
         .get(&msqid)
@@ -1854,19 +2172,32 @@ pub fn msg_recv(
                     return Err(SyscallError::E2BIG);
                 }
                 let copy_len = msg_len.min(max_sz);
-                let mut out = AdmittedVec::try_zeroed(HeapClass::CoreProcess, copy_len)
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                out.as_mut_slice()
-                    .copy_from_slice(&inner.msgs.as_slice()[idx].data.as_slice()[..copy_len]);
+                if !copy_mode && copy_len == msg_len {
+                    if let Some(removed_msg) = inner.msgs.remove_retaining_capacity(idx) {
+                        inner.cbytes = inner.cbytes.saturating_sub(removed_msg.data.len());
+                        inner.rtime = now_unix_sec();
+                        inner.lrpid = pid;
+                        drop(inner);
+                        if q.tx_wait.has_waiters() {
+                            q.tx_wait.wake_all();
+                        }
+                        return Ok((removed_msg.mtype, removed_msg.data));
+                    }
+                }
+                let out = SmallIpcPayload::try_from_slice(
+                    &inner.msgs.as_slice()[idx].data.as_slice()[..copy_len],
+                )?;
                 let mtype = inner.msgs.as_slice()[idx].mtype;
                 if !copy_mode {
-                    if let Some(removed_msg) = inner.msgs.remove(idx) {
+                    if let Some(removed_msg) = inner.msgs.remove_retaining_capacity(idx) {
                         inner.cbytes = inner.cbytes.saturating_sub(removed_msg.data.len());
                     }
                     inner.rtime = now_unix_sec();
                     inner.lrpid = pid;
                     drop(inner);
-                    q.tx_wait.wake_all();
+                    if q.tx_wait.has_waiters() {
+                        q.tx_wait.wake_all();
+                    }
                 }
                 return Ok((mtype, out));
             }
@@ -2048,7 +2379,7 @@ impl Ord for MqNameKey {
 
 struct PosixMqMsg {
     prio: u32,
-    data: AdmittedVec<u8>,
+    data: SmallIpcPayload,
 }
 
 #[derive(Clone, Copy)]
@@ -2400,6 +2731,70 @@ impl PosixMq {
         }
     }
 
+    /// Non-blocking fast path for `mq_timedsend(242)` (returns `None` only when
+    /// queue is full and blocking is required).
+    pub fn try_send_nonblock(
+        &self,
+        payload: &[u8],
+        prio: u32,
+        nonblock: bool,
+    ) -> Option<Result<(), SyscallError>> {
+        if prio >= MQ_PRIO_MAX {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        let mut notify_sig: Option<(usize, i32)> = None;
+        {
+            let mut inner = self.inner.lock();
+            if payload.len() > inner.msgsize {
+                return Some(Err(SyscallError::EMSGSIZE));
+            }
+            if inner.msgs.len() >= inner.maxmsg {
+                return if nonblock {
+                    Some(Err(SyscallError::EAGAIN))
+                } else {
+                    None
+                };
+            }
+            let data = match SmallIpcPayload::try_from_slice(payload) {
+                Ok(d) => d,
+                Err(e) => return Some(Err(e)),
+            };
+            let was_empty = inner.msgs.is_empty();
+            let insert_pos = inner
+                .msgs
+                .as_slice()
+                .iter()
+                .position(|m| m.prio < prio)
+                .unwrap_or(inner.msgs.len());
+            if inner.msgs.try_push(PosixMqMsg { prio, data }).is_err() {
+                return Some(Err(SyscallError::ENOMEM));
+            }
+            if insert_pos + 1 < inner.msgs.len() {
+                inner.msgs.as_mut_slice()[insert_pos..].rotate_right(1);
+            }
+            if was_empty && inner.waiting_receivers == 0 {
+                if let Some(reg) = inner.notify.take() {
+                    if reg.notify_type == SIGEV_SIGNAL && reg.signo > 0 {
+                        notify_sig = Some((reg.tgid, reg.signo));
+                    }
+                }
+            }
+        }
+        self.rx_seq.fetch_add(1, Ordering::Release);
+        if self.rx_wait.has_waiters() {
+            self.rx_wait.wake_one();
+        }
+        if crate::epoll::has_active_instances() {
+            wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+        }
+        if let Some((target_tgid, signo)) = notify_sig {
+            if let Ok(sig) = crate::signal::Signal::from_raw(signo) {
+                let _ = crate::signal::send_signal(target_tgid, sig);
+            }
+        }
+        Some(Ok(()))
+    }
+
     pub fn timedsend(
         &self,
         payload: &[u8],
@@ -2410,9 +2805,7 @@ impl PosixMq {
         if prio >= MQ_PRIO_MAX {
             return Err(SyscallError::EINVAL);
         }
-        let mut data = AdmittedVec::try_zeroed(HeapClass::CoreProcess, payload.len())
-            .map_err(|_| SyscallError::ENOMEM)?;
-        data.as_mut_slice().copy_from_slice(payload);
+        let data = SmallIpcPayload::try_from_slice(payload)?;
         let mut pending = Some(PosixMqMsg { prio, data });
 
         loop {
@@ -2433,10 +2826,6 @@ impl PosixMq {
                         .iter()
                         .position(|m| m.prio < msg.prio)
                         .unwrap_or(inner.msgs.len());
-                    inner
-                        .msgs
-                        .try_reserve(1)
-                        .map_err(|_| SyscallError::ENOMEM)?;
                     inner.msgs.try_push(msg).map_err(|_| SyscallError::ENOMEM)?;
                     if insert_pos + 1 < inner.msgs.len() {
                         inner.msgs.as_mut_slice()[insert_pos..].rotate_right(1);
@@ -2449,13 +2838,13 @@ impl PosixMq {
                         }
                     }
                     drop(inner);
-                    let _ = self
-                        .rx_seq
-                        .fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
-                            Some(v.wrapping_add(1))
-                        });
-                    self.rx_wait.wake_one();
-                    wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+                    self.rx_seq.fetch_add(1, Ordering::Release);
+                    if self.rx_wait.has_waiters() {
+                        self.rx_wait.wake_one();
+                    }
+                    if crate::epoll::has_active_instances() {
+                        wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+                    }
                     if let Some((target_tgid, signo)) = notify_sig {
                         if let Ok(sig) = crate::signal::Signal::from_raw(signo) {
                             let _ = crate::signal::send_signal(target_tgid, sig);
@@ -2487,12 +2876,41 @@ impl PosixMq {
         }
     }
 
+    /// Non-blocking fast path for `mq_timedreceive(243)` (returns `None` only when
+    /// queue is empty and blocking is required).
+    pub fn try_receive_nonblock(
+        &self,
+        buf_len: usize,
+        nonblock: bool,
+    ) -> Option<Result<(u32, SmallIpcPayload), SyscallError>> {
+        let mut inner = self.inner.lock();
+        if buf_len < inner.msgsize {
+            return Some(Err(SyscallError::EMSGSIZE));
+        }
+        if let Some(msg) = inner.msgs.remove_retaining_capacity(0) {
+            drop(inner);
+            self.rx_seq.fetch_add(1, Ordering::Release);
+            if self.tx_wait.has_waiters() {
+                self.tx_wait.wake_one();
+            }
+            if crate::epoll::has_active_instances() {
+                wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+            }
+            return Some(Ok((msg.prio, msg.data)));
+        }
+        if nonblock {
+            Some(Err(SyscallError::EAGAIN))
+        } else {
+            None
+        }
+    }
+
     pub fn timedreceive(
         &self,
         buf_len: usize,
         nonblock: bool,
         abs_realtime_deadline_ns: Option<u64>,
-    ) -> Result<(u32, AdmittedVec<u8>), SyscallError> {
+    ) -> Result<(u32, SmallIpcPayload), SyscallError> {
         loop {
             let wait_epoch = self.rx_wait.wake_epoch();
             {
@@ -2500,15 +2918,15 @@ impl PosixMq {
                 if buf_len < inner.msgsize {
                     return Err(SyscallError::EMSGSIZE);
                 }
-                if let Some(msg) = inner.msgs.remove(0) {
+                if let Some(msg) = inner.msgs.remove_retaining_capacity(0) {
                     drop(inner);
-                    let _ = self
-                        .rx_seq
-                        .fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
-                            Some(v.wrapping_add(1))
-                        });
-                    self.tx_wait.wake_one();
-                    wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+                    self.rx_seq.fetch_add(1, Ordering::Release);
+                    if self.tx_wait.has_waiters() {
+                        self.tx_wait.wake_one();
+                    }
+                    if crate::epoll::has_active_instances() {
+                        wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+                    }
                     return Ok((msg.prio, msg.data));
                 }
                 if nonblock {

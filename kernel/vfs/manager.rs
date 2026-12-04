@@ -1164,6 +1164,7 @@ pub fn register_syscall_callbacks() {
             cachestat: |fd, off, len| VFS.cachestat_fd(fd, off, len),
             readdir_legacy: vfs_readdir_legacy_callback,
             readdir_legacy_fast: vfs_readdir_legacy_fast_callback,
+            try_flock_nonblock: vfs_try_flock_nonblock_callback,
         },
     );
     kernel_core::syscall::register_vfs_fast_abs_callbacks(
@@ -1998,6 +1999,40 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
     file.inode.truncate(length).map_err(fs_error_to_syscall)
 }
 
+/// Non-blocking Tier-1 probe for `flock(73)` (never sleeps; returns `None` if contended or slow).
+fn vfs_try_flock_nonblock_callback(fd: i32, operation: i32) -> Option<Result<(), SyscallError>> {
+    if fd < 0 {
+        return Some(Err(SyscallError::EBADF));
+    }
+    let cmd = operation & !crate::flock::LOCK_NB;
+    if !matches!(
+        cmd,
+        crate::flock::LOCK_SH | crate::flock::LOCK_EX | crate::flock::LOCK_UN
+    ) {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let slot = kernel_core::process::try_current_fast_leaf_slot()?;
+    let files_ptr = slot.files_table_ptr();
+    if files_ptr == 0 || !slot.verify_seqlock() {
+        return None;
+    }
+    let init_owner = cmd != crate::flock::LOCK_UN;
+    let res =
+        unsafe { kernel_core::process::try_flock_fd_from_files_ptr(files_ptr, fd, init_owner) }?;
+    let (fs_id, ino, owner_id) = match res {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if cmd == crate::flock::LOCK_UN && owner_id == 0 {
+        return Some(Ok(()));
+    }
+    crate::flock::try_apply_flock_nonblock(
+        crate::flock::FlockKey { fs_id, ino },
+        owner_id,
+        operation,
+    )
+}
+
 /// BSD `flock(2)` callback (syscall 73).
 fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
     if fd < 0 {
@@ -2010,6 +2045,30 @@ fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
     ) {
         return Err(SyscallError::EINVAL);
     }
+
+    // Zero-clone fast path for uncontended flock on leaf-safe VFS handles under permissive LSM.
+    if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
+        let files_ptr = slot.files_table_ptr();
+        if files_ptr != 0 && slot.verify_seqlock() {
+            let init_owner = cmd != crate::flock::LOCK_UN;
+            if let Some(res) = unsafe {
+                kernel_core::process::try_flock_fd_from_files_ptr(files_ptr, fd, init_owner)
+            } {
+                let (fs_id, ino, owner_id) = res?;
+                if cmd == crate::flock::LOCK_UN && owner_id == 0 {
+                    return Ok(());
+                }
+                if let Some(outcome) = crate::flock::try_apply_flock_nonblock(
+                    crate::flock::FlockKey { fs_id, ino },
+                    owner_id,
+                    operation,
+                ) {
+                    return outcome;
+                }
+            }
+        }
+    }
+
     let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
     let maybe_file = kernel_core::process::with_process_ref(
         pid,
@@ -2073,6 +2132,19 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
         .checked_add(len)
         .filter(|&e| e <= i64::MAX as u64)
         .ok_or(SyscallError::EFBIG)?;
+
+    if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
+        let files_ptr = slot.files_table_ptr();
+        if files_ptr != 0 && slot.verify_seqlock() {
+            if let Some(res) = unsafe {
+                kernel_core::process::try_fallocate_fd_from_files_ptr(
+                    files_ptr, fd, mode, offset, len,
+                )
+            } {
+                return res;
+            }
+        }
+    }
 
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
     let file = context
