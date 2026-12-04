@@ -3932,13 +3932,7 @@ fn emit_syscall_fast_inner(
             core::ptr::addr_of_mut!((*dst).cap_id).write(0);
             core::ptr::addr_of_mut!((*dst).has_cap_id).write(false);
             core::ptr::addr_of_mut!((*dst).object).write(AuditObject::None);
-            let args_ptr = core::ptr::addr_of_mut!((*dst).args).cast::<u64>();
-            let mut i = 0usize;
-            let n = arg_count as usize;
-            while i < n {
-                args_ptr.add(i).write(arg_buf[i]);
-                i += 1;
-            }
+            core::ptr::addr_of_mut!((*dst).args).write(arg_buf);
             core::ptr::addr_of_mut!((*dst).arg_count).write(arg_count);
             core::ptr::addr_of_mut!((*dst).errno).write(errno);
         })

@@ -2693,9 +2693,9 @@ impl FileOps for PipeHandle {
             return None;
         }
         if inner.space() < data.len() {
-            if self.is_nonblock() {
-                return Some(Err(SyscallError::EAGAIN));
-            }
+            // Fall back to the full write/splice/tee/sendfile path so write()
+            // enforces atomic PIPE_BUF EAGAIN while splice/tee/sendfile can
+            // still perform partial writes into the remaining space.
             return None;
         }
         if self.pipe.read_wait.has_waiters() {
@@ -2728,9 +2728,9 @@ impl FileOps for PipeHandle {
             return None;
         }
         if inner.space() < max_len {
-            if self.is_nonblock() {
-                return Some(Err(SyscallError::EAGAIN));
-            }
+            // Fall back to the staged/full path instead of returning EAGAIN
+            // before inspecting the source (which may have fewer bytes, be at
+            // EOF, or be eligible for a partial write).
             return None;
         }
         if self.pipe.read_wait.has_waiters() {

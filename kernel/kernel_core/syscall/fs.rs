@@ -5647,6 +5647,17 @@ pub(super) fn sys_sendfile_fast_on_cpu(
         crate::process::with_files_ptr_locked(files_ptr, |files| {
             let in_desc = files.get_fd_direct(in_fd)?;
             let out_desc = files.get_fd_direct(out_fd)?;
+            let in_flags = in_desc.status_flags().ok()?;
+            let out_flags = out_desc.status_flags().ok()?;
+            if let Err(e) = check_fd_access(in_flags, true, false) {
+                return Some(Err(e));
+            }
+            if let Err(e) = check_fd_access(out_flags, false, true) {
+                return Some(Err(e));
+            }
+            if (out_flags & O_APPEND_FLAG) != 0 {
+                return Some(Err(SyscallError::EINVAL));
+            }
             if out_desc.pipe_is_read_end() == Some(false) {
                 if let Some(res) = out_desc.try_write_pipe_from_fn(count, &mut |dst| {
                     in_desc.try_pread_fast_uninit(user_off, dst)
@@ -5675,7 +5686,7 @@ pub(super) fn sys_sendfile_fast_on_cpu(
     }?;
     match step {
         Ok((written, pipe_id)) => {
-            if pipe_id != 0 && crate::epoll::has_active_watches() {
+            if pipe_id != 0 && crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
             }
             let next_off = user_off.saturating_add(written as u64);
@@ -5903,7 +5914,7 @@ pub(super) fn sys_splice_fast_on_cpu(
     }?;
     match step {
         Ok((written, pipe_id)) => {
-            if pipe_id != 0 && crate::epoll::has_active_watches() {
+            if pipe_id != 0 && crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
             }
             let next_off = off_in.saturating_add(written as u64);
@@ -5976,7 +5987,7 @@ pub(super) fn sys_tee_fast_on_cpu(
     }?;
     match step {
         Ok((written, pipe_id)) => {
-            if pipe_id != 0 && crate::epoll::has_active_watches() {
+            if pipe_id != 0 && crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
             }
             Some(Ok(written))
@@ -6040,7 +6051,7 @@ pub(super) fn sys_vmsplice_fast_on_cpu(
     }?;
     match step {
         Ok((written, pipe_id)) => {
-            if pipe_id != 0 && crate::epoll::has_active_watches() {
+            if pipe_id != 0 && crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
             }
             Some(Ok(written))
@@ -8225,7 +8236,7 @@ pub(super) fn sys_write_fast_on_cpu(
         return match step {
             LargeWriteFast::Leaf(res) => Some(res),
             LargeWriteFast::Pipe(Ok((written, pipe_id))) => {
-                if pipe_id != 0 && crate::epoll::has_active_watches() {
+                if pipe_id != 0 && crate::wait_key::has_active_waiters() {
                     crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
                 }
                 Some(Ok(written))

@@ -1054,10 +1054,46 @@ static TOTAL_EPOLL_WATCHES: AtomicUsize = AtomicUsize::new(0);
 const EPOLL_RECYCLE_CAP: usize = 4;
 static EPOLL_RECYCLE_POOL: Mutex<[Option<(usize, Arc<EpollInstance>)>; EPOLL_RECYCLE_CAP]> =
     Mutex::new([const { None }; EPOLL_RECYCLE_CAP]);
+static EPOLL_RECYCLE_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+fn drain_all_recycled_epolls() -> usize {
+    let mut dropped = [const { None }; EPOLL_RECYCLE_CAP];
+    let mut n = 0usize;
+    if let Some(mut pool) = EPOLL_RECYCLE_POOL.try_lock() {
+        for slot in pool.iter_mut() {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(dropped);
+    n
+}
+
+fn drain_recycled_epolls_for_owner(owner_key: usize) -> usize {
+    let mut dropped = [const { None }; EPOLL_RECYCLE_CAP];
+    let mut n = 0usize;
+    let mut pool = EPOLL_RECYCLE_POOL.lock();
+    for slot in pool.iter_mut() {
+        if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(pool);
+    drop(dropped);
+    n
+}
 
 #[inline]
 fn try_pop_recycled_epoll(id: u64) -> Option<Arc<EpollInstance>> {
     let owner_key = mm::heap_admission::current_owner_key();
+    if owner_key == 0 {
+        return None;
+    }
     let mut ep = {
         let mut pool = EPOLL_RECYCLE_POOL.try_lock()?;
         let mut found = None;
@@ -1084,7 +1120,15 @@ fn try_pop_recycled_epoll(id: u64) -> Option<Arc<EpollInstance>> {
 
 #[inline]
 fn recycle_or_drop_epoll(ep: Arc<EpollInstance>) {
-    let owner_key = mm::heap_admission::current_owner_key();
+    let owner_key = ep._arc_charge.owner_key();
+    if owner_key == 0 || Arc::strong_count(&ep) != 1 {
+        drop(ep);
+        return;
+    }
+    EPOLL_RECYCLE_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_cache_reclaim_callback(drain_all_recycled_epolls);
+        mm::heap_admission::register_owner_cache_drain_callback(drain_recycled_epolls_for_owner);
+    });
     let mut leftover = Some(ep);
     if let Some(mut pool) = EPOLL_RECYCLE_POOL.try_lock() {
         for slot in pool.iter_mut() {

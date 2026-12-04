@@ -154,12 +154,12 @@ pub use route::{
 };
 pub use socket::{
     has_pending_port_uncharges_fast, register_cgroup_port_hooks, register_netns_device_hooks,
-    register_socket_wait_hooks, socket_table, BindCharge, CgroupPortHooks, NetNsDeviceHooks,
-    PendingDatagram, RecvTransactionError, SerializedTcpPacket, SockPollReadiness, SocketArc,
-    SocketArcAllocator, SocketDomain, SocketError, SocketLabel, SocketProtocol, SocketState,
-    SocketStats, SocketTable, SocketType, SocketWaitHooks, TableStats, TcpConnectResult,
-    WaitOutcome, WaitQueue, WaitQueueArc, DEFAULT_IP_TTL, SOCK_BUF_DEFAULT, SOCK_BUF_MAX,
-    SOCK_BUF_MIN,
+    register_socket_wait_hooks, socket_table, BindCharge, CgroupPortHooks, LoopbackUdpFastError,
+    NetNsDeviceHooks, PendingDatagram, RecvTransactionError, SerializedTcpPacket,
+    SockPollReadiness, SocketArc, SocketArcAllocator, SocketDomain, SocketError, SocketLabel,
+    SocketProtocol, SocketState, SocketStats, SocketTable, SocketType, SocketWaitHooks, TableStats,
+    TcpConnectResult, WaitOutcome, WaitQueue, WaitQueueArc, DEFAULT_IP_TTL, SOCK_BUF_DEFAULT,
+    SOCK_BUF_MAX, SOCK_BUF_MIN,
 };
 pub use stack::{
     deliver_loopback_v6_chain, drain_parked_ready, handle_timer_tick, network_config, next_hop,

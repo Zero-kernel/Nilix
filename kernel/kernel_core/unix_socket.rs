@@ -2787,7 +2787,7 @@ pub fn recv_unix_dgram_fast<F>(
     max_len: usize,
     timeout_ns: Option<u64>,
     mut commit_fn: F,
-) -> Result<Option<usize>, SyscallError>
+) -> Result<Option<(usize, bool)>, SyscallError>
 where
     F: FnMut(usize, &[u8]) -> Result<(), SyscallError>,
 {
@@ -2814,7 +2814,7 @@ where
     }
     let Some(ring) = sock.ring.get() else {
         if (flags & (FAST_SHUT_RD | FAST_PEER_EOF)) != 0 {
-            return Ok(Some(0));
+            return Ok(Some((0, false)));
         }
         if timeout_ns == Some(0) {
             return Err(SyscallError::EAGAIN);
@@ -2851,7 +2851,7 @@ where
         if avail == 0 {
             let eof_flags = sock.fast_flags.load(Ordering::SeqCst);
             if (eof_flags & (FAST_SHUT_RD | FAST_PEER_EOF)) != 0 {
-                return Ok(Some(0));
+                return Ok(Some((0, false)));
             }
             if timeout_ns == Some(0) {
                 return Err(SyscallError::EAGAIN);
@@ -2879,6 +2879,7 @@ where
             return Ok(None);
         }
     };
+    let truncated = msg_len > max_len;
     let take = max_len.min(msg_len);
     if take > 0 {
         let pay_off = head.wrapping_add(4) & mask;
@@ -2918,7 +2919,7 @@ where
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
         }
     }
-    Ok(Some(take))
+    Ok(Some((take, truncated)))
 }
 
 /// Stage a receive from `sock` without holding any lock across usercopy or FD

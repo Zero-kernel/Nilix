@@ -773,12 +773,119 @@ static MSG_RECYCLE_POOL: Mutex<[Option<(usize, Arc<SysvMsgQueue>)>; SYSV_RECYCLE
     Mutex::new([const { None }; SYSV_RECYCLE_CAP]);
 static MQ_RECYCLE_POOL: Mutex<[Option<(usize, Arc<PosixMq>)>; SYSV_RECYCLE_CAP]> =
     Mutex::new([const { None }; SYSV_RECYCLE_CAP]);
+static SYSV_RECYCLE_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+trait SysvRecyclable {
+    /// Return the `HeapCharge` owner key that paid for this allocation (and all
+    /// retained inner buffers), or `0` if unowned / mixed-owner (do not recycle).
+    fn recycle_owner_key(&self) -> usize;
+}
+
+impl SysvRecyclable for SemArray {
+    fn recycle_owner_key(&self) -> usize {
+        let owner = self._arc_charge.owner_key();
+        if owner == 0 {
+            return 0;
+        }
+        let sems_owner = self.inner.lock().sems.charge_owner_key();
+        if sems_owner != 0 && sems_owner != owner {
+            return 0;
+        }
+        owner
+    }
+}
+
+impl SysvRecyclable for SysvMsgQueue {
+    fn recycle_owner_key(&self) -> usize {
+        let owner = self._arc_charge.owner_key();
+        if owner == 0 {
+            return 0;
+        }
+        let inner = self.inner.lock();
+        if !inner.msgs.is_empty() {
+            return 0;
+        }
+        let msgs_owner = inner.msgs.charge_owner_key();
+        if msgs_owner != 0 && msgs_owner != owner {
+            return 0;
+        }
+        owner
+    }
+}
+
+impl SysvRecyclable for PosixMq {
+    fn recycle_owner_key(&self) -> usize {
+        let owner = self._arc_charge.owner_key();
+        if owner == 0 {
+            return 0;
+        }
+        let mut inner = self.inner.lock();
+        if !inner.msgs.is_empty() {
+            inner.msgs.clear_retaining_capacity();
+        }
+        let msgs_owner = inner.msgs.charge_owner_key();
+        if msgs_owner != 0 && msgs_owner != owner {
+            return 0;
+        }
+        owner
+    }
+}
+
+fn drain_pool_all<T>(pool: &Mutex<[Option<(usize, Arc<T>)>; SYSV_RECYCLE_CAP]>) -> usize {
+    let mut dropped = [const { None }; SYSV_RECYCLE_CAP];
+    let mut n = 0usize;
+    if let Some(mut g) = pool.try_lock() {
+        for slot in g.iter_mut() {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(dropped);
+    n
+}
+
+fn drain_pool_for_owner<T>(
+    pool: &Mutex<[Option<(usize, Arc<T>)>; SYSV_RECYCLE_CAP]>,
+    owner_key: usize,
+) -> usize {
+    let mut dropped = [const { None }; SYSV_RECYCLE_CAP];
+    let mut n = 0usize;
+    let mut g = pool.lock();
+    for slot in g.iter_mut() {
+        if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(g);
+    drop(dropped);
+    n
+}
+
+fn drain_all_sysv_recycle_pools() -> usize {
+    drain_pool_all(&SEM_RECYCLE_POOL)
+        + drain_pool_all(&MSG_RECYCLE_POOL)
+        + drain_pool_all(&MQ_RECYCLE_POOL)
+}
+
+fn drain_sysv_recycle_pools_for_owner(owner_key: usize) -> usize {
+    drain_pool_for_owner(&SEM_RECYCLE_POOL, owner_key)
+        + drain_pool_for_owner(&MSG_RECYCLE_POOL, owner_key)
+        + drain_pool_for_owner(&MQ_RECYCLE_POOL, owner_key)
+}
 
 #[inline]
 fn try_pop_recycled_sysv<T>(
     pool: &Mutex<[Option<(usize, Arc<T>)>; SYSV_RECYCLE_CAP]>,
 ) -> Option<Arc<T>> {
     let owner_key = mm::heap_admission::current_owner_key();
+    if owner_key == 0 {
+        return None;
+    }
     let mut g = pool.try_lock()?;
     for slot in g.iter_mut() {
         if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
@@ -789,11 +896,23 @@ fn try_pop_recycled_sysv<T>(
 }
 
 #[inline]
-fn recycle_or_drop_sysv<T>(
+fn recycle_or_drop_sysv<T: SysvRecyclable>(
     pool: &Mutex<[Option<(usize, Arc<T>)>; SYSV_RECYCLE_CAP]>,
     inst: Arc<T>,
 ) {
-    let owner_key = mm::heap_admission::current_owner_key();
+    if Arc::strong_count(&inst) != 1 {
+        drop(inst);
+        return;
+    }
+    let owner_key = inst.recycle_owner_key();
+    if owner_key == 0 {
+        drop(inst);
+        return;
+    }
+    SYSV_RECYCLE_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_cache_reclaim_callback(drain_all_sysv_recycle_pools);
+        mm::heap_admission::register_owner_cache_drain_callback(drain_sysv_recycle_pools_for_owner);
+    });
     let mut leftover = Some(inst);
     if let Some(mut g) = pool.try_lock() {
         for slot in g.iter_mut() {
@@ -3110,7 +3229,7 @@ impl PosixMq {
         if prio >= MQ_PRIO_MAX {
             return Some(Err(SyscallError::EINVAL));
         }
-        if self.rx_wait.has_waiters() || crate::epoll::has_active_watches() {
+        if self.rx_wait.has_waiters() || wait_key::has_active_waiters() {
             return None;
         }
         let mut inner = self.inner.lock();
@@ -3161,7 +3280,7 @@ impl PosixMq {
         buf_len: usize,
         nonblock: bool,
     ) -> Option<Result<(u32, usize), SyscallError>> {
-        if self.tx_wait.has_waiters() || crate::epoll::has_active_watches() {
+        if self.tx_wait.has_waiters() || wait_key::has_active_waiters() {
             return None;
         }
         let mut inner = self.inner.lock();
@@ -3253,7 +3372,7 @@ impl PosixMq {
         if self.rx_wait.has_waiters() {
             self.rx_wait.wake_one();
         }
-        if crate::epoll::has_active_watches() {
+        if wait_key::has_active_waiters() {
             wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
         }
         if let Some((target_tgid, signo)) = notify_sig {
@@ -3312,7 +3431,7 @@ impl PosixMq {
                     if self.rx_wait.has_waiters() {
                         self.rx_wait.wake_one();
                     }
-                    if crate::epoll::has_active_watches() {
+                    if wait_key::has_active_waiters() {
                         wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
                     if let Some((target_tgid, signo)) = notify_sig {
@@ -3364,7 +3483,7 @@ impl PosixMq {
             if self.tx_wait.has_waiters() {
                 self.tx_wait.wake_one();
             }
-            if crate::epoll::has_active_watches() {
+            if wait_key::has_active_waiters() {
                 wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
             }
             return Some(Ok((msg.prio, msg.data)));
@@ -3396,7 +3515,7 @@ impl PosixMq {
                     if self.tx_wait.has_waiters() {
                         self.tx_wait.wake_one();
                     }
-                    if crate::epoll::has_active_watches() {
+                    if wait_key::has_active_waiters() {
                         wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
                     return Ok((msg.prio, msg.data));

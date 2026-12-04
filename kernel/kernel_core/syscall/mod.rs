@@ -4571,6 +4571,7 @@ fn try_dispatch_tier1_leaf(
             let tgid = slot.tgid();
             let ns_tgid = slot.ns_tgid();
             let ns_pgid = slot.ns_pgid();
+            let ns_sid = slot.ns_sid();
             let nice = slot.nice();
             let files_ptr = slot.files_table_ptr();
             let root_abs = slot.root_abs_fast();
@@ -4584,11 +4585,22 @@ fn try_dispatch_tier1_leaf(
             let suid = suid_sgid as u32;
             let sgid = (suid_sgid >> 32) as u32;
             let r = match syscall_num {
-                91 => match sys_fchmod_fast_on_cpu(files_ptr, arg0 as i32, arg1 as u32, euid, egid)
-                {
-                    Some(res) => res,
-                    None => sys_fchmod(arg0 as i32, arg1 as u32),
-                },
+                91 => {
+                    if root_ns && groups_empty {
+                        match sys_fchmod_fast_on_cpu(
+                            files_ptr,
+                            arg0 as i32,
+                            arg1 as u32,
+                            euid,
+                            egid,
+                        ) {
+                            Some(res) => res,
+                            None => sys_fchmod(arg0 as i32, arg1 as u32),
+                        }
+                    } else {
+                        sys_fchmod(arg0 as i32, arg1 as u32)
+                    }
+                }
                 92 => {
                     if root_abs {
                         match sys_chown_abs_fast(
@@ -4607,17 +4619,23 @@ fn try_dispatch_tier1_leaf(
                         sys_chown(arg0 as *const u8, arg1 as u32, arg2 as u32)
                     }
                 }
-                93 => match sys_fchown_fast_on_cpu(
-                    files_ptr,
-                    arg0 as i32,
-                    arg1 as u32,
-                    arg2 as u32,
-                    euid,
-                    egid,
-                ) {
-                    Some(res) => res,
-                    None => sys_fchown(arg0 as i32, arg1 as u32, arg2 as u32),
-                },
+                93 => {
+                    if root_ns {
+                        match sys_fchown_fast_on_cpu(
+                            files_ptr,
+                            arg0 as i32,
+                            arg1 as u32,
+                            arg2 as u32,
+                            euid,
+                            egid,
+                        ) {
+                            Some(res) => res,
+                            None => sys_fchown(arg0 as i32, arg1 as u32, arg2 as u32),
+                        }
+                    } else {
+                        sys_fchown(arg0 as i32, arg1 as u32, arg2 as u32)
+                    }
+                }
                 94 => {
                     if root_abs {
                         match sys_chown_abs_fast(
@@ -4685,7 +4703,12 @@ fn try_dispatch_tier1_leaf(
                 109 => {
                     let p = arg0 as i32;
                     let pg = arg1 as i32;
+                    // POSIX/Linux: a session leader (sid == tgid) MUST fail
+                    // setpgid(0, 0) with EPERM; fall back unless ns_sid is
+                    // known and strictly differs from ns_tgid.
                     if ns_tgid != 0
+                        && ns_sid != u32::MAX
+                        && u64::from(ns_sid) != ns_tgid
                         && u64::from(ns_pgid) == ns_tgid
                         && (p == 0 || p as u64 == ns_tgid)
                         && (pg == 0 || pg as u64 == u64::from(ns_pgid))

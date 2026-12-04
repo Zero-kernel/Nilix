@@ -19377,6 +19377,10 @@ impl Inode for Ext2Inode {
         Ok(())
     }
 
+    fn has_writable_shared_mappings(&self) -> bool {
+        self.shared_mmap_count.load(Ordering::SeqCst) > 0
+    }
+
     fn mmap_shared_attach(&self) {
         let _ = self
             .shared_mmap_count

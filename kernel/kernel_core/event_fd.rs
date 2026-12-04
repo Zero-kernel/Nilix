@@ -608,12 +608,65 @@ static TIMERFD_RECYCLE_POOL: Mutex<[Option<(usize, Arc<TimerFdInstance>)>; EVENT
     Mutex::new([const { None }; EVENTFD_RECYCLE_CAP]);
 static SIGNALFD_RECYCLE_POOL: Mutex<[Option<(usize, Arc<SignalFdInstance>)>; EVENTFD_RECYCLE_CAP]> =
     Mutex::new([const { None }; EVENTFD_RECYCLE_CAP]);
+static EVENTFD_RECYCLE_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+fn drain_eventfd_pool_all<T>(
+    pool: &Mutex<[Option<(usize, Arc<T>)>; EVENTFD_RECYCLE_CAP]>,
+) -> usize {
+    let mut dropped = [const { None }; EVENTFD_RECYCLE_CAP];
+    let mut n = 0usize;
+    if let Some(mut g) = pool.try_lock() {
+        for slot in g.iter_mut() {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(dropped);
+    n
+}
+
+fn drain_eventfd_pool_for_owner<T>(
+    pool: &Mutex<[Option<(usize, Arc<T>)>; EVENTFD_RECYCLE_CAP]>,
+    owner_key: usize,
+) -> usize {
+    let mut dropped = [const { None }; EVENTFD_RECYCLE_CAP];
+    let mut n = 0usize;
+    let mut g = pool.lock();
+    for slot in g.iter_mut() {
+        if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
+            if let Some((_, a)) = slot.take() {
+                dropped[n] = Some(a);
+                n += 1;
+            }
+        }
+    }
+    drop(g);
+    drop(dropped);
+    n
+}
+
+fn drain_all_eventfd_recycle_pools() -> usize {
+    drain_eventfd_pool_all(&EVENTFD_RECYCLE_POOL)
+        + drain_eventfd_pool_all(&TIMERFD_RECYCLE_POOL)
+        + drain_eventfd_pool_all(&SIGNALFD_RECYCLE_POOL)
+}
+
+fn drain_eventfd_recycle_pools_for_owner(owner_key: usize) -> usize {
+    drain_eventfd_pool_for_owner(&EVENTFD_RECYCLE_POOL, owner_key)
+        + drain_eventfd_pool_for_owner(&TIMERFD_RECYCLE_POOL, owner_key)
+        + drain_eventfd_pool_for_owner(&SIGNALFD_RECYCLE_POOL, owner_key)
+}
 
 #[inline]
 fn try_pop_recycled_arc<T>(
     pool: &Mutex<[Option<(usize, Arc<T>)>; EVENTFD_RECYCLE_CAP]>,
 ) -> Option<Arc<T>> {
     let owner_key = mm::heap_admission::current_owner_key();
+    if owner_key == 0 {
+        return None;
+    }
     let mut g = pool.try_lock()?;
     for slot in g.iter_mut() {
         if slot.as_ref().is_some_and(|(k, _)| *k == owner_key) {
@@ -626,9 +679,19 @@ fn try_pop_recycled_arc<T>(
 #[inline]
 fn recycle_or_drop_arc<T>(
     pool: &Mutex<[Option<(usize, Arc<T>)>; EVENTFD_RECYCLE_CAP]>,
+    owner_key: usize,
     inst: Arc<T>,
 ) {
-    let owner_key = mm::heap_admission::current_owner_key();
+    if owner_key == 0 || Arc::strong_count(&inst) != 1 {
+        drop(inst);
+        return;
+    }
+    EVENTFD_RECYCLE_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_cache_reclaim_callback(drain_all_eventfd_recycle_pools);
+        mm::heap_admission::register_owner_cache_drain_callback(
+            drain_eventfd_recycle_pools_for_owner,
+        );
+    });
     let mut leftover = Some(inst);
     if let Some(mut g) = pool.try_lock() {
         for slot in g.iter_mut() {
@@ -692,7 +755,8 @@ pub fn close_eventfd(id: u64) {
         && !wait_key::has_active_waiters()
         && !crate::epoll::has_active_watches();
     if fast_uncontended {
-        recycle_or_drop_arc(&EVENTFD_RECYCLE_POOL, efd);
+        let owner_key = efd._arc_charge.owner_key();
+        recycle_or_drop_arc(&EVENTFD_RECYCLE_POOL, owner_key, efd);
         return;
     }
     {
@@ -1131,7 +1195,8 @@ pub fn close_timerfd(id: u64) {
         && !wait_key::has_active_waiters()
         && !crate::epoll::has_active_watches()
     {
-        recycle_or_drop_arc(&TIMERFD_RECYCLE_POOL, tfd);
+        let owner_key = tfd._arc_charge.owner_key();
+        recycle_or_drop_arc(&TIMERFD_RECYCLE_POOL, owner_key, tfd);
         return;
     }
     tfd.bump_notify_seq();
@@ -1742,7 +1807,8 @@ pub fn close_signalfd(id: u64) {
         && !wait_key::has_active_waiters()
         && !crate::epoll::has_active_watches()
     {
-        recycle_or_drop_arc(&SIGNALFD_RECYCLE_POOL, sfd);
+        let owner_key = sfd._arc_charge.owner_key();
+        recycle_or_drop_arc(&SIGNALFD_RECYCLE_POOL, owner_key, sfd);
         return;
     }
     sfd.closed.store(true, Ordering::Release);

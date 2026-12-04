@@ -254,7 +254,8 @@ fn read_inode_into_exec_image_cached(
     max: usize,
 ) -> Result<kernel_core::ExecImage, SyscallError> {
     let key = ExecCacheKey::from_inode_stat(inode, stat);
-    if stat.size <= max as u64 {
+    let cacheable = !inode.has_writable_shared_mappings();
+    if cacheable && stat.size <= max as u64 {
         if let Some(hit) = probe_exec_image_cache(&key, setid) {
             return Ok(hit);
         }
@@ -280,13 +281,23 @@ fn read_inode_into_exec_image_cached(
 
     // Promote paged images into immutable shared page-cache frames so repeat
     // `execve`/`execveat` calls skip file reads, frame copies, and SHA-256 re-hashing.
-    if image.is_paged() && image.len() as u64 == stat.size {
+    // Never cache while any writable `MAP_SHARED` mapping is active (or raced in
+    // during the read), and re-check after insertion to pair with `SeqCst`
+    // increment + invalidation on writable attach/upgrade.
+    if cacheable
+        && image.is_paged()
+        && image.len() as u64 == stat.size
+        && !inode.has_writable_shared_mappings()
+    {
         match image.try_into_shared_cacheable() {
             Ok(shared) => {
                 if let Some(cache_copy) =
                     shared.try_clone_shared_with_setid(kernel_core::ExecSetid::default())
                 {
                     insert_exec_image_cache(key, cache_copy);
+                    if inode.has_writable_shared_mappings() {
+                        invalidate_exec_image_cache_ino(inode.ino());
+                    }
                 }
                 return Ok(shared);
             }

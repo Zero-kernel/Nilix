@@ -2874,6 +2874,14 @@ pub struct SocketStats {
 // Socket Errors
 // ============================================================================
 
+/// Error returned by [`SocketTable::send_udp_v4_loopback_fast`], preserving
+/// both socket-layer errors and egress conntrack / TX errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopbackUdpFastError {
+    Socket(SocketError),
+    Tx(crate::device::TxError),
+}
+
 /// Socket operation errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketError {
@@ -8641,16 +8649,12 @@ impl SocketTable {
     /// If the bound socket specified a non-zero local IP, `dst_ip` (when non-zero)
     /// must match it. Sockets bound to `0.0.0.0` (INADDR_ANY) receive datagrams for
     /// any local destination IP in their namespace.
-    pub fn deliver_udp_for_dst(
+    fn lookup_udp_listener(
         &self,
         net_ns_id: NamespaceId,
         dst_ip: Ipv4Addr,
         dst_port: u16,
-        src_ip: Ipv4Addr,
-        src_port: u16,
-        data: &[u8],
-        now_ticks: u64,
-    ) -> bool {
+    ) -> Option<SocketArc> {
         // Never from a hard IRQ (see the lock-chain note above).
         assert!(
             !cpu_local::current_cpu().in_irq(),
@@ -8677,22 +8681,28 @@ impl SocketTable {
                     None
                 }
             }
-        };
-
-        let Some(sock) = target else {
-            return false;
-        };
+        }?;
 
         // Respect explicit local IP binding (0.0.0.0 / unbound matches any local dst_ip).
         if !dst_ip.is_unspecified() {
-            if let Some(bound_ip) = sock.local_ip() {
+            if let Some(bound_ip) = target.local_ip() {
                 let bound = Ipv4Addr(bound_ip);
                 if !bound.is_unspecified() && bound != dst_ip {
-                    return false;
+                    return None;
                 }
             }
         }
+        Some(target)
+    }
 
+    fn deliver_udp_to_socket(
+        &self,
+        sock: &SocketArc,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        data: &[u8],
+        now_ticks: u64,
+    ) {
         // Invoke LSM policy check BEFORE allocating/copying
         // attacker-controlled payload. This prevents unauthorized peers from
         // filling MAX_RX_QUEUE of MAC-protected sockets, causing legitimate
@@ -8701,7 +8711,7 @@ impl SocketTable {
         // We use the socket creator's context for the policy decision, since
         // this is packet delivery (not a specific syscall caller context).
         if !lsm::is_permissive_noop() {
-            let mut ctx = self.ctx_from_socket(&sock);
+            let mut ctx = self.ctx_from_socket(sock);
             ctx.remote = ipv4_to_u64(src_ip.0);
             ctx.remote_port = src_port;
             // Note: No CapId available in delivery path (not a syscall)
@@ -8709,16 +8719,30 @@ impl SocketTable {
             if hook_net_recv(&sock.label.creator, &ctx, data.len()).is_err() {
                 // LSM policy denied - drop packet without consuming queue space
                 sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                return true; // Socket exists but policy denied
+                return;
             }
         }
 
         // Removed pre-allocation of data.to_vec() before cap checks.
         // enqueue_rx now performs queue depth and global byte cap checks BEFORE
         // allocating/copying the attacker-controlled payload.
-        // Regardless of the enqueue outcome, a bound socket exists so report
-        // "listener found".
         let _ = sock.enqueue_rx(src_ip, src_port, data, now_ticks);
+    }
+
+    pub fn deliver_udp_for_dst(
+        &self,
+        net_ns_id: NamespaceId,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        data: &[u8],
+        now_ticks: u64,
+    ) -> bool {
+        let Some(sock) = self.lookup_udp_listener(net_ns_id, dst_ip, dst_port) else {
+            return false;
+        };
+        self.deliver_udp_to_socket(&sock, src_ip, src_port, data, now_ticks);
         true
     }
 
@@ -8738,7 +8762,7 @@ impl SocketTable {
         dst_ip: Ipv4Addr,
         dst_port: u16,
         payload: &[u8],
-    ) -> Result<Option<usize>, SocketError> {
+    ) -> Result<Option<usize>, LoopbackUdpFastError> {
         if sock.domain != SocketDomain::Inet4
             || sock.ty != SocketType::Dgram
             || sock.proto != SocketProtocol::Udp
@@ -8748,7 +8772,7 @@ impl SocketTable {
             return Ok(None);
         }
         if sock.is_closed() {
-            return Err(SocketError::Closed);
+            return Err(LoopbackUdpFastError::Socket(SocketError::Closed));
         }
         let Some(src_port) = sock.local_port() else {
             return Ok(None);
@@ -8768,21 +8792,16 @@ impl SocketTable {
             ctx.remote_port = dst_port;
             ctx.cap = Some(cap_id);
             hook_net_send(current, &ctx, payload.len())
-                .map_err(|_| SocketError::PermissionDenied)?;
+                .map_err(|_| LoopbackUdpFastError::Socket(SocketError::PermissionDenied))?;
         }
-        let now_ticks = socket_wait_hooks_get_ticks().unwrap_or(0);
-        if !self.deliver_udp_for_dst(
-            sock.net_ns_id,
-            dst_ip,
-            dst_port,
-            src_ip,
-            src_port,
-            payload,
-            now_ticks,
-        ) {
+        let Some(target) = self.lookup_udp_listener(sock.net_ns_id, dst_ip, dst_port) else {
             return Ok(None);
-        }
-        crate::stack::loopback_udp_direct_commit(
+        };
+        let now_ticks = socket_wait_hooks_get_ticks().unwrap_or(0);
+        // Admit and commit egress conntrack BEFORE delivering into the peer's
+        // RX queue so rejected/exhausted flows fail with the same TxError as
+        // `transmit_loopback` and never leak an untracked datagram.
+        crate::stack::loopback_udp_direct_admit(
             sock.net_ns_id.0,
             src_ip,
             dst_ip,
@@ -8790,7 +8809,9 @@ impl SocketTable {
             dst_port,
             payload.len(),
             now_ticks,
-        );
+        )
+        .map_err(LoopbackUdpFastError::Tx)?;
+        self.deliver_udp_to_socket(&target, src_ip, src_port, payload, now_ticks);
         self.commit_udp_send(sock, payload.len());
         Ok(Some(payload.len()))
     }

@@ -1399,10 +1399,12 @@ pub(super) fn sys_unix_recvfrom_resolved(
             return Ok(n);
         }
     } else if sock.ty == UnixSockType::Dgram && !is_peek && src_addr.is_null() {
-        if let Some(n) = unix_socket::recv_unix_dgram_fast(&sock, len, timeout, |off, slice| {
-            let dst = unsafe { buf.add(off) };
-            copy_to_user(dst, slice)
-        })? {
+        if let Some((n, _truncated)) =
+            unix_socket::recv_unix_dgram_fast(&sock, len, timeout, |off, slice| {
+                let dst = unsafe { buf.add(off) };
+                copy_to_user(dst, slice)
+            })?
+        {
             return Ok(n);
         }
     }
@@ -1528,11 +1530,9 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
     }
 }
 
-/// Tier-1 fast-leaf connected `AF_UNIX` (`SOCK_STREAM` / `SOCK_DGRAM`) non-blocking
-/// receive (`recvfrom(fd, buf, len, flags, NULL, NULL)` or `read(fd, buf, len)`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sys_recvfrom_unix_fast_on_cpu(
+fn sys_recvfrom_unix_fast_ex_on_cpu(
     cpu: usize,
     pid: ProcessId,
     files_ptr: usize,
@@ -1542,7 +1542,7 @@ pub(super) fn sys_recvfrom_unix_fast_on_cpu(
     buf: *mut u8,
     len: usize,
     flags: u32,
-) -> Option<SyscallResult> {
+) -> Option<Result<(usize, bool), SyscallError>> {
     if files_ptr == 0 || cap_ptr == 0 || fd < 0 || (flags & !MSG_DONTWAIT) != 0 || len > MAX_RW_SIZE
     {
         return None;
@@ -1590,6 +1590,7 @@ pub(super) fn sys_recvfrom_unix_fast_on_cpu(
                 crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dst, slice)
                     .map_err(|_| SyscallError::EFAULT)
             })
+            .map(|opt| opt.map(|n| (n, false)))
         }
         UnixSockType::Dgram => {
             unix_socket::recv_unix_dgram_fast(&sock, len, Some(0), |off, slice| {
@@ -1601,11 +1602,30 @@ pub(super) fn sys_recvfrom_unix_fast_on_cpu(
         _ => return None,
     };
     match res {
-        Ok(Some(n)) => Some(Ok(n)),
+        Ok(Some(pair)) => Some(Ok(pair)),
         Ok(None) => None,
         Err(SyscallError::EAGAIN) if !nonblock => None,
         Err(e) => Some(Err(e)),
     }
+}
+
+/// Tier-1 fast-leaf connected `AF_UNIX` (`SOCK_STREAM` / `SOCK_DGRAM`) non-blocking
+/// receive (`recvfrom(fd, buf, len, flags, NULL, NULL)` or `read(fd, buf, len)`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_recvfrom_unix_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    buf: *mut u8,
+    len: usize,
+    flags: u32,
+) -> Option<SyscallResult> {
+    sys_recvfrom_unix_fast_ex_on_cpu(cpu, pid, files_ptr, cap_ptr, net_ns_id, fd, buf, len, flags)
+        .map(|res| res.map(|(n, _truncated)| n))
 }
 
 /// Tier-1 fast path for connected `AF_UNIX` `sendmsg(46)` when `msg_iovlen == 1`
@@ -1689,20 +1709,24 @@ pub(super) fn sys_recvmsg_unix_fast_on_cpu(
     if !slot.verify_seqlock() {
         return None;
     }
-    let res = sys_recvfrom_unix_fast_on_cpu(
+    let res = sys_recvfrom_unix_fast_ex_on_cpu(
         cpu, pid, files_ptr, cap_ptr, net_ns_id, fd, base, len, flags,
     )?;
-    if res.is_ok() {
-        // Zero `msg_flags` (offset 48 in x86_64 `struct msghdr`) if non-zero.
-        if hdr.msg_flags != 0 {
-            let zero_flags = 0i32.to_ne_bytes();
-            let flags_ptr = unsafe { (msg as *mut u8).add(48) };
-            if let Err(e) = copy_to_user(flags_ptr, &zero_flags) {
-                return Some(Err(e));
+    match res {
+        Ok((n, truncated)) => {
+            // Update `msg_flags` (offset 48 in x86_64 `struct msghdr`) to reflect
+            // `MSG_TRUNC` on datagram truncation or clear stale input flags.
+            let out_flags: i32 = if truncated { MSG_TRUNC as i32 } else { 0 };
+            if out_flags != hdr.msg_flags {
+                let flags_ptr = unsafe { (msg as *mut u8).add(48) };
+                if let Err(e) = copy_to_user(flags_ptr, &out_flags.to_ne_bytes()) {
+                    return Some(Err(e));
+                }
             }
+            Some(Ok(n))
         }
+        Err(e) => Some(Err(e)),
     }
-    Some(res)
 }
 
 /// Tier-1 batched fast path for connected `AF_UNIX` `SOCK_DGRAM` `sendmmsg(307)`
@@ -1931,6 +1955,7 @@ pub(super) fn sys_recvmmsg_unix_fast_on_cpu(
         let msg_iovlen = u64::from_ne_bytes(hdr_raw[24..32].try_into().unwrap()) as usize;
         let msg_control = u64::from_ne_bytes(hdr_raw[32..40].try_into().unwrap());
         let msg_controllen = u64::from_ne_bytes(hdr_raw[40..48].try_into().unwrap());
+        let msg_flags_in = i32::from_ne_bytes(hdr_raw[48..52].try_into().unwrap());
         if (msg_name != 0 && msg_namelen != 0)
             || msg_iovlen != 1
             || (msg_control != 0 && msg_controllen != 0)
@@ -1969,7 +1994,20 @@ pub(super) fn sys_recvmmsg_unix_fast_on_cpu(
             let dst = unsafe { buf.add(off) };
             copy_to_user(dst, slice)
         }) {
-            Ok(Some(n)) => {
+            Ok(Some((n, truncated))) => {
+                let out_flags: i32 = if truncated { MSG_TRUNC as i32 } else { 0 };
+                if out_flags != msg_flags_in {
+                    let flags_ptr = (elem_addr + 48) as *mut u8;
+                    if crate::usercopy::copy_to_user_safe(flags_ptr, &out_flags.to_ne_bytes())
+                        .is_err()
+                    {
+                        return Some(if datagrams > 0 {
+                            Ok(datagrams)
+                        } else {
+                            Err(SyscallError::EFAULT)
+                        });
+                    }
+                }
                 let len_ptr = (elem_addr + core::mem::offset_of!(MMsgHdr, msg_len)) as *mut u8;
                 let len_u32 = n.min(u32::MAX as usize) as u32;
                 if crate::usercopy::copy_to_user_safe(len_ptr, &len_u32.to_ne_bytes()).is_err() {

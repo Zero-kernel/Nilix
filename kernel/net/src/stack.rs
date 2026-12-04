@@ -2986,8 +2986,12 @@ pub(crate) fn loopback_udp_direct_policy_check(
     matches!(fw_table.evaluate(&fw_pkt).action, FirewallAction::Accept)
 }
 
-/// Commit conntrack and RX packet accounting after direct IPv4 UDP loopback delivery.
-pub(crate) fn loopback_udp_direct_commit(
+/// Admit and commit egress conntrack before direct IPv4 UDP loopback delivery.
+///
+/// Mirrors `transmit_loopback`'s UDP conntrack admission so table exhaustion or
+/// state rejection aborts delivery and surfaces the same `TxError` as the wire
+/// path instead of delivering an untracked datagram.
+pub(crate) fn loopback_udp_direct_admit(
     net_ns_id: u64,
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
@@ -2995,10 +2999,11 @@ pub(crate) fn loopback_udp_direct_commit(
     dst_port: u16,
     payload_len: usize,
     now_ms: u64,
-) {
+) -> Result<(), TxError> {
     #[cfg(feature = "conntrack")]
     {
-        let _ = crate::conntrack::ct_egress_udp(
+        use crate::conntrack::CtEgressResult;
+        let outcome = crate::conntrack::ct_egress_udp(
             net_ns_id,
             src_ip,
             dst_ip,
@@ -3006,8 +3011,15 @@ pub(crate) fn loopback_udp_direct_commit(
             dst_port,
             payload_len,
             now_ms,
-            || Ok::<(), ()>(()),
+            || Ok::<(), TxError>(()),
         );
+        match outcome {
+            CtEgressResult::Committed(_) => {}
+            CtEgressResult::Rejected(_) => return Err(TxError::InvalidBuffer),
+            CtEgressResult::QueueFailed(error) => return Err(error),
+            CtEgressResult::QueuedOwnerStale(_) => return Err(TxError::InvalidBuffer),
+            CtEgressResult::StateLost { .. } => return Err(TxError::IoError),
+        }
     }
     #[cfg(not(feature = "conntrack"))]
     let _ = (
@@ -3020,6 +3032,7 @@ pub(crate) fn loopback_udp_direct_commit(
         now_ms,
     );
     rx_ingress_net_stats().inc_rx_packets();
+    Ok(())
 }
 
 /// Loopback (`NextHop::Local`) transmit leg.

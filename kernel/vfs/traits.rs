@@ -600,6 +600,13 @@ pub trait Inode: Send + Sync {
     /// Roll back a writable upgrade on multi-VMA `mprotect` failure.
     fn mmap_shared_rollback_writable(&self) {}
 
+    /// Return true if any writable `MAP_SHARED` mapping is currently attached
+    /// to this inode. Callers that cache immutable file bytes (such as the
+    /// executable image cache) must bypass the cache while true.
+    fn has_writable_shared_mappings(&self) -> bool {
+        false
+    }
+
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn Any;
 
@@ -2729,17 +2736,27 @@ impl FileOps for FileHandle {
         {
             return None;
         }
-        if !self.is_special_cached() {
-            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
-                if m.is_readonly() {
-                    return Some(Err(SyscallError::EROFS));
-                }
+        // Always acquire MountWriterGuard on the pinned mount (even for
+        // special files such as named FIFOs) so read-only mounts return EROFS
+        // and concurrent MS_REMOUNT|MS_RDONLY is serialized across setattr.
+        let _writer_guard = if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+            match crate::path::MountWriterGuard::try_acquire(m) {
+                Ok(guard) => Some(guard),
+                Err(e) => return Some(Err(SyscallError::from(e))),
             }
-        }
+        } else {
+            None
+        };
+        // Hold the metadata write lock from stat() through setattr() so
+        // concurrent chown/chmod cannot race between ownership checks and write.
+        let mut topology = crate::topology::write_inode_metadata();
         let stat = match self.inode.stat() {
             Ok(s) => s,
             Err(e) => return Some(Err(SyscallError::from(e))),
         };
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
         if stat.mode.is_symlink() {
             return Some(Err(SyscallError::EOPNOTSUPP));
         }
@@ -2749,10 +2766,6 @@ impl FileOps for FileHandle {
         let mut new_perm = (mode & 0o7777) as u16;
         if euid != 0 && (new_perm & 0o2000 != 0) && egid != stat.gid {
             new_perm &= !0o2000;
-        }
-        let mut topology = crate::topology::write_inode_metadata();
-        if stat.mode.is_dir() {
-            topology.mark_structural();
         }
         let mutation = topology.setup(euid, egid);
         let attr = crate::types::SetAttr {
@@ -2781,19 +2794,29 @@ impl FileOps for FileHandle {
         {
             return None;
         }
-        if !self.is_special_cached() {
-            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
-                if m.is_readonly() {
-                    return Some(Err(SyscallError::EROFS));
-                }
+        // Always acquire MountWriterGuard on the pinned mount (even for
+        // special files) so read-only mounts return EROFS and concurrent
+        // MS_REMOUNT|MS_RDONLY is serialized across setattr.
+        let _writer_guard = if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+            match crate::path::MountWriterGuard::try_acquire(m) {
+                Ok(guard) => Some(guard),
+                Err(e) => return Some(Err(SyscallError::from(e))),
             }
-        }
+        } else {
+            None
+        };
         let req_uid = (uid != u32::MAX).then_some(uid);
         let req_gid = (gid != u32::MAX).then_some(gid);
+        // Hold the metadata write lock from stat() through setattr() so
+        // concurrent chown/chmod cannot race between ownership checks and write.
+        let mut topology = crate::topology::write_inode_metadata();
         let stat = match self.inode.stat() {
             Ok(s) => s,
             Err(e) => return Some(Err(SyscallError::from(e))),
         };
+        if stat.mode.is_dir() {
+            topology.mark_structural();
+        }
         if euid != 0 {
             if euid != stat.uid {
                 return Some(Err(SyscallError::EPERM));
@@ -2808,10 +2831,6 @@ impl FileOps for FileHandle {
                     return None; // fall back to check supplementary groups
                 }
             }
-        }
-        let mut topology = crate::topology::write_inode_metadata();
-        if stat.mode.is_dir() {
-            topology.mark_structural();
         }
         let mutation = topology.setup(euid, egid);
         let attr = crate::types::SetAttr {

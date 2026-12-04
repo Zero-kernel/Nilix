@@ -960,6 +960,10 @@ pub struct RamFsInode {
     cache_id: u64,
     /// Fast-path gate; stays `false` until a shared mapping loads a page.
     has_cached_pages: AtomicBool,
+    /// Number of live writable `MAP_SHARED` mappings on this inode (all RamFS
+    /// files, not just memfds) so `ExecImageCache` stays coherent across direct
+    /// userspace stores.
+    writable_shared_maps: AtomicUsize,
     meta: RwLock<Meta>,
     /// Lock-free atomic mirrors of `meta.mode.perm` and `(meta.uid, meta.gid)`
     /// updated under `self.meta.write()` in `setattr()` for zero-lock directory
@@ -1159,6 +1163,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1199,6 +1204,7 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1245,6 +1251,7 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1288,6 +1295,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1325,6 +1333,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -1379,6 +1388,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
@@ -2805,6 +2815,10 @@ impl Inode for RamFsInode {
         Ok(())
     }
 
+    fn has_writable_shared_mappings(&self) -> bool {
+        self.writable_shared_maps.load(Ordering::SeqCst) > 0
+    }
+
     fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
         if let Some(ref seal_lock) = self.memfd_seals {
             let mut guard = seal_lock.lock();
@@ -2816,6 +2830,19 @@ impl Inode for RamFsInode {
                     .writable_shared_maps
                     .checked_add(1)
                     .ok_or(FsError::NoSpace)?;
+            }
+        }
+        if writable {
+            if self
+                .writable_shared_maps
+                .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| c.checked_add(1))
+                .is_err()
+            {
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let mut guard = seal_lock.lock();
+                    guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
+                }
+                return Err(FsError::NoSpace);
             }
         }
         Ok(())
@@ -2832,11 +2859,27 @@ impl Inode for RamFsInode {
                 .checked_add(1)
                 .ok_or(FsError::NoSpace)?;
         }
+        if self
+            .writable_shared_maps
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| c.checked_add(1))
+            .is_err()
+        {
+            if let Some(ref seal_lock) = self.memfd_seals {
+                let mut guard = seal_lock.lock();
+                guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
+            }
+            return Err(FsError::NoSpace);
+        }
         Ok(())
     }
 
     fn mmap_shared_detach_with_mode(&self, writable: bool) {
         if writable {
+            let _ =
+                self.writable_shared_maps
+                    .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| {
+                        Some(c.saturating_sub(1))
+                    });
             if let Some(ref seal_lock) = self.memfd_seals {
                 let mut guard = seal_lock.lock();
                 guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);
@@ -2845,6 +2888,11 @@ impl Inode for RamFsInode {
     }
 
     fn mmap_shared_rollback_writable(&self) {
+        let _ = self
+            .writable_shared_maps
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            });
         if let Some(ref seal_lock) = self.memfd_seals {
             let mut guard = seal_lock.lock();
             guard.writable_shared_maps = guard.writable_shared_maps.saturating_sub(1);

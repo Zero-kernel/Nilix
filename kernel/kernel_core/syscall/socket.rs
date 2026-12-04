@@ -3503,7 +3503,10 @@ pub(super) fn send_udp_payload(
     if dst_ip.is_loopback() {
         if let Some(sent) = net::socket_table()
             .send_udp_v4_loopback_fast(socket, ctx, cap_id, src_ip, dst_ip, dst_port, data)
-            .map_err(socket_error_to_syscall)?
+            .map_err(|err| match err {
+                net::LoopbackUdpFastError::Socket(e) => socket_error_to_syscall(e),
+                net::LoopbackUdpFastError::Tx(e) => tx_error_to_syscall(e),
+            })?
         {
             return Ok(sent);
         }
@@ -4651,7 +4654,8 @@ pub(super) fn sys_sendto_udp_fast_on_cpu(
     ) {
         Ok(Some(sent)) => Some(Ok(sent)),
         Ok(None) => None,
-        Err(e) => Some(Err(socket_error_to_syscall(e))),
+        Err(net::LoopbackUdpFastError::Socket(e)) => Some(Err(socket_error_to_syscall(e))),
+        Err(net::LoopbackUdpFastError::Tx(e)) => Some(Err(tx_error_to_syscall(e))),
     }
 }
 
