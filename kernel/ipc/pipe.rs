@@ -30,7 +30,7 @@ pub const DEFAULT_PIPE_CAPACITY: usize = 16384;
 /// 最大管道缓冲区大小（1MB），防止无界内核内存分配
 pub const MAX_PIPE_CAPACITY: usize = 1024 * 1024;
 
-/// R178-22 FIX: POSIX PIPE_BUF atomicity threshold
+/// POSIX PIPE_BUF atomicity threshold
 ///
 /// POSIX requires writes ≤PIPE_BUF to be atomic across concurrent writers.
 /// This must not exceed the minimum guaranteed pipe capacity.
@@ -214,7 +214,7 @@ pub enum PipeError {
     InvalidCapacity,
     /// 无法为管道缓冲区分配内存
     NoMemory,
-    /// R171 (F2): 阻塞读/写期间检测到挂起的 kill —— 以 EINTR 中断（写已写出则返回短计数）。
+    /// (F2): 阻塞读/写期间检测到挂起的 kill —— 以 EINTR 中断（写已写出则返回短计数）。
     Interrupted,
 }
 
@@ -469,7 +469,7 @@ pub struct Pipe {
     read_wait: WaitQueue,
     /// 等待写入的进程队列
     write_wait: WaitQueue,
-    /// R180-13/RF180-42: exact lifetime charge for the allocator's actual pipe
+    /// Exact lifetime charge for the allocator's actual pipe
     /// buffer capacity. Stored in `Option` solely so `Drop for Pipe` can
     /// transfer `(buffer, charge)` atomically into `PIPE_STORAGE_POOLS` while
     /// preserving field-drop order (`inner` dropped before `buffer_charge`).
@@ -1041,9 +1041,9 @@ impl Pipe {
                 continue;
             }
 
-            // RF180-42 FIX: allocate possible WaitQueue growth only after
+            // Allocate possible WaitQueue growth only after
             // proving the operation would block, and before re-taking Pipe.inner.
-            // R181-5 DISPOSITION (accept-as-is): if data races in between the
+            // DISPOSITION (accept-as-is): if data races in between the
             // first pass and this reservation, the under-lock re-check below
             // returns the data and `capacity` is dropped — the reservation is
             // transient, bounded by the waiter count, and reclaimed immediately;
@@ -1194,7 +1194,7 @@ impl Pipe {
         }
     }
 
-    /// GAP-6: a read wake goes to one reader (`write` and a failed commit wake
+    /// A read wake goes to one reader (`write` and a failed commit wake
     /// one). A reader that leaves bytes behind passes it on, so a reader that
     /// slept behind it, or behind a read transaction, does not wait for the
     /// next write: after a read that waited or held a transaction, and when a
@@ -1272,7 +1272,7 @@ impl Pipe {
         }
     }
 
-    /// R180-L1: copy a pipe prefix to the caller's destination before advancing
+    /// Copy a pipe prefix to the caller's destination before advancing
     /// the ring cursor. `inner` stays locked across peek/copyout/consume, giving
     /// one atomic source transaction even with competing readers and writers.
     pub fn read_with_commit<E, F>(
@@ -1820,7 +1820,7 @@ impl Pipe {
         Ok(total_written)
     }
 
-    /// R178-22 FIX: Atomic write for buffers ≤PIPE_BUF
+    /// Atomic write for buffers ≤PIPE_BUF
     ///
     /// POSIX atomicity: either the entire write succeeds, or none of it does.
     /// Blocks until sufficient space is available (blocking mode) or returns
@@ -1995,7 +1995,7 @@ impl Pipe {
         }
     }
 
-    /// N4.2: Notify event-driven `poll`/`select` and `epoll` subscribers
+    /// Notify event-driven `poll`/`select` and `epoll` subscribers
     /// watching this pipe (MUST be called with `self.inner` unlocked).
     #[inline]
     fn notify_wait_key(&self) {
@@ -2042,7 +2042,7 @@ impl Pipe {
     }
 }
 
-/// Saturating increment or decrement of an end count (R161-14), returning the
+/// Saturating increment or decrement of an end count, returning the
 /// post-update count.
 fn saturating_step(count: &AtomicUsize, up: bool) -> usize {
     let mut new_val = 0usize;
@@ -2064,7 +2064,7 @@ const fn should_wake_on_end_close(remaining_ends: usize) -> bool {
     remaining_ends == 0
 }
 
-/// M0-6 poll/select: lock-free, non-consuming readiness probe for a pipe.
+/// poll/select: lock-free, non-consuming readiness probe for a pipe.
 ///
 /// Reads `readable_len` (Release-updated under `inner` on every read/write
 /// commit) and `readers`/`writers` atomics directly — zero lock acquisition,
@@ -2512,7 +2512,7 @@ impl PipeHandle {
         Ok(prepared.finalize(self.duplicate()))
     }
 
-    /// N4.1 (`SCM_RIGHTS`): duplicate this pipe handle with an unbound `cap_id`
+    /// (`SCM_RIGHTS`): duplicate this pipe handle with an unbound `cap_id`
     /// while preserving underlying reader/writer refcounting.
     fn try_duplicate_detached_descriptor(&self) -> Result<FileDescriptor, ()> {
         let prepared = Self::try_prepare_descriptor()?;
@@ -2548,7 +2548,7 @@ impl core::fmt::Debug for PipeHandle {
 /// makes transient I/O clones (fd_read/write_callback) and pre-install
 /// rollback handles safe to drop: they leave the pipe end count balanced and
 /// leave cap accounting alone. Drop MUST run OUTSIDE the Process lock
-/// (R155-3/R170-6 discipline at every call site) because `close_*` re-locks
+/// discipline at every call site) because `close_*` re-locks
 /// the pipe and fires wakeups.
 impl Drop for PipeHandle {
     fn drop(&mut self) {
@@ -2726,7 +2726,7 @@ impl FileOps for PipeHandle {
         self.set_cap_id(cap_id);
     }
 
-    /// M0-6 poll/select: hand the poll layer a probe over the shared Pipe Arc.
+    /// poll/select: hand the poll layer a probe over the shared Pipe Arc.
     ///
     /// `self.pipe.clone()` is an `Arc` refcount bump only — it does NOT touch
     /// `Pipe.readers`/`writers` (that is `duplicate()`/`clone_box`, which also
@@ -2802,7 +2802,7 @@ impl FileOps for PipeHandle {
         })
     }
 
-    /// R41-1 FIX: Return S_IFIFO mode for pipe fstat.
+    /// Return S_IFIFO mode for pipe fstat.
     ///
     /// Returns pipe metadata with FIFO type (S_IFIFO = 0o010000) and rw-rw-rw- permissions.
     fn stat(&self) -> Result<VfsStat, SyscallError> {
@@ -2868,7 +2868,7 @@ pub fn create_pipe_with_capacity(
     capacity: usize,
     flags: PipeFlags,
 ) -> Result<(PipeHandle, PipeHandle), PipeError> {
-    // RF178-18 FIX: A pipe smaller than PIPE_BUF can never satisfy the promised
+    // A pipe smaller than PIPE_BUF can never satisfy the promised
     // all-or-nothing short-write contract and would block forever.
     if capacity < PIPE_BUF || capacity > MAX_PIPE_CAPACITY {
         return Err(PipeError::InvalidCapacity);
@@ -2897,7 +2897,7 @@ pub fn create_pipe_with_capacity(
         None
     };
 
-    // R180-13 FIX: reserve the complete retained allocation set before either
+    // Reserve the complete retained allocation set before either
     // the buffer or Arc is allocated. The reservation participates in the
     // whole-kernel ledger, so many individually valid pipes cannot jointly
     // exhaust the normal heap.
@@ -2932,7 +2932,7 @@ pub fn create_pipe_with_capacity(
         }
     };
 
-    // R111-3 FIX: Use fetch_update + checked_add to prevent wrapping to 0
+    // Use fetch_update + checked_add to prevent wrapping to 0
     // on usize overflow.  Follows the R105-5 pattern established for IPC
     // endpoint IDs and socket IDs.
     let id = NEXT_PIPE_ID

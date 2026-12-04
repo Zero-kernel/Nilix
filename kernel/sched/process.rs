@@ -14,7 +14,7 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
 /// 生成新的进程ID
 ///
-/// P2-8 FIX: Use fetch_update + checked_add to prevent wrapping to 0 on u64
+/// Use fetch_update + checked_add to prevent wrapping to 0 on u64
 /// overflow, following the R105-5 pattern.  Returns None if the ID space is
 /// exhausted (practically unreachable with u64).
 pub fn allocate_pid() -> Option<Pid> {

@@ -106,7 +106,7 @@ pub fn try_read_serial_char() -> Option<u8> {
 /// Write a single byte to serial output (no newline added)
 ///
 /// This is for interactive I/O where character-by-character output is needed.
-/// TD-SERIAL-1: goes through the serial console lock, as the kernel shell's
+/// Goes through the serial console lock, as the kernel shell's
 /// stream.
 pub fn serial_write_byte(byte: u8) {
     drivers::vga_buffer::shell_serial_write(&[byte]);

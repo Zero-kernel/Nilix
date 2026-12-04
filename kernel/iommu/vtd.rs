@@ -148,7 +148,7 @@ const GSTS_IRTPS: u32 = 1 << 24;
 /// Queued Invalidation Enable Status (GSTS.QIES) — mirror of GCMD.QIE.
 const GSTS_QIES: u32 = 1 << 26;
 
-/// R180-18: map persistent GSTS feature status bits back to GCMD enables.
+/// Map persistent GSTS feature status bits back to GCMD enables.
 ///
 /// GCMD is write-only; software must reconstruct the desired command from GSTS
 /// before OR-ing new bits, or previously enabled features (IRE) are cleared.
@@ -870,7 +870,7 @@ impl PendingFaultQueue {
         if max_attempts == 0 {
             return 0;
         }
-        // RF180-29 FIX: the drain budget is intentionally one SID per unit and
+        // The drain budget is intentionally one SID per unit and
         // progress pass. A word-granular cursor therefore lets a repeatedly
         // republished low SID starve every higher SID in the same word. Keep a
         // source-granular round-robin cursor and visit the starting word in two
@@ -1165,7 +1165,7 @@ pub struct VtdUnit {
 
     /// Attached devices (source ID -> domain ID).
     ///
-    /// RF180-20: this is the authoritative software ownership record. An entry
+    /// This is the authoritative software ownership record. An entry
     /// is published before the hardware context-present bit and is removed only
     /// after both cache invalidations have completed. Thus `has_domain()` also
     /// covers in-progress and poisoned hardware state.
@@ -1186,7 +1186,7 @@ pub struct VtdUnit {
     /// bounded detail slots retain raw FRCD words when capacity permits.
     pending_faults: PendingFaultQueue,
 
-    /// R180-15/RF180-12: serializes complete IOTLB, CCMD, and GCMD
+    /// Serializes complete IOTLB, CCMD, and GCMD
     /// command/acknowledgement transactions so one completion cannot satisfy a
     /// competing submitter and pending GCMD commands cannot clobber each other.
     cmd_lock: Mutex<()>,
@@ -1623,7 +1623,7 @@ impl VtdUnit {
     /// 4. Set SIRTP and await IRTPS before enabling IRE
     /// 5. Poll GSTS.IRES until set (hardware acknowledgment)
     pub fn setup_interrupt_remapping(&self, required: bool) -> Result<bool, VtdError> {
-        // R84-1 FIX: Serialize setup to avoid double-programming IRTA/GCMD
+        // Serialize setup to avoid double-programming IRTA/GCMD
         // and dropping a live table while hardware is racing.
         // Hold the mutex across the entire setup to prevent concurrent callers.
         let mut ir_slot = self.ir_table.lock();
@@ -1977,7 +1977,7 @@ impl VtdUnit {
             return Err(IommuError::HardwareInitFailed);
         }
 
-        // R169-13 FIX (Layer 2, authoritative DMA-isolation boundary): The
+        // (Layer 2, authoritative DMA-isolation boundary): The
         // domain id is written into the context-entry hi dword
         // (new_translated/new_passthrough below) and into IOTLB/context
         // invalidation commands. It MUST be < THIS unit's hardware-supported
@@ -1996,7 +1996,7 @@ impl VtdUnit {
         // Build context entry based on domain type
         let ctx_entry = match domain.domain_type() {
             DomainType::Identity => {
-                // R94-13 FIX: Identity domains use VT-d pass-through translation,
+                // Identity domains use VT-d pass-through translation,
                 // which allows devices to DMA into arbitrary physical memory.
                 // Only permit this when explicitly opted in via feature flag.
                 #[cfg(not(feature = "unsafe_identity_passthrough"))]
@@ -2006,7 +2006,7 @@ impl VtdUnit {
 
                 #[cfg(feature = "unsafe_identity_passthrough")]
                 {
-                    // R81-2 FIX: Check pass-through support before using TT_PASSTHROUGH
+                    // Check pass-through support before using TT_PASSTHROUGH
                     // If hardware doesn't support pass-through, fail closed
                     if !self.supports_passthrough() {
                         return Err(IommuError::HardwareInitFailed);
@@ -2016,7 +2016,7 @@ impl VtdUnit {
                 }
             }
             DomainType::PageTable => {
-                // R83-4 FIX: Validate domain AGAW against hardware CAP.SAGAW
+                // Validate domain AGAW against hardware CAP.SAGAW
                 //
                 // If the domain's address width is not supported by hardware, the context
                 // entry's AW field would be undefined, leading to DMA faults or translation
@@ -2151,7 +2151,7 @@ impl VtdUnit {
 
         // Disable bus mastering BEFORE clearing the context entry
         // This prevents any DMA from completing after we remove the translation
-        // R87-2 FIX: Continue with detach even if bus mastering disable fails on non-zero segments
+        // Continue with detach even if bus mastering disable fails on non-zero segments
         let _bus_master_disabled = match self.disable_bus_mastering(device) {
             Ok(()) => true,
             Err(error) => {
@@ -2523,7 +2523,7 @@ impl VtdUnit {
 
     /// Invalidate IOTLB entries for a domain.
     ///
-    /// R180-15 FIX: IOTLB command register is single-submission. Concurrent
+    /// IOTLB command register is single-submission. Concurrent
     /// writers can both observe the same IVT completion and free DMA pages
     /// while a device still holds a stale translation. Serialize under
     /// `cmd_lock` and poll busy (IVT clear) before every write.
@@ -2641,7 +2641,7 @@ impl VtdUnit {
 
     /// Invalidate context cache for a specific device.
     ///
-    /// R180-15 class extension: CCMD is single-submission like IOTLB. Serialize
+    /// class extension: CCMD is single-submission like IOTLB. Serialize
     /// under `cmd_lock` and drain busy before write so concurrent attach/detach
     /// cannot both observe one ICC completion.
     pub fn invalidate_context_device(&self, device: &PciDeviceId) -> IommuResult<()> {
@@ -2703,7 +2703,7 @@ impl VtdUnit {
     /// * `Err(VtdError)` - Hardware error or allocation failed
     /// Enable DMA translation.
     ///
-    /// R180-18 FIX: every GCMD write is built from GSTS so previously-enabled
+    /// Every GCMD write is built from GSTS so previously-enabled
     /// features (notably IRE from `setup_interrupt_remapping`) are preserved.
     /// The prior code wrote `GCMD_SRTP | GCMD_TE` alone and silently cleared IRE.
     pub fn enable_translation(&self) -> Result<(), VtdError> {
@@ -2804,7 +2804,7 @@ impl VtdUnit {
         }
         self.translation_enabled.store(true, Ordering::Release);
 
-        // R180-18 defense-in-depth: if IR was previously enabled, re-assert IRES.
+        // defense-in-depth: if IR was previously enabled, re-assert IRES.
         let gsts = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
         let ir_was_desired = ir_guard.is_some();
         if ir_was_desired && (gsts & GSTS_IRES) == 0 {
@@ -2873,7 +2873,7 @@ impl VtdUnit {
         Ok(())
     }
 
-    /// RF180-12 FIX: update GCMD and retain `cmd_lock` until GSTS acknowledges
+    /// Update GCMD and retain `cmd_lock` until GSTS acknowledges
     /// that exact command. GCMD is write-only, so updates are reconstructed from
     /// the current GSTS feature state before the requested bits are changed.
     fn write_gcmd_and_wait(&self, update: GcmdUpdate, ack: GcmdAck) -> Result<(), VtdError> {
@@ -3138,7 +3138,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_attach_invalidation_faults_never_commit_live() {
+    fn attach_invalidation_faults_never_commit_live() {
         assert_eq!(
             attach_completion_state(false, true),
             AttachmentState::Poisoned(ContextDisposition::PresentOrUnknown)
@@ -3155,7 +3155,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_detach_retry_preserves_cleared_ownership() {
+    fn detach_retry_preserves_cleared_ownership() {
         assert_eq!(
             detach_completion_state(false, true),
             Some(AttachmentState::Poisoned(
@@ -3170,7 +3170,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_only_stable_or_poisoned_records_can_begin_detach() {
+    fn only_stable_or_poisoned_records_can_begin_detach() {
         assert_eq!(
             begin_detach_state(AttachmentState::Live),
             Some((AttachmentState::DetachingPresent, false))
@@ -3185,7 +3185,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_all_transitional_records_participate_in_domain_scans() {
+    fn all_transitional_records_participate_in_domain_scans() {
         let domain_id = 9;
         let records = [
             AttachmentRecord {
@@ -3212,7 +3212,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_qi_tail_wraps_at_the_owned_queue_extent() {
+    fn qi_tail_wraps_at_the_owned_queue_extent() {
         assert_eq!(qi_descriptor_index(0), Some(0));
         assert_eq!(qi_descriptor_index(4080), Some(QI_QUEUE_ENTRIES - 1));
         assert_eq!(qi_next_tail(4080), Some(0));
@@ -3221,7 +3221,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_qi_completion_requires_an_exact_legal_head() {
+    fn qi_completion_requires_an_exact_legal_head() {
         assert_eq!(qi_decode_pointer(0x20), Some(0x20));
         assert_eq!(qi_decode_pointer(0x1000), None);
         assert!(qi_poll_completion(0x20, 1, || (0x20, 1, 0)));
@@ -3232,7 +3232,7 @@ mod tests {
     }
 
     #[test]
-    fn p3_qi_head_without_status_write_or_with_error_never_completes() {
+    fn qi_head_without_status_write_or_with_error_never_completes() {
         assert!(!qi_poll_completion(32, 7, || (32, 0, 0)));
         assert!(!qi_poll_completion(32, 7, || (32, 6, 0)));
         assert!(!qi_poll_completion(32, 7, || (32, 7, 0x10)));
@@ -3245,7 +3245,7 @@ mod tests {
     }
 
     #[test]
-    fn p3_qi_descriptors_match_legacy_raw_words() {
+    fn qi_descriptors_match_legacy_raw_words() {
         assert_eq!(
             CacheInvalidation::ContextDevice(0x28).descriptor().lo,
             0x0000_0028_0000_0031
@@ -3265,7 +3265,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_qi_timeout_sets_sticky_poison() {
+    fn qi_timeout_sets_sticky_poison() {
         let poisoned = AtomicBool::new(false);
         assert_eq!(
             qi_complete_or_poison(&poisoned, false),
@@ -3277,7 +3277,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_repeated_fault_sid_coalesces_without_losing_pending_ownership() {
+    fn repeated_fault_sid_coalesces_without_losing_pending_ownership() {
         let queue = PendingFaultQueue::new();
         let (record, lo, hi) = test_fault(0x4321);
         assert!(queue.publish(record, lo, hi));
@@ -3297,7 +3297,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_capture_and_drain_share_one_nonblocking_pipeline_owner() {
+    fn capture_and_drain_share_one_nonblocking_pipeline_owner() {
         let queue = PendingFaultQueue::new();
         assert!(queue.try_claim_capture());
         assert!(!queue.try_claim_drain());
@@ -3311,7 +3311,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_capture_contention_rearms_level_triggered_recapture() {
+    fn capture_contention_rearms_level_triggered_recapture() {
         let queue = PendingFaultQueue::new();
         assert!(queue.try_claim_drain());
         queue.request_recapture();
@@ -3331,7 +3331,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_failed_fault_consumer_retries_without_republication() {
+    fn failed_fault_consumer_retries_without_republication() {
         let queue = PendingFaultQueue::new();
         let (record, lo, hi) = test_fault(9);
         assert!(queue.publish(record, lo, hi));
@@ -3348,7 +3348,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_fault_drain_cursor_prevents_same_word_republication_starvation() {
+    fn fault_drain_cursor_prevents_same_word_republication_starvation() {
         let queue = PendingFaultQueue::new();
         let (low, low_lo, low_hi) = test_fault(1);
         let (high, high_lo, high_hi) = test_fault(2);
@@ -3374,7 +3374,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_failed_lower_sid_retry_does_not_starve_same_word_peer() {
+    fn failed_lower_sid_retry_does_not_starve_same_word_peer() {
         let queue = PendingFaultQueue::new();
         let (low, low_lo, low_hi) = test_fault(1);
         let (high, high_lo, high_hi) = test_fault(2);
@@ -3404,7 +3404,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_detail_exhaustion_escalates_to_unit_overflow_quarantine() {
+    fn detail_exhaustion_escalates_to_unit_overflow_quarantine() {
         let queue = PendingFaultQueue::new();
         for source_id in 0..FAULT_DETAIL_SLOTS as u16 {
             let (record, lo, hi) = test_fault(source_id);
@@ -3421,7 +3421,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_incomplete_registry_never_skips_global_retirement() {
+    fn incomplete_registry_never_skips_global_retirement() {
         assert_eq!(
             iotlb_retirement_scope(false, false),
             IotlbRetirementScope::Global
@@ -3441,7 +3441,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_translation_disable_state_machine_is_fail_closed() {
+    fn translation_disable_state_machine_is_fail_closed() {
         assert_eq!(
             translation_disable_action(true, true, true, false, false),
             TranslationDisableAction::AlreadyDisabled
@@ -3462,7 +3462,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_translation_enable_rejects_software_hardware_divergence() {
+    fn translation_enable_rejects_software_hardware_divergence() {
         assert_eq!(
             translation_enable_action(false, false),
             TranslationEnableAction::SetTe
@@ -3482,7 +3482,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_context_table_pointer_rejects_null_and_out_of_window() {
+    fn context_table_pointer_rejects_null_and_out_of_window() {
         assert!(!valid_context_table_phys(0));
         assert!(valid_context_table_phys(0x1000));
         assert!(!valid_context_table_phys(max_direct_map_phys()));
@@ -3490,7 +3490,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_sticky_fault_mask_cannot_be_reenabled() {
+    fn sticky_fault_mask_cannot_be_reenabled() {
         assert!(fault_interrupt_update_allowed(true, false));
         assert!(fault_interrupt_update_allowed(false, false));
         assert!(fault_interrupt_update_allowed(false, true));

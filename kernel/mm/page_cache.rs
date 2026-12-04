@@ -27,7 +27,7 @@ use crate::heap_budget::{hard_floor_bytes, HeapBudgetId};
 /// Page size constant (4KB)
 pub const PAGE_SIZE: usize = 4096;
 
-/// RF178-11 + P2-A: page-cache metadata hard floor is the arbiter slot
+/// page-cache metadata hard floor is the arbiter slot
 /// [`HeapBudgetId::PageCacheMeta`] (HEAP/16 = 64 KiB), not an independent
 /// HEAP/8 fraction. `256` bytes per resident covers Arc + index + LRU + slack.
 /// The physical 4 KiB data frame is not heap-backed.
@@ -40,7 +40,7 @@ const PAGE_CACHE_METADATA_BYTES_PER_PAGE: usize = 256;
 pub const PAGE_CACHE_MAX_PAGES: u64 =
     (PAGE_CACHE_METADATA_BUDGET_BYTES / PAGE_CACHE_METADATA_BYTES_PER_PAGE) as u64;
 
-/// N3.1c (#67): runtime page-cache page ceiling, scaled from managed physical RAM
+/// Runtime page-cache page ceiling, scaled from managed physical RAM
 /// and bounded by both 25% of managed RAM and `runtime_page_cache_meta_bytes() / 256`.
 static RUNTIME_PAGE_CACHE_MAX_PAGES: AtomicU64 = AtomicU64::new(PAGE_CACHE_MAX_PAGES);
 
@@ -146,7 +146,7 @@ pub struct PageCacheEntry {
     /// LRU list node index (for O(1) removal)
     lru_index: AtomicU64,
 
-    /// RF178-11: cgroup that caused this cache page to be allocated. Ownership
+    /// Cgroup that caused this cache page to be allocated. Ownership
     /// is origin-bound rather than re-read during eviction.
     owner_cgroup_id: u64,
 
@@ -160,7 +160,7 @@ pub struct PageCacheEntry {
 impl PageCacheEntry {
     /// Create a new page cache entry
     ///
-    /// R42-4 FIX: Refcount now starts at 0 (no active pins).
+    /// Refcount now starts at 0 (no active pins).
     /// The Arc wrapper provides the actual reference counting for the cache.
     /// Callers who need to pin a page should use get()/put() explicitly.
     fn new_charged(
@@ -176,7 +176,7 @@ impl PageCacheEntry {
             inode_id,
             index,
             dirty: AtomicBool::new(false),
-            refcount: AtomicU32::new(0), // R42-4 FIX: Start with 0 (no active pins)
+            refcount: AtomicU32::new(0), // Start with 0 (no active pins)
             state: AtomicU32::new(PageState::Invalid as u32),
             io_lock: Mutex::new(()),
             lru_index: AtomicU64::new(u64::MAX),
@@ -236,7 +236,7 @@ impl PageCacheEntry {
 
     /// Decrement reference count, returns true if this was the last reference
     ///
-    /// R178-L3 FIX: Prevent underflow when refcount is already 0. Since R42-4 made
+    /// Prevent underflow when refcount is already 0. Since R42-4 made
     /// the internal refcount field "only used for explicit pinning", it can fall
     /// out of sync with Arc's strong count. Use fetch_update to atomically
     /// check-and-decrement, returning false if already 0 instead of underflowing.
@@ -288,7 +288,7 @@ impl PageCacheEntry {
 
     /// Check if the page can be reclaimed
     ///
-    /// R42-4 FIX: Use Arc::strong_count instead of internal refcount to determine
+    /// Use Arc::strong_count instead of internal refcount to determine
     /// reclaimability. A page can be reclaimed when:
     /// 1. Only the cache index and caller hold references (strong_count == 2)
     ///    - After detach_tail: one ref in the index and one in the local variable
@@ -309,7 +309,7 @@ impl PageCacheEntry {
     }
 }
 
-// R36-FIX: Implement Drop to free physical frame when page cache entry is dropped.
+// Implement Drop to free physical frame when page cache entry is dropped.
 // This prevents memory leaks when pages are evicted from the cache during shrink().
 impl Drop for PageCacheEntry {
     fn drop(&mut self) {
@@ -318,7 +318,7 @@ impl Drop for PageCacheEntry {
         let frame = PhysFrame::containing_address(PhysAddr::new(phys_addr));
         buddy_allocator::free_physical_pages(frame, 1);
 
-        // RF178-11 FIX: Charge lifetime follows the object, not just map
+        // Charge lifetime follows the object, not just map
         // residency. A reader may retain an Arc after eviction; uncharging at
         // map removal would let that detached physical page bypass memory.max.
         (self.uncharge_cgroup)(self.owner_cgroup_id, self.cgroup_charge_bytes);
@@ -600,7 +600,7 @@ impl Drop for CacheAdmission<'_> {
     }
 }
 
-/// RF178-11 FIX: RAII ownership for one successful cgroup charge. Ownership
+/// RAII ownership for one successful cgroup charge. Ownership
 /// moves into `PageCacheEntry` before its fallible Arc allocation; every other
 /// exit uncharges automatically.
 #[must_use = "a successful page-cache charge must be transferred or refunded"]
@@ -692,7 +692,7 @@ impl GlobalPageCache {
     /// admission at the hard cap. No current-total-free observation is used as
     /// a reservation: `allocated_slots` is the concurrency-safe authority.
     ///
-    /// N3.7: Retry across transient SMP contention where another CPU claims the
+    /// Retry across transient SMP contention where another CPU claims the
     /// slot freed by `shrink(1)` before our `try_hold_slot()` CAS runs.
     fn reserve_admission(&self, _charge: &CacheCharge) -> Option<CacheAdmission<'_>> {
         const MAX_RECLAIM_ROUNDS: usize = 32;
@@ -735,7 +735,7 @@ impl GlobalPageCache {
 
     /// Find a page in the cache
     ///
-    /// R42-4 FIX: Removed redundant page.get() call. The Arc clone already
+    /// Removed redundant page.get() call. The Arc clone already
     /// increments the reference count. The internal refcount field is now
     /// only used for explicit pinning by callers who need it.
     pub fn find_get_page(
@@ -947,7 +947,7 @@ impl GlobalPageCache {
         }
     }
 
-    /// N3.1c (ST-K4 writeback alignment): clear dirty state across all resident
+    /// Clear dirty state across all resident
     /// cache pages of `inode_id` in `[first, last]` after a durable filesystem
     /// writeback / JBD2 commit barrier completes, making those pages immediately
     /// eligible for clean LRU reclaim under memory pressure. Allocation-free.
@@ -987,7 +987,7 @@ impl GlobalPageCache {
     ///
     /// Returns the number of pages reclaimed.
     ///
-    /// R42-5 FIX: Continue scanning LRU instead of stopping at first non-reclaimable page.
+    /// Continue scanning LRU instead of stopping at first non-reclaimable page.
     /// An attacker could keep pages dirty/pinned to block reclamation if we stopped early.
     ///
     /// Lock ordering: index lock -> LRU lock (same as find_get_page/add_to_cache).
@@ -1069,7 +1069,7 @@ impl GlobalPageCache {
             self.release_slot();
             reclaimed += 1;
 
-            // R36-FIX: Physical frame is freed by Drop impl when Arc refcount reaches 0
+            // Physical frame is freed by Drop impl when Arc refcount reaches 0
         }
 
         reclaimed
@@ -1122,7 +1122,7 @@ pub struct PageCacheStats {
 use lazy_static::lazy_static;
 
 lazy_static! {
-    /// RF178-11 + P2-A + N3.1c: heap-arbiter & RAM-proportional page cache.
+    /// heap-arbiter & RAM-proportional page cache.
     pub static ref PAGE_CACHE: GlobalPageCache =
         GlobalPageCache::new(runtime_page_cache_max_pages());
 }
@@ -1185,7 +1185,7 @@ where
         return Some(page);
     }
 
-    // RF178-11 FIX: cgroup admission precedes unrestricted global reclaim. A
+    // Cgroup admission precedes unrestricted global reclaim. A
     // denied tenant may replace its own clean pages, but cannot evict another
     // tenant and then fail its charge. Recheck after refusal because a racing
     // publisher may already have satisfied this key without a new charge.
@@ -1445,7 +1445,7 @@ pub fn reclaim_pages(nr_to_reclaim: usize) -> usize {
     PAGE_CACHE.shrink(nr_to_reclaim)
 }
 
-// RF178-11 focused policy probes. These callbacks deliberately contain no heap
+// focused policy probes. These callbacks deliberately contain no heap
 // work so the test exercises the same lifetime protocol as cgroup accounting.
 static PAGE_CACHE_TEST_CHARGES: AtomicU64 = AtomicU64::new(0);
 static PAGE_CACHE_TEST_UNCHARGES: AtomicU64 = AtomicU64::new(0);
@@ -1727,7 +1727,7 @@ pub fn run_page_cache_policy_self_test() {
             base_allocs + 1
         );
         assert_eq!(cache.allocated_slots.load(Ordering::SeqCst), 1);
-        // R188-U24-2: resident write paths must make the writeback oracle
+        // Resident write paths must make the writeback oracle
         // observable, and repeated dirty notifications must not double-count.
         cache.mark_dirty(&first);
         cache.mark_dirty(&first);
@@ -1865,7 +1865,7 @@ mod tests {
     fn noop_uncharge(_owner: u64, _bytes: u64) {}
 
     #[test]
-    fn n3_1c_page_cache_ram_scaling_and_dirty_clear_for_writeback() {
+    fn page_cache_ram_scaling_and_dirty_clear_for_writeback() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
 

@@ -16,10 +16,10 @@ use mm::{
 use spin::Mutex;
 use x86_64::instructions::interrupts;
 
-/// R39-6 FIX: 纳秒到毫秒 Tick 的转换常量（时钟频率 1kHz）
+/// 纳秒到毫秒 Tick 的转换常量（时钟频率 1kHz）
 const NS_PER_MS: u64 = 1_000_000;
 
-/// P3-A: high bit tags a WaitQueue entry generation as a **process** generation
+/// High bit tags a WaitQueue entry generation as a **process** generation
 /// (`Process.generation`) rather than a per-queue wait counter.
 ///
 /// `prepare_to_wait` (pipe / condvar path — the R171 residual producer) stamps
@@ -44,7 +44,7 @@ fn unstamp_process_generation(entry_gen: u64) -> u64 {
     entry_gen & !PROCESS_GEN_TAG
 }
 
-/// R39-6 FIX: 等待结果
+/// 等待结果
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
     /// 被正常唤醒
@@ -55,20 +55,20 @@ pub enum WaitOutcome {
     Closed,
     /// 无当前进程
     NoProcess,
-    /// R171 (F3): 等待期间检测到挂起的 kill —— 以 EINTR 中断阻塞，而非重新挂起。
+    /// (F3): 等待期间检测到挂起的 kill —— 以 EINTR 中断阻塞，而非重新挂起。
     Interrupted,
-    /// RF178-8: waiter or timer metadata admission failed without publishing
+    /// Waiter or timer metadata admission failed without publishing
     /// a partial wait transaction.
     ResourceExhausted,
 }
 
-/// RF178-8: linear token for one fully published queue/timer wait. The exact
+/// Linear token for one fully published queue/timer wait. The exact
 /// generation and sequence make finish/cancel unable to consume a newer wait.
 pub(crate) struct WaitTicket {
     pid: ProcessId,
     generation: u64,
     wait_seq: Option<u64>,
-    /// GAP-5 PI parity (review D2-2): only a kill or an exec handoff to this
+    /// PI parity (review D2-2): only a kill or an exec handoff to this
     /// task (review D2-A) ends this wait; a handler signal neither aborts the
     /// arm nor ends the sleep (Linux `TASK_KILLABLE`).
     killable: bool,
@@ -108,27 +108,27 @@ struct PreparedWaitTransactionCapacity {
     timer_retired_empty: Option<RetiredAdmittedDequeCapacity<TimedWaiter>>,
 }
 
-/// R39-6 FIX: 定时等待者记录
+/// 定时等待者记录
 #[derive(Debug, Clone, Copy)]
 struct TimedWaiter {
     /// 等待的进程ID
     pid: ProcessId,
     /// 超时截止时间（tick）
     deadline_tick: u64,
-    /// M1-02: the globally-unique wait sequence (`process::alloc_wait_seq`) this
+    /// The globally-unique wait sequence (`process::alloc_wait_seq`) this
     /// timer belongs to. The timer IRQ matches it against the PCB's
     /// `active_wait_seq` to wake EXACTLY this wait WITHOUT dereferencing a
     /// `WaitQueue` — replacing the former `queue: usize` pointer that was the SMP
     /// use-after-free (the IRQ could deref it after a concurrent `WaitQueue` free).
     seq: u64,
-    /// R165-4 FIX: The exact `wait_with_timeout` generation this timer belongs to.
+    /// The exact `wait_with_timeout` generation this timer belongs to.
     /// Carried into the per-PCB `wq_timeout_marker` (via `wq_timeout_wake_by_seq`)
     /// so the wait epilogue's exact-gen `consume_wq_timeout` can match it and reject
     /// stale flags.
     generation: u64,
 }
 
-/// R39-6 FIX: 全局定时等待者列表
+/// 全局定时等待者列表
 static TIMED_WAITERS: Mutex<AdmittedDeque<TimedWaiter>> =
     // Futex is the sole production timed-wait producer. Keep the global timer
     // registry inside the same named aggregate budget as its bucket/PI state.
@@ -144,7 +144,7 @@ pub(crate) fn timed_waiter_heap_class_for_test() -> HeapClass {
 /// any waiter state is published.
 static FAIL_NEXT_WAIT_CAPACITY: AtomicBool = AtomicBool::new(false);
 
-/// R39-6 FIX: 定时器回调是否已注册
+/// 定时器回调是否已注册
 static WAITQUEUE_TIMER_INIT: AtomicBool = AtomicBool::new(false);
 
 fn prepare_deque_growth<T>(
@@ -194,7 +194,7 @@ fn prepare_deque_growth<T>(
 /// `active_wait_seq` 唤醒，从根本上消除了原 `timeout_wake` 的 SMP use-after-free。
 pub struct WaitQueue {
     /// 等待的进程ID列表
-    /// R165-4 FIX: Each waiter is tagged with the `wait_with_timeout` generation
+    /// Each waiter is tagged with the `wait_with_timeout` generation
     /// that enqueued it (or a fresh generation for the condvar prepare_to_wait
     /// path); the epilogue's exact-gen `consume_wq_timeout` uses it to reject a
     /// stale timeout marker. M1-02: the timer IRQ no longer matches against this
@@ -204,9 +204,9 @@ pub struct WaitQueue {
     waiters: Mutex<AdmittedDeque<(ProcessId, u64)>>,
     /// 当为 true 时不再接受新的等待者（用于端点销毁时取消阻塞）
     closed: AtomicBool,
-    // M4-1b: the former `timed_out: Mutex<BTreeMap<ProcessId, u64>>` was removed —
+    // The former `timed_out: Mutex<BTreeMap<ProcessId, u64>>` was removed —
     // its `insert` allocated a node in TIMER-IRQ context (`timeout_wake`, the
-    // R151-5 deadlock class). The timeout marker now lives per-PCB in
+    // deadlock class). The timeout marker now lives per-PCB in
     // `Process.wq_timeout_marker`, set under the proc lock at the Blocked->Ready
     // transition and consumed by the waiter's epilogue via
     // `process::consume_wq_timeout`. The marker dies with the PCB, so no per-queue
@@ -286,7 +286,7 @@ impl WaitQueue {
         })
     }
 
-    /// RF180-42: prepare possible queue growth before a caller takes the
+    /// Prepare possible queue growth before a caller takes the
     /// resource lock that protects its blocking condition.
     pub(crate) fn prepare_current_wait_capacity(
         &self,
@@ -418,7 +418,7 @@ impl WaitQueue {
         matches!(self.wait_with_timeout(None), WaitOutcome::Woken)
     }
 
-    /// R39-6 FIX: 将当前进程加入等待队列并阻塞（可选超时）
+    /// 将当前进程加入等待队列并阻塞（可选超时）
     ///
     /// # Arguments
     ///
@@ -437,7 +437,7 @@ impl WaitQueue {
             Err(_) => WaitOutcome::ResourceExhausted,
         }
     }
-    /// RF178-8 / P2-B: fallibly publish a complete queue/timer transaction without
+    /// Fallibly publish a complete queue/timer transaction without
     /// yielding, with a **caller-supplied recheck under `waiters` lock**.
     ///
     /// # Lost-wake class elimination (P2-B / R172 residual)
@@ -491,7 +491,7 @@ impl WaitQueue {
         }
     }
 
-    /// GAP-5 PI parity (review D2-2): [`Self::try_prepare_with_timeout_after`]
+    /// PI parity (review D2-2): [`Self::try_prepare_with_timeout_after`]
     /// for a wait that only a kill or an exec handoff may end (Linux
     /// `TASK_KILLABLE`, as the
     /// rt-mutex wait behind FUTEX_LOCK_PI behaves once its restart is taken
@@ -515,7 +515,7 @@ impl WaitQueue {
     /// under the PCB lock at the Blocked-commit point.
     fn arm_must_abort(proc: &process::Process, killable: bool) -> bool {
         if killable {
-            // GAP-5 PI review D2-A: an exec handed to this leader also ends a
+            // PI review D2-A: an exec handed to this leader also ends a
             // killable wait; a publish that lands between the loop-top check
             // and this arm finds the leader still running and wakes nobody.
             process::wait_abort_locked(proc)
@@ -568,7 +568,7 @@ impl WaitQueue {
         let generation = self.wait_generation.fetch_add(1, Ordering::Relaxed);
 
         loop {
-            // RF180-42 FIX: reserve and physically allocate both possible
+            // Reserve and physically allocate both possible
             // backings before taking WaitQueue/TIMED_WAITERS/PCB locks. A race
             // can consume the snapshot capacity; that case publishes nothing,
             // drops the detached owners after IRQs are restored, and retries.
@@ -821,14 +821,14 @@ impl WaitQueue {
         outcome
     }
 
-    // R165-4 FIX: Consume the timeout flag only on an EXACT generation match.
+    // Consume the timeout flag only on an EXACT generation match.
     // A stored generation strictly less than `expected_gen` is a stale leftover
     // from an earlier wait by this PID (its consumer raced a normal wake); drop
     // it without reporting a timeout. A stored generation greater than expected
     // is impossible (a single PID cannot have two concurrent waits). Tightening
     // R164-10's `>=` to `==` closes the spurious-ETIMEDOUT path.
     //
-    // M4-1b: the marker now lives per-PCB in `Process.wq_timeout_marker`;
+    // The marker now lives per-PCB in `Process.wq_timeout_marker`;
     // `process::consume_wq_timeout` does the swap-to-clear with the SAME exact-gen
     // semantics (stored != expected => false + cleared; == => true). It is
     // process-context-only (blocking PROCESS_TABLE); all callers below are wait
@@ -838,20 +838,20 @@ impl WaitQueue {
         process::consume_wq_timeout(pid, expected_gen)
     }
 
-    /// R156-6 FIX: Remove stale entries for an exiting process.
+    /// Remove stale entries for an exiting process.
     pub fn cleanup_for_pid(&self, pid: ProcessId) {
         interrupts::without_interrupts(|| {
             let mut waiters = self.waiters.lock();
             waiters.retain_capacity(|&(p, _)| p != pid);
             self.queued_len.store(waiters.len(), Ordering::Release);
-            // M4-1b: no `timed_out` map to prune — the per-PCB `wq_timeout_marker`
+            // No `timed_out` map to prune — the per-PCB `wq_timeout_marker`
             // dies with the PCB. The `waiters` membership retain stays (a stale
             // deque entry for a dead PID is still reachable by `wake_one`/`wake_n`).
         });
         self.reclaim_empty_waiter_capacity();
     }
 
-    /// R180-5 FIX: identity-bound wait-queue cleanup for a reaped process.
+    /// identity-bound wait-queue cleanup for a reaped process.
     ///
     /// Removes entries for `pid` only when they belong to the reaped generation:
     /// - Process-generation stamps (`PROCESS_GEN_TAG`): remove on exact match.
@@ -889,7 +889,7 @@ impl WaitQueue {
     ///
     /// # P3-A (R171 residual)
     ///
-    /// Skip non-Blocked entries (M1-02). Additionally, if the entry was stamped
+    /// Skip non-Blocked entries. Additionally, if the entry was stamped
     /// with a **process** generation (`PROCESS_GEN_TAG`), require
     /// `pcb.generation == stamped` so a recycled PID cannot be readied by a
     /// stale queue entry left after signal/kill interrupt of a pipe wait.
@@ -965,8 +965,8 @@ impl WaitQueue {
             let mut woken = 0usize;
 
             while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
-                // M1-02: no PID-only timer cancel here.
-                // P3-A: process-generation identity gate (same as wake_one).
+                // No PID-only timer cancel here.
+                // process-generation identity gate (same as wake_one).
                 if let Some(proc_arc) = process::get_process(pid) {
                     let mut proc = proc_arc.lock();
                     if proc.state != ProcessState::Blocked {
@@ -1011,8 +1011,8 @@ impl WaitQueue {
             while woken < n {
                 if let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
                     self.queued_len.store(waiters.len(), Ordering::Release);
-                    // M1-02: no PID-only timer cancel here.
-                    // P3-A: process-generation identity gate.
+                    // No PID-only timer cancel here.
+                    // process-generation identity gate.
                     if let Some(proc_arc) = process::get_process(pid) {
                         let mut proc = proc_arc.lock();
                         if proc.state != ProcessState::Blocked {
@@ -1036,7 +1036,7 @@ impl WaitQueue {
         })
     }
 
-    /// E.4 PI: 唤醒指定的等待者（如果存在）
+    /// PI: 唤醒指定的等待者（如果存在）
     ///
     /// 用于需要精确唤醒特定进程的场景（例如 FUTEX_LOCK_PI 选择最高优先级等待者）。
     ///
@@ -1057,7 +1057,7 @@ impl WaitQueue {
         self.wake_specific_if_with_generation(pid, || true)
     }
 
-    /// GAP-5 futex parity: [`Self::wake_specific`], but only if `still_wanted`,
+    /// futex parity: [`Self::wake_specific`], but only if `still_wanted`,
     /// evaluated under this queue's waiters lock, returns true. A futex waker
     /// that readies a task after dropping the bucket lock passes a check of
     /// the task's wake mark: a wait that the task starts later clears the mark
@@ -1072,8 +1072,8 @@ impl WaitQueue {
                 let entry_gen = waiters[pos].1;
                 waiters.remove_retaining_capacity(pos);
                 self.queued_len.store(waiters.len(), Ordering::Release);
-                // M1-02: no PID-only timer cancel here.
-                // P3-A: process-generation identity gate.
+                // No PID-only timer cancel here.
+                // process-generation identity gate.
                 if let Some(proc_arc) = process::get_process(pid) {
                     let mut proc = proc_arc.lock();
                     if proc.state != ProcessState::Blocked {
@@ -1172,7 +1172,7 @@ impl WaitQueue {
         }
     }
 
-    /// RF178-8: fallible form of `prepare_to_wait`.
+    /// Fallible form of `prepare_to_wait`.
     ///
     /// Reservation and enqueue share the waiters lock, so capacity cannot be
     /// consumed by another producer between `try_reserve` and `push_back`.
@@ -1190,7 +1190,7 @@ impl WaitQueue {
         }
     }
 
-    /// RF180-42: allocation/deallocation-free arm operation for callers that
+    /// allocation/deallocation-free arm operation for callers that
     /// already hold the lock protecting their blocking condition.
     pub(crate) fn try_prepare_to_wait_with_capacity(
         &self,
@@ -1258,7 +1258,7 @@ impl WaitQueue {
     /// 必须在 `prepare_to_wait()` 返回 true 之后调用。
     /// 在调用此函数之前应释放相关锁。
     ///
-    /// GAP-6 (F13 class): a reschedule that returns without a switch is not a
+    /// (F13 class): a reschedule that returns without a switch is not a
     /// wake. Returning then left the task `Blocked` and queued while callers
     /// that found their condition true on the re-check (a pipe read that takes
     /// data another reader was woken for, a KMutex/semaphore CAS that wins, a
@@ -1304,10 +1304,10 @@ impl WaitQueue {
             if let Some(pos) = waiters.iter().position(|&(p, _)| p == pid) {
                 waiters.remove_retaining_capacity(pos);
                 self.queued_len.store(waiters.len(), Ordering::Release);
-                // R39-6 FIX: 取消定时等待
+                // 取消定时等待
                 // 恢复进程状态为就绪
                 //
-                // R170-4 FIX: restore Ready ONLY when the state is still the
+                // Restore Ready ONLY when the state is still the
                 // `Blocked` our own prepare_to_wait() wrote (the exact undo).
                 // cancel_wait is also reached from paths where the caller has
                 // already RESUMED and is Running (the futex_lock_pi success /
@@ -1384,7 +1384,7 @@ impl KMutex {
         }
     }
 
-    /// R155-7 FIX: Use prepare_to_wait/cancel_wait pattern (same as R154-6 Semaphore)
+    /// Use prepare_to_wait/cancel_wait pattern (same as R154-6 Semaphore)
     /// to prevent lost-wakeup race where unlock() calls wake_one() between our
     /// CAS failure and enqueue, seeing an empty queue.
     pub fn lock(&self) -> Result<(), WaitOutcome> {
@@ -1448,7 +1448,7 @@ impl KMutex {
 
     /// 释放锁
     ///
-    /// R188-U35-2 FIX: ownership is a release-build safety boundary. A
+    /// Ownership is a release-build safety boundary. A
     /// non-owner must never clear the atomic lock and wake waiters, otherwise
     /// mutual exclusion is silently destroyed.
     pub fn unlock(&self) {
@@ -1525,7 +1525,7 @@ impl Semaphore {
                 continue;
             }
 
-            // R154-6 FIX: Register in wait queue BEFORE re-checking count.
+            // Register in wait queue BEFORE re-checking count.
             self.wait_queue.prepare_to_wait()?;
 
             // Re-check count after registration: a signal() between our
@@ -1573,7 +1573,7 @@ impl Semaphore {
     ///
     /// 增加计数并唤醒一个等待者
     ///
-    /// R154-17 FIX: Use saturating increment to prevent u32 wrap-around
+    /// Use saturating increment to prevent u32 wrap-around
     /// that would clear all permits (count wraps from MAX to 0).
     pub fn signal(&self) {
         let _ = self
@@ -1623,7 +1623,7 @@ impl CondVar {
     ///
     /// * `mutex` - 保护条件的互斥锁
     pub fn wait(&self, mutex: &KMutex) -> Result<(), WaitOutcome> {
-        // R153-7 FIX: Register in wait queue BEFORE releasing mutex.
+        // Register in wait queue BEFORE releasing mutex.
         // If notify_one() fires after mutex release, our PID is already
         // in the queue and the wake signal will be delivered.
         self.wait_queue.prepare_to_wait()?;
@@ -1656,7 +1656,7 @@ impl Default for CondVar {
     }
 }
 
-/// RF180-42 executable convergence probe for fallible synchronization waits.
+/// executable convergence probe for fallible synchronization waits.
 /// Admission failure must never be reported as successful lock/permit
 /// acquisition, and a condvar failure before release must leave its mutex held.
 pub fn run_blocking_sync_failure_self_test() {
@@ -1682,10 +1682,10 @@ pub fn run_blocking_sync_failure_self_test() {
 }
 
 // =============================================================================
-// R39-6 FIX: WaitQueue 超时支持辅助函数
+// WaitQueue 超时支持辅助函数
 // =============================================================================
 
-/// R39-6 FIX: 初始化 WaitQueue 定时器回调
+/// 初始化 WaitQueue 定时器回调
 ///
 /// 在 IPC 模块初始化时调用，注册定时器回调以处理超时唤醒。
 pub fn init_waitqueue_timers() {
@@ -1711,7 +1711,7 @@ fn ensure_waitqueue_timer_registered() {
 
 /// 注册定时等待
 ///
-/// M1-02: keyed by `pid` (the per-PCB `active_wait_seq` is the timer-IRQ
+/// Keyed by `pid` (the per-PCB `active_wait_seq` is the timer-IRQ
 /// disambiguator; NO queue pointer is stored — that pointer was the SMP
 /// use-after-free). The old R143-5 `queue >= 0xFFFF_FFFF_8000_0000` debug_assert is
 /// DELETED: it was ineffective (the sole timed registrant, futex, is a HEAP
@@ -1733,7 +1733,7 @@ fn cancel_timed_wait_exact(pid: ProcessId, seq: u64) {
 /// Maximum number of timeouts to process per tick (prevents allocation in IRQ context)
 const MAX_TIMEOUTS_PER_TICK: usize = 16;
 
-/// M4-1c: rotating scan cursor for `drain_expired_timeouts`.
+/// Rotating scan cursor for `drain_expired_timeouts`.
 ///
 /// Round-robin starting offset so that under sustained timeout-wake contention
 /// the same front-of-`TIMED_WAITERS` entries are not re-tried every tick while
@@ -1744,9 +1744,9 @@ const MAX_TIMEOUTS_PER_TICK: usize = 16;
 /// `% len` on load and the `start + examined` store (both < len each).
 static WQ_TIMEOUT_SCAN_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
-/// M4-1c: pure, testable core of the WaitQueue timeout drain (copy-don't-remove).
+/// Pure, testable core of the WaitQueue timeout drain (copy-don't-remove).
 ///
-/// # Codex Review Fix (M4-1b) + M4-1c CLOSURE
+/// # Codex Review Fix + M4-1c CLOSURE
 ///
 /// Uses fixed-size stack arrays (`expired` / `woke`) instead of a per-tick Vec to
 /// bound IRQ work; `MAX_TIMEOUTS_PER_TICK` caps timeouts per tick (excess is caught
@@ -1840,7 +1840,7 @@ fn drain_expired_timeouts(
 }
 
 fn process_waitqueue_timeouts(now_ticks: u64) {
-    // M1-02: the wake closure NO LONGER dereferences any WaitQueue — it wakes purely
+    // The wake closure NO LONGER dereferences any WaitQueue — it wakes purely
     // by per-PCB state (`process::wq_timeout_wake_by_seq`), so the timer IRQ can never
     // touch a freed WaitQueue (the SMP use-after-free this fix closes). `seq` selects
     // THE exact pending wait; `generation` is carried into the per-PCB marker for the
@@ -1852,14 +1852,14 @@ fn process_waitqueue_timeouts(now_ticks: u64) {
         |waiter| process::wq_timeout_wake_by_seq(waiter.pid, waiter.seq, waiter.generation),
     );
     if needs_reclaim {
-        // RF180-42: the IRQ path only detaches logical entries and raises a
+        // The IRQ path only detaches logical entries and raises a
         // level-triggered process-context request. The callback performs the
         // allocator free and exact admission release with IF=1 and irq_count=0.
         kernel_core::request_soft_progress_from_irq();
     }
 }
 
-/// M4-1c self-test: the WaitQueue timeout drain core (copy-don't-remove + rotating
+/// self-test: the WaitQueue timeout drain core (copy-don't-remove + rotating
 /// cursor + exact-(pid,seq) retain). Drives a LOCAL `Vec` + cursor with
 /// a test-controlled fake `wake` — NEVER the global `TIMED_WAITERS` static. Catches
 /// the mis-wires a green build/boot cannot: an IRQ `Vec` realloc, a dropped fresh
@@ -1875,7 +1875,7 @@ pub fn run_wq_timeout_drain_self_test() {
             .expect("RF180-42 timed-wait test backing");
         Mutex::new(waits)
     }
-    // M1-02: q1/q2 are now distinct `seq` values (the queue pointer is gone). The
+    // q1/q2 are now distinct `seq` values (the queue pointer is gone). The
     // fake `wake` stays a pure `FnMut(&TimedWaiter) -> bool`, now FAITHFUL to
     // production (`wq_timeout_wake_by_seq` is also a pure per-PCB callback with no
     // queue deref).
@@ -2043,7 +2043,7 @@ pub fn run_wq_timeout_drain_self_test() {
     }
 }
 
-/// P2-B: pure structural self-test for the under-lock recheck-before-publish
+/// Pure structural self-test for the under-lock recheck-before-publish
 /// contract that closes the futex compare/enqueue lost-wake class.
 ///
 /// Drives a LOCAL WaitQueue only. Proves:
@@ -2114,7 +2114,7 @@ pub fn run_futex_lost_wake_prepare_self_test() {
     }
 }
 
-/// P3-A: pure structural self-test for process-generation identity on wake.
+/// Pure structural self-test for process-generation identity on wake.
 ///
 /// Proves the tag helpers and that a process-stamped entry whose generation
 /// does not match would be refused by the wake gate (logic only — no real PCB

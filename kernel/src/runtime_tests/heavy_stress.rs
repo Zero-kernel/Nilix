@@ -1,10 +1,10 @@
 // Heavy Contention & Extended Runtime Stress Tests (STRICT-Q S3 + S8).
 //
 // Per STRICT-Q Decision D4:
-// - `r175_heavy_tlb_contention`, `r175_rapid_signal_migration`, and
-//   `r175_namespace_teardown_storm` are implemented as bounded SMP runtime
+// - `heavy_tlb_contention`, `rapid_signal_migration`, and
+//   `namespace_teardown_storm` are implemented as bounded SMP runtime
 //   probes (`TestScope::NeedsCpus(2)`).
-// - `r175_extended_runtime_1hour` is covered by the external STRESS-7 gate
+// - `extended_runtime_1hour` is covered by the external STRESS-7 gate
 //   (`TestScope::CoveredBy { gate: "stress", marker: "STRESS-TEST STABLE:" }`).
 
 use crate::runtime_tests::{RuntimeTest, TestResult, TestScope};
@@ -175,10 +175,10 @@ struct HeavyTlbShootdownContentionTest;
 
 impl RuntimeTest for HeavyTlbShootdownContentionTest {
     fn name(&self) -> &'static str {
-        "r175_heavy_tlb_contention"
+        "heavy_tlb_contention"
     }
 
-    // STRICT-Q S8 (D1 + D4): bounded SMP contention probe requires 2+ CPUs.
+    // (D1 + D4): bounded SMP contention probe requires 2+ CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -600,10 +600,10 @@ struct RapidSignalMigrationContentionTest;
 
 impl RuntimeTest for RapidSignalMigrationContentionTest {
     fn name(&self) -> &'static str {
-        "r175_rapid_signal_migration"
+        "rapid_signal_migration"
     }
 
-    // STRICT-Q S8 (D5): real Ring-3 signal + cross-CPU migration leg verified by ring3-mm.
+    // (D5): real Ring-3 signal + cross-CPU migration leg verified by ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -636,10 +636,10 @@ struct NamespaceTeardownStormTest;
 
 impl RuntimeTest for NamespaceTeardownStormTest {
     fn name(&self) -> &'static str {
-        "r175_namespace_teardown_storm"
+        "namespace_teardown_storm"
     }
 
-    // STRICT-Q S8 (D5): real Ring-3 CLONE_NEWPID init SIGKILL cascade storm verified by ring3-mm.
+    // (D5): real Ring-3 CLONE_NEWPID init SIGKILL cascade storm verified by ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -667,10 +667,10 @@ struct ExtendedRuntimeStressTest;
 
 impl RuntimeTest for ExtendedRuntimeStressTest {
     fn name(&self) -> &'static str {
-        "r175_extended_runtime_1hour"
+        "extended_runtime_1hour"
     }
 
-    // STRICT-Q S3 (D4 + D5): sustained multi-profile stress covered by full STRESS-7.
+    // (D4 + D5): sustained multi-profile stress covered by full STRESS-7.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "stress",

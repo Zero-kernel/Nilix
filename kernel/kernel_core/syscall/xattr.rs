@@ -1,4 +1,4 @@
-//! Wave 6: Extended attribute (`xattr`) syscall handlers (16 syscalls).
+//! Extended attribute (`xattr`) syscall handlers (16 syscalls).
 //!
 //! Implements:
 //! - Classic POSIX/Linux xattr: `setxattr(188)`, `lsetxattr(189)`, `fsetxattr(190)`,

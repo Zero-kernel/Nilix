@@ -1297,7 +1297,7 @@ static int run_self_test(void) {
 }
 
 int main(int argc, char **argv) {
-    // RF187-5 FIX: the pre-parse argument failure path still passes the
+    // The pre-parse argument failure path still passes the
     // identity container to emit_fail. Zero-initialize it so strict compilers
     // and any future diagnostic refactor cannot observe indeterminate fields.
     ParsedProgram program = {0};

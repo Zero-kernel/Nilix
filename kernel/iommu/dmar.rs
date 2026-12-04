@@ -86,7 +86,7 @@ const DEVICE_SCOPE_HPET: u8 = 0x04;
 /// Device scope entry type: ACPI Namespace Device.
 const DEVICE_SCOPE_ACPI_NAMESPACE: u8 = 0x05;
 
-// R180-28 FIX: ACPI is firmware-controlled input processed before the general
+// ACPI is firmware-controlled input processed before the general
 // heap has much slack. Bound both scan work and every dimension that can create
 // parsed heap state before pass two performs any allocation.
 const MAX_DMAR_TABLE_BYTES: usize = 64 * 1024;
@@ -452,7 +452,7 @@ impl RmrrEntry {
 
     /// Get size in bytes.
     pub fn size(&self) -> u64 {
-        // U28-2 FIX: RMRR addresses come from firmware.  Never let an
+        // RMRR addresses come from firmware.  Never let an
         // inverted/overflowing inclusive range wrap into a huge allocation or
         // mapping request; zero is the fail-closed representation for an
         // invalid range and callers can use `checked_size` when they need to
@@ -526,7 +526,7 @@ pub fn parse_dmar_table(rsdp_phys: u64) -> Result<DmarTable, DmarError> {
     unsafe { parse_dmar_at(table.ptr, table.len) }
 }
 
-/// R171-G5-01-B FIX: return a CPU-readable pointer to a firmware-advertised
+/// Return a CPU-readable pointer to a firmware-advertised
 /// physical region: the high-half direct-map address inside `[0, 1 GiB)`, else
 /// (F9) a bounded copy made by `mm::read_firmware_bytes`. `None` when neither is
 /// possible. EVERY read of a firmware-controlled ACPI address goes through this
@@ -550,7 +550,7 @@ fn phys_window(phys: u64, len: usize) -> Option<*const u8> {
 }
 
 /// Outcome of validating a candidate RSDP. The `Unreadable` vs `Invalid`
-/// distinction is the fail-closed hinge (R171-G5-01-B): a firmware-advertised RSDP
+/// distinction is the fail-closed hinge: a firmware-advertised RSDP
 /// that lies (even partially) above the 1 GiB direct map is present-but-
 /// uninspectable → the caller must fail CLOSED; a merely garbage/corrupt readable
 /// hint may fall back to a legacy BIOS scan without weakening isolation.
@@ -640,7 +640,7 @@ unsafe fn validate_rsdp(phys: u64) -> RsdpResult {
         return RsdpResult::Valid(rsdt, 0);
     }
 
-    // RF180-20 FIX: XSDT is consumed only after the complete fixed v2 prefix is
+    // XSDT is consumed only after the complete fixed v2 prefix is
     // inside the declared/checksummed extent. Later ACPI revisions may extend
     // the RSDP, so accept bounded lengths above 36 instead of rejecting them.
     let fixed_v2_len = core::mem::size_of::<RsdpV2>();
@@ -714,7 +714,7 @@ unsafe fn find_dmar_in_sdt(
         return Err(DmarError::InvalidStructure);
     }
     let total_len = header.length as usize;
-    // RF180-20 FIX: cap both checksum bytes and child-pointer work before
+    // cap both checksum bytes and child-pointer work before
     // windowing or traversing the firmware-controlled root table.
     let entry_count = validate_root_table_layout(total_len, entry_width)?;
     // Re-window the whole table and checksum it before trusting any entry.
@@ -755,7 +755,7 @@ unsafe fn scan_bios_rsdp() -> Result<Option<(u64, u64)>, DmarError> {
     Ok(None)
 }
 
-// RF180-39 FIX: keep the distinction between an absent bootloader hint and a
+// Keep the distinction between an absent bootloader hint and a
 // present-but-invalid one after the optional BIOS recovery scan. Only genuine
 // absence may authorize the caller's legacy-DMA path; an advertised ACPI root
 // that cannot be recovered must fail closed.
@@ -872,7 +872,7 @@ unsafe fn parse_dmar_at(
 
     let table = core::slice::from_raw_parts(table_ptr, validated_len);
 
-    // R180-28 FIX, pass 1: validate the complete structure graph, enforce all
+    // FIX, pass 1: validate the complete structure graph, enforce all
     // count/work limits, and calculate the full requested Vec backing storage.
     // This pass performs no heap allocation.
     let plan = scan_dmar_layout(table)?;
@@ -1730,7 +1730,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_39_rsdp_recovery_preserves_fail_closed_provenance() {
+    fn rsdp_recovery_preserves_fail_closed_provenance() {
         let fallback = (0x1234, 0x5678);
 
         assert_eq!(

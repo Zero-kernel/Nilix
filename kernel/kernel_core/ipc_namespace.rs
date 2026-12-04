@@ -52,11 +52,11 @@ pub const MAX_IPC_NS_LEVEL: u8 = 32;
 /// CLONE_NEWIPC flag for clone/unshare
 pub const CLONE_NEWIPC: u64 = 0x0800_0000;
 
-/// R76-2 FIX: Maximum number of IPC namespaces allowed system-wide.
+/// Maximum number of IPC namespaces allowed system-wide.
 /// Prevents DoS via namespace exhaustion.
 pub const MAX_IPC_NS_COUNT: u32 = 1024;
 
-/// R76-2 FIX: Current IPC namespace count (root starts at 1).
+/// Current IPC namespace count (root starts at 1).
 static IPC_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 
 // ============================================================================
@@ -68,7 +68,7 @@ static IPC_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 pub enum IpcNsError {
     /// Maximum namespace depth exceeded
     MaxDepthExceeded,
-    /// R76-2 FIX: Maximum system-wide namespace count exceeded
+    /// Maximum system-wide namespace count exceeded
     MaxNamespaces,
     /// Namespace not found
     NotFound,
@@ -76,9 +76,9 @@ pub enum IpcNsError {
     PermissionDenied,
     /// Invalid namespace state
     InvalidState,
-    /// R112-2 FIX: Namespace ID counter overflow (u64 exhausted)
+    /// Namespace ID counter overflow (u64 exhausted)
     NamespaceIdOverflow,
-    /// R112-2 FIX: IPC key counter overflow (u64 exhausted)
+    /// IPC key counter overflow (u64 exhausted)
     KeyOverflow,
     /// Namespace object admission/allocation failed.
     OutOfMemory,
@@ -435,7 +435,7 @@ mod tests {
     };
 
     #[test]
-    fn ksa003_ipc_constructor_failures_and_lifetime() {
+    fn ipc_constructor_failures_and_lifetime() {
         let root = Arc::new(IpcNamespace::new_root());
         check_constructor(
             |context| IpcNamespace::new_child_with_context(Arc::clone(&root), context),
@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_ipc_depth_retains_and_releases_parents() {
+    fn ipc_depth_retains_and_releases_parents() {
         check_depth(
             Arc::new(IpcNamespace::new_root()),
             MAX_IPC_NS_LEVEL,
@@ -463,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_ipc_concurrent_limit() {
+    fn ipc_concurrent_limit() {
         let root = Arc::new(IpcNamespace::new_root());
         check_concurrent(|context| {
             IpcNamespace::new_child_with_context(Arc::clone(&root), context)

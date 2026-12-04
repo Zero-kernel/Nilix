@@ -17,7 +17,7 @@ use x86_64::{
     VirtAddr,
 };
 
-// R93-6 FIX: Import cgroup module for memory accounting
+// Import cgroup module for memory accounting
 use crate::cgroup;
 use crate::syscall::SyscallError;
 
@@ -37,7 +37,7 @@ pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_E000;
 /// 用户栈保留窗口大小（默认 8MB，含低端 1 页守护，对齐 Linux x86_64 默认 RLIMIT_STACK）
 pub const USER_STACK_SIZE: usize = 0x80_0000;
 
-/// M0-7 SLICE 5: Eager-mapped top region size (16 KB = 4 pages).
+/// Eager-mapped top region size (16 KB = 4 pages).
 ///
 /// The top of the user stack is eagerly mapped to back initial stack usage
 /// (argc/argv/envp/auxv in build_initial_user_stack, signal frames in
@@ -50,7 +50,7 @@ pub const USER_STACK_SIZE: usize = 0x80_0000;
 /// - Page-aligned for clean geometry
 pub const USER_STACK_EAGER_SIZE: usize = 16 * 1024; // 16 KB = 4 pages
 
-/// M0-7: 用户栈低端永久未映射的守护页大小（1×4 KiB）。
+/// 用户栈低端永久未映射的守护页大小（1×4 KiB）。
 ///
 /// 栈向下溢出落入该页 → not-present 的用户态写缺页 → 经 `interrupts.rs` 既有的
 /// 用户 SIGSEGV 路径终止进程，而非静默破坏其下的 brk/堆。守护页必须是「完全
@@ -61,7 +61,7 @@ pub const USER_STACK_GUARD_SIZE: usize = 0x1000;
 /// 页大小
 const PAGE_SIZE: usize = 0x1000;
 
-/// N2.1 / N4: Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
+/// Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
 ///
 /// Raised to 64 MiB (supporting full compiler backends such as GCC `cc1` at ~41 MiB)
 /// by backing images larger than `EXEC_IMAGE_HEAP_FAST_BYTES` with physical 4 KiB
@@ -74,14 +74,14 @@ pub const MAX_EXEC_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// kernel heap alongside argv/envp/stack staging.
 pub const EXEC_IMAGE_HEAP_FAST_BYTES: usize = 64 * 1024;
 
-/// N2.1 / N4: Maximum pages per single ELF `PT_LOAD` segment.
+/// Maximum pages per single ELF `PT_LOAD` segment.
 ///
 /// Raised from 4096 pages (16 MiB) to 16384 pages (64 MiB) so large compiler
 /// `.text` segments (e.g. GCC `cc1` ~26.4 MiB) load cleanly while rollback
 /// tracking stays O(segments) (`<= 528` bytes total).
 pub const MAX_ELF_SEGMENT_PAGES: usize = 16384;
 
-/// N2.1 / N4: Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
+/// Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
 /// ELF binary (32768 pages = 128 MiB) so a crafted binary with `MAX_ELF_LOAD_SEGMENTS`
 /// max-sized segments cannot exhaust physical memory in a single exec.
 pub const MAX_ELF_TOTAL_PAGES: usize = 32768;
@@ -89,22 +89,22 @@ pub const MAX_ELF_TOTAL_PAGES: usize = 32768;
 /// Maximum `PT_LOAD` segments permitted in one ELF binary.
 pub const MAX_ELF_LOAD_SEGMENTS: usize = 32;
 
-/// N3.3: Default load base for `ET_DYN` PIE main executables (1 GiB).
+/// Default load base for `ET_DYN` PIE main executables (1 GiB).
 ///
 /// Placed well above `USER_BASE` (4 MiB) and well below `DEFAULT_MMAP_BASE`
 /// (64 GiB), leaving ~63 GiB of contiguous `brk` headroom without colliding
 /// with the upward-growing `mmap` allocator or the user stack window.
 pub const PIE_LOAD_BASE: usize = 0x0000_0000_4000_0000;
 
-/// N3.3: Default load base for `ET_DYN` dynamic linker (`PT_INTERP`) images
+/// Default load base for `ET_DYN` dynamic linker (`PT_INTERP`) images
 /// (e.g. `/lib/ld-musl-x86_64.so.1`), placed in the standard high lower-half
 /// range well above `DEFAULT_MMAP_BASE` and well below `USER_STACK_TOP`.
 pub const INTERP_LOAD_BASE: usize = 0x0000_7F00_0000_0000;
 
-/// N3.3: Maximum length (including NUL terminator) of a `PT_INTERP` pathname.
+/// Maximum length (including NUL terminator) of a `PT_INTERP` pathname.
 pub const MAX_ELF_INTERP_PATH_LEN: usize = 256;
 
-/// N3.4: Reserved virtual-address window size for randomized `[vvar, vdso]`
+/// Reserved virtual-address window size for randomized `[vvar, vdso]`
 /// mappings immediately below the user-stack guard page (2 MiB = 256 paired
 /// 8 KiB slots = 8 bits of vDSO ASLR entropy).
 pub const VDSO_REGION_SIZE: usize = 0x20_0000;
@@ -131,7 +131,7 @@ struct MappedRange {
     page_count: usize,
 }
 
-/// N2.4: Optional setuid/setgid bits captured from the executable's inode at
+/// Optional setuid/setgid bits captured from the executable's inode at
 /// `execve(59)` resolution time (host UID/GID; mapped into the caller's user
 /// namespace and gated on `!no_new_privs` before commit).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -148,7 +148,7 @@ enum ExecImageStorage {
     },
 }
 
-/// N2.1 + N2.4: Executable image buffer backing `execve(59)` and `spawn_image(517)`.
+/// Executable image buffer backing `execve(59)` and `spawn_image(517)`.
 ///
 /// Images up to `EXEC_IMAGE_HEAP_FAST_BYTES` (64 KiB) use a regular heap `Vec<u8>`.
 /// Larger images up to `MAX_EXEC_IMAGE_BYTES` (16 MiB) are backed by individual
@@ -543,7 +543,7 @@ struct Elf64Header {
     phnum: u16,
 }
 
-/// N3.3: Compute load bias for an `ET_EXEC` or `ET_DYN` ELF image.
+/// Compute load bias for an `ET_EXEC` or `ET_DYN` ELF image.
 #[inline]
 pub const fn compute_load_bias(e_type: u16, is_interp: bool) -> usize {
     match e_type {
@@ -617,7 +617,7 @@ fn parse_and_validate_elf64_header<S: ElfImageSource + ?Sized>(
     let phentsize = u16::from_le_bytes([hdr[54], hdr[55]]);
     let phnum = u16::from_le_bytes([hdr[56], hdr[57]]);
 
-    // R172-02 FIX: bound and 8-byte align the program-header table before
+    // Bound and 8-byte align the program-header table before
     // iterating program headers.
     if phnum != 0 {
         if phentsize as usize != ELF64_PHDR_SIZE {
@@ -646,7 +646,7 @@ fn parse_and_validate_elf64_header<S: ElfImageSource + ?Sized>(
     })
 }
 
-/// N3.3: Extract the `PT_INTERP` interpreter path from an [`ExecImage`], if present.
+/// Extract the `PT_INTERP` interpreter path from an [`ExecImage`], if present.
 pub fn parse_elf_interp(image: &ExecImage) -> Result<Option<alloc::string::String>, ElfLoadError> {
     parse_elf_interp_source(image)
 }
@@ -765,13 +765,13 @@ pub enum ElfLoadError {
     OutOfBounds,
     /// 物理内存不足
     OutOfMemory,
-    /// R93-6 FIX: Cgroup memory limit exceeded
+    /// Cgroup memory limit exceeded
     CgroupLimitExceeded,
-    /// R154-5 FIX: Too many PT_LOAD segments (DoS prevention)
+    /// Too many PT_LOAD segments (DoS prevention)
     TooManySegments,
-    /// R154-12 FIX: PT_LOAD segments have overlapping virtual address ranges
+    /// PT_LOAD segments have overlapping virtual address ranges
     OverlappingSegments,
-    /// R155-16 FIX: Segment vaddr+memsz arithmetic overflow
+    /// Segment vaddr+memsz arithmetic overflow
     InvalidSegment,
 }
 
@@ -779,29 +779,29 @@ pub enum ElfLoadError {
 pub struct ElfLoadResult {
     /// 主程序入口点地址（写入 auxv `AT_ENTRY`，PIE 已含 `PIE_LOAD_BASE` 偏移）
     pub entry: u64,
-    /// N3.3: 动态链接器 (`PT_INTERP`) 入口点地址；存在时作为 Ring-3 初始 `RIP`
+    /// 动态链接器 (`PT_INTERP`) 入口点地址；存在时作为 Ring-3 初始 `RIP`
     pub interp_entry: Option<u64>,
-    /// N3.3: 动态链接器装载基址（写入 auxv `AT_BASE`；静态可执行文件为 `0`）
+    /// 动态链接器装载基址（写入 auxv `AT_BASE`；静态可执行文件为 `0`）
     pub interp_base: u64,
     /// 用户栈初始写入上界（16B 对齐，N3.4 栈 ASLR 随机化后 `<= USER_STACK_TOP - 16`）
     pub user_stack_top: u64,
-    /// N3.4: 当前进程页对齐的用户栈逻辑上界（`<= USER_STACK_TOP`，供 `RLIMIT_STACK` 按需扩展计算）
+    /// 当前进程页对齐的用户栈逻辑上界（`<= USER_STACK_TOP`，供 `RLIMIT_STACK` 按需扩展计算）
     pub stack_top: u64,
-    /// N3.4: 当前进程启动时 eager 映射的用户栈最低 VA（初始化 `MmState::stack_floor_committed`）
+    /// 当前进程启动时 eager 映射的用户栈最低 VA（初始化 `MmState::stack_floor_committed`）
     pub stack_floor: u64,
-    /// N3.4: 只读 `vvar` 时钟共享页用户 VA（`vdso_va - 0x1000`）
+    /// 只读 `vvar` 时钟共享页用户 VA（`vdso_va - 0x1000`）
     pub vvar_va: usize,
-    /// N3.4: 只读可执行 vDSO ELF 用户 VA（写入 auxv `AT_SYSINFO_EHDR`）
+    /// 只读可执行 vDSO ELF 用户 VA（写入 auxv `AT_SYSINFO_EHDR`）
     pub vdso_va: usize,
     /// 堆起始地址（主程序 BSS 末尾，页对齐 — 永远不取自解释器段）
     ///
     /// 这是 brk(0) 的初始返回值，也是 brk_start 的初始值。
     /// 计算为主程序所有 PT_LOAD 段中 (vaddr + memsz) 的最大值，向上对齐到页边界。
     pub brk_start: usize,
-    /// R125-1 FIX: Total bytes charged to the process's cgroup during ELF
+    /// Total bytes charged to the process's cgroup during ELF
     /// loading (main + interp segments + stack, page-aligned).
     pub charged_bytes: u64,
-    /// M2-1 SLICE-4d: intermediate PT/PD/PDPT frame identities built for this AS.
+    /// Intermediate PT/PD/PDPT frame identities built for this AS.
     pub pt_frames: Vec<PhysFrame<Size4KiB>>,
     /// M0 #1 (auxv): user-space virtual address of the `Elf64_Phdr` array (AT_PHDR).
     pub phdr: u64,
@@ -809,7 +809,7 @@ pub struct ElfLoadResult {
     pub phent: u16,
     /// M0 #1 (auxv): `e_phnum` (AT_PHNUM) — number of program-header entries.
     pub phnum: u16,
-    /// N3.3: Page-aligned `[page_base, page_end)` spans of all loaded `PT_LOAD`
+    /// Page-aligned `[page_base, page_end)` spans of all loaded `PT_LOAD`
     /// segments (main + interpreter) so `sys_mprotect` can enforce `PT_GNU_RELRO`.
     pub loaded_segments: Vec<(usize, usize)>,
 }
@@ -831,7 +831,7 @@ pub fn load_elf(image: &[u8], cgroup_id: cgroup::CgroupId) -> Result<ElfLoadResu
     load_elf_source_with_interp(image, None::<&[u8]>, cgroup_id, USER_STACK_EAGER_SIZE)
 }
 
-/// N2.1: Load an ELF64 executable from an [`ExecImage`] (either heap-backed or
+/// Load an ELF64 executable from an [`ExecImage`] (either heap-backed or
 /// physical-frame-backed up to `MAX_EXEC_IMAGE_BYTES` = 16 MiB).
 pub fn load_elf_image(
     image: &ExecImage,
@@ -840,7 +840,7 @@ pub fn load_elf_image(
     load_elf_source_with_interp(image, None::<&ExecImage>, cgroup_id, USER_STACK_EAGER_SIZE)
 }
 
-/// N3.3: Load an ELF64 executable (`ET_EXEC` or `ET_DYN` PIE) together with an
+/// Load an ELF64 executable (`ET_EXEC` or `ET_DYN` PIE) together with an
 /// optional `PT_INTERP` dynamic linker image into the current address space.
 pub fn load_elf_image_with_interp(
     image: &ExecImage,
@@ -1112,7 +1112,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
         }
     }
 
-    // N3.4: Reserve space for up to 4 intermediate PT frames, then map the
+    // Reserve space for up to 4 intermediate PT frames, then map the
     // randomized read-only [vvar, vdso] pair as the final fallible step.
     if pt_frames_acc.try_reserve(4).is_err() {
         rollback_all_mappings(&mut all_mappings, cgroup_id);
@@ -1287,7 +1287,7 @@ pub fn validate_elf_image(image: &[u8]) -> Result<(), ElfLoadError> {
     validate_elf_source(image)
 }
 
-/// N2.1: Pure pre-flight validation for an [`ExecImage`] (heap or frame-backed).
+/// Pure pre-flight validation for an [`ExecImage`] (heap or frame-backed).
 pub fn validate_exec_image(image: &ExecImage) -> Result<(), ElfLoadError> {
     validate_elf_source(image)
 }
@@ -1345,7 +1345,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
         .ok_or(ElfLoadError::OutOfBounds)?
         / PAGE_SIZE;
 
-    // N2.1: enforce both per-segment (16 MiB) and per-binary aggregate (32 MiB)
+    // Enforce both per-segment (16 MiB) and per-binary aggregate (32 MiB)
     // page ceilings before touching cgroup charges or allocating frames.
     let _ = check_segment_page_budget(page_count, accumulated_pages)?;
 
@@ -1453,7 +1453,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
     Ok((charge_bytes, page_count, frame_alloc.take_pt_frames()))
 }
 
-/// M0-7 SLICE 5: the user-stack map geometry — SINGLE source of truth for BOTH the
+/// The user-stack map geometry — SINGLE source of truth for BOTH the
 /// loader (`allocate_user_stack_tracked`) and tests.
 ///
 /// Returns `(stack_base, usable_base, eager_floor, eager_page_count)`:
@@ -1480,7 +1480,7 @@ pub(crate) const fn user_stack_layout() -> (usize, usize, usize, usize) {
     (stack_base, usable_base, eager_floor, eager_page_count)
 }
 
-/// M0-7 slice 2 (SLICE 1+2): the SINGLE SOURCE of the architectural user-stack window
+/// (SLICE 1+2): the SINGLE SOURCE of the architectural user-stack window
 /// `[stack_base, USER_STACK_TOP)` — **guard-INCLUSIVE** (`stack_base = USER_STACK_TOP -
 /// USER_STACK_SIZE`, the SAME ceiling the `OverlapWithStack` segment guards at
 /// `:323`/`:495`/`:597` already enforce, NOT the `guard_top`/`usable_base` floor).
@@ -1496,7 +1496,7 @@ pub(crate) const fn user_stack_window() -> (usize, usize) {
     (stack_base, USER_STACK_TOP as usize)
 }
 
-/// M0-7 / R172-X-F2 / R178-13 FIX: the lowest ACTUALLY-MAPPED user-stack VA after exec.
+/// The lowest ACTUALLY-MAPPED user-stack VA after exec.
 ///
 /// Returns the eager region floor (`USER_STACK_TOP - USER_STACK_EAGER_SIZE`), which is
 /// the lowest VA that `allocate_user_stack_tracked` actually maps. This is the correct
@@ -1520,7 +1520,7 @@ pub const fn user_stack_mapped_floor() -> u64 {
     eager_floor as u64
 }
 
-/// N3.4: Reserved virtual-address window for randomized `[vvar, vdso]` mappings,
+/// Reserved virtual-address window for randomized `[vvar, vdso]` mappings,
 /// separated from the user-stack guard page by one unmapped 4 KiB guard page.
 pub const fn vdso_reserved_window() -> (usize, usize) {
     let end = user_stack_window().0 - PAGE_SIZE;
@@ -1528,7 +1528,7 @@ pub const fn vdso_reserved_window() -> (usize, usize) {
     (start, end)
 }
 
-/// GAP-5 exec step 2 + N3.4: the range user mappings (`mmap`, `mremap`, `brk`,
+/// exec step 2 + N3.4: the range user mappings (`mmap`, `mremap`, `brk`,
 /// `mprotect`, `madvise`, `mlock`) must stay out of: the randomized vDSO/vvar
 /// window, the 1-page gap, the user stack window, and the `EXEC_STUB_VA` page
 /// just above `USER_STACK_TOP`.
@@ -1538,7 +1538,7 @@ pub const fn user_mapping_reserved_window() -> (usize, usize) {
     (vdso_start, stack_end + PAGE_SIZE)
 }
 
-/// R178-13 FIX: the lowest VA that COULD be mapped (guard-exclusive, the usable base).
+/// The lowest VA that COULD be mapped (guard-exclusive, the usable base).
 ///
 /// This is the absolute lower bound for `try_grow_user_stack` — a fault below this
 /// would alias the guard page or the brk heap. The grow logic at `syscall.rs:10800`
@@ -1553,7 +1553,7 @@ pub const fn user_stack_usable_floor() -> u64 {
     user_stack_window().0 as u64 + USER_STACK_GUARD_SIZE as u64
 }
 
-/// M0-7 item7 SLICE 4 / R178-13 FIX: the lowest VA a user main-stack demand-grow may
+/// item7 SLICE 4 / R178-13 FIX: the lowest VA a user main-stack demand-grow may
 /// descend to, derived from the soft `RLIMIT_STACK` `rlim_cur` (bytes). Used by
 /// `try_grow_user_stack` to bound a grow request.
 ///
@@ -1567,14 +1567,14 @@ pub const fn user_stack_usable_floor() -> u64 {
 /// partial-page limit yields a SMALLER growable region) and page-aligned because
 /// `USER_STACK_TOP` and the aligned extent are both page multiples.
 ///
-/// R178-13: Returned floor is in `[user_stack_usable_floor(), USER_STACK_TOP]` and is
+/// Returned floor is in `[user_stack_usable_floor(), USER_STACK_TOP]` and is
 /// clamped to never go below the architectural usable floor (guard-exclusive). With the
 /// default `rlim_cur == SIZE - GUARD`, it equals `user_stack_usable_floor()` exactly.
 pub(crate) fn stack_grow_floor(rlim_cur: u64) -> usize {
     stack_grow_floor_from(USER_STACK_TOP as usize, rlim_cur)
 }
 
-/// N3.4: Stack-ASLR-aware variant of [`stack_grow_floor`] that measures
+/// Stack-ASLR-aware variant of [`stack_grow_floor`] that measures
 /// `RLIMIT_STACK` downward from the process's randomized page-aligned `stack_top`,
 /// clamped to never go below `user_stack_usable_floor()` or above `stack_top`.
 pub(crate) fn stack_grow_floor_from(stack_top: usize, rlim_cur: u64) -> usize {
@@ -1589,7 +1589,7 @@ pub(crate) fn stack_grow_floor_from(stack_top: usize, rlim_cur: u64) -> usize {
     let extent_pages = (extent & !((PAGE_SIZE as u64) - 1)) as usize;
     let computed_floor = clamped_top.saturating_sub(extent_pages);
 
-    // R178-13 FIX: Clamp to architectural hard floor (guard-exclusive usable base).
+    // Clamp to architectural hard floor (guard-exclusive usable base).
     // Prevents RLIMIT_STACK from pushing below the guard page or into brk heap.
     let hard_floor = user_stack_usable_floor() as usize;
     if computed_floor < hard_floor {
@@ -1599,7 +1599,7 @@ pub(crate) fn stack_grow_floor_from(stack_top: usize, rlim_cur: u64) -> usize {
     }
 }
 
-/// M0-7 self-test: pin the eager user-stack map geometry so a regression to the `+1`
+/// self-test: pin the eager user-stack map geometry so a regression to the `+1`
 /// "anti-guard" (a page above `USER_STACK_TOP`) or a forgotten guard carve fails
 /// `make test`. Pure — exercises the loader's own `user_stack_layout` helper.
 pub fn run_user_stack_guard_range_self_test() {
@@ -1610,20 +1610,20 @@ pub fn run_user_stack_guard_range_self_test() {
         USER_STACK_GUARD_SIZE,
         "guard page must be exactly USER_STACK_GUARD_SIZE at the window low end"
     );
-    // M0-7 SLICE 5: Exactly USER_STACK_EAGER_SIZE / PAGE_SIZE pages are eagerly mapped (4 pages = 16KB).
+    // Exactly USER_STACK_EAGER_SIZE / PAGE_SIZE pages are eagerly mapped (4 pages = 16KB).
     assert_eq!(
         eager_page_count,
         USER_STACK_EAGER_SIZE / PAGE_SIZE,
         "eager page_count must be USER_STACK_EAGER_SIZE / PAGE_SIZE"
     );
-    // M0-7 SLICE 5: The topmost eager page ends EXACTLY at USER_STACK_TOP.
+    // The topmost eager page ends EXACTLY at USER_STACK_TOP.
     // The eager region is [eager_floor, USER_STACK_TOP).
     assert_eq!(
         eager_floor + eager_page_count * PAGE_SIZE,
         USER_STACK_TOP as usize,
         "top eager page must end exactly at USER_STACK_TOP (no page above the window)"
     );
-    // M0-7 SLICE 5: The eager map stays strictly inside the reserved window.
+    // The eager map stays strictly inside the reserved window.
     // The eager region [eager_floor, USER_STACK_TOP) is above the guard and below USER_STACK_TOP.
     assert!(
         usable_base == stack_base + USER_STACK_GUARD_SIZE
@@ -1643,7 +1643,7 @@ pub fn run_user_stack_guard_range_self_test() {
 /// # Returns
 ///
 /// 成功返回 Ok(charged_bytes)，失败时调用方负责使用 tracked 进行全局回滚。
-/// R125-1 FIX: Returns the number of bytes charged to the cgroup for the
+/// Returns the number of bytes charged to the cgroup for the
 /// stack so the caller can accumulate the total for exec rollback.
 /// N4: Compute `(eager_floor, eager_page_count, clamped_top, initial_rsp)` for
 /// `allocate_user_stack_tracked`, growing the initial eager mapping beyond
@@ -1664,7 +1664,7 @@ pub(crate) fn compute_eager_stack_window(
         return Err(ElfLoadError::OutOfMemory);
     }
 
-    // N3.4 + N4: Clamp the 16-byte-aligned randomized top inside the usable
+    // + N4: Clamp the 16-byte-aligned randomized top inside the usable
     // stack window, leaving at least `required_bytes + 16` above the guard page.
     let min_top = (usable_base + required_bytes + 16) as u64;
     let clamped_top = (effective_top & !0xFu64).clamp(min_top, USER_STACK_TOP);
@@ -1816,7 +1816,7 @@ fn rollback_all_mappings(tracked: &mut Vec<MappedRange>, cgroup_id: cgroup::Cgro
 }
 
 /// 打印 ELF 文件信息（调试用）
-// R163-21 FIX: Use Debug level — Info-level VA disclosure aids ASLR bypass.
+// Use Debug level — Info-level VA disclosure aids ASLR bypass.
 pub fn print_elf_info(image: &[u8]) {
     if let Ok(hdr) = parse_and_validate_elf64_header(image) {
         klog!(Debug, "=== ELF Info ===");
@@ -1879,7 +1879,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_1_exec_image_append_read_and_e2big_limits() {
+    fn exec_image_append_read_and_e2big_limits() {
         assert_eq!(MAX_EXEC_IMAGE_BYTES, 64 * 1024 * 1024);
         assert!(MAX_EXEC_IMAGE_BYTES > 256 * 1024);
 
@@ -1920,7 +1920,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_1_elf_segment_and_total_page_budgets() {
+    fn elf_segment_and_total_page_budgets() {
         assert_eq!(MAX_ELF_SEGMENT_PAGES, 16384);
         assert_eq!(MAX_ELF_TOTAL_PAGES, 32768);
 
@@ -1948,7 +1948,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_1_validate_large_elf_and_phdr_bounds() {
+    fn validate_large_elf_and_phdr_bounds() {
         let len = 300 * 1024;
         let bytes = build_synthetic_elf64(len, USER_BASE as u64, len as u64, 2 * 1024 * 1024);
         let img = ExecImage::from_vec(bytes);
@@ -1958,7 +1958,7 @@ mod tests {
         let phdr_va = compute_phdr_va_from_source(&img, &hdr, 0);
         assert_eq!(phdr_va, USER_BASE as u64 + 64);
 
-        // R172-02: bad e_phentsize and unaligned e_phoff still fail closed.
+        // Bad e_phentsize and unaligned e_phoff still fail closed.
         let mut bad_entsize = build_synthetic_elf64(256, USER_BASE as u64, 256, 4096);
         bad_entsize[54..56].copy_from_slice(&52u16.to_le_bytes());
         assert!(matches!(
@@ -1975,7 +1975,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_3_pie_et_dyn_and_pt_interp_parser_contract() {
+    fn pie_et_dyn_and_pt_interp_parser_contract() {
         // Build an ET_DYN PIE image with PT_LOAD at vaddr=0 and PT_INTERP pointing
         // to `/lib/ld-musl-x86_64.so.1\0`.
         let interp = b"/lib/ld-musl-x86_64.so.1\0";

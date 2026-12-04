@@ -136,7 +136,7 @@ fn main() -> Result<()> {
 
         // A failed execution is normally transient (QEMU startup, transport,
         // or guest protocol).  Count and continue instead of aborting the
-        // entire fuzzing session on the first such fault (U58-2).
+        // entire fuzzing session on the first such fault.
         let execution = match executor.execute(&program) {
             Ok(execution) => execution,
             Err(error) => {
@@ -214,7 +214,7 @@ static NEXT_CRASH_ID: AtomicU64 = AtomicU64::new(1);
 /// Persist a crash reproducer without ever replacing an existing artifact.
 /// Timestamp seconds are not unique enough for a fast fuzzer; an atomic
 /// sequence plus `create_new` gives both readable names and a race-safe
-/// no-clobber guarantee (U58-3).
+/// no-clobber guarantee.
 fn save_crash_program(crash_dir: &std::path::Path, program: &SyscallProgram) -> Result<PathBuf> {
     let data = program.canonical_json()?;
     let timestamp_nanos = std::time::SystemTime::now()

@@ -25,7 +25,7 @@
 #      their success marker (real Ring-3 dispatch, validation, and copy paths).
 #   4. the process exits CLEANLY: "Process N ... exit code 0" on serial.
 #   5. NO NX-violation instruction-fetch #PF occurred (the
-#      D1-BOOT-NX-KASLR-LAYOUT signature `v=0e e=0011` in the QEMU `-d int` log).
+#      signature `v=0e e=0011` in the QEMU `-d int` log).
 #   6. NO kernel panic on serial.
 #
 # `cpu_reset` markers are captured for triage but NOT hard-gated: a healthy
@@ -50,7 +50,7 @@ source "$ROOT/scripts/ci/qemu_run.sh"
 # (so `bash scripts/gates/boot/musl_check.sh esp` works the same from anywhere), absolute kept.
 ESP="${1:-$ROOT/esp}"
 case "$ESP" in /*) ;; *) ESP="$ROOT/$ESP" ;; esac
-# Default 900s: the boot self-test suite + the Ring-3 poll/select smoke (M0-6) push
+# Default 900s: the boot self-test suite + the Ring-3 poll/select smoke push
 # the clean-exit marker past the old 25s limit on a loaded remote. Completion
 # mode retains this deadline but exits after cleanup and the diagnostic tail;
 # window mode keeps the full duration. Both recheck complete final logs.
@@ -67,23 +67,23 @@ fi
 # treated as a regex quantifier.
 MUSL_PRINTF_MARKER='42 * 2 = 84'
 MUSL_SUCCESS_MARKER='musl libc test passed!'
-# M0-6 poll/select Ring-3 smoke marker: printed only if poll/select/ppoll all
+# poll/select Ring-3 smoke marker: printed only if poll/select/ppoll all
 # ran to the expected results end-to-end (dispatch + copy-in/out + timeout casts).
 MUSL_POLL_MARKER='MUSL-POLL-OK'
-# RF180-27/RF180-51 socket marker: printed only after zero-length sendto/recvfrom
+# socket marker: printed only after zero-length sendto/recvfrom
 # validate flags/fds/type, unconnected TCP empty send reports ENOTCONN, TCP empty
 # receive succeeds without mutation, missing UDP destination reports
 # EDESTADDRREQ, and a parseable header-only UDP datagram reaches the production
 # default-deny firewall as EPERM rather than malformed-buffer EINVAL.
 MUSL_SOCKET_ZERO_MARKER='MUSL-SOCKET-ZERO-OK'
-# D2-ABI-STAT-LAYOUT markers: printed only if the kernel emits the exact Linux
+# markers: printed only if the kernel emits the exact Linux
 # x86-64 struct stat (144B) / new_utsname (390B) wire layouts — stat("/") is
 # S_ISDIR with zeroed pad/reserved bytes (0x5a-prefilled buffer), a pipe fd
 # fstats as S_IFIFO, and uname fills domainname with "(none)".
 MUSL_STAT_MARKER='MUSL-STAT-OK'
 MUSL_UNAME_MARKER='MUSL-UNAME-OK'
 MUSL_SHARED_MMAP_MARKER='MUSL-SHARED-MMAP-OK'
-# GAP-5 slice 4: musl pthread_create/join workload (pthread_probe.c).
+# Musl pthread_create/join workload (pthread_probe.c).
 MUSL_PTHREAD_MARKER='MUSL-PTHREAD-OK'
 # Accept both the sys_exit ("exited with code") and reaper ("terminated with
 # exit code") phrasings; the musl Ring-3 path emits the latter.

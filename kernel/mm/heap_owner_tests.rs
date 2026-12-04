@@ -245,7 +245,7 @@ fn owner_transfer_failure_and_stale_preparation_preserve_both_owners() {
 }
 
 #[test]
-fn n3_7_exec_peak_contention_and_scaled_uid_total_budget() {
+fn exec_peak_contention_and_scaled_uid_total_budget() {
     let _serial = TEST_LEDGER_LOCK.lock();
     publish();
     let before = snapshot();

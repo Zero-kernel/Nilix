@@ -1,4 +1,4 @@
-//! R140-6 FIX: FIPS Mode State for the Security Crate
+//! FIPS Mode State for the Security Crate
 //!
 //! Stores the canonical FIPS mode flag so that cryptographic primitives in the
 //! `security` crate (e.g., `rng::fill_random`) can enforce FIPS policy without
@@ -25,7 +25,7 @@ pub enum FipsState {
 /// Global FIPS mode flag (sticky once enabled).
 static FIPS_MODE: AtomicU8 = AtomicU8::new(FipsState::Disabled as u8);
 
-/// RF178-22 FIX: One atomic linearizes admission against transition closure.
+/// One atomic linearizes admission against transition closure.
 /// The high bit closes admission; the remaining bits count active operations.
 static NON_FIPS_GATE: AtomicUsize = AtomicUsize::new(0);
 const GATE_CLOSED: usize = 1usize << (usize::BITS - 1);
@@ -33,7 +33,7 @@ const GATE_ACTIVE_MASK: usize = GATE_CLOSED - 1;
 
 /// Get the current FIPS state.
 ///
-/// R94-3 FIX: Fail-closed on corruption — unknown/corrupted atomic values
+/// Fail-closed on corruption — unknown/corrupted atomic values
 /// return `Failed` instead of `Disabled`.
 #[inline]
 pub fn fips_state() -> FipsState {
@@ -93,7 +93,7 @@ pub(crate) fn begin_non_fips_operation() -> Result<NonFipsOperationGuard, FipsSt
 /// Enforces monotonic transitions: once Enabled or Failed, the state cannot
 /// be reverted to Disabled (Codex review: prevents accidental/malicious downgrade).
 ///
-/// R141-6 FIX: Uses compare_exchange instead of separate load+store to
+/// Uses compare_exchange instead of separate load+store to
 /// eliminate a theoretical race where two concurrent callers both read
 /// Disabled and store different values. In practice, the compliance crate's
 /// FIPS_ENABLING spinlock serializes callers, but CAS is defense-in-depth.

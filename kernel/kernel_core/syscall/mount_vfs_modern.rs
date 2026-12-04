@@ -1,4 +1,4 @@
-//! Wave 8: Modern Linux 5.x/6.x P2 syscalls (18 handlers alongside 4 Futex2
+//! Modern Linux 5.x/6.x P2 syscalls (18 handlers alongside 4 Futex2
 //! handlers in `futex.rs`, total 22 P2 syscalls -> 307/386):
 //! - New Mount API (10): `open_tree(428)`, `move_mount(429)`, `fsopen(430)`,
 //!   `fsconfig(431)`, `fsmount(432)`, `fspick(433)`, `mount_setattr(442)`,
@@ -9,7 +9,7 @@
 
 use super::*;
 
-const CAP_SYS_ADMIN_P2: u32 = 21;
+const CAP_SYS_ADMIN: u32 = 21;
 const O_CLOEXEC_U32: u32 = 0o200_0000;
 const O_PATH_U32: u32 = 0o1000_0000;
 const O_NOFOLLOW_U32: u32 = 0o400_000;
@@ -214,7 +214,7 @@ fn require_root_cap_sys_admin() -> Result<bool, SyscallError> {
         let proc = process.lock();
         let creds_arc = proc.shared_credentials();
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-        Ok(proc.user_ns.is_root() && creds.has_cap(CAP_SYS_ADMIN_P2))
+        Ok(proc.user_ns.is_root() && creds.has_cap(CAP_SYS_ADMIN))
     })
     .ok_or(SyscallError::ESRCH)??;
     if !ok {
@@ -292,7 +292,7 @@ pub(super) fn sys_fspick(dfd: i32, path: *const u8, flags: u32) -> SyscallResult
         return Err(SyscallError::EINVAL);
     }
     require_root_cap_sys_admin()?;
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     let follow = (flags & FSPICK_SYMLINK_NOFOLLOW) == 0;
     let empty_path = (flags & FSPICK_EMPTY_PATH) != 0;
     let target_path = if path.is_null() {
@@ -524,7 +524,7 @@ pub(super) fn sys_open_tree(dfd: i32, filename: *const u8, flags: u32) -> Syscal
 
     if (flags & OPEN_TREE_CLONE) != 0 {
         require_root_cap_sys_admin()?;
-        let cb = get_vfs_wave8_callbacks()?;
+        let cb = get_vfs_modern_mount_callbacks()?;
         let recursive = (flags & AT_RECURSIVE_U32) != 0;
         let pinned_tree = if filename.is_null() {
             if !empty_path {
@@ -614,7 +614,7 @@ pub(super) fn sys_move_mount(
         return Err(SyscallError::EINVAL);
     }
     require_root_cap_sys_admin()?;
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     let mount_cb = get_vfs_extended_callbacks()?;
 
     let to_follow = (flags & MOVE_MOUNT_T_SYMLINKS) != 0;
@@ -795,7 +795,7 @@ pub(super) fn sys_mount_setattr(
     if attr.userns_fd != 0 {
         return Err(SyscallError::EOPNOTSUPP);
     }
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     let recursive = (flags & AT_RECURSIVE_U32) != 0;
     if path.is_null() {
         if (flags & AT_EMPTY_PATH_U32) == 0 {
@@ -853,7 +853,7 @@ pub(super) fn sys_statmount(
     let capped = bufsize.min(16 * 1024);
     let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, capped)
         .map_err(|_| SyscallError::ENOMEM)?;
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     let written = (cb.statmount)(req.mnt_id, req.param, kbuf.as_mut_slice())?;
     copy_to_user(buf, &kbuf.as_slice()[..written])?;
     Ok(0)
@@ -888,7 +888,7 @@ pub(super) fn sys_listmount(
     for _ in 0..cap_n {
         out.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
     }
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     let count = (cb.listmount)(
         req.mnt_id,
         req.param,
@@ -984,7 +984,7 @@ pub(super) fn sys_process_madvise(
             let Ok(c) = c_arc.try_read().ok_or(()) else {
                 return false;
             };
-            (p.user_ns.is_root() && (c.has_cap(19) || c.has_cap(CAP_SYS_ADMIN_P2)))
+            (p.user_ns.is_root() && (c.has_cap(19) || c.has_cap(CAP_SYS_ADMIN)))
                 || c.euid == target_ctx.uid
         })
         .unwrap_or(false);
@@ -1109,7 +1109,7 @@ pub(super) fn sys_cachestat(
         return Err(SyscallError::EBADF);
     }
     let range: CachestatRange = copy_struct_in(cstat_range_ptr)?;
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     let (nr_cache, nr_dirty, nr_writeback, nr_evicted, nr_recently_evicted) =
         (cb.cachestat)(fd_i32, range.off, range.len)?;
     let out = Cachestat {
@@ -1137,7 +1137,7 @@ pub(super) fn sys_file_getattr(
     if (at_flags & !(AT_EMPTY_PATH_U32 | AT_SYMLINK_NOFOLLOW_U32)) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     let attr = if filename.is_null() {
         if (at_flags & AT_EMPTY_PATH_U32) == 0 {
             return Err(SyscallError::EFAULT);
@@ -1175,7 +1175,7 @@ pub(super) fn sys_file_setattr(
     }
     let attr: VfsFileAttr =
         copy_extensible_struct_in(ufsx, usize_arg, core::mem::size_of::<VfsFileAttr>())?;
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     if filename.is_null() {
         if (at_flags & AT_EMPTY_PATH_U32) == 0 {
             return Err(SyscallError::EFAULT);
@@ -1267,7 +1267,7 @@ pub(super) fn sys_fchroot(fd: i32) -> SyscallResult {
     if fd < 0 {
         return Err(SyscallError::EBADF);
     }
-    let cb = get_vfs_wave8_callbacks()?;
+    let cb = get_vfs_modern_mount_callbacks()?;
     (cb.fchroot)(fd)?;
     Ok(0)
 }

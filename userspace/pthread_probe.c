@@ -1,4 +1,4 @@
-// GAP-5 slice 4: a pthread-like static workload on musl's real pthread code.
+// A pthread-like static workload on musl's real pthread code.
 // pthread_create issues CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
 // CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|
 // CLONE_CHILD_CLEARTID|CLONE_DETACHED, and pthread_join sleeps on the
@@ -140,7 +140,7 @@ fail:
     return 0;
 }
 
-// GAP-5 G7: process-directed signals in a thread group. kill(2) queues in the
+// G7: process-directed signals in a thread group. kill(2) queues in the
 // group's shared set; the member chosen for the signal must be woken from a
 // blocking wait (leg A), and a member whose pselect6 mask opens for a signal
 // queued while every member blocked it must return EINTR at once (leg B,

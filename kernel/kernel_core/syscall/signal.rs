@@ -22,9 +22,9 @@ use super::*;
 /// - sender.euid == target.uid
 /// - PID 1 (init) 受保护，只有自己能向自己发信号
 ///
-/// F.1 PID Namespace: The pid parameter is interpreted as a namespace-local PID.
+/// PID Namespace: The pid parameter is interpreted as a namespace-local PID.
 /// It is translated to a global PID using the caller's owning namespace.
-/// GAP-5 slice 4 G7: how a kill-family syscall addresses its target.
+/// How a kill-family syscall addresses its target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KillTarget {
     /// kill(2): process-directed; a thread group picks the receiving member.
@@ -580,7 +580,7 @@ pub(super) fn sys_kill(pid: i32, sig: i32, entry_proc: Option<&ProcessArc>) -> S
         return kill_common(pid as ProcessId, sig, KillTarget::Process, None, entry_proc);
     }
 
-    // N2.5: POSIX process-group and broadcast kill(2):
+    // POSIX process-group and broadcast kill(2):
     // - pid == 0  -> every process in caller's process group
     // - pid < -1  -> every process in process group `-pid`
     // - pid == -1 -> every permissible process except PID 1 and caller
@@ -681,7 +681,7 @@ pub(super) fn sys_kill(pid: i32, sig: i32, entry_proc: Option<&ProcessArc>) -> S
     }
 }
 
-/// N2.5: Kernel-authoritative signal broadcast to all live processes in global `pgid`
+/// Kernel-authoritative signal broadcast to all live processes in global `pgid`
 /// (used by controlling-terminal hangup on `TIOCNOTTY`).
 pub(super) fn send_signal_to_pgid_kernel(pgid: ProcessId, signal: crate::signal::Signal) {
     let mut targets: Vec<ProcessId> = Vec::new();
@@ -873,7 +873,7 @@ pub(super) fn kill_common(
     };
     let target_global_pid = to_global(pid)?;
 
-    // GAP-5 slice 4 G7: tgkill names the group too; a tid outside it is ESRCH
+    // tgkill names the group too; a tid outside it is ESRCH
     // (it may have been recycled into another process).
     if let KillTarget::ThreadInGroup(tgid) = mode {
         let global_tgid = to_global(tgid)?;
@@ -915,12 +915,12 @@ pub(super) fn kill_global_target(
     // PID 1 保护：只有 init 自己能向自己发信号
     // Note: This checks the target's global PID, so namespace PID 1 is protected
     // within that namespace, but global PID 1 is specially protected.
-    // R188-U02-2: fast-fail a same-PID-namespace attempt to signal a
+    // fast-fail a same-PID-namespace attempt to signal a
     // namespace init.  The authoritative, pinned-Arc check remains in
     // `send_signal`; this probe only avoids doing the DAC/LSM work for the
     // common container-local SIGKILL case.
     //
-    // GAP-5 (review D1): init is a process, so both checks name the target's
+    // (review D1): init is a process, so both checks name the target's
     // thread group. Checked per task, any non-leader thread of an init could
     // be signalled (and a fatal default ends the whole group).
     let self_tgid = get_process(self_global_pid)
@@ -994,10 +994,10 @@ pub(super) fn kill_global_target(
         }
     }
 
-    // R161-2 FIX + R162-1-1 FIX: Invoke LSM hook_signal_send BEFORE sig==0
+    // + R162-1-1 FIX: Invoke LSM hook_signal_send BEFORE sig==0
     // check so MAC policy can deny process existence probes across security
     // domains (matching Linux SELinux/AppArmor behavior).
-    // R192-5 / TD-LSM-1 FIX: a missing subject fails closed, never skips.
+    // A missing subject fails closed, never skips.
     let task_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
     let sig_ctx = lsm::SignalCtx {
         target_pid: target_global_pid,
@@ -1008,7 +1008,7 @@ pub(super) fn kill_global_target(
         return Err(lsm_error_to_syscall(err));
     }
 
-    // R161-I6 FIX: POSIX kill(pid, 0) — permission check without delivery.
+    // POSIX kill(pid, 0) — permission check without delivery.
     // Signal 0 is used to test if a process exists and the caller has permission.
     // Placed after LSM check so MAC policy can deny existence probes.
     if sig == 0 {
@@ -1038,8 +1038,8 @@ pub(super) fn kill_global_target(
         }
     };
 
-    // R101-2 FIX: Gate signal dispatch debug print behind debug_assertions.
-    // R111-4 FIX: Remove target_global_pid from output to preserve PID namespace
+    // Gate signal dispatch debug print behind debug_assertions.
+    // Remove target_global_pid from output to preserve PID namespace
     // isolation even in debug builds.
     kprintln!(
         "sys_kill: sent {} to PID {} (action: {:?})",
@@ -1161,7 +1161,7 @@ pub(super) fn sys_rt_sigprocmask(
             if next != old {
                 crate::process::bump_syscall_slow_event_seq();
             }
-            // GAP-5 G7 (review D3): group signals this task now blocks are left
+            // G7 (review D3): group signals this task now blocks are left
             // to another member, which is woken if it waits. Always invoke
             // `recalc_shared_signals(true)` first so `shared_chosen` / returned
             // claims stay updated even for single-member groups, and only wake
@@ -1343,7 +1343,7 @@ pub(super) fn sys_rt_sigaction(
     // Install + capture the old disposition. If a real handler is installed, trip the
     // monotonic global delivery hint so the syscall-return hook starts scanning.
     let old = {
-        // GAP-5: the table may be shared by a CLONE_SIGHAND group; the table
+        // The table may be shared by a CLONE_SIGHAND group; the table
         // lock (PCB -> SignalTable leaf) makes read-old/write-new atomic.
         let proc = proc_arc.lock();
         let old = match new_act {
@@ -1370,7 +1370,7 @@ pub(super) fn sys_rt_sigaction(
 }
 
 // ============================================================================
-// N2.6a: Extended POSIX / Linux RT signal syscalls
+// Extended POSIX / Linux RT signal syscalls
 // (`rt_sigpending`, `rt_sigsuspend`, `rt_sigtimedwait`, `sigaltstack`, `SA_RESTART`)
 // ============================================================================
 
@@ -2108,7 +2108,7 @@ pub(super) fn apply_default_at_safepoint(
             ) else {
                 return;
             };
-            // GAP-5 G7: consume one instance, own set first, else the group's.
+            // G7: consume one instance, own set first, else the group's.
             if !proc.claim_pending(sig) {
                 return;
             }
@@ -2146,7 +2146,7 @@ pub(super) fn apply_default_at_safepoint(
         crate::process::terminate_group_self_and_halt(pid, code);
     }
     if stop {
-        // GAP-5 G7 (review D2): a stop stops the whole group, as at send time.
+        // G7 (review D2): a stop stops the whole group, as at send time.
         let _ = crate::process::propagate_group_job_control(pid, false);
         crate::process::notify_parent_of_job_control_event(pid, true);
         crate::process::wait_for_job_control_resume(pid, generation);
@@ -2162,7 +2162,7 @@ pub(super) fn apply_default_at_safepoint(
 /// (a non-blocking syscall return); a syscall that blocked-and-resumed has a zeroed
 /// `frame_ptr`, so delivery is SAFELY DEFERRED to the task's next non-blocking return
 /// (waking a blocked-in-syscall target is 1b). No blocked-waiter wake here.
-/// R172-X-F1 / EXEC-SIGNAL-SAFEPOINT-CONJUNCTION leg (b): on exec, every installed user
+/// On exec, every installed user
 /// handler resets to SIG_DFL (SIG_IGN is PRESERVED, per POSIX); the blocked mask and pending
 /// set are untouched. The SOLE handler-reset path, so a self-test exercising THIS fn is a
 /// true witness of the production reset (dev-v29: not a constant mirror).
@@ -2176,7 +2176,7 @@ pub(crate) fn reset_sigactions_for_exec(
     }
 }
 
-/// R172-X-F1: pin EXEC-SIGNAL-SAFEPOINT-CONJUNCTION leg (b) by exercising the PRODUCTION
+/// Pin EXEC-SIGNAL-SAFEPOINT-CONJUNCTION leg (b) by exercising the PRODUCTION
 /// `reset_sigactions_for_exec`. The runtime `exec_in_progress` tripwire in
 /// `maybe_deliver_signal` (legs a/c enforcement) needs a live process to lock, so it is
 /// covered by the boot / SMP exec paths, not this pure test.
@@ -2197,7 +2197,7 @@ pub fn run_exec_signal_safepoint_self_test() {
     );
 }
 
-/// RF178-34 FIX: classify the architectural main stack without taking a lock.
+/// Classify the architectural main stack without taking a lock.
 /// The window is deliberately half-open; an RSP exactly at `USER_STACK_TOP`
 /// does not acquire main-stack growth authority.
 #[inline]
@@ -2212,7 +2212,7 @@ pub(super) fn main_sigframe_stack(rsp: u64) -> Option<crate::signal_frame::Sigfr
     }
 }
 
-/// RF178-34 FIX: allocation-free, fail-closed VMA provenance lookup shared by
+/// allocation-free, fail-closed VMA provenance lookup shared by
 /// syscall-return and IRQ-return signal delivery.
 ///
 /// The greatest base `<= rsp` is the only candidate. This is load-bearing at
@@ -2387,7 +2387,7 @@ pub(super) enum SignalTailStep {
         sig: crate::signal::Signal,
         from_ptrace_inject: bool,
     },
-    /// Wave 4: Traced thread intercepted an unblocked non-SIGKILL signal before
+    /// Traced thread intercepted an unblocked non-SIGKILL signal before
     /// applying its disposition; park for ptrace signal-delivery-stop.
     PtraceSignalStop {
         sig: crate::signal::Signal,
@@ -2414,12 +2414,12 @@ pub(super) enum SignalTailStep {
 
 /// Phase 1 of signal delivery + `poll_restore_blocked` restore, starting from
 /// an already-acquired PCB lock (from `finish_syscall_tail`).
-pub(super) fn maybe_deliver_signal_phase1<'a>(
+pub(super) fn maybe_deliver_pending_signal<'a>(
     pid: ProcessId,
     proc_arc: &'a crate::process::ProcessArc,
     mut proc: crate::owner_lock::OwnerCpuMutexGuard<'a, crate::process::Process>,
 ) -> SignalTailStep {
-    // R172-X-F1: EXEC-SIGNAL-SAFEPOINT-CONJUNCTION (leg enforcement, the single delivery
+    // EXEC-SIGNAL-SAFEPOINT-CONJUNCTION (leg enforcement, the single delivery
     // choke point). Delivery here writes a sigframe against the INTERRUPTED user RSP
     // (ctx.rsp). After an exec that just swapped CR3 to the new image, that RSP is valid
     // ONLY because exec (a) refused a shared / multithreaded AS [EBUSY tgid/share_count,
@@ -2447,7 +2447,7 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
         restore_poll_blocked_locked(&mut proc);
         return SignalTailStep::Done;
     }
-    // GAP-5 G7 (review D3): a mask change since the last return (sigreturn,
+    // G7 (review D3): a mask change since the last return (sigreturn,
     // a handler's mask, a ppoll mask) may block group signals this task was
     // chosen for; another member takes them over.
     if proc.recalc_shared_signals(false) {
@@ -2456,7 +2456,7 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
         crate::process::retarget_shared_signals(pid, &group);
         proc = proc_arc.lock();
     }
-    // GAP-5 G7 (review D3): a task with a posted fatal exit never takes a
+    // G7 (review D3): a task with a posted fatal exit never takes a
     // group signal; a live member gets it. Checked unconditionally (including
     // after ExecHandoff where `run_exec_handoff` ran unlocked).
     if proc.pending_kill.load(AtomicOrdering::Acquire) {
@@ -2473,7 +2473,7 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
     if proc.ptrace_injected_sig.is_none() {
         proc.drain_ptrace_deferred_signal();
     }
-    // Wave 4: Check any tracer-approved/injected signal FIRST — independently
+    // Check any tracer-approved/injected signal FIRST — independently
     // of `tracer_pid` (so `PTRACE_DETACH(sig)` preserves its siginfo too) and
     // separately from `pending_signals`/`RtSigQueue` (so additional queued RT
     // signal instances are never double-consumed). Honor `proc.blocked`.
@@ -2546,13 +2546,13 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
                 restore_poll_blocked_locked(&mut proc);
                 return SignalTailStep::Done;
             };
-            // GAP-5 G7: a group-wide signal moves into this task's own set before
+            // G7: a group-wide signal moves into this task's own set before
             // the frame is built and committed, so no other member delivers it too.
             if !proc.claim_pending(sig) {
                 restore_poll_blocked_locked(&mut proc);
                 return SignalTailStep::Done;
             }
-            // Wave 4: For traced threads, stop for ptrace signal-delivery-stop BEFORE
+            // For traced threads, stop for ptrace signal-delivery-stop BEFORE
             // applying the signal's disposition (Handler/Default/Ignored).
             if is_traced && sig != crate::signal::Signal::SIGKILL {
                 let siginfo = proc.peek_own_siginfo(sig);
@@ -2628,7 +2628,7 @@ pub(super) fn maybe_deliver_signal_phase1<'a>(
 }
 
 /// Complete any unlocked Phase 2/3 signal delivery or pending-kill/default step
-/// returned by [`maybe_deliver_signal_phase1`].
+/// returned by [`maybe_deliver_pending_signal`].
 #[cold]
 pub(super) fn finish_signal_tail_step(
     pid: ProcessId,
@@ -2728,7 +2728,7 @@ pub(super) fn finish_signal_tail_step(
                     if let Some(re_arc) = get_process(pid) {
                         let next_step = {
                             let proc = re_arc.lock();
-                            maybe_deliver_signal_phase1(pid, &re_arc, proc)
+                            maybe_deliver_pending_signal(pid, &re_arc, proc)
                         };
                         return finish_signal_tail_step(pid, result, restart_nr, re_arc, next_step);
                     }
@@ -2827,7 +2827,7 @@ pub(super) fn finish_signal_tail_step(
             rflags: interrupted_rflags,
         }
     };
-    // N4.4: Linux `rseq_signal_deliver()` — update rseq CPU-ID fields and abort any
+    // Linux `rseq_signal_deliver()` — update rseq CPU-ID fields and abort any
     // active rseq critical section BEFORE saving `ctx.rip` into the signal frame.
     if let Some((rseq_addr, rseq_sig)) = rseq_info {
         #[cfg(not(any(test, feature = "host_harness")))]
@@ -2845,7 +2845,7 @@ pub(super) fn finish_signal_tail_step(
         }
     }
 
-    // N2.6a SA_ONSTACK + RF178-34 FIX: honor sigaltstack when SA_ONSTACK is set;
+    // SA_ONSTACK + RF178-34 FIX: honor sigaltstack when SA_ONSTACK is set;
     // otherwise carry normal stack provenance through layout and backing.
     let (target_rsp, skip_red_zone, stack) =
         if let Some(alt) = choose_altstack_target(ctx.rsp, sa_flags, altstack) {
@@ -2868,7 +2868,7 @@ pub(super) fn finish_signal_tail_step(
     ) {
         Ok(l) => l,
         // No room for the frame on the user stack: fatal SIGSEGV (Linux force_sigsegv).
-        // GAP-5 review: no PCB reference may outlive the abandoned stack.
+        // review: no PCB reference may outlive the abandoned stack.
         Err(_) => {
             drop(proc_arc);
             crate::process::terminate_group_self_and_halt(pid, 139)
@@ -2894,7 +2894,7 @@ pub(super) fn finish_signal_tail_step(
         drop(proc_arc);
         crate::process::terminate_group_self_and_halt(pid, 139);
     }
-    // M0-7 SLICE 5: PRE-GROW the user stack to back the sigframe write
+    // PRE-GROW the user stack to back the sigframe write
     // (Ring-0 writer #1 of 3). The sigframe writes to [frame_base, rsp), which may
     // land in the lazy region. Pre-grow ensures the pages are mapped BEFORE the
     // copy_to_user. If pre-grow fails (OOM / over-limit), kill with SIGSEGV.
@@ -2940,7 +2940,7 @@ pub(super) fn finish_signal_tail_step(
         } else {
             proc.consume_own_pending(sig);
         }
-        // M0-6 poll/select: if a ppoll/pselect6 left its ORIGINAL mask stashed
+        // poll/select: if a ppoll/pselect6 left its ORIGINAL mask stashed
         // (temp mask still live so THIS signal became deliverable), that original
         // mask — not the live temp mask (`old_blocked`) — is what rt_sigreturn must
         // restore. Consume the stash so the dispatcher-tail restore is a no-op.
@@ -2962,13 +2962,13 @@ pub(super) fn finish_signal_tail_step(
         proc.in_signal_handler = true;
         // SA_RESETHAND (Codex review): a one-shot handler resets to SIG_DFL after
         // this single delivery; the next occurrence takes the default action.
-        // GAP-5: reset only the disposition this delivery used; a sibling's
+        // Reset only the disposition this delivery used; a sibling's
         // rt_sigaction installed during the unlocked Phase 2 must survive.
         if sa_flags & crate::signal::SA_RESETHAND != 0 {
             proc.sigactions
                 .reset_if_unchanged((sig.as_u8() - 1) as usize, delivered_action);
         }
-        // GAP-5 G7 (review D3): the handler's mask may block group signals
+        // G7 (review D3): the handler's mask may block group signals
         // this task was chosen for; another member takes them over.
         let retarget = proc
             .recalc_shared_signals(false)
@@ -2992,7 +2992,7 @@ pub(super) fn finish_signal_tail_step(
 }
 
 // ────────────────────────────────────────────────────────────────────────────────
-// M0-7 SLICE 3b: IRQ-context preemptive signal delivery
+// IRQ-context preemptive signal delivery
 // ────────────────────────────────────────────────────────────────────────────────
 
 /// Resolve stack provenance on IRQ return without blocking. Lock contention is
@@ -3010,7 +3010,7 @@ pub(super) fn resolve_sigframe_stack_irq(
     }
 }
 
-/// M0-7 SLICE 3b + N3.5: FPU/XSAVE state helpers for IRQ signal delivery.
+/// SLICE 3b + N3.5: FPU/XSAVE state helpers for IRQ signal delivery.
 pub fn default_fxsave_area() -> [u8; crate::fpu::FPU_STATE_SIZE] {
     crate::fpu::default_fpu_state()
 }
@@ -3019,7 +3019,7 @@ pub fn sanitize_fxsave_for_export(area: &mut [u8; crate::fpu::FPU_STATE_SIZE]) {
     crate::signal_frame::sanitize_fxsave_for_export(area);
 }
 
-// R188-U09-1 FIX: Keep the IRQ-return handler-entry flags on the same sanitizer
+// Keep the IRQ-return handler-entry flags on the same sanitizer
 // as the syscall-return path.  The second predicate is intentionally separate
 // defense-in-depth: if a future edit weakens `sanitize_user_rflags`, the IRQ
 // path fails closed instead of redirecting Ring 3 with TF/DF still set.
@@ -3029,7 +3029,7 @@ pub(super) fn sanitize_irq_handler_rflags(raw: u64) -> Option<u64> {
     crate::signal_frame::is_safe_handler_entry_rflags(sanitized).then_some(sanitized)
 }
 
-/// R188-U09-1 regression guard for the IRQ-return signal-entry contract.
+/// regression guard for the IRQ-return signal-entry contract.
 ///
 /// This pure test exercises the exact helper used by the timer-IRQ redirect,
 /// rather than only testing the lower-level sanitizer.  A dirty interrupted
@@ -3075,7 +3075,7 @@ pub fn run_irq_signal_delivery_self_test() {
     );
 }
 
-/// M0-7 SLICE 3b: Attempt to deliver a handler signal on IRQ return to Ring-3.
+/// Attempt to deliver a handler signal on IRQ return to Ring-3.
 ///
 /// This is the IRQ-context sibling of `maybe_deliver_signal`. It uses an
 /// all-try_lock call graph (FIX A) to avoid cross-CPU deadlock, and defers
@@ -3178,7 +3178,7 @@ fn try_deliver_signal_on_irq_return_inner(
             return None; // Exec in flight — defer.
         }
 
-        // GAP-5: IRQ context never spins on the (possibly shared) disposition
+        // IRQ context never spins on the (possibly shared) disposition
         // table; a sibling holding it in process context defers delivery.
         let Some(actions) = proc_guard.sigactions.try_snapshot() else {
             crate::request_resched_from_irq();
@@ -3199,7 +3199,7 @@ fn try_deliver_signal_on_irq_return_inner(
             .ptrace_injected_sig
             .filter(|&s| (proc_guard.blocked & !crate::signal::uncatchable_mask()) & s.bit() == 0)
         {
-            // Wave 4: Tracer-approved signal (including after PTRACE_DETACH) is
+            // Tracer-approved signal (including after PTRACE_DETACH) is
             // tracked independently from `pending_signals`/`RtSigQueue` so extra
             // queued RT instances are never double-consumed.
             let idx = (approved.as_u8() - 1) as usize;
@@ -3269,7 +3269,7 @@ fn try_deliver_signal_on_irq_return_inner(
         )
     };
     drop(proc_guard);
-    // N4.4: Linux `rseq_signal_deliver()` on IRQ-return signal delivery.
+    // Linux `rseq_signal_deliver()` on IRQ-return signal delivery.
     let mut rseq_updated_cpu: Option<u32> = None;
     if let Some((rseq_addr, rseq_sig)) = rseq_info {
         #[cfg(not(any(test, feature = "host_harness")))]
@@ -3324,7 +3324,7 @@ fn try_deliver_signal_on_irq_return_inner(
         rflags: interrupted_rflags,
     };
 
-    // R188-U09-1 FIX: Both signal-entry paths use the canonical sanitizer.  Keep
+    // Both signal-entry paths use the canonical sanitizer.  Keep
     // the safety check before any user-visible state mutation so a future
     // sanitizer regression defers this attempt rather than committing a bad
     // handler frame.
@@ -3369,7 +3369,7 @@ fn try_deliver_signal_on_irq_return_inner(
 
     let frame_base = layout.frame_base;
 
-    // M0-7 SLICE 5: PRE-GROW the user stack to back the IRQ sigframe write
+    // PRE-GROW the user stack to back the IRQ sigframe write
     // (Ring-0 writer #3 of 3). If frame_base is in the lazy region, grow it first.
     // Use try_lock variant since we're in IRQ context.
     if stack.needs_main_stack_backing(frame_base, crate::elf_loader::user_stack_mapped_floor()) {
@@ -3394,7 +3394,7 @@ fn try_deliver_signal_on_irq_return_inner(
         }
     }
 
-    // R188-U09-2 FIX: Write the frame to user memory only after the PCB guard
+    // Write the frame to user memory only after the PCB guard
     // has been dropped above. `copy_to_user_addr` is faultable and its SMAP
     // guard owns the IRQ-state window; never move it back under `proc_arc.lock`.
     // Err → DEFER (NOT terminate).
@@ -3431,7 +3431,7 @@ fn try_deliver_signal_on_irq_return_inner(
     } else {
         proc.sigaltstack == altstack && resolve_sigframe_stack_irq(interrupted_rsp, &proc) == stack
     };
-    // GAP-5: hold the table (try-locked; IRQ context) across the recheck and
+    // Hold the table (try-locked; IRQ context) across the recheck and
     // the SA_RESETHAND commit so a sibling's rt_sigaction cannot interleave.
     let sigactions = Arc::clone(&proc.sigactions);
     let Some(mut actions) = sigactions.try_lock() else {
@@ -4009,7 +4009,7 @@ pub fn deliver_forced_sigtrap_on_exception_return(
 }
 
 #[cfg(test)]
-mod n2_6a_signal_tests {
+mod signal_tests {
     use super::*;
     use crate::signal::{
         RtSigQueue, SigAltStack, SigInfo, Signal, MAX_QUEUED_RT_SIGNALS, MINSIGSTKSZ, SA_ONSTACK,
@@ -4017,7 +4017,7 @@ mod n2_6a_signal_tests {
     };
 
     #[test]
-    fn n2_6a_rt_sigqueue_fifo_and_bounded_capacity() {
+    fn rt_sigqueue_fifo_and_bounded_capacity() {
         let sig34 = Signal::from_raw(34).unwrap();
         let sig35 = Signal::from_raw(35).unwrap();
         assert!(sig34.is_realtime());
@@ -4057,7 +4057,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_siginfo_wire_roundtrip_and_zero_padding() {
+    fn siginfo_wire_roundtrip_and_zero_padding() {
         let info = SigInfo {
             signo: 36,
             errno: 7,
@@ -4081,7 +4081,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_sigaltstack_validation_and_on_stack_eperm() {
+    fn sigaltstack_validation_and_on_stack_eperm() {
         let mut cur = SigAltStack::disabled();
         let main_rsp = 0x7FFF_0000u64;
 
@@ -4192,7 +4192,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_sa_onstack_layout_and_sigframe_full_fields() {
+    fn sa_onstack_layout_and_sigframe_full_fields() {
         let alt = SigAltStack {
             sp: 0x50_0000,
             size: MINSIGSTKSZ as u64,
@@ -4285,7 +4285,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_sa_restart_syscall_classification() {
+    fn sa_restart_syscall_classification() {
         use seccomp::syscall_table as st;
         let z = [0u64; 6];
         for nr in [
@@ -4337,7 +4337,7 @@ mod n2_6a_signal_tests {
     }
 
     #[test]
-    fn n2_6a_process_group_rt_queue_and_sigwait_fifo() {
+    fn process_group_rt_queue_and_sigwait_fifo() {
         let proc_arc = Arc::new(crate::owner_lock::OwnerCpuMutex::new(
             crate::process::Process::new(901, 1, alloc::string::String::from("rt-test"), 10),
         ));

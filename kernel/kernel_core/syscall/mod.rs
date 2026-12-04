@@ -43,10 +43,10 @@ extern crate cap;
 // Security RNG for cryptographically secure random number generation
 use security::rng;
 
-// G.1 Observability: Per-CPU counter integration
+// Observability: Per-CPU counter integration
 use trace::counters::{increment_counter, increment_counter_on_cpu, TraceCounter};
 
-// G.3 Compliance: Hardening profiles and FIPS mode
+// Compliance: Hardening profiles and FIPS mode
 extern crate compliance;
 extern crate livepatch;
 
@@ -54,7 +54,9 @@ extern crate livepatch;
 const MAX_ARG_COUNT: usize = 1024;
 
 mod abi;
+mod aio_legacy_compat;
 mod cgroups;
+mod compat_keyring_numa;
 mod epoll;
 mod event_fd;
 mod exec;
@@ -65,7 +67,7 @@ mod helpers;
 mod ipc_sysv;
 mod memory;
 mod modern;
-mod modern_p2;
+mod mount_vfs_modern;
 mod net_ioctl;
 mod ns;
 mod poll;
@@ -77,15 +79,17 @@ mod socket;
 mod sys;
 mod time;
 mod unix_sock;
-mod wave10_p3;
-mod wave11_p3;
-mod wave9_p2;
+mod uring_security;
 mod xattr;
 
 #[allow(unused_imports)]
 use abi::*;
 #[allow(unused_imports)]
+use aio_legacy_compat::*;
+#[allow(unused_imports)]
 use cgroups::*;
+#[allow(unused_imports)]
+use compat_keyring_numa::*;
 #[allow(unused_imports)]
 use epoll::*;
 #[allow(unused_imports)]
@@ -107,7 +111,7 @@ use memory::*;
 #[allow(unused_imports)]
 use modern::*;
 #[allow(unused_imports)]
-use modern_p2::*;
+use mount_vfs_modern::*;
 #[allow(unused_imports)]
 use ns::*;
 #[allow(unused_imports)]
@@ -129,11 +133,7 @@ use time::*;
 #[allow(unused_imports)]
 use unix_sock::*;
 #[allow(unused_imports)]
-use wave10_p3::*;
-#[allow(unused_imports)]
-use wave11_p3::*;
-#[allow(unused_imports)]
-use wave9_p2::*;
+use uring_security::*;
 #[allow(unused_imports)]
 use xattr::*;
 
@@ -142,6 +142,7 @@ pub use abi::{
     MountTreeFile, PidFdFile, SignalFdFile, TimerFdFile, LINUX_DIRENT64_NAME_OFFSET,
 };
 pub(crate) use abi::{SocketFile, UnixSocketFile};
+pub use aio_legacy_compat::AioContext;
 pub use cgroups::CgroupStatsBuf;
 pub use exec::run_exec_disambiguation_self_test;
 pub(crate) use fs::FdPublicationReservation;
@@ -161,13 +162,13 @@ pub use helpers::{
     register_syscall_frame_mut_callback, register_vfs_create_callback,
     register_vfs_durability_callbacks, register_vfs_extended_callbacks,
     register_vfs_fallocate_callback, register_vfs_fast_abs_callbacks, register_vfs_flock_callback,
-    register_vfs_lseek_callback, register_vfs_open_callback,
+    register_vfs_lseek_callback, register_vfs_modern_mount_callbacks, register_vfs_open_callback,
     register_vfs_open_with_resolve_callback, register_vfs_pread_callback,
     register_vfs_pwrite_callback, register_vfs_read_file_at_callback,
     register_vfs_read_file_callback, register_vfs_readdir_callback, register_vfs_readlink_callback,
     register_vfs_rename_callback, register_vfs_shutdown_sync_callback, register_vfs_stat_callback,
     register_vfs_stat_nofollow_callback, register_vfs_symlink_callback,
-    register_vfs_truncate_callback, register_vfs_unlink_callback, register_vfs_wave8_callbacks,
+    register_vfs_truncate_callback, register_vfs_unlink_callback,
     register_vfs_xattr_notify_callbacks, run_authorized_cap_grant_audit_self_test,
     run_fd_publication_transaction_self_test, run_fileops_cap_id_self_test,
     run_fork_reconcile_refcount_self_test, run_saved_frame_binding_self_test,
@@ -179,16 +180,16 @@ pub use helpers::{
     GetSyscallFrameMutCallback, MountNsMaterializeCallback, MountNsMaterializeRollbackCallback,
     PipeCreateCallback, PreparedVfsOpen, SetFrameBindingCallback, SetFrameOwnerCallback,
     StagePendingTlsBasesCallback, SyscallFrame, VfsCreateCallback, VfsDirCopyout,
-    VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsFileAttr, VfsLseekCallback, VfsOpenCallback,
-    VfsOpenProcessSnapshot, VfsOpenWithResolveCallback, VfsPreadCallback, VfsPwriteCallback,
-    VfsReadFileAtCallback, VfsReadFileCallback, VfsReaddirCallback, VfsReadlinkCallback,
-    VfsRenameCallback, VfsStat, VfsStatCallback, VfsStatFs, VfsStatNofollowCallback,
-    VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback, VfsUtimeSpec, VfsWave8Callbacks,
-    VfsXattrNotifyCallbacks,
+    VfsExtendedCallbacks, VfsFastAbsCallbacks, VfsFileAttr, VfsLseekCallback,
+    VfsModernMountCallbacks, VfsOpenCallback, VfsOpenProcessSnapshot, VfsOpenWithResolveCallback,
+    VfsPreadCallback, VfsPwriteCallback, VfsReadFileAtCallback, VfsReadFileCallback,
+    VfsReaddirCallback, VfsReadlinkCallback, VfsRenameCallback, VfsStat, VfsStatCallback,
+    VfsStatFs, VfsStatNofollowCallback, VfsSymlinkCallback, VfsTruncateCallback, VfsUnlinkCallback,
+    VfsUtimeSpec, VfsXattrNotifyCallbacks,
 };
 pub use helpers::{current_syscall_frame_binding, is_valid_frame_binding};
 pub(crate) use helpers::{
-    get_vfs_wave8_callbacks, get_vfs_xattr_notify_callbacks, stage_pending_tls_bases,
+    get_vfs_modern_mount_callbacks, get_vfs_xattr_notify_callbacks, stage_pending_tls_bases,
     WAITER_REGISTRY_MAX_ENTRIES,
 };
 #[cfg(feature = "syscall_test")]
@@ -232,18 +233,17 @@ pub use socket::{
 };
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
-pub use wave11_p3::AioContext;
-pub use wave9_p2::LandlockDomain;
+pub use uring_security::LandlockDomain;
 
-/// R130-1 FIX: Maximum number of mmap regions per process.
+/// Maximum number of mmap regions per process.
 ///
 /// Bounds the per-process `mmap_regions` BTreeMap to prevent unbounded kernel
 /// heap growth from unprivileged syscalls (e.g., millions of PROT_NONE mmaps).
 ///
-/// R180-9 FIX: derive from general residual (~32 B/region incl. tree slack),
+/// Derive from general residual (~32 B/region incl. tree slack),
 /// hard-capped at 4096. Linux default 65536 cannot fit in our 1 MiB heap residual.
 ///
-/// R165-14: `pub(crate)` so fork.rs can re-assert the bound before cloning the
+/// `pub(crate)` so fork.rs can re-assert the bound before cloning the
 /// parent's region map into the child (see fork::fork_inner).
 pub(crate) const MAX_MAP_COUNT: usize = {
     let residual = mm::general_residual_bytes();
@@ -272,7 +272,7 @@ pub enum SyscallNumber {
     GetPPid = 110,       // 获取父进程ID
     SetTidAddress = 218, // 设置 clear_child_tid
     SetRobustList = 273, // 设置 robust_list
-    GetRobustList = 274, // GAP-5 G8: 读取 robust_list
+    GetRobustList = 274, // G8: 读取 robust_list
     Kill = 62,           // 发送信号
 
     // 文件I/O
@@ -363,23 +363,23 @@ pub enum SyscallError {
     ECONNREFUSED = -111,   // 连接被拒绝
     EISCONN = -106,        // 套接字已连接
     ENOTCONN = -107,       // 传输端点未连接
-    ETIMEDOUT = -110,      // R39-6 FIX: 操作超时
+    ETIMEDOUT = -110,      // 操作超时
     EALREADY = -114,       // 操作已经在进行
     EINPROGRESS = -115,    // 操作正在进行
     EOPNOTSUPP = -95,      // 操作不支持
-    ECONNABORTED = -103,   // R51-1: 连接被中止 (accept on closed listener)
+    ECONNABORTED = -103,   // 连接被中止 (accept on closed listener)
     ENOBUFS = -105,        // No network buffer space available
-    // E.4 PI: Robust futex error
-    EOWNERDEAD = -130, // E.4 PI: Robust futex - 锁持有者已退出
-    EDEADLK = -35,     // GAP-5 PI parity: FUTEX_LOCK_PI on a lock the caller owns
-    // R104-4: Arithmetic overflow (POSIX value 75)
+    // PI: Robust futex error
+    EOWNERDEAD = -130, // PI: Robust futex - 锁持有者已退出
+    EDEADLK = -35,     // PI parity: FUTEX_LOCK_PI on a lock the caller owns
+    // Arithmetic overflow (POSIX value 75)
     EOVERFLOW = -75, // 值溢出 (value too large for data type)
-    // Wave 6: Extended attributes (Linux ENODATA / ENOATTR = 61)
+    // Extended attributes (Linux ENODATA / ENOATTR = 61)
     ENODATA = -61, // 无可用扩展属性数据
-    // Wave 7: SysV IPC (Linux ENOMSG = 42, EIDRM = 43)
+    // SysV IPC (Linux ENOMSG = 42, EIDRM = 43)
     ENOMSG = -42, // 无所需类型的消息
     EIDRM = -43,  // IPC 标识符已删除
-    // Wave 10: Keyring service (Linux ENOKEY = 126, EKEYEXPIRED = 127, EKEYREVOKED = 128)
+    // Keyring service (Linux ENOKEY = 126, EKEYEXPIRED = 127, EKEYREVOKED = 128)
     ENOKEY = -126,      // 所需密钥不可用
     EKEYEXPIRED = -127, // 密钥已过期
     EKEYREVOKED = -128, // 密钥已被撤销
@@ -1061,7 +1061,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_dup2_or_3_fast_on_cpu(
+            match sys_dup_target_fast_on_cpu(
                 cpu,
                 pid,
                 arg0 as i32,
@@ -1083,7 +1083,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_dup2_or_3_fast_on_cpu(
+            match sys_dup_target_fast_on_cpu(
                 cpu,
                 pid,
                 arg0 as i32,
@@ -2271,7 +2271,7 @@ pub extern "C" fn syscall_dispatcher_tier1_or_full(
         }
     }
 
-    // G.1: Count every syscall entry (per-CPU, lock-free, IRQ-safe)
+    // Count every syscall entry (per-CPU, lock-free, IRQ-safe)
     increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
     syscall_dispatcher_full(cpu, syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
 }
@@ -2288,7 +2288,7 @@ fn syscall_dispatcher_full(
     mut arg4: u64,
     mut arg5: u64,
 ) -> i64 {
-    // R154-I1 FIX: Early-exit if this thread is marked for death by exit_group().
+    // Early-exit if this thread is marked for death by exit_group().
     // Without this, a pending_kill thread can execute one full syscall before the
     // flag is consumed at the normal syscall-return check point.
     // We use take_pending_process_exit() (which atomically clears the flag) and
@@ -2389,7 +2389,7 @@ fn syscall_dispatcher_full(
                     (verdict, is_traced)
                 }
             };
-            // Wave 4: For traced tasks only, run ptrace syscall-entry stop (and any
+            // For traced tasks only, run ptrace syscall-entry stop (and any
             // pending ATTACH/INTERRUPT stop) BEFORE seccomp, LSM, and dispatch — with
             // zero `Arc<Process>` held — and re-prepare if the tracer edited regs.
             if was_traced {
@@ -2487,7 +2487,7 @@ fn syscall_dispatcher_full(
     match verdict.action {
         seccomp::SeccompAction::Kill => {
             increment_counter(TraceCounter::SyscallDenied, 1);
-            // R25-4 + R39-2 FIX: Kill process with SIGSYS semantics and NEVER return
+            // Kill process with SIGSYS semantics and NEVER return
             //
             // SECURITY: After terminating the process, we must not return to userspace.
             // The process state is now invalid (PCB cleaned up, memory potentially freed).
@@ -2516,14 +2516,14 @@ fn syscall_dispatcher_full(
             // Release cached ProcessArc before abandoning the syscall stack so
             // reaping can reclaim the PCB allocation and its admission slot.
             drop(entry_proc);
-            // R117-1 FIX: Use centralized terminate_self_and_halt() which disables
+            // Use centralized terminate_self_and_halt() which disables
             // interrupts and switches to boot CR3 before halting, preventing timer
             // IRQ UAF on the zombie's stack/CR3.
             crate::process::terminate_group_self_and_halt(pid, 128 + 31);
         }
         seccomp::SeccompAction::Trap => {
             increment_counter(TraceCounter::SyscallDenied, 1);
-            // R25-4 + R39-2 FIX: Trap treated as fatal until SIGSYS delivery exists
+            // Trap treated as fatal until SIGSYS delivery exists
             //
             // SECURITY: Same rationale as Kill - process is terminated, never return.
             let pid = match entry_pid {
@@ -2546,7 +2546,7 @@ fn syscall_dispatcher_full(
 
             // Release cached ProcessArc before abandoning the syscall stack.
             drop(entry_proc);
-            // R117-1 FIX: Use centralized terminate_self_and_halt().
+            // Use centralized terminate_self_and_halt().
             crate::process::terminate_group_self_and_halt(pid, 128 + 31);
         }
         seccomp::SeccompAction::Errno(e) => {
@@ -2588,8 +2588,8 @@ fn syscall_dispatcher_full(
         }
     }
 
-    // Fail closed if security context credentials could not be snapshotted
-    // (R184-U01-1 / R192-5 / TD-LSM-1). Defer materializing the 96-byte
+    // Fail closed if security context credentials could not be snapshotted.
+    // Defer materializing the 96-byte
     // `lsm::SyscallCtx` when LSM is in permissive-noop mode.
     let (audit_pid, audit_creds) = match (entry_pid, entry_creds) {
         (Some(pid), Some(creds)) => (pid, creds),
@@ -2648,7 +2648,7 @@ fn syscall_dispatcher_full(
         None
     };
 
-    // GAP-5 exec step 2: the exec a non-leader handed to this leader replaces
+    // exec step 2: the exec a non-leader handed to this leader replaces
     // the call. Release `entry_proc` first because `run_exec_handoff()` can
     // terminate fatally without unwinding this frame.
     if exec_handoff {
@@ -2689,11 +2689,11 @@ fn syscall_dispatcher_full(
             ),
             Sc::Exit => sys_exit(arg0 as i32),
             Sc::ExitGroup => sys_exit_group(arg0 as i32),
-            // Wave 5: vfork(58) routed through sys_clone(CLONE_VFORK | CLONE_VM | SIGCHLD)
+            // vfork(58) routed through sys_clone(CLONE_VFORK | CLONE_VM | SIGCHLD)
             // satisfying M2-1 invariant (b) (shared MmState, zero independent fork charge).
             Sc::Vfork => sys_vfork(),
             Sc::Fork => sys_fork(entry_proc.as_ref()),
-            // M0-4: execve is now REAL path-based exec(pathname, argv, envp).
+            // execve is now REAL path-based exec(pathname, argv, envp).
             // arg0 is a pathname pointer (NOT a raw ELF image) — the confused-deputy
             // is gone. Native raw-image spawn moved to sys_spawn_image (517).
             Sc::Execve => sys_execve(
@@ -2701,7 +2701,7 @@ fn syscall_dispatcher_full(
                 arg1 as *const *const u8, // argv
                 arg2 as *const *const u8, // envp
             ),
-            // ST-K3 FIX (wait4 ABI): Linux wait4(pid, wstatus, options, rusage) —
+            // Linux wait4(pid, wstatus, options, rusage) —
             // the pid SELECTOR is arg0 and the status pointer is arg1. The old
             // dispatch passed arg0 (the PID) as the status pointer, so musl's
             // waitpid(pid, &status, 0) hit copy_to_user(pid) = EFAULT on the first
@@ -2717,7 +2717,7 @@ fn syscall_dispatcher_full(
             Sc::Getpid => sys_getpid_fast(fast_ns_id),
             Sc::Gettid => sys_gettid_fast(fast_ns_id),
             Sc::Getppid => sys_getppid(fast_cache.as_ref()),
-            // N2.5: Process groups & sessions.
+            // Process groups & sessions.
             Sc::Setpgid => sys_setpgid(arg0 as i32, arg1 as i32),
             Sc::Getpgrp => sys_getpgrp(fast_cache.as_ref()),
             Sc::Setsid => sys_setsid(),
@@ -2727,7 +2727,7 @@ fn syscall_dispatcher_full(
             Sc::Geteuid => sys_geteuid(entry_creds),
             Sc::Getgid => sys_getgid(entry_creds),
             Sc::Getegid => sys_getegid(entry_creds),
-            // N2.4: set*id, supplementary groups, and POSIX capabilities.
+            // set*id, supplementary groups, and POSIX capabilities.
             Sc::Setuid => sys_setuid(arg0 as u32),
             Sc::Setgid => sys_setgid(arg0 as u32),
             Sc::Setreuid => sys_setreuid(arg0 as u32, arg1 as u32),
@@ -2760,7 +2760,7 @@ fn syscall_dispatcher_full(
                 sys_get_robust_list(arg0 as i32, arg1 as *mut u64, arg2 as *mut u64)
             }
             Sc::Kill => sys_kill(arg0 as i32, arg1 as i32, entry_proc.as_ref()),
-            // GAP-5 slice 4 G7: thread-directed signals.
+            // thread-directed signals.
             Sc::Tkill => sys_tkill(arg0 as i32, arg1 as i32),
             Sc::Tgkill => sys_tgkill(arg0 as i32, arg1 as i32, arg2 as i32),
             // M0 item 5: signal-handler delivery (sub-slice 1a).
@@ -2785,7 +2785,7 @@ fn syscall_dispatcher_full(
                 &mut fast_clean_tail,
                 &mut entry_event_seq,
             ),
-            // N2.6a: Extended POSIX/Linux RT signal syscalls + alternate signal stack.
+            // Extended POSIX/Linux RT signal syscalls + alternate signal stack.
             Sc::RtSigpending => sys_rt_sigpending(
                 arg0 as *mut u8,
                 arg1 as usize,
@@ -2810,11 +2810,11 @@ fn syscall_dispatcher_full(
             Sc::RtTgsigqueueinfo => {
                 sys_rt_tgsigqueueinfo(arg0 as i32, arg1 as i32, arg2 as i32, arg3 as *const u8)
             }
-            // F.1: Namespace unshare
+            // Namespace unshare
             Sc::Unshare => sys_unshare(arg0 as u64),
-            // F.1: setns for mount namespace
+            // Setns for mount namespace
             Sc::Setns => sys_setns(arg0 as i32, arg1 as i32),
-            // Wave 4: mount, umount2, ptrace (P0)
+            // mount, umount2, ptrace (P0)
             Sc::Mount => sys_mount(
                 arg0 as *const u8,
                 arg1 as *const u8,
@@ -2909,7 +2909,7 @@ fn syscall_dispatcher_full(
                 arg3 as i32,
                 fast_cache.as_ref(),
             ),
-            // M0-6: statx - modern extended stat interface
+            // Statx - modern extended stat interface
             Sc::Statx => sys_statx(
                 arg0 as i32,
                 arg1 as *const u8,
@@ -2961,7 +2961,7 @@ fn syscall_dispatcher_full(
             Sc::Creat => sys_creat(arg0 as *const u8, arg1 as u32, entry_proc.as_ref()),
             Sc::Fadvise64 => sys_fadvise64(arg0 as i32, arg1 as i64, arg2 as i64, arg3 as i32),
             Sc::Readahead => sys_readahead(arg0 as i32, arg1 as i64, arg2 as usize),
-            // Wave 6: Extended attributes (188-199, 463-466)
+            // Extended attributes (188-199, 463-466)
             Sc::Setxattr => sys_setxattr(
                 arg0 as *const u8,
                 arg1 as *const u8,
@@ -3036,7 +3036,7 @@ fn syscall_dispatcher_full(
                 arg2 as u32,
                 arg3 as *const u8,
             ),
-            // Wave 6: inotify (253-255, 294) and fanotify (300-301)
+            // Inotify (253-255, 294) and fanotify (300-301)
             Sc::InotifyInit => sys_inotify_init(),
             Sc::InotifyInit1 => sys_inotify_init1(arg0 as i32),
             Sc::InotifyAddWatch => {
@@ -3051,7 +3051,7 @@ fn syscall_dispatcher_full(
                 arg3 as i32,
                 arg4 as *const u8,
             ),
-            // Wave 7: SysV IPC (29-31, 64-71, 220) and POSIX Message Queues (240-245)
+            // SysV IPC (29-31, 64-71, 220) and POSIX Message Queues (240-245)
             Sc::Shmget => sys_shmget(arg0 as i32, arg1 as usize, arg2 as i32),
             Sc::Shmat => sys_shmat(arg0 as i32, arg1 as usize, arg2 as i32),
             Sc::Shmctl => sys_shmctl(arg0 as i32, arg1 as i32, arg2 as *mut u8),
@@ -3098,7 +3098,7 @@ fn syscall_dispatcher_full(
             ),
             Sc::MqNotify => sys_mq_notify(arg0 as i32, arg1 as *const u8),
             Sc::MqGetsetattr => sys_mq_getsetattr(arg0 as i32, arg1 as *const u8, arg2 as *mut u8),
-            // Wave 8: New Mount API (428-433, 442, 457-458, 467), Futex2 (449, 454-456),
+            // New Mount API (428-433, 442, 457-458, 467), Futex2 (449, 454-456),
             // and Modern VFS/NS/MM/Sched (440, 448, 451, 468-472)
             Sc::OpenTree => sys_open_tree(arg0 as i32, arg1 as *const u8, arg2 as u32),
             Sc::MoveMount => sys_move_mount(
@@ -3196,7 +3196,7 @@ fn syscall_dispatcher_full(
             ),
             Sc::RseqSliceYield => sys_rseq_slice_yield(),
             Sc::Fchroot => sys_fchroot(arg0 as i32),
-            // Wave 9: Remaining 15 P2 syscalls (100% P2 complete -> 322/386)
+            // Remaining 15 P2 syscalls (100% P2 complete -> 322/386)
             Sc::PerfEventOpen => sys_perf_event_open(
                 arg0 as *const u8,
                 arg1 as i32,
@@ -3237,7 +3237,7 @@ fn syscall_dispatcher_full(
                 sys_lsm_list_modules(arg0 as *mut u64, arg1 as *mut u32, arg2 as u32)
             }
             Sc::Mseal => sys_mseal(arg0 as usize, arg1 as usize, arg2),
-            // Wave 10: 33 P3 compat, Protection Keys, NUMA policy & Keyring syscalls
+            // 33 P3 compat, Protection Keys, NUMA policy & Keyring syscalls
             Sc::Getdents => sys_getdents(arg0 as u32, arg1 as *mut u8, arg2 as u32),
             Sc::Personality => sys_personality(arg0),
             Sc::Ustat => sys_ustat(arg0 as u32, arg1 as *mut u8),
@@ -3340,7 +3340,7 @@ fn syscall_dispatcher_full(
                 arg3 as usize,
                 arg4 as usize,
             ),
-            // Wave 11: Final 31 Linux x86-64 P3 syscalls (386/386 = 100% parity!)
+            // Final 31 Linux x86-64 P3 syscalls (386/386 = 100% parity!)
             Sc::IoSetup => sys_io_setup(arg0 as u32, arg1 as *mut u64),
             Sc::IoDestroy => sys_io_destroy(arg0),
             Sc::IoGetevents => sys_io_getevents(
@@ -3439,7 +3439,7 @@ fn syscall_dispatcher_full(
             Sc::Mknod => sys_mknod(arg0 as *const u8, arg1 as u32, arg2),
             Sc::Statfs => sys_statfs(arg0 as *const u8, arg1 as *mut u8),
             Sc::Fstatfs => sys_fstatfs(arg0 as i32, arg1 as *mut u8),
-            // N2.3: General *at() VFS family
+            // General *at() VFS family
             Sc::Mkdirat => sys_mkdirat(arg0 as i32, arg1 as *const u8, arg2 as u32),
             Sc::Mknodat => sys_mknodat(arg0 as i32, arg1 as *const u8, arg2 as u32, arg3),
             Sc::Fchownat => sys_fchownat(
@@ -3484,7 +3484,7 @@ fn syscall_dispatcher_full(
             Sc::PivotRoot => sys_pivot_root(arg0 as *const u8, arg1 as *const u8),
             Sc::Chroot => sys_chroot(arg0 as *const u8),
 
-            // M0-6: POSIX resource limits (closes the RLIMIT allowed-but-ENOSYS seam).
+            // POSIX resource limits (closes the RLIMIT allowed-but-ENOSYS seam).
             // prlimit64 arg order: (pid, resource, NEW=arg2, OLD=arg3) — keep new=arg2/old=arg3.
             Sc::Getrlimit => sys_getrlimit(
                 arg0 as u32,
@@ -3520,7 +3520,7 @@ fn syscall_dispatcher_full(
             Sc::ArchPrctl => sys_arch_prctl(arg0 as i32, arg1 as u64),
 
             // Futex
-            // R39-6 FIX: 传递第4个参数用于超时
+            // 传递第4个参数用于超时
             Sc::Futex => sys_futex(
                 arg0 as usize,
                 arg1 as i32,
@@ -3686,7 +3686,7 @@ fn syscall_dispatcher_full(
                 entry_proc.as_ref(),
             ),
 
-            // F.2 Cgroup v2 syscalls (Zero-OS specific, 500-504, 513, 516)
+            // Cgroup v2 syscalls (Zero-OS specific, 500-504, 513, 516)
             Sc::CgroupCreate => sys_cgroup_create(arg0 as u64, arg1 as u32),
             Sc::CgroupDestroy => sys_cgroup_destroy(arg0 as u64),
             Sc::CgroupAttach => sys_cgroup_attach(arg0 as u64, entry_proc.as_ref()),
@@ -3708,7 +3708,7 @@ fn syscall_dispatcher_full(
                 entry_proc.as_ref(),
             ),
 
-            // M0-4: Zero-OS-private (517) raw in-memory-image spawn — the pre-M0-4
+            // Zero-OS-private (517) raw in-memory-image spawn — the pre-M0-4
             // execve(image, image_len, argv, envp) behavior, relocated off 59 so that
             // execve(59) can be real path-based. arg0 is ALWAYS an image pointer here.
             Sc::SpawnImage => sys_spawn_image(
@@ -3721,7 +3721,7 @@ fn syscall_dispatcher_full(
             // D3 NETNS-DATAPLANE-CONFIG: Move network device between namespaces
             Sc::MoveNetDevice => sys_move_net_device(arg0 as u32, arg1 as i32),
 
-            // G.3 Compliance syscalls (Zero-OS specific, 505-508)
+            // Compliance syscalls (Zero-OS specific, 505-508)
             Sc::ComplianceStatus => sys_compliance_status(arg0 as *mut ComplianceStatusBuf),
             Sc::FipsEnable => sys_fips_enable(),
             Sc::ComplianceQuery => sys_compliance_query_algo(arg0 as u32),
@@ -3729,13 +3729,13 @@ fn syscall_dispatcher_full(
                 sys_audit_export(arg0 as *mut u8, arg1 as usize, arg2 as u64, arg3 as usize)
             }
 
-            // G.2 Live Patching syscalls (Zero-OS specific, 509-512, 514-515)
+            // Live Patching syscalls (Zero-OS specific, 509-512, 514-515)
             Sc::KpatchLoad => sys_kpatch_load(arg0 as usize, arg1 as usize),
             Sc::KpatchEnable => sys_kpatch_enable(arg0 as u64),
             Sc::KpatchDisable => sys_kpatch_disable(arg0 as u64),
-            // R104-5 FIX: Wire kpatch_unload to complete the livepatch syscall family
+            // Wire kpatch_unload to complete the livepatch syscall family
             Sc::KpatchUnload => sys_kpatch_unload(arg0 as u64),
-            // P1-4: Batch enable/disable with topological dependency ordering
+            // Batch enable/disable with topological dependency ordering
             Sc::KpatchEnableAll => sys_kpatch_enable_all(),
             Sc::KpatchDisableAll => sys_kpatch_disable_all(),
 
@@ -3747,7 +3747,7 @@ fn syscall_dispatcher_full(
             Sc::KcovDump => sys_kcov_dump(arg0 as usize, arg1 as usize),
             Sc::KcovReset => sys_kcov_reset(),
 
-            // M0-6 poll/select: I/O multiplexing (poll/select/pselect6/ppoll).
+            // poll/select: I/O multiplexing (poll/select/pselect6/ppoll).
             // ppoll/pselect6 timeout args are *mut: raw-Linux writes remaining time
             // back (glibc hides this in a local; man ppoll/pselect6 NOTES).
             Sc::Poll => sys_poll(arg0, arg1, arg2, entry_proc.as_ref()),
@@ -3769,7 +3769,7 @@ fn syscall_dispatcher_full(
                 entry_proc.as_ref(),
             ),
             Sc::Ppoll => sys_ppoll(arg0, arg1, arg2 as *mut u8, arg3, arg4, entry_proc.as_ref()),
-            // N4.2: epoll* (Linux x86_64 ABI)
+            // epoll* (Linux x86_64 ABI)
             Sc::EpollCreate => sys_epoll_create(arg0 as i32),
             Sc::EpollCreate1 => sys_epoll_create1(arg0 as u32),
             Sc::EpollCtl => sys_epoll_ctl(
@@ -3804,7 +3804,7 @@ fn syscall_dispatcher_full(
                 arg5 as usize,
                 entry_proc.as_ref(),
             ),
-            // N4.3: eventfd*, timerfd_*, signalfd* (Linux x86_64 ABI)
+            // eventfd*, timerfd_*, signalfd* (Linux x86_64 ABI)
             Sc::Eventfd => sys_eventfd(arg0 as u32),
             Sc::Eventfd2 => sys_eventfd2(arg0 as u32, arg1 as u32),
             Sc::TimerfdCreate => sys_timerfd_create(arg0 as i32, arg1 as u32),
@@ -3816,7 +3816,7 @@ fn syscall_dispatcher_full(
             Sc::Signalfd4 => {
                 sys_signalfd4(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3 as u32)
             }
-            // Wave 3: pidfd_open, pidfd_send_signal, pidfd_getfd, execveat
+            // pidfd_open, pidfd_send_signal, pidfd_getfd, execveat
             Sc::PidfdOpen => sys_pidfd_open(arg0 as i32, arg1 as u32),
             Sc::PidfdSendSignal => {
                 sys_pidfd_send_signal(arg0 as i32, arg1 as i32, arg2 as *const u8, arg3 as u32)
@@ -3829,7 +3829,7 @@ fn syscall_dispatcher_full(
                 arg3 as *const *const u8,
                 arg4 as i32,
             ),
-            // N4.4: memfd_create, membarrier, rseq, clone3 (Linux x86_64 ABI)
+            // memfd_create, membarrier, rseq, clone3 (Linux x86_64 ABI)
             Sc::MemfdCreate => sys_memfd_create(arg0 as *const u8, arg1 as u32),
             Sc::Membarrier => sys_membarrier(arg0 as i32, arg1 as u32, arg2 as i32),
             Sc::Rseq => sys_rseq(arg0, arg1 as u32, arg2 as i32, arg3 as u32),
@@ -4006,14 +4006,14 @@ fn finish_syscall_tail_raw(
         return ret_val;
     }
 
-    // R115-1 FIX: Honor cross-CPU exit requests at syscall return.
+    // Honor cross-CPU exit requests at syscall return.
     //
     // exit_group() may request sibling threads to exit while they are running on
     // other CPUs. Those threads cannot be terminated remotely (UAF risk), so they
     // check the pending-kill flag here — the earliest safe point where the thread
     // is guaranteed to not be in the middle of a kernel operation.
     //
-    // GAP-5 exec step 2: the same gate runs an exec handed to this leader while
+    // exec step 2: the same gate runs an exec handed to this leader while
     // it was in this call (its wait returned EINTR for it). The exec's result
     // replaces the call's.
     //
@@ -4063,7 +4063,7 @@ fn finish_syscall_tail_raw(
                     }
                     crate::process::SyscallSafePoint::ExecHandoff => SignalTailStep::ExecHandoff,
                     crate::process::SyscallSafePoint::Continue => {
-                        maybe_deliver_signal_phase1(pid, &proc_arc, proc)
+                        maybe_deliver_pending_signal(pid, &proc_arc, proc)
                     }
                 };
                 (step, has_rseq)
@@ -4077,7 +4077,7 @@ fn finish_syscall_tail_raw(
                 }
                 SignalTailStep::Exit(exit_code) => {
                     drop(proc_arc);
-                    // R117-1 FIX: Use centralized terminate_self_and_halt().
+                    // Use centralized terminate_self_and_halt().
                     terminate_self_and_halt(pid, exit_code);
                 }
                 SignalTailStep::ExecHandoff => {
@@ -4103,7 +4103,7 @@ fn finish_syscall_tail_raw(
                     if let Some(handoff_arc) = get_process(pid) {
                         let step = {
                             let handoff_proc = handoff_arc.lock();
-                            maybe_deliver_signal_phase1(pid, &handoff_arc, handoff_proc)
+                            maybe_deliver_pending_signal(pid, &handoff_arc, handoff_proc)
                         };
                         installed_handler_frame =
                             finish_signal_tail_step(pid, &mut ret_val, None, handoff_arc, step);
@@ -4151,20 +4151,20 @@ fn finish_syscall_tail_raw(
         crate::scheduler_hook::reschedule_if_needed_syscall_return();
     }
 
-    // N4.4: Refresh rseq CPU-ID / critical section if the thread migrated CPUs
+    // Refresh rseq CPU-ID / critical section if the thread migrated CPUs
     // during reschedule (cold path: skipped completely when rseq is unregistered).
     if let Some(pid) = rseq_pid {
         rseq_on_syscall_return(pid);
     }
 
-    // G.1: Count successful syscall exit (after all processing complete)
+    // Count successful syscall exit (after all processing complete)
     increment_counter(TraceCounter::SyscallExit, 1);
 
     ret_val
 }
 
 // ============================================================================
-// M0-6 / N2.0b: seccomp pledge <-> dispatch DIVERGENCE-PREVENTION
+// seccomp pledge <-> dispatch DIVERGENCE-PREVENTION
 //
 // Dispatch, pledge BPF lists, pledge semantic evaluation, and strict-mode
 // filtering all flow from the single table `seccomp::syscall_table::SYSCALL_TABLE`.
@@ -4175,7 +4175,7 @@ fn finish_syscall_tail_raw(
 const MAX_EXEMPT: usize = 0;
 const _: () = assert!(seccomp::syscall_table::PLEDGE_EXEMPTION_COUNT == MAX_EXEMPT);
 
-/// M0-6 / N2.0b: the divergence-prevention parity self-test. Asserts the single
+/// The divergence-prevention parity self-test. Asserts the single
 /// syscall table's pledge allowlist is partitioned into dispatched XOR
 /// intentionally-exempt, fences the FastAllowSet boundary, and confirms every
 /// `PrivateNeverPledged` entry is excluded from the pledge union.
@@ -4244,7 +4244,7 @@ pub fn run_pledge_dispatch_parity_self_test() {
                 spec.name
             );
         }
-        // R172-P6-F3: fence EVERY private/native arm out of the pledge union.
+        // Fence EVERY private/native arm out of the pledge union.
         if spec.is_private_never_pledged() {
             assert!(
                 !union.contains(&spec.nr),
@@ -4262,7 +4262,7 @@ pub fn run_pledge_dispatch_parity_self_test() {
     }
 }
 
-/// M0-6: machine-check BPF<->semantic agreement (R150-3) + promise non-vacuity.
+/// machine-check BPF<->semantic agreement + promise non-vacuity.
 /// Every BPF-whitelisted syscall must also pass the authoritative semantic gate,
 /// and every list-bearing promise must contribute >=1 syscall (catches a vacuous
 /// promise like the empty UNIX/INET/DNS/PTRACE bits — tracked for a later slice).
@@ -4300,11 +4300,11 @@ pub fn run_pledge_semantic_parity_self_test() {
     }
 }
 
-/// R190-11 / N2.0b: bind `seccomp::syscall_table::SYSCALL_TABLE` to the real
+/// bind `seccomp::syscall_table::SYSCALL_TABLE` to the real
 /// exhaustive `DispatchedSyscall` match in `syscall_dispatcher`, fixed-errno
 /// stub probes, and the LSM hook census fences.
 #[cfg(test)]
-mod r190_11_dispatch_parity_tests {
+mod dispatch_parity_tests {
     use super::*;
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -4371,7 +4371,7 @@ mod r190_11_dispatch_parity_tests {
         arms
     }
 
-    /// R191-3: whether the body of `fn handler` in the syscall modules calls
+    /// Whether the body of `fn handler` in the syscall modules calls
     /// `lsm::hook(` on a line that is not a `//` comment. A top-level item's
     /// body ends at the first line that is just its closing brace. A text
     /// match: a call in dead code still counts (review's job, as in the
@@ -4397,8 +4397,8 @@ mod r190_11_dispatch_parity_tests {
             include_str!("modern.rs"),
             include_str!("unix_sock.rs"),
             include_str!("ptrace.rs"),
-            include_str!("wave10_p3.rs"),
-            include_str!("wave11_p3.rs"),
+            include_str!("compat_keyring_numa.rs"),
+            include_str!("aio_legacy_compat.rs"),
         ];
         let sig_priv = alloc::format!("\nfn {}(", handler);
         let sig_pub_super = alloc::format!("\npub(super) fn {}(", handler);
@@ -4455,7 +4455,7 @@ mod r190_11_dispatch_parity_tests {
             );
         }
 
-        // N2.0b: every SYSCALL_TABLE row must match its real dispatcher arm and
+        // Every SYSCALL_TABLE row must match its real dispatcher arm and
         // stub behavior.
         for spec in SYSCALL_TABLE {
             match (spec.dispatch, handler_of(spec.nr)) {
@@ -4505,7 +4505,7 @@ mod r190_11_dispatch_parity_tests {
             }
         }
 
-        // R190-1: a syscall that would expose a feature-absent LSM hook family
+        // A syscall that would expose a feature-absent LSM hook family
         // has no arm, or only a fixed-errno stub. Wiring it for real requires
         // removing the census entry, which then requires a hook caller.
         let fence_absent = |nr: u64, hook: &str| {
@@ -4533,7 +4533,7 @@ mod r190_11_dispatch_parity_tests {
             }
         }
 
-        // R192-7 FIX: pin the partially wired families independently of the
+        // Pin the partially wired families independently of the
         // table that drives the loop below, so deleting or narrowing an entry
         // fails here instead of silently lifting its fence (the census pins the
         // same family from the source text).
@@ -4553,7 +4553,7 @@ mod r190_11_dispatch_parity_tests {
             assert_eq!(entry.absent, absent, "{} fenced set changed", hook);
         }
 
-        // R191-3: a partially wired family. Its wired syscalls' handlers call
+        // A partially wired family. Its wired syscalls' handlers call
         // the hook; its other syscalls are fenced as above.
         for entry in lsm::PARTIALLY_WIRED_HOOKS {
             assert!(
@@ -4596,19 +4596,19 @@ mod r190_11_dispatch_parity_tests {
     }
 }
 
-/// M0-6: rlimit data-model + validator self-test (pure).
+/// Rlimit data-model + validator self-test (pure).
 pub fn run_rlimit_self_test() {
     use crate::process::{default_rlimits, RLimit, RLIMIT_NOFILE, RLIMIT_STACK, RLIM_INFINITY};
     let d = default_rlimits();
     assert_eq!(d[RLIMIT_NOFILE].rlim_cur, crate::process::MAX_FD as u64);
     assert_eq!(d[0].rlim_cur, RLIM_INFINITY); // CPU index = infinity
-                                              // M0-7: STACK soft limit reports the ACTUAL writable stack = reserved window minus
+                                              // STACK soft limit reports the ACTUAL writable stack = reserved window minus
                                               // the permanently-unmapped low guard page (must NOT overstate the mapped extent).
     assert_eq!(
         d[RLIMIT_STACK].rlim_cur,
         (crate::elf_loader::USER_STACK_SIZE - crate::elf_loader::USER_STACK_GUARD_SIZE) as u64
     );
-    // R172-X-F2: pin the limit to the single-sourced geometry helper so this test and the
+    // Pin the limit to the single-sourced geometry helper so this test and the
     // stack-window geometry test agree (a guard-size change moves both together).
     assert_eq!(
         d[RLIMIT_STACK].rlim_cur,
@@ -4695,11 +4695,11 @@ impl SyscallStats {
 }
 
 #[cfg(test)]
-mod wave5_syscall_tests {
+mod extended_syscall_tests {
     use super::*;
 
     #[test]
-    fn wave5_all_20_syscalls_dispatched_and_zero_pledge_exemptions() {
+    fn extended_syscalls_dispatched_and_zero_pledge_exemptions() {
         use seccomp::syscall_table::{
             lookup, DispatchStatus, DispatchedSyscall, PLEDGE_EXEMPTION_COUNT,
         };
@@ -4738,7 +4738,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave5_klog_ring_read_clear_and_wraparound() {
+    fn klog_ring_read_clear_and_wraparound() {
         // Drain streaming cursor and snapshot clear cursor independently.
         let mut drain = [0u8; 1024];
         while klog::syslog_read_unread(&mut drain) > 0 {}
@@ -4775,7 +4775,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave5_process_vm_span_validation() {
+    fn process_vm_span_validation() {
         assert!(ptrace::validate_remote_user_span(0x1000, 4096).is_ok());
         assert!(ptrace::validate_remote_user_span(0x1000, 0).is_ok());
         assert_eq!(
@@ -4789,7 +4789,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave5_time_helpers_validate_bounds() {
+    fn time_helpers_validate_bounds() {
         assert_eq!(
             time::timespec_to_ns(&TimeSpec {
                 tv_sec: 10,
@@ -4819,7 +4819,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave6_all_22_syscalls_dispatched_in_table() {
+    fn xattr_notify_syscalls_dispatched_in_table() {
         use seccomp::syscall_table::{lookup, DispatchStatus, DispatchedSyscall};
         let expected: &[(u64, &str)] = &[
             (188, "setxattr"),
@@ -4854,7 +4854,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave6_inotify_watch_event_read_and_rm_ignored() {
+    fn inotify_watch_event_read_and_rm_ignored() {
         use crate::fs_notify;
         let id = fs_notify::create_inotify(fs_notify::IN_NONBLOCK).expect("create inotify");
         let inst = fs_notify::get_inotify(id).expect("lookup inotify");
@@ -4909,7 +4909,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave6_fanotify_mark_event_read_and_flush() {
+    fn fanotify_mark_event_read_and_flush() {
         use crate::fs_notify;
         // 1. Privileged FD-mode instance + mount vs filesystem mark isolation.
         let id =
@@ -5030,7 +5030,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave6_inotify_efault_rollback_preserves_events() {
+    fn inotify_efault_rollback_preserves_events() {
         use crate::fs_notify;
         let id = fs_notify::create_inotify(fs_notify::IN_NONBLOCK).expect("create inotify");
         let inst = fs_notify::get_inotify(id).expect("lookup inotify");
@@ -5075,7 +5075,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_all_18_p1_ipc_syscalls_dispatched_in_table() {
+    fn all_18_ipc_syscalls_dispatched_in_table() {
         use seccomp::syscall_table::{lookup, DispatchStatus, DispatchedSyscall};
         let expected: &[(u64, &str)] = &[
             (29, "shmget"),
@@ -5106,7 +5106,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_sysv_shm_create_stat_set_rmid_and_attach_refcount() {
+    fn sysv_shm_create_stat_set_rmid_and_attach_refcount() {
         use crate::ipc_sysv;
         let ns = 7001u64;
         let id = ipc_sysv::shm_get(
@@ -5167,7 +5167,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_sysv_sem_atomic_multiop_and_undo_exit_reversal() {
+    fn sysv_sem_atomic_multiop_and_undo_exit_reversal() {
         use crate::ipc_sysv;
         let ns = 7002u64;
         let semid = ipc_sysv::sem_get(
@@ -5234,7 +5234,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_sysv_msg_typed_receive_and_noerror() {
+    fn sysv_msg_typed_receive_and_noerror() {
         use crate::ipc_sysv;
         let ns = 7003u64;
         let qid = ipc_sysv::msg_get(
@@ -5309,7 +5309,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave7_posix_mq_priority_ordering_and_unlink_lifetime() {
+    fn posix_mq_priority_ordering_and_unlink_lifetime() {
         use crate::ipc_sysv;
         let ns = 7004u64;
         let id = ipc_sysv::mq_open(
@@ -5387,7 +5387,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave8_syscall_table_and_abi_layouts() {
+    fn syscall_table_and_abi_layouts() {
         let wave8_nrs = [
             428u64, 429, 430, 431, 432, 433, 440, 442, 448, 449, 451, 454, 455, 456, 457, 458, 467,
             468, 469, 470, 471, 472,
@@ -5399,16 +5399,16 @@ mod wave5_syscall_tests {
                 seccomp::syscall_table::DispatchStatus::Dispatched
             );
         }
-        assert_eq!(core::mem::size_of::<modern_p2::MountAttr>(), 32);
-        assert_eq!(core::mem::size_of::<modern_p2::MntIdReq>(), 32);
-        assert_eq!(core::mem::size_of::<modern_p2::CachestatRange>(), 16);
-        assert_eq!(core::mem::size_of::<modern_p2::Cachestat>(), 40);
-        assert_eq!(core::mem::size_of::<modern_p2::NsIdReq>(), 32);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::MountAttr>(), 32);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::MntIdReq>(), 32);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::CachestatRange>(), 16);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::Cachestat>(), 40);
+        assert_eq!(core::mem::size_of::<mount_vfs_modern::NsIdReq>(), 32);
         assert_eq!(core::mem::size_of::<VfsFileAttr>(), 24);
     }
 
     #[test]
-    fn wave8_futex2_flags_and_fs_context_fileops() {
+    fn futex2_flags_and_fs_context_fileops() {
         use crate::process::FileOps;
 
         let u32_priv = futex::decode_futex2_flags(0x82).expect("u32 private");
@@ -5433,7 +5433,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave9_syscall_table_and_abi_layouts() {
+    fn uring_security_syscall_table_and_abi_layouts() {
         let wave9_nrs = [
             298u64, 321, 323, 425, 426, 427, 444, 445, 446, 447, 453, 459, 460, 461, 462,
         ];
@@ -5444,18 +5444,18 @@ mod wave5_syscall_tests {
                 seccomp::syscall_table::DispatchStatus::Dispatched
             );
         }
-        assert_eq!(core::mem::size_of::<wave9_p2::IoUringParams>(), 120);
-        assert_eq!(core::mem::size_of::<wave9_p2::IoUringSqe>(), 64);
-        assert_eq!(core::mem::size_of::<wave9_p2::IoUringCqe>(), 16);
-        assert_eq!(core::mem::size_of::<wave9_p2::LsmCtx>(), 32);
-        assert_eq!(core::mem::size_of::<wave9_p2::UffdioApi>(), 24);
-        assert_eq!(core::mem::size_of::<wave9_p2::UffdioRegister>(), 32);
-        assert_eq!(core::mem::size_of::<wave9_p2::UffdioCopy>(), 40);
-        assert_eq!(core::mem::size_of::<wave9_p2::BpfAttrBuf>(), 168);
+        assert_eq!(core::mem::size_of::<uring_security::IoUringParams>(), 120);
+        assert_eq!(core::mem::size_of::<uring_security::IoUringSqe>(), 64);
+        assert_eq!(core::mem::size_of::<uring_security::IoUringCqe>(), 16);
+        assert_eq!(core::mem::size_of::<uring_security::LsmCtx>(), 32);
+        assert_eq!(core::mem::size_of::<uring_security::UffdioApi>(), 24);
+        assert_eq!(core::mem::size_of::<uring_security::UffdioRegister>(), 32);
+        assert_eq!(core::mem::size_of::<uring_security::UffdioCopy>(), 40);
+        assert_eq!(core::mem::size_of::<uring_security::BpfAttrBuf>(), 168);
     }
 
     #[test]
-    fn wave9_mseal_interval_coalescing_and_overlap_checks() {
+    fn mseal_interval_coalescing_and_overlap_checks() {
         let mut mm = crate::process::MmState::new(0x1000_0000);
         assert!(!mm.is_range_sealed(0x2000, 0x4000));
         mm.seal_range(0x2000, 0x4000)
@@ -5472,16 +5472,16 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave9_ebpf_verifier_and_landlock_domain_rules() {
+    fn ebpf_verifier_and_landlock_domain_rules() {
         // Valid 2-insn program: mov64 r0, 0; exit
         let valid_prog = [
             [0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
             [0x95, 0, 0, 0, 0, 0, 0, 0],
         ];
-        assert_eq!(wave9_p2::verify_ebpf_program(&valid_prog), Ok(()));
+        assert_eq!(uring_security::verify_ebpf_program(&valid_prog), Ok(()));
         // Reject missing exit
         assert_eq!(
-            wave9_p2::verify_ebpf_program(&valid_prog[..1]),
+            uring_security::verify_ebpf_program(&valid_prog[..1]),
             Err(SyscallError::EACCES)
         );
         // Reject backward jump (potential infinite loop)
@@ -5490,13 +5490,13 @@ mod wave5_syscall_tests {
             [0x95, 0, 0, 0, 0, 0, 0, 0],
         ];
         assert_eq!(
-            wave9_p2::verify_ebpf_program(&loop_prog),
+            uring_security::verify_ebpf_program(&loop_prog),
             Err(SyscallError::EACCES)
         );
 
         let mut net_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         net_rules
-            .try_push(wave9_p2::LandlockNetRule {
+            .try_push(uring_security::LandlockNetRule {
                 port: 443,
                 allowed_access: 2,
             })
@@ -5504,7 +5504,7 @@ mod wave5_syscall_tests {
         let dom = LandlockDomain {
             parent: None,
             depth: 1,
-            layer: wave9_p2::LandlockLayer {
+            layer: uring_security::LandlockLayer {
                 handled_access_fs: 0,
                 handled_access_net: 2,
                 path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -5516,7 +5516,7 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave10_syscall_table_registered_and_dispatched() {
+    fn compat_keyring_numa_syscall_table_registered_and_dispatched() {
         let wave10_nrs = [
             78u64, 135, 136, 139, 153, 159, 163, 167, 168, 172, 173, 214, 215, 216, 219, 237, 238,
             239, 248, 249, 250, 251, 252, 256, 279, 303, 304, 305, 312, 329, 330, 331, 450,
@@ -5533,18 +5533,24 @@ mod wave5_syscall_tests {
     }
 
     #[test]
-    fn wave10_kcmp_obfuscation_and_mpol_validation() {
-        assert_eq!(wave10_p3::kcmp_order(0x1000, 0x1000), 0);
-        let o12 = wave10_p3::kcmp_order(0x1000, 0x2000);
-        let o21 = wave10_p3::kcmp_order(0x2000, 0x1000);
+    fn kcmp_obfuscation_and_mpol_validation() {
+        assert_eq!(compat_keyring_numa::kcmp_order(0x1000, 0x1000), 0);
+        let o12 = compat_keyring_numa::kcmp_order(0x1000, 0x2000);
+        let o21 = compat_keyring_numa::kcmp_order(0x2000, 0x1000);
         assert!(matches!((o12, o21), (1, 2) | (2, 1)));
-        assert_eq!(wave10_p3::validate_mpol_mode(0), Ok(0));
-        assert_eq!(wave10_p3::validate_mpol_mode(2 | (1 << 15)), Ok(2));
-        assert_eq!(wave10_p3::validate_mpol_mode(99), Err(SyscallError::EINVAL));
+        assert_eq!(compat_keyring_numa::validate_mpol_mode(0), Ok(0));
+        assert_eq!(
+            compat_keyring_numa::validate_mpol_mode(2 | (1 << 15)),
+            Ok(2)
+        );
+        assert_eq!(
+            compat_keyring_numa::validate_mpol_mode(99),
+            Err(SyscallError::EINVAL)
+        );
     }
 
     #[test]
-    fn wave11_full_386_syscall_parity_and_abi_layouts() {
+    fn full_386_syscall_parity_and_abi_layouts() {
         let wave11_nrs = [
             134u64, 154, 156, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 205, 206,
             207, 208, 209, 210, 211, 212, 236, 246, 313, 320, 333, 335, 336, 443,
@@ -5566,20 +5572,20 @@ mod wave5_syscall_tests {
                 nr
             );
         }
-        assert_eq!(core::mem::size_of::<wave11_p3::IoCb>(), 64);
-        assert_eq!(core::mem::size_of::<wave11_p3::IoEvent>(), 32);
+        assert_eq!(core::mem::size_of::<aio_legacy_compat::IoCb>(), 64);
+        assert_eq!(core::mem::size_of::<aio_legacy_compat::IoEvent>(), 32);
     }
 
     #[test]
-    fn wave11_aio_context_queue_and_destroy_semantics() {
-        let ctx = wave11_p3::AioContext::try_new(2).unwrap();
-        let e1 = wave11_p3::IoEvent {
+    fn aio_context_queue_and_destroy_semantics() {
+        let ctx = aio_legacy_compat::AioContext::try_new(2).unwrap();
+        let e1 = aio_legacy_compat::IoEvent {
             data: 0xaa,
             obj: 0x1000,
             res: 16,
             res2: 0,
         };
-        let e2 = wave11_p3::IoEvent {
+        let e2 = aio_legacy_compat::IoEvent {
             data: 0xbb,
             obj: 0x2000,
             res: -9,

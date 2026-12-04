@@ -354,7 +354,7 @@ impl InterruptRemappingTable {
             .ok_or(IommuError::InvalidRange)?;
         let pages = bytes.checked_add(4095).ok_or(IommuError::InvalidRange)? / 4096;
 
-        // RF180-23: admit and allocate every byte of retained heap metadata
+        // Admit and allocate every byte of retained heap metadata
         // before acquiring physical pages or publishing an IRTA. The bounded
         // bitmap is then populated allocation-free.
         let bitmap_qwords = aligned.checked_add(63).ok_or(IommuError::InvalidRange)? / 64;
@@ -374,7 +374,7 @@ impl InterruptRemappingTable {
 
         let phys = frame.start_address().as_u64();
 
-        // U29-1 FIX: validate the complete multi-page allocation, not just
+        // Validate the complete multi-page allocation, not just
         // its first frame.  A final page crossing the direct-map ceiling
         // would make the zeroing write wrap into an unrelated physical range.
         let allocation_bytes = pages.checked_mul(4096).ok_or(IommuError::InvalidRange)?;
@@ -395,7 +395,7 @@ impl InterruptRemappingTable {
         let virt = mm::phys_to_virt(frame.start_address());
         let virt_ptr = virt.as_mut_ptr::<Irte>();
 
-        // R84-3 FIX: Zero the entire allocation (all pages), not just the entries.
+        // Zero the entire allocation (all pages), not just the entries.
         // This prevents information disclosure through uninitialized memory if
         // the allocation ever drifts from the exact size needed for entries.
         let zero_len = allocation_bytes;
@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn p3_legacy_irte_literal_words_include_nonzero_destination_and_sid() {
+    fn legacy_irte_literal_words_include_nonzero_destination_and_sid() {
         let entry = Irte::new_msi(0x31, 0xab, 0x1234);
         assert_eq!((entry.lo, entry.hi), (0x0000_ab00_0031_0001, 0x0004_1234));
         let decoded = Irte {
@@ -732,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn p3_remappable_msi_literal_words_do_not_add_index_twice() {
+    fn remappable_msi_literal_words_do_not_add_index_twice() {
         for (index, address) in [
             (0, 0xfee0_0018),
             (1, 0xfee0_0038),

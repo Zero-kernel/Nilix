@@ -56,7 +56,7 @@ fn translate(
 }
 
 fn assert_low_mapping_safe(mapping: Option<(u64, bool)>) {
-    // RF192-2 FIX: Approach A permits user allocations at low virtual addresses.
+    // Approach A permits user allocations at low virtual addresses.
     // Only a retained supervisor alias violates this probe's boundary contract.
     assert!(
         !mapping.is_some_and(|(_, accessible)| !accessible),
@@ -119,7 +119,7 @@ pub(crate) unsafe fn inspect(kernel: u64, user: u64) {
     }
     let low_mapping = translate(user, 0x10_0000, |table, index| word(table, index));
     assert_low_mapping_safe(low_mapping);
-    // D0-ISO-1 Approach A: a supervisor translation here is the identity alias;
+    // Approach A: a supervisor translation here is the identity alias;
     // a user page a task mapped at 1 MiB is not.
     let low_alias = low_mapping.is_some_and(|(_, accessible)| !accessible);
     klog::klog_always!("MITIGATION-MAP PASS kernel={:x} user={:x} shared_user=true recursive_absent=true private_island=true lower_island_absent=true text_retained=true data_retained=true heap_retained=true stack_retained=true low_alias={} full_isolation=false", kernel, user, low_alias);
@@ -163,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn rf192_2_low_user_mapping_is_valid_after_identity_removal() {
+    fn low_user_mapping_is_valid_after_identity_removal() {
         let mapping = translate(0x1000, 0x10_0000, |table, _| match table {
             0x1000 => 0x2000 | PRESENT | USER,
             0x2000 => 0x3000 | PRESENT | USER,
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "low supervisor alias retained")]
-    fn rf192_2_low_supervisor_huge_identity_alias_is_rejected() {
+    fn low_supervisor_huge_identity_alias_is_rejected() {
         let mapping = translate(0x1000, 0x10_0000, |table, _| match table {
             0x1000 => 0x2000 | PRESENT,
             0x2000 => 0x3000 | PRESENT,

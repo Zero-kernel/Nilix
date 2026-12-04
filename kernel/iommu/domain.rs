@@ -372,7 +372,7 @@ impl Domain {
             }
         }
 
-        // RF178-39 FIX: reserve tracking capacity before SLPT publication.
+        // Reserve tracking capacity before SLPT publication.
         // Once this succeeds, the post-publication insert cannot grow the heap.
         registry
             .entries
@@ -572,7 +572,7 @@ impl Domain {
         let frame =
             buddy_allocator::alloc_physical_pages(1).ok_or(IommuError::PageTableAllocFailed)?;
 
-        // R80-1 FIX: Verify frame is within direct map range
+        // Verify frame is within direct map range
         // The direct map only covers physical addresses 0-1GB
         let phys_addr = frame.start_address().as_u64();
         if phys_addr >= max_direct_map_phys() {
@@ -600,7 +600,7 @@ impl Domain {
     /// - The physical address points to a valid, mapped page table
     /// - The page_table_lock is held to prevent concurrent access
     unsafe fn table_from_phys(phys: u64) -> &'static mut SlPageTable {
-        // U29-4 FIX: this is a security boundary, not a debug-only contract.
+        // This is a security boundary, not a debug-only contract.
         // A corrupted present PTE must never be turned into an arbitrary
         // direct-map reference in a release kernel.  Keep the panic path
         // allocation-free and fail closed before `phys_to_virt` executes.
@@ -723,7 +723,7 @@ impl Domain {
         // Ensure the root page table exists
         self.ensure_page_table_root()?;
 
-        // R80-2 FIX: Acquire lock for thread-safe page table mutation
+        // Acquire lock for thread-safe page table mutation
         let _pt_guard = self.page_table_lock.lock();
 
         let root_phys = self.page_table_root.load(Ordering::Acquire);
@@ -731,16 +731,16 @@ impl Domain {
             return Err(IommuError::PageTableAllocFailed);
         }
 
-        // R80-3 FIX: Determine number of page table levels based on address width
+        // Determine number of page table levels based on address width
         // 39-bit AGAW = 3 levels (PDPT->PD->PT), 48-bit AGAW = 4 levels (PML4->PDPT->PD->PT)
         let use_4_level = self.address_width >= 48;
 
         // Build leaf entry flags:
         // - PRESENT: Entry is valid
         // - WRITE: If write permission requested
-        // R80-4 FIX: Don't set ACCESSED/DIRTY - they are reserved on some VT-d hardware
+        // Don't set ACCESSED/DIRTY - they are reserved on some VT-d hardware
         // Hardware that supports A/D tracking will update these automatically
-        // R131-9 FIX: Don't grant EXECUTE by default. DMA devices rarely need instruction
+        // Don't grant EXECUTE by default. DMA devices rarely need instruction
         // fetch capability. Granting EXECUTE unconditionally violates least-privilege.
         // If a specific device needs execute permission, it should request it explicitly.
         let mut flags = SlPteFlags::PRESENT;
@@ -749,7 +749,7 @@ impl Domain {
         }
         let pte_flags = SlPteFlags::new(flags);
 
-        // R83-1 FIX: Two-phase commit for atomicity
+        // Two-phase commit for atomicity
         //
         // Previously, we installed leaf PTEs as we walked the range. If a later
         // page failed (allocation failure, duplicate leaf entry), earlier pages
@@ -834,7 +834,7 @@ impl Domain {
                 };
 
                 // Check if leaf entry already exists (reject to prevent aliasing)
-                // R83-1 FIX: Do NOT install the entry yet, just validate
+                // Do NOT install the entry yet, just validate
                 if pt.entry(l1_idx).is_present() {
                     return Err(IommuError::InvalidRange);
                 }
@@ -882,7 +882,7 @@ impl Domain {
         // return the physical frames to the allocator.
         newly_allocated_tables.clear();
 
-        // R95-5 FIX: Memory fence to ensure all PTE writes are visible before
+        // Memory fence to ensure all PTE writes are visible before
         // returning. The caller (map_range in lib.rs) will issue IOTLB invalidation
         // via MMIO writes. While x86 provides strong store ordering (stores are
         // not reordered with other stores), an explicit fence provides:
@@ -910,7 +910,7 @@ impl Domain {
     /// After calling this, the caller must issue IOTLB invalidation to ensure
     /// hardware doesn't use stale cached translations.
     fn clear_mapping(&self, iova: u64, size: usize) -> Result<(), IommuError> {
-        // R80-2 FIX: Acquire lock for thread-safe page table mutation
+        // Acquire lock for thread-safe page table mutation
         let _pt_guard = self.page_table_lock.lock();
 
         let root_phys = self.page_table_root.load(Ordering::Acquire);
@@ -919,7 +919,7 @@ impl Domain {
             return Ok(());
         }
 
-        // R80-3 FIX: Determine number of page table levels based on address width
+        // Determine number of page table levels based on address width
         let use_4_level = self.address_width >= 48;
 
         for offset in (0..size).step_by(IOMMU_PAGE_SIZE) {
@@ -938,7 +938,7 @@ impl Domain {
                 if !l4_entry.is_present() {
                     continue; // No PDPT, skip
                 }
-                // R80-5 FIX: Check for superpage - if PS bit set, this is a 1GB huge page
+                // Check for superpage - if PS bit set, this is a 1GB huge page
                 if l4_entry.raw() & SL_PTE_SUPERPAGE != 0 {
                     return Err(IommuError::InvalidRange);
                 }
@@ -952,7 +952,7 @@ impl Domain {
             if !l3_entry.is_present() {
                 continue; // No PD, skip
             }
-            // R80-5 FIX: Check for superpage - if PS bit set, this is a 1GB huge page
+            // Check for superpage - if PS bit set, this is a 1GB huge page
             if l3_entry.raw() & SL_PTE_SUPERPAGE != 0 {
                 return Err(IommuError::InvalidRange);
             }
@@ -962,7 +962,7 @@ impl Domain {
             if !l2_entry.is_present() {
                 continue; // No PT, skip
             }
-            // R80-5 FIX: Check for superpage - if PS bit set, this is a 2MB huge page
+            // Check for superpage - if PS bit set, this is a 2MB huge page
             if l2_entry.raw() & SL_PTE_SUPERPAGE != 0 {
                 return Err(IommuError::InvalidRange);
             }
@@ -972,7 +972,7 @@ impl Domain {
             pt.set_entry(l1_idx, SlPte::empty());
         }
 
-        // R95-5 FIX: Memory fence to ensure all PTE clears are visible before
+        // Memory fence to ensure all PTE clears are visible before
         // returning. The caller will issue IOTLB invalidation after this.
         // Same rationale as install_mapping.
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -1013,7 +1013,7 @@ pub fn run_mapping_tracker_self_test() {
     assert_eq!(domain.mapping_count(), 0);
 }
 
-/// R130-3 FIX: Release page table tree memory when a Domain is dropped.
+/// Release page table tree memory when a Domain is dropped.
 ///
 /// Without this, all page table frames allocated for IOMMU domains are
 /// permanently leaked because `DOMAINS` only grows and Domain had no destructor.

@@ -29,7 +29,7 @@ TOOLCHAIN = "nightly-2025-12-08"
 PHYSICAL = 0x000FFFFFFFFFF000
 STUBS = ("syscall_entry_stub", "timer_interrupt_stub", "switch_to_user")
 DORMANT_ENTRY = "enter_usermode"
-# R192-6: ~RFLAGS_USER_CLEAR (0x1F7000: IOPL, NT, RF, VM, AC, VIF, VIP).
+# ~RFLAGS_USER_CLEAR (0x1F7000: IOPL, NT, RF, VM, AC, VIF, VIP).
 USER_FLAGS_MASK = 0xFFFFFFFFFFE08FFF
 ANCHOR = "zero_mitigation_probe_anchor"
 RELEASE = "ZERO_MITIGATION_PROBE_RELEASE"
@@ -431,7 +431,7 @@ def parse_mapping_records(serial):
         require(all(fields[key] == value for key, value in MAP_FIELDS.items()),
                 "mapping record contradicts partial-isolation contract")
         require(fields["low_alias"] in ("true", "false"), "invalid low_alias observation")
-        # D0-ISO-1 Approach A: user roots carry no low identity alias any more.
+        # Approach A: user roots carry no low identity alias any more.
         require(fields["low_alias"] == "false", "low identity alias present in a user root")
         require(all(re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", fields[key]) for key in ("kernel", "user")),
                 "invalid physical root value")

@@ -20,7 +20,7 @@ use x86_64::{
 /// for kernel `.text`/`.rodata`/`.data`/`.bss`, early heap, and low boot alias).
 pub const KERNEL_VIRT_BASE: u64 = 0xffff_ffff_8000_0000;
 
-/// N3.1a (#67): Dedicated high-half linear physical direct map (`PML4[273]`),
+/// Dedicated high-half linear physical direct map (`PML4[273]`),
 /// decoupled from the 1 GiB kernel image slot so physical RAM above 1 GiB is
 /// directly addressable without colliding with `PML4[511]` MMIO or KPTI entry islands.
 pub const DIRECT_MAP_PML4_INDEX: usize = 273;
@@ -636,7 +636,7 @@ const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 /// End of the lower canonical half, the user half of every address space.
 const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 
-/// R192-1/R192-2 FIX (D0-ISO-1): who owns the translation of a lower-half page.
+/// Who owns the translation of a lower-half page.
 ///
 /// User address spaces used to keep the boot identity map of physical 0-4 GiB
 /// as supervisor-only entries in the lower half; since D0-ISO-1 Approach A only
@@ -893,7 +893,7 @@ unsafe fn sync_kpti_user_root(edited: u64, pair: Option<(u64, u64)>) {
     }
 }
 
-/// R192-1 FIX (D0-ISO-1): lock-free classification of the lower-half page at
+/// lock-free classification of the lower-half page at
 /// `addr` in the active address space, for the user-memory primitives.
 ///
 /// It takes no lock, so it is usable under any lock and with interrupts off. A
@@ -908,7 +908,7 @@ pub fn user_page_access(addr: VirtAddr) -> UserPageAccess {
     classify_user_page(active_root(), addr.as_u64(), &read_direct_map_entry).0
 }
 
-/// R192-2 FIX (D0-ISO-1): the address of the first kernel-owned page of
+/// The address of the first kernel-owned page of
 /// `[start, start + len)` in the active address space, or `None`. A user
 /// mapping, heap or remap target must not contain one. Lock-free, with the same
 /// argument as [`user_page_access`].
@@ -916,7 +916,7 @@ pub fn first_kernel_owned_user_page(start: u64, len: u64) -> Option<u64> {
     first_kernel_owned_in(active_root(), start, len, &read_direct_map_entry)
 }
 
-/// R192 FIX (LEAD-MMAP-OWN-1): the address of the first page of
+/// The address of the first page of
 /// `[start, start + len)` that has any translation in the active address
 /// space, or `None`. A new mapping, heap grow or remap target is checked
 /// against the VMA records first; a translation the records do not cover is
@@ -929,7 +929,7 @@ pub fn first_occupied_user_page(start: u64, len: u64) -> Option<u64> {
     first_occupied_in(active_root(), start, len, &read_direct_map_entry)
 }
 
-/// R192-2: boot self-test of the `PageTableManager` guards on the boot root,
+/// Boot self-test of the `PageTableManager` guards on the boot root,
 /// whose whole lower half is the supervisor identity map. Probes are chosen so
 /// a kernel without the guards fails with a different, harmless error instead
 /// of changing the map: `map_page` with `PRESENT` alone at a present identity
@@ -1068,7 +1068,7 @@ where
         PtDomain::UserAddressSpace
     };
 
-    // R32-MM-1 FIX: Disable interrupts to prevent CR3 switch during page table operations
+    // Disable interrupts to prevent CR3 switch during page table operations
     interrupts::without_interrupts(|| {
         let _ = physical_memory_offset;
         // LEAD-KPTI-PML4-1 FIX: edit the kernel root, then mirror it.
@@ -1219,7 +1219,7 @@ where
     })
 }
 
-/// RF178-12: nonblocking `with_current_manager` variant for synchronous #PF.
+/// Nonblocking `with_current_manager` variant for synchronous #PF.
 ///
 /// # Safety
 ///
@@ -1367,7 +1367,7 @@ impl PageTableManager {
         }
     }
 
-    /// R192-2 FIX (D0-ISO-1): whether `page` is in the lower half and owned by
+    /// Whether `page` is in the lower half and owned by
     /// the kernel in this manager's hierarchy. The user-range operations below
     /// refuse such a page: no syscall may map a user page under, reprotect,
     /// unmap or reclaim the identity map shared with the kernel.
@@ -1953,7 +1953,7 @@ impl PageTableManager {
 
         self.assert_domain_allows_mutation(page);
 
-        // R192-2 FIX: `map_to` ORs the leaf's flags into every existing parent
+        // `map_to` ORs the leaf's flags into every existing parent
         // entry before it checks for a huge page, so a map under the identity
         // map would make its supervisor entries (or a 2 MiB leaf) user-accessible
         // or writable, and could install the leaf into a page table shared with
@@ -2543,7 +2543,7 @@ impl PageTableManager {
     /// Invokes `on_frame(page, frame)` for every reclaimed leaf frame. Callers
     /// MUST issue a cross-CPU TLB shootdown before decrementing refcounts or
     /// freeing any returned frame. Skips any supervisor-owned or huge-page
-    /// subtree (R192-2).
+    /// subtree.
     pub fn unmap_user_range_no_flush<F>(&mut self, start: VirtAddr, len: usize, mut on_frame: F)
     where
         F: FnMut(Page<Size4KiB>, PhysFrame<Size4KiB>),
@@ -2689,7 +2689,7 @@ impl PageTableManager {
 
         self.assert_domain_allows_mutation(page);
 
-        // R192-2 FIX: never clear an identity-map or split-MMIO leaf.
+        // Never clear an identity-map or split-MMIO leaf.
         if self.lower_half_kernel_owned(page) {
             return Err(UnmapError::KernelOwned);
         }
@@ -2705,7 +2705,7 @@ impl PageTableManager {
         Ok(frame)
     }
 
-    /// R141-9 FIX: Reclaim a physical frame referenced by a non-present leaf PTE.
+    /// Reclaim a physical frame referenced by a non-present leaf PTE.
     ///
     /// When `mprotect(PROT_NONE)` clears the PRESENT bit, the physical frame
     /// address remains encoded in the PTE.  Standard `unmap_page()` returns
@@ -2720,7 +2720,7 @@ impl PageTableManager {
     /// Must be called while the address-space PT lock is held (inside `with_current_manager`).
     pub fn take_nonpresent_leaf_frame(&mut self, page: Page) -> Option<PhysFrame> {
         self.assert_domain_allows_mutation(page);
-        // R192-2 FIX: a non-present entry under a supervisor parent is kernel
+        // A non-present entry under a supervisor parent is kernel
         // state, not a frame a user mapping left behind.
         if self.lower_half_kernel_owned(page) {
             return None;
@@ -2782,7 +2782,7 @@ impl PageTableManager {
         Some(frame)
     }
 
-    /// R169-L2 FIX: reclaim now-empty intermediate page tables after a rollback
+    /// Reclaim now-empty intermediate page tables after a rollback
     /// has cleared this operation's leaf PTEs.
     ///
     /// `map_page`/`map_to` pulls intermediate PT/PD frames from the supplied
@@ -2833,7 +2833,7 @@ impl PageTableManager {
         frames_to_free: &mut Vec<PhysFrame>,
     ) {
         if self.prune_empty_tables_in_range_no_flush(start, len, frames_to_free) {
-            // R169-L2 FIX: a collapsed PDE/PDPTE removes a paging-structure entry that
+            // A collapsed PDE/PDPTE removes a paging-structure entry that
             // spans up to 2 MiB / 1 GiB — beyond the caller's leaf-range flush. Issue a
             // full TLB + paging-structure-cache shootdown (all CPUs) so no stale cached
             // parent translation can reference a freed table frame once the caller
@@ -2889,7 +2889,7 @@ impl PageTableManager {
             true
         }
 
-        // R192-2 FIX (D0-ISO-1): every caller prunes a user range. A table
+        // Every caller prunes a user range. A table
         // reached through a supervisor-only entry belongs to the kernel's
         // identity map, which other address spaces share; freeing it would
         // leave their entries pointing at a reused frame. Only tables whose
@@ -3181,7 +3181,7 @@ impl PageTableManager {
     }
 
     /// 转换虚拟地址到物理地址
-    /// R180-12 FIX: allocation-free accounting for intermediate frames created
+    /// allocation-free accounting for intermediate frames created
     /// by a failed fixed-size mapping transaction.
     ///
     /// After the caller clears every leaf PTE it installed, this detaches tracked
@@ -3227,7 +3227,7 @@ impl PageTableManager {
             (0..tracked_len).find(|index| tracked[*index] == Some(frame))
         }
 
-        // KSA-001: a retained parent need not be structurally empty. Prove that
+        // A retained parent need not be structurally empty. Prove that
         // each occupied entry names a retained, leaf-free child from the earlier
         // pass at the correct level. Never follow or bless an unknown child,
         // huge leaf, hidden non-present ownership, or a detached frame.
@@ -3571,7 +3571,7 @@ impl PageTableManager {
 
         self.assert_domain_allows_mutation(page);
 
-        // R192-2 FIX: never reprotect an identity-map or split-MMIO leaf.
+        // Never reprotect an identity-map or split-MMIO leaf.
         if self.lower_half_kernel_owned(page) {
             return Err(UpdateFlagsError::KernelOwned);
         }
@@ -3592,8 +3592,8 @@ impl PageTableManager {
 
     /// 映射一个连续的虚拟地址范围
     ///
-    /// R32-MM-2 FIX: Uses checked arithmetic to prevent integer overflow
-    /// R34-MM-1 FIX: Rolls back partial mappings on failure to prevent orphaned pages
+    /// Uses checked arithmetic to prevent integer overflow
+    /// Rolls back partial mappings on failure to prevent orphaned pages
     pub fn map_range(
         &mut self,
         start_virt: VirtAddr,
@@ -3602,14 +3602,14 @@ impl PageTableManager {
         flags: PageTableFlags,
         frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     ) -> Result<(), MapError> {
-        // R32-MM-2 FIX: Use checked_add to prevent overflow when rounding up
+        // Use checked_add to prevent overflow when rounding up
         let page_count = size.checked_add(0xfff).ok_or(MapError::InvalidRange)? / 0x1000;
 
-        // R34-MM-1 FIX: Track successfully mapped pages for rollback on error
+        // Track successfully mapped pages for rollback on error
         let mut mapped_pages: Vec<Page<Size4KiB>> = Vec::with_capacity(page_count);
 
         for i in 0..page_count {
-            // R32-MM-2 FIX: Use checked arithmetic for offset calculation
+            // Use checked arithmetic for offset calculation
             let offset = (i as u64)
                 .checked_mul(0x1000)
                 .ok_or(MapError::InvalidRange)?;
@@ -3624,7 +3624,7 @@ impl PageTableManager {
             let page = Page::containing_address(VirtAddr::new(virt_u64));
             let frame = PhysFrame::containing_address(PhysAddr::new(phys_u64));
 
-            // R34-MM-1 FIX: On error, roll back all previously mapped pages in this call
+            // On error, roll back all previously mapped pages in this call
             if let Err(e) = self.map_page(page, frame, flags, frame_allocator) {
                 // Unmap all pages that were successfully mapped before the failure
                 for rollback_page in mapped_pages.drain(..) {
@@ -3641,14 +3641,14 @@ impl PageTableManager {
 
     /// 取消映射一个连续的虚拟地址范围
     ///
-    /// R35-MM-2 FIX: Uses checked arithmetic to prevent integer overflow,
+    /// Uses checked arithmetic to prevent integer overflow,
     /// mirroring the safety measures in map_range().
     pub fn unmap_range(&mut self, start_virt: VirtAddr, size: usize) -> Result<(), UnmapError> {
-        // R35-MM-2 FIX: Use checked_add to prevent overflow when rounding up
+        // Use checked_add to prevent overflow when rounding up
         let page_count = size.checked_add(0xfff).ok_or(UnmapError::InvalidRange)? / 0x1000;
 
         for i in 0..page_count {
-            // R35-MM-2 FIX: Use checked arithmetic for offset calculation
+            // Use checked arithmetic for offset calculation
             let offset = (i as u64)
                 .checked_mul(0x1000)
                 .ok_or(UnmapError::InvalidRange)?;
@@ -3702,7 +3702,7 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
 ///     });
 /// }
 /// ```
-/// R153-10 NOTE: This function bypasses PT_LOCK and is restricted to single-CPU
+/// NOTE: This function bypasses PT_LOCK and is restricted to single-CPU
 /// early boot via the num_online_cpus() assertion. Post-SMP callers MUST use
 /// with_pt_lock() or with_current_manager() instead. All current call sites
 /// (memory_hardening::cleanup_identity_mapping, enforce_nx) are early-boot only.
@@ -3710,7 +3710,7 @@ pub unsafe fn with_active_level_4_table<T, F>(f: F) -> T
 where
     F: FnOnce(&mut PageTable) -> T,
 {
-    // R152-16 FIX: This function bypasses PT_LOCK and uses no interrupt guard.
+    // This function bypasses PT_LOCK and uses no interrupt guard.
     // It is only safe before SMP bring-up. Assert single-CPU to prevent
     // concurrent page table mutation if called post-SMP.
     assert!(
@@ -3737,9 +3737,9 @@ pub enum MapError {
     FrameAllocationFailed,
     ParentEntryHugePage,
     PageAlreadyMapped,
-    /// R32-MM-2 FIX: Invalid range (overflow in size or offset calculation)
+    /// Invalid range (overflow in size or offset calculation)
     InvalidRange,
-    /// R192-2 FIX: a leaf under a kernel-owned (supervisor) lower-half entry.
+    /// A leaf under a kernel-owned (supervisor) lower-half entry.
     KernelOwned,
 }
 
@@ -3845,9 +3845,9 @@ pub enum UnmapError {
     PageNotMapped,
     ParentEntryHugePage,
     InvalidFrameAddress,
-    /// R35-MM-2 FIX: Overflow or invalid range in unmap_range offset calculation
+    /// Overflow or invalid range in unmap_range offset calculation
     InvalidRange,
-    /// R192-2 FIX: a kernel-owned (supervisor) lower-half translation.
+    /// A kernel-owned (supervisor) lower-half translation.
     KernelOwned,
 }
 
@@ -3856,7 +3856,7 @@ pub enum UnmapError {
 pub enum UpdateFlagsError {
     PageNotMapped,
     ParentEntryHugePage,
-    /// R192-2 FIX: a kernel-owned (supervisor) lower-half translation.
+    /// A kernel-owned (supervisor) lower-half translation.
     KernelOwned,
 }
 
@@ -4240,7 +4240,7 @@ pub unsafe fn ensure_pte_level(
     Ok(())
 }
 
-/// R67-5 FIX: Internal lock-free version of ensure_pte_range.
+/// Internal lock-free version of ensure_pte_range.
 ///
 /// # Safety
 ///
@@ -4251,10 +4251,10 @@ unsafe fn ensure_pte_range_unlocked(
     size: usize,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<(), MapError> {
-    // R32-MM-2 FIX: Use checked_add to prevent overflow when rounding up
+    // Use checked_add to prevent overflow when rounding up
     let pages = size.checked_add(0xfff).ok_or(MapError::InvalidRange)? / 0x1000;
     for i in 0..pages {
-        // R32-MM-2 FIX: Use checked arithmetic for offset calculation
+        // Use checked arithmetic for offset calculation
         let offset = (i as u64)
             .checked_mul(0x1000)
             .ok_or(MapError::InvalidRange)?;
@@ -4274,9 +4274,9 @@ unsafe fn ensure_pte_range_unlocked(
 ///
 /// Caller must ensure addresses are valid and CR3 won't change.
 ///
-/// R32-MM-2 FIX: Uses checked arithmetic to prevent integer overflow
+/// Uses checked arithmetic to prevent integer overflow
 ///
-/// # Security (R67-5 fix)
+/// # Security
 ///
 /// Acquires global PT_LOCK to serialize cross-CPU page table modifications.
 pub unsafe fn ensure_pte_range(
@@ -4284,7 +4284,7 @@ pub unsafe fn ensure_pte_range(
     size: usize,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<(), MapError> {
-    // R67-5 FIX: Acquire global page table lock
+    // Acquire global page table lock
     let _pt_guard = lock_pt();
     ensure_pte_range_unlocked(start, size, frame_allocator)
 }
@@ -4788,7 +4788,7 @@ mod user_page_access_tests {
     }
 
     #[test]
-    fn r192_lower_half_ownership_follows_every_level() {
+    fn lower_half_ownership_follows_every_level() {
         let tables = layout();
         let read = reader(&tables);
         let access = |addr: u64| classify_user_page(ROOT, addr, &read).0;
@@ -4822,7 +4822,7 @@ mod user_page_access_tests {
     }
 
     #[test]
-    fn r192_range_walk_reports_the_first_kernel_owned_page() {
+    fn range_walk_reports_the_first_kernel_owned_page() {
         let tables = layout();
         let read = reader(&tables);
         let first = |start: u64, len: u64| first_kernel_owned_in(ROOT, start, len, &read);
@@ -5024,7 +5024,7 @@ fn checked_mmio_page_count(virt: VirtAddr, phys: PhysAddr, size: usize) -> Resul
 
 /// Map a previously vacant, page-aligned MMIO region with RW+NX+uncached flags.
 ///
-/// RF186-4: this is a strict transaction. Existing/non-present ownership state
+/// This is a strict transaction. Existing/non-present ownership state
 /// is rejected; every leaf mapped by a failed call is removed, every page-table
 /// frame allocated by the call is reclaimed or retained with a leaf-free
 /// hierarchy proof. Upper tables stay linked for peer-root safety; remote
@@ -5767,12 +5767,12 @@ mod tests {
         assert!(arena.tables[4][510].is_unused());
         assert!(arena.tables[4][511].is_unused());
         assert!(arena.tables[5][0].is_unused());
-        // Supervisor leaf must remain untouched (R192-2).
+        // Supervisor leaf must remain untouched.
         assert_eq!(arena.tables[5][1].addr(), PhysAddr::new(0x14_0000));
     }
 
     #[test]
-    fn n3_1a_direct_map_helpers_enforce_limit_and_separate_kernel_base() {
+    fn direct_map_helpers_enforce_limit_and_separate_kernel_base() {
         assert_eq!(PHYSICAL_MEMORY_OFFSET, 0xffff_8880_0000_0000);
         assert_eq!(KERNEL_VIRT_BASE, 0xffff_ffff_8000_0000);
         assert_ne!(PHYSICAL_MEMORY_OFFSET, KERNEL_VIRT_BASE);

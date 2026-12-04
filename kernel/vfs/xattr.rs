@@ -1,4 +1,4 @@
-//! Wave 6: VFS extended attributes (`xattr(7)`) store.
+//! VFS extended attributes (`xattr(7)`) store.
 //!
 //! Provides Linux-compatible `user.*`, `trusted.*`, `security.*`, and `system.*`
 //! extended attributes keyed by canonical `(fs_id, ino)` across VFS filesystems,
@@ -117,7 +117,7 @@ static XATTR_STORE: RwLock<XattrStore> = RwLock::new(XattrStore::new());
 /// unlink/drop paths skip acquiring `XATTR_STORE` when zero xattrs exist.
 static XATTR_ACTIVE_INODES: AtomicUsize = AtomicUsize::new(0);
 
-/// Wave 8: Bounded per-inode `file_getattr(468)` / `file_setattr(469)` extended
+/// Bounded per-inode `file_getattr(468)` / `file_setattr(469)` extended
 /// fsxattr store (cleared automatically alongside xattrs on inode reclamation).
 const FILE_ATTR_MAX_INODES: usize = 4096;
 static FILE_ATTR_STORE: RwLock<AdmittedMap<(u64, u64), kernel_core::syscall::VfsFileAttr>> =
@@ -366,7 +366,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wave6_xattr_namespace_classification() {
+    fn xattr_namespace_classification() {
         assert_eq!(classify_xattr_name("user.foo"), Ok(XattrNamespace::User));
         assert_eq!(
             classify_xattr_name("trusted.bar"),
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn wave6_xattr_store_crud_flags_and_trusted_filter() {
+    fn xattr_store_crud_flags_and_trusted_filter() {
         let fs_id = 0xfeed_0001;
         let ino = 42;
         purge_inode_xattrs(fs_id, ino);

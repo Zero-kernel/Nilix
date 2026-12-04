@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 use core::arch::asm;
-// R165-20 FIX: Share the IOMMU's PCI config lock so this module's CF8/CFC
+// Share the IOMMU's PCI config lock so this module's CF8/CFC
 // accesses are serialized against the IOMMU isolation code (the only other
 // PCI config-space user). Without it, an RMW here could interleave with an
 // IOMMU config access on another CPU and corrupt the CF8 address latch.
@@ -134,18 +134,18 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
                     subsystem_id
                 );
 
-                // R186-6: firmware may leave both MSE and BME set. Disable and
+                // Firmware may leave both MSE and BME set. Disable and
                 // verify both before the write-all-ones BAR sizing transaction.
                 disable_memory_and_bus_master_bdf(bus, dev, func);
 
                 // Attach device to IOMMU before enabling bus mastering (fail-closed)
-                // R94-14 FIX: Handle NotAvailable explicitly - proceed with warning
+                // Handle NotAvailable explicitly - proceed with warning
                 // for legacy systems without IOMMU, but fail on other errors.
                 let pci_id = PciDeviceId::from_bdf(bus, dev, func);
                 match attach_device(pci_id) {
                     Ok(()) => {}
                     Err(iommu::IommuError::NotAvailable) => {
-                        // R171-G5-01-C FIX: in the Secure profile, REFUSE bus-master
+                        // In the Secure profile, REFUSE bus-master
                         // for a device that cannot be IOMMU-isolated (fail closed)
                         // rather than enabling unprotected DMA. klog_force! so the
                         // refusal is visible under the Secure diagnostic blackout.
@@ -184,20 +184,20 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
                     }
                 }
 
-                // R186-6: parse and VALIDATE the capability windows BEFORE enabling
+                // Parse and VALIDATE the capability windows BEFORE enabling
                 // Memory Space decode.
                 //
                 // Ordering is a correctness requirement, not a preference. BAR
                 // sizing writes all-ones into each BAR and reads back the mask; a
                 // device that is actively decoding would claim that bogus range for
-                // the duration of the probe. Bus Master was already cleared above
-                // (R180-17), and Memory Space is still off here, so the probe is
+                // the duration of the probe. Bus Master was already cleared above,
+                // and Memory Space is still off here, so the probe is
                 // safe. Enabling decode only after validation also means a device
                 // whose windows fail containment never gets its decoders turned on
                 // at all.
                 let caps = read_virtio_caps(bus, dev, func);
 
-                // RF186-4: enumeration returns authority only, never an active
+                // Enumeration returns authority only, never an active
                 // DMA function. MSE is enabled only after the MMIO rollback
                 // guard exists; BME is enabled only after every fallible queue
                 // and publication resource has been prepared.
@@ -224,9 +224,9 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
                         addrs,
                     });
                 } else {
-                    // R82-1 FIX: Disable bus mastering if device lacks modern caps
+                    // Disable bus mastering if device lacks modern caps
                     // to prevent orphaned DMA-capable device
-                    // R165-20 FIX: atomic RMW (see pci_update16).
+                    // Atomic RMW (see pci_update16).
                     disable_memory_and_bus_master_bdf(bus, dev, func);
                     klog!(Info,
                         "    ! virtio-net @ {:02x}:{:02x}.{} lacks modern capabilities (bus master disabled)",
@@ -242,7 +242,7 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
     devices
 }
 
-/// R186-6: minimum bytes the driver actually accesses in each virtio window.
+/// Minimum bytes the driver actually accesses in each virtio window.
 ///
 /// A device may declare a LARGER window; it may not declare a smaller one and
 /// still be trusted, because the transport reads fixed-layout registers at fixed
@@ -253,7 +253,7 @@ const VIRTIO_NOTIFY_MIN_LEN: u64 = 2;
 const VIRTIO_ISR_MIN_LEN: u64 = 1;
 const VIRTIO_DEVICE_CFG_MIN_LEN: u64 = 6;
 
-/// R186-6: inventory BARs in slot order while Memory Space decode is off.
+/// Inventory BARs in slot order while Memory Space decode is off.
 ///
 /// A 64-bit BAR consumes the next slot even when its aperture is malformed. A
 /// lazy cache keyed only by a capability-supplied BAR index could otherwise
@@ -272,7 +272,7 @@ fn inventory_bars(bus: u8, dev: u8, func: u8) -> [Option<ValidatedBar>; 6] {
 
 /// Read VirtIO PCI capabilities from the capability list.
 ///
-/// R186-6: this now yields windows whose full declared extent has been proven to
+/// This now yields windows whose full declared extent has been proven to
 /// lie inside a sized BAR aperture. It must be called while the device's Memory
 /// Space decode is DISABLED, because sizing temporarily writes all-ones into each
 /// BAR (see `size_bar`).
@@ -283,7 +283,7 @@ fn read_virtio_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
 
     // Walk capability list (limit iterations to prevent infinite loop)
     for _ in 0..48 {
-        // R169-L8 FIX: `ptr` is driven by the device-controlled `next` byte and
+        // `ptr` is driven by the device-controlled `next` byte and
         // the per-cap reads compute `ptr + N` as a u8 (config offsets are u8). A
         // virtio cap is processed only when cap_len >= 16 (it occupies
         // ptr..ptr+15), so a valid start cannot exceed 0xF0 (ptr+15 <= 0xFF).
@@ -306,12 +306,12 @@ fn read_virtio_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
             let cfg_type = pci_read8(bus, dev, func, ptr + 3);
             let bar = pci_read8(bus, dev, func, ptr + 4);
             let offset = pci_read32(bus, dev, func, ptr + 8);
-            // R186-6: the capability's own declared length. Previously read ONLY
+            // The capability's own declared length. Previously read ONLY
             // for the notify cap, so common/isr/device windows had no recorded
             // extent at all and nothing to validate against.
             let cap_window_len = pci_read32(bus, dev, func, ptr + 12);
 
-            // R186-6: every window must be proven to lie wholly inside a SIZED
+            // Every window must be proven to lie wholly inside a SIZED
             // BAR aperture before its physical address is derived, let alone
             // mapped and written. `bar_base + offset` with no length and no bound
             // let a hostile device redirect CPU MMIO writes into RAM or unrelated
@@ -365,7 +365,7 @@ fn read_virtio_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
                         }
                         VIRTIO_PCI_CAP_NOTIFY_CFG => {
                             addrs.notify = window;
-                            // R169-L8 FIX: ptr+16 must not wrap the u8 add; only read
+                            // ptr+16 must not wrap the u8 add; only read
                             // it when ptr <= 0xEF (0xEF+16 == 0xFF). A cap claiming
                             // length >= 20 at a higher start is malformed — skip the
                             // optional multiplier rather than overflow.
@@ -399,7 +399,7 @@ fn read_virtio_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
     }
 }
 
-/// R186-6: a memory BAR whose base AND SIZE have both been determined.
+/// A memory BAR whose base AND SIZE have both been determined.
 ///
 /// The previous `read_bar` returned only a base, so `bar_base + cap_offset` had
 /// nothing to be checked against: a device could name any offset and the driver
@@ -417,7 +417,7 @@ pub(crate) struct ValidatedBar {
 }
 
 impl ValidatedBar {
-    /// R186-6: does `[offset, offset + len)` lie wholly inside this aperture?
+    /// Does `[offset, offset + len)` lie wholly inside this aperture?
     ///
     /// All arithmetic is checked. The release profile enables no overflow checks,
     /// so a plain `offset + len` on device-supplied `u32`/`u64` values wraps
@@ -442,7 +442,7 @@ impl ValidatedBar {
     }
 }
 
-/// R186-6: determine a memory BAR's base and size.
+/// Determine a memory BAR's base and size.
 ///
 /// Sizing is the write-all-ones/read-back probe mandated by the PCI spec: the
 /// device returns zeros in the address bits it does not decode, so the size is
@@ -526,7 +526,7 @@ fn size_bar(bus: u8, dev: u8, func: u8, bar: u8) -> Option<ValidatedBar> {
     })
 }
 
-/// R186-6: perform one paired BAR sizing transaction and restore the resource.
+/// Perform one paired BAR sizing transaction and restore the resource.
 ///
 /// The caller holds `PCI_CONFIG_LOCK`. For a 64-bit resource, both halves contain
 /// all-ones before either mask half is read; probing them independently produces
@@ -585,13 +585,13 @@ fn raw_probe_bar(
 
 /// Raw (non-locking) 32-bit PCI config read.
 ///
-/// R165-20 FIX: This performs the CF8/CFC port pair WITHOUT taking
+/// This performs the CF8/CFC port pair WITHOUT taking
 /// `PCI_CONFIG_LOCK`. It must only be called by a public helper that already
 /// holds the lock (otherwise the address/data pair is not atomic). Keeping the
 /// raw form separate lets `pci_update16`'s read-modify-write run entirely under
 /// a single lock acquisition — `spin::Mutex` is non-reentrant, so a public
 /// helper calling another public helper while holding the lock would deadlock.
-/// R186-6: the CONFIG_ADDRESS word for one dword-aligned config offset.
+/// The CONFIG_ADDRESS word for one dword-aligned config offset.
 ///
 /// Factored out so the BAR sizing probe (which must write, read back, and restore
 /// through the SAME address under one lock acquisition) shares the exact encoding
@@ -635,7 +635,7 @@ fn pci_read8(bus: u8, dev: u8, func: u8, offset: u8) -> u8 {
 /// Atomically read-modify-write a 16-bit PCI config register under a single
 /// lock acquisition.
 ///
-/// R165-20 FIX: callers enable/disable bus mastering and memory space by
+/// Callers enable/disable bus mastering and memory space by
 /// read-modify-writing PCI_COMMAND. Doing that as a separate `pci_read16`
 /// followed by a 16-bit write would release `PCI_CONFIG_LOCK` between the read
 /// and the write, so the IOMMU isolation path on another CPU could change the
@@ -730,12 +730,12 @@ pub fn enable_bus_master(slot: &PciSlot) -> bool {
     verify & required == required
 }
 
-/// R180-17: clear BME by BDF (probe/refusal path before a PciSlot exists).
+/// Clear BME by BDF (probe/refusal path before a PciSlot exists).
 fn disable_bus_master_bdf(bus: u8, device: u8, function: u8) {
     disable_command_bits_bdf(bus, device, function, PCI_COMMAND_BUS_MASTER, "BME");
 }
 
-/// R186-6: clear both Memory Space decode and bus mastering before BAR sizing.
+/// Clear both Memory Space decode and bus mastering before BAR sizing.
 fn disable_memory_and_bus_master_bdf(bus: u8, device: u8, function: u8) {
     disable_command_bits_bdf(
         bus,

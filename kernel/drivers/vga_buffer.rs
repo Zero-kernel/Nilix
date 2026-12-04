@@ -204,7 +204,7 @@ const SERIAL_TX_BUF_MASK: usize = SERIAL_TX_BUF_CAP - 1;
 /// 向串口写入一个字节
 ///
 /// No `nomem`: the port write must stay between the serial lock's acquire and
-/// release (TD-SERIAL-1).
+/// release.
 #[cfg(not(test))]
 unsafe fn serial_outb(port: u16, val: u8) {
     core::arch::asm!(
@@ -356,7 +356,7 @@ const NO_DISPLAY_OWNER: usize = usize::MAX;
 /// early boot, or an AP printing before its own registration).
 const UNREGISTERED_DISPLAY_OWNER: usize = usize::MAX - 1;
 
-/// R190-7 FIX: the display lock *and* its owner in one word.
+/// The display lock *and* its owner in one word.
 ///
 /// Holds the logical CPU that owns the display backends (VGA text and
 /// framebuffer), or `NO_DISPLAY_OWNER`. Taking ownership and naming the owner
@@ -364,7 +364,7 @@ const UNREGISTERED_DISPLAY_OWNER: usize = usize::MAX - 1;
 /// window in which the lock is held without a recorded owner.
 static DISPLAY_OWNER_CPU: AtomicUsize = AtomicUsize::new(NO_DISPLAY_OWNER);
 
-/// R190-7 FIX: run `f` with exclusive use of the display, or skip it.
+/// Run `f` with exclusive use of the display, or skip it.
 ///
 /// The display writers used to take a plain spin lock with IRQs enabled. A
 /// print from an IRQ handler, exception or NMI on a CPU already inside
@@ -494,7 +494,7 @@ fn write_display(args: fmt::Arguments) {
     });
 }
 
-/// R190-13 FIX: the character a kernel message may put on the serial console.
+/// The character a kernel message may put on the serial console.
 ///
 /// Kernel diagnostics can embed user-controlled text (paths, argv, names).
 /// Raw C0/C1 control characters, ESC included, would let that text drive the
@@ -511,10 +511,10 @@ fn serial_safe_char(ch: char) -> char {
 }
 
 // ============================================================================
-// TD-SERIAL-1: serial console lock
+// Serial console lock
 // ============================================================================
 
-/// TD-SERIAL-1: the most bytes one serial-lock hold writes, and so the longest
+/// The most bytes one serial-lock hold writes, and so the longest
 /// run that reaches the UART with no other output inside it. The longest
 /// console line in the R192 gate logs is 242 bytes. A hold masks IRQs, so this
 /// also bounds the masked time (reported at PID 1's exit, see
@@ -533,7 +533,7 @@ const NO_SERIAL_OWNER: usize = usize::MAX;
 /// IRQ4's slow `outb` loop.
 static SERIAL_UART_OWNER: AtomicUsize = AtomicUsize::new(NO_SERIAL_OWNER);
 
-/// TD-SERIAL-1 FIX: the serial RAM ring & line-state lock and its owner in one
+/// The serial RAM ring & line-state lock and its owner in one
 /// word (the R190-7 shape): `NO_SERIAL_OWNER`, or the owner token of the
 /// holding context. Held only for pure-RAM ring/state updates (never across
 /// UART port I/O in async/flush/IRQ4 paths).
@@ -1462,7 +1462,7 @@ pub fn flush_serial_for_shutdown() {
     flush_serial_impl(true);
 }
 
-/// TD-SERIAL-1: what the serial holds cost so far, for the gates' report.
+/// What the serial holds cost so far, for the gates' report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SerialHoldStats {
     /// Longest hold, in TSC cycles, and the bytes it wrote.
@@ -1506,7 +1506,7 @@ enum SerialHold {
     Reentered,
 }
 
-/// TD-SERIAL-1 FIX: run `write(owner, locked)` as one serial-console hold.
+/// Run `write(owner, locked)` as one serial-console hold.
 ///
 /// Unlocked byte writes from several CPUs used to interleave on the UART and
 /// break the gates' serial markers (musl-check at 8 CPUs). The holder masks
@@ -1996,7 +1996,7 @@ const PANIC_CLAIM_SPINS: usize = 1 << 22;
 /// lookup reads the LAPIC) cannot recurse through the panic handler.
 static PANIC_CLAIM_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// TD-SERIAL-1: claim the serial lock for this CPU for good, before the panic
+/// Claim the serial lock for this CPU for good, before the panic
 /// handler's raw writes.
 ///
 /// No path stops the other CPUs on a panic, so their later chunks could land
@@ -2132,7 +2132,7 @@ impl ChunkSink for ConsoleSink {
     }
 }
 
-/// TD-SERIAL-1: buffers console output in one stack chunk and hands each full
+/// Buffers console output in one stack chunk and hands each full
 /// chunk to its sink, so neither formatting nor a long write runs under the
 /// serial lock. On overflow it emits through the last newline in the chunk
 /// (the whole chunk if it has none), so a line of up to `SERIAL_CHUNK` bytes is
@@ -2209,7 +2209,7 @@ impl<S: ChunkSink> Drop for SerialChunker<S> {
 }
 
 /// Kernel console output (`print!`/`println!`/klog). The serial copy is
-/// sanitized (R190-13).
+/// sanitized.
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
@@ -2218,22 +2218,22 @@ pub fn _print(args: fmt::Arguments) {
     let _ = SerialChunker::new(true, SerialSink(SerialStream::Kernel)).write_fmt(args);
 }
 
-/// TD-SERIAL-1: kernel diagnostics for the serial console only (the
+/// Kernel diagnostics for the serial console only (the
 /// non-fatal `[PF ENTRY]` traces), sanitized and locked like `_print`.
 pub fn serial_print(args: fmt::Arguments) {
     use core::fmt::Write;
     let _ = SerialChunker::new(true, SerialSink(SerialStream::Kernel)).write_fmt(args);
 }
 
-/// TD-SERIAL-1: the kernel shell's raw serial output (prompt, echo).
+/// The kernel shell's raw serial output (prompt, echo).
 pub fn shell_serial_write(bytes: &[u8]) {
     SerialChunker::new(false, SerialSink(SerialStream::Shell)).push_bytes(bytes);
 }
 
-/// TD-SERIAL-1: one user console write (`write`, a whole `writev`, or a
+/// One user console write (`write`, a whole `writev`, or a
 /// `/dev/console` write).
 ///
-/// R190-13: a user program owns its terminal stream (ANSI colors, `\r`,
+/// A user program owns its terminal stream (ANSI colors, `\r`,
 /// backspace line editing), so the serial copy is byte-exact, as on a Linux
 /// TTY. Only the kernel's own diagnostics go through the sanitizing `_print`.
 /// The data reaches the display and the serial port in chunks of up to
@@ -2342,13 +2342,13 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_short_output_is_one_chunk() {
+    fn serial_short_output_is_one_chunk() {
         let input = "hello\nworld\n";
         assert_eq!(chunks(false, input), [input.as_bytes().to_vec()]);
     }
 
     #[test]
-    fn td_serial_1_overflow_splits_after_the_last_newline() {
+    fn serial_overflow_splits_after_the_last_newline() {
         let first = std::format!("{}\n", "a".repeat(199));
         let second = std::format!("{}\n", "b".repeat(99));
         let input = std::format!("{}{}", first, second);
@@ -2357,7 +2357,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_long_line_splits_between_characters() {
+    fn serial_long_line_splits_between_characters() {
         let input = "\u{4e2d}".repeat(200);
         let emitted = chunks(false, &input);
         assert!(emitted.len() >= 3);
@@ -2365,7 +2365,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_newline_at_the_start_still_terminates() {
+    fn serial_newline_at_the_start_still_terminates() {
         let input = std::format!("\n{}", "\u{4e2d}".repeat(100));
         let emitted = chunks(false, &input);
         assert_eq!(emitted[0], b"\n");
@@ -2373,7 +2373,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_only_kernel_output_is_sanitized() {
+    fn serial_only_kernel_output_is_sanitized() {
         let input = "a\u{1b}[31mb\r\n";
         assert_eq!(chunks(false, input).concat(), input.as_bytes());
         assert_eq!(chunks(true, input).concat(), b"a?[31mb?\n");
@@ -2426,7 +2426,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_display_backend_is_the_framebuffer_then_the_text_buffer_then_absent() {
+    fn display_backend_is_the_framebuffer_then_the_text_buffer_then_absent() {
         assert_eq!(display_backend(true, true), DisplayBackend::Framebuffer);
         assert_eq!(display_backend(true, false), DisplayBackend::Framebuffer);
         assert_eq!(display_backend(false, true), DisplayBackend::VgaText);
@@ -2436,7 +2436,7 @@ mod tests {
     /// The hosted process has nothing mapped at the text buffer's address,
     /// so a single access to it would end this test with a fault.
     #[test]
-    fn c3_console_output_reaches_only_the_serial_port_without_a_display() {
+    fn console_output_reaches_only_the_serial_port_without_a_display() {
         let _guard = serial_test_state();
         disable_text_display();
         assert_eq!(active_display(), DisplayBackend::Absent);
@@ -2452,7 +2452,7 @@ mod tests {
     /// has no display either, and `has_display` is what the kernel reports
     /// it from.
     #[test]
-    fn c3_a_framebuffer_refused_for_its_geometry_leaves_no_display() {
+    fn a_framebuffer_refused_for_its_geometry_leaves_no_display() {
         let _guard = serial_test_state();
         disable_text_display();
         // 1024 x 768 at four bytes a pixel does not fit in one page.
@@ -2471,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_hold_releases_and_tracks_the_open_line() {
+    fn serial_hold_releases_and_tracks_the_open_line() {
         let _guard = serial_test_state();
         serial_emit(SerialStream::User(5), b"prompt> ");
         assert_eq!(SERIAL_OWNER_CPU.load(Ordering::SeqCst), NO_SERIAL_OWNER);
@@ -2487,7 +2487,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_same_token_reentry_writes_without_the_lock() {
+    fn serial_same_token_reentry_writes_without_the_lock() {
         let _guard = serial_test_state();
         let me = console_owner_token();
         SERIAL_OWNER_CPU.store(me, Ordering::SeqCst);
@@ -2510,7 +2510,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_stats_wait_for_a_complete_record() {
+    fn serial_stats_wait_for_a_complete_record() {
         let _guard = serial_test_state();
         SERIAL_OWNER_CPU.store(console_owner_token() + 1, Ordering::SeqCst);
         SERIAL_MAX_HOLD_TSC.store(123456, Ordering::Relaxed);
@@ -2532,7 +2532,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_waiter_writes_after_the_other_cpu_releases() {
+    fn serial_waiter_writes_after_the_other_cpu_releases() {
         let _guard = serial_test_state();
         let other = console_owner_token() + 1;
         SERIAL_OWNER_CPU.store(other, Ordering::SeqCst);
@@ -2547,7 +2547,7 @@ mod tests {
     }
 
     #[test]
-    fn td_serial_1_panic_claim_keeps_the_lock_for_this_cpu() {
+    fn serial_panic_claim_keeps_the_lock_for_this_cpu() {
         let _guard = serial_test_state();
         serial_emit(SerialStream::Shell, b"/ nilix# ");
         PANIC_CLAIM_STARTED.store(false, Ordering::SeqCst);
@@ -2565,7 +2565,7 @@ mod tests {
     }
 
     #[test]
-    fn r190_13_serial_sanitizer_neutralizes_terminal_controls() {
+    fn serial_sanitizer_neutralizes_terminal_controls() {
         for ch in [
             '\u{1b}', '\r', '\u{7}', '\u{8}', '\u{0}', '\u{7f}', '\u{9b}',
         ] {

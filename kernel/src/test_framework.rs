@@ -93,11 +93,11 @@ impl fmt::Display for TestCategory {
 /// Test priority level
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TestPriority {
-    /// P0: Critical security/correctness - must pass for 1.0-Preview
+    /// Critical security/correctness - must pass for 1.0-Preview
     P0,
-    /// P1: High priority - important functionality
+    /// High priority - important functionality
     P1,
-    /// P2: Normal priority - nice to have
+    /// Normal priority - nice to have
     P2,
 }
 
@@ -438,9 +438,35 @@ pub fn generate_coverage_report() -> TestReport {
 // Helper Functions
 // ============================================================================
 
+/// Returns true for regression-suite runtime tests (including renamed IDs
+/// that formerly carried `r17*` prefixes).
+pub(crate) fn is_regression_test_name(name: &str) -> bool {
+    name.starts_with("r1")
+        || matches!(
+            name,
+            "smp_cross_frame_ptr"
+                | "smp_cross_sched_atomic"
+                | "rapid_signal_migration"
+                | "namespace_teardown_storm"
+                | "extended_runtime_1hour"
+                | "context_switch_rip_rflags"
+                | "tls_isolation"
+                | "syscall_active_leak"
+                | "work_stealing_on_cpu_gate"
+                | "fpu_state_irq_isolation"
+                | "pt_charge_tracking"
+                | "brk_va_reservation_toctou"
+                | "futex_bucket_toctou"
+                | "ramfs_rename_self_deadlock"
+                | "ramfs_rename_ancestor_toctou"
+        )
+}
+
 /// Infer test category from test name (for legacy tests)
 fn infer_category(name: &str) -> TestCategory {
-    if name.contains("heap") || name.contains("buddy") || name.contains("memory") {
+    if is_regression_test_name(name) {
+        TestCategory::Regression
+    } else if name.contains("heap") || name.contains("buddy") || name.contains("memory") {
         TestCategory::Memory
     } else if name.contains("cap") {
         TestCategory::Security
@@ -469,8 +495,6 @@ fn infer_category(name: &str) -> TestCategory {
         TestCategory::Security
     } else if name.contains("mount_ns") || name.contains("ipc_ns") || name.contains("net_ns") {
         TestCategory::Namespaces
-    } else if name.starts_with("r1") {
-        TestCategory::Regression
     } else {
         TestCategory::Memory
     }

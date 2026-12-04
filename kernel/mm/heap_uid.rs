@@ -46,7 +46,7 @@ pub const UID_BLOCKING_IO_BYTES: usize = 256 * 1024;
 const _: () = assert!(UID_HEAP_BYTES + 128 * 1024 <= super::ADMITTED_HEAP_BYTES);
 pub(super) const MAX_UID_DOMAINS: usize = 64;
 
-/// N3.7: Runtime per-UID total ceiling (non-exec + exec transaction peak).
+/// Runtime per-UID total ceiling (non-exec + exec transaction peak).
 ///
 /// At `admission_scale() == 1` (<=256 MiB RAM, 1408 KiB admitted heap), this
 /// stays pinned at `UID_HEAP_BYTES` (1280 KiB) so at least 128 KiB remains

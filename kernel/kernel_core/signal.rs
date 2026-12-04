@@ -21,7 +21,7 @@ const MAX_SIGNAL: u8 = 64;
 // 调度器集成回调
 // ============================================================================
 
-/// RF178-36: Resume is identity-bound from authorization through scheduler
+/// Resume is identity-bound from authorization through scheduler
 /// mutation. A reusable PID is never sufficient authority after the target PCB
 /// lock has been released.
 type ResumeCallback = fn(ProcessArc, ProcessId, u64) -> bool;
@@ -41,7 +41,7 @@ fn get_resume_callback() -> Option<ResumeCallback> {
     *RESUME_CALLBACK.lock()
 }
 
-/// M0-5 sub-slice 1b: cross-CPU reschedule-kick callback type. A bare `Blocked -> Ready`
+/// sub-slice 1b: cross-CPU reschedule-kick callback type. A bare `Blocked -> Ready`
 /// flip makes the target SELECTABLE on the CPU that owns its ready queue, but that CPU may
 /// be idle (in HLT) with no pending reschedule — and unlike the kill-wake (which TERMINATES
 /// a stranded task via the deferred-kill cascade), the signal-wake needs the task to actually
@@ -61,7 +61,7 @@ fn get_kick_callback() -> Option<KickCallback> {
     KICK_CALLBACK.get().copied()
 }
 
-/// RF178-35: lock-free post-publication wake used after every PCB/table guard
+/// lock-free post-publication wake used after every PCB/table guard
 /// has been released. Returns false only before scheduler initialization.
 pub(crate) fn kernel_kick_reschedule() -> bool {
     let Some(kick) = get_kick_callback() else {
@@ -191,7 +191,7 @@ impl Signal {
 }
 
 // ============================================================================
-// N2.6a: Real-time signal metadata (`SigInfo`), bounded FIFO queue, and
+// Real-time signal metadata (`SigInfo`), bounded FIFO queue, and
 // alternate signal stack (`SigAltStack`)
 // ============================================================================
 
@@ -723,7 +723,7 @@ impl PendingSignals {
 
     /// Take the next pending signal (lowest numbered first)
     pub fn take_next(&mut self) -> Option<Signal> {
-        // R172-P6-F1: delegate the lowest-bit pick to the shared `select_lowest_deliverable`
+        // Delegate the lowest-bit pick to the shared `select_lowest_deliverable`
         // so this third copy of trailing_zeros/from_index cannot re-fork (currently has no
         // callers — class-hardening insurance), then pop exactly the selected bit.
         let sig = select_lowest_deliverable(self.bits)?;
@@ -743,7 +743,7 @@ impl PendingSignals {
         self.bits = 0;
     }
 
-    /// GAP-5 exec step 2: take over another task's set (`bits` comes from
+    /// exec step 2: take over another task's set (`bits` comes from
     /// that task's own `PendingSignals`).
     #[inline]
     pub(crate) fn replace_bits(&mut self, bits: u64) {
@@ -848,7 +848,7 @@ pub fn default_sigactions() -> [SigAction; NSIG] {
     [SigAction::default_action(); NSIG]
 }
 
-/// GAP-5 slice 1: the signal-disposition table as an explicit shared handle.
+/// The signal-disposition table as an explicit shared handle.
 ///
 /// `fork` gives the child a private table whose contents are copied from the
 /// parent; `clone(CLONE_SIGHAND)` shares the parent's `Arc`. Only dispositions
@@ -1187,7 +1187,7 @@ pub fn uncatchable_mask() -> u64 {
     Signal::SIGKILL.bit() | Signal::SIGSTOP.bit()
 }
 
-/// R172-P6-F1: the SINGLE lowest-deliverable-bit selector — pure / total / lock-free. Takes
+/// The SINGLE lowest-deliverable-bit selector — pure / total / lock-free. Takes
 /// the ALREADY-MASKED deliverable set, so the uncatchable-mask choice lives at the call site
 /// as an explicit, deliberate decision (NOT an accidental omission): `signal_is_deliverable`
 /// / `should_abort_pending_block` pass `pending & !blocked & !uncatchable_mask()` (a lone
@@ -1345,7 +1345,7 @@ pub(crate) fn discard_inert_pending(proc: &mut process::Process) {
 }
 
 /// Variant of [`discard_inert_pending`] using an already-locked `sigactions` table
-/// so `maybe_deliver_signal_phase1` takes `proc.sigactions.lock()` only once.
+/// so `maybe_deliver_pending_signal` takes `proc.sigactions.lock()` only once.
 #[inline]
 pub(crate) fn discard_inert_pending_with_actions(
     proc: &mut process::Process,
@@ -1369,7 +1369,7 @@ mod delivery_tests {
     use super::*;
 
     #[test]
-    fn audit_20261031_pid_ancestry_alone_is_not_signal_authority() {
+    fn pid_ancestry_alone_is_not_signal_authority() {
         assert!(!namespace_init_authorized(
             false, false, true, false, false, false, false
         ));
@@ -1536,7 +1536,7 @@ fn signal_is_deliverable(
 /// Does this task have an actionable catchable signal that should unwind a
 /// blocking syscall? Includes defaults and caught handlers; snapshots the PCB.
 ///
-/// # Lock Contract (R177-D4)
+/// # Lock Contract
 ///
 /// **Use this variant when the Process lock is NOT held by the caller.**
 ///
@@ -1552,7 +1552,7 @@ fn signal_is_deliverable(
 ///
 /// See [`has_deliverable_signal_locked`] for the lock-free variant when the guard is already held.
 ///
-/// GAP-5 G7 (review D3): this is the wait-abort check, so group signals count
+/// G7 (review D3): this is the wait-abort check, so group signals count
 /// only for the member chosen for them (`wait_pending_bits`); the others would
 /// return a spurious EINTR for a signal another member takes.
 /// True when a traced thread has at least one unblocked pending signal (including
@@ -1604,12 +1604,12 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
 /// Only the `SignalTable` leaf lock is taken. Defaults remain actionable during a handler;
 /// caught signals follow the existing no-nested-handler-frame policy.
 ///
-/// # Lock Contract (R177-D4)
+/// # Lock Contract
 ///
 /// **Use this variant when the Process lock IS already held by the caller.**
 ///
 /// This function does NOT acquire the Process lock — it reads signal state directly from the
-/// provided `&Process` guard. Its only acquisition is the `SignalTable` leaf lock (GAP-5), taken
+/// provided `&Process` guard. Its only acquisition is the `SignalTable` leaf lock, taken
 /// briefly for the disposition snapshot; the order is always PCB -> SignalTable. The caller MUST
 /// hold the Process lock for the task being checked, and that lock MUST cover the entire read of
 /// `pending_signals`, `blocked` and `in_signal_handler` to ensure a consistent snapshot.
@@ -1650,7 +1650,7 @@ pub fn has_deliverable_signal_locked(proc: &crate::process::Process) -> bool {
         .is_some()
 }
 
-/// M0-5 sub-slice 1b: should a task ABOUT to publish Blocked bail instead? True if a kill is
+/// sub-slice 1b: should a task ABOUT to publish Blocked bail instead? True if a kill is
 /// pending OR a deliverable handler signal exists. Called UNDER the proc lock at the
 /// Blocked-commit point (where the wakers also take the lock) to close the lost-wakeup window
 /// between a top-of-wait bail and publishing Blocked — a window in which the bare
@@ -1658,7 +1658,7 @@ pub fn has_deliverable_signal_locked(proc: &crate::process::Process) -> bool {
 /// the task indefinitely (signals, unlike kills, have no deferred-kill-cascade backstop).
 /// Takes `&Process` so the caller can re-use its already-held guard (no re-lock / deadlock).
 ///
-/// GAP-5 exec step 2 (review F1): it also reports an exec handed to this
+/// exec step 2 (review F1): it also reports an exec handed to this
 /// leader, matching `wait_should_abort`. A publish that lands between a wait's
 /// loop-top check and this commit-time check does not wake a running leader,
 /// so without it the leader could commit `Blocked` and hold up the exec.
@@ -1720,7 +1720,7 @@ impl From<SignalError> for SyscallError {
 }
 
 /// Calculate exit code for signal termination (128 + signal number)
-// R171-S-R170-5-01 FIX (SLICE 3): exposed `pub(crate)` so the namespace
+// Exposed `pub(crate)` so the namespace
 // init-death cascade can compute SIGKILL's exit code without re-deriving the
 // `128 + signum` convention (avoids a drifting magic number).
 #[inline]
@@ -1766,12 +1766,12 @@ pub fn default_action(signal: Signal) -> SignalAction {
 /// - sender.euid == target.uid
 /// - PID 1 (init) is additionally protected: only self can signal
 pub fn send_signal(pid: ProcessId, signal: Signal) -> Result<SignalAction, SignalError> {
-    // GAP-5 slice 4 G7: kill() is process-directed; a thread group picks the
+    // kill() is process-directed; a thread group picks the
     // member that will take it. Single-task processes are unaffected.
     send_process_signal(pid, signal, true, None, false, None)
 }
 
-/// Wave 3 (P1-4 FIX): process-directed signal bound to a pinned `ThreadGroup`
+/// process-directed signal bound to a pinned `ThreadGroup`
 /// (eliminating PID-recycling TOCTOU for `pidfd_send_signal`).
 pub fn send_signal_to_group(
     pid: ProcessId,
@@ -1781,7 +1781,7 @@ pub fn send_signal_to_group(
     send_process_signal(pid, signal, true, None, false, Some(expected_group))
 }
 
-/// N2.6a: process-directed `rt_sigqueueinfo(2)` with explicit `SigInfo` payload.
+/// process-directed `rt_sigqueueinfo(2)` with explicit `SigInfo` payload.
 /// Fails with `SignalError::QueueFull` (`EAGAIN`) if the bounded RT queue is full.
 pub fn send_signal_queueinfo(
     pid: ProcessId,
@@ -1791,7 +1791,7 @@ pub fn send_signal_queueinfo(
     send_process_signal(pid, signal, true, Some(info), true, None)
 }
 
-/// Wave 3 (P1-4 FIX): process-directed `pidfd_send_signal` with explicit `SigInfo`
+/// process-directed `pidfd_send_signal` with explicit `SigInfo`
 /// bound to a pinned `ThreadGroup`.
 pub fn send_signal_queueinfo_to_group(
     pid: ProcessId,
@@ -1802,7 +1802,7 @@ pub fn send_signal_queueinfo_to_group(
     send_process_signal(pid, signal, true, Some(info), true, Some(expected_group))
 }
 
-/// GAP-5 G7 (review D3): the member is chosen without its lock, so it can
+/// G7 (review D3): the member is chosen without its lock, so it can
 /// exit before the signal is queued. Choose again rather than report ESRCH for
 /// a live process (a chosen member that is gone makes the next choice skip it).
 fn send_process_signal(
@@ -1833,14 +1833,14 @@ fn send_process_signal(
     last
 }
 
-/// GAP-5 slice 4 G7: thread-directed delivery (`tkill`, `tgkill`) to exactly
+/// thread-directed delivery (`tkill`, `tgkill`) to exactly
 /// `tid`, with the same POSIX permission checks as `send_signal`. Fatal and
 /// job-control defaults still act on the whole group.
 pub fn send_signal_thread(tid: ProcessId, signal: Signal) -> Result<SignalAction, SignalError> {
     send_signal_inner(tid, signal, true, SignalScope::Thread, None, false, None)
 }
 
-/// N2.6a: thread-directed `rt_tgsigqueueinfo(2)` with explicit `SigInfo` payload.
+/// thread-directed `rt_tgsigqueueinfo(2)` with explicit `SigInfo` payload.
 /// Fails with `SignalError::QueueFull` (`EAGAIN`) if the bounded RT queue is full.
 pub fn send_signal_tgsigqueueinfo(
     tid: ProcessId,
@@ -1858,7 +1858,7 @@ pub fn send_signal_tgsigqueueinfo(
     )
 }
 
-/// R115-2 FIX: Kernel-authoritative signal delivery — bypasses POSIX permission checks.
+/// Kernel-authoritative signal delivery — bypasses POSIX permission checks.
 ///
 /// Only callable from kernel-internal paths that require unconditional authority:
 /// - PID namespace init-death cascade (must SIGKILL all members regardless of UID)
@@ -1870,7 +1870,7 @@ pub fn send_signal_kernel(pid: ProcessId, signal: Signal) -> Result<SignalAction
     send_process_signal(pid, signal, false, None, false, None)
 }
 
-/// N2.6b: Kernel-authoritative process-directed signal with explicit `SigInfo`
+/// Kernel-authoritative process-directed signal with explicit `SigInfo`
 /// (e.g. `ITIMER_REAL` / POSIX `timer_create(SIGEV_SIGNAL)` with `SI_TIMER`).
 pub fn send_signal_kernel_with_info(
     pid: ProcessId,
@@ -1880,7 +1880,7 @@ pub fn send_signal_kernel_with_info(
     send_process_signal(pid, signal, false, Some(info), false, None)
 }
 
-/// N2.6b: Kernel-authoritative thread-directed signal with explicit `SigInfo`
+/// Kernel-authoritative thread-directed signal with explicit `SigInfo`
 /// (e.g. POSIX `timer_create(SIGEV_THREAD_ID)` with `SI_TIMER`).
 pub fn send_signal_kernel_thread_with_info(
     tid: ProcessId,
@@ -1898,7 +1898,7 @@ pub fn send_signal_kernel_thread_with_info(
     )
 }
 
-/// GAP-5 G7: where a generated signal is queued.
+/// G7: where a generated signal is queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SignalScope {
     /// Process-directed: the thread group's shared set; any member may take it.
@@ -1907,7 +1907,7 @@ pub(crate) enum SignalScope {
     Thread,
 }
 
-// R188-U09-3 FIX: User-authorized signal paths require an authenticated current
+// User-authorized signal paths require an authenticated current
 // task.  Keep the conversion in a pure helper so the fail-closed contract is
 // regression-tested without manufacturing a live process-table entry.
 #[inline]
@@ -2033,7 +2033,7 @@ pub(crate) fn user_signal_dac_allowed(target: &ProcessArc) -> Result<bool, Signa
 
 #[cfg(test)]
 #[test]
-fn audit_20261031_signal_dac_requires_mapped_identity() {
+fn signal_dac_requires_mapped_identity() {
     assert!(!mapped_signal_dac(None, None, None));
     assert!(!mapped_signal_dac(Some(1000), Some(1000), Some(2000)));
     assert!(mapped_signal_dac(Some(1000), Some(1000), Some(1000)));
@@ -2135,7 +2135,7 @@ fn send_signal_inner_with_arc(
 
     // 【安全修复 Z-9】POSIX 权限检查（深度防御）
     // 使用 UID/EUID 而非仅父子关系
-    // R115-2 FIX: Only enforce permission checks on user-facing paths.
+    // Only enforce permission checks on user-facing paths.
     // Kernel-internal paths (namespace cascade, OOM killer) use send_signal_kernel()
     // which sets enforce_permissions=false to bypass these checks.
     if enforce_permissions && !is_self_signal {
@@ -2144,7 +2144,7 @@ fn send_signal_inner_with_arc(
                 return Err(SignalError::NoSuchProcess);
             }
         }
-        // R188-U09-3 FIX: a user-facing signal operation must have an
+        // A user-facing signal operation must have an
         // authenticated current task.  The old `if let Some(...)` shape made
         // the entire DAC check disappear when `current_pid()` was `None`,
         // turning an impossible/malformed execution context into fail-open
@@ -2163,11 +2163,11 @@ fn send_signal_inner_with_arc(
         };
         let has_dac_permission = user_signal_dac_allowed(&process_arc)?;
         let mut namespace_init_supervisor = false;
-        // GAP-5 (review D1): init is a process; name the target's and the
+        // (review D1): init is a process; name the target's and the
         // sender's thread groups, not the selected task.
         let target_tgid = process_arc.lock().tgid;
 
-        // R188-U02-2: namespace init is a namespace-wide failure boundary.
+        // Namespace init is a namespace-wide failure boundary.
         // Re-check this relationship at the single delivery choke point so a
         // same-namespace task cannot turn matching DAC credentials into a
         // SIGKILL/SIGSTOP cascade. Ancestor PID namespaces still require DAC;
@@ -2220,28 +2220,28 @@ fn send_signal_inner_with_arc(
         }
     }
 
-    // process_arc already obtained above (R65-26 FIX)
+    // process_arc already obtained above
     let action = default_action(signal);
     let mut needs_reschedule = false;
     let mut terminate_code: Option<i32> = None;
     let mut fatal_post = process::FatalExitPost::None;
     let target_generation;
-    // M0-5 sub-slice 1b: set when the EINTR-wake flips a blocked target Ready, so we
+    // sub-slice 1b: set when the EINTR-wake flips a blocked target Ready, so we
     // broadcast a reschedule kick AFTER releasing the proc lock.
     let mut needs_kick = false;
-    // GAP-5 slice 4 G7: a stop applied here (false) or a SIGCONT (true) is
+    // A stop applied here (false) or a SIGCONT (true) is
     // carried to the rest of the thread group after the lock is released.
     let mut group_job_control: Option<bool> = None;
-    // N2.5: notify parent of job-control stop (Some(true)) or continue (Some(false)).
+    // Notify parent of job-control stop (Some(true)) or continue (Some(false)).
     let mut job_control_notify_stopped: Option<bool> = None;
-    // GAP-5 G7 (review D3): a process-directed signal the selected member
+    // G7 (review D3): a process-directed signal the selected member
     // cannot take now is offered to another member after the lock is released.
     let mut retarget_group: Option<Arc<process::ThreadGroup>> = None;
 
     {
         let mut proc = process_arc.lock();
 
-        // RF178-36: bind every post-lock action to the same task identity that
+        // bind every post-lock action to the same task identity that
         // passed authorization. The Arc pins the object; the generation rejects
         // stale or malformed callers without consulting PROCESS_TABLE again.
         if proc.pid != pid {
@@ -2272,7 +2272,7 @@ fn send_signal_inner_with_arc(
         }
 
         // Queue the signal (always — delivery/clear decisions follow).
-        // GAP-5 G7 + N2.6a: process-directed signals go to the group's shared
+        // G7 + N2.6a: process-directed signals go to the group's shared
         // set/queue, so they survive the exit of the member chosen to be woken.
         let siginfo = match explicit_info {
             Some(mut si) => {
@@ -2365,7 +2365,7 @@ fn send_signal_inner_with_arc(
         // here and delivered at the target's next syscall-return safe point
         // (sub-slice 1a does NOT wake a blocked-in-syscall target — that is 1b); its
         // default action is NOT executed at send time.
-        // GAP-5: resolve under a short table hold; the arms below re-lock it.
+        // Resolve under a short table hold; the arms below re-lock it.
         let (disposition, should_wake) = if let Some(disposition) = pre_resolved_disposition {
             let should_wake = matches!(disposition, Disposition::Handler { .. })
                 && proc.state == ProcessState::Blocked
@@ -2425,7 +2425,7 @@ fn send_signal_inner_with_arc(
                     && (proc.blocked & signal.bit() == 0
                         || uncatchable_mask() & signal.bit() != 0) =>
             {
-                // Wave 4: Traced thread receiving an unblocked non-SIGKILL signal
+                // Traced thread receiving an unblocked non-SIGKILL signal
                 // MUST stop for ptrace signal-delivery-stop BEFORE applying its
                 // default Terminate/Stop disposition, allowing the debugger to
                 // observe, modify, or suppress the signal.
@@ -2444,12 +2444,12 @@ fn send_signal_inner_with_arc(
                 SignalAction::Terminate => {
                     let code = signal_exit_code(signal);
                     terminate_code = Some(code);
-                    // RF178-35 FIX: publication, runnable normalization, and
+                    // Publication, runnable normalization, and
                     // unstop are one PCB-locked transaction. The IPI is emitted
                     // only after this guard is released.
                     fatal_post =
                         process::request_process_exit_locked(&mut proc, code, crate::get_ticks());
-                    // GAP-5 slice 4 G2: a fatal default action is process-wide;
+                    // A fatal default action is process-wide;
                     // this task's teardown ends the rest of its group.
                     proc.group_fatal = true;
                     if proc.tracer_pid.is_some() && proc.term_sig == 0 {
@@ -2457,10 +2457,10 @@ fn send_signal_inner_with_arc(
                     }
                 }
                 SignalAction::Stop => {
-                    // R98-1 FIX: Job-control stop is orthogonal to scheduler state.
+                    // Job-control stop is orthogonal to scheduler state.
                     // Do NOT overwrite Blocked/Sleeping, or we lose the wait condition
                     // and break wait queue invariants (H-34 lost wakeup fix).
-                    // RF178-35 FIX: a lock-serialized fatal publication wins over
+                    // A lock-serialized fatal publication wins over
                     // a later stop and cannot be stranded again.
                     if process::try_mark_job_control_stopped_locked(&mut proc) {
                         proc.thread_group.record_stop_event(signal.as_u8());
@@ -2490,7 +2490,7 @@ fn send_signal_inner_with_arc(
             }
             group_job_control = Some(true);
         }
-        // GAP-5 G7 (review D3): the selection read this member's mask without
+        // G7 (review D3): the selection read this member's mask without
         // its lock held, and a member inside a handler cannot take a caught
         // signal; if the queued signal is still waiting and this member cannot
         // take it now, another member is chosen.
@@ -2505,7 +2505,7 @@ fn send_signal_inner_with_arc(
         }
     } // Release process lock before calling scheduler functions
 
-    // N4.3: Wake any signalfd watching `signal` strictly outside Process lock
+    // Wake any signalfd watching `signal` strictly outside Process lock
     // (single Acquire load fast-path when no signalfd exists).
     if crate::event_fd::has_active_signalfds() {
         crate::event_fd::notify_signalfds_for_signal(signal);
@@ -2519,18 +2519,18 @@ fn send_signal_inner_with_arc(
         }
     }
 
-    // GAP-5 slice 4 G7: stop or continue the other members before a self-stop
+    // Stop or continue the other members before a self-stop
     // below parks this task. No lock is held here.
     if let Some(resume) = group_job_control {
         needs_kick |= process::propagate_group_job_control(pid, resume);
     }
 
-    // N2.5: notify parent of WUNTRACED / WCONTINUED transition (respects SA_NOCLDSTOP).
+    // Notify parent of WUNTRACED / WCONTINUED transition (respects SA_NOCLDSTOP).
     if let Some(stopped) = job_control_notify_stopped {
         process::notify_parent_of_job_control_event(pid, stopped);
     }
 
-    // H.0.7 FIX: Cross-CPU-safe fatal signal termination.
+    // Cross-CPU-safe fatal signal termination.
     //
     // send_signal_inner() may target a process running on another CPU (e.g. via
     // sys_kill() or namespace cascade). Calling terminate_process() directly on a
@@ -2545,7 +2545,7 @@ fn send_signal_inner_with_arc(
             // Drop the Arc before entering the no-return path to avoid a
             // permanent refcount leak (Codex review feedback).
             drop(process_arc);
-            // R117-1 FIX: Use centralized terminate_self_and_halt() which
+            // Use centralized terminate_self_and_halt() which
             // disables interrupts and switches to boot CR3 before halting.
             process::terminate_group_self_and_halt(pid, code);
         } else {
@@ -2557,7 +2557,7 @@ fn send_signal_inner_with_arc(
         }
     }
 
-    // M0-5 sub-slice 1b: the EINTR-wake flipped a blocked target Ready on (typically) another
+    // sub-slice 1b: the EINTR-wake flipped a blocked target Ready on (typically) another
     // CPU. Kick the queue-owning CPU so it re-selects it promptly rather than only at its next
     // timer tick (C3 repair 3: that CPU only, no longer every CPU). No-op until the scheduler
     // registers its kick.
@@ -2591,7 +2591,7 @@ pub fn has_pending_signals(pid: ProcessId) -> bool {
 /// failure panics (surfaced by the serial Test Summary). Registered in
 /// `kernel/src/integration_test.rs`.
 pub fn run_signal_self_test() {
-    // R188-U09-3: a missing current task must not bypass user-facing signal
+    // A missing current task must not bypass user-facing signal
     // authorization; kernel-internal callers use the separate privileged API.
     assert_eq!(
         require_signal_sender_pid(None),
@@ -2604,7 +2604,7 @@ pub fn run_signal_self_test() {
         "R188-U09-3: present sender identity must pass the precondition"
     );
 
-    // R188-U02-2: namespace-init authorization is fail-closed for a
+    // namespace-init authorization is fail-closed for a
     // same-namespace peer, while self, ancestor-PID, and explicitly delegated
     // ancestor-user authority retain the intended supervisor paths.
     assert!(!namespace_init_authorized(
@@ -2636,7 +2636,7 @@ pub fn run_signal_self_test() {
         "uncatchable == SIGKILL|SIGSTOP"
     );
 
-    // R172-21 (NO_FIX regression guard): SA_RESTART MUST remain ACCEPTED at install (it is a
+    // (NO_FIX regression guard): SA_RESTART MUST remain ACCEPTED at install (it is a
     // documented M0 no-op, NOT EINVAL-rejected). glibc signal() installs handlers with
     // SA_RESTART by default and musl's pthread_cancel sets SA_RESTART|SA_SIGINFO and ignores
     // the rt_sigaction return value; removing SA_RESTART from SA_SUPPORTED_FLAGS would make

@@ -58,8 +58,8 @@ fn require_net_admin() -> Result<(), SyscallError> {
 }
 
 #[inline]
-fn map_route_err(e: RouteError) -> SyscallError {
-    match e {
+fn map_route_err(err: RouteError) -> SyscallError {
+    match err {
         RouteError::InvalidPrefix | RouteError::InvalidAddress | RouteError::InvalidGateway => {
             SyscallError::EINVAL
         }
@@ -586,7 +586,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn n4_5_rtentry_decode_and_broadcast_math() {
+    fn rtentry_decode_and_broadcast_math() {
         let mut raw = [0u8; 120];
         let dst = encode_sockaddr_in_bytes([192, 168, 50, 0], 0);
         let gw = encode_sockaddr_in_bytes([10, 0, 2, 2], 0);

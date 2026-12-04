@@ -65,7 +65,7 @@
 #![allow(clippy::nonminimal_bool)]
 #![allow(unreachable_patterns)]
 #![allow(clippy::doc_overindented_list_items)]
-// R180-11: Arc::try_new for fallible socket publication.
+// Arc::try_new for fallible socket publication.
 #![feature(allocator_api)]
 
 extern crate alloc;
@@ -234,11 +234,11 @@ pub const MAX_NET_DEVICES: usize = 8;
 
 /// Handle type for registered network devices.
 ///
-/// D1-ISO-NETNS-DATAPLANE: demoted to `pub(crate)` so a transmit-capable device
+/// Demoted to `pub(crate)` so a transmit-capable device
 /// handle can NEVER egress the `net` crate. The only sanctioned way to reach the
 /// driver `transmit` is via `stack::tx_auth::AuthorizedTxDevice`, minted by the
 /// namespace-gated resolver. (No out-of-crate user existed.)
-/// D3-NETNS-DATAPLANE RX-INGRESS: the only sanctioned way to reach the driver
+/// RX-INGRESS: the only sanctioned way to reach the driver
 /// `receive` is likewise `stack::rx_auth::AuthorizedRxDevice` — raw handles stay
 /// confined to those two audited in-crate resolvers.
 pub(crate) type NetDeviceHandle = Arc<Mutex<Box<dyn NetDevice>>>;
@@ -319,7 +319,7 @@ impl NetDeviceRegistry {
         Ok(index)
     }
 
-    /// D1-ISO-NETNS-DATAPLANE FIX: resolve a device together with its stable
+    /// Resolve a device together with its stable
     /// registry index in ONE read-lock critical section, so ownership gating
     /// checks the SAME device object the caller will transmit on (no
     /// name→handle / name→index split-lookup drift).
@@ -331,7 +331,7 @@ impl NetDeviceRegistry {
             .map(|d| (d.device.clone(), d.index))
     }
 
-    /// D3-NETNS-DATAPLANE RX-INGRESS: snapshot every registered device handle in
+    /// RX-INGRESS: snapshot every registered device handle in
     /// ONE read-lock critical section. Registration order is preserved and the
     /// registry lock is released before ANY per-device mutex is taken (the RX
     /// poll must never nest device locks under the registry lock — root
@@ -373,7 +373,7 @@ pub fn register_device<D: NetDevice + 'static>(device: D) -> Result<usize, NetEr
     registry().register_handle(handle)
 }
 
-/// D1-ISO-NETNS-DATAPLANE: resolve (handle, stable index) for the SOLE sanctioned
+/// Resolve (handle, stable index) for the SOLE sanctioned
 /// consumer — `stack::tx_auth::resolve_authorized_tx_device`. Demoted to
 /// `pub(crate)` and contract-pinned: a transmit-capable handle may egress the
 /// registry ONLY into that resolver (or the tx_auth host tests). Adding any other
@@ -385,7 +385,7 @@ pub(crate) fn get_device_with_index(name: &str) -> Option<(NetDeviceHandle, usiz
     registry().get_by_name_with_index(name)
 }
 
-/// D3-NETNS-DATAPLANE RX-INGRESS: snapshot ALL registered device handles for the
+/// RX-INGRESS: snapshot ALL registered device handles for the
 /// SOLE sanctioned consumer — `stack::rx_auth::resolve_rx_devices`. Contract-pinned
 /// exactly like `get_device_with_index` above: a device handle may egress the
 /// registry ONLY into the rx_auth resolver, which wraps it in a poll-scoped
@@ -396,7 +396,7 @@ pub(crate) fn rx_device_handles() -> ([Option<NetDeviceHandle>; MAX_NET_DEVICES]
     registry().snapshot_handles()
 }
 
-/// D1-ISO-NETNS-DATAPLANE: metadata-only MAC accessor. Returns the device MAC
+/// metadata-only MAC accessor. Returns the device MAC
 /// WITHOUT handing out a transmit-capable handle (transmit authority and metadata
 /// reads are now distinct capabilities). The registry read-lock is released before
 /// the per-device Mutex is taken (never nested).
@@ -406,7 +406,7 @@ pub(crate) fn device_mac(name: &str) -> Option<[u8; 6]> {
     Some(mac)
 }
 
-/// D1-ISO-NETNS-DATAPLANE: metadata-only stable-registry-index accessor. The
+/// metadata-only stable-registry-index accessor. The
 /// index is an EPHEMERAL IDENTIFIER for diagnostics/tests (it is what the
 /// per-namespace ownership sets key on), NOT a capability: holding an index
 /// grants no transmit authority — the tx_auth resolver re-derives (handle,
@@ -431,7 +431,7 @@ pub struct DeviceTxStats {
     pub tx_queue_space: usize,
 }
 
-/// D1-ISO-NETNS-DATAPLANE: metadata-only TX-stats accessor for diagnostics and
+/// metadata-only TX-stats accessor for diagnostics and
 /// the `net_ns_tx_isolation` boot test.
 ///
 /// Lock contract: clones the device Arc under the registry read lock, RELEASES
@@ -637,7 +637,7 @@ impl Drop for ProbedPciNetDevice {
         if proof.ownership_can_be_released() {
             return;
         }
-        // RF186-21 FIX: the forced kernel logger performs VGA/serial I/O that
+        // The forced kernel logger performs VGA/serial I/O that
         // is valid in the kernel but faults in the hosted `cargo test`
         // process before `catch_unwind` can observe the fail-stop panic.
         // Suppress only that diagnostic in the crate's host-test build; real
@@ -873,7 +873,7 @@ pub fn init(iommu_required: bool) -> usize {
             let mapping = match unsafe { map_virtio_pci_regions(&pci_dev.addrs) } {
                 Ok(mapping) => mapping,
                 Err(e) => {
-                    // R82-4 FIX: Disable bus mastering on MMIO mapping failure
+                    // Disable bus mastering on MMIO mapping failure
                     pci::disable_bus_master(&pci_dev.slot);
                     klog!(Error,
                         "      ! MMIO mapping failed for {:02x}:{:02x}.{}: {:?} (bus master disabled)",
@@ -978,10 +978,10 @@ pub fn init(iommu_required: bool) -> usize {
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE: RX Ingress Lifecycle Contract
+// RX Ingress Lifecycle Contract
 // ============================================================================
 
-/// D3-NETNS-DATAPLANE RX-WIRING CONTRACT (Phase I.3 revocation leg): any
+/// RX-WIRING CONTRACT (Phase I.3 revocation leg): any
 /// production RX loop (IRQ handler, polling task, or otherwise) that will call
 /// `process_frame` with non-root namespace IDs MUST:
 ///

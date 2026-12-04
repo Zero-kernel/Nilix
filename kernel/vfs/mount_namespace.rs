@@ -68,7 +68,7 @@ use crate::traits::FileSystem;
 /// This prevents resource exhaustion attacks via deeply nested namespaces.
 pub const MAX_MNT_NS_LEVEL: u8 = 32;
 
-/// R144-5 FIX: Maximum mounts per namespace.
+/// Maximum mounts per namespace.
 ///
 /// Linux defaults to 100000 via `sysctl fs.mount-max`.  We use a much smaller
 /// limit since Zero-OS does not expose a sysctl interface and each mount
@@ -133,7 +133,7 @@ impl Default for MountFlags {
 pub enum MountNsError {
     /// Maximum namespace nesting depth exceeded
     MaxDepthExceeded,
-    /// R144-5 FIX: Maximum mounts per namespace exceeded
+    /// Maximum mounts per namespace exceeded
     MaxMountsExceeded,
     /// Namespace is shutting down (unused, for future compatibility)
     NamespaceShuttingDown,
@@ -265,7 +265,7 @@ pub struct MountNamespace {
     ///
     /// Key is the absolute mount path (e.g., "/", "/dev", "/proc")
     ///
-    /// R172-22-FOLLOWON (DE-SCOPED): intentionally left as `BTreeMap`, NOT migrated to the
+    /// (DE-SCOPED): intentionally left as `BTreeMap`, NOT migrated to the
     /// allocation-fallible `FallibleOrderedMap` (unlike ramfs/devfs/initramfs and the live
     /// `manager.rs` tables). This `MountNamespace` table API (`add_mount`/`copy_mounts`/
     /// `find_mount`/`has_submounts`) has NO in-tree LIVE caller: the live VFS mount path uses
@@ -396,7 +396,7 @@ impl MountNamespace {
         self.mounts.read().len()
     }
 
-    // S-6 FIX: `mount_paths()` (keys().cloned().collect() into an infallible Vec
+    // `mount_paths()` (keys().cloned().collect() into an infallible Vec
     // over the user-growable mount map) was deleted: it had zero callers, and any
     // future caller would have inherited an unbounded infallible allocation — the
     // exact D2-ERR-VFS-FALLIBILITY class. Enumeration goes through `find_mount`/
@@ -513,7 +513,7 @@ fn normalize_mount_path(path: &str) -> Result<String, MountNsError> {
         return Err(MountNsError::InvalidPath);
     }
 
-    // D2-ERR-VFS-FALLIBILITY FIX: two-pass allocation-fallible normalization.
+    // two-pass allocation-fallible normalization.
     // Pass 1 validates (reject "..") and sums the EXACT output capacity WITHOUT
     // materializing an infallibly-growing `Vec<&str>` scratch (the prior code did,
     // turning an attacker-influenced deep path into an OOM panic on a recoverable
@@ -727,7 +727,7 @@ pub fn add_mount(
 
     let mut table = ns.mounts.write();
 
-    // R144-5 FIX: Enforce per-namespace mount count limit to prevent
+    // Enforce per-namespace mount count limit to prevent
     // kernel heap exhaustion from a mount storm within a single namespace.
     if table.len() >= MAX_MOUNTS_PER_NS {
         return Err(MountNsError::MaxMountsExceeded);
@@ -768,12 +768,12 @@ pub fn add_mount(
 ///
 /// Caller must have already verified CAP_SYS_ADMIN or equivalent capability.
 pub fn remove_mount(ns: &Arc<MountNamespace>, path: &str) -> Result<(), MountNsError> {
-    // R151-1 FIX: Normalize the path to match add_mount() semantics.
+    // Normalize the path to match add_mount() semantics.
     // Without normalization, "/mnt/" and "/mnt" are treated as different keys,
     // causing remove_mount to miss entries inserted by add_mount (which normalizes).
     let normalized_path = normalize_mount_path(path)?;
 
-    // R151-1 FIX: Take the write lock up-front so the submount check and removal
+    // Take the write lock up-front so the submount check and removal
     // are atomic. Previously, has_submounts() took a read lock which was released
     // before the write lock was acquired, allowing a concurrent add_mount() to
     // insert a submount between the check and the removal.

@@ -45,7 +45,7 @@ mod test_coverage_tests {
             let p0_count = metadata
                 .iter()
                 .filter(|m| {
-                    // LOW-10 FIX: Require explicit Status: Implemented (Safety > Efficiency).
+                    // Require explicit Status: Implemented (Safety > Efficiency).
                     // Previously: unwrap_or(true) counted missing status as implemented.
                     // Now: fail-closed - only count tests with explicit "Implemented" status.
                     m.category
@@ -105,7 +105,7 @@ mod test_coverage_tests {
                 continue;
             }
 
-            // LOW-11 FIX: Check for valid waiver (Safety > Efficiency).
+            // Check for valid waiver (Safety > Efficiency).
             // Waivers must have both owner and non-expired expiration date.
             let has_valid_waiver = match (&meta.waiver_owner, &meta.waiver_expiration) {
                 (Some(owner), Some(exp_str)) if !owner.is_empty() => {
@@ -247,7 +247,7 @@ mod test_coverage_tests {
                         let file_is_p0 = file
                             .file_name()
                             .and_then(|name| name.to_str())
-                            .is_some_and(|name| name == "regression_tests_p0.rs");
+                            .is_some_and(|name| name == "regression_tests.rs");
                         let inferred_category = infer_category(&test_name).to_string();
                         let meta = TestMetadata {
                             name: test_name,

@@ -173,7 +173,7 @@ impl CoverageBuffer {
 
     /// Copy a complete bitmap snapshot into an exactly sized destination.
     ///
-    /// R187-3 FIX: partial snapshots are rejected before mutating `dst`, which
+    /// Partial snapshots are rejected before mutating `dst`, which
     /// makes a staging-buffer length mismatch fail closed even if a future
     /// caller bypasses the syscall's outer length validation.
     pub fn copy_to_slice_exact(&self, dst: &mut [u8]) -> Result<(), CoverageCopyError> {
@@ -224,7 +224,7 @@ static CURRENT_TASK_RECORDER: Once<CurrentTaskRecorder> = Once::new();
 ///
 /// A fixed array is deliberate: tracing must never be the first user of a lazy,
 /// heap-backed `CpuLocal` slab while the allocator or a kernel lock is held.
-/// R187-7 FIX: every access below obtains a checked slot reference after strict
+/// Every access below obtains a checked slot reference after strict
 /// CPU-topology admission; the fixed capacity is never indexed directly.
 static RECORDER_ACTIVE: [AtomicBool; cpu_local::MAX_CPUS] =
     [const { AtomicBool::new(false) }; cpu_local::MAX_CPUS];
@@ -262,7 +262,7 @@ struct RecorderGuard {
 impl RecorderGuard {
     #[inline]
     fn try_enter() -> Option<Self> {
-        // R187-2 FIX: reject a known IRQ/NMI or other IF-masked context before
+        // Reject a known IRQ/NMI or other IF-masked context before
         // disabling preemption or touching recorder state. The stable post-pin
         // check below closes the race with async entry or CPU migration after
         // this first observation.
@@ -270,7 +270,7 @@ impl RecorderGuard {
             return None;
         }
 
-        // R187-7 FIX: only a registered, online CPU can obtain a pin. An
+        // Only a registered, online CPU can obtain a pin. An
         // unavailable AP or invalid mapping drops this best-effort edge rather
         // than borrowing CPU 0's state or indexing the static array.
         let pin = try_pin_recorder_cpu()?;
@@ -571,7 +571,7 @@ mod tests {
             before
         );
 
-        // R187-2: NMI does not necessarily clear IF or increment irq_count.
+        // NMI does not necessarily clear IF or increment irq_count.
         // The allocation-free global NMI counter must nevertheless reject the
         // outer recorder before it attempts a CPU pin or invokes the bridge.
         RECORDED_EDGE.store(0, Ordering::Relaxed);

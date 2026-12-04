@@ -816,7 +816,7 @@ fn read_bounded_text(path: &Path, maximum: usize) -> String {
     }
 
     // Do not read an untrusted QEMU log in full just to retain its tail.  Seek
-    // from the end and cap the allocation/read itself at `maximum` (U58-6).
+    // from the end and cap the allocation/read itself at `maximum`.
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };

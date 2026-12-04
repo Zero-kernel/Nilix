@@ -15,7 +15,7 @@
 ///
 /// # Pattern
 ///
-/// R173-05/06/07/09 all involved syscalls silently ignoring user-provided
+/// Previously, several syscalls silently ignored user-provided
 /// parameters. This macro prevents that class by:
 /// 1. Validating NULL pointers (fail-fast on EFAULT)
 /// 2. Returning error immediately (no usercopy waste)

@@ -336,7 +336,7 @@ static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
 /// 系统启动时间的 TSC 值（用于更精确的时间测量）
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
 
-/// N2.6b: Optional high-resolution monotonic nanosecond clock callback
+/// Optional high-resolution monotonic nanosecond clock callback
 /// (registered by `arch::hpet` when a 64-bit HPET counter is present).
 type MonotonicNsProvider = fn() -> Option<u64>;
 static MONOTONIC_NS_PROVIDER: Once<MonotonicNsProvider> = Once::new();
@@ -349,15 +349,15 @@ static HIGHRES_RESOLUTION_NS: AtomicU64 = AtomicU64::new(1_000_000);
 /// or across provider activation.
 static LAST_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
 
-/// N2.6b: Offset added to `monotonic_ns()` to produce Unix epoch nanoseconds
+/// Offset added to `monotonic_ns()` to produce Unix epoch nanoseconds
 /// for `CLOCK_REALTIME` / `gettimeofday` (seeded from CMOS RTC at boot).
 static WALL_CLOCK_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 
-/// N2.6b: Earliest armed process timer (ITIMER_REAL or POSIX timer) expiry in
+/// Earliest armed process timer (ITIMER_REAL or POSIX timer) expiry in
 /// monotonic nanoseconds (`u64::MAX` when no timers are armed).
 static NEXT_TIMER_EXPIRY_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// N2.6b: Set from `on_timer_tick()` when `monotonic_ns() >= NEXT_TIMER_EXPIRY_NS`;
+/// Set from `on_timer_tick()` when `monotonic_ns() >= NEXT_TIMER_EXPIRY_NS`;
 /// drained in safe process context by `drain_deferred_process_timers()`.
 static PROCESS_TIMER_DEFERRED: AtomicBool = AtomicBool::new(false);
 
@@ -367,16 +367,16 @@ static LAST_TIME_WAIT_SWEEP: AtomicU64 = AtomicU64::new(0);
 /// Last TCP timer sweep timestamp (ms) for retransmission/FIN timers.
 static LAST_TCP_TIMER_SWEEP: AtomicU64 = AtomicU64::new(0);
 
-/// R65-6 FIX: Deferred TCP timer work pending flag.
+/// Deferred TCP timer work pending flag.
 ///
 /// Set when IRQ-time timer processing is incomplete (lock contention or
 /// exceeded socket budget). Cleared when work is drained in safe context.
 static TCP_TIMER_DEFERRED: AtomicBool = AtomicBool::new(false);
 
-/// R65-6 FIX: Deferred timestamp for retry.
+/// Deferred timestamp for retry.
 static TCP_TIMER_DEFERRED_TS: AtomicU64 = AtomicU64::new(0);
 
-/// R65-6 FIX: Whether TIME_WAIT sweep is deferred.
+/// Whether TIME_WAIT sweep is deferred.
 static TCP_TIMER_DEFERRED_TW: AtomicBool = AtomicBool::new(false);
 /// Monotonic publication generation for deferred timer work.  A drain may run
 /// concurrently with an IRQ producer; clearing the flag is valid only if no
@@ -385,7 +385,7 @@ static TCP_TIMER_DEFERRED_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// TCP timer sweep interval in milliseconds (data/FIN retransmission).
 ///
-/// R53-3 FIX: Reduced from 5s to 200ms to support RFC 6298 retransmission.
+/// Reduced from 5s to 200ms to support RFC 6298 retransmission.
 /// With TCP_MIN_RTO_MS = 1000ms, a 200ms sweep interval means retransmissions
 /// fire within 200ms of RTO expiry (worst case 1200ms from segment send).
 ///
@@ -408,7 +408,7 @@ pub fn init() {
     BOOT_TSC.store(tsc, Ordering::SeqCst);
 }
 
-/// N2.6b: Register a lock-free high-resolution monotonic nanosecond clock source
+/// Register a lock-free high-resolution monotonic nanosecond clock source
 /// (e.g. 64-bit HPET main counter) and its effective resolution in nanoseconds.
 pub fn register_monotonic_ns_provider(provider: MonotonicNsProvider, resolution_ns: u64) {
     let clamped_res = resolution_ns.max(1);
@@ -427,7 +427,7 @@ pub fn register_monotonic_ns_provider(provider: MonotonicNsProvider, resolution_
     }
 }
 
-/// N2.6b: Seed the wall-clock offset for `CLOCK_REALTIME` / `gettimeofday`
+/// Seed the wall-clock offset for `CLOCK_REALTIME` / `gettimeofday`
 /// from the boot-time CMOS RTC reading (UTC Unix epoch seconds).
 pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
     let epoch_ns = unix_secs.saturating_mul(1_000_000_000);
@@ -437,7 +437,7 @@ pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
     crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
 }
 
-/// Wave 5: Set the `CLOCK_REALTIME` wall-clock time to `target_ns` (nanoseconds
+/// Set the `CLOCK_REALTIME` wall-clock time to `target_ns` (nanoseconds
 /// since Unix epoch) and refresh the shared vDSO `vvar` page.
 ///
 /// Rejects values strictly below current monotonic uptime (`Err(())`) so the
@@ -450,7 +450,7 @@ pub fn set_wall_clock_ns(target_ns: u64) -> Result<(), ()> {
     Ok(())
 }
 
-/// N2.6b: Current wall-clock offset (`realtime_ns - monotonic_ns`).
+/// Current wall-clock offset (`realtime_ns - monotonic_ns`).
 #[inline]
 pub fn wall_clock_offset_ns() -> u64 {
     WALL_CLOCK_OFFSET_NS.load(Ordering::Acquire)
@@ -505,7 +505,7 @@ pub(crate) fn resync_tsc_from_hpet_and_read() -> (u64, u64) {
     (mono, tsc_mid)
 }
 
-/// N2.6b: Current monotonic uptime in nanoseconds.
+/// Current monotonic uptime in nanoseconds.
 ///
 /// Fast path: lock-free HPET-calibrated TSC seqlock interpolation on invariant-TSC
 /// CPUs (zero HPET MMIO reads / zero KVM VM-exits). Falls back transparently to
@@ -521,7 +521,7 @@ pub fn monotonic_ns() -> u64 {
     enforce_monotonic(raw)
 }
 
-/// N2.6b: Current wall-clock Unix epoch time in nanoseconds (`CLOCK_REALTIME`).
+/// Current wall-clock Unix epoch time in nanoseconds (`CLOCK_REALTIME`).
 #[inline]
 pub fn realtime_ns() -> u64 {
     WALL_CLOCK_OFFSET_NS
@@ -529,7 +529,7 @@ pub fn realtime_ns() -> u64 {
         .saturating_add(monotonic_ns())
 }
 
-/// N2.6b: Effective clock resolution in nanoseconds for `clock_getres(2)`.
+/// Effective clock resolution in nanoseconds for `clock_getres(2)`.
 #[inline]
 pub fn clock_resolution_ns(coarse: bool) -> u64 {
     if coarse {
@@ -558,7 +558,7 @@ pub fn on_timer_tick() {
         crate::vdso::update_vvar_time(mono, wall_clock_offset_ns(), tsc_mid);
     }
 
-    // N2.6b: Lock-free single-load check for expired process itimers / POSIX timers.
+    // Lock-free single-load check for expired process itimers / POSIX timers.
     // Delivery runs in safe process context via `drain_deferred_process_timers()`.
     let next_exp = NEXT_TIMER_EXPIRY_NS.load(Ordering::Acquire);
     if next_exp != u64::MAX {
@@ -573,10 +573,10 @@ pub fn on_timer_tick() {
         }
     }
 
-    // N4.3: Lock-free single-load check for armed `timerfd` deadlines.
+    // Lock-free single-load check for armed `timerfd` deadlines.
     crate::event_fd::check_timerfd_tick_irq(cached_mono);
 
-    // R53-3 FIX: Drive TCP timers at two frequencies:
+    // Drive TCP timers at two frequencies:
     // - Fast timer (200ms): Data/FIN retransmission checks
     // - Slow timer (1s): TIME_WAIT cleanup
     //
@@ -589,7 +589,7 @@ pub fn on_timer_tick() {
     let need_rto = current.saturating_sub(last_rto) >= TCP_TIMER_SWEEP_INTERVAL_MS;
     let need_tw = current.saturating_sub(last_tw) >= TIME_WAIT_SWEEP_INTERVAL_MS;
 
-    // R65-6 FIX: Check if deferred work is pending from previous tick
+    // Check if deferred work is pending from previous tick
     let had_deferred = TCP_TIMER_DEFERRED.load(Ordering::Acquire);
 
     // Early exit if neither timer has fired and no deferred work
@@ -618,12 +618,12 @@ pub fn on_timer_tick() {
         run_tw = true;
     }
 
-    // R65-6 FIX: Include deferred TIME_WAIT sweep
+    // Include deferred TIME_WAIT sweep
     if had_deferred && TCP_TIMER_DEFERRED_TW.load(Ordering::Relaxed) {
         run_tw = true;
     }
 
-    // R150-1 FIX: Never run TCP timers from timer IRQ context.
+    // Never run TCP timers from timer IRQ context.
     //
     // run_tcp_timers() allocates heap memory (Vec, build_tcp_segment → Vec<u8>)
     // and transmits packets (transmit_tcp_segment → device spinlock + DMA alloc).
@@ -720,7 +720,7 @@ pub fn tsc_since_boot() -> u64 {
     current.saturating_sub(boot)
 }
 
-/// R65-6 FIX: Drain deferred TCP timer work in safe (non-IRQ) context.
+/// Drain deferred TCP timer work in safe (non-IRQ) context.
 ///
 /// Called from syscall return path to ensure timer work is not starved when
 /// IRQ-time processing was incomplete due to lock contention or exceeded
@@ -740,7 +740,7 @@ pub fn drain_deferred_tcp_timers() {
     let generation = TCP_TIMER_DEFERRED_GEN.load(Ordering::Acquire);
     let current = if ts == 0 { current_timestamp_ms() } else { ts };
 
-    // R151-9 FIX: Drive fragment reassembly cleanup from the slow TCP timer sweep.
+    // Drive fragment reassembly cleanup from the slow TCP timer sweep.
     // cleanup_expired_fragments() is never called from the timer IRQ infrastructure
     // (handle_timer_tick in stack.rs is not wired to kernel/kernel_core/time.rs).
     // Without periodic cleanup, expired fragment queues persist indefinitely,
@@ -785,7 +785,7 @@ pub fn drain_deferred_tcp_timers() {
     // If still incomplete, leave deferred flag set for next opportunity
 }
 
-/// D3-NETNS-DATAPLANE RX-INGRESS: bring-up process-context RX drain, sibling of
+/// RX-INGRESS: bring-up process-context RX drain, sibling of
 /// `drain_deferred_tcp_timers` at the same deferred-work drain site.
 ///
 /// Unconditional per-pass call is safe: all rate limiting lives in the net
@@ -799,7 +799,7 @@ pub fn poll_net_rx_ingress() {
 }
 
 // ============================================================================
-// N2.6b: Bounded Process Interval Timers (`ITIMER_REAL`/`alarm`) & POSIX Timers
+// Bounded Process Interval Timers (`ITIMER_REAL`/`alarm`) & POSIX Timers
 // ============================================================================
 //
 // Stored out-of-line in a global lock-protected registry keyed by `tgid` so

@@ -426,7 +426,7 @@ impl SecurityTest for WxorxFullValidationTest {
     }
 }
 
-/// U55-6: Verify early-boot (pre-hardening) W^X + cross-alias handoff and
+/// Verify early-boot (pre-hardening) W^X + cross-alias handoff and
 /// post-cleanup/post-SMP zero low-identity executable pages + CR0.WP + EFER.NXE.
 struct EarlyBootWxorxHandoffTest;
 

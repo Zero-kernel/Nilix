@@ -87,7 +87,7 @@ fn cancel_pipe_fd_pair(proc: &mut process::Process, read_fd: i32, write_fd: i32)
     assert!(proc.cancel_fd_reservation(read_fd));
 }
 
-/// RF186 review-fix regression: a deterministic failure of the SECOND pipe
+/// review-fix regression: a deterministic failure of the SECOND pipe
 /// capability reservation must unwind the first capability slot and both FD
 /// reservations. The fixture is never registered in `PROCESS_TABLE`; root
 /// cgroup FD charging is explicitly exempt, and every local reservation is
@@ -156,7 +156,7 @@ pub fn run_pipe_second_cap_failure_self_test() {
     assert_eq!(fixture.capability_count(), 0);
     assert_eq!(foreign.capability_count(), 0);
 
-    // RF186-23 FIX: the cancelled reservation was the table's sole use, so
+    // The cancelled reservation was the table's sole use, so
     // rollback must reclaim its empty backing. A later reservation therefore
     // regrows at index 0, consumes the next generation, and cannot alias the
     // abandoned identity. Exact index reuse is only valid while other live or
@@ -238,7 +238,7 @@ fn pipe_create_callback(
     flags: u32,
     entry_proc: Option<&process::ProcessArc>,
 ) -> Result<(i32, i32), SyscallError> {
-    // R190-1 FIX: MAC-mediate pipe creation (both pipe and pipe2 land here)
+    // MAC-mediate pipe creation (both pipe and pipe2 land here)
     // before any pipe object, capability or descriptor exists.
     if !lsm::is_permissive_noop() {
         let process = resolve_current_process(entry_proc)?;
@@ -277,15 +277,15 @@ fn pipe_create_callback(
     let mut read_prepared = Some(read_prepared);
     let mut write_prepared = Some(write_prepared);
 
-    // R170-6 FIX (D2-FD-DROP-UNDER-LOCK): every rollback object is bound
+    // Every rollback object is bound
     // OUTSIDE the lock scope so its Drop (PipeHandle close → wake paths)
     // never runs while the Process lock is held — mirroring the sys_close
-    // extract-then-drop pattern in `fd_close_callback` below (R155-3). The
+    // extract-then-drop pattern in `fd_close_callback` below. The
     // `remove_fd` uncharge itself stays under the lock (it reverses THIS
     // call's charge); only the object teardown is deferred.
     let mut rollback_outside: [Option<PipeHandle>; 2] = [None, None];
     let mut install_on_proc = |proc: &mut process::Process| -> Result<(i32, i32), SyscallError> {
-        // RF186-7/RF186-12: keep the exact credential identity read-locked
+        // Keep the exact credential identity read-locked
         // through mediation and both cap/FD publications, and route every raw
         // production-table mutation through the kernel-core broker.
         let credentials = proc.shared_credentials();
@@ -418,10 +418,10 @@ fn pipe_create_callback(
 ///
 /// 从指定的文件描述符读取数据（管道 + VFS 文件）
 ///
-/// R32-IPC-1 FIX: Single lookup to avoid TOCTOU - determine fd type and
+/// Single lookup to avoid TOCTOU - determine fd type and
 /// get handle in one lock acquisition.
 ///
-/// R41-3 FIX: Clone file handle and drop process lock before I/O.
+/// Clone file handle and drop process lock before I/O.
 /// This prevents holding the lock during potentially blocking device I/O,
 /// avoiding DoS vectors and deadlock risks.
 fn fd_read_callback(
@@ -441,7 +441,7 @@ fn fd_read_callback(
     // Check for pipe first (needs clone for out-of-lock I/O to avoid deadlock)
     if let Some(pipe_handle) = fd_obj.as_any().downcast_ref::<PipeHandle>() {
         let pipe_clone = pipe_handle.clone();
-        drop(fd_obj); // GAP-5 slice 3: the fd-table guard goes first
+        drop(fd_obj); // The fd-table guard goes first
         drop(proc); // Release lock before potentially blocking pipe I/O
         return pipe_clone
             .read_with_commit(buf, |bytes| copyout(bytes))
@@ -451,10 +451,10 @@ fn fd_read_callback(
             });
     }
 
-    // R41-3 FIX: Clone FileHandle and drop lock before I/O
+    // Clone FileHandle and drop lock before I/O
     if let Some(file) = fd_obj.as_any().downcast_ref::<FileHandle>() {
         let file_clone = file.clone();
-        drop(fd_obj); // GAP-5 slice 3: the fd-table guard goes first
+        drop(fd_obj); // The fd-table guard goes first
         drop(proc); // Release lock before VFS I/O
                     // KSA-011/014: even this metadata query can call procfs, which resolves
                     // the current viewer through its PCB. No inode callback may run under it.
@@ -481,7 +481,7 @@ fn fd_read_callback(
             return res.map_err(fs_error_to_syscall);
         }
 
-        // R180-L1: serialize the shared open-file description, read at the
+        // Serialize the shared open-file description, read at the
         // current offset, copy out, and publish the new offset last. A usercopy
         // fault therefore leaves the offset byte-exactly unchanged.
         let mut offset = file_clone.offset.lock();
@@ -559,7 +559,7 @@ fn fd_read_callback(
         return Ok(count);
     }
 
-    // N4.3: eventfd / timerfd / signalfd read paths (cap-verified under Process
+    // Eventfd / timerfd / signalfd read paths (cap-verified under Process
     // lock, then dropped before blocking I/O and transactional copyout).
     if let Some(efd_file) = fd_obj
         .as_any()
@@ -628,10 +628,10 @@ fn fd_read_callback(
 ///
 /// 向指定的文件描述符写入数据（管道 + VFS 文件）
 ///
-/// R32-IPC-1 FIX: Single lookup to avoid TOCTOU - determine fd type and
+/// Single lookup to avoid TOCTOU - determine fd type and
 /// get handle in one lock acquisition.
 ///
-/// R41-3 FIX: Clone file handle and drop process lock before I/O.
+/// Clone file handle and drop process lock before I/O.
 /// This prevents holding the lock during potentially blocking device I/O,
 /// avoiding DoS vectors and deadlock risks.
 fn fd_write_callback(
@@ -650,15 +650,15 @@ fn fd_write_callback(
     // Check for pipe first (needs clone for out-of-lock I/O to avoid deadlock)
     if let Some(pipe_handle) = fd_obj.as_any().downcast_ref::<PipeHandle>() {
         let pipe_clone = pipe_handle.clone();
-        drop(fd_obj); // GAP-5 slice 3: the fd-table guard goes first
+        drop(fd_obj); // The fd-table guard goes first
         drop(proc); // Release lock before potentially blocking pipe I/O
         return pipe_clone.write(buf).map_err(pipe_error_to_syscall);
     }
 
-    // R41-3 FIX: Clone FileHandle and drop lock before I/O
+    // Clone FileHandle and drop lock before I/O
     if let Some(file) = fd_obj.as_any().downcast_ref::<FileHandle>() {
         let file_clone = file.clone();
-        drop(fd_obj); // GAP-5 slice 3: the fd-table guard goes first
+        drop(fd_obj); // The fd-table guard goes first
         drop(proc); // Release lock before VFS I/O
                     // Match the read path: is_dir() may execute a reentrant inode stat().
         if file_clone.inode.is_dir() {
@@ -667,7 +667,7 @@ fn fd_write_callback(
         return file_clone.write(buf).map_err(fs_error_to_syscall);
     }
 
-    // N4.3: eventfd write (cap-verified under Process lock, then unlocked).
+    // Eventfd write (cap-verified under Process lock, then unlocked).
     if let Some(efd_file) = fd_obj
         .as_any()
         .downcast_ref::<kernel_core::syscall::EventFdFile>()
@@ -705,7 +705,7 @@ fn fd_close_callback(
     fd: i32,
     entry_proc: Option<&process::ProcessArc>,
 ) -> Result<(), SyscallError> {
-    // R155-3 FIX: Extract the FileDescriptor under lock, then drop OUTSIDE
+    // Extract the FileDescriptor under lock, then drop OUTSIDE
     // to avoid lock inversion (Process → socket waiters → Process).
     let epoll_active = kernel_core::epoll::has_active_instances();
     let extract_fd = |process: &process::ProcessArc| -> Result<_, SyscallError> {
@@ -758,12 +758,12 @@ pub(crate) fn pipe_error_to_syscall(err: PipeError) -> SyscallError {
         PipeError::InvalidCapacity => SyscallError::EINVAL,
         PipeError::NoMemory => SyscallError::ENOMEM,
         PipeError::NoCurrentProcess => SyscallError::ESRCH,
-        // R171-F2: pending kill interrupted the blocking pipe op -> EINTR.
+        // Pending kill interrupted the blocking pipe op -> EINTR.
         PipeError::Interrupted => SyscallError::EINTR,
     }
 }
 
-/// M0-5 1b-1b: IpcError → SyscallError. `receive_message_blocking` has NO caller in the
+/// 1b-1b: IpcError → SyscallError. `receive_message_blocking` has NO caller in the
 /// tree today (only the re-export), so IpcError has no other errno-mapping site — this is
 /// the FUTURE home for its errno AND the guard (pinned by `run_ipc_eintr_self_test`) that a
 /// future wiring maps `Interrupted` to EINTR rather than silently inheriting the legacy
@@ -778,13 +778,13 @@ pub fn ipc_error_to_syscall(err: IpcError) -> SyscallError {
         IpcError::TooManySenders => SyscallError::E2BIG,
         IpcError::TooManyEndpoints | IpcError::EndpointIdExhausted => SyscallError::EMFILE,
         IpcError::NoMemory => SyscallError::ENOMEM,
-        // M0-5 1b-1b: a pending kill or a deliverable HANDLER signal interrupted the
+        // 1b-1b: a pending kill or a deliverable HANDLER signal interrupted the
         // blocking receive (the M0-5 1b wake) → EINTR, not the imprecise ESRCH.
         IpcError::Interrupted => SyscallError::EINTR,
     }
 }
 
-/// M0-5 1b-1b PURE self-test. A REAL-blocking receive/futex test would HANG at boot
+/// 1b-1b PURE self-test. A REAL-blocking receive/futex test would HANG at boot
 /// (single-CPU, no second schedulable task to send the wake), so instead of exercising the
 /// blocking path this pins the only mis-wire a green boot cannot catch: the precise-EINTR
 /// ERRNO mapping. The kill-first OR decision at the two bail sites (ipc.rs
@@ -831,7 +831,7 @@ fn fs_error_to_syscall(err: vfs::types::FsError) -> SyscallError {
         FsError::PermDenied => SyscallError::EACCES,
         FsError::NotPermitted => SyscallError::EPERM,
         FsError::BadFd => SyscallError::EBADF,
-        // M0-6 slice 2: errno fidelity, matching FsError::to_errno + the VFS mappers —
+        // Errno fidelity, matching FsError::to_errno + the VFS mappers —
         // ReadOnly=>EROFS, NameTooLong=>ENAMETOOLONG, NotEmpty=>ENOTEMPTY.
         FsError::ReadOnly => SyscallError::EROFS,
         FsError::NoSpace | FsError::NoMem => SyscallError::ENOMEM,
@@ -865,7 +865,7 @@ fn fs_error_to_syscall(err: vfs::types::FsError) -> SyscallError {
 /// WAIT: 成功返回 0，值不匹配返回 EAGAIN，超时返回 ETIMEDOUT
 /// WAKE/REQUEUE/WAKE_OP: 返回唤醒（及重排）的进程数量
 ///
-/// # Security (R32-IPC-2 fix)
+/// # Security
 ///
 /// Validates that uaddr is properly aligned and points to a user-accessible page.
 /// This prevents using kernel addresses or unmapped memory as futex keys.
@@ -877,12 +877,12 @@ fn futex_callback(
     use kernel_core::usercopy::{fault_in_user_page, UserAddr, MMAP_MIN_ADDR, USER_SPACE_TOP};
     use process::current_pid;
 
-    // R32-IPC-2 FIX: Validate alignment (u32 must be 4-byte aligned)
+    // Validate alignment (u32 must be 4-byte aligned)
     if uaddr & 0x3 != 0 {
         return Err(SyscallError::EINVAL);
     }
 
-    // R32-IPC-2 + Issue #90 follow-up (P0): Validate user-space address range
+    // + Issue #90 follow-up (P0): Validate user-space address range
     // [MMAP_MIN_ADDR, USER_SPACE_TOP] (inclusive of the final 4-byte word at
     // USER_SPACE_TOP - 4), non-boot CR3, and PRESENT | USER_ACCESSIBLE mapping
     // via hardware SMAP + exception-table probe instead of acquiring exclusive
@@ -898,12 +898,12 @@ fn futex_callback(
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
-    // GAP-5 futex parity: key futexes by the caller's address space (Linux
+    // futex parity: key futexes by the caller's address space (Linux
     // keys private futexes by mm). CLONE_THREAD siblings still share keys
-    // (R37-2: a thread group has one address space), and so does a CLONE_VM
+    // A thread group has one address space), and so does a CLONE_VM
     // child that is not a thread.
     //
-    // GAP-5 PI parity: a PI request also needs the caller's TID as user space
+    // PI parity: a PI request also needs the caller's TID as user space
     // sees it (what `gettid` returns, which user space stores in the word) and
     // the PID namespace a TID read from the word is resolved in.
     let is_pi = matches!(
@@ -966,7 +966,7 @@ fn futex_callback(
             nr_wake2 as usize,
             op,
         ),
-        // E.4 PI / GAP-5 PI parity: the Linux PI user-word protocol.
+        // PI / GAP-5 PI parity: the Linux PI user-word protocol.
         FutexRequest::LockPi {
             timeout_ns,
             trylock,
@@ -1023,14 +1023,14 @@ fn futex_error_to_syscall(error: FutexError) -> SyscallError {
         FutexError::InvalidOperation => SyscallError::EINVAL,
         FutexError::TimedOut => SyscallError::ETIMEDOUT,
         FutexError::OwnerDied => SyscallError::EOWNERDEAD,
-        // R171-F3: pending kill interrupted the futex wait -> EINTR.
+        // Pending kill interrupted the futex wait -> EINTR.
         FutexError::Interrupted => SyscallError::EINTR,
-        // R172-23: per-space futex-bucket budget exhausted -> ENOMEM.
+        // per-space futex-bucket budget exhausted -> ENOMEM.
         FutexError::TooManyBuckets => SyscallError::ENOMEM,
-        // GAP-5 PI parity: FUTEX_UNLOCK_PI by a task the word does not name.
+        // PI parity: FUTEX_UNLOCK_PI by a task the word does not name.
         FutexError::NotOwner => SyscallError::EPERM,
         FutexError::Deadlock => SyscallError::EDEADLK,
-        // GAP-5 PI review D2-1: internal (fault the word in and retry); never
+        // PI review D2-1: internal (fault the word in and retry); never
         // expected here.
         FutexError::WordFault => SyscallError::EFAULT,
     }
@@ -1040,10 +1040,10 @@ fn futex_error_to_syscall(error: FutexError) -> SyscallError {
 ///
 /// 注册到 kernel_core 的进程清理回调，确保进程退出时自动清理所有 IPC 资源
 ///
-/// R37-2 FIX (Codex review): Accept TGID directly to avoid re-locking the process.
+/// Accept TGID directly to avoid re-locking the process.
 /// The caller (free_process_resources) already holds the process lock.
-/// R75-2 FIX: Accept IPC namespace ID for per-namespace endpoint cleanup.
-/// R180-5 FIX: Accept reaped generation so delayed cleanup cannot target a
+/// Accept IPC namespace ID for per-namespace endpoint cleanup.
+/// Accept reaped generation so delayed cleanup cannot target a
 /// recycled PID's endpoints / waiters / PI state after the table slot is free.
 fn ipc_cleanup(
     pid: process::ProcessId,
@@ -1051,12 +1051,12 @@ fn ipc_cleanup(
     ipc_ns_id: NamespaceId,
     generation: u64,
 ) {
-    // R180-5 (iteration-2): always run generation-filtered endpoint drain —
+    // (iteration-2): always run generation-filtered endpoint drain —
     // never skip the entire purge based on a TOCTOU get_process sample. The
     // registry removes only endpoints whose owner_generation matches `generation`.
     cleanup_process_endpoints(ipc_ns_id, pid, generation);
     cleanup_process_futexes(pid, tgid, generation);
-    // R156-6 + R180-5: drain wait-queue entries stamped with this process
+    // Drain wait-queue entries stamped with this process
     // generation (or plain wait counters for this pid when no live successor).
     ipc::cleanup_waitqueues_for_pid(pid, generation);
 }
@@ -1095,20 +1095,20 @@ fn futex_wake_callback(tgid: process::ProcessId, uaddr: usize, max_wake: usize) 
 /// 同时注册系统调用回调，使 kernel_core 的 sys_pipe/sys_read/sys_write/sys_close
 /// 能够操作管道。
 pub fn init() {
-    // R39-6 FIX: 初始化 WaitQueue 超时定时器
+    // 初始化 WaitQueue 超时定时器
     sync::init_waitqueue_timers();
 
     // 注册IPC清理回调到进程管理子系统（包括端点和 futex 清理）
     kernel_core::register_ipc_cleanup(ipc_cleanup);
 
-    // HIGH-3 / U34-1: robust-list cleanup must run while the dying task's
+    // robust-list cleanup must run while the dying task's
     // address space is still mapped, before the post-reap IPC drain.
     process::register_robust_futex_cleanup(futex::exit_robust_futexes_with_tid);
 
     // 注册 futex 唤醒回调，用于线程退出时的 clear_child_tid 机制
     process::register_futex_wake(futex_wake_callback);
 
-    // GAP-5 futex parity (review F7): exec drops the old image's buckets.
+    // futex parity (review F7): exec drops the old image's buckets.
     process::register_futex_exec(futex::futex_drop_space);
 
     // 注册系统调用回调

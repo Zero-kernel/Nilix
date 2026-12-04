@@ -674,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_push_into_a_full_batch_completes_only_the_earlier_stacks() {
+    fn push_into_a_full_batch_completes_only_the_earlier_stacks() {
         const K: usize = KSTACK_FLUSH_BATCH_CAPACITY;
         let queue = KstackFlushQueue::<K>::new(KSTACK_FLUSH_BATCH_MAX_AGE_TICKS);
         let mut model = Model::default();
@@ -709,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_epilogue_completes_a_full_or_old_batch_and_not_before() {
+    fn epilogue_completes_a_full_or_old_batch_and_not_before() {
         let queue = KstackFlushQueue::<3>::new(10);
         let mut model = Model::default();
 
@@ -754,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_completion_flushes_then_frees_then_releases_each_stack() {
+    fn completion_flushes_then_frees_then_releases_each_stack() {
         let queue = KstackFlushQueue::<4>::new(10);
         let mut model = Model::default();
         for pid in [7, 8, 9] {
@@ -787,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_buddy_rejection_quarantines_the_slot_instead_of_releasing_it() {
+    fn buddy_rejection_quarantines_the_slot_instead_of_releasing_it() {
         let queue = KstackFlushQueue::<4>::new(10);
         let mut model = Model {
             rejected: vec![2],
@@ -814,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_an_empty_queue_never_flushes() {
+    fn an_empty_queue_never_flushes() {
         let queue = KstackFlushQueue::<2>::new(10);
         let mut model = Model::default();
         queue.drain_epilogue(u64::MAX, &mut model);
@@ -832,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn c3_batch_capacity_absorbs_multi_wave_16_cpu_reclaims_in_one_flush() {
+    fn batch_capacity_absorbs_multi_wave_16_cpu_reclaims_in_one_flush() {
         const K: usize = KSTACK_FLUSH_BATCH_CAPACITY;
         assert!(
             K >= 128,

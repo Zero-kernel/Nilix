@@ -1,4 +1,4 @@
-//! N4.2: Linux-compatible `epoll(7)` core engine backed by unified `WaitKey`.
+//! Linux-compatible `epoll(7)` core engine backed by unified `WaitKey`.
 //!
 //! # Architecture & Safety Invariants
 //!
@@ -1614,7 +1614,7 @@ pub fn detach_watches_for_wait_key(wait_key: WaitKey) {
 }
 
 // ============================================================================
-// Hosted Unit Tests (N4.2)
+// Hosted Unit Tests
 // ============================================================================
 
 #[cfg(test)]
@@ -1646,7 +1646,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_2_epoll_lt_et_oneshot_rdhup_on_unix_socketpair() {
+    fn epoll_lt_et_oneshot_rdhup_on_unix_socketpair() {
         mm::publish_heap_budgets();
         let ns = cap::NamespaceId(0);
         let (a, b) = create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(50), test_cred(50))
@@ -1777,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_2_epoll_nested_cycle_depth_and_exclusive_validation() {
+    fn epoll_nested_cycle_depth_and_exclusive_validation() {
         mm::publish_heap_budgets();
         let ns = cap::NamespaceId(0);
         let (a, b) = create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(60), test_cred(60))
@@ -1918,7 +1918,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_2_epoll_atomic_oneshot_claim_efault_rollback_and_notify_seq() {
+    fn epoll_atomic_oneshot_claim_efault_rollback_and_notify_seq() {
         mm::publish_heap_budgets();
         let ns = cap::NamespaceId(0);
         let (a, b) = create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(70), test_cred(70))

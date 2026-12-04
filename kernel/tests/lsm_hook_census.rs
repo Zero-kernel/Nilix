@@ -1,4 +1,4 @@
-//! R190-1 LSM hook coverage census (INV-SEC-02 / INV-SEC-03).
+//! LSM hook coverage census (INV-SEC-02 / INV-SEC-03).
 //!
 //! Every `pub fn hook_*` in `lsm/lib.rs` must either have a production
 //! caller outside `kernel/lsm` or be listed in `lsm::FEATURE_ABSENT_HOOKS`
@@ -6,12 +6,12 @@
 //! not be referenced from production code at all, and guarded private APIs
 //! (capability delegation, IPC endpoints) may only be called from files that
 //! name their hook. The syscall numbers of each listed family are checked
-//! against the dispatcher by kernel-core `r190_11_dispatch_parity_tests`.
+//! against the dispatcher by kernel-core `dispatch_parity_tests`.
 //! Limits: one call site counts as wired (per-emitter coverage is review's
 //! job), and calls through function pointers are not seen.
 //! R192 adds two source pins: the families in `lsm::PARTIALLY_WIRED_HOOKS`
-//! keep every fenced syscall listed (R192-7), and no production subject
-//! lookup skips its hook when the subject is `None` (R192-5).
+//! keep every fenced syscall listed, and no production subject
+//! lookup skips its hook when the subject is `None`.
 //! Pure std source analysis, run from the `kernel/` directory by the hosted
 //! gate (`scripts/tools/hosted_subcrate_tests.sh`).
 
@@ -479,7 +479,7 @@ mod lsm_hook_census_tests {
         );
     }
 
-    /// R192-7: every syscall of each partially wired hook family. The
+    /// Every syscall of each partially wired hook family. The
     /// kernel-core dispatcher test fences what `lsm::PARTIALLY_WIRED_HOOKS`
     /// lists; this pins the list itself, so deleting or narrowing an entry
     /// fails here instead of silently lifting the fence. Moving a syscall from
@@ -548,7 +548,7 @@ mod lsm_hook_census_tests {
         );
     }
 
-    /// R192-5: the LSM subject lookups and whether a bare `?` already fails
+    /// The LSM subject lookups and whether a bare `?` already fails
     /// closed (they return `Result`). A `None` or `Err` from them means the
     /// task's credentials are being written or its PCB is gone, never "no
     /// policy applies". Limits (review): the scan sees these spellings only, so

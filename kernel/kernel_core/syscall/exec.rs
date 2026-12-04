@@ -2,14 +2,14 @@
 
 use super::*;
 
-/// N2.4: Post-exec effective/saved UID/GID transition computed before stack build.
+/// Post-exec effective/saved UID/GID transition computed before stack build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ExecSetidTransition {
     pub(super) new_euid: u32,
     pub(super) new_egid: u32,
 }
 
-/// N2.4: Pure POSIX/Linux setuid/setgid exec transition policy.
+/// Pure POSIX/Linux setuid/setgid exec transition policy.
 ///
 /// Honors `no_new_privs` (suppresses all S_ISUID/S_ISGID elevation), computes
 /// post-exec `StackCreds` (setting `AT_SECURE = 1` whenever effective IDs change
@@ -58,7 +58,7 @@ impl Drop for ExecDrainGuard {
 }
 
 impl ExecDrainGuard {
-    /// GAP-5 exec step 2: pass the claim to the leader's exec, whose own guard
+    /// exec step 2: pass the claim to the leader's exec, whose own guard
     /// releases it, without releasing it here.
     fn hand_over(self) {
         let guard = core::mem::ManuallyDrop::new(self);
@@ -68,7 +68,7 @@ impl ExecDrainGuard {
     }
 }
 
-/// GAP-5 slice 4, exec step 1 (leader exec): end every other member of the
+/// slice 4, exec step 1 (leader exec): end every other member of the
 /// caller's thread group before exec replaces its image, as Linux `de_thread`
 /// does. A lone task returns `Ok(None)`. Otherwise:
 /// - a non-leader gets `EBUSY` (it would have to take over the group's PID);
@@ -85,7 +85,7 @@ impl ExecDrainGuard {
 /// rewrites. Siblings ran their clear-tid writes and robust-list walks before
 /// their reap, while the old address space was still live.
 ///
-/// GAP-5 exec step 2: with `via_handoff` the leader runs an exec a non-leader
+/// exec step 2: with `via_handoff` the leader runs an exec a non-leader
 /// handed it. That thread already holds the drain claim, which this guard now
 /// owns and releases even if the group is already down to this task.
 pub(super) fn drain_thread_group_for_exec(
@@ -186,7 +186,7 @@ pub(super) fn claim_exec_drain(
     }
 }
 
-/// GAP-5 exec step 2: the trampoline a leader with a pending handoff is sent
+/// exec step 2: the trampoline a leader with a pending handoff is sent
 /// to from a timer interrupt: `mov eax, 39; syscall; ud2`. Any syscall entry
 /// takes the handoff, so the `getpid` never runs; the `ud2` is reached only if
 /// the handoff vanished, which no path does without a fatal exit.
@@ -235,7 +235,7 @@ pub(super) fn ensure_exec_stub() -> Result<(), SyscallError> {
             if mgr.translate_addr(page.start_address()).is_some() {
                 return Ok(false);
             }
-            // N3.4 Stack ASLR: the eager stack lies within the top 2 MiB PT
+            // Stack ASLR: the eager stack lies within the top 2 MiB PT
             // ([0x7FFF_FFE0_0000, 0x8000_0000_0000)) sharing `EXEC_STUB_VA`, even
             // when `EXEC_STUB_VA - 0x1000` itself is left unmapped by stack ASLR.
             // `NoTableFrames` guarantees this succeeds iff that leaf PT exists.
@@ -262,7 +262,7 @@ pub(super) enum ExecEntry {
     },
 }
 
-/// GAP-5 exec step 2, the exec'ing non-leader T (design: "Non-leader exec
+/// exec step 2, the exec'ing non-leader T (design: "Non-leader exec
 /// design"). Claims the drain, maps the trampoline, hands the image, its
 /// staging admission and T's own state to the leader, ends the other members
 /// and waits until the leader has taken the handoff. Past the point of no
@@ -316,7 +316,7 @@ pub(super) fn begin_exec_handoff(
     ensure_exec_stub()?;
     let thread = {
         let mut proc = process.lock();
-        // GAP-5 G7 (review D3): group signals this task claimed but has not
+        // G7 (review D3): group signals this task claimed but has not
         // delivered stay with the group (the leader takes them after the
         // exec); only its own thread-directed signals travel in the handoff,
         // so its exit cannot return them a second time.
@@ -488,7 +488,7 @@ pub(super) fn begin_exec_handoff(
     Err(SyscallError::EINTR)
 }
 
-/// GAP-5 exec step 2, the leader: run the exec a non-leader handed over, on
+/// exec step 2, the leader: run the exec a non-leader handed over, on
 /// this syscall's frame (bound at entry), under the exec'ing thread's staging
 /// admission. It is audited as an `execve`. A failure after the point of no
 /// return ends the group: a posted fatal exit wins with its own code,
@@ -578,7 +578,7 @@ pub(super) fn yield_and_halt() {
 /// current LSM context (`lsm_current_process_ctx`). `process` MUST be the `Arc`
 /// of the running task; a non-current process would corrupt the live CR3.
 ///
-/// R172-X-F5: the two front-ends differ in OBJECT-NESS — execve(59) has a FILE (so the
+/// The two front-ends differ in OBJECT-NESS — execve(59) has a FILE (so the
 /// file-object DAC/MAC live in `read_file_for_exec`, manager.rs), spawn_image(517) has NONE
 /// (anonymous caller-owned bytes). The `hook_task_exec(bin_hash)` call below is the SINGLE
 /// shared content-keyed exec-deny seam covering BOTH paths. A future W^X-anonymous-exec /
@@ -603,14 +603,14 @@ pub(super) fn exec_from_bytes(
         ProcessState,
     };
 
-    // M0-4 (Codex Fix A): enforce the current-task-only contract. The body below
+    // (Codex Fix A): enforce the current-task-only contract. The body below
     // switches the running CPU's CR3 and uses lsm_current_process_ctx(); a caller
     // passing a non-running process would corrupt the live address space.
     let process_pid = process.lock().pid;
     let is_current = current_pid() == Some(process_pid);
     debug_assert!(is_current, "exec_from_bytes must run on the current task");
     if !is_current {
-        // R188-U01-2 FIX: this core switches the live CR3 and therefore cannot
+        // This core switches the live CR3 and therefore cannot
         // safely operate on an arbitrary PCB supplied by a future caller.
         return Err(SyscallError::ESRCH);
     }
@@ -621,33 +621,33 @@ pub(super) fn exec_from_bytes(
         return Err(SyscallError::EINVAL);
     }
 
-    // R41-4 FIX: LSM hook uses SHA-256 of ELF content instead of argv[0]
+    // LSM hook uses SHA-256 of ELF content instead of argv[0]
     //
     // SECURITY: Previously used argv[0] (user-controlled) for policy checks,
     // allowing attackers to bypass MAC by setting argv[0] to an allowed program.
     // Now we hash the actual binary content to ensure policy is checked against
     // what will actually be executed.
     //
-    // GAP-5 leader exec: this and the two checks below run before the thread
+    // leader exec: this and the two checks below run before the thread
     // group drain, so an LSM denial, a name allocation failure or a header
     // pre-flight failure ends no sibling. Segment checks (range, filesz/memsz,
     // stack overlap) run in load_elf, after the drain.
     let bin_hash =
         audit::hash_binary_prefix(elf_data.prefix_slice(EXEC_HASH_WINDOW), EXEC_HASH_WINDOW);
 
-    // GAP-5 exec step 2 (review F4): a handed-over exec was already checked
+    // exec step 2 (review F4): a handed-over exec was already checked
     // by the exec'ing thread for this image and the group's shared
     // credentials; the hook runs once per exec, as on Linux.
     let via_handoff = matches!(entry, ExecEntry::Handoff { .. });
     if !via_handoff {
-        // R192-5 / TD-LSM-1 FIX: a missing subject fails closed, never skips.
+        // A missing subject fails closed, never skips.
         let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         if let Err(err) = lsm::hook_task_exec(&exec_ctx, bin_hash) {
             return Err(lsm_error_to_syscall(err));
         }
     }
 
-    // M0-4 (gap g1, Codex Fix): build the comm-style process name HERE — BEFORE
+    // (gap g1, Codex Fix): build the comm-style process name HERE — BEFORE
     // the point of no return — so its fallible allocation can fail cleanly
     // (ENOMEM) rather than panic in the post-CR3 "no fallible ops" commit window.
     // It is moved (no allocation) into proc.name during the commit.
@@ -664,7 +664,7 @@ pub(super) fn exec_from_bytes(
     let min_initial_stack_bytes =
         crate::user_stack::required_initial_stack_bytes(&argv_vec, &envp_vec, &execfn)?;
 
-    // N3.3: Resolve optional `PT_INTERP` dynamic linker BEFORE draining threads
+    // Resolve optional `PT_INTERP` dynamic linker BEFORE draining threads
     // or mutating the address space so missing/unreadable/invalid interpreters
     // return ENOENT/EACCES/ENOEXEC with the caller's image intact.
     let interp_data = match crate::elf_loader::parse_elf_interp(&elf_data) {
@@ -693,7 +693,7 @@ pub(super) fn exec_from_bytes(
         Err(_) => return Err(SyscallError::ENOEXEC),
     };
 
-    // GAP-5 exec step 2: a non-leader hands the exec to its group leader, which
+    // exec step 2: a non-leader hands the exec to its group leader, which
     // runs it under the group's PID (`ExecEntry::Handoff`).
     let (_peak, handoff_former_tid) = match entry {
         ExecEntry::Caller(peak) if process.lock().tgid != process_pid => {
@@ -716,12 +716,12 @@ pub(super) fn exec_from_bytes(
         } => (None, Some((former_tid, former_tid_in_tracer_ns))),
     };
 
-    // GAP-5 slice 4 (exec step 1): a group leader ends every other member first,
+    // (exec step 1): a group leader ends every other member first,
     // as Linux de_thread does. The guard keeps the group closed to new threads
     // until this function returns; it drops after the exec guards below.
     let _exec_drain = drain_thread_group_for_exec(&process, process_pid, via_handoff)?;
 
-    // R33-1 FIX: Refuse exec while other threads share this address space.
+    // Refuse exec while other threads share this address space.
     // Calling exec in a multithreaded process would free the page tables while
     // sibling threads are still executing, causing UAF/memory corruption.
     // The drain above already ended a leader's siblings; these gates refuse a
@@ -762,7 +762,7 @@ pub(super) fn exec_from_bytes(
             })
             .unwrap_or(process_pid),
     };
-    // GAP-5 slice 3: exec drains close-on-exec descriptors from the fd table;
+    // Exec drains close-on-exec descriptors from the fd table;
     // a table another task still holds must not change under it. Linux would
     // unshare it; until that copy exists, refuse like the thread case below.
     if files_owners > 1 {
@@ -811,24 +811,24 @@ pub(super) fn exec_from_bytes(
         return Err(SyscallError::EBUSY);
     }
 
-    // M0-4: `elf_data` / `argv_vec` / `envp_vec` arrive as parameters. The
+    // `elf_data` / `argv_vec` / `envp_vec` arrive as parameters. The
     // front-half user-pointer validation + copy now lives in the per-syscall
     // front-ends (sys_spawn_image copies a raw user image; sys_execve reads the
     // file via VFS + resolves `#!` shebangs), so the confused-deputy where
     // arg0 could be EITHER a path or an image is gone — arg0's type is fixed per
     // syscall number.
 
-    // H.3 KPTI: User PML4 creation is deferred until AFTER load_elf() and stack
+    // KPTI: User PML4 creation is deferred until AFTER load_elf() and stack
     // setup populate user-space page table entries. create_kpti_user_pml4() snapshots
     // PML4[0..255], so it must run after all user mappings (code, data, BSS, stack
     // at PML4[255]) are established. See the "Phase 4: KPTI" block below.
 
     // 保存旧地址空间以便失败时恢复或成功时释放
-    // R149-3 FIX: Capture cgroup_id under process lock once. This single
+    // Capture cgroup_id under process lock once. This single
     // snapshot is used for both load_elf() charging and ExecSpaceGuard
     // rollback, eliminating the TOCTOU where concurrent cgroup migration
     // could cause the guard to uncharge a different cgroup than was charged.
-    // R171 M2-1 SLICE-1 FIX: a RAII guard that clears `exec_in_progress` on EVERY
+    // A RAII guard that clears `exec_in_progress` on EVERY
     // exit from sys_exec after the snapshot below (success commit OR any rollback).
     // Declared BEFORE `ExecSpaceGuard` so it drops AFTER the guard's rollback
     // uncharge — i.e. migration stays blocked through the entire exec window
@@ -842,7 +842,7 @@ pub(super) fn exec_from_bytes(
         }
     }
 
-    // P1-D: arm exec_in_progress FIRST under the Process lock, then re-validate
+    // Arm exec_in_progress FIRST under the Process lock, then re-validate
     // sole ownership. Order matters:
     //   1. Arm under Process lock → concurrent CLONE_VM recheck sees the flag
     //      and EBUSYs (cannot publish child.memory_space against this AS).
@@ -863,9 +863,9 @@ pub(super) fn exec_from_bytes(
         if ms == 0 {
             return Err(SyscallError::ENOMEM);
         }
-        // R171 M2-1 SLICE-1 FIX: arm the migration block under the Process lock,
+        // Arm the migration block under the Process lock,
         // BEFORE the lock is dropped for load_elf's lock-dropped charge window.
-        // P1-D: this arm is also the mutual-exclusion edge against concurrent
+        // This arm is also the mutual-exclusion edge against concurrent
         // sys_clone(CLONE_VM) attach (clone rechecks exec_in_progress).
         proc.exec_in_progress = true;
         crate::process::bump_syscall_slow_event_seq();
@@ -903,14 +903,14 @@ pub(super) fn exec_from_bytes(
     let (_new_pml4_frame, new_memory_space) =
         create_fresh_address_space().map_err(|_| SyscallError::ENOMEM)?;
 
-    // S-7 fix: RAII guard to rollback address space on error
+    // RAII guard to rollback address space on error
     //
     // After switching CR3, any error must restore the old address space
     // and free the new one. This guard ensures automatic rollback.
-    // R118-I1 FIX: ExecSpaceGuard now tracks new_user_space so that KPTI user
+    // ExecSpaceGuard now tracks new_user_space so that KPTI user
     // PML4 frames are freed on rollback (previously leaked on exec failure).
     struct ExecSpaceGuard {
-        /// R149-3 FIX: Process handle for clearing exec_pending_bytes and
+        /// Process handle for clearing exec_pending_bytes and
         /// re-reading cgroup_id on rollback (migration may have moved the
         /// charge to a different cgroup).
         process: crate::process::ProcessArc,
@@ -918,10 +918,10 @@ pub(super) fn exec_from_bytes(
         old_user_space: usize,
         new_space: usize,
         new_user_space: usize,
-        /// R125-1 FIX: Cgroup to uncharge on rollback (may be overridden by
+        /// Cgroup to uncharge on rollback (may be overridden by
         /// re-read in Drop if migration occurred).
         cgroup_id: cgroup::CgroupId,
-        /// R125-1 FIX: Total bytes charged by load_elf() (segments + stack).
+        /// Total bytes charged by load_elf() (segments + stack).
         charged_bytes: u64,
         /// N4: True when `exec_pending_bytes` is tracked in `process.mm` (false
         /// when detaching a `CLONE_VFORK | CLONE_VM` child from its parent's mm).
@@ -950,12 +950,12 @@ pub(super) fn exec_from_bytes(
             }
         }
 
-        /// R118-I1 FIX: Track KPTI user PML4 for rollback cleanup.
+        /// Track KPTI user PML4 for rollback cleanup.
         fn set_new_user_space(&mut self, user_space: usize) {
             self.new_user_space = user_space;
         }
 
-        /// R125-1 FIX: Record cgroup charges made by load_elf() so that
+        /// Record cgroup charges made by load_elf() so that
         /// drop() can uncharge them if exec fails after load_elf() succeeds.
         fn set_cgroup_charge(&mut self, cgroup_id: cgroup::CgroupId, charged_bytes: u64) {
             self.cgroup_id = cgroup_id;
@@ -971,7 +971,7 @@ pub(super) fn exec_from_bytes(
     impl Drop for ExecSpaceGuard {
         fn drop(&mut self) {
             if !self.committed {
-                // R149-3 FIX: Clear exec_pending_bytes and re-read cgroup_id
+                // Clear exec_pending_bytes and re-read cgroup_id
                 // under lock. If cgroup migration occurred after load_elf()
                 // charged exec_cgroup_id, the charge was transferred by the
                 // Process-locked cgroup migration transaction. We must uncharge
@@ -990,13 +990,13 @@ pub(super) fn exec_from_bytes(
 
                 // Rollback: restore old address space and free new one
                 crate::process::activate_memory_space(self.old_space, Some(self.old_user_space));
-                // R118-I1 FIX: Free KPTI user PML4 before kernel PML4
+                // Free KPTI user PML4 before kernel PML4
                 // (user PML4 contains shared sub-table pointers)
                 if self.new_user_space != 0 {
                     crate::fork::free_kpti_user_pml4(self.new_user_space);
                 }
                 crate::process::free_address_space(self.new_space);
-                // R125-1 FIX: Uncharge cgroup memory that load_elf() charged
+                // Uncharge cgroup memory that load_elf() charged
                 if self.charged_bytes > 0 {
                     cgroup::uncharge_memory(self.cgroup_id, self.charged_bytes);
                 }
@@ -1017,9 +1017,9 @@ pub(super) fn exec_from_bytes(
     activate_memory_space(new_memory_space, Some(0));
 
     // 加载 ELF 映像
-    // S-7 fix: Let the guard handle rollback on error
-    // R149-3 FIX: Pass exec_cgroup_id captured under lock, not re-read.
-    // N2.4: Capture any S_ISUID / S_ISGID host IDs carried by the leaf ELF
+    // Let the guard handle rollback on error
+    // Pass exec_cgroup_id captured under lock, not re-read.
+    // Capture any S_ISUID / S_ISGID host IDs carried by the leaf ELF
     // before dropping `elf_data` (scripts have already been resolved to the
     // leaf ELF interpreter, so `#!` scripts never carry setuid/setgid bits).
     let exec_setid = elf_data.setid();
@@ -1034,17 +1034,17 @@ pub(super) fn exec_from_bytes(
         klog!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
         SyscallError::ENOEXEC
     })?;
-    // R180-10: load_elf has consumed every byte it needs. Release the image
+    // load_elf has consumed every byte it needs. Release the image
     // allocations before building argv/envp/auxv staging so the admitted peak is
     // a conservative bound rather than an unnecessarily simultaneous footprint.
     drop(interp_data);
     drop(elf_data);
 
-    // R125-1 FIX: Record cgroup charges from load_elf() in the guard.  If
+    // Record cgroup charges from load_elf() in the guard.  If
     // any subsequent step (copy_to_user, KPTI PML4 creation, etc.) fails,
     // ExecSpaceGuard::drop() will uncharge these bytes, preventing permanent
     // inflation of cgroup memory_current on exec rollback.
-    // R149-3 FIX: Use the same exec_cgroup_id for guard (not re-read).
+    // Use the same exec_cgroup_id for guard (not re-read).
     // Also set exec_pending_bytes so compute_cgroup_charged_bytes() includes
     // these in-flight charges during any concurrent migration.
     if !detaching_vfork_vm {
@@ -1069,7 +1069,7 @@ pub(super) fn exec_from_bytes(
     // the builder call.
     // =========================================================================
 
-    // N2.4 + Wave 4: Resolve any setuid/setgid transition (honoring `no_new_privs`,
+    // Resolve any setuid/setgid transition (honoring `no_new_privs`,
     // unprivileged ptrace attachment serialized via `exec_in_progress`, and
     // user-namespace ID mapping) and snapshot post-exec credentials for
     // AT_UID/EUID/GID/EGID/SECURE under a scoped lock released before stack build.
@@ -1105,7 +1105,7 @@ pub(super) fn exec_from_bytes(
         (sc, creds_arc)
     };
 
-    // M0-4: AT_EXECFN is the caller-supplied `execfn` (the ORIGINAL execve
+    // AT_EXECFN is the caller-supplied `execfn` (the ORIGINAL execve
     // pathname, or argv[0]/"/exec" for a raw-image spawn) — threaded UNCHANGED
     // into the builder, which treats it as an opaque, NUL-free byte sink. The
     // builder contract is unchanged (shared with the boot Ring-3 / musl gate).
@@ -1134,7 +1134,7 @@ pub(super) fn exec_from_bytes(
     } else {
         0
     };
-    // R118-I1 FIX: Register user PML4 with guard so rollback frees it.
+    // Register user PML4 with guard so rollback frees it.
     space_guard.set_new_user_space(new_user_memory_space);
 
     // Entry RSP points at argc (lowest address of the on-stack control block),
@@ -1142,7 +1142,7 @@ pub(super) fn exec_from_bytes(
     let initial_rip = load_result.initial_rip();
     let final_rsp = stack_layout.rsp;
 
-    // R169-4 FIX + N4: Complete ALL fallible commit-time allocations BEFORE
+    // + N4: Complete ALL fallible commit-time allocations BEFORE
     // swapping `proc.memory_space` under `PROCESS_TABLE.lock()` (point of no
     // return). Because `files_owners == 1` was verified above, no other task
     // can insert into `cloexec_fds` before the commit block drains them.
@@ -1222,7 +1222,7 @@ pub(super) fn exec_from_bytes(
         proc.context.rsp = final_rsp;
         proc.context.rbp = final_rsp;
 
-        // R133-6 FIX: Correct user CS/SS selectors (Ring 3)
+        // Correct user CS/SS selectors (Ring 3)
         // USER_CS = 0x23, USER_SS = 0x1B (previously swapped)
         proc.context.cs = 0x23;
         proc.context.ss = 0x1B;
@@ -1249,7 +1249,7 @@ pub(super) fn exec_from_bytes(
         proc.context.r14 = 0;
         proc.context.r15 = 0;
 
-        // R124-1 FIX: Uncharge the old image's cgroup memory before clearing
+        // Uncharge the old image's cgroup memory before clearing
         // mmap_regions. exec() replaces the entire userspace image; the old
         // regions' cgroup charges must be released or memory_current leaks
         // monotonically across every execve(), eventually blocking all
@@ -1258,7 +1258,7 @@ pub(super) fn exec_from_bytes(
         // Skip PROT_NONE reservations: never allocated frames or charged
         // memory (R123-1 invariant INV-MM-PROT-NONE).
         //
-        // D3-ARC-MM-SHARED + N4: When detaching a `CLONE_VFORK | CLONE_VM` child
+        // + N4: When detaching a `CLONE_VFORK | CLONE_VM` child
         // from its suspended parent's shared `MmState`, charge the newly admitted
         // private `MmState`'s PT frames without mutating the parent's `MmState`
         // (unless the parent was already reaped before our swap and we became the
@@ -1329,7 +1329,7 @@ pub(super) fn exec_from_bytes(
                 }
             }
 
-            // R127-3 FIX: Uncharge brk heap from the old image before resetting
+            // Uncharge brk heap from the old image before resetting
             // brk_start/brk. Without this, the old image's heap charges remain
             // permanently in the cgroup, leaking memory_current across every exec.
             let heap_bytes =
@@ -1338,7 +1338,7 @@ pub(super) fn exec_from_bytes(
                 cgroup::uncharge_memory(cgroup_id, heap_bytes);
             }
 
-            // R137-1 FIX: Uncharge the old image's ELF loader charges (PT_LOAD
+            // Uncharge the old image's ELF loader charges (PT_LOAD
             // segments + user stack). These bytes were charged by load_elf() and
             // are not represented in mmap_regions or brk bookkeeping.
             let elf_bytes = mm.elf_charged_bytes;
@@ -1346,7 +1346,7 @@ pub(super) fn exec_from_bytes(
                 cgroup::uncharge_memory(cgroup_id, elf_bytes);
             }
 
-            // J2-9 FIX: Uncharge the old image's page-table-frame kmem.
+            // Uncharge the old image's page-table-frame kmem.
             let pt_bytes = mm.pt_charged_bytes;
             if pt_bytes > 0 {
                 cgroup::uncharge_memory(cgroup_id, pt_bytes);
@@ -1404,7 +1404,7 @@ pub(super) fn exec_from_bytes(
         proc.fs_base = 0;
         proc.gs_base = 0;
 
-        // R172-04 W4: exec must reset the SYSRET-epilogue staged pair AND the LIVE MSRs to
+        // W4: exec must reset the SYSRET-epilogue staged pair AND the LIVE MSRs to
         // 0 as well — not just the PCB. The dispatcher tail runs reschedule_if_needed, so:
         // (a) on the no-switch return, the epilogue would otherwise commit the STALE
         // switch-in pending pair (the pre-exec FS/GS); and (b) on a pre-SYSRET switch, the
@@ -1432,7 +1432,7 @@ pub(super) fn exec_from_bytes(
 
         // Seccomp 过滤器在 exec 后保持不变（Linux 语义）
         // no_new_privs 仍然有效，防止特权提升
-        // R163-12 FIX: Clear stale seccomp_installing flag on exec.
+        // Clear stale seccomp_installing flag on exec.
         proc.seccomp_installing = false;
 
         // 应用 CLOEXEC 能力：撤销带有 CLOEXEC 标志的能力条目
@@ -1442,7 +1442,7 @@ pub(super) fn exec_from_bytes(
         // 返回到空闲列表，同时递增生成计数器防止旧 CapId 被复用。
         proc.apply_capability_cloexec();
 
-        // R39-4 FIX: 应用 FD_CLOEXEC：关闭带有 close-on-exec 标志的文件描述符
+        // 应用 FD_CLOEXEC：关闭带有 close-on-exec 标志的文件描述符
         //
         // POSIX 语义：exec 成功后，所有标记为 O_CLOEXEC/FD_CLOEXEC 的文件描述符
         // 必须被关闭。这防止敏感句柄（如特权设备、安全令牌）泄漏到新程序。
@@ -1453,7 +1453,7 @@ pub(super) fn exec_from_bytes(
         //
         // 注意：此操作必须在 commit 之前执行，确保 exec 回滚时 fd 不变
         //
-        // R169-4 FIX: Drain the removed CLOEXEC descriptors into the
+        // Drain the removed CLOEXEC descriptors into the
         // pre-reserved buffer (no inline drop) and capture the closed count +
         // owning cgroup, but DEFER the actual FileDescriptor drops and the L5
         // per-cgroup FD-budget uncharge to OUTSIDE this block (below the `};`).
@@ -1469,11 +1469,11 @@ pub(super) fn exec_from_bytes(
         // never survive the address-space replacement. (The monotonic global
         // any-handler hint is intentionally not reset; a stale-true hint only costs a
         // redundant pending scan, never incorrect delivery.)
-        // R172-X-F1: EXEC-SIGNAL-SAFEPOINT-CONJUNCTION leg (b) — the SOLE handler-reset path,
+        // EXEC-SIGNAL-SAFEPOINT-CONJUNCTION leg (b) — the SOLE handler-reset path,
         // extracted to `reset_sigactions_for_exec` so its self-test is a TRUE witness of the
         // production reset, and the maybe_deliver_signal `exec_in_progress` tripwire (legs a/c
         // enforcement) can rely on it. See `reset_sigactions_for_exec`.
-        // GAP-5: CLONE_SIGHAND implies CLONE_VM, and exec already refused any
+        // CLONE_SIGHAND implies CLONE_VM, and exec already refused any
         // other task (zombies included) sharing this address space, so no live
         // task shares the disposition table here. After the leader-exec drain
         // a reaped sibling's PCB may still hold the table during its final
@@ -1488,7 +1488,7 @@ pub(super) fn exec_from_bytes(
         // Keep the active task-owned kernel-stack frame. Exec replaces user
         // memory, but SYSRET and return-time signal delivery still consume it.
         proc.in_signal_handler = false;
-        // Wave 4: Clear stale ptrace stop latch across image replacement, and if
+        // Clear stale ptrace stop latch across image replacement, and if
         // this process is traced (`PTRACE_TRACEME` or attached), schedule the
         // mandatory post-exec stop (`PTRACE_EVENT_EXEC` if `PTRACE_O_TRACEEXEC`,
         // otherwise legacy `SIGTRAP`) before returning to the new Ring-3 image.
@@ -1547,16 +1547,16 @@ pub(super) fn exec_from_bytes(
             proc.ptrace_siginfo_valid = false;
             proc.ptrace_siginfo_uid_pending = false;
         }
-        // M0-6 poll/select: a live ppoll/pselect6 mask stash cannot survive the
+        // poll/select: a live ppoll/pselect6 mask stash cannot survive the
         // address-space replacement (the syscall that set it is being replaced).
         proc.poll_restore_blocked = None;
         if proc.ptrace_restart_deadline.take().is_some() {
             crate::process::dec_active_ptrace_restart_deadlines();
         }
-        // N2.6a: POSIX/Linux execve(2) disables any established alternate signal stack.
+        // POSIX/Linux execve(2) disables any established alternate signal stack.
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
         crate::process::bump_syscall_slow_event_seq();
-        // N2.5: Mark process as having executed a new image (POSIX setpgid EACCES rule).
+        // Mark process as having executed a new image (POSIX setpgid EACCES rule).
         proc.thread_group.mark_execed();
         let exec_tgid = proc.tgid;
         // Robust-list registration is address-space-local. Clear the old
@@ -1573,7 +1573,7 @@ pub(super) fn exec_from_bytes(
         // not re-register zeroes and futex-wakes an address in the new image.
         proc.clear_child_tid = 0;
 
-        // M0-4 (gap g1): refresh the process name to the exec'd program's
+        // (gap g1): refresh the process name to the exec'd program's
         // basename (Linux `comm` semantics, <=15 chars). The pre-M0-4 exec path
         // never updated this, so /proc would report the pre-exec name forever.
         // The name was built fallibly BEFORE the point of no return; this is a
@@ -1594,7 +1594,7 @@ pub(super) fn exec_from_bytes(
     };
     drop(displaced_exe_path);
 
-    // N2.4: Commit post-exec saved/effective setuid/setgid credentials outside
+    // Commit post-exec saved/effective setuid/setgid credentials outside
     // the Process lock (past the point of no return, so failed execs never
     // leak escalated credentials).
     if let Some((creds_arc, transition)) = pending_exec_creds {
@@ -1618,20 +1618,20 @@ pub(super) fn exec_from_bytes(
         });
     }
 
-    // N2.6b: POSIX execve(2) deletes POSIX timer_create timers while preserving
+    // POSIX execve(2) deletes POSIX timer_create timers while preserving
     // ITIMER_REAL / alarm. Run outside the Process lock.
     crate::time::cleanup_posix_timers_for_exec(exec_tgid);
 
-    // R169-4 FIX (HIGH, lock inversion): Drop the closed CLOEXEC
+    // Drop the closed CLOEXEC
     // FileDescriptors and uncharge the per-cgroup FD budget OUTSIDE the Process
     // lock. SocketFile::Drop → socket close → wake_all (re-locks PROCESS_TABLE +
     // a foreign Process::inner) and uncharge_fds → CGROUP_REGISTRY (L5); running
-    // either under the Process lock is a lock inversion (R154-3/R155-3) and an
-    // L5-under-Process-lock acquire (D1-CGROUP-IRQ-L5).
+    // either under the Process lock is a lock inversion and an
+    // L5-under-Process-lock acquire.
     if cloexec_closed > 0 {
         crate::cgroup::uncharge_fds(cloexec_cgroup_id, cloexec_closed);
     }
-    // N4.2: Detach any epoll watches whose last local FD in this process was
+    // Detach any epoll watches whose last local FD in this process was
     // closed by O_CLOEXEC during execve (strictly outside Process lock).
     if !cloexec_removed.is_empty() && crate::epoll::has_active_instances() {
         for desc in &cloexec_removed {
@@ -1650,11 +1650,11 @@ pub(super) fn exec_from_bytes(
     }
     drop(cloexec_removed);
 
-    // S-7 fix: Commit the exec - prevent guard from rolling back
+    // Commit the exec - prevent guard from rolling back
     // This must be called after all error-prone operations are complete.
     space_guard.commit();
 
-    // R118-6 FIX: Update per-CPU KPTI CR3 pair now that the user PML4 exists.
+    // Update per-CPU KPTI CR3 pair now that the user PML4 exists.
     //
     // The initial activate_memory_space() ran before Phase 4 and installed a
     // single-root context (user PML4 wasn't created yet).  Now that the user
@@ -1667,7 +1667,7 @@ pub(super) fn exec_from_bytes(
         true,
     );
 
-    // N3.6: The new image and address space are committed and all staged ELF
+    // The new image and address space are committed and all staged ELF
     // buffers have already been dropped. Release the single-holder global
     // `TransientPeakGuard` BEFORE tearing down the old address space so
     // concurrent `execve` callers in shell pipelines never hit transient ENOMEM
@@ -1675,7 +1675,7 @@ pub(super) fn exec_from_bytes(
     drop(_peak);
 
     // 释放旧地址空间
-    // H.3 KPTI + N4: Release old page tables if and only if
+    // KPTI + N4: Release old page tables if and only if
     // `commit_exec_memory_space_swap` (linearized under `PROCESS_TABLE.lock()`
     // against `cleanup_zombie` and `detach_vfork_child_shared_vm`) granted us
     // exclusive final ownership (`owns_old_space == true`).
@@ -1698,11 +1698,11 @@ pub(super) fn exec_from_bytes(
         crate::process::wake_vfork_parent(vp, process_pid);
     }
 
-    // GAP-5 futex parity (review F7): the old image's futex buckets go with it.
+    // futex parity (review F7): the old image's futex buckets go with it.
     let futex_space = Arc::as_ptr(&process.lock().mm) as usize;
     crate::process::notify_futex_exec(futex_space);
 
-    // R101-2 FIX: Gate exec entry/rsp/argc debug print behind debug_assertions.
+    // Gate exec entry/rsp/argc debug print behind debug_assertions.
     // These leak user entry point and stack pointer addresses.
     kprintln!(
         "exec_from_bytes: entry=0x{:x}, rip=0x{:x}, interp_base=0x{:x}, rsp=0x{:x}, argc={}",
@@ -1741,7 +1741,7 @@ pub(super) fn exec_from_bytes(
         "exec lost its prevalidated return frame"
     );
 
-    // RF178-38 FIX: exec replaces the current task's trust domain without a
+    // Exec replaces the current task's trust domain without a
     // scheduler context switch, so explicitly flush predictor and RSB state
     // after the new image is committed and the old address space is gone.
     security::spectre::exec_barrier();
@@ -1750,10 +1750,10 @@ pub(super) fn exec_from_bytes(
 }
 
 // ============================================================================
-// M0-4: exec front-ends + pure helpers (exec disambiguation)
+// Exec front-ends + pure helpers (exec disambiguation)
 // ============================================================================
 
-/// M0-4: fallibly clone bytes (no infallible `to_vec`/`clone`, per the kernel's
+/// Fallibly clone bytes (no infallible `to_vec`/`clone`, per the kernel's
 /// OOM-no-panic policy — the global alloc_error_handler panics).
 pub(super) fn try_clone_bytes(src: &[u8]) -> Result<Vec<u8>, SyscallError> {
     let mut v = Vec::new();
@@ -1762,7 +1762,7 @@ pub(super) fn try_clone_bytes(src: &[u8]) -> Result<Vec<u8>, SyscallError> {
     Ok(v)
 }
 
-/// M0-4: derive a Linux-`comm`-style process name (basename, <=15 bytes) from
+/// Derive a Linux-`comm`-style process name (basename, <=15 bytes) from
 /// the AT_EXECFN bytes. Fully FALLIBLE (try_reserve) and panic-free: any byte that
 /// is not printable ASCII is replaced with '?', so the result is always valid
 /// UTF-8 with no infallible lossy allocation and no char-boundary hazard.
@@ -1776,7 +1776,7 @@ pub(super) fn exec_comm_name(execfn: &[u8]) -> crate::process::ProcessNameSnapsh
     crate::process::ProcessNameSnapshot::from_sanitized_ascii(&base[..cap])
 }
 
-/// M0-4: validate NUL-free bytes (from `copy_user_cstring`) as a UTF-8 path and
+/// Validate NUL-free bytes (from `copy_user_cstring`) as a UTF-8 path and
 /// fallibly copy them into an owned String. Non-UTF-8 => EINVAL; allocation
 /// failure => ENOMEM. Never panics.
 pub(super) fn utf8_path(b: &[u8]) -> Result<alloc::string::String, SyscallError> {
@@ -1787,7 +1787,7 @@ pub(super) fn utf8_path(b: &[u8]) -> Result<alloc::string::String, SyscallError>
     Ok(out)
 }
 
-/// M0-4: read an entire file by path for exec, via the registered VFS callback.
+/// read an entire file by path for exec, via the registered VFS callback.
 /// The callback resolves once, enforces +x/DAC/LSM, and bounds the read to
 /// MAX_EXEC_IMAGE_SIZE. MUST be called with NO Process/PT/COW lock held.
 pub(super) fn exec_read_file(path: &str) -> Result<ExecReadResult, SyscallError> {
@@ -1804,7 +1804,7 @@ pub(super) fn exec_read_file(path: &str) -> Result<ExecReadResult, SyscallError>
     cb(path, MAX_EXEC_IMAGE_SIZE)
 }
 
-/// Wave 3: read an executable file relative to `dirfd` (`execveat(322)`).
+/// read an executable file relative to `dirfd` (`execveat(322)`).
 pub(super) fn exec_read_file_at(
     dirfd: i32,
     path: &str,
@@ -1839,7 +1839,7 @@ pub(super) fn strip_trailing_blanks(s: &[u8]) -> &[u8] {
     &s[..j]
 }
 
-/// M0-4: parse a `#!` interpreter line (Linux fs/binfmt_script.c semantics).
+/// Parse a `#!` interpreter line (Linux fs/binfmt_script.c semantics).
 ///
 /// Only the first `MAX_SHEBANG_LINE` bytes are scanned. Returns
 /// (interpreter, optional single argument): the interpreter is the first
@@ -1883,7 +1883,7 @@ pub(super) fn parse_shebang_line(bytes: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8
     Ok((iv, optarg))
 }
 
-/// M0-4: rebuild argv for one shebang hop:
+/// Rebuild argv for one shebang hop:
 ///   [interp, optarg?, script_path] ++ orig[1..]
 /// The original argv[0] is dropped (Linux); an EMPTY `orig` adds no tail.
 /// Re-enforces MAX_ARG_COUNT / MAX_ARG_TOTAL / MAX_ARG_STRLEN (Codex Fix B) — this
@@ -1935,7 +1935,7 @@ pub(super) fn reconstruct_argv(
 /// `arg0` is ALWAYS an image pointer here (never a path) — the confused-deputy
 /// is gone because the type is fixed per syscall number.
 ///
-/// R172-X-F5 SECURITY INVARIANT — ANONYMOUS self-exec: 517 copies the CALLER's OWN bytes
+/// SECURITY INVARIANT — ANONYMOUS self-exec: 517 copies the CALLER's OWN bytes
 /// into the CALLER's OWN address space under the CALLER's OWN creds. There is NO file, no
 /// inode, no DAC object, no pathname, and NO privilege boundary crossed. The VFS exec gate
 /// `read_file_for_exec` (manager.rs — hook_file_open inode/mode/path-hash MAC + DAC
@@ -1947,7 +1947,7 @@ pub(super) fn reconstruct_argv(
 /// (bin_hash, inside `exec_from_bytes`) + the unbypassable EBUSY multithread / CLONE_VM
 /// share-count gates. A future W^X-anonymous-exec / no-anon-exec LSM policy MUST key off
 /// that existing content hook, NOT a fabricated file check.
-/// N3.7: Acquire the global `TransientPeakGuard` cooperatively when another
+/// Acquire the global `TransientPeakGuard` cooperatively when another
 /// live `execve()` holds it (e.g. concurrent shell pipeline stages loading a
 /// 1 MiB dynamic linker), while failing closed immediately with `ENOMEM` on
 /// genuine heap exhaustion (`transient_peak_holders() == 0`).
@@ -2030,10 +2030,10 @@ pub(super) fn sys_spawn_image(
         );
         return Err(SyscallError::E2BIG);
     }
-    // P2-A / N3.7: single-holder transient-peak admission — serialize concurrent
+    // single-holder transient-peak admission — serialize concurrent
     // exec transactions cooperatively instead of failing pipelines with ENOMEM.
     let peak = acquire_exec_peak_blocking(pid)?;
-    // N2.1: stage directly into frame-backed ExecImage above 64 KiB so images
+    // Stage directly into frame-backed ExecImage above 64 KiB so images
     // up to 16 MiB never exhaust the 2 MiB kernel heap.
     let elf_data = crate::elf_loader::ExecImage::try_from_reader(
         image_len,
@@ -2125,7 +2125,7 @@ pub(super) fn sys_execve(
     // address space, so a mid-chain error (ENOENT/EACCES/ELOOP/parse) returns to
     // the caller with its image INTACT (Linux semantics). exec_from_bytes — the
     // point of no return — is reached EXACTLY ONCE, at the leaf.
-    // R172-P6-F5: resolve the shebang chain via the extracted, boot-testable helper. The
+    // Resolve the shebang chain via the extracted, boot-testable helper. The
     // point of no return (exec_from_bytes) stays the caller's job here, reached EXACTLY ONCE
     // at the leaf — so the PONR-once-at-leaf discipline is unchanged.
     let (elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle) =
@@ -2212,7 +2212,7 @@ pub(super) fn sys_execveat(
     // First hop resolves via `exec_read_file_at(dirfd, orig_path, follow, empty_path)`.
     // Any subsequent `#!` interpreter hops resolve via standard `exec_read_file`
     // (Linux semantics: shebang interpreter paths are never relative to `dirfd`).
-    // P1-3 FIX: For relative `orig_path` with `dirfd != AT_FDCWD`, if hop 0 is a `#!`
+    // For relative `orig_path` with `dirfd != AT_FDCWD`, if hop 0 is a `#!`
     // script, pass the resolved canonical path (never the raw CWD-relative name) to
     // the interpreter to prevent CWD confused-deputy execution.
     const AT_FDCWD: i32 = -100;
@@ -2363,7 +2363,7 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
     Ok((elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle))
 }
 
-/// M0-4: pure self-test for the exec-disambiguation helpers. Covers the logic a
+/// Pure self-test for the exec-disambiguation helpers. Covers the logic a
 /// green boot cannot exercise: the `#!` shebang parser, argv reconstruction (the
 /// re-enforced MAX_ARG_* caps + embedded-NUL rejection), the UTF-8 path
 /// validator, and the comm-name basename truncation. A failure panics the boot
@@ -2577,7 +2577,7 @@ pub fn run_exec_disambiguation_self_test() {
 }
 
 #[cfg(test)]
-mod n4_exec_exe_path_tests {
+mod exec_exe_path_tests {
     use super::{check_combined_arg_env_budget, resolve_exec_chain};
     use crate::elf_loader::ExecImage;
     use crate::syscall::{ExecReadResult, SyscallError, MAX_ARG_TOTAL};
@@ -2619,7 +2619,7 @@ mod n4_exec_exe_path_tests {
     }
 
     #[test]
-    fn n4_combined_argv_and_envp_budget_enforces_256k_boundary_with_nuls() {
+    fn combined_argv_and_envp_budget_enforces_256k_boundary_with_nuls() {
         // 160 KiB argv + 160 KiB envp (> 256 KiB combined) must fail with E2BIG.
         let half_over = alloc::vec![alloc::vec![b'a'; 16 * 1024 - 1]; 10]; // 10 * 16 KiB incl NULs = 160 KiB
         assert_eq!(

@@ -206,7 +206,7 @@ static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!("syscall_test.elf").len
 static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!("musl_test.elf").len() }> =
     AlignedElfData(*include_bytes!("musl_test.elf"));
 
-/// ST-K2-P2(a): the dedicated same-CPU reentry probe guest.
+/// The dedicated same-CPU reentry probe guest.
 #[cfg(feature = "shared_fault_reentry_probe")]
 static USER_ELF_ALIGNED: AlignedElfData<
     { include_bytes!(env!("ZERO_OS_SHARED_REENTRY_PROBE_ELF")).len() },
@@ -515,7 +515,7 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
                 result.user_stack_top
             );
 
-            // R119-5 FIX: Page table dumps print physical addresses; debug-only.
+            // Page table dumps print physical addresses; debug-only.
             #[cfg(debug_assertions)]
             {
                 // Debug: Dump page table entries for the entry point and stack
@@ -621,7 +621,7 @@ pub fn prepare_usermode_test() -> Option<ProcessArc> {
         // M0 #1: the entry RSP is the auxv-stack pointer from the builder, not the
         // loader's raw stack top (which carries no argc/argv/envp/auxv).
         proc.user_stack = Some(x86_64::VirtAddr::new(stack_layout.rsp));
-        // M0-7 item7 SLICE 4 (Codex review): seed the demand-grow watermark exactly like
+        // item7 SLICE 4 (Codex review): seed the demand-grow watermark exactly like
         // the exec image-install commit (syscall.rs). The eager stack is mapped down to the
         // architectural mapped floor; without this the boot Ring-3 diagnostic / musl-gate
         // process keeps the MmState::new sentinel (0) and a future SLICE-5 grow would EINVAL.

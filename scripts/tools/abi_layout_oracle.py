@@ -507,7 +507,7 @@ STRUCT_REFS = {
         c_fields=[("d_ino", 0), ("d_off", 8), ("d_reclen", 16), ("d_type", 18)],
         # glibc `struct dirent64` embeds `char d_name[256]` inline (sizeof 280), so
         # its sizeof is NOT the kernel wire header size 24. Only the header field
-        # OFFSETS are a meaningful glibc cross-check (R180-25). The Rust side's
+        # OFFSETS are a meaningful glibc cross-check. The Rust side's
         # sizeof==24 is still validated in Leg A vs Leg B.
         c_skip_size=True,
     ),
@@ -555,7 +555,7 @@ STRUCT_REFS = {
         c_fields=[("sigev_value", 0), ("sigev_signo", 8), ("sigev_notify", 12)],
     ),
     "VfsStat": dict(
-        # D2-ABI-STAT-LAYOUT RESOLVED (2026-07-24): converted from the former
+        # RESOLVED (2026-07-24): converted from the former
         # 112-byte private layout to the Linux x86-64 struct stat wire layout.
         # pad0/unused0..2 are explicit zero fields (no implicit padding).
         src="syscall_helpers", layer=LINUX_UAPI,
@@ -625,7 +625,7 @@ STRUCT_REFS = {
         ],
     ),
     "UtsName": dict(
-        # D2-ABI-STAT-LAYOUT LOW leg RESOLVED (2026-07-24): domainname added ->
+        # LOW leg RESOLVED (2026-07-24): domainname added ->
         # full Linux new_utsname (6 x [u8;65] = 390B).
         src="syscall_abi", layer=LINUX_UAPI,
         cite="include/uapi/linux/utsname.h struct new_utsname (390B incl. "

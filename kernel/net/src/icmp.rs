@@ -332,7 +332,7 @@ pub fn build_echo_reply(request: &[u8]) -> Result<WirePacket, IcmpError> {
         return Err(IcmpError::PayloadTooLarge);
     }
 
-    // RF180-41 FIX: admission precedes the echo-copy allocation, and remains
+    // Admission precedes the echo-copy allocation, and remains
     // owned until the serialized reply backing is destroyed.
     let mut reply =
         WirePacket::try_copy_from_slice(request).map_err(|_| IcmpError::PayloadTooLarge)?;
@@ -363,7 +363,7 @@ pub fn build_echo_reply(request: &[u8]) -> Result<WirePacket, IcmpError> {
 // The raw serializer is intentionally private.  Every externally callable
 // response constructor goes through the token bucket below; keeping an
 // unlimited public builder would let a new caller accidentally reintroduce an
-// amplification path (U16-4).
+// amplification path.
 fn build_dest_unreachable(code: u8, original_ip_header: &[u8]) -> WirePacket {
     build_error_message(ICMP_TYPE_DEST_UNREACHABLE, code, original_ip_header)
 }
@@ -420,7 +420,7 @@ pub fn build_time_exceeded_limited(
 /// Error messages contain:
 /// - 8 byte ICMP header (type, code, checksum, unused)
 /// - Original IP header + first 8 bytes of original payload
-// RF180-41 FIX: a transient ICMP error is a charged wire owner, not an
+// A transient ICMP error is a charged wire owner, not an
 // unaccounted `Vec<u8>` that can coexist outside the socket-payload budget.
 fn build_error_message(icmp_type: u8, code: u8, original_data: &[u8]) -> WirePacket {
     let data_len = cmp::min(original_data.len(), 28);
@@ -551,7 +551,7 @@ impl TokenBucket {
     ///
     /// # R44-6 FIX: Added monotonic time enforcement and refill window capping
     pub fn allow(&self, now_ms: u64) -> bool {
-        // RF180 defense in depth: this entire state transition must be atomic.
+        // defense in depth: this entire state transition must be atomic.
         // A load/refill-store followed by a separate decrement can overwrite a
         // concurrent consumption and permit more packets than the byte-rate
         // policy. Do not spin here because callers may execute in IRQ context.
@@ -569,7 +569,7 @@ impl TokenBucket {
         let last = self.last_refill_ms.load(Ordering::Relaxed);
         let initialized = self.initialized.load(Ordering::Relaxed);
 
-        // R44-6 FIX: Enforce monotonic time - reject if time went backwards
+        // Enforce monotonic time - reject if time went backwards
         // This prevents manipulation via non-monotonic timestamps
         if initialized && now_ms < last {
             return false;
@@ -581,7 +581,7 @@ impl TokenBucket {
             self.initialized.store(true, Ordering::Relaxed);
             0
         } else {
-            // R44-6 FIX: Cap the refill window to prevent extreme time jumps
+            // Cap the refill window to prevent extreme time jumps
             // from instantly refilling the bucket
             cmp::min(now_ms.saturating_sub(last), MAX_REFILL_WINDOW_MS)
         };
@@ -745,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_icmp_error_builders_are_rate_limited_before_serialization() {
+    fn icmp_error_builders_are_rate_limited_before_serialization() {
         ICMP_RATE_LIMITER.reset();
         let original = [0u8; 20];
         for _ in 0..20 {

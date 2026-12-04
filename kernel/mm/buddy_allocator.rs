@@ -13,7 +13,7 @@ use crate::oom_killer;
 /// Number of supported buddy orders. Valid allocation orders are 0..=10,
 /// making the largest block 2^10 * 4 KiB = 4 MiB.
 const ORDER_COUNT: usize = 11;
-/// N3.1a (#67): Maximum disjoint physical RAM zones managed concurrently
+/// Maximum disjoint physical RAM zones managed concurrently
 /// (e.g., low RAM `< 3 GiB` + high RAM `>= 4 GiB` across the PCI MMIO hole).
 pub const MAX_BUDDY_ZONES: usize = 8;
 /// 页面大小（4KB）
@@ -226,7 +226,7 @@ impl core::fmt::Debug for PageStateStore {
     }
 }
 
-/// GAP-6 F8: fixed-length buddy metadata storage. A boot allocator uses
+/// F8: fixed-length buddy metadata storage. A boot allocator uses
 /// frames reserved out of its own managed window (`Boot`), so metadata that
 /// scales with physical memory never occupies the kernel heap. Hosted tests and
 /// the boot self-test own a fallibly allocated vector (`Heap`). Neither form
@@ -558,7 +558,7 @@ pub struct BuddyAllocator {
     /// 空闲页数
     free_pages: usize,
 
-    /// R167-B: pages permanently reserved out of the allocator.
+    /// Pages permanently reserved out of the allocator.
     ///
     /// Reserved pages are marked allocated in `bitmap` with `alloc_order == 0`,
     /// so they are never placed in a free list, never handed out by
@@ -584,7 +584,7 @@ impl BuddyAllocator {
         Self::new_with_reservations(base_addr, size, &[])
     }
 
-    /// R167-B: Create a Buddy allocator with permanent physical reservations.
+    /// Create a Buddy allocator with permanent physical reservations.
     ///
     /// Each `reserved` entry is `(absolute_phys_start, len_bytes)`. Reserved
     /// ranges are clamped to the managed window `[base_addr, base_addr + size)`
@@ -606,7 +606,7 @@ impl BuddyAllocator {
         Self::from_metadata(base_addr, total_pages, reserved, layout, page_state, words)
     }
 
-    /// GAP-6 F8: bytes of boot storage `new_with_reservations_in` needs for a
+    /// F8: bytes of boot storage `new_with_reservations_in` needs for a
     /// managed window of `size` bytes: one state byte per page, padded to a
     /// word boundary, followed by the order bitmaps.
     pub fn metadata_bytes(size: usize) -> Result<usize, BuddyInitError> {
@@ -617,7 +617,7 @@ impl BuddyAllocator {
             .ok_or(BuddyInitError::MetadataSizeOverflow)
     }
 
-    /// GAP-6 F8: build the allocator over caller-provided `'static` storage of
+    /// F8: build the allocator over caller-provided `'static` storage of
     /// at least `metadata_bytes(size)` bytes, starting 8-byte aligned. Boot
     /// passes frames it has reserved out of the managed window, so the
     /// per-page state and order bitmaps never come from the kernel heap. The
@@ -751,7 +751,7 @@ impl BuddyAllocator {
         Ok(allocator)
     }
 
-    /// R167-B: Permanently withhold reserved physical ranges from the allocator.
+    /// Permanently withhold reserved physical ranges from the allocator.
     ///
     /// Marks each reserved page allocated in `bitmap` while leaving its
     /// `alloc_order` at 0. The combination means a reserved page is (a) never
@@ -809,7 +809,7 @@ impl BuddyAllocator {
 
     /// 初始化内存区域
     ///
-    /// R167-B: builds the free lists from the maximal runs of **non-reserved**
+    /// Builds the free lists from the maximal runs of **non-reserved**
     /// pages. Each run is decomposed into buddy-aligned power-of-two blocks, so
     /// no free block ever spans a reserved page. With no reservations this
     /// reproduces the original greedy decomposition exactly.
@@ -833,7 +833,7 @@ impl BuddyAllocator {
         Ok(())
     }
 
-    /// R167-B: decompose a non-reserved page run `[start_idx, end_idx)` into
+    /// Decompose a non-reserved page run `[start_idx, end_idx)` into
     /// buddy-aligned power-of-two blocks and push them onto the free lists.
     fn add_free_run(&mut self, mut start_idx: usize, end_idx: usize) -> Result<(), BuddyInitError> {
         while start_idx < end_idx {
@@ -1046,7 +1046,7 @@ impl BuddyAllocator {
     /// 调用者必须确保该帧确实是之前分配的，且未被双重释放
     pub fn free_pages(&mut self, frame: PhysFrame, order: usize) {
         if let Err(error) = self.try_free_pages(frame, order) {
-            // R188-U26-2 FIX: never silently discard a failed deallocation.
+            // Never silently discard a failed deallocation.
             // Quarantine only when the allocator's own metadata is corrupt;
             // a caller-supplied wrong order/address is a rejected request and
             // must not strand every otherwise-valid allocation.
@@ -1402,7 +1402,7 @@ impl BuddyAllocator {
         AllocatorStats {
             total_pages: self.total_pages,
             free_pages: self.free_pages,
-            // R167-B: reserved pages are unavailable, so they count as "used"
+            // Reserved pages are unavailable, so they count as "used"
             // (used_pages == total - free). Consumers reading used/free as
             // capacity therefore see reserved frames as occupied, which is
             // accurate — they can never be allocated.
@@ -1431,7 +1431,7 @@ impl BuddyAllocator {
     }
 }
 
-/// R167-B: largest buddy order whose block both fits in `remaining` pages and
+/// Largest buddy order whose block both fits in `remaining` pages and
 /// is aligned at `start_idx`. Caps at `ORDER_COUNT - 1`. Always returns a valid
 /// order (0 fits because `remaining >= 1` and every index is 1-aligned).
 fn largest_aligned_order(start_idx: usize, remaining: usize) -> usize {
@@ -1451,7 +1451,7 @@ fn largest_aligned_order(start_idx: usize, remaining: usize) -> usize {
 pub struct AllocatorStats {
     pub total_pages: usize,
     pub free_pages: usize,
-    /// R167-B: pages permanently withheld from allocation (heap, kernel image,
+    /// Pages permanently withheld from allocation (heap, kernel image,
     /// framebuffer, firmware ranges). Included in `used_pages`.
     pub reserved_pages: usize,
     pub used_pages: usize,
@@ -2250,7 +2250,7 @@ impl PcpBuddyPool {
         let (count, zeroed_mask) = refill_result?;
         self.stat_refills.fetch_add(1, Ordering::Relaxed);
 
-        // N3.1c: proactive low-watermark reclaim strictly OUTSIDE buddy locks
+        // Proactive low-watermark reclaim strictly OUTSIDE buddy locks
         // on the cold refill path (zero overhead on PCP fast path hits).
         if run_oom {
             let wm = LOW_WATERMARK_PAGES.load(Ordering::Relaxed);
@@ -2867,7 +2867,7 @@ impl PcpBuddyPool {
             return Err(AllocError::Exhausted);
         }
 
-        // N3.1c: direct reclaim of clean page-cache + cached empty slabs before
+        // Direct reclaim of clean page-cache + cached empty slabs before
         // escalating to OOM kill (runs strictly outside buddy locks).
         let reclaimed = invoke_low_watermark_reclaim(pages_needed.max(LOW_WATERMARK_RECLAIM_BATCH));
         if reclaimed > 0 {
@@ -2880,7 +2880,7 @@ impl PcpBuddyPool {
         }
 
         oom_killer::on_allocation_failure(pages_needed);
-        // RF178-4: run reclaim only after releasing BUDDY_ALLOCATOR so recovery
+        // Run reclaim only after releasing BUDDY_ALLOCATOR so recovery
         // cannot recursively acquire the allocator guard.
         oom_killer::poll_and_handle_oom();
         let _ = self.drain_all_pcp(cpu_limit);
@@ -3364,7 +3364,7 @@ impl PcpBuddyPool {
     }
 }
 
-/// N3.1c (#67): Low-watermark reclaim callback invoked outside any buddy lock
+/// Low-watermark reclaim callback invoked outside any buddy lock
 /// when free physical pages drop below the RAM-scaled low watermark or before
 /// escalating to OOM. Returns the number of 4 KiB pages freed back to buddy.
 pub type LowWatermarkReclaimHook = fn(usize) -> usize;
@@ -3474,7 +3474,7 @@ fn invoke_low_watermark_reclaim(target_pages: usize) -> usize {
 /// 全局 Buddy + PCP 物理页分配器实例
 static GLOBAL_BUDDY: PcpBuddyPool = PcpBuddyPool::new();
 
-/// RF178-12: borrow the physical allocator without waiting or invoking OOM
+/// Borrow the physical allocator without waiting or invoking OOM
 /// recovery. Intended for bounded synchronous exception work that must either
 /// complete with one allocator ownership interval or fail closed. Keeping the
 /// guard across the callback also makes rollback frees infallible with respect
@@ -3503,7 +3503,7 @@ pub fn init_buddy_allocator(
     publish_buddy_allocator(allocator)
 }
 
-/// GAP-6 F8: initialize the global allocator with metadata in boot-reserved
+/// F8: initialize the global allocator with metadata in boot-reserved
 /// `storage` (see `BuddyAllocator::new_with_reservations_in`) instead of the
 /// kernel heap. `storage` must lie inside a `reserved` range so the allocator
 /// never hands its own metadata frames out.
@@ -3517,7 +3517,7 @@ pub fn init_buddy_allocator_in(
     publish_buddy_allocator(allocator)
 }
 
-/// N3.1a (#67): publish multiple disjoint buddy zones (e.g., low RAM `<3 GiB`
+/// Publish multiple disjoint buddy zones (e.g., low RAM `<3 GiB`
 /// and high RAM `>=4 GiB` across the PCI MMIO hole) into `GLOBAL_BUDDY`.
 pub fn init_buddy_allocator_zones(
     allocators: &mut [Option<BuddyAllocator>],
@@ -3593,12 +3593,12 @@ fn publish_buddy_allocator(allocator: BuddyAllocator) -> Result<(), BuddyInitErr
     let _ = configure_low_watermark(total_pages);
 
     klog_always!("Buddy allocator initialized:");
-    // R132-3 FIX: Use kprintln! (debug-only) to avoid leaking physical memory base
+    // Use kprintln! (debug-only) to avoid leaking physical memory base
     // address in release builds. Same kptr-safety policy as R130-5 and R131-8.
     kprintln!("  Base address: 0x{:x}", base_addr);
     klog_always!("  Size: {} MB", size / (1024 * 1024));
     klog_always!("  Total pages: {}", total_pages);
-    // R167-B: surface the reservation accounting so a misconfigured reservation
+    // Surface the reservation accounting so a misconfigured reservation
     // (e.g. the whole region withheld) is visible in the boot log.
     klog_always!("  Reserved pages: {}", reserved_pages);
     klog_always!("  Free pages: {}", free_pages);
@@ -3798,7 +3798,7 @@ pub fn try_free_physical_pages_nonblocking(
 }
 
 pub fn free_physical_pages(frame: PhysFrame, count: usize) {
-    // R100-4 FIX: count=0 must be a no-op; 0.next_power_of_two() == 1
+    // count=0 must be a no-op; 0.next_power_of_two() == 1
     // which would silently free 1 page.
     if count == 0 {
         return;
@@ -3911,7 +3911,7 @@ pub fn run_self_test() {
     kprintln!("All Buddy allocator tests passed!");
 }
 
-/// R167-B: Self-test for reservation-aware construction.
+/// Self-test for reservation-aware construction.
 ///
 /// Builds an allocator over a 1 MiB region with a 256 KiB reserved hole in the
 /// middle, then drains every allocatable single page. Verifies, order-
@@ -4032,7 +4032,7 @@ mod tests {
     }
 
     #[test]
-    fn f8_boot_storage_matches_heap_allocator_and_overwrites_storage() {
+    fn boot_storage_matches_heap_allocator_and_overwrites_storage() {
         let base = PhysAddr::new(0x3800_0000);
         let size = 16 * 1024 * 1024;
         let reserved = [(0x3800_0000 + 0x10_0000, 0x3000u64)];
@@ -4070,7 +4070,7 @@ mod tests {
     }
 
     #[test]
-    fn f8_boot_storage_rejects_short_or_misaligned_storage() {
+    fn boot_storage_rejects_short_or_misaligned_storage() {
         let base = PhysAddr::new(0x3c00_0000);
         let size = 2 * 1024 * 1024;
         let bytes = BuddyAllocator::metadata_bytes(size).expect("metadata size");
@@ -4679,7 +4679,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1a_multi_zone_pool_alloc_free_pcp_and_below_limit() {
+    fn multi_zone_pool_alloc_free_pcp_and_below_limit() {
         let low_base = 0x1000_0000u64; // 256 MiB
         let high_base = 0x1_0000_0000u64; // 4 GiB (above 3-4 GiB PCI hole)
         let zone_size = 512 * PAGE_SIZE; // 2 MiB per zone
@@ -4727,7 +4727,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1a_multi_zone_rejects_hole_addresses_and_preserves_refcount_guard() {
+    fn multi_zone_rejects_hole_addresses_and_preserves_refcount_guard() {
         let low_base = 0x1000_0000u64;
         let high_base = 0x1_0000_0000u64;
         let zone_size = 256 * PAGE_SIZE;
@@ -4773,7 +4773,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1c_buddy_low_watermark_formula_and_reclaim_hook_nonreentrant() {
+    fn buddy_low_watermark_formula_and_reclaim_hook_nonreentrant() {
         // Pure watermark formula across tiny, 256M, 2G, 4G, and 64G page counts.
         assert_eq!(compute_low_watermark_pages(0), 0);
         assert_eq!(compute_low_watermark_pages(32), 8);

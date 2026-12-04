@@ -3767,7 +3767,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
 }
 
 // ============================================================================
-// Wave 5: process_vm_readv(310) / process_vm_writev(311)
+// process_vm_readv(310) / process_vm_writev(311)
 // ============================================================================
 
 /// Maximum `iovec` entries accepted by Linux `process_vm_readv`/`writev` (`UIO_MAXIOV`).
@@ -4725,7 +4725,7 @@ pub(super) fn sys_process_vm_writev(
 }
 
 #[cfg(test)]
-mod wave4_ptrace_tests {
+mod ptrace_tests {
     use super::*;
     use alloc::string::String;
 
@@ -5069,7 +5069,7 @@ mod wave4_ptrace_tests {
         assert_eq!(irq_regs.words[18], RFLAGS_BASE, "hardware RFLAGS");
         let mut edited_irq = irq_regs;
         edited_irq.words[11] = 0xdead_beef_cafe_0001; // RCX
-        edited_irq.words[6] = 0xdead_beef_cafe_0002; // R11
+        edited_irq.words[6] = 0xdead_beef_cafe_0002;
         edited_irq.words[16] = 0x40_3000; // RIP
         edited_irq.words[18] = RFLAGS_BASE | 0x41; // RFLAGS
         write_tracee_regs(&mut proc, &edited_irq).expect("write #DB/IRQ regs");

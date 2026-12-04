@@ -41,7 +41,7 @@ pub struct OomProcessInfo {
 type SnapshotFn = fn() -> Option<OomProcessInfo>;
 type KillFn = fn(ProcessId, u64, i32) -> bool;
 type TimestampFn = fn() -> u64;
-/// R106-8: Callback for emitting tamper-evident audit events.
+/// Callback for emitting tamper-evident audit events.
 /// Args: (pid: u64, uid: u32, nr_pages_needed: u64, rss_pages: u64, oom_score_adj: i64, timestamp: u64)
 type AuditEmitFn = fn(u64, u32, u64, u64, i64, u64);
 /// Result of a strictly non-blocking transient frame-cache reclaim attempt.
@@ -76,7 +76,7 @@ struct Callbacks {
     snapshot: Option<SnapshotFn>,
     kill: Option<KillFn>,
     timestamp: Option<TimestampFn>,
-    /// R106-8: Audit callback for tamper-evident OOM event recording.
+    /// Audit callback for tamper-evident OOM event recording.
     audit_emit: Option<AuditEmitFn>,
 }
 
@@ -115,7 +115,7 @@ pub fn register_callbacks(snapshot: SnapshotFn, kill: KillFn, timestamp: Timesta
     cb.timestamp = Some(timestamp);
 }
 
-/// R106-8: Register the tamper-evident audit callback separately.
+/// Register the tamper-evident audit callback separately.
 /// Called after audit subsystem is initialized (may be later than process callbacks).
 pub fn register_audit_callback(audit_emit: AuditEmitFn) {
     let mut cb = CALLBACKS.lock();
@@ -303,7 +303,7 @@ pub fn score_process(info: &OomProcessInfo) -> i64 {
         return i64::MIN;
     }
 
-    // R28-10 Fix: Never kill init (pid 1 or tgid 1) to keep the system alive
+    // Never kill init (pid 1 or tgid 1) to keep the system alive
     // Killing init would crash the entire system.
     if info.pid == 1 || info.tgid == 1 {
         return i64::MIN;
@@ -330,7 +330,7 @@ pub fn score_process(info: &OomProcessInfo) -> i64 {
 
 /// Emit audit event for OOM kill
 ///
-/// R106-8 FIX: In addition to klog!(Error, ...) (for console visibility), invoke the
+/// In addition to klog!(Error,...) (for console visibility), invoke the
 /// tamper-evident audit subsystem via the registered callback. This ensures OOM
 /// kill events are included in the hash-chained audit trail and cannot be silently
 /// dropped or tampered with.
@@ -354,7 +354,7 @@ fn emit_audit(
         victim.nice
     );
 
-    // R106-8: Emit tamper-evident audit event via registered callback.
+    // Emit tamper-evident audit event via registered callback.
     // This feeds into the hash-chained audit ring buffer that can be exported
     // and verified for integrity via sys_audit_export.
     if let Some(emit) = audit_cb {

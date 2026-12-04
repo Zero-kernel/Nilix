@@ -1,4 +1,4 @@
-//! N4.2: Unified readiness wait-key contract and event-notification hub.
+//! Unified readiness wait-key contract and event-notification hub.
 //!
 //! Connects every waitable kernel readiness source (`Pipe`, `AF_INET` socket,
 //! `AF_UNIX` socket, nested `Epoll`, `ConsoleStdin`, and future N4.3
@@ -53,21 +53,21 @@ pub enum WaitKey {
     UnixSocket(u64),
     /// Nested `epoll` instance (keyed by `EpollInstance::id`).
     Epoll(u64),
-    /// N4.3: `eventfd(2)` instance (keyed by `EventFdInstance::id`).
+    /// `eventfd(2)` instance (keyed by `EventFdInstance::id`).
     EventFd(u64),
-    /// N4.3: `timerfd(2)` instance (keyed by `TimerFdInstance::id`).
+    /// `timerfd(2)` instance (keyed by `TimerFdInstance::id`).
     TimerFd(u64),
-    /// N4.3: `signalfd(2)` instance (keyed by `SignalFdInstance::id`).
+    /// `signalfd(2)` instance (keyed by `SignalFdInstance::id`).
     SignalFd(u64),
-    /// Wave 3: `pidfd_open(2)` process exit readiness (keyed by target global `tgid`).
+    /// `pidfd_open(2)` process exit readiness (keyed by target global `tgid`).
     PidFd(u64),
     /// BSD `flock(2)` inode contention wait key (keyed by hashed `(fs_id, ino)`).
     Flock(u64),
-    /// Wave 6: `inotify(7)` instance readiness (keyed by `InotifyInstance::id`).
+    /// `inotify(7)` instance readiness (keyed by `InotifyInstance::id`).
     Inotify(u64),
-    /// Wave 6: `fanotify(7)` instance readiness (keyed by `FanotifyInstance::id`).
+    /// `fanotify(7)` instance readiness (keyed by `FanotifyInstance::id`).
     Fanotify(u64),
-    /// Wave 7: POSIX message queue readiness (keyed by `PosixMq::id`).
+    /// POSIX message queue readiness (keyed by `PosixMq::id`).
     PosixMq(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
@@ -878,7 +878,7 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
 }
 
 // ============================================================================
-// Hosted Unit Tests (N4.2)
+// Hosted Unit Tests
 // ============================================================================
 
 #[cfg(test)]
@@ -886,7 +886,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn n4_2_wait_key_epoch_and_poll_slot_wake_lifecycle() {
+    fn wait_key_epoch_and_poll_slot_wake_lifecycle() {
         mm::publish_heap_budgets();
         let key = WaitKey::Pipe(0x4242_0001);
         let e0 = current_epoch(key);
@@ -907,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_2_wait_key_epoll_subscribe_unsubscribe_refcount() {
+    fn wait_key_epoll_subscribe_unsubscribe_refcount() {
         mm::publish_heap_budgets();
         let key = WaitKey::UnixSocket(0x4242_0002);
         subscribe_epoll(key, 777, false).expect("sub 1");

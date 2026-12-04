@@ -98,7 +98,7 @@ pub enum DmaError {
     /// The mapping state is uncertain - pages should be leaked to prevent
     /// a device from accessing reused memory.
     IommuMapFailed,
-    /// R95-4 FIX: IOMMU mapping was rejected before any mapping was installed.
+    /// IOMMU mapping was rejected before any mapping was installed.
     /// This is a "safe" failure where pages can be safely freed because
     /// no IOMMU mapping was ever created. Examples:
     /// - IOMMU not initialized
@@ -145,7 +145,7 @@ impl Clone for IommuOps {
 
 impl Copy for IommuOps {}
 
-/// RF180-31: DMA allocation must not fall back to legacy identity DMA while
+/// DMA allocation must not fall back to legacy identity DMA while
 /// VT-d discovery or publication is in flight. The state transition and the
 /// allocator's final disposition are serialized by `IOMMU_GATE`, closing the
 /// check-to-return race that an atomic-only post-allocation recheck leaves.
@@ -280,7 +280,7 @@ pub fn is_iommu_enabled() -> bool {
 /// Check if the DMA gate is strictly in `Legacy` mode with no IOMMU operations
 /// registered. Drivers may reuse non-IOMMU-mapped bounce buffers only while
 /// this returns `true`; any transition to `Probing`, `Active`, or `Failed`
-/// forces on-demand per-request `alloc_dma_buffer` / `Drop` unmapping (R94-13).
+/// forces on-demand per-request `alloc_dma_buffer` / `Drop` unmapping.
 #[inline]
 pub fn is_iommu_legacy() -> bool {
     let gate = IOMMU_GATE.lock();
@@ -428,7 +428,7 @@ impl Drop for DmaBuffer {
         }
 
         // Calculate actual allocation size (buddy allocator rounds up to power-of-two).
-        // R153-I5 FIX: Use checked_next_power_of_two to match buddy_allocator pattern
+        // Use checked_next_power_of_two to match buddy_allocator pattern
         // and avoid debug-mode panic on overflow.
         let alloc_pages = match pages.checked_next_power_of_two() {
             Some(p) => p,
@@ -445,7 +445,7 @@ impl Drop for DmaBuffer {
         };
 
         // Step 1: Unmap from IOMMU domain first (prevents DMA into freed memory).
-        // RF180-31: consult hooks only when this exact buffer successfully
+        // Consult hooks only when this exact buffer successfully
         // published a mapping. Legacy buffers can outlive later hook install.
         if self.iommu_mapped {
             let Some(ops) = IOMMU_OPS.get() else {
@@ -559,7 +559,7 @@ pub fn alloc_dma_buffer(size: usize) -> Result<DmaBuffer, DmaError> {
     let phys = frame.start_address().as_u64();
 
     // Buddy allocator rounds up to power-of-two pages.
-    // R153-I5 FIX: Use checked_next_power_of_two to match buddy_allocator pattern
+    // Use checked_next_power_of_two to match buddy_allocator pattern
     // and avoid debug-mode panic on overflow.
     let alloc_pages = match pages.checked_next_power_of_two() {
         Some(p) => p,
@@ -639,7 +639,7 @@ pub fn alloc_dma_buffer(size: usize) -> Result<DmaBuffer, DmaError> {
         // Always scrub before handling error
         scrub_range(phys, alloc_bytes);
 
-        // R95-4 FIX: Classify error and decide whether to free or leak pages
+        // Classify error and decide whether to free or leak pages
         match e {
             DmaError::IommuMapRejected => {
                 // Safe error: no mapping was installed, we can free the pages
@@ -718,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_dma_gate_allows_only_absent_hardware_to_restore_legacy() {
+    fn dma_gate_allows_only_absent_hardware_to_restore_legacy() {
         let probing = IommuGateState::Legacy
             .begin_probe()
             .expect("legacy begins probing");
@@ -731,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_dma_gate_requires_verified_hooks_before_active_commit() {
+    fn dma_gate_requires_verified_hooks_before_active_commit() {
         let probing = IommuGateState::Legacy
             .begin_probe()
             .expect("legacy begins probing");
@@ -744,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_dma_hook_registration_rejects_conflicting_identity() {
+    fn dma_hook_registration_rejects_conflicting_identity() {
         let expected = IommuOps {
             kernel_domain_id: 0,
             map_range: map_a,

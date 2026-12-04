@@ -107,7 +107,7 @@
 //! while the registry read lock is already held on the same CPU (migration helpers
 //! keep the target `Arc`s alive instead of holding the registry across calls).
 //!
-//! RF178-12 exception-path rule: synchronous user-stack #PF growth holds
+//! exception-path rule: synchronous user-stack #PF growth holds
 //! `Process -> MmState` while probing cgroup, PT, and buddy state, but every
 //! lower-level acquisition is try-only. The fixed cgroup ancestry and limit
 //! snapshots are captured and all Level-5 guards are dropped before PT_LOCK;
@@ -116,7 +116,7 @@
 //! closed but can never wait and complete a lock cycle. USER_MODE proves it did
 //! not interrupt a kernel thread already holding one of these locks.
 //!
-//! D2-ARC ProcessRegistryTransaction rule: `process::with_process_registry_txn`
+//! ProcessRegistryTransaction rule: `process::with_process_registry_txn`
 //! is the ONLY sanctioned way to observe PROCESS_TABLE (Level 5) while a
 //! `Process::inner` (Level 5) is already held (generalizing the R181-3 exception).
 //! ALL acquisition inside it is try-only and fail-closed — Contention aborts and
@@ -141,7 +141,7 @@
 //! (process.rs) is unchanged and stricter for that path.
 //! | ENDPOINT_REGISTRY | ipc/ipc.rs | 7 | Mutex<HashMap> | Global |
 //! | VGA_BUFFER | drivers/vga_buffer.rs | 8 | Mutex | Global |
-//! | SERIAL_OWNER_CPU | drivers/vga_buffer.rs | 8 (terminal leaf) | owner-CPU word, IRQs masked while held (TD-SERIAL-1) | Global |
+//! | SERIAL_OWNER_CPU | drivers/vga_buffer.rs | 8 (terminal leaf) | owner-CPU word, IRQs masked while held | Global |
 //! | AUDIT_RING | audit/lib.rs | 9 | Mutex | Global |
 //! | RNG_STATE | security/rng.rs | 9 | Mutex | Global |
 //!
@@ -172,10 +172,10 @@
 //!   first dropping the `conns` guard.
 //! - `per_ns_syn_counts` is ONLY taken while `listen.lock` is held (queue_syn /
 //!   take_syn) OR in the listener-close drain's deferred `dec_ns_syn_by`, placed
-//!   in the same proven safe context as `dec_ns_count` (R76-3). Pure leaf.
+//!   in the same proven safe context as `dec_ns_count`. Pure leaf.
 //! - The root namespace (`NamespaceId(0)`, the host) is exempt from all three
 //!   budgets; only non-root tenants are charged.
-//! - `per_ns_send_bytes` (J2-6) is taken ONLY while `sock.tcp` is held (the
+//! - `per_ns_send_bytes` is taken ONLY while `sock.tcp` is held (the
 //!   tcp_send reserve + the 7 ESTABLISHED/FIN-state ACK reconciles + the
 //!   apply_ack_and_cc caller reconcile + the cleanup_tcp_connection pre-null
 //!   uncharge), OR in `impl Drop for SocketState` via `self.tcp.get_mut()` with
@@ -187,7 +187,7 @@
 //!   mirror lets teardown uncharge the exact outstanding amount even though the
 //!   byte total is a VARIABLE quantity, so no per-ns bytes leak when a TCB is
 //!   freed without passing through `handle_ack`.
-//! - `per_ns_recv_bytes` (J2-4) follows the SAME leaf discipline, taken only under
+//! - `per_ns_recv_bytes` follows the SAME leaf discipline, taken only under
 //!   `sock.tcp` (the RX gate/reconcile sites + the tcp_recv drain) or lock-free in
 //!   `impl Drop`. It is a SOFT cap: the decide-only `try_charge_ns_recv_gate`
 //!   releases the leaf before the buffer mutation + `reconcile_ns_recv`, so the
@@ -195,7 +195,7 @@
 //!   amount; it never under-counts (no isolation bypass). The send and recv leaves
 //!   are independent siblings under `sock.tcp` — a path may take both, but only
 //!   ever `sock.tcp > {send|recv}` leaf, never leaf > leaf, so no new cycle.
-//! - `port_uncharge_pending` (J2-8) is a Level-8 leaf taken at the fold-by-cgid
+//! - `port_uncharge_pending` is a Level-8 leaf taken at the fold-by-cgid
 //!   `enqueue_port_uncharge` choke-points (most under a binding lock
 //!   `tcp_bindings`/`udp_bindings`, though some producers enqueue just AFTER
 //!   dropping it) AND standalone in `drain_deferred_port_uncharges`. It acquires
@@ -207,7 +207,7 @@
 //!   lock-free *while held*, but it is the GATE for a DEFERRED L5 acquire that must
 //!   NEVER run under a binding lock or in IRQ context — the deferred-queue design
 //!   exists precisely to move that L5 work into a safe process-context point
-//!   (R169-3 forced-drain-at-delete, R169-5 IRQs-enabled AP drain). Categorizing it
+//!   forced-drain-at-delete, R169-5 IRQs-enabled AP drain). Categorizing it
 //!   as a plain "takes no further lock" leaf (without this deferred-L5 caveat)
 //!   would understate the contract.
 //!
@@ -372,7 +372,7 @@ impl LockLevel {
 }
 
 // ============================================================================
-// E.4 Lockdep: Lock Class Key
+// Lockdep: Lock Class Key
 // ============================================================================
 
 /// Identifier for a lock class (per lock type/site).
@@ -402,7 +402,7 @@ impl LockClassKey {
 pub const MAX_LOCK_DEPTH: usize = 32;
 
 // ============================================================================
-// E.4 Lockdep: LockdepMutex Wrapper
+// Lockdep: LockdepMutex Wrapper
 // ============================================================================
 
 /// Lockdep-aware mutex wrapper around `spin::Mutex`.
@@ -599,7 +599,7 @@ impl<'a, T> DerefMut for LockdepMutexGuard<'a, T> {
 }
 
 // ============================================================================
-// E.4 Lockdep: RwLock Wrapper
+// Lockdep: RwLock Wrapper
 // ============================================================================
 
 /// Lockdep-aware reader/writer lock.
@@ -784,7 +784,7 @@ impl<T> DerefMut for LockdepRwLockWriteGuard<'_, T> {
 }
 
 // ============================================================================
-// E.4 Lockdep: Per-CPU Lock Tracking (Debug Builds)
+// Lockdep: Per-CPU Lock Tracking (Debug Builds)
 // ============================================================================
 
 #[cfg(debug_assertions)]
@@ -925,7 +925,7 @@ pub mod lock_tracking {
     static HELD: CpuLocal<LockStack> = CpuLocal::new(LockStack::new);
 
     // ========================================================================
-    // R72: Optional Dependency Graph Tracking (debug builds + feature flag)
+    // Optional Dependency Graph Tracking (debug builds + feature flag)
     // ========================================================================
 
     /// Lock dependency graph for cycle detection.
@@ -1113,7 +1113,7 @@ pub mod lock_tracking {
 }
 
 // ============================================================================
-// E.4 Lockdep: No-op Implementation (Release Builds)
+// Lockdep: No-op Implementation (Release Builds)
 // ============================================================================
 
 #[cfg(not(debug_assertions))]

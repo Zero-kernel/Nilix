@@ -63,7 +63,7 @@ pub const IPI_VECTOR_HALT: u8 = 0xFC;
 /// Used by the profiler to sample CPU state. The target CPU should
 /// record its current RIP and stack trace.
 ///
-/// R120-3 FIX: Moved from 0xFD to 0xFA to free 0xFD for PANIC (which
+/// Moved from 0xFD to 0xFA to free 0xFD for PANIC (which
 /// was previously 0xFF, conflicting with the LAPIC SIVR spurious vector).
 pub const IPI_VECTOR_PROFILE: u8 = 0xFA;
 
@@ -78,7 +78,7 @@ pub const IPI_VECTOR_TLB_SHOOTDOWN: u8 = 0xFE;
 /// Sent when a CPU panics to notify all other CPUs. Target CPUs should
 /// stop normal execution, save state, and wait in a safe halt loop.
 ///
-/// R120-3 FIX: Moved from 0xFF to 0xFD. Vector 0xFF is reserved for
+/// Moved from 0xFF to 0xFD. Vector 0xFF is reserved for
 /// the LAPIC SIVR (spurious interrupt vector) and must not be shared
 /// with any IPI — the CPU cannot distinguish a spurious interrupt from
 /// an IPI on the same vector, and spurious interrupts must not receive EOI.
@@ -215,7 +215,7 @@ fn bump_stat(ipi_type: IpiType, count: u64) {
 /// # Implementation
 ///
 /// Uses LAPIC ICR (Interrupt Command Register) to send the IPI:
-/// 1. Check if target CPU is fully online (R68-6 FIX)
+/// 1. Check if target CPU is fully online
 /// 2. Look up target CPU's LAPIC ID from cpu_local mapping
 /// 3. Call apic::send_ipi_raw with the vector and FIXED delivery mode
 /// 4. Update statistics
@@ -228,7 +228,7 @@ fn bump_stat(ipi_type: IpiType, count: u64) {
 /// have LAPIC IDs but no IDT/handler) would cause lost IPIs.
 #[inline]
 pub fn send_ipi(target_cpu: usize, ipi_type: IpiType) {
-    // R68-6 FIX: Check online status before sending.
+    // Check online status before sending.
     // A CPU with a registered LAPIC ID but not yet marked online is still
     // in the initialization phase and cannot handle IPIs properly.
     if !is_cpu_online(target_cpu) {
@@ -341,7 +341,7 @@ pub fn broadcast_panic() {
 
 /// LAPIC memory-mapped register base address (default).
 ///
-/// R169-L7 FIX: derived from the single source of truth in `cpu_local` rather
+/// Derived from the single source of truth in `cpu_local` rather
 /// than re-declaring the `0xFEE0_0000` literal. The runtime authority is
 /// `cpu_local::LAPIC_MMIO_BASE`; IPIs are sent via `apic::send_ipi_raw`, which
 /// reads that base through `apic::lapic_write`, so this constant is only the

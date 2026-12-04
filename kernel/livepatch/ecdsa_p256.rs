@@ -141,7 +141,7 @@ fn ensure_kat() -> bool {
 
     // Slow path: KAT not yet complete.
     //
-    // R94-1 FIX: Never spin_loop() waiting for another thread. On single-core or
+    // Never spin_loop() waiting for another thread. On single-core or
     // with strict priority scheduling, spinning deadlocks the system. Instead, each
     // caller runs KAT independently and attempts to publish the result.
 
@@ -254,7 +254,7 @@ fn run_kat() -> bool {
         return false;
     }
 
-    // R94-2 FIX: Negative KATs to ensure verifier is not fail-open.
+    // Negative KATs to ensure verifier is not fail-open.
     //
     // If verify_prehash_unchecked regresses to always return Ok(), these tests catch it.
     // Both must fail for the KAT to pass.

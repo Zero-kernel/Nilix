@@ -84,7 +84,7 @@ pub(super) struct UserSeccompInsn {
     pub(super) arg2: u64,
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 32] = [(); core::mem::size_of::<UserSeccompInsn>()];
 
 /// User-space seccomp program header
@@ -100,7 +100,7 @@ pub(super) struct UserSeccompProg {
     pub(super) filter: u64, // Using u64 instead of *const for safe Copy
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<UserSeccompProg>()];
 
 // ============================================================================
@@ -125,7 +125,7 @@ pub(super) struct OpenHow {
     pub(super) resolve: u64,
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 24] = [(); core::mem::size_of::<OpenHow>()];
 
 /// struct timeval (Linux ABI)
@@ -136,7 +136,7 @@ pub(super) struct TimeVal {
     pub(super) tv_usec: i64,
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<TimeVal>()];
 
 /// struct timespec (Linux ABI)
@@ -147,7 +147,7 @@ pub(super) struct TimeSpec {
     pub(super) tv_nsec: i64,
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<TimeSpec>()];
 
 /// struct itimerval (Linux x86_64 ABI, 32 bytes, N2.6b)
@@ -212,7 +212,7 @@ const _: [(); 16] = [(); core::mem::offset_of!(SigEvent, sigev_notify_tid)];
 
 /// struct utsname (Linux ABI, fixed-size strings)
 ///
-/// D2-ABI-STAT-LAYOUT (LOW leg): Linux `new_utsname` is 6 x [u8;65] = 390
+/// (LOW leg): Linux `new_utsname` is 6 x [u8;65] = 390
 /// bytes INCLUDING `domainname`. The former 5-field 325-byte layout left the
 /// caller's last 65 bytes unwritten (musl/glibc buffers are 390B), i.e.
 /// domainname read back as uninitialized user stack. Enforced by abi-check.
@@ -240,7 +240,7 @@ impl Default for UtsName {
     }
 }
 
-// H.0.1-3: Compile-time ABI size assertion (Linux new_utsname).
+// Compile-time ABI size assertion (Linux new_utsname).
 const _: [(); 390] = [(); core::mem::size_of::<UtsName>()];
 
 /// Linux dirent64 layout for getdents64 syscall
@@ -255,7 +255,7 @@ pub(super) struct LinuxDirent64 {
 
 // The Rust object includes five bytes of tail padding, but Linux places the
 // flexible `d_name[]` tail immediately after `d_type` at byte offset 19.
-// R180-25: never use size_of::<LinuxDirent64>() as the wire tail offset.
+// Never use size_of::<LinuxDirent64>() as the wire tail offset.
 const _: [(); 24] = [(); core::mem::size_of::<LinuxDirent64>()];
 pub const LINUX_DIRENT64_NAME_OFFSET: usize = core::mem::offset_of!(LinuxDirent64, d_type) + 1;
 const _: [(); 19] = [(); LINUX_DIRENT64_NAME_OFFSET];
@@ -411,7 +411,7 @@ pub(super) struct SockAddrIn {
     pub(super) sin_zero: [u8; 8],
 }
 
-// H.0.1-3: Compile-time ABI size assertion.
+// Compile-time ABI size assertion.
 const _: [(); 16] = [(); core::mem::size_of::<SockAddrIn>()];
 const _: [(); 4] = [(); core::mem::offset_of!(SockAddrIn, sin_addr)];
 const _: [(); 4] = [(); core::mem::align_of::<SockAddrIn>()];
@@ -438,7 +438,7 @@ impl SockAddrIn {
     }
 }
 
-/// R180-24/R180-25 byte-level Linux ABI oracle.
+/// byte-level Linux ABI oracle.
 ///
 /// This is intentionally independent of the bundled userspace wrappers. It
 /// pins the native x86_64 `sa_family_t` bytes, network-order port/address bytes,
@@ -793,7 +793,7 @@ impl crate::process::FileOps for SocketFile {
     }
 
     fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
-        // RF180-37: allocate/admit the exact-lifetime outer owner before
+        // allocate/admit the exact-lifetime outer owner before
         // incrementing socket ownership. Finalization is infallible, so no
         // compensating refcount rollback is needed under Process.
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
@@ -843,7 +843,7 @@ impl crate::process::FileOps for SocketFile {
         "SocketFile"
     }
 
-    // M0-6 poll/select: classify a socket fd for the readiness probe. Carries ONLY
+    // poll/select: classify a socket fd for the readiness probe. Carries ONLY
     // the Copy ids (cap_id, socket_id) — NEVER an Arc<SocketState> — so the probe
     // pass re-resolves the socket fresh each tick under no lock and a Drop-bearing
     // TCB is never parked here. Without this override the fd would fall through to
@@ -914,7 +914,7 @@ impl Drop for SocketFile {
     }
 }
 
-/// N4.1: `AF_UNIX` socket file descriptor wrapper for `fd_table`.
+/// `AF_UNIX` socket file descriptor wrapper for `fd_table`.
 ///
 /// 24 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
 /// Caches a `Weak<UnixSocketState>` so hot `read`/`write`/`sendto`/`recvfrom`
@@ -1104,7 +1104,7 @@ impl Drop for UnixSocketFile {
     }
 }
 
-/// N4.2: `epoll(7)` file descriptor wrapper for `fd_table`.
+/// `epoll(7)` file descriptor wrapper for `fd_table`.
 ///
 /// 24 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
 /// Carries a cached `Option<Arc<EpollInstance>>` so `epoll_wait`/`epoll_ctl`
@@ -1276,7 +1276,7 @@ impl Drop for EpollFile {
     }
 }
 
-/// N4.3: `eventfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
+/// `eventfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
 pub struct EventFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub eventfd_id: u64,
@@ -1453,7 +1453,7 @@ impl Drop for EventFdFile {
     }
 }
 
-/// N4.3: `timerfd(2)` file descriptor wrapper for `fd_table` (16B inline SBO).
+/// `timerfd(2)` file descriptor wrapper for `fd_table` (16B inline SBO).
 pub struct TimerFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub timerfd_id: u64,
@@ -1617,7 +1617,7 @@ impl Drop for TimerFdFile {
     }
 }
 
-/// N4.3: `signalfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
+/// `signalfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
 pub struct SignalFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub signalfd_id: u64,
@@ -1794,7 +1794,7 @@ impl Drop for SignalFdFile {
     }
 }
 
-/// Wave 3: File descriptor wrapper for `pidfd_open(2)` instances.
+/// File descriptor wrapper for `pidfd_open(2)` instances.
 pub struct PidFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub pidfd_id: u64,
@@ -1944,7 +1944,7 @@ impl Drop for PidFdFile {
     }
 }
 
-/// N4.4: Linux `struct rseq` 32-byte fixed header prefix (`ORIG_RSEQ_SIZE = 32`,
+/// Linux `struct rseq` 32-byte fixed header prefix (`ORIG_RSEQ_SIZE = 32`,
 /// 32-byte aligned, `<linux/rseq.h>`).
 ///
 /// Field offsets match Linux x86-64 ABI (`cpu_id_start@0`, `cpu_id@4`,
@@ -1964,7 +1964,7 @@ pub struct RseqAbi {
 const _: () = assert!(core::mem::size_of::<RseqAbi>() == 32);
 const _: () = assert!(core::mem::align_of::<RseqAbi>() == 32);
 
-/// N4.4: Linux `struct rseq_cs` (32 bytes, 32-byte aligned, `<linux/rseq.h>`).
+/// Linux `struct rseq_cs` (32 bytes, 32-byte aligned, `<linux/rseq.h>`).
 #[repr(C, align(32))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RseqCs {
@@ -1978,7 +1978,7 @@ pub struct RseqCs {
 const _: () = assert!(core::mem::size_of::<RseqCs>() == 32);
 const _: () = assert!(core::mem::align_of::<RseqCs>() == 32);
 
-/// N4.4: Linux `struct clone_args` for `clone3(2)` (88 bytes, align 8, `<linux/sched.h>`).
+/// Linux `struct clone_args` for `clone3(2)` (88 bytes, align 8, `<linux/sched.h>`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CloneArgs {
@@ -1999,7 +1999,7 @@ const _: () = assert!(core::mem::size_of::<CloneArgs>() == 88);
 const _: () = assert!(core::mem::align_of::<CloneArgs>() == 8);
 
 // ============================================================================
-// Wave 6: InotifyFile & FanotifyFile (FileOps + OwnedPollProbe + OwnedDirectRw)
+// InotifyFile & FanotifyFile (FileOps + OwnedPollProbe + OwnedDirectRw)
 // ============================================================================
 
 /// File descriptor wrapper for an `inotify(7)` instance.
@@ -2373,7 +2373,7 @@ impl Drop for FanotifyFile {
 }
 
 // ============================================================================
-// Wave 7: MqFile (POSIX Message Queue FD with FileOps + OwnedPollProbe)
+// MqFile (POSIX Message Queue FD with FileOps + OwnedPollProbe)
 // ============================================================================
 
 /// Open file description for a POSIX message queue (`mq_open(2)`).
@@ -2536,7 +2536,7 @@ impl Drop for MqFile {
 }
 
 // ============================================================================
-// Wave 8: New Mount API File Descriptors (`FsContextFile`, `MountTreeFile`)
+// New Mount API File Descriptors (`FsContextFile`, `MountTreeFile`)
 // ============================================================================
 
 /// Mutable configuration state behind an `fsopen(430)` / `fspick(433)` FD.

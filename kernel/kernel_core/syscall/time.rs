@@ -30,7 +30,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
     }
 
     // 计算睡眠时间(毫秒)
-    // R172-20 FIX: round UP to >= 1ms for any nonzero request. The old truncating
+    // Round UP to >= 1ms for any nonzero request. The old truncating
     // sec*1000 + nsec/1_000_000 made a sub-ms sleep a no-op (usleep -> userspace busy-spin)
     // and under-slept non-whole-ms requests, violating POSIX "sleep at LEAST the requested
     // time". Compute total ns (checked), then ceil-divide to ms.
@@ -47,7 +47,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
             .max(1)
     };
 
-    // R42-3 FIX: Yield CPU during sleep to prevent busy-wait DoS (HLT to next timer tick).
+    // Yield CPU during sleep to prevent busy-wait DoS (HLT to next timer tick).
     let start = crate::time::get_ticks();
     let fresh_deadline = start.saturating_add(total_ms);
     let deadline_tick = current_pid()
@@ -55,7 +55,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
         .map_or(fresh_deadline, |saved| saved.min(fresh_deadline));
     let mut interrupted = false;
     while crate::time::get_ticks() < deadline_tick {
-        // R172-10 FIX: honor a pending kill + deliverable handler signal EACH iteration. The
+        // Honor a pending kill + deliverable handler signal EACH iteration. The
         // old loop never checked, so a Running task in nanosleep ignored SIGKILL / OOM-kill /
         // ns-init-death cascade AND any handler signal for the entire sleep window
         // (uninterruptible, defeating the deferred-kill model that only fires at the RPL==3
@@ -88,7 +88,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
         }
     }
 
-    // R172-10/20 FIX: report the REMAINING time on EINTR (POSIX), 0 on normal completion.
+    // Report the REMAINING time on EINTR (POSIX), 0 on normal completion.
     if !rem.is_null() {
         let remaining_ms = if interrupted {
             deadline_tick.saturating_sub(crate::time::get_ticks())
@@ -184,7 +184,7 @@ pub(super) fn timeval_pair_to_ns(sec: i64, usec: i64) -> Result<u64, SyscallErro
         .saturating_add((usec as u64).saturating_mul(1_000)))
 }
 
-/// N2.6b: Read the nanosecond timestamp for a supported `CLOCK_*` id.
+/// Read the nanosecond timestamp for a supported `CLOCK_*` id.
 #[inline]
 pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
     match clockid {
@@ -196,7 +196,7 @@ pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
     }
 }
 
-/// N2.6b: Map a `clockid` accepted by `timer_create` / `clock_nanosleep` to `TimerClock`.
+/// Map a `clockid` accepted by `timer_create` / `clock_nanosleep` to `TimerClock`.
 #[inline]
 pub(super) fn clockid_to_timer_clock(
     clockid: i32,
@@ -224,7 +224,7 @@ pub(super) fn startup_clockid_supported(clockid: i32) -> bool {
 
 /// sys_clock_gettime - high-resolution clock query (syscall 228).
 ///
-/// N2.6b: `CLOCK_REALTIME` / `CLOCK_REALTIME_COARSE` return wall-clock Unix
+/// `CLOCK_REALTIME` / `CLOCK_REALTIME_COARSE` return wall-clock Unix
 /// epoch nanoseconds (seeded from CMOS RTC at boot); monotonic/boottime clocks
 /// return nanosecond monotonic uptime (HPET 64-bit counter with 1 kHz fallback).
 pub(super) fn sys_clock_gettime(clockid: i32, tp: *mut TimeSpec) -> SyscallResult {
@@ -475,7 +475,7 @@ pub(super) fn sys_clock_nanosleep(
 }
 
 // ============================================================================
-// N2.6b: Interval Timers (`alarm`, `getitimer`, `setitimer`) & POSIX Timers
+// Interval Timers (`alarm`, `getitimer`, `setitimer`) & POSIX Timers
 // ============================================================================
 
 pub(super) const ITIMER_REAL: i32 = 0;
@@ -979,7 +979,7 @@ pub(super) fn sys_gettimeofday(tv: *mut TimeVal, _tz: usize) -> SyscallResult {
 }
 
 #[cfg(test)]
-mod n2_6b_timer_tests {
+mod timer_tests {
     use super::*;
     use crate::time::{
         advance_expired_timer, cleanup_all_timers_for_process, cleanup_posix_timers_for_exec,
@@ -989,7 +989,7 @@ mod n2_6b_timer_tests {
     };
 
     #[test]
-    fn n2_6b_nanosecond_conversions_and_alarm_rounding() {
+    fn nanosecond_conversions_and_alarm_rounding() {
         let ts = timespec_from_ns(1_795_838_400_123_456_789);
         assert_eq!(ts.tv_sec, 1_795_838_400);
         assert_eq!(ts.tv_nsec, 123_456_789);
@@ -1018,7 +1018,7 @@ mod n2_6b_timer_tests {
     }
 
     #[test]
-    fn n2_6b_clock_resolution_and_abstime_deadline_math() {
+    fn clock_resolution_and_abstime_deadline_math() {
         assert_eq!(crate::time::clock_resolution_ns(true), 1_000_000);
         assert!(crate::time::clock_resolution_ns(false) >= 1);
         assert_eq!(
@@ -1059,7 +1059,7 @@ mod n2_6b_timer_tests {
     }
 
     #[test]
-    fn n2_6b_real_itimer_and_overrun_advancement() {
+    fn real_itimer_and_overrun_advancement() {
         let tgid = 910_001usize;
         cleanup_all_timers_for_process(tgid);
         assert_eq!(get_real_itimer(tgid), (0, 0));
@@ -1084,7 +1084,7 @@ mod n2_6b_timer_tests {
     }
 
     #[test]
-    fn n2_6b_posix_timers_quota_lifecycle_and_exec_cleanup() {
+    fn posix_timers_quota_lifecycle_and_exec_cleanup() {
         let tgid = 910_002usize;
         cleanup_all_timers_for_process(tgid);
 

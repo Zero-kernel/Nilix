@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use mm::HeapClass;
 use spin::Mutex;
 
-/// Wave 8: One node of a detached mount tree captured by `open_tree(OPEN_TREE_CLONE)`.
+/// One node of a detached mount tree captured by `open_tree(OPEN_TREE_CLONE)`.
 struct PinnedMountNode {
     parent_idx: Option<usize>,
     covered_inode: Option<Arc<dyn Inode>>,
@@ -20,7 +20,7 @@ struct PinnedMountNode {
     propagation: u32,
 }
 
-/// Wave 8: Pinned mount-tree snapshot owned by a detached `MountTreeFile` descriptor.
+/// Pinned mount-tree snapshot owned by a detached `MountTreeFile` descriptor.
 struct PinnedMountTree {
     nodes: mm::AdmittedVec<PinnedMountNode>,
 }
@@ -3907,7 +3907,7 @@ impl Vfs {
         )
     }
 
-    /// N2.1 + N2.4 + N4: Read an executable file directly into a page-backed
+    /// + N4: Read an executable file directly into a page-backed
     /// [`kernel_core::ExecImage`] while capturing `S_ISUID` / `S_ISGID` inode
     /// bits, the symlink-resolved display path, and a pinned VFS file handle
     /// for `/proc/[pid]/exe`.
@@ -3928,7 +3928,7 @@ impl Vfs {
         })
     }
 
-    /// Wave 3: `execveat(322)` VFS reader supporting `dirfd`, `AT_EMPTY_PATH`
+    /// `execveat(322)` VFS reader supporting `dirfd`, `AT_EMPTY_PATH`
     /// (including anonymous `memfd_create` descriptors), and `AT_SYMLINK_NOFOLLOW`.
     pub fn read_file_for_exec_at_image(
         &self,
@@ -3950,7 +3950,7 @@ impl Vfs {
             FinalLink::Return
         };
 
-        // P1-1 & P1-2 FIX: When `AT_EMPTY_PATH` is requested with an empty pathname
+        // When `AT_EMPTY_PATH` is requested with an empty pathname
         // on an explicit `dirfd`, inspect the descriptor directly so:
         //  - Non-VFS descriptors (pipe/socket/eventfd/pidfd) return `EACCES` (not `ENOTDIR`),
         //  - Unmounted anonymous files (`memfd_create`, where `pinned_mount().is_none()`)
@@ -4046,7 +4046,7 @@ impl Vfs {
             }
         }
         let stat = target_inode.stat().map_err(fs_error_to_syscall)?;
-        // P1-2 FIX: Linux execveat(2) returns ELOOP for both `AT_SYMLINK_NOFOLLOW`
+        // Linux execveat(2) returns ELOOP for both `AT_SYMLINK_NOFOLLOW`
         // on a symlink AND `AT_EMPTY_PATH` on an `O_PATH | O_NOFOLLOW` symlink fd.
         if stat.mode.is_symlink() {
             return Err(SyscallError::ELOOP);
@@ -4216,7 +4216,7 @@ impl Vfs {
         result
     }
 
-    /// N2.7: Render active mounts in the caller's mount namespace and root view
+    /// Render active mounts in the caller's mount namespace and root view
     /// for `/proc/mounts`.
     pub(crate) fn render_mounts(&self) -> Result<mm::AdmittedString, FsError> {
         let context = OperationContext::current()?;
@@ -4402,7 +4402,7 @@ impl Vfs {
                     {
                         Err(replacement)
                     } else {
-                        // GAP-5 slice 2: the snapshot check and the store share one handle
+                        // The snapshot check and the store share one handle
                         // critical section, so a CLONE_FS sharer's chdir cannot interleave.
                         proc.fs.replace_if_matches(&context.fs, replacement)
                     }
@@ -4423,7 +4423,7 @@ impl Vfs {
     }
 
     // ========================================================================
-    // N2.3: General dirfd resolution, *at family, fchdir, truncate, setattr
+    // General dirfd resolution, *at family, fchdir, truncate, setattr
     //       (chmod/chown/utimensat), hard links, statx, statfs/fstatfs
     // ========================================================================
 
@@ -4557,7 +4557,7 @@ impl Vfs {
         Ok((stat, resolved.mount.id))
     }
 
-    /// Wave 6: Resolve `(dirfd, path_opt, at_flags)` to `(ResolvedPath, Stat, OperationContext)`
+    /// Resolve `(dirfd, path_opt, at_flags)` to `(ResolvedPath, Stat, OperationContext)`
     /// for `xattr` and `inotify`/`fanotify` watch registration.
     fn resolve_xattr_or_watch_target(
         &self,
@@ -4590,7 +4590,7 @@ impl Vfs {
         Ok((resolved, stat, context))
     }
 
-    /// Wave 6: Resolve a watch target for `inotify_add_watch(2)` / `fanotify_mark(2)`.
+    /// Resolve a watch target for `inotify_add_watch(2)` / `fanotify_mark(2)`.
     /// Enforces DAC read permission and LSM read mediation (`MAY_READ = 4`) on the
     /// resolved target inode, returning `(fs_id, mount_id, ino, is_dir)`.
     pub fn resolve_watch_target(
@@ -4617,7 +4617,7 @@ impl Vfs {
         ))
     }
 
-    /// Wave 6: Materialize a read-only `FMODE_NONOTIFY` `FileDescriptor` for
+    /// Materialize a read-only `FMODE_NONOTIFY` `FileDescriptor` for
     /// an FD-reporting `fanotify(7)` event.
     pub fn open_fanotify_event_fd(
         &self,
@@ -4639,7 +4639,7 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)
     }
 
-    /// Wave 6: `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
+    /// `setxattr` / `lsetxattr` / `fsetxattr` / `setxattrat`.
     pub fn xattr_set_at(
         &self,
         dirfd: i32,
@@ -4699,7 +4699,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Wave 6: `getxattr` / `lgetxattr` / `fgetxattr` / `getxattrat`.
+    /// `getxattr` / `lgetxattr` / `fgetxattr` / `getxattrat`.
     pub fn xattr_get_at(
         &self,
         dirfd: i32,
@@ -4744,7 +4744,7 @@ impl Vfs {
         store_getxattr(resolved.inode.fs_id(), stat.ino, name, dst)
     }
 
-    /// Wave 6: `listxattr` / `llistxattr` / `flistxattr` / `listxattrat`.
+    /// `listxattr` / `llistxattr` / `flistxattr` / `listxattrat`.
     pub fn xattr_list_at(
         &self,
         dirfd: i32,
@@ -4771,7 +4771,7 @@ impl Vfs {
         store_listxattr(resolved.inode.fs_id(), stat.ino, include_trusted, dst)
     }
 
-    /// Wave 6: `removexattr` / `lremovexattr` / `fremovexattr` / `removexattrat`.
+    /// `removexattr` / `lremovexattr` / `fremovexattr` / `removexattrat`.
     pub fn xattr_remove_at(
         &self,
         dirfd: i32,
@@ -4829,7 +4829,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// N4.1: Resolve a pathname `AF_UNIX` target inode, verify `S_IFSOCK`, and
+    /// Resolve a pathname `AF_UNIX` target inode, verify `S_IFSOCK`, and
     /// enforce full Linux DAC write permission (host-mapped UID/GID +
     /// supplementary groups) plus LSM file permission on that exact inode.
     ///
@@ -4863,7 +4863,7 @@ impl Vfs {
         Ok(Some(stat))
     }
 
-    /// N4.1: Rollback helper for `AF_UNIX` `bind(2)` — unlink `input` ONLY if
+    /// Rollback helper for `AF_UNIX` `bind(2)` — unlink `input` ONLY if
     /// the directory entry still refers to `expected_ino`. If another task has
     /// already removed or replaced the path with a different inode, leave it
     /// untouched and return `Ok(())`.
@@ -5598,7 +5598,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Wave 8: `fchroot(472)` - change root directory to an open directory FD.
+    /// `fchroot(472)` - change root directory to an open directory FD.
     pub fn fchroot(&self, fd: i32) -> Result<(), FsError> {
         const CAP_SYS_CHROOT: u32 = 18;
         let context = OperationContext::current()?;
@@ -5681,7 +5681,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Wave 8: Resolve `(dirfd, path, follow, empty_path)` into a canonical
+    /// Resolve `(dirfd, path, follow, empty_path)` into a canonical
     /// absolute path string within the caller's process root (used by `fspick`,
     /// `open_tree(OPEN_TREE_CLONE)`, and `move_mount`).
     pub fn resolve_mount_path_at(
@@ -5744,7 +5744,7 @@ impl Vfs {
         })
     }
 
-    /// Wave 8: `mount_setattr(442)` - update per-mount flags and propagation.
+    /// `mount_setattr(442)` - update per-mount flags and propagation.
     #[allow(clippy::too_many_arguments)]
     pub fn mount_setattr_at(
         &self,
@@ -5880,7 +5880,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Wave 8: `listmount(458)` - enumerate mount IDs in caller's mount namespace.
+    /// `listmount(458)` - enumerate mount IDs in caller's mount namespace.
     pub fn listmount_ns(
         &self,
         mnt_id: u64,
@@ -5938,7 +5938,7 @@ impl Vfs {
         Ok(written)
     }
 
-    /// Wave 8: `statmount(457)` - populate Linux 512-byte `struct statmount` header
+    /// `statmount(457)` - populate Linux 512-byte `struct statmount` header
     /// plus trailing NUL-terminated string buffer for `mnt_id` in caller's namespace.
     pub fn statmount_ns(
         &self,
@@ -6148,7 +6148,7 @@ impl Vfs {
         Ok(total_size)
     }
 
-    /// Wave 8: `file_getattr(468)` - get extended fsxattr attributes on an inode.
+    /// `file_getattr(468)` - get extended fsxattr attributes on an inode.
     pub fn file_getattr_at(
         &self,
         dirfd: i32,
@@ -6170,7 +6170,7 @@ impl Vfs {
         ))
     }
 
-    /// Wave 8: `file_setattr(469)` - set extended fsxattr attributes on an inode.
+    /// `file_setattr(469)` - set extended fsxattr attributes on an inode.
     pub fn file_setattr_at(
         &self,
         dirfd: i32,
@@ -6207,7 +6207,7 @@ impl Vfs {
         crate::xattr::store_file_setattr(resolved.inode.fs_id(), stat.ino, *attr)
     }
 
-    /// Wave 8: Capture a pinned detached mount tree snapshot at `open_tree(OPEN_TREE_CLONE)` time.
+    /// Capture a pinned detached mount tree snapshot at `open_tree(OPEN_TREE_CLONE)` time.
     ///
     /// Pins the resolved mount (and, when `recursive` is true, its descendants
     /// and their exact mountpoint inodes) so subsequent renames at the source
@@ -6321,7 +6321,7 @@ impl Vfs {
         .map_err(crate::manager::fs_error_to_syscall)
     }
 
-    /// Wave 8: Attach a pinned detached mount tree (from `open_tree(OPEN_TREE_CLONE)`)
+    /// Attach a pinned detached mount tree (from `open_tree(OPEN_TREE_CLONE)`)
     /// onto `(to_dfd, to_path)`.
     pub fn attach_mount_tree_at(
         &self,
@@ -6471,7 +6471,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Wave 8: Move an existing mount (and its entire subtree) from `(from_dfd, from_path)`
+    /// Move an existing mount (and its entire subtree) from `(from_dfd, from_path)`
     /// to `(to_dfd, to_path)` atomically under `topology::write()`, preserving mount IDs.
     #[allow(clippy::too_many_arguments)]
     pub fn move_mount_at(
@@ -6645,7 +6645,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Wave 8: `cachestat(451)` - query page-cache residency statistics for an open regular FD.
+    /// `cachestat(451)` - query page-cache residency statistics for an open regular FD.
     ///
     /// Resolves the descriptor via `OperationContext::current()` without holding
     /// the process lock across `stat()` / LSM hooks, reports exact page residency
@@ -7368,7 +7368,7 @@ impl Vfs {
         ))
     }
 
-    /// ST-K4: an admitted snapshot of the filesystems visible in `ns`, each once.
+    /// An admitted snapshot of the filesystems visible in `ns`, each once.
     ///
     /// The owners keep every filesystem alive after the view lock is released,
     /// so a concurrent namespace retirement cannot invalidate the flush targets.
@@ -8716,7 +8716,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_exec_canonical_path_follows_symlinks_and_dotdot() {
+    fn exec_canonical_path_follows_symlinks_and_dotdot() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = fixture();
@@ -8759,7 +8759,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_proc_exe_stays_bound_across_replace_rename_and_unlink() {
+    fn proc_exe_stays_bound_across_replace_rename_and_unlink() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = fixture();
@@ -8942,7 +8942,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_proc_exe_openat2_ptrace_and_hardlink_unlink_contracts() {
+    fn proc_exe_openat2_ptrace_and_hardlink_unlink_contracts() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = fixture();
@@ -9441,7 +9441,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_relative_exec_succeeds_in_deep_directory_beyond_4096_bytes() {
+    fn relative_exec_succeeds_in_deep_directory_beyond_4096_bytes() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = fixture();
@@ -9634,7 +9634,7 @@ mod tests {
     }
 
     #[test]
-    fn wave4_mount_umount_flags_options_busy_and_expire() {
+    fn mount_umount_flags_options_busy_and_expire() {
         use kernel_core::SyscallError;
 
         let _serial = crate::HEAP_TEST_LOCK.lock();

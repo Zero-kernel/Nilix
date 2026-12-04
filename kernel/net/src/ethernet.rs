@@ -202,7 +202,7 @@ pub fn parse_ethernet(frame: &[u8]) -> Result<(EthHeader, &[u8]), EthError> {
 ///
 /// # Returns
 /// Complete Ethernet frame including header and payload
-// RF180-41 FIX: the returned wire owner holds aggregate admission until its
+// The returned wire owner holds aggregate admission until its
 // Ethernet backing allocation has actually been destroyed.
 pub fn build_ethernet_frame(
     dst: EthAddr,
@@ -261,7 +261,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rf180_41_ethernet_admission_failure_never_emits_a_runt_frame() {
+    fn ethernet_admission_failure_never_emits_a_runt_frame() {
         WirePacket::fail_next_admission_for_test();
         assert_eq!(
             try_build_ethernet_frame_from_parts(

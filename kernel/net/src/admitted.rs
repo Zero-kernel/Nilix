@@ -40,7 +40,7 @@ const WIRE_ENCAPSULATION_HEADROOM: usize = 80;
 
 #[cfg(test)]
 std::thread_local! {
-    /// RF180-41 REVIEW FIX: fault injection is scoped to the invoking test
+    /// REVIEW FIX: fault injection is scoped to the invoking test
     /// thread. A process-global flag let parallel builders consume another
     /// test's injected failure and made both positive and negative assertions
     /// nondeterministic.
@@ -50,7 +50,7 @@ std::thread_local! {
 /// An owned serialized packet whose allocator backing remains aggregate-admitted
 /// for its exact lifetime.
 ///
-/// RF180-41 FIX: production protocol builders must not return a merely fallible
+/// Production protocol builders must not return a merely fallible
 /// `Vec<u8>`. A successful allocator request is charged to `SocketPayload`
 /// before allocation, and the nested [`AdmittedVec`] destroys its backing before
 /// releasing that charge. The type intentionally does not implement `Clone`:
@@ -806,7 +806,7 @@ impl<K: Ord, V> AdmittedMap<K, V> {
         }
         // Admission conversion is fallible when the shared ledger detects a
         // corrupted reservation. Propagate the failure instead of panicking
-        // on a runtime publication path (U15-5/U23-2).
+        // on a runtime publication path.
         let replacement_charge = prepared
             .reservation
             .commit()
@@ -1065,7 +1065,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rf180_41_wire_owner_reports_charge_and_fault_is_retryable() {
+    fn wire_owner_reports_charge_and_fault_is_retryable() {
         mm::publish_heap_budgets();
 
         let packet = WirePacket::try_copy_from_slice(&[0x5a; 128])
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_multipart_bytes_and_in_place_prepend_are_exact() {
+    fn multipart_bytes_and_in_place_prepend_are_exact() {
         let mut packet = WirePacket::try_from_slices(&[&[1, 2], &[3, 4, 5]])
             .expect("multipart packet admission");
         assert_eq!(packet.as_slice(), &[1, 2, 3, 4, 5]);

@@ -143,7 +143,7 @@ impl core::fmt::Debug for FsContextState {
     }
 }
 
-/// GAP-5 slice 2: the root/cwd/umask bundle as an explicit handle. Shared by
+/// The root/cwd/umask bundle as an explicit handle. Shared by
 /// `Arc` under CLONE_FS, deep-copied otherwise. Lock order PCB -> handle
 /// (leaf); nothing is acquired while the handle is held and no IRQ path
 /// touches it. Displaced directory handles are returned to the caller so their

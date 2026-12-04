@@ -7,7 +7,7 @@
 //! - **Fork/Exec Semantics**: CLOEXEC/CLOFORK flags control inheritance
 //! - **IRQ-Safe**: All operations use spinlocks with interrupt disable
 //!
-//! # Security Note (R66-9)
+//! # Security Note
 //!
 //! The `CapTable` methods (`allocate`, `revoke`, `delegate`) are low-level APIs
 //! that do NOT call LSM hooks or emit audit events directly. This is intentional:
@@ -26,7 +26,7 @@
 //! LSM/audit-composed `AuthorizedCapReservation` in `kernel_core`. No syscall
 //! exposes [`CapTable::revoke`] or [`CapTable::delegate`] today: revocation
 //! happens only on internal paths (fd close refcount release, self-tests).
-//! R190-10/R190-1: a future user-initiated revoke or delegate syscall must
+//! A future user-initiated revoke or delegate syscall must
 //! call `lsm::hook_task_cap_modify` with `cap_op::REVOKE`/`cap_op::DELEGATE`
 //! first. Internal kernel paths (fork, exec, fd teardown) may bypass the hooks.
 //!
@@ -132,7 +132,7 @@ pub use types::{
 pub const DEFAULT_CAP_SLOTS: usize = 64;
 
 /// Maximum slots per capability table (prevents memory exhaustion).
-/// R30-1 FIX: Reduced from 65536 to 65535 to match u16 index range (0..65535).
+/// Reduced from 65536 to 65535 to match u16 index range (0..65535).
 pub const MAX_CAP_SLOTS: usize = 65535;
 
 // ============================================================================
@@ -184,7 +184,7 @@ struct CapTableInner {
     slots: Vec<Option<CapSlot>>,
 
     /// Free slot indices for fast allocation.
-    /// R29-4 FIX: Changed from u32 to u16 to match new CapId encoding.
+    /// Changed from u32 to u16 to match new CapId encoding.
     free: Vec<u16>,
 
     /// Lifetime charges for the exact retained vector capacities. The vectors
@@ -193,11 +193,11 @@ struct CapTableInner {
     free_charge: Option<HeapCharge>,
 
     /// Next generation counter (monotonically increasing).
-    /// R29-4 FIX: Extended from u32 to u64 (48 bits used, ~281 trillion allocations).
+    /// Extended from u32 to u64 (48 bits used, ~281 trillion allocations).
     /// Starts at 1; generation 0 is reserved for INVALID.
     next_generation: u64,
 
-    /// RF180-37: capability identities removed from `free` but not yet
+    /// Capability identities removed from `free` but not yet
     /// published in `slots`. A prepared socket/accept transaction owns each
     /// reservation and either installs it allocation-free or returns it through
     /// Drop. Empty-table backing must not be reclaimed while this is non-zero.
@@ -206,7 +206,7 @@ struct CapTableInner {
 
 /// Detached ownership of one unpublished capability-table slot.
 ///
-/// RF180-37: socket and accept publication reserve capability capacity and a
+/// socket and accept publication reserve capability capacity and a
 /// generation before creating/dequeuing network state. The slot remains absent
 /// from lookup/iteration until [`PreparedCapAllocation::install`], and Drop
 /// returns it to the free list without publishing an entry.
@@ -219,7 +219,7 @@ pub struct PreparedCapAllocation<'a> {
 }
 
 impl PreparedCapAllocation<'_> {
-    /// R186-1 FIX: the exact identity this reservation will publish.
+    /// The exact identity this reservation will publish.
     ///
     /// `reserve_allocation` consumes both the slot index and the generation up
     /// front, and `install_reserved` derives the published id from precisely
@@ -298,7 +298,7 @@ fn install_cap_vec<T>(
     for value in old.drain(..) {
         prepared.values.push(value);
     }
-    // R180-7 FIX: deallocate the old allocator backing before releasing its
+    // Deallocate the old allocator backing before releasing its
     // lifetime charge. No table mutation can allocate after this handoff.
     drop(old);
     let old_charge = charge.take();
@@ -307,7 +307,7 @@ fn install_cap_vec<T>(
     drop(old_charge);
 }
 
-/// RF186-24 FIX: choose bounded amortized backing without doubling the default
+/// Choose bounded amortized backing without doubling the default
 /// floor itself. Empty-table regrowth must retain the same default capacity as
 /// a fresh production table (64, not 128), while established tables still grow
 /// geometrically and all paths remain capped by the u16 slot domain.
@@ -324,7 +324,7 @@ fn cap_growth_target(current_capacity: usize, required: usize) -> usize {
 /// Slot ties a capability entry to its generation counter.
 #[derive(Debug)]
 struct CapSlot {
-    /// R29-4 FIX: Generation counter for this slot (matches CapId.generation).
+    /// Generation counter for this slot (matches CapId.generation).
     /// Extended to u64 to support 48-bit generation space.
     generation: u64,
 
@@ -440,7 +440,7 @@ impl CapTable {
         inner.allocate(entry)
     }
 
-    /// RF180-37: reserve all capability-table resources before an external
+    /// Reserve all capability-table resources before an external
     /// object is published. The returned token is invisible to lookup and
     /// guarantees that `install` is allocation-free and infallible.
     pub fn prepare_allocation(&self) -> Result<PreparedCapAllocation<'_>, CapError> {
@@ -532,7 +532,7 @@ impl CapTable {
     ///
     /// # Security
     ///
-    /// R190-1: no production caller exists. A user-reachable caller must first
+    /// No production caller exists. A user-reachable caller must first
     /// call `lsm::hook_task_cap_modify(.., cap_op::DELEGATE)`; the LSM hook
     /// census (`kernel/tests/lsm_hook_census.rs`) rejects a production
     /// `.delegate(` call in a file that never names `cap_op::DELEGATE`.
@@ -688,7 +688,7 @@ impl CapTable {
     /// The child table inherits the parent's `next_generation` counter
     /// to maintain the monotonic property across fork. This prevents
     /// early generation wrap in the child process.
-    // R161-4 FIX: Return Result instead of infallible Self. The old
+    // Return Result instead of infallible Self. The old
     // with_capacity used vec![None; capacity] which panics under OOM
     // with up to MAX_CAP_SLOTS=65535 entries.
     pub fn try_clone_for_fork(&self) -> Result<Self, ()> {
@@ -1012,7 +1012,7 @@ impl CapTable {
         // lock: a collect-then-revoke Vec would infallibly push under the
         // table spinlock on the FORK path, re-introducing the fatal-OOM
         // class R161-4/R157-3 eliminated from fork. `revoke`'s `free.push`
-        // is allocation-free by INV-CAP-FREELIST-CAP (R172-06).
+        // is allocation-free by INV-CAP-FREELIST-CAP.
         for idx in 0..inner.slots.len() {
             let action = match &inner.slots[idx] {
                 // BV-3: only fd-lifecycle-managed caps are reconciled.
@@ -1054,7 +1054,7 @@ impl CapTable {
                 None => {}
             }
         }
-        // RF180-37 defense in depth: reclaim only after the fixed-range
+        // defense in depth: reclaim only after the fixed-range
         // index walk. Reclaiming from the final in-loop revoke would empty
         // `slots` and make the next loop index panic; live reservations also
         // veto reclamation through `reclaim_if_unused`.
@@ -1081,7 +1081,7 @@ impl CapTable {
             let revoked = interrupts::without_interrupts(|| {
                 let mut inner = self.inner.lock();
 
-                // R172-06: INV-CAP-FREELIST-CAP. allocate() now keeps
+                // INV-CAP-FREELIST-CAP. allocate() now keeps
                 // free.capacity() >= slots.len(), so every free.push below
                 // is allocation-free past exec's point of no return.
                 debug_assert!(
@@ -1166,11 +1166,11 @@ impl CapTableInner {
 
     /// Initialize the table state with preallocated slots.
     fn with_capacity(capacity: usize) -> Self {
-        // R30-1 FIX: Avoid u16 truncation - capacity limited to MAX_CAP_SLOTS (65535)
+        // Avoid u16 truncation - capacity limited to MAX_CAP_SLOTS (65535)
         // which is the maximum valid u16 index range (0..65535)
         let capacity = capacity.min(MAX_CAP_SLOTS);
         let slots = alloc::vec![None; capacity];
-        // R29-4/R30-1 FIX: Build free list safely without u16 overflow
+        // Build free list safely without u16 overflow
         let free: Vec<u16> = (0..capacity).map(|i| i as u16).collect();
 
         Self {
@@ -1192,7 +1192,7 @@ impl CapTableInner {
     /// Reserve one unpublished capability identity and every backing resource
     /// needed to install it. No state visible through lookup is changed.
     fn reserve_allocation(&mut self) -> Result<(u16, u64), CapError> {
-        // R29-4/R25-2: consume a unique generation at reservation time so the
+        // Consume a unique generation at reservation time so the
         // later publication has no fallible work. Cancellation deliberately
         // does not recycle generations: another allocation may have committed
         // in between, and monotonic stale-ID protection wins over reuse.
@@ -1206,7 +1206,7 @@ impl CapTableInner {
             .ok_or(CapError::OutOfMemory)?;
 
         // Try to get a slot from the free list
-        // R29-4 FIX: index is now u16
+        // Index is now u16
         let index: u16 = if let Some(idx) = self.free.pop() {
             idx
         } else {
@@ -1214,7 +1214,7 @@ impl CapTableInner {
             if self.slots.len() >= MAX_CAP_SLOTS {
                 return Err(CapError::TableFull);
             }
-            // R172-06 FIX: grow BOTH `slots` and `free` FALLIBLY before mutating, restoring
+            // Grow BOTH `slots` and `free` FALLIBLY before mutating, restoring
             // the invariant INV-CAP-FREELIST-CAP: free.capacity() >= slots.len(). The old
             // `slots.push(None)` was an infallible grow (panic on OOM) AND it never reserved
             // `free`, so after draining the initial 64-slot free list a later
@@ -1246,7 +1246,7 @@ impl CapTableInner {
                 };
                 Ok::<_, CapError>((slots, free))
             };
-            // RF186-24 FIX: spare amortized capacity is optional. If the class
+            // Spare amortized capacity is optional. If the class
             // ledger cannot admit `preferred`, retry the complete detached pair
             // at the exact required size before reporting OOM. Both attempts are
             // transaction-neutral because no live backing changes until the
@@ -1328,7 +1328,7 @@ impl CapTableInner {
             return Err(CapError::InvalidCapId);
         }
 
-        // R29-4 FIX: index() now returns u16
+        // index() now returns u16
         let index = cap_id.index() as usize;
         if index >= self.slots.len() {
             return Err(CapError::InvalidCapId);
@@ -1354,7 +1354,7 @@ impl CapTableInner {
             return Err(CapError::InvalidCapId);
         }
 
-        // R29-4 FIX: index() now returns u16
+        // index() now returns u16
         let index = cap_id.index() as usize;
         if index >= self.slots.len() {
             return Err(CapError::InvalidCapId);
@@ -1389,13 +1389,13 @@ impl CapTableInner {
             return Err(CapError::DelegationDenied);
         }
 
-        // R162-9-2 FIX: Namespace capabilities are non-transferable by default
+        // Namespace capabilities are non-transferable by default
         // to prevent cross-namespace capability leaks.
         if matches!(source_object, CapObject::Namespace(_)) {
             return Err(CapError::DelegationDenied);
         }
 
-        // R25-1 FIX: Enforce source restrictions on delegated capability
+        // Enforce source restrictions on delegated capability
         // Source flags (CLOEXEC, CLOFORK, O_PATH, NOXFER) must be inherited to prevent
         // privilege escalation via flag stripping attacks
         let enforced_flags = flags | source_flags;
@@ -1417,7 +1417,7 @@ impl CapTableInner {
         self.free.clear();
         for (idx, slot) in self.slots.iter().enumerate() {
             if slot.is_none() {
-                // R29-4 FIX: Changed from u32 to u16
+                // Changed from u32 to u16
                 self.free.push(idx as u16);
             }
         }
@@ -1438,7 +1438,7 @@ impl CapTableInner {
     }
 }
 
-/// RF186-23/RF186-24 boot regression: exercise real charged production backing
+/// boot regression: exercise real charged production backing
 /// after the heap-admission ledger is published. Sole cancellation must reclaim
 /// both vectors and their charges; recovery must use bounded default backing,
 /// consume exactly one new generation, and restore the class ledger on drop.
@@ -1543,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa005_exec_preserves_unflagged_fd_caps_and_revokes_native_cloexec() {
+    fn cap_cloexec_exec_preserves_unflagged_fd_caps_and_revokes_native() {
         let mut inner = CapTableInner::with_capacity(4);
         let file = inner
             .allocate(CapEntry::with_flags(
@@ -1665,7 +1665,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_37_prepared_capability_is_invisible_and_rollback_exact() {
+    fn prepared_capability_is_invisible_and_rollback_exact() {
         // Exercise the locked inner transaction directly so this remains a
         // true hosted test (x86 interrupt masking is privileged in user mode).
         let mut inner = CapTableInner::with_capacity(1);
@@ -1692,8 +1692,8 @@ mod tests {
     }
 
     #[test]
-    fn rf186_23_empty_rollback_reclaims_and_growth_target_is_bounded() {
-        // RF186-23 FIX: pin the distinction that the boot self-test missed.
+    fn cap_backing_empty_rollback_reclaims_and_growth_target_is_bounded() {
+        // Pin the distinction that the boot self-test missed.
         // A sole reservation cancellation reclaims all empty backing; it does
         // not promise that the next reservation reuses the old slot index.
         let mut inner = CapTableInner::with_capacity(DEFAULT_CAP_SLOTS);
@@ -1727,7 +1727,7 @@ mod tests {
     }
 
     #[test]
-    fn rf186_23_pinned_backing_reuses_slot_with_new_generation() {
+    fn cap_backing_pinned_reuses_slot_with_new_generation() {
         // Exact index reuse is a conditional internal behavior only while a
         // live capability pins the backing. Keep that case separate from the
         // empty-table reclamation contract above.
@@ -1758,7 +1758,7 @@ mod tests {
     }
 
     #[test]
-    fn rf186_23_try_new_empty_arc_allocates_zero_backing_until_growth() {
+    fn cap_backing_try_new_empty_arc_allocates_zero_until_growth() {
         let table = CapTable::try_new_empty_arc().expect("empty CapTable Arc allocation");
         let inner = table.inner.lock();
         assert!(inner.slots.is_empty());
@@ -1770,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_37_prepared_capability_survives_last_live_revoke() {
+    fn prepared_capability_survives_last_live_revoke() {
         let mut inner = CapTableInner::with_capacity(2);
         let live = inner
             .allocate(CapEntry::new(CapObject::Process(1), CapRights::SIGNAL))
@@ -1793,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_37_index_walk_revoke_defers_backing_reclamation() {
+    fn index_walk_revoke_defers_backing_reclamation() {
         let mut inner = CapTableInner::with_capacity(2);
         let first = inner
             .allocate(CapEntry::new(CapObject::Process(1), CapRights::SIGNAL))
@@ -1816,7 +1816,7 @@ mod tests {
         assert!(inner.free.is_empty());
     }
 
-    /// R177-1 FIX: Test that decrement_refcount saturates at 0 (no underflow wrap).
+    /// Test that decrement_refcount saturates at 0 (no underflow wrap).
     ///
     /// This test verifies defense-in-depth hardening: while no reachable double-decrement
     /// exists in the current tree (generation monotonicity + single-lock decrement close
@@ -1843,7 +1843,7 @@ mod tests {
         assert!(revoked.is_ok(), "Slot should be revocable at refcount 0");
     }
 
-    // R177-1-CODEX: Split test — the debug_assert!(prev != 0) will panic on
+    // Split test — the debug_assert!(prev != 0) will panic on
     // double-decrement in debug builds, so test saturation behavior separately
     // in release or with #[should_panic] in debug.
     #[test]

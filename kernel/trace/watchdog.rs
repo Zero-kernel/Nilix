@@ -165,7 +165,7 @@ impl WatchdogSlot {
     }
 
     /// Clear slot for reuse.
-    /// R89-1 FIX: Clear data BEFORE marking inactive to prevent races.
+    /// Clear data BEFORE marking inactive to prevent races.
     /// Caller must hold alloc_guard to serialize with registration.
     fn clear(&self) {
         // Clear data fields first (while slot is still considered "ours")
@@ -266,7 +266,7 @@ pub fn register_watchdog(
         let idx = (start + offset) % slot_count;
         let slot = &st.slots[idx];
         if !slot.active.load(Ordering::Acquire) {
-            // R89-2 FIX: Allocate generation atomically, preventing wrap to zero
+            // Allocate generation atomically, preventing wrap to zero
             let gen = st
                 .next_generation
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
@@ -319,12 +319,12 @@ pub fn unregister_watchdog(handle: &WatchdogHandle) -> Result<(), WatchdogError>
         return Err(WatchdogError::StaleHandle);
     }
 
-    // R89-1 FIX: Hold alloc_guard to serialize clear() with registration
+    // Hold alloc_guard to serialize clear() with registration
     let _guard = st.alloc_guard.lock();
 
     let slot = &st.slots[handle.slot];
 
-    // R89-1 FIX: Verify both generation AND active flag to detect ABA
+    // Verify both generation AND active flag to detect ABA
     if slot.generation.load(Ordering::Acquire) != handle.generation
         || !slot.active.load(Ordering::Acquire)
     {

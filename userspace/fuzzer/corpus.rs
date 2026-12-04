@@ -114,8 +114,7 @@ impl Corpus {
 
             // The union is a derived view of the retained corpus, not an
             // append-only event log.  Rebuild it after culling so slots owned
-            // only by evicted entries become eligible for discovery again
-            // (U57-5).
+            // only by evicted entries become eligible for discovery again.
             self.global_slots.clear();
             for retained in &self.entries {
                 for &slot in &retained.occupied_slots {

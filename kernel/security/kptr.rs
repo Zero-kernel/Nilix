@@ -33,7 +33,7 @@ static KPTR_SECRET: AtomicU64 = AtomicU64::new(0);
 
 /// Counter for additional entropy mixing (prevents replay attacks).
 static KPTR_COUNTER: AtomicU64 = AtomicU64::new(0);
-// R163-35 FIX: Track whether kptr has been seeded with strong entropy.
+// Track whether kptr has been seeded with strong entropy.
 // Before reseed_from_entropy() is called, the TSC-based secret is weak.
 static KPTR_STRONG_SEEDED: AtomicBool = AtomicBool::new(false);
 
@@ -169,7 +169,7 @@ pub fn reseed_with(secret: u64) -> u64 {
     let counter = KPTR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mixed = mix64(secret ^ counter);
     KPTR_SECRET.store(mixed, Ordering::SeqCst);
-    // R165-11 FIX: Any reseed installs a NEW secret of unknown strength, so the
+    // Any reseed installs a NEW secret of unknown strength, so the
     // strong-seeded flag must not stay sticky-true from a prior strong reseed
     // (e.g. a later TSC-fallback or arbitrary reseed would otherwise leave
     // kptr_strongly_seeded() reporting true for a now-weak secret). Default to
@@ -183,7 +183,7 @@ pub fn reseed_with(secret: u64) -> u64 {
 /// This should be called after the RNG subsystem is initialized
 /// to get cryptographically strong entropy.
 pub fn reseed_from_entropy() -> u64 {
-    // R165-11 FIX: Only mark KPTR_STRONG_SEEDED on the actual hardware-RNG path.
+    // Only mark KPTR_STRONG_SEEDED on the actual hardware-RNG path.
     // The previous code set it true unconditionally — including the TSC fallback,
     // which is NOT cryptographically strong — so the flag did not reflect reality.
     // Setting it only on the RNG branch makes the flag truthful for any future
@@ -198,11 +198,11 @@ pub fn reseed_from_entropy() -> u64 {
     }
 }
 
-/// R165-11 FIX: Query whether the kptr secret has been seeded from the hardware
+/// Query whether the kptr secret has been seeded from the hardware
 /// CSPRNG (strong) rather than the TSC fallback (weak). Turns KPTR_STRONG_SEEDED
 /// from a write-only flag into a readable property so a caller that must not
 /// expose hashed kernel pointers under weak seeding can gate on it.
-/// S-5 FIX: consumed by the kdump export choke-point (`trace::kdump`), which
+/// Consumed by the kdump export choke-point (`trace::kdump`), which
 /// substitutes a constant sentinel for the obfuscated hash while the secret is
 /// still TSC-weak (a weak-secret hash is potentially invertible; a constant is not).
 pub fn kptr_strongly_seeded() -> bool {
@@ -279,7 +279,7 @@ fn tsc_entropy() -> u64 {
             options(nomem, nostack, preserves_flags)
         );
     }
-    // R169-L5 FIX (operator-precedence / KASLR-in-logs entropy, VD-08):
+    // (operator-precedence / KASLR-in-logs entropy, VD-08):
     // Assemble the full 64-bit TSC FIRST, then XOR the mixing constant across
     // ALL bits. The prior one-liner
     //   ((high as u64) << 32) | (low as u64) ^ 0x5bf0_a8a5_5a5a_f00d

@@ -52,7 +52,7 @@ use x86_64::registers::model_specific::Msr;
 #[cfg(feature = "retpoline")]
 compile_error!("retpoline is unsupported: no verified compiler transformation and final-ELF coverage oracle are configured");
 
-/// RF178-23 FIX: Boot policy is authoritative on every CPU and switch path.
+/// Boot policy is authoritative on every CPU and switch path.
 /// Default false prevents AP startup from silently enabling mitigations before
 /// the selected profile has explicitly opted in.
 static MITIGATIONS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -114,7 +114,7 @@ impl CacheAlignedSpecCtrl {
 static PER_CPU_SPEC_CTRL: [CacheAlignedSpecCtrl; cpu_local::MAX_CPUS] =
     [const { CacheAlignedSpecCtrl::new(0) }; cpu_local::MAX_CPUS];
 
-/// P0-B / RF178-23 FIX: BSP-published Spectre floor used for AP admission.
+/// BSP-published Spectre floor used for AP admission.
 ///
 /// `init_cpu` must not apply a *stricter absolute* gate than the BSP actually
 /// established. On qemu64 (no IBRS), BSP `init()` soft-fails with
@@ -587,7 +587,7 @@ pub struct VulnerabilityInfo {
 ///
 /// # Note
 ///
-/// R65-25 FIX: This function applies mitigations to the calling CPU only.
+/// This function applies mitigations to the calling CPU only.
 /// For SMP systems, call `init_cpu()` on each Application Processor (AP)
 /// during their initialization sequence.
 pub fn init() -> Result<MitigationStatus, SpectreError> {
@@ -659,7 +659,7 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
     }
     CACHED_SPEC_CAPS.store(caps, Ordering::Release);
 
-    // P0-B VT-1 FIX: publish the *actual* BSP floor before any Ok/Err return so
+    // Publish the *actual* BSP floor before any Ok/Err return so
     // AP admission can compare against what this boot established — including
     // soft-fail (RetpolineRequired) boots that still continue on the BSP.
     publish_bsp_spectre_floor(&status, ssb_no);
@@ -672,7 +672,7 @@ pub fn init() -> Result<MitigationStatus, SpectreError> {
     Ok(status)
 }
 
-/// R65-25 FIX: Initialize Spectre mitigations for the current CPU.
+/// Initialize Spectre mitigations for the current CPU.
 ///
 /// This function should be called by each Application Processor (AP) during
 /// its initialization sequence. The BSP (Bootstrap Processor) should call
@@ -757,7 +757,7 @@ pub fn init_cpu() -> bool {
     let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
     PER_CPU_SPEC_CTRL[cpu].0.store(ap_msr, Ordering::Release);
 
-    // P0-B / RF178-23 FIX: AP admission is relative to the BSP-published floor,
+    // AP admission is relative to the BSP-published floor,
     // not a second absolute RetpolineRequired gate that the BSP itself soft-
     // failed past. Homogeneous soft-fail (qemu64, no IBRS, no retpoline codegen)
     // admits; a weaker heterogeneous AP is still rejected fail-closed.
@@ -953,7 +953,7 @@ pub unsafe fn rsb_fill() {
     // The LFENCE ensures the CPU doesn't speculate past each call.
     // Finally, we fix up the stack by adding back the space used by
     // the 32 pushed return addresses.
-    // R108-1 FIX: Removed `options(nostack)` — the `call` instructions push
+    // Removed `options(nostack)` — the `call` instructions push
     // 32 return addresses (256 bytes) onto the stack and `add rsp, 256` adjusts
     // it back.  Declaring `nostack` was unsound because the compiler may assume
     // RSP is untouched (including red-zone placement of local variables),
@@ -996,7 +996,7 @@ pub unsafe fn rsb_fill_on_context_switch() {
 ///
 /// # Safety
 ///
-/// R109-5 FIX: Marked `unsafe` because this function executes stack-manipulating
+/// Marked `unsafe` because this function executes stack-manipulating
 /// assembly (`rsb_fill`) that pushes 32 return addresses and adjusts RSP.
 /// Callers must ensure a valid kernel stack is active.  Visibility restricted to
 /// `pub(crate)` because external crates should use `rsb_fill_on_context_switch()`
@@ -1098,7 +1098,7 @@ pub fn sync_current_task_spec_ctrl(task_ssbd: bool, task_stibp: bool) {
     update();
 }
 
-/// R178-27 FIX: Issue IBPB on context switch between address spaces.
+/// Issue IBPB on context switch between address spaces.
 ///
 /// Conservative helper that treats the switch as cross-domain (`SWITCH_FLAG_CROSS_DOMAIN`),
 /// using the boot-cached capability summary (zero per-switch `CPUID`) with a
@@ -1159,7 +1159,7 @@ pub fn context_switch_barrier_ex(flags: u8) {
     unsafe { rsb_fill_on_context_switch() };
 }
 
-/// RF178-23 FIX: Compatibility wrapper for callers without domain metadata
+/// Compatibility wrapper for callers without domain metadata
 /// (fails closed by treating address-space changes as cross-domain).
 pub fn context_switch_barrier(address_space_changed: bool) {
     let flags = if address_space_changed {
@@ -1170,7 +1170,7 @@ pub fn context_switch_barrier(address_space_changed: bool) {
     context_switch_barrier_ex(flags);
 }
 
-/// RF178-38 FIX: Execve trust-domain replacement barrier.
+/// Execve trust-domain replacement barrier.
 ///
 /// Always issues IBPB when hardware supports it (zero per-call `CPUID` via the
 /// boot-cached flag) plus RSB stuffing, even on eIBRS CPUs where same-domain
@@ -1217,7 +1217,7 @@ fn cpuid_max_basic_leaf() -> u32 {
 
 /// Execute CPUID leaf 7, subleaf 0.
 ///
-/// R72-4 FIX: Remove nostack and nomem since push/pop uses stack memory.
+/// Remove nostack and nomem since push/pop uses stack memory.
 fn cpuid_7_0() -> (u32, u32, u32, u32) {
     let eax: u32;
     let ebx: u32;

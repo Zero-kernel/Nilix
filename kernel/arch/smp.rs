@@ -43,7 +43,7 @@ use mm::page_table::recursive_pd;
 use spin::Once;
 use x86_64::structures::paging::PageTableFlags;
 
-/// RF178-23 FIX: Root-registered AP security initialization avoids an
+/// Root-registered AP security initialization avoids an
 /// arch-to-security crate dependency and fails closed if boot wiring is lost.
 static AP_SECURITY_INIT: Once<fn() -> bool> = Once::new();
 
@@ -56,10 +56,10 @@ pub fn register_ap_security_init(callback: fn() -> bool) {
 // ============================================================================
 
 /// Physical address where immutable AP trampoline code + GDT is copied
-/// (must be < 1MB, page-aligned). Never writable while executable (U55-6).
+/// (must be < 1MB, page-aligned). Never writable while executable.
 const TRAMPOLINE_PHYS: u64 = 0x8000;
 
-/// U55-6: Separate low-memory 4 KiB page for per-AP mutable `ApTrampolineData`.
+/// Separate low-memory 4 KiB page for per-AP mutable `ApTrampolineData`.
 /// Keeping data on its own non-executable page lets `TRAMPOLINE_PHYS` (`0x8000`)
 /// transition once (`RW+NX` write -> `PML4[511]` RO+NX -> `PML4[0]` R-X ->
 /// `PML4[0]` RO+NX) with zero writable alias during AP bring-up.
@@ -114,7 +114,7 @@ static BSP_CR4_PCIDE: AtomicBool = AtomicBool::new(false);
 /// Timeout for AP to signal ready (in spin iterations)
 const AP_READY_TIMEOUT: usize = 1_000_000;
 
-/// RF180-58 FIX: nominal wall-clock bound for the post-publication AP
+/// Nominal wall-clock bound for the post-publication AP
 /// deferred-drain handshake.
 ///
 /// The BSP-global software tick is not a valid deadline source here: its update
@@ -124,7 +124,7 @@ const AP_READY_TIMEOUT: usize = 1_000_000;
 const PROCESS_DEFERRED_ACK_TIMEOUT_SECONDS: u64 = 30;
 const PROCESS_DEFERRED_ACK_MAX_SPINS: u64 = 250_000_000;
 
-/// S-4 FIX: consult the HPET deadline only once per this many spins.
+/// Consult the HPET deadline only once per this many spins.
 ///
 /// `ProcessDeferredAckDeadline::expired()` is an MMIO read; performing it on
 /// every failed ACK spin serializes the wait loop on uncached MMIO traffic.
@@ -211,7 +211,7 @@ pub struct ApTrampolineData {
     pub efer: u64,
     /// CR4 value (for PAE, SMEP, SMAP, etc.)
     pub cr4: u64,
-    /// R67-2 FIX: Address of claim flag - AP writes 1 here after reading data
+    /// Address of claim flag - AP writes 1 here after reading data
     pub claim_flag_addr: u64,
 }
 
@@ -231,7 +231,7 @@ pub struct ApTrampolineData {
 /// Size of the immutable trampoline code + GDT image copied to TRAMPOLINE_PHYS
 const TRAMPOLINE_SIZE: usize = 0x100;
 
-/// R67-2 FIX: Offset of claim_flag_addr within ApTrampolineData (byte 48)
+/// Offset of claim_flag_addr within ApTrampolineData (byte 48)
 const CLAIM_FLAG_ADDR_OFFSET: u8 = 48;
 
 /// Generate the immutable AP trampoline binary (code + GDT only).
@@ -528,7 +528,7 @@ fn generate_trampoline() -> [u8; TRAMPOLINE_SIZE] {
     code[i + 1] = 0x20;
     code[i + 2] = 0xC0;
     i += 3;
-    // R171-G1-1 FIX: or eax, 0x80010001 (PG | WP | PE).
+    // Or eax, 0x80010001 (PG | WP | PE).
     // The BSP runs ring 0 with CR0.WP=1, so supervisor writes honor the
     // read-only PTE bit (W^X for kernel .text/.rodata, COW pages reached via
     // kernel writes). The prior trampoline enabled only PG|PE (0x80000001),
@@ -623,7 +623,7 @@ fn generate_trampoline() -> [u8; TRAMPOLINE_SIZE] {
     code[i + 3] = 16;
     i += 4;
 
-    // R67-2 FIX: Pass claim_flag_addr as fourth argument (rcx) so Rust can
+    // Pass claim_flag_addr as fourth argument (rcx) so Rust can
     // perform an atomic release store. This ensures proper memory ordering
     // with BSP's acquire load and avoids mixing atomic/non-atomic accesses.
     //
@@ -657,13 +657,13 @@ fn generate_trampoline() -> [u8; TRAMPOLINE_SIZE] {
 /// Number of APs that have signaled ready
 static AP_ONLINE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// R67-2 FIX: Flag set by AP trampoline after it has read bootstrap data.
+/// Flag set by AP trampoline after it has read bootstrap data.
 ///
 /// BSP must wait for this flag before overwriting trampoline data for the next AP.
 /// Without this, a slow AP could read the wrong data if BSP times out and moves on.
 static AP_DATA_CLAIMED: AtomicU64 = AtomicU64::new(0);
 
-/// RF178-24 FIX: BSP-owned admission handshake for the one AP currently using
+/// BSP-owned admission handshake for the one AP currently using
 /// the shared trampoline. Bring-up is serialized, so one state machine is
 /// sufficient and prevents a timed-out AP from publishing itself after the
 /// scheduler/cpuset topology snapshot has been frozen.
@@ -681,7 +681,7 @@ static SMP_INIT_DONE: AtomicBool = AtomicBool::new(false);
 /// Total number of CPUs (including BSP)
 static TOTAL_CPUS: AtomicUsize = AtomicUsize::new(1);
 
-/// RF180-54 FIX: exact post-publication acknowledgement bitmap.
+/// Exact post-publication acknowledgement bitmap.
 ///
 /// Bit N is set by logical CPU N only after that AP completes one full
 /// process-context deferred drain. The BSP requires exact equality with the
@@ -704,14 +704,14 @@ static RSDP_PHYS_ADDR: AtomicU64 = AtomicU64::new(0);
 /// is still a 2 MiB huge page (the bootloader pre-splits `PD[0]` in both
 /// `PML4[0]` and `PML4[511]` to 4 KiB leaves).
 fn make_trampoline_executable() {
-    // R142-5 FIX: Acquire PT_LOCK for consistency with the kernel's documented
+    // Acquire PT_LOCK for consistency with the kernel's documented
     // contract that all page table mutations must be serialized.
     mm::page_table::with_pt_lock(|| unsafe {
         use mm::page_table::recursive_pt;
 
         let trampoline_pt_idx = (TRAMPOLINE_PHYS / 0x1000) as usize; // 0x8000 / 4096 = 8
 
-        // Step 1 (U55-6 / N3.1a): Strip WRITABLE (keep NO_EXECUTE) on BOTH
+        // Step 1: Strip WRITABLE (keep NO_EXECUTE) on BOTH
         // high-half aliases of `TRAMPOLINE_PHYS` — `PML4[511]/PDPT[510]/PD[0]`
         // (kernel image alias) and `PML4[273]/PDPT[0]/PD[0]` (linear direct map)
         // BEFORE granting execute on PML4[0], and flush TLB so no stale writable
@@ -767,7 +767,7 @@ fn make_trampoline_executable() {
         new_flags.remove(PageTableFlags::NO_EXECUTE);
         pt_entry.set_addr(pt_entry.addr(), new_flags);
 
-        // R115-4 FIX: Use PCID-aware flush instead of raw tlb::flush_all()
+        // Use PCID-aware flush instead of raw tlb::flush_all()
         mm::tlb_shootdown::flush_all_local();
         klog_always!(
             "[SMP] Trampoline (4KB page) transitioned RW+NX -> R-X (high-half alias RO+NX)"
@@ -780,7 +780,7 @@ fn make_trampoline_executable() {
 /// Re-enables RO+NX on `PML4[0]` `0x8000` (its high-half alias in `PML4[511]`
 /// also remains RO+NX).
 fn make_trampoline_nonexecutable() {
-    // R142-5 FIX: Acquire PT_LOCK for consistency (see make_trampoline_executable).
+    // Acquire PT_LOCK for consistency (see make_trampoline_executable).
     mm::page_table::with_pt_lock(|| unsafe {
         use mm::page_table::recursive_pt;
 
@@ -814,7 +814,7 @@ fn make_trampoline_nonexecutable() {
             }
         }
 
-        // R68-2 + Issue #109 §1.2 (H3): restoring NX on the boot trampoline
+        // + Issue #109 §1.2 (H3): restoring NX on the boot trampoline
         // affects a shared low-identity mapping; broadcast unconditionally to
         // every online CPU regardless of its active CR3 (one-time boot path).
         mm::flush_all_address_spaces();
@@ -855,8 +855,8 @@ fn lapic_ids_are_unique(lapic_ids: &[u32]) -> bool {
 }
 
 /// End SMP bring-up for `cpu_local`: choose how every CPU finds its id
-/// (C3 repair 2, #90), print the choice, then stop the CPU-0 fallback
-/// (R151-6). Every exit of `start_aps` that ends bring-up goes through here.
+/// (C3 repair 2, #90), print the choice, then stop the CPU-0 fallback.
+/// Every exit of `start_aps` that ends bring-up goes through here.
 fn finish_cpu_local_smp_init() {
     let method = cpu_local::select_identity_method();
     klog_always!("CPU identity lookup: {}", method.name());
@@ -887,14 +887,14 @@ pub fn start_aps() -> usize {
     // Enumerate all CPU LAPIC IDs
     let all_lapic_ids = enumerate_cpus();
 
-    // R187-7 FIX: validate the whole topology, not just the BSP entry. A
+    // Validate the whole topology, not just the BSP entry. A
     // duplicate AP identity would otherwise receive INIT/SIPI twice and later
     // allow a stale reverse LAPIC map to alias KCOV per-CPU state.
     if !lapic_ids_are_unique(&all_lapic_ids) {
         panic!("R187-7: MADT contains duplicate LAPIC identities");
     }
 
-    // RF180-58 FIX: the BSP must appear exactly once. If firmware omits it, treating every
+    // The BSP must appear exactly once. If firmware omits it, treating every
     // MADT entry as an AP could send INIT/SIPI to the running BSP and corrupt
     // the one-shot acknowledgement topology.
     if all_lapic_ids.iter().filter(|id| **id == bsp_lapic).count() != 1 {
@@ -910,14 +910,14 @@ pub fn start_aps() -> usize {
     if ap_lapic_ids.is_empty() {
         klog_always!("[SMP] Single-core system detected");
         SMP_INIT_DONE.store(true, Ordering::Release);
-        finish_cpu_local_smp_init(); // R151-6 FIX
+        finish_cpu_local_smp_init();
         TOTAL_CPUS.store(1, Ordering::Release);
         return 1;
     }
 
     klog_always!("[SMP] Found {} AP(s), starting...", ap_lapic_ids.len());
 
-    // U55-6: Copy immutable trampoline code + GDT while 0x8000 is RW+NX in
+    // Copy immutable trampoline code + GDT while 0x8000 is RW+NX in
     // PML4[511] and RO+NX in PML4[0], THEN transition 0x8000 to R-X in PML4[0]
     // with RO+NX on its PML4[511] alias (zero writable/executable overlap).
     let trampoline = generate_trampoline();
@@ -936,7 +936,7 @@ pub fn start_aps() -> usize {
     let trampoline_cr3 = trampoline_safe_cr3(cr3_phys);
     let trampoline_cr4 = trampoline_safe_cr4(cr4);
 
-    // R131-8 FIX: Use kprintln! (debug-only) instead of klog! (release-active)
+    // Use kprintln! (debug-only) instead of klog! (release-active)
     // to prevent leaking BSP CR3 physical address in release builds.
     // CR3 reveals the kernel page table root — critical for KASLR bypass.
     kprintln!(
@@ -950,7 +950,7 @@ pub fn start_aps() -> usize {
     for (i, lapic_id) in ap_lapic_ids.iter().enumerate() {
         let cpu_index = i + 1; // BSP is CPU 0
 
-        // R67-2 FIX: Reset claim flag before setting up this AP's data.
+        // Reset claim flag before setting up this AP's data.
         // The AP will set this to 1 after reading all trampoline data.
         AP_DATA_CLAIMED.store(0, Ordering::Release);
         AP_BOOT_STATE.store(AP_BOOT_STARTING, Ordering::Release);
@@ -968,7 +968,7 @@ pub fn start_aps() -> usize {
             (*data_ptr).lapic_id = *lapic_id;
             (*data_ptr).efer = efer;
             (*data_ptr).cr4 = trampoline_cr4;
-            // R67-2 FIX: Provide address where AP signals it has read all data.
+            // Provide address where AP signals it has read all data.
             // We use the virtual address since the AP runs with paging enabled.
             (*data_ptr).claim_flag_addr = &AP_DATA_CLAIMED as *const AtomicU64 as u64;
         }
@@ -989,7 +989,7 @@ pub fn start_aps() -> usize {
             apic::send_sipi(*lapic_id, TRAMPOLINE_VECTOR);
         }
 
-        // R67-2 FIX: Wait for AP to claim (read) trampoline data before we can
+        // Wait for AP to claim (read) trampoline data before we can
         // safely overwrite it for the next AP. This prevents data races where
         // a slow AP reads the wrong cpu_index, stack, or lapic_id.
         let mut claim_timeout = AP_READY_TIMEOUT;
@@ -1006,20 +1006,20 @@ pub fn start_aps() -> usize {
                     "[SMP] CRITICAL: CPU {} did not claim trampoline data - halting SMP init",
                     cpu_index
                 );
-                // RF178-24: even if this AP reaches Rust later, it must lose
+                // Even if this AP reaches Rust later, it must lose
                 // admission and halt before any online-topology publication.
                 AP_BOOT_STATE.store(AP_BOOT_REJECTED, Ordering::Release);
                 // Return early with partial CPU count rather than risk data corruption
                 let partial_total = cpu_local::num_online_cpus();
                 TOTAL_CPUS.store(partial_total, Ordering::Release);
                 SMP_INIT_DONE.store(true, Ordering::Release);
-                finish_cpu_local_smp_init(); // R151-6 FIX
+                finish_cpu_local_smp_init();
                 make_trampoline_nonexecutable();
                 return partial_total;
             }
         }
 
-        // RF178-24: wait for the AP to finish all pre-publication initialization,
+        // wait for the AP to finish all pre-publication initialization,
         // then make an explicit BSP admission decision. A timeout rejects this AP
         // and stops bring-up, preserving a dense online-ID prefix for legacy
         // count-indexed consumers while bitmap consumers remain authoritative.
@@ -1108,7 +1108,7 @@ pub fn start_aps() -> usize {
     let total = cpu_local::num_online_cpus();
     TOTAL_CPUS.store(total, Ordering::Release);
     SMP_INIT_DONE.store(true, Ordering::Release);
-    finish_cpu_local_smp_init(); // R151-6 FIX
+    finish_cpu_local_smp_init();
 
     // Restore security: make trampoline page non-executable again
     // This is important for W^X policy compliance
@@ -1133,7 +1133,7 @@ pub fn online_cpus() -> usize {
 /// Wait until every online AP has completed one full post-publication
 /// process-context deferred-work drain.
 ///
-/// RF180-54: the BSP calls this with interrupts enabled after the readiness
+/// The BSP calls this with interrupts enabled after the readiness
 /// Release store and reschedule IPI, but before publishing Ring-3 runnable
 /// work. A missing, duplicate-topology, or out-of-range acknowledgement fails
 /// closed instead of allowing userspace to race incomplete AP initialization.
@@ -1158,7 +1158,7 @@ pub fn wait_for_process_deferred_acknowledgements() {
     }
     let expected_ap_mask = expected_online_mask & !1u64;
 
-    // RF180-58: use an independently advancing hardware deadline when
+    // use an independently advancing hardware deadline when
     // available, with the finite spin ceiling below as the fail-closed floor.
     let deadline = ProcessDeferredAckDeadline::new();
     let mut spins = 0u64;
@@ -1171,7 +1171,7 @@ pub fn wait_for_process_deferred_acknowledgements() {
             break;
         }
         spins = spins.saturating_add(1);
-        // S-4 FIX: the spin ceiling is exact (checked every iteration); the
+        // The spin ceiling is exact (checked every iteration); the
         // HPET MMIO deadline read is batched to every
         // PROCESS_DEFERRED_ACK_HPET_POLL_INTERVAL spins.
         if spins >= PROCESS_DEFERRED_ACK_MAX_SPINS
@@ -1231,7 +1231,7 @@ pub extern "C" fn ap_rust_entry(
     stack_top: u64,
     claim_flag_addr: u64,
 ) -> ! {
-    // R67-2 FIX: Signal BSP that we have read all trampoline data BEFORE
+    // Signal BSP that we have read all trampoline data BEFORE
     // any other initialization. This allows BSP to safely reuse the
     // trampoline buffer for the next AP. Use atomic Release store to
     // ensure all our reads of trampoline data are visible.
@@ -1264,7 +1264,7 @@ pub extern "C" fn ap_rust_entry(
         halt_rejected_ap();
     }
 
-    // R67-3 FIX: Verify hardware LAPIC ID matches trampoline data
+    // Verify hardware LAPIC ID matches trampoline data
     // Prevents CPU spoofing via malformed MADT or misrouted SIPI
     let lapic_expected = lapic_id as u32;
     let lapic_actual = unsafe { apic::lapic_id() };
@@ -1290,7 +1290,7 @@ pub extern "C" fn ap_rust_entry(
     // - No TSS (required for interrupt handling)
     // This must be done before any other initialization that might trigger interrupts.
     //
-    // R70-3 FIX: Each AP now gets its own TSS and GDT for proper privilege
+    // Each AP now gets its own TSS and GDT for proper privilege
     // level transitions. The kernel_stack_top is used for both RSP0 (syscall/interrupt
     // returns from Ring 3) and the double fault IST stack.
     unsafe {
@@ -1305,7 +1305,7 @@ pub extern "C" fn ap_rust_entry(
         interrupts::load_idt_for_ap();
     }
 
-    // N3.5: Synchronize CR0/CR4.OSXSAVE and per-CPU XCR0 with BSP before enabling interrupts.
+    // Synchronize CR0/CR4.OSXSAVE and per-CPU XCR0 with BSP before enabling interrupts.
     crate::context_switch::init_fpu_for_ap();
 
     // Initialize this AP's LAPIC (with LINT0 masked - only BSP has 8259 PIC)
@@ -1321,11 +1321,11 @@ pub extern "C" fn ap_rust_entry(
         stack_top as usize, // IRQ stack (same for now)
         stack_top as usize, // Syscall stack (same for now)
     );
-    // R151-5 FIX: Force-initialize IRQ-path CpuLocal statics before interrupts
+    // Force-initialize IRQ-path CpuLocal statics before interrupts
     // are enabled on this AP. Prevents deadlock on first IRQ if heap lock is held.
     interrupts::force_init_irq_cpu_locals();
     kernel_core::force_init_resched_locals();
-    // R165-3 FIX: Force-init usercopy CpuLocal statics (SMAP_GUARD_DEPTH +
+    // Force-init usercopy CpuLocal statics (SMAP_GUARD_DEPTH +
     // USER_COPY_STATE) on this AP before interrupts are enabled — same lazy-alloc
     // deadlock hazard as the IRQ/resched locals (R163-6 was never wired in).
     kernel_core::force_init_usercopy_locals();
@@ -1394,7 +1394,7 @@ pub extern "C" fn ap_rust_entry(
         }
     }
 
-    // R171-G1-01 FIX: program this AP's per-CPU SYSCALL/SYSRET MSRs
+    // Program this AP's per-CPU SYSCALL/SYSRET MSRs
     // (STAR/LSTAR/SFMASK + EFER.SCE). These are per-CPU MSRs at reset values on a
     // freshly-started AP; the BSP-only call in main.rs never reached this CPU, so
     // a `syscall` on a user task migrated here would otherwise transfer to RIP 0
@@ -1402,13 +1402,13 @@ pub extern "C" fn ap_rust_entry(
     // is the documented precondition. Must precede init_syscall_percpu (matching
     // the BSP order in main.rs: init_syscall_msr then init_syscall_percpu).
     //
-    // R67-8 FIX: Initialize per-CPU syscall metadata and GS base for this AP
+    // Initialize per-CPU syscall metadata and GS base for this AP
     unsafe {
         syscall::init_syscall_msr(syscall::syscall_entry_stub as *const () as u64);
         syscall::init_syscall_percpu(cpu_idx);
     }
 
-    // R178-27 FIX: Initialize Spectre mitigations for this AP
+    // Initialize Spectre mitigations for this AP
     // (IBRS, STIBP, SSBD, IBPB predictor flush). Each AP must program its own
     // per-CPU MSRs (IA32_SPEC_CTRL, IA32_PRED_CMD) — the BSP's init_cpu() call
     // in main.rs only affected the BSP. Must be called after GDT/IDT/LAPIC init
@@ -1417,7 +1417,7 @@ pub extern "C" fn ap_rust_entry(
         .get()
         .copied()
         .expect("per-AP security initialization callback not registered");
-    // RF178-23 / P0-B VT-1 FIX: Do not advertise an AP whose local mitigation
+    // Do not advertise an AP whose local mitigation
     // MSRs cannot meet the BSP-published Spectre floor. Prefer clean rejection
     // (halt before IRQ/online/shootdown publication) over panic-on-AP — panic
     // can race BSP admission and is harder to observe on serial.
@@ -1446,7 +1446,7 @@ pub extern "C" fn ap_rust_entry(
     // after both PER_CPU_DATA[cpu_idx] and SYSCALL_PERCPU[cpu_idx] are live.
     syscall::publish_gs_percpu_identity(cpu_idx);
 
-    // RF178-24 FIX: finishing initialization is not permission to publish.
+    // Finishing initialization is not permission to publish.
     // The BSP either accepts this exact serialized bring-up attempt or rejects
     // it on timeout. A rejected/late AP halts before enabling interrupts,
     // registering for shootdowns, or changing the authoritative online mask.
@@ -1483,7 +1483,7 @@ pub extern "C" fn ap_rust_entry(
     // online AP starts in the untracked `0` state.
     mm::tlb_shootdown::track_current_cr3();
 
-    // R68-1 FIX: Enable interrupts BEFORE advertising this CPU as online.
+    // Enable interrupts BEFORE advertising this CPU as online.
     //
     // Critical for TLB shootdown correctness: If we mark ourselves online while
     // interrupts are disabled, other CPUs will include us in TLB shootdown targets
@@ -1499,7 +1499,7 @@ pub extern "C" fn ap_rust_entry(
     // receive interrupts at this point.
     x86_64::instructions::interrupts::enable();
 
-    // RF187-6: Publish one authoritative registered-and-online topology state.
+    // Publish one authoritative registered-and-online topology state.
     // The TLB compatibility entry point delegates to cpu_local's serialized
     // lifecycle transaction; IPI, TLB, scheduler, and KCOV all read that same
     // mask. Publication occurs only after this AP can service interrupts.
@@ -1514,14 +1514,14 @@ pub extern "C" fn ap_rust_entry(
     AP_ONLINE_COUNT.fetch_add(1, Ordering::Release);
     AP_BOOT_STATE.store(AP_BOOT_ONLINE, Ordering::Release);
 
-    // R70-1: Enter scheduler-aware idle loop instead of dead HLT loop
+    // Enter scheduler-aware idle loop instead of dead HLT loop
     // This allows APs to participate in scheduling and receive work via IPIs
     ap_idle_loop();
 }
 
 /// Scheduler-aware idle path for APs.
 ///
-/// R70-1 FIX: Race-free idle loop.
+/// Race-free idle loop.
 ///
 /// The original implementation had a race condition:
 /// 1. Complete the IRQ-enabled deferred drain, then check `need_resched`.
@@ -1582,7 +1582,7 @@ fn run_ap_test_probe_if_targeted(this_cpu: usize) {
 fn ap_idle_loop() -> ! {
     let mut process_deferred_ready_acknowledged = false;
     loop {
-        // R169-5 FIX (D1-CGROUP-IRQ-L5): Run the full deferred-work drain with
+        // Run the full deferred-work drain with
         // interrupts ENABLED. reschedule_if_needed() is NOT a lightweight check
         // — it is the system's process-context deferred-work flush: blocking
         // Level-8 TCP-timer teardown (sockets/tcp_conns), the J2-8 Level-5
@@ -1612,7 +1612,7 @@ fn ap_idle_loop() -> ! {
         // the halt below is not taken, or finds this CPU halted and kicks it.
         let snapshot = kernel_core::wait_kick::snapshot();
 
-        // RF180-52 FIX: APs are published before the BSP initializes the
+        // APs are published before the BSP initializes the
         // scheduler and the complete process-deferred-work dependency graph.
         // Until the BSP's Release publication, this loop may only service
         // interrupts and use the race-free sti;hlt path below; callback,
@@ -1622,7 +1622,7 @@ fn ap_idle_loop() -> ! {
             // Drain deferred work + consume reschedule requests in true process
             // context (IRQs on), exactly as the BSP idle loop and syscall return do.
             if !process_deferred_ready_acknowledged {
-                // RF180-54: publish this CPU's exact bit after the full drain,
+                // Publish this CPU's exact bit after the full drain,
                 // but before the scheduler callback can context-switch and
                 // prevent this frame from returning. The BSP admits Ring-3 work
                 // only after every online AP bit is present.
@@ -1640,7 +1640,7 @@ fn ap_idle_loop() -> ! {
             kernel_core::namespace_probe::step();
         }
 
-        // R70-1 FIX: narrow race-free window. `halt_until_event` masks IRQs
+        // Narrow race-free window. `halt_until_event` masks IRQs
         // only for its checks and arms the halt with `sti; hlt`, so no IPI can
         // slip in between: one that arrives is held pending across STI and
         // ends the HLT at once. It returns without halting when a wake was
@@ -1656,7 +1656,7 @@ fn ap_idle_loop() -> ! {
                 },
             );
         } else {
-            // RF180-52: close the publication-to-halt race. If readiness
+            // close the publication-to-halt race. If readiness
             // became visible after the IRQ-enabled check above, loop back
             // before HLT so the full drain runs with interrupts enabled. If
             // publication happens after this check, the BSP's post-publication
@@ -1673,7 +1673,7 @@ fn ap_idle_loop() -> ! {
     }
 }
 
-/// RF180-54: publish one AP's post-publication deferred-drain completion.
+/// Publish one AP's post-publication deferred-drain completion.
 fn acknowledge_process_deferred_work() {
     let cpu_id = cpu_local::current_cpu_id();
     if cpu_id == 0 || cpu_id >= MAX_CPUS || !cpu_local::is_cpu_online(cpu_id) {
@@ -1690,7 +1690,7 @@ fn acknowledge_process_deferred_work() {
 ///
 /// Returns the virtual address of the stack top (highest address).
 fn alloc_ap_stack() -> u64 {
-    // N3.1a (#67): AP bootstrap/idle stacks MUST reside inside the KPTI entry
+    // AP bootstrap/idle stacks MUST reside inside the KPTI entry
     // island (`PML4[511]/PDPT[510]`, `KERNEL_VIRT_BASE + [0, 1 GiB)`) because
     // an AP executes `mov cr3, user_cr3` during Ring-3 transitions while the
     // general linear direct map (`PML4[273]`) is unmapped in user KPTI roots.
@@ -1760,7 +1760,7 @@ struct RsdpV2 {
 
 /// ACPI SDT header
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can access ACPI table parsing.
+/// HPET: Made pub(crate) so hpet.rs can access ACPI table parsing.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub(crate) struct SdtHeader {
@@ -1808,7 +1808,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
     // Validate MADT header
     let header = read_sdt_header(madt_phys)?;
     let total_len = header.length as usize;
-    // R192-9 FIX: bound the firmware length before reading the table.
+    // Bound the firmware length before reading the table.
     if total_len > MAX_ACPI_CHILD_TABLE_BYTES {
         klog_always!(
             "[SMP] rejecting oversized MADT (length={}, cap={})",
@@ -1836,7 +1836,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
         let entry_len = table[offset + 1] as usize;
 
         if entry_len < 2 || offset + entry_len > total_len {
-            // S-3 FIX: a structurally malformed entry invalidates the whole
+            // A structurally malformed entry invalidates the whole
             // table. Accepting the valid prefix would silently start fewer
             // APs from a corrupt MADT; fail closed to BSP-only enumeration,
             // matching the RF180-58 duplicate/over-capacity polarity.
@@ -1853,7 +1853,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
         // Entry type 0 = Processor Local APIC
         if entry_type == 0 {
             if entry_len < core::mem::size_of::<ProcessorLocalApic>() {
-                // S-3 FIX: a truncated Local APIC entry is the same structural
+                // A truncated Local APIC entry is the same structural
                 // corruption as a malformed generic entry; reject the whole
                 // table rather than silently skipping a CPU record.
                 klog_always!(
@@ -1868,7 +1868,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
             if pla.flags & 1 != 0 {
                 let apic_id = pla.apic_id as u32;
                 if ids.len() >= MAX_CPUS || ids.iter().any(|id| *id == apic_id) {
-                    // RF180-58 FIX: a duplicate or over-capacity MADT cannot define an
+                    // A duplicate or over-capacity MADT cannot define an
                     // identity-bearing online mask. Fall back to BSP-only
                     // enumeration rather than starting a ghost AP or
                     // allowing the deferred-ack wait to depend on a false
@@ -1887,7 +1887,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
         offset += entry_len;
     }
 
-    // S-3 FIX: the walk must consume the table exactly. A 1-byte trailing
+    // The walk must consume the table exactly. A 1-byte trailing
     // remainder exits the loop "successfully" but is the same structural
     // corruption as a malformed entry; reject the whole table.
     if offset != total_len {
@@ -1910,7 +1910,7 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
 /// For UEFI systems, the bootloader provides the RSDP address from the
 /// EFI Configuration Table. For legacy BIOS systems, we scan 0xE0000-0x100000.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
 pub(crate) unsafe fn find_rsdp() -> Option<(u64, u64)> {
     // First try bootloader-provided RSDP address (UEFI path)
     let rsdp_phys = RSDP_PHYS_ADDR.load(Ordering::Acquire);
@@ -1918,7 +1918,7 @@ pub(crate) unsafe fn find_rsdp() -> Option<(u64, u64)> {
         if let Some(result) = validate_rsdp_at(rsdp_phys) {
             return Some(result);
         }
-        // R131-8 FIX: Use kprintln! (debug-only) instead of klog! (release-active)
+        // Use kprintln! (debug-only) instead of klog! (release-active)
         // to prevent leaking RSDP physical address in release builds.
         kprintln!(
             "[SMP] Bootloader RSDP at 0x{:x} invalid, trying BIOS scan",
@@ -1976,7 +1976,7 @@ unsafe fn validate_rsdp_at(phys: u64) -> Option<(u64, u64)> {
 
 /// Find a table in RSDT by signature.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
 pub(crate) unsafe fn find_table_rsdt(rsdt_phys: u64, sig: &[u8; 4]) -> Option<u64> {
     let header = read_sdt_header(rsdt_phys)?;
     if &header.signature != b"RSDT" {
@@ -1985,7 +1985,7 @@ pub(crate) unsafe fn find_table_rsdt(rsdt_phys: u64, sig: &[u8; 4]) -> Option<u6
 
     let total_len = header.length as usize;
     let header_len = core::mem::size_of::<SdtHeader>();
-    // R192-9 FIX: bound the firmware length before reading the table.
+    // Bound the firmware length before reading the table.
     if total_len < header_len || total_len > MAX_ACPI_ROOT_TABLE_BYTES {
         return None;
     }
@@ -2011,7 +2011,7 @@ pub(crate) unsafe fn find_table_rsdt(rsdt_phys: u64, sig: &[u8; 4]) -> Option<u6
 
 /// Find a table in XSDT by signature.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can locate ACPI tables.
 pub(crate) unsafe fn find_table_xsdt(xsdt_phys: u64, sig: &[u8; 4]) -> Option<u64> {
     let header = read_sdt_header(xsdt_phys)?;
     if &header.signature != b"XSDT" {
@@ -2020,7 +2020,7 @@ pub(crate) unsafe fn find_table_xsdt(xsdt_phys: u64, sig: &[u8; 4]) -> Option<u6
 
     let total_len = header.length as usize;
     let header_len = core::mem::size_of::<SdtHeader>();
-    // R192-9 FIX: bound the firmware length before reading the table.
+    // Bound the firmware length before reading the table.
     if total_len < header_len || total_len > MAX_ACPI_ROOT_TABLE_BYTES {
         return None;
     }
@@ -2046,7 +2046,7 @@ pub(crate) unsafe fn find_table_xsdt(xsdt_phys: u64, sig: &[u8; 4]) -> Option<u6
 
 /// Read an SDT header from physical memory.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can parse ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can parse ACPI tables.
 pub(crate) fn read_sdt_header(phys: u64) -> Option<SdtHeader> {
     let slice = phys_slice(phys, core::mem::size_of::<SdtHeader>())?;
     Some(unsafe { ptr::read_unaligned(slice.as_ptr() as *const SdtHeader) })
@@ -2054,7 +2054,7 @@ pub(crate) fn read_sdt_header(phys: u64) -> Option<SdtHeader> {
 
 /// Get a slice of firmware (ACPI) memory.
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can read ACPI table data.
+/// HPET: Made pub(crate) so hpet.rs can read ACPI table data.
 /// F9: tables above the 1 GiB direct map (UEFI places them near the top of low
 /// RAM, so a 2 GiB guest has them there) are copied through
 /// `mm::read_firmware_bytes`; `None` still means unreadable.
@@ -2062,18 +2062,18 @@ pub(crate) fn phys_slice(phys: u64, len: usize) -> Option<&'static [u8]> {
     mm::read_firmware_bytes(phys, len)
 }
 
-/// R192-9 FIX: upper bound on an RSDT/XSDT `header.length` (mirrors
+/// Upper bound on an RSDT/XSDT `header.length` (mirrors
 /// `iommu::dmar::MAX_ACPI_ROOT_TABLE_BYTES`). Below 1 GiB `read_firmware_bytes`
 /// returns a direct-map slice of whatever length the header claims, so the
 /// arena cap does not bound it.
 pub(crate) const MAX_ACPI_ROOT_TABLE_BYTES: usize = 1024 * 1024;
-/// R192-9 FIX: upper bound on a MADT/HPET `header.length` (64 KiB holds a
+/// Upper bound on a MADT/HPET `header.length` (64 KiB holds a
 /// MADT of about 4000 16-byte x2APIC entries).
 pub(crate) const MAX_ACPI_CHILD_TABLE_BYTES: usize = 64 * 1024;
 
 /// Validate ACPI checksum (sum of all bytes must be 0).
 ///
-/// E.1 HPET: Made pub(crate) so hpet.rs can validate ACPI tables.
+/// HPET: Made pub(crate) so hpet.rs can validate ACPI tables.
 pub(crate) fn validate_checksum(data: &[u8]) -> bool {
     data.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)) == 0
 }

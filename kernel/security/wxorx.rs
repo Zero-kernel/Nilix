@@ -11,7 +11,7 @@
 //! - Data pages are writable but not executable (RW-)
 //! - No page can be both writable AND executable (RWX)
 //! - No supervisor-executable physical frame has a live writable alias anywhere
-//!   in the active page table hierarchy (U55-6)
+//!   in the active page table hierarchy
 //!
 //! # Implementation
 //!

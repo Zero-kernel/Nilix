@@ -494,7 +494,7 @@ fn program_digest(bytes: &[u8]) -> Result<[u8; 32]> {
 
 fn hmac_sha256(key: &[u8; 32], domain: &[u8], message: &[u8]) -> [u8; 32] {
     // Keep the wire-domain separation while delegating HMAC construction to
-    // the audited RustCrypto implementation (U58-7).  The previous hand
+    // the audited RustCrypto implementation.  The previous hand
     // expansion duplicated the primitive and made future maintenance depend
     // on a textbook implementation remaining flawless.
     type HmacSha256 = Hmac<Sha256>;

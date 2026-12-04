@@ -290,7 +290,7 @@ fn generate_kstack_slide() -> u64 {
 
 /// Maximum randomized offset for the userspace mmap base: 256 MiB.
 ///
-/// ST-K3 FIX (doc-truth): the default mmap base is now 0x10_0000_0000
+/// The default mmap base is now 0x10_0000_0000
 /// (64 GiB — `kernel_core::process::DEFAULT_MMAP_BASE`; the old 1 GiB base
 /// collided with the identity map inherited into user address spaces). We add
 /// a random offset in [0, MMAP_MAX_OFFSET) so the effective base sits in
@@ -326,7 +326,7 @@ pub fn randomized_mmap_base(default_base: usize) -> usize {
 }
 
 // ============================================================================
-// N3.4: Userspace ASLR (PIE, PT_INTERP, Stack, vDSO/vvar)
+// Userspace ASLR (PIE, PT_INTERP, Stack, vDSO/vvar)
 // ============================================================================
 
 /// Maximum randomized upward offset for `ET_DYN` PIE main executables (256 MiB).
@@ -583,8 +583,8 @@ impl KernelLayout {
     #[allow(dead_code)]
     pub const fn with_slide(slide: u64) -> Self {
         Self {
-            virt_base: KERNEL_VIRT_BASE, // R119-4 FIX: Never add slide to virt_base
-            phys_base: KERNEL_PHYS_BASE + slide, // R39-7 FIX: Include slide in physical base
+            virt_base: KERNEL_VIRT_BASE,         // Never add slide to virt_base
+            phys_base: KERNEL_PHYS_BASE + slide, // Include slide in physical base
             kaslr_slide: slide,
             text_start: KERNEL_VIRT_BASE + KERNEL_ENTRY_OFFSET + slide,
             text_size: 0,
@@ -716,8 +716,8 @@ fn build_kernel_layout_from_linker() -> KernelLayout {
     let heap_size = mm::memory::heap_size() as u64;
 
     KernelLayout {
-        virt_base: KERNEL_VIRT_BASE, // R119-4 FIX: Never add slide; mapping is fixed
-        phys_base: KERNEL_PHYS_BASE + runtime_slide, // R39-7 FIX: Include slide in physical base
+        virt_base: KERNEL_VIRT_BASE, // Never add slide; mapping is fixed
+        phys_base: KERNEL_PHYS_BASE + runtime_slide, // Include slide in physical base
         kaslr_slide: runtime_slide,
         text_start: text_start_addr,
         text_size: text_end_addr.saturating_sub(text_start_addr),
@@ -735,7 +735,7 @@ fn build_kernel_layout_from_linker() -> KernelLayout {
 
 /// Update the global kernel layout from linker symbols
 fn set_kernel_layout(layout: KernelLayout, randomized: bool) {
-    // RF180-32: relocation and randomization are separate facts. In
+    // Relocation and randomization are separate facts. In
     // particular, deterministic availability relocation must not satisfy the
     // Secure-profile KASLR gate, while a uniformly selected zero slide does.
     KASLR_ENABLED.store(randomized, Ordering::SeqCst);
@@ -883,7 +883,7 @@ impl KptiContext {
     }
 }
 
-/// R102-1 FIX: Lock-free KPTI context storage.
+/// Lock-free KPTI context storage.
 ///
 /// Replaced the global `Mutex<KptiContext>` with three atomic fields to
 /// eliminate spinlock contention on the syscall/interrupt entry/exit hot path.
@@ -945,17 +945,17 @@ impl KptiContext {
 /// switch, read during syscall/interrupt entry on the same CPU), so the
 /// seqlock only protects against interrupt-level concurrency, not cross-CPU.
 pub fn install_kpti_context(ctx: KptiContext) {
-    // R103-I1 FIX: Debug-mode guard — verify interrupts are disabled to prevent
+    // Debug-mode guard — verify interrupts are disabled to prevent
     // deadlock with interrupt handlers that call current_kpti_context().
     debug_assert!(
         !x86_64::instructions::interrupts::are_enabled(),
         "install_kpti_context: must be called with interrupts disabled"
     );
 
-    // H.3 SMP FIX: Access this CPU's KPTI context via per-CPU storage.
+    // SMP FIX: Access this CPU's KPTI context via per-CPU storage.
     let pcpu = cpu_local::current_cpu();
 
-    // R103-I1 FIX: Seqlock write protocol (per-CPU).
+    // Seqlock write protocol (per-CPU).
     //
     // Step 1: Acquire exclusive write access by CAS-ing kpti_seq from an
     //         even value to odd (write-in-progress).  If another writer is
@@ -992,7 +992,7 @@ pub fn install_kpti_context(ctx: KptiContext) {
     //         are visible before a reader observes the new sequence number.
     pcpu.kpti_seq.store(seq.wrapping_add(2), Ordering::Release);
 
-    // R118-4 FIX: REMOVED dynamic KPTI_ENABLED toggling.
+    // REMOVED dynamic KPTI_ENABLED toggling.
     //
     // Previously this line stored `ctx.has_kpti()` into the global KPTI_ENABLED
     // flag on every context switch. On SMP, when any CPU switched to a non-KPTI
@@ -1068,7 +1068,7 @@ pub fn current_kpti_context() -> KptiContext {
 /// from syscall/interrupt entry paths before accessing kernel data.
 #[inline]
 pub fn enter_kernel_mode() {
-    // R103-I1 FIX: Acquire ordering ensures that when KPTI_ENABLED is true,
+    // Acquire ordering ensures that when KPTI_ENABLED is true,
     // all field stores from install_kpti_context() are visible to this CPU
     // before current_kpti_context() reads them.
     if !KPTI_ENABLED.load(Ordering::Acquire) {
@@ -1101,7 +1101,7 @@ pub fn enter_kernel_mode() {
 /// from syscall/interrupt exit paths just before returning to user mode.
 #[inline]
 pub fn return_to_user_mode() {
-    // R103-I1 FIX: Acquire ordering (see enter_kernel_mode comment).
+    // Acquire ordering (see enter_kernel_mode comment).
     if !KPTI_ENABLED.load(Ordering::Acquire) {
         return;
     }
@@ -1232,7 +1232,7 @@ pub fn enable_kpti() {
 /// - ecx[30] = RDRAND support
 /// - edx[13] = PGE (Global Pages) support
 ///
-/// R72-4 FIX: Remove nostack and nomem since push/pop uses stack memory.
+/// Remove nostack and nomem since push/pop uses stack memory.
 fn cpuid_leaf1() -> (u32, u32, u32, u32) {
     let eax: u32;
     let ebx: u32;
@@ -1494,7 +1494,7 @@ impl TrampolineDesc {
 /// # Arguments
 ///
 /// * `boot_state` - Optional relocation slide plus validated randomization
-///   provenance from BootInfo (R39-7/RF180-32)
+///   provenance from BootInfo
 ///
 /// # R25-11 Fix
 ///
@@ -1514,13 +1514,13 @@ pub fn init(boot_state: Option<BootKaslrState>) {
     // This populates section bounds accurately even without bootloader-assisted KASLR
     let layout = build_kernel_layout_from_linker();
 
-    // R39-7/RF180-32: verify the relocation claim before trusting its
+    // Verify the relocation claim before trusting its
     // provenance. Any mismatch demotes text KASLR to disabled; Secure policy
     // will then fail closed after this function returns.
     let randomized = boot_randomization_verified(boot_state, layout.kaslr_slide);
     if let Some(state) = boot_state {
         if state.slide != layout.kaslr_slide {
-            // R101-2 FIX: Gate address-containing messages behind debug_assertions.
+            // Gate address-containing messages behind debug_assertions.
             // KASLR slide values are security-sensitive and must not leak in production.
             #[cfg(debug_assertions)]
             kprintln!(
@@ -1561,7 +1561,7 @@ pub fn init(boot_state: Option<BootKaslrState>) {
     let partial = partial_kaslr_status();
 
     // Report status
-    // R101-2 FIX: Gate KASLR slide, heap base, and kernel section addresses behind
+    // Gate KASLR slide, heap base, and kernel section addresses behind
     // debug_assertions. Logging these values in production completely negates KASLR
     // by exposing the exact kernel memory layout to anyone with serial console access.
     klog_always!(
@@ -1655,7 +1655,7 @@ mod tests {
     fn test_kernel_layout_with_slide() {
         let slide = 0x200000; // 2 MiB slide
         let layout = KernelLayout::with_slide(slide);
-        // R119-4 FIX: virt_base is always KERNEL_VIRT_BASE regardless of slide
+        // virt_base is always KERNEL_VIRT_BASE regardless of slide
         assert_eq!(layout.virt_base, KERNEL_VIRT_BASE);
         assert_eq!(layout.phys_base, KERNEL_PHYS_BASE + slide);
         assert_eq!(layout.kaslr_slide, slide);
@@ -1707,7 +1707,7 @@ mod tests {
         let layout = KernelLayout::fixed();
         let virt = KERNEL_VIRT_BASE + 0x1000;
         let phys = layout.virt_to_phys(virt);
-        // R119-4 FIX: phys = virt - PHYSICAL_MEMORY_OFFSET (the mapping is 0xffffffff80000000 -> 0x0)
+        // phys = virt - PHYSICAL_MEMORY_OFFSET (the mapping is 0xffffffff80000000 -> 0x0)
         assert_eq!(phys, Some(0x1000));
     }
 

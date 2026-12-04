@@ -45,13 +45,13 @@ use namespace_accounting::{
 /// Maximum mount namespace nesting depth (Linux default is 32)
 pub const MAX_MNT_NS_LEVEL: u8 = 32;
 
-/// R140-3 FIX: Maximum number of mount namespaces allowed system-wide.
+/// Maximum number of mount namespaces allowed system-wide.
 /// Prevents DoS via unbounded flat fan-out namespace creation exhausting kernel
 /// heap (each namespace eagerly materializes a VFS mount table clone). Matches
 /// the limit used by PID/IPC/NET/USER namespaces.
 pub const MAX_MNT_NS_COUNT: u32 = 1024;
 
-/// R140-3 FIX: Current mount namespace count (root namespace starts at 1).
+/// Current mount namespace count (root namespace starts at 1).
 static MNT_NS_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 // ============================================================================
@@ -94,7 +94,7 @@ bitflags::bitflags! {
 pub enum MountNsError {
     /// Maximum namespace nesting depth exceeded
     MaxDepthExceeded,
-    /// R140-3 FIX: Maximum system-wide namespace count exceeded
+    /// Maximum system-wide namespace count exceeded
     MaxCountExceeded,
     /// Namespace is shutting down
     NamespaceShuttingDown,
@@ -199,7 +199,7 @@ impl MountNamespace {
             NamespaceCreateError::IdOverflow => MountNsError::NoMemory,
         })?;
 
-        // RF180-16 FIX: clone the path through admitted storage and reserve
+        // clone the path through admitted storage and reserve
         // the namespace Arc before either allocation becomes public.
         context
             .check(NamespaceCreateStage::RootPath)
@@ -403,7 +403,7 @@ mod tests {
     use namespace_accounting::tests::{check_concurrent, check_constructor, check_depth};
 
     #[test]
-    fn ksa003_mount_constructor_failures_and_lifetime() {
+    fn mount_constructor_failures_and_lifetime() {
         let root = Arc::new(MountNamespace::new_root());
         check_constructor(
             |context| MountNamespace::new_child_with_context(Arc::clone(&root), context),
@@ -423,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_mount_depth_retains_and_releases_parents() {
+    fn mount_depth_retains_and_releases_parents() {
         check_depth(
             Arc::new(MountNamespace::new_root()),
             MAX_MNT_NS_LEVEL,
@@ -433,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_mount_concurrent_limit() {
+    fn mount_concurrent_limit() {
         let root = Arc::new(MountNamespace::new_root());
         check_concurrent(|context| {
             MountNamespace::new_child_with_context(Arc::clone(&root), context)

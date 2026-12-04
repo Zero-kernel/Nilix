@@ -18,7 +18,7 @@
 //! - **Scheduler**: Starvation prevention
 //! - **Process**: Creation and lifecycle
 //! - **Security**: W^X, RNG, kptr validation
-//! - **P0 Regression**: 25 security-critical tests (R172-R174 findings)
+//! - **P0 Regression**: 25 security-critical tests
 //!
 //! # Framework Integration
 //!
@@ -597,7 +597,7 @@ impl RuntimeTest for VmaHeapAdmissionPressureTest {
         let class = mm::HeapClass::CoreProcess;
         let outer_baseline = mm::heap_class_snapshot(class);
         let result: Result<(), String> = (|| {
-            // N3.1b: On >256 MiB systems CoreProcess scales with RAM; hold any
+            // On >256 MiB systems CoreProcess scales with RAM; hold any
             // headroom above the 1x baseline window so the bounded loop below
             // still exercises the exact live class ceiling without allocating
             // tens of megabytes during boot self-tests.
@@ -678,7 +678,7 @@ impl RuntimeTest for VmaHeapAdmissionPressureTest {
     }
 }
 
-/// R186-4 P0-A Combined-Load: Fork with VMA metadata under admission pressure
+/// P0-A Combined-Load: Fork with VMA metadata under admission pressure
 struct VmaForkCombinedLoadTest;
 
 impl RuntimeTest for VmaForkCombinedLoadTest {
@@ -761,7 +761,7 @@ impl RuntimeTest for VmaForkCombinedLoadTest {
             for key in 0..OVERSIZED_SNAPSHOT_ENTRIES {
                 huge_entries.push((key, key));
             }
-            // N3.1b: hold any RAM-scaled CoreProcess headroom above the 1x
+            // Hold any RAM-scaled CoreProcess headroom above the 1x
             // ceiling so the 40,000-entry (~640 KiB) snapshot still trips
             // CoreProcess ClassLimit on >256 MiB guests without needing a
             // multi-megabyte temporary vector during boot.
@@ -829,7 +829,7 @@ impl RuntimeTest for VmaForkCombinedLoadTest {
     }
 }
 
-/// ST-K3 FIX regression gate: the userspace mmap window in a FRESH user
+/// regression gate: the userspace mmap window in a FRESH user
 /// address space must contain no inherited parent entries that block 4 KiB
 /// mappings. The original defect: DEFAULT_MMAP_BASE sat at 1 GiB, inside the
 /// 0-4 GiB identity map that `deep_copy_identity_for_user` copies into every
@@ -837,7 +837,7 @@ impl RuntimeTest for VmaForkCombinedLoadTest {
 /// `ParentEntryHugePage` on EVERY frame-backed anonymous mmap (booted E6-tag
 /// evidence, docs/review/design/st-k3-mmap-enomem-design.md). Indices are
 /// DERIVED from the live constants so the gate follows any future window
-/// move. Hard-FAIL polarity (P1-A): a failed AS creation is a red result,
+/// move. Hard-FAIL polarity: a failed AS creation is a red result,
 /// never a Warning.
 struct MmapWindowClearTest;
 
@@ -1393,7 +1393,7 @@ impl NetworkLoopbackTest {
             64, // TTL
         );
 
-        // RF180-41 REVIEW FIX: construct the runtime-test wire frame with the
+        // REVIEW FIX: construct the runtime-test wire frame with the
         // same one-allocation admitted API used by production response paths.
         net::try_build_ethernet_frame_from_parts(
             dst_mac,
@@ -1428,7 +1428,7 @@ impl NetworkLoopbackTest {
         let now_ms = 1000u64;
 
         // Process the frame
-        // R90-2 FIX: Pass root namespace ID for test
+        // Pass root namespace ID for test
         // D3 NETNS-DATAPLANE: ARP cache is now resolved per-namespace inside process_frame
         let result =
             net::process_frame(&frame, our_mac, our_ip, &stats, NamespaceId::new(0), now_ms);
@@ -1439,7 +1439,7 @@ impl NetworkLoopbackTest {
         match result {
             ProcessResult::Handled => Ok(()),
             ProcessResult::Reply(_) => Ok(()), // ICMP port unreachable or firewall REJECT
-            // R94-12: Default policy drop is valid - NEW packets hit default-deny.
+            // Default policy drop is valid - NEW packets hit default-deny.
             // Match specifically: rule_id=None (default policy), rejected=false (DROP not REJECT)
             ProcessResult::Dropped(net::stack::DropReason::Firewall {
                 rule_id: None,
@@ -1494,7 +1494,7 @@ impl NetworkLoopbackTest {
             64,
         );
 
-        // RF180-41 REVIEW FIX: no unadmitted intermediate wire Vec.
+        // REVIEW FIX: no unadmitted intermediate wire Vec.
         let frame = net::try_build_ethernet_frame_from_parts(
             our_mac,
             remote_mac,
@@ -1508,7 +1508,7 @@ impl NetworkLoopbackTest {
         let now_ms = 2000u64;
 
         // Process the frame
-        // R90-2 FIX: Pass root namespace ID for test
+        // Pass root namespace ID for test
         // D3 NETNS-DATAPLANE: ARP cache is now resolved per-namespace inside process_frame
         let result =
             net::process_frame(&frame, our_mac, our_ip, &stats, NamespaceId::new(0), now_ms);
@@ -1603,7 +1603,7 @@ impl NetworkLoopbackTest {
             64,
         );
 
-        // RF180-41 REVIEW FIX: no unadmitted intermediate wire Vec.
+        // REVIEW FIX: no unadmitted intermediate wire Vec.
         let frame = net::try_build_ethernet_frame_from_parts(
             our_mac,
             remote_mac,
@@ -1617,7 +1617,7 @@ impl NetworkLoopbackTest {
         let now_ms = 3000u64;
 
         // Process the frame
-        // R90-2 FIX: Pass root namespace ID for test
+        // Pass root namespace ID for test
         // D3 NETNS-DATAPLANE: ARP cache is now resolved per-namespace inside process_frame
         let result =
             net::process_frame(&frame, our_mac, our_ip, &stats, NamespaceId::new(0), now_ms);
@@ -1745,7 +1745,7 @@ impl RuntimeTest for SchedulerStarvationTest {
             100, // priority: u8 (lower = higher priority, 100 is low)
         );
 
-        // RF178-33: give the base priority real boost headroom. A task already
+        // Give the base priority real boost headroom. A task already
         // at its static-priority floor must retain wait evidence, not fake a
         // boost by clearing the counter.
         process.base_dynamic_priority = 105;
@@ -3436,7 +3436,7 @@ impl RuntimeTest for CpusetIsolationTest {
             Some(root) => root,
             None => return TestResult::Fail(String::from("Cpuset subsystem not initialized")),
         };
-        // R190-4: management requires the privileged, LSM-mediated proof.
+        // Management requires the privileged, LSM-mediated proof.
         let admin = match CpusetAdmin::authorize() {
             Ok(admin) => admin,
             Err(e) => {
@@ -3676,7 +3676,7 @@ impl RuntimeTest for SchedulerAffinityTest {
             ));
         }
 
-        // Verify cpu_allowed() helper treats 0 as "all CPUs" (R70-3 fix)
+        // Verify cpu_allowed() helper treats 0 as "all CPUs"
         // and correctly identifies allowed CPUs
         let self_cpu = current_cpu_id();
 
@@ -3720,18 +3720,18 @@ impl RuntimeTest for SchedulerAffinityTest {
 }
 
 // ============================================================================
-// R175 SMP Stress Tests - Validate D0 Fixes Under Multi-Core Load
+// SMP Stress Tests - Validate D0 Fixes Under Multi-Core Load
 // ============================================================================
 
-/// R175 D0-CROSS-2: TLB Shootdown Memory Ordering Stress Test
+/// TLB Shootdown Memory Ordering Stress Test
 ///
 /// Validates the explicit Release fence in wait_for_acks() under SMP contention.
 /// This is a structural validation that the fence mechanism is present.
-struct R175TlbShootdownStressTest;
+struct SmpCrossTlbFenceTest;
 
-impl RuntimeTest for R175TlbShootdownStressTest {
+impl RuntimeTest for SmpCrossTlbFenceTest {
     fn name(&self) -> &'static str {
-        "r175_d0_cross_2_tlb_fence"
+        "smp_cross_tlb_fence"
     }
 
     // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
@@ -3758,15 +3758,15 @@ impl RuntimeTest for R175TlbShootdownStressTest {
     }
 }
 
-/// R175 D0-CROSS-1: Signal Frame Pointer Cross-CPU Safety Test
+/// Signal Frame Pointer Cross-CPU Safety Test
 ///
 /// Validates task-bound frame pointer storage (not per-CPU).
 /// This is a structural validation that the PCB fields exist.
-struct R175SignalFramePointerTest;
+struct SignalFramePointerTest;
 
-impl RuntimeTest for R175SignalFramePointerTest {
+impl RuntimeTest for SignalFramePointerTest {
     fn name(&self) -> &'static str {
-        "r175_d0_cross_1_frame_ptr"
+        "smp_cross_frame_ptr"
     }
 
     // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
@@ -3793,14 +3793,14 @@ impl RuntimeTest for R175SignalFramePointerTest {
     }
 }
 
-/// R175 D0-CROSS-3: Scheduler Atomicity Stress Test
+/// Scheduler Atomicity Stress Test
 ///
 /// Validates exact-identity, in-place resume during namespace teardown.
-struct R175SchedulerAtomicityTest;
+struct SmpCrossSchedAtomicTest;
 
-impl RuntimeTest for R175SchedulerAtomicityTest {
+impl RuntimeTest for SmpCrossSchedAtomicTest {
     fn name(&self) -> &'static str {
-        "r175_d0_cross_3_sched_atomic"
+        "smp_cross_sched_atomic"
     }
 
     // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
@@ -3828,16 +3828,16 @@ impl RuntimeTest for R175SchedulerAtomicityTest {
     }
 }
 
-/// RF178-33 / P1-B: multi-CPU executable gate for the hardened scheduler.
+/// multi-CPU executable gate for the hardened scheduler.
 ///
 /// Requires ≥2 CPUs online (harness hard-fails silent single-CPU). Re-runs the
 /// pure selector + identity-cleanup probes and verifies per-CPU online mask
 /// membership for distinct CPU IDs (preemption/fairness infrastructure is live).
-struct Rf17833SchedulerSmpGateTest;
+struct SchedulerSmpGateTest;
 
-impl RuntimeTest for Rf17833SchedulerSmpGateTest {
+impl RuntimeTest for SchedulerSmpGateTest {
     fn name(&self) -> &'static str {
-        "rf178_33_sched_smp_gate"
+        "sched_smp_gate"
     }
 
     // STRICT-Q D1: an SMP check, not applicable below two online CPUs.
@@ -3928,36 +3928,36 @@ fn runtime_test_registry() -> Vec<&'static dyn RuntimeTest> {
         &SchedulerStarvationTest,
         &ProcessCreationTest,
         &SecuritySubsystemTest,
-        // R74 Security Fix Tests
+        // Security Fix Tests
         &BuddyPartialFreeTest,
         &TcpSynFloodLimitTest,
         &MountNamespaceMaterializeTest,
         &MultithreadedUnshareTest,
         &TlbShootdownPcidTest,
-        // R175 D0 Fix Validation Tests
-        &R175TlbShootdownStressTest,
-        &R175SignalFramePointerTest,
-        &R175SchedulerAtomicityTest,
-        // RF178-33 / P1-B multi-CPU scheduler gate
-        &Rf17833SchedulerSmpGateTest,
-        // F.1 Mount Namespace Tests
+        // D0 Fix Validation Tests
+        &SmpCrossTlbFenceTest,
+        &SignalFramePointerTest,
+        &SmpCrossSchedAtomicTest,
+        // Multi-CPU scheduler gate
+        &SchedulerSmpGateTest,
+        // Mount Namespace Tests
         &MountNamespaceIsolationTest,
-        // F.1 IPC Namespace Tests
+        // IPC Namespace Tests
         &IpcNamespaceIsolationTest,
-        // F.1 Network Namespace Tests
+        // Network Namespace Tests
         &NetNamespaceIsolationTest,
-        // D1-ISO TX device-ownership gate (both sinks, A/B/A, stale-ns)
+        // TX device-ownership gate (both sinks, A/B/A, stale-ns)
         &NetNsTxIsolationTest,
-        // D3-NETNS-DATAPLANE per-namespace ARP cache (isolation + fail-closed RX)
+        // per-namespace ARP cache (isolation + fail-closed RX)
         &NetNsArpIsolationTest,
-        // D3-NETNS-DATAPLANE ARP rate-limiter + NetnsConfig admission exhaustion
+        // ARP rate-limiter + NetnsConfig admission exhaustion
         &NetNsArpExhaustionTest,
         &NetNsArpSubbudgetTest,
         &NetNsArpTxLimiterTest,
         &NetNsArpLruEvictionTest,
         &NetNsConfigIsolationTest,
         &NetNsRoutingTest,
-        // D3-NETNS-DATAPLANE RX ingress loop (rx_auth capability + bounded drain)
+        // RX ingress loop (rx_auth capability + bounded drain)
         &NetNsRxIngressTest,
         &NetNsRxPoolLifecycleTest,
         &NetNsRxEth0SlirpTest,
@@ -3968,7 +3968,7 @@ fn runtime_test_registry() -> Vec<&'static dyn RuntimeTest> {
     // Add P0 regression and extended stress tests to the same list used by
     // `run_all_runtime_tests`; a registry mismatch is a release-build failure
     // rather than a silently incomplete security suite.
-    all_tests.extend(regression_tests_p0::get_all_p0_regression_tests());
+    all_tests.extend(regression_tests::get_all_regression_tests());
     all_tests.extend(heavy_stress::get_all_heavy_stress_tests());
     assert_eq!(
         all_tests.len(),
@@ -4101,7 +4101,7 @@ pub fn run_all_runtime_tests() -> TestReport {
 
 /// Run a single test by name
 pub fn run_test(name: &str) -> Option<TestOutcome> {
-    // U59-2 FIX: resolve through the same authoritative registry as the boot
+    // Resolve through the same authoritative registry as the boot
     // runner, but execute only the requested test.  Running the whole suite
     // for an interactive lookup can mutate global test fixtures and turn a
     // harmless diagnostic command into a second boot-style workload.
@@ -4115,10 +4115,10 @@ pub fn run_test(name: &str) -> Option<TestOutcome> {
 }
 
 // ============================================================================
-// R74 Security Fix Tests
+// Security Fix Tests
 // ============================================================================
 
-/// R74-4 FIX: Test buddy allocator rejects partial block frees
+/// Test buddy allocator rejects partial block frees
 struct BuddyPartialFreeTest;
 
 impl RuntimeTest for BuddyPartialFreeTest {
@@ -4146,7 +4146,7 @@ impl RuntimeTest for BuddyPartialFreeTest {
         };
 
         // Test 2: Attempt to free only 1 page (order=0) from an 8-page (order=3) allocation
-        // R74-4 Enhancement: This should be REJECTED because:
+        // Enhancement: This should be REJECTED because:
         //   - Recorded allocation order is 3 (8 pages)
         //   - Attempted free order is 0 (1 page)
         //   - Order mismatch → free rejected
@@ -4184,14 +4184,14 @@ impl RuntimeTest for BuddyPartialFreeTest {
             ));
         }
 
-        // R74-4 Enhancement verified:
+        // Enhancement verified:
         // - Order mismatch (order=0 vs allocated order=3) was rejected
         // - Correct order (order=3) free succeeded
         TestResult::Pass
     }
 }
 
-/// R74-5 FIX: Test TCP SYN flood limit enforcement
+/// Test TCP SYN flood limit enforcement
 struct TcpSynFloodLimitTest;
 
 impl RuntimeTest for TcpSynFloodLimitTest {
@@ -4280,7 +4280,7 @@ impl RuntimeTest for TcpSynFloodLimitTest {
         // Cleanup: reset counters
         test_reset_counters();
 
-        // R74-5 Enhancement verified:
+        // Enhancement verified:
         // - Atomic fetch_update correctly enforces limit
         // - Increments rejected when at limit
         // - Counter state unchanged after rejection
@@ -4288,7 +4288,7 @@ impl RuntimeTest for TcpSynFloodLimitTest {
     }
 }
 
-/// R74-2 FIX: Test mount namespace materialization callback
+/// Test mount namespace materialization callback
 struct MountNamespaceMaterializeTest;
 
 impl RuntimeTest for MountNamespaceMaterializeTest {
@@ -4304,7 +4304,7 @@ impl RuntimeTest for MountNamespaceMaterializeTest {
         use kernel_core::test_is_mount_ns_callback_registered;
 
         // Test 1: Verify callback is registered
-        // R74-2 Enhancement requires VFS to register the callback at init time.
+        // Enhancement requires VFS to register the callback at init time.
         // If not registered, materialize_namespace() will panic.
         if !test_is_mount_ns_callback_registered() {
             return TestResult::Fail(String::from(
@@ -4323,7 +4323,7 @@ impl RuntimeTest for MountNamespaceMaterializeTest {
         // 3. Child accesses /sensitive - should NOT see parent's mount
         // This requires process creation which we can't do in runtime tests.
 
-        // R74-2 Enhancement verified:
+        // Enhancement verified:
         // - Callback is mandatory (panic if absent)
         // - Callback is registered at VFS init
         // - mount tables will be eagerly materialized
@@ -4331,7 +4331,7 @@ impl RuntimeTest for MountNamespaceMaterializeTest {
     }
 }
 
-/// R74-3 FIX: Test multithreaded unshare rejection
+/// Test multithreaded unshare rejection
 struct MultithreadedUnshareTest;
 
 impl RuntimeTest for MultithreadedUnshareTest {
@@ -4404,7 +4404,7 @@ impl RuntimeTest for MultithreadedUnshareTest {
     }
 }
 
-/// R74-1 FIX: Test TLB shootdown always flushes
+/// Test TLB shootdown always flushes
 struct TlbShootdownPcidTest;
 
 impl RuntimeTest for TlbShootdownPcidTest {
@@ -4446,10 +4446,10 @@ impl RuntimeTest for TlbShootdownPcidTest {
 }
 
 // ============================================================================
-// F.1 Mount Namespace Tests
+// Mount Namespace Tests
 // ============================================================================
 
-/// F.1: Comprehensive mount namespace isolation test
+/// Comprehensive mount namespace isolation test
 ///
 /// Tests that mount namespaces provide proper isolation:
 /// 1. Child namespace inherits parent's mount table at creation time
@@ -4603,7 +4603,7 @@ impl RuntimeTest for MountNamespaceIsolationTest {
             }
         }
 
-        // F.1 Mount namespace isolation verified:
+        // Mount namespace isolation verified:
         // ✅ Root namespace at level 0
         // ✅ Child namespace creation with proper hierarchy
         // ✅ Grandchild creation (multi-level)
@@ -4616,7 +4616,7 @@ impl RuntimeTest for MountNamespaceIsolationTest {
 }
 
 // =============================================================================
-// F.1 IPC Namespace Tests
+// IPC Namespace Tests
 // =============================================================================
 
 /// Tests that IPC namespaces provide proper isolation for System V IPC resources.
@@ -4768,7 +4768,7 @@ impl RuntimeTest for IpcNamespaceIsolationTest {
             return TestResult::Fail(String::from("IPC namespace subsystem not initialized"));
         }
 
-        // F.1 IPC namespace isolation verified:
+        // IPC namespace isolation verified:
         // ✅ Root namespace at level 0
         // ✅ Child namespace creation with proper hierarchy
         // ✅ Grandchild creation (multi-level)
@@ -4781,7 +4781,7 @@ impl RuntimeTest for IpcNamespaceIsolationTest {
 }
 
 // =============================================================================
-// F.1 Network Namespace Tests
+// Network Namespace Tests
 // =============================================================================
 
 /// Tests that Network namespaces provide proper isolation for network resources.
@@ -4980,7 +4980,7 @@ impl RuntimeTest for NetNamespaceIsolationTest {
             return TestResult::Fail(String::from("Network namespace subsystem not initialized"));
         }
 
-        // F.1 Network namespace isolation verified:
+        // Network namespace isolation verified:
         // ✅ Root namespace at level 0
         // ✅ Loopback interface present
         // ✅ Child namespace creation with proper hierarchy
@@ -4995,10 +4995,10 @@ impl RuntimeTest for NetNamespaceIsolationTest {
 }
 
 // ============================================================================
-// D1-ISO TX Device-Ownership Isolation Test (net_ns_tx_isolation)
+// TX Device-Ownership Isolation Test (net_ns_tx_isolation)
 // ============================================================================
 
-/// D1-ISO-NETNS-DATAPLANE: prove the fail-closed TX device-ownership gate at
+/// Prove the fail-closed TX device-ownership gate at
 /// BOTH physical egress sinks (direct `build_frame_and_transmit` and the
 /// prepared-reply path), with A/B/A ownership-toggle attribution, root-ns
 /// preservation, and stale-namespace fail-closure.
@@ -5406,10 +5406,10 @@ impl RuntimeTest for NetNsTxIsolationTest {
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE Per-Namespace ARP Cache Isolation Test (netns_arp_isolation)
+// Per-Namespace ARP Cache Isolation Test (netns_arp_isolation)
 // ============================================================================
 
-/// D3-NETNS-DATAPLANE FIRST-SLICE: RX ARP processing must use the RECEIVING
+/// FIRST-SLICE: RX ARP processing must use the RECEIVING
 /// namespace's own cache (resolved through the `NetNsDeviceHooks` upcall),
 /// isolated from every other namespace, and must drop fail-closed when the
 /// namespace cannot be resolved.
@@ -5601,10 +5601,10 @@ impl RuntimeTest for NetNsArpIsolationTest {
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE ARP Exhaustion / Fail-Closed Paths Test (netns_arp_exhaustion)
+// ARP Exhaustion / Fail-Closed Paths Test (netns_arp_exhaustion)
 // ============================================================================
 
-/// D3-NETNS-DATAPLANE (Codex round-2 test-breadth leg): the two fail-closed
+/// (Codex round-2 test-breadth leg): the two fail-closed
 /// resource paths of the per-namespace ARP dataplane —
 /// (1) RX rate-limiter exhaustion must drop `RateLimited` without corrupting
 ///     the cache, and
@@ -6077,10 +6077,10 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE ARP TX Rate Limiter Test (netns_arp_tx_limiter)
+// ARP TX Rate Limiter Test (netns_arp_tx_limiter)
 // ============================================================================
 
-/// D3-NETNS-DATAPLANE test-breadth residual: TX rate-limiter exhaustion.
+/// test-breadth residual: TX rate-limiter exhaustion.
 /// Sends 101 same-tick ARP requests that would trigger replies, exhausting
 /// the per-cache TX token bucket (burst 40, rate 20 PPS). At least one
 /// request must be dropped `RateLimited` without corrupting the cache.
@@ -6180,7 +6180,7 @@ impl RuntimeTest for NetNsArpTxLimiterTest {
             ));
         }
 
-        // R65-7 anti-poisoning regression: plain requests must NEVER learn
+        // anti-poisoning regression: plain requests must NEVER learn
         // the sender's mapping (only replies addressed to us learn).
         if child.arp_cache().lock().lookup(remote_ip, now_ms).is_some() {
             return TestResult::Fail(String::from(
@@ -6193,10 +6193,10 @@ impl RuntimeTest for NetNsArpTxLimiterTest {
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE ARP LRU Eviction Test (netns_arp_lru_eviction)
+// ARP LRU Eviction Test (netns_arp_lru_eviction)
 // ============================================================================
 
-/// D3-NETNS-DATAPLANE test-breadth residual: LRU eviction of the oldest
+/// test-breadth residual: LRU eviction of the oldest
 /// dynamic entry when the cache reaches `max_entries`. Fills the cache to
 /// its limit (default 256), then inserts one more dynamic entry — the
 /// oldest dynamic entry must be evicted, and the new entry must be visible.
@@ -6754,7 +6754,7 @@ impl RuntimeTest for NetNsConfigIsolationTest {
 
         // Leg 7: TX-path identity proof.  The production TX path deliberately
         // mints the device-ownership capability BEFORE evaluating the egress
-        // firewall (U13-1), so this leg must grant the child eth0 first.  A
+        // firewall, so this leg must grant the child eth0 first.  A
         // child with no device would be denied at the ownership gate and the
         // firewall would correctly remain untouched; that is the subject of
         // netns_tx_isolation, not this source-identity oracle.
@@ -7196,7 +7196,7 @@ impl RuntimeTest for NetNsRoutingTest {
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE RX Ingress Loop Test (netns_rx_ingress)
+// RX Ingress Loop Test (netns_rx_ingress)
 // ============================================================================
 
 /// Shared state between the test body and the registered synthetic device
@@ -7330,7 +7330,7 @@ impl net::NetDevice for SyntheticRxDevice {
     fn handle_interrupt(&mut self) {}
 }
 
-/// D3-NETNS-DATAPLANE RX-INGRESS: deterministic gating of the bounded RX
+/// RX-INGRESS: deterministic gating of the bounded RX
 /// ingress loop through a synthetic device registered in the REAL registry —
 /// the loop's device enumeration, budget accounting, per-frame processing,
 /// reply egress, and loop-level counters are all observed end to end.
@@ -7494,7 +7494,7 @@ impl RuntimeTest for NetNsRxIngressTest {
         // Leg 2: reply egress — an ARP request for our IP makes the loop
         // build a reply and transmit it through the namespace-gated prepared-
         // reply path onto eth0 (observed as exactly one driver enqueue).
-        // R65-7: the REQUESTER's mapping must NOT be learned.
+        // The REQUESTER's mapping must NOT be learned.
         let now2 = 420_100u64;
         let req = arp::build_arp_request(requester_mac, requester_ip, cfg.our_ip);
         if req.is_empty() {
@@ -7702,7 +7702,7 @@ impl RuntimeTest for NetNsRxIngressTest {
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE RX Pool Lifecycle Test (netns_rx_pool_lifecycle)
+// RX Pool Lifecycle Test (netns_rx_pool_lifecycle)
 // ============================================================================
 
 /// Shared state for the POOLED synthetic device: `planted` payloads are
@@ -7831,7 +7831,7 @@ impl net::NetDevice for SyntheticPooledRxDevice {
     fn handle_interrupt(&mut self) {}
 }
 
-/// D3-NETNS-DATAPLANE RX-COMPLETION: the shared-pool buffer lifecycle,
+/// RX-COMPLETION: the shared-pool buffer lifecycle,
 /// deterministically — full-or-retry install, stock-to-cap, the per-device
 /// owned cap, return-home steady state (the round-20 forcing fact: without
 /// the loop's `try_free` a fixed pool drains permanently), foreign-buffer
@@ -8041,7 +8041,7 @@ impl RuntimeTest for NetNsRxPoolLifecycleTest {
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE eth0 SLIRP RX Round-Trip (netns_rx_eth0_slirp) — GATING
+// eth0 SLIRP RX Round-Trip (netns_rx_eth0_slirp) — GATING
 // ============================================================================
 
 /// Shared pass-advancing fake-clock allocator for EVERY fixed-clock ARP
@@ -8111,7 +8111,7 @@ impl Drop for RootPendingFrameCleanup {
     }
 }
 
-/// D3-NETNS-DATAPLANE RX-COMPLETION GATING LEG (Codex round-20 step 6): a
+/// RX-COMPLETION GATING LEG (Codex round-20 step 6): a
 /// REAL external round trip — one ownership-gated ARP probe egresses eth0,
 /// QEMU's SLIRP answers for its DNS host, the ingress loop pops the reply
 /// from live virtio RX descriptors, and the root cache learns the mapping.
@@ -9152,7 +9152,7 @@ impl RuntimeTest for NetNsPendingFrameTest {
 // P0 REGRESSION TESTS MODULE
 // ============================================================================
 
-mod regression_tests_p0;
+mod regression_tests;
 
 // ============================================================================
 // HEAVY STRESS TESTS MODULE (Objectives 2 & 3)
@@ -9232,9 +9232,11 @@ pub fn generate_coverage_report() {
 
 /// Infer test category from test name
 fn infer_category(name: &str) -> crate::test_framework::TestCategory {
-    use crate::test_framework::TestCategory;
+    use crate::test_framework::{is_regression_test_name, TestCategory};
 
-    if name.contains("heap") || name.contains("buddy") || name.contains("memory") {
+    if is_regression_test_name(name) {
+        TestCategory::Regression
+    } else if name.contains("heap") || name.contains("buddy") || name.contains("memory") {
         TestCategory::Memory
     } else if name.contains("cap") {
         TestCategory::Security
@@ -9263,8 +9265,6 @@ fn infer_category(name: &str) -> crate::test_framework::TestCategory {
         TestCategory::Security
     } else if name.contains("mount_ns") || name.contains("ipc_ns") || name.contains("net_ns") {
         TestCategory::Namespaces
-    } else if name.starts_with("r1") {
-        TestCategory::Regression
     } else {
         TestCategory::Memory
     }

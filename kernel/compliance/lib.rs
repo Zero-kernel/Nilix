@@ -1,4 +1,4 @@
-//! G.3 Compliance: Hardening Profiles and FIPS Mode
+//! Compliance: Hardening Profiles and FIPS Mode
 //!
 //! This module provides:
 //! - **Hardening profiles**: Secure/Balanced/Performance security configurations
@@ -30,7 +30,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use security::SecurityConfig;
 use spin::Once;
 
-// R140-6 FIX: FipsState and fips_state() now live in security::fips so that
+// FipsState and fips_state() now live in security::fips so that
 // the RNG module can enforce FIPS policy without a circular dependency.
 pub use security::fips::{fips_state, FipsState};
 
@@ -368,7 +368,7 @@ pub fn current_profile() -> HardeningProfile {
         0 => HardeningProfile::Secure,
         1 => HardeningProfile::Balanced,
         2 => HardeningProfile::Performance,
-        // R94-4 FIX: Fail-closed — corrupted value falls back to most restrictive profile.
+        // Fail-closed — corrupted value falls back to most restrictive profile.
         _ => HardeningProfile::Secure,
     }
 }
@@ -386,7 +386,7 @@ pub fn is_profile_locked() -> bool {
 // FIPS Mode
 // ============================================================================
 
-/// R93-1 FIX: Serialize FIPS enable attempts to avoid races between callers.
+/// Serialize FIPS enable attempts to avoid races between callers.
 static FIPS_ENABLING: AtomicBool = AtomicBool::new(false);
 
 /// Maximum number of bounded waits for another FIPS enable attempt.  FIPS
@@ -425,14 +425,14 @@ pub enum FipsError {
 /// Returns `FipsError::SelfTestFailed` if cryptographic self-tests fail.
 /// Returns `FipsError::EnableFailed` if FIPS mode previously failed.
 pub fn enable_fips_mode() -> Result<(), FipsError> {
-    // R93-1 FIX: Fast-path: already enabled or permanently failed.
+    // Fast-path: already enabled or permanently failed.
     match fips_state() {
         FipsState::Enabled => return Err(FipsError::AlreadyEnabled),
         FipsState::Failed => return Err(FipsError::EnableFailed),
         FipsState::Disabled => {}
     }
 
-    // R93-1 FIX: Serialize enable attempts (prevents races between self-tests and state updates).
+    // Serialize enable attempts (prevents races between self-tests and state updates).
     let mut waits = 0usize;
     while FIPS_ENABLING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -461,7 +461,7 @@ pub fn enable_fips_mode() -> Result<(), FipsError> {
     }
     let _guard = EnableGuard;
 
-    // R93-1 FIX: Re-check after acquiring the enable lock to avoid TOCTOU races.
+    // Re-check after acquiring the enable lock to avoid TOCTOU races.
     match fips_state() {
         FipsState::Enabled => return Err(FipsError::AlreadyEnabled),
         FipsState::Failed => return Err(FipsError::EnableFailed),
@@ -501,12 +501,12 @@ pub fn is_fips_enabled() -> bool {
 /// Check if an algorithm is permitted under current FIPS policy.
 ///
 /// In FIPS mode, only FIPS-approved algorithms are allowed.
-/// R93-1 FIX: Fail closed if FIPS self-tests failed.
+/// Fail closed if FIPS self-tests failed.
 pub fn is_algorithm_permitted(algorithm: CryptoAlgorithm) -> bool {
     match fips_state() {
         FipsState::Disabled => return true, // All algorithms permitted when FIPS is off
         FipsState::Enabled => {}
-        // R93-1 FIX: Fail closed if FIPS self-tests failed.
+        // Fail closed if FIPS self-tests failed.
         FipsState::Failed => return false,
     }
 
@@ -518,7 +518,7 @@ pub fn is_algorithm_permitted(algorithm: CryptoAlgorithm) -> bool {
         CryptoAlgorithm::HmacSha256 => true,
         CryptoAlgorithm::EcdsaP256 => true,
         CryptoAlgorithm::EcdsaP384 => true,
-        // R188-U48-1 FIX: AES-GCM has no implemented KAT in this build.
+        // AES-GCM has no implemented KAT in this build.
         // Do not attest an algorithm as approved merely because its enum is
         // present; keep the policy fail-closed until a validated AES-GCM KAT
         // is added to `run_all()` and passes during FIPS enablement.
@@ -581,7 +581,7 @@ fn run_fips_self_tests() -> bool {
 }
 
 // ============================================================================
-// R93-14: FIPS Known Answer Tests (KAT)
+// FIPS Known Answer Tests (KAT)
 // ============================================================================
 
 mod fips_kat {
@@ -694,7 +694,7 @@ mod fips_kat {
     fn kat_hmac_sha256() -> bool {
         // NIST CSRC Test Vector 1:
         // Key = 0x00..0x3f (64 bytes), Msg = "Sample message for keylen=blocklen"
-        const EXPECT_V1: [u8; 32] = [
+        const EXPECTED_HMAC_KEY_EQ_BLOCK: [u8; 32] = [
             0x8b, 0xb9, 0xa1, 0xdb, 0x98, 0x06, 0xf2, 0x0d, 0xf7, 0xf7, 0x7b, 0x82, 0x13, 0x8c,
             0x79, 0x14, 0xd1, 0x74, 0xd5, 0x9e, 0x13, 0xdc, 0x4d, 0x01, 0x69, 0xc9, 0x05, 0x7b,
             0x13, 0x3e, 0x1d, 0x62,
@@ -702,7 +702,7 @@ mod fips_kat {
 
         // NIST CSRC Test Vector 2:
         // Key = 0x00..0x1f (32 bytes), Msg = "Sample message for keylen<blocklen"
-        const EXPECT_V2: [u8; 32] = [
+        const EXPECTED_HMAC_KEY_LT_BLOCK: [u8; 32] = [
             0xa2, 0x8c, 0xf4, 0x31, 0x30, 0xee, 0x69, 0x6a, 0x98, 0xf1, 0x4a, 0x37, 0x67, 0x8b,
             0x56, 0xbc, 0xfc, 0xbd, 0xd9, 0xe5, 0xcf, 0x69, 0x71, 0x7f, 0xec, 0xf5, 0x48, 0x0f,
             0x0e, 0xbd, 0xf7, 0x90,
@@ -711,7 +711,7 @@ mod fips_kat {
         // NIST CSRC Test Vector 3:
         // Key = 0x00..0x63 (100 bytes), Msg = "Sample message for keylen=blocklen"
         // This tests the HMAC key > blocksize path (key gets hashed first)
-        const EXPECT_V3: [u8; 32] = [
+        const EXPECTED_HMAC_KEY_GT_BLOCK: [u8; 32] = [
             0xbd, 0xcc, 0xb6, 0xc7, 0x2d, 0xde, 0xad, 0xb5, 0x00, 0xae, 0x76, 0x83, 0x86, 0xcb,
             0x38, 0xcc, 0x41, 0xc6, 0x3d, 0xbb, 0x08, 0x78, 0xdd, 0xb9, 0xc7, 0xa3, 0x8a, 0x43,
             0x1b, 0x78, 0x37, 0x8d,
@@ -723,7 +723,7 @@ mod fips_kat {
             *b = i as u8;
         }
         let mac = crypto::hmac_sha256_digest(&key_64, b"Sample message for keylen=blocklen");
-        if !ct_eq(&mac, &EXPECT_V1) {
+        if !ct_eq(&mac, &EXPECTED_HMAC_KEY_EQ_BLOCK) {
             return false;
         }
 
@@ -733,7 +733,7 @@ mod fips_kat {
             *b = i as u8;
         }
         let mac = crypto::hmac_sha256_digest(&key_32, b"Sample message for keylen<blocklen");
-        if !ct_eq(&mac, &EXPECT_V2) {
+        if !ct_eq(&mac, &EXPECTED_HMAC_KEY_LT_BLOCK) {
             return false;
         }
 
@@ -744,7 +744,7 @@ mod fips_kat {
             *b = i as u8;
         }
         let mac = crypto::hmac_sha256_digest(&key_100, b"Sample message for keylen=blocklen");
-        if !ct_eq(&mac, &EXPECT_V3) {
+        if !ct_eq(&mac, &EXPECTED_HMAC_KEY_GT_BLOCK) {
             return false;
         }
 
@@ -850,7 +850,7 @@ fn emit_profile_validation_audit_event(surface: &PolicySurface, validated: bool)
     );
 }
 
-/// P1-1: Re-emit the policy surface validation audit event.
+/// Re-emit the policy surface validation audit event.
 ///
 /// The initial emission during [`init_policy_surface`] is typically dropped
 /// because the audit subsystem is not yet initialised at that point. This

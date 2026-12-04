@@ -110,8 +110,8 @@ pub trait FileSystem: Send + Sync {
 
     /// Remove a file or empty directory.
     ///
-    /// `expected_ino` / `must_be_dir` mirror `rename`'s identity-binding discipline
-    /// (R172-X-F4-FOLLOWON). The fs MUST, under its directory lock, verify that `name` still
+    /// `expected_ino` / `must_be_dir` mirror `rename`'s identity-binding discipline.
+    /// The fs MUST, under its directory lock, verify that `name` still
     /// resolves to `expected_ino` (else fail closed) AND that the revalidated entry satisfies
     /// `must_be_dir` (`None` = any type; `Some(true)` = must be a directory, else
     /// `FsError::NotDir`; `Some(false)` = must NOT be a directory, else `FsError::IsDir`) —
@@ -181,7 +181,7 @@ pub trait FileSystem: Send + Sync {
         Err(FsError::NotSupported)
     }
 
-    /// N2.3: Create a hard link `name` in `parent` pointing to existing `target`.
+    /// Create a hard link `name` in `parent` pointing to existing `target`.
     fn link(
         &self,
         parent: &Arc<dyn Inode>,
@@ -193,7 +193,7 @@ pub trait FileSystem: Send + Sync {
         Err(FsError::NotSupported)
     }
 
-    /// N2.3: Report filesystem statistics for `statfs(2)` / `fstatfs(2)`.
+    /// Report filesystem statistics for `statfs(2)` / `fstatfs(2)`.
     fn statfs(&self) -> Result<FsStat, FsError> {
         let f_type = match self.fs_type() {
             "ramfs" => 0x8584_58f6_i64,           // RAMFS_MAGIC
@@ -219,7 +219,7 @@ pub trait FileSystem: Send + Sync {
         })
     }
 
-    /// ST-K4: make every write completed before this call persistent.
+    /// Make every write completed before this call persistent.
     ///
     /// Fails closed by default so a new persistent filesystem cannot claim
     /// durability by omission. A volatile filesystem overrides this with an
@@ -237,7 +237,7 @@ pub trait FileSystem: Send + Sync {
         self.sync()
     }
 
-    /// ST-K4: report a latched I/O failure without touching the device.
+    /// Report a latched I/O failure without touching the device.
     fn check_io_health(&self) -> Result<(), FsError> {
         Ok(())
     }
@@ -422,7 +422,7 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotSupported)
     }
 
-    /// R180-L1: transactional read hook for sources whose `read_at` consumes
+    /// Transactional read hook for sources whose `read_at` consumes
     /// data (character devices, queues). The default is correct for ordinary
     /// files: fill the caller's staging buffer, run copyout, then let the open
     /// file description publish its offset. Consuming devices override this to
@@ -501,18 +501,18 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotSupported)
     }
 
-    /// N2.3: Mutate inode attributes (mode, uid, gid, atime, mtime).
+    /// Mutate inode attributes (mode, uid, gid, atime, mtime).
     fn setattr(&self, attr: &SetAttr, context: &MutationContext<'_>) -> Result<(), FsError> {
         let _ = (attr, context);
         Err(FsError::NotSupported)
     }
 
-    /// R178-21 FIX: Atomic append write primitive
+    /// Atomic append write primitive
     ///
     /// Atomically selects EOF and writes data under inode-level serialization.
     /// This makes O_APPEND writes atomic across independent file handles.
     ///
-    /// RF178-17 FIX: The default fails closed. A stat()+write_at() fallback is
+    /// The default fails closed. A stat()+write_at() fallback is
     /// inherently racy across independent handles, so filesystems must provide
     /// explicit inode-level append serialization.
     ///
@@ -534,14 +534,14 @@ pub trait Inode: Send + Sync {
         Ok(())
     }
 
-    /// N3.2c: Load or fetch the shared `PageCacheEntry` backing `page_index`
+    /// Load or fetch the shared `PageCacheEntry` backing `page_index`
     /// for a `MAP_SHARED` file mapping.
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
         let _ = page_index;
         Err(FsError::NotSupported)
     }
 
-    /// N3.2c: Flush modified bytes from a shared `PageCacheEntry` back to this
+    /// Flush modified bytes from a shared `PageCacheEntry` back to this
     /// inode without extending file size past current EOF.
     fn mmap_sync_page(
         &self,
@@ -553,45 +553,45 @@ pub trait Inode: Send + Sync {
         Ok(())
     }
 
-    /// N3.2c: Durably flush file data & metadata for `msync(MS_SYNC)`.
+    /// Durably flush file data & metadata for `msync(MS_SYNC)`.
     fn mmap_sync_file(&self) -> Result<(), FsError> {
         self.flush_buffered()
     }
 
-    /// N3.2c: Track active `MAP_SHARED` attachments on this inode.
+    /// Track active `MAP_SHARED` attachments on this inode.
     fn mmap_shared_attach(&self) {}
     fn mmap_shared_detach(&self) {}
 
-    /// N4.4: Query file seals (`fcntl(F_GET_SEALS)`). Non-memfd inodes return `FsError::Invalid`.
+    /// Query file seals (`fcntl(F_GET_SEALS)`). Non-memfd inodes return `FsError::Invalid`.
     fn get_seals(&self) -> Result<u32, FsError> {
         Err(FsError::Invalid)
     }
 
-    /// N4.4: Add file seals (`fcntl(F_ADD_SEALS)`). Non-memfd inodes return `FsError::Invalid`.
+    /// Add file seals (`fcntl(F_ADD_SEALS)`). Non-memfd inodes return `FsError::Invalid`.
     fn add_seals(&self, _seals: u32) -> Result<(), FsError> {
         Err(FsError::Invalid)
     }
 
-    /// N4.4: Fallible `MAP_SHARED` attach enforcing memfd write seals atomically.
+    /// Fallible `MAP_SHARED` attach enforcing memfd write seals atomically.
     fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
         let _ = writable;
         self.mmap_shared_attach();
         Ok(())
     }
 
-    /// N4.4: Upgrade an existing read-only `MAP_SHARED` mapping to writable,
+    /// Upgrade an existing read-only `MAP_SHARED` mapping to writable,
     /// checking memfd write seals atomically against concurrent `F_ADD_SEALS`.
     fn try_mmap_shared_upgrade_writable(&self) -> Result<(), FsError> {
         Ok(())
     }
 
-    /// N4.4: Detach a `MAP_SHARED` mapping with its recorded writability state.
+    /// Detach a `MAP_SHARED` mapping with its recorded writability state.
     fn mmap_shared_detach_with_mode(&self, writable: bool) {
         let _ = writable;
         self.mmap_shared_detach();
     }
 
-    /// N4.4: Roll back a writable upgrade on multi-VMA `mprotect` failure.
+    /// Roll back a writable upgrade on multi-VMA `mprotect` failure.
     fn mmap_shared_rollback_writable(&self) {}
 
     /// Get as Any for downcasting
@@ -623,7 +623,7 @@ struct SharedFileOffsetInner {
     /// `FileHandle` so `FileHandle` fits in 40B `FileDescriptorStorage::Inline`
     /// and `dup`/`read`/`write` skip cloning `FileLifetime`).
     owner: ManuallyDrop<Option<FileLifetime>>,
-    /// N2.3: Active FIFO endpoint guard for named pipe open file descriptions.
+    /// Active FIFO endpoint guard for named pipe open file descriptions.
     fifo_end: ManuallyDrop<Option<crate::ramfs::FifoEnd>>,
     /// True only between `PreparedFileHandle::finalize` and `finish_open()`.
     has_pending_context: core::sync::atomic::AtomicBool,
@@ -638,7 +638,7 @@ struct SharedFileOffsetInner {
 
 /// Exact-lifetime shared offset for one open file description.
 ///
-/// RF180-37: an ordinary `Arc<Mutex<u64>>` cannot embed its admission charge in
+/// An ordinary `Arc<Mutex<u64>>` cannot embed its admission charge in
 /// the payload: the payload is destroyed when the last strong reference drops,
 /// while the Arc allocation remains live until the last Weak drops. This small,
 /// purpose-built Arc keeps the charge in the allocation and moves it to the
@@ -659,7 +659,7 @@ unsafe impl Send for WeakSharedFileOffset {}
 unsafe impl Sync for WeakSharedFileOffset {}
 
 // ============================================================================
-// Bounded per-CPU SharedFileOffsetInner recycle pool (Round 7)
+// Bounded per-CPU SharedFileOffsetInner recycle pool
 // ============================================================================
 
 const SHARED_OFFSET_POOL_CAP: usize = 8;
@@ -1339,7 +1339,7 @@ impl PreparedFileHandle {
             inode.fs_id(),
             "open lifetime owner/inode identity mismatch"
         );
-        // KSA-013: initialize in the already allocated shared owner. Finalization
+        // Initialize in the already allocated shared owner. Finalization
         // must remain infallible after path creation/truncation is committed.
         self.offset
             .status()
@@ -1423,7 +1423,7 @@ pub struct FileHandle {
 // `open`, `dup*`, `fork`, and `close`.
 const _: () = assert!(core::mem::size_of::<FileHandle>() <= 40);
 
-/// R41-3 FIX: Implement Clone for FileHandle to allow dropping process lock before I/O.
+/// Implement Clone for FileHandle to allow dropping process lock before I/O.
 ///
 /// Cloning a FileHandle shares the same offset via Arc, ensuring that
 /// reads/writes from a clone update the original handle's position.
@@ -1552,7 +1552,7 @@ impl FileHandle {
     /// U.S2 SLICE-3B: Get the underlying inode for cap allocation.
     ///
     /// Returns a reference to the Arc<dyn Inode> backing this handle.
-    /// ST-K4: fsync/fdatasync for this open description.
+    /// fsync/fdatasync for this open description.
     ///
     /// Reaches the filesystem through the descriptor's own lifetime owner, so a
     /// pivot or namespace change cannot retarget the barrier. The caller must
@@ -1575,7 +1575,7 @@ impl FileHandle {
         }
     }
 
-    /// ST-K4: sync_file_range admission after argument validation.
+    /// sync_file_range admission after argument validation.
     ///
     /// Flushes any pending inode-level buffered writes before confirming
     /// filesystem health without issuing a full `FileSystem::sync()` barrier.
@@ -1626,7 +1626,7 @@ impl FileHandle {
         self.offset.fifo_end().is_some()
     }
 
-    /// N2.3: Transactional read from a named FIFO open handle (honoring O_NONBLOCK).
+    /// Transactional read from a named FIFO open handle (honoring O_NONBLOCK).
     pub fn fifo_read_with_commit(
         &self,
         buf: &mut [u8],
@@ -1641,7 +1641,7 @@ impl FileHandle {
         Ok(prepared.finalize(self.clone()))
     }
 
-    /// N4.1 (`SCM_RIGHTS`): clone this handle with a fresh unbound `cap_id`
+    /// (`SCM_RIGHTS`): clone this handle with a fresh unbound `cap_id`
     /// so the receiving process can install its own capability entry.
     fn try_clone_detached_descriptor(&self) -> Result<FileDescriptor, ()> {
         self.offset
@@ -1713,9 +1713,9 @@ impl FileHandle {
         }
 
         let sync = flags.is_sync();
-        // R178-21 FIX: O_APPEND uses inode-level atomic append primitive
+        // O_APPEND uses inode-level atomic append primitive
         if flags.is_append() {
-            // RF178-17 FIX: Keep this open file description's offset lock across
+            // Keep this open file description's offset lock across
             // EOF selection, I/O, and final offset publication. Independent
             // handles serialize at the inode; clones serialize here.
             let mut offset = self.offset.lock();
@@ -1864,7 +1864,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             return Err(SyscallError::EBADF);
         }
 
-        // R180-L1: exact transactional copyout-before-offset-advance contract
+        // Exact transactional copyout-before-offset-advance contract
         // matching `ipc::fd_read_callback`.
         let mut offset = self.offset.lock();
         let mut commit_error = None;
@@ -2019,7 +2019,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
         }
         let sync = cur_flags.is_sync();
-        // R178-21 / RF178-17: match `FileHandle::write` — use inode-level
+        // match `FileHandle::write` — use inode-level
         // atomic `append_write*` for O_APPEND and `write_buffered_at` for
         // non-O_SYNC writes so ext2 buffered writeback and multi-FD append
         // atomicity are preserved identically.
@@ -2195,7 +2195,7 @@ impl FileOps for FileHandle {
         if !self.seekable && !dir_seek {
             return Some(Err(SyscallError::EINVAL));
         }
-        // SEEK_END(2) on regular files requires `inode.stat()` outside Process lock (R130-2);
+        // SEEK_END(2) on regular files requires `inode.stat()` outside Process lock;
         // on directories Linux rejects SEEK_END with EINVAL.
         if whence == 2 {
             if !self.seekable {
@@ -2303,14 +2303,14 @@ impl FileOps for FileHandle {
         self.set_cap_id(id);
     }
 
-    /// R41-1 FIX: Return actual inode metadata for fstat.
-    /// R154-1 FIX: MAC gate for fd-backed stat — prevents metadata probe
+    /// Return actual inode metadata for fstat.
+    /// MAC gate for fd-backed stat — prevents metadata probe
     /// via inherited/pre-policy fds that bypass path-based R153-2 check.
     fn stat(&self) -> Result<VfsStat, SyscallError> {
         let inode_stat = self.inode.stat().map_err(SyscallError::from)?;
-        // D2-ABI-STAT-LAYOUT: oversized size/blocks fail closed as EOVERFLOW.
+        // Oversized size/blocks fail closed as EOVERFLOW.
         let vfs_stat = VfsStat::try_from(inode_stat)?;
-        // R192-5 FIX: a running task whose subject cannot be built fails
+        // A running task whose subject cannot be built fails
         // closed; only kernel context (no task) has no subject to check.
         let task = lsm::ProcessCtx::current_task().map_err(|_| SyscallError::EACCES)?;
         if let Some(task) = task {
@@ -2672,7 +2672,7 @@ impl FileOps for FileHandle {
     }
 }
 
-/// N3.2b/N3.2c: Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
+/// Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
 /// into `kernel_core::process::MmapFileBacking`.
 struct VfsMmapBacking {
     inode: Arc<dyn Inode>,
@@ -2830,7 +2830,7 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 }
 
 #[cfg(test)]
-mod rf180_37_tests {
+mod tests {
     extern crate std;
 
     use super::*;
@@ -2874,7 +2874,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn ksa013_status_is_shared_without_changing_access_or_creation_state() {
+    fn status_is_shared_without_changing_access_or_creation_state() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let inode = crate::ramfs::RamFsInode::new_file(0x1301, 1, 0o600, 0, 0).unwrap();
@@ -2903,7 +2903,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn ksa013_append_and_pwrite_follow_status_changes_through_duplicates() {
+    fn append_and_pwrite_follow_status_changes_through_duplicates() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let inode = crate::ramfs::RamFsInode::new_file(0x1302, 1, 0o600, 0, 0).unwrap();
@@ -2975,7 +2975,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn ksa013_path_descriptions_reject_status_and_io_mutation() {
+    fn path_descriptions_reject_status_and_io_mutation() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let descriptor = open_test_file(
@@ -2994,7 +2994,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn ksa013_concurrent_append_uses_inode_atomicity_after_fcntl_change() {
+    fn concurrent_append_uses_inode_atomicity_after_fcntl_change() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let inode = crate::ramfs::RamFsInode::new_file(0x1303, 1, 0o600, 0, 0).unwrap();
@@ -3084,7 +3084,7 @@ mod rf180_37_tests {
     }
 
     #[test]
-    fn rf180_37_descriptor_and_shared_offset_charges_have_exact_lifetimes() {
+    fn descriptor_and_shared_offset_charges_have_exact_lifetimes() {
         let _serial = HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Vfs);
@@ -3165,7 +3165,7 @@ mod rf180_37_tests {
 }
 
 #[cfg(test)]
-mod st_k4_durability_tests {
+mod durability_tests {
     extern crate std;
 
     use super::*;

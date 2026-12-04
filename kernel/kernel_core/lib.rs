@@ -67,7 +67,7 @@ pub mod syscall_macros;
 pub mod cgroup;
 pub mod elf_loader;
 pub mod exception_table;
-// R169-11: `fallible_map` was relocated to the `mm` crate (so `net` can use it
+// `fallible_map` was relocated to the `mm` crate (so `net` can use it
 // without a `net -> kernel_core` cycle). Re-exported here so existing
 // `crate::fallible_map::…` and `kernel_core::fallible_map::…` references keep
 // resolving unchanged.
@@ -125,26 +125,26 @@ pub use fork::{
 };
 pub use process::{
     add_supplementary_group,
-    // CLONE_VM sibling detection (R37-1 fix)
+    // CLONE_VM sibling detection
     address_space_share_count,
     allocate_kernel_stack,
-    // F.1 PID Namespace: create process in specific namespace
+    // PID Namespace: create process in specific namespace
     create_process_in_namespace,
-    current_cgroup_id, // F.2: Cgroup ID for resource accounting
+    current_cgroup_id, // Cgroup ID for resource accounting
     current_credentials,
     current_egid,
     current_euid,
     current_has_cap_rights,
-    current_host_egid,                 // R135-1: host-mapped egid for DAC
-    current_host_euid,                 // R133-1: host-mapped euid for privilege gates
-    current_host_supplementary_groups, // R135-1: host-mapped supplementary groups for DAC
+    current_host_egid,                 // host-mapped egid for DAC
+    current_host_euid,                 // host-mapped euid for privilege gates
+    current_host_supplementary_groups, // host-mapped supplementary groups for DAC
     current_in_host_supplementary_group,
-    current_ipc_ns,       // F.1: IPC namespace
-    current_ipc_ns_id,    // R75-2: IPC namespace ID for partitioning
-    current_is_host_root, // R133-1: host root check for global gates
-    current_mount_ns,     // F.1: Mount namespace
-    current_net_ns,       // F.1: Network namespace
-    current_net_ns_id,    // R75-1: Network namespace ID for partitioning
+    current_ipc_ns,       // IPC namespace
+    current_ipc_ns_id,    // IPC namespace ID for partitioning
+    current_is_host_root, // Host root check for global gates
+    current_mount_ns,     // Mount namespace
+    current_net_ns,       // Network namespace
+    current_net_ns_id,    // Network namespace ID for partitioning
     current_pid,
     current_supplementary_groups,
     current_umask,
@@ -157,11 +157,11 @@ pub use process::{
     has_seccomp_enabled,
     kernel_stack_slot,
     non_thread_group_vm_share_count,
-    // E.5 Cpuset callback registration
+    // Cpuset callback registration
     register_cpuset_task_joined,
     register_cpuset_task_left,
     register_ipc_cleanup,
-    // H.3 KPTI: Per-CPU CR3 update callback registration
+    // KPTI: Per-CPU CR3 update callback registration
     register_kpti_cr3_callback,
     // OOM killer support
     register_oom_callbacks,
@@ -169,9 +169,9 @@ pub use process::{
     remove_supplementary_group,
     set_current_supplementary_groups,
     set_current_umask,
-    // H.3 KPTI: Re-sync per-CPU KPTI state after PCB user_memory_space update
+    // KPTI: Re-sync per-CPU KPTI state after PCB user_memory_space update
     sync_kpti_cr3,
-    // Thread group support (R33-1 fix)
+    // Thread group support
     thread_group_size,
     CpusetTaskJoinedCallback,
     CpusetTaskLeftCallback,
@@ -179,7 +179,7 @@ pub use process::{
     Credentials,
     FileDescriptor,
     FileOps,
-    // E.4 Priority Inheritance support
+    // Priority Inheritance support
     FutexKey,
     KernelStackError,
     KptiCr3UpdateCallback,
@@ -233,7 +233,7 @@ pub use syscall::{
     lsm_error_to_syscall,
     lsm_process_ctx_from,
     lsm_process_ctx_from_credentials,
-    // R144-2 FIX: Decode mmap region flags to permission string for procfs
+    // Decode mmap region flags to permission string for procfs
     mmap_flags_to_perms,
     prepare_process_cap_allocation_authorized,
     register_fd_close_callback,
@@ -257,7 +257,7 @@ pub use syscall::{
     register_vfs_stat_callback,
     register_vfs_truncate_callback,
     register_vfs_unlink_callback,
-    // R74-2 test helper
+    // test helper
     test_is_mount_ns_callback_registered,
     wake_stdin_waiters,
     AuthorizedCapGrant,
@@ -280,7 +280,7 @@ pub use usercopy::{
     copy_to_user_safe,
     copy_to_user_slice,
     copy_user_cstring,
-    // R163-6 FIX: Export for BSP/AP init to call before interrupts enabled.
+    // Export for BSP/AP init to call before interrupts enabled.
     force_init_usercopy_locals,
     is_in_usercopy,
     publish_smap_enabled,
@@ -297,51 +297,51 @@ pub use usercopy::{
     MAX_CSTRING_LEN,
     USER_SPACE_TOP,
 };
-// E.4: RCU (Read-Copy-Update) synchronization primitive
+// RCU (Read-Copy-Update) synchronization primitive
 pub use rcu::{
     call_rcu, rcu_quiescent_state, rcu_read_lock, rcu_read_lock_held, rcu_read_unlock,
     synchronize_rcu, try_reserve_callback, RcuBackpressure, RcuCallbackPermit, RcuReadGuard,
     RCU_CALLBACK_CAPACITY, RCU_GENERAL_CALLBACK_CAPACITY, RCU_STACK_CALLBACK_CAPACITY,
 };
-// F.1: PID namespace support
+// PID namespace support
 pub use pid_namespace::{
     assign_pid_chain, detach_pid_chain, get_cascade_kill_pids, is_visible_in_namespace,
     owning_namespace, pid_in_namespace, pid_in_owning_namespace, resolve_pid_in_namespace,
     PidNamespace, PidNamespaceArc, PidNamespaceArcAllocator, PidNamespaceError,
     PidNamespaceMembership, PidNamespaceWeak, MAX_PID_NS_LEVEL, ROOT_PID_NAMESPACE,
 };
-// F.1: Mount namespace support
+// Mount namespace support
 pub use mount_namespace::{
     clone_namespace as clone_mount_namespace, init as init_mount_namespace,
     print_namespace_info as print_mount_namespace_info, MountFlags, MountNamespace,
     MountNamespaceFd, MountNsError, MAX_MNT_NS_LEVEL, ROOT_MNT_NAMESPACE,
 };
-// F.1: IPC namespace support
+// IPC namespace support
 pub use ipc_namespace::{
     clone_ipc_namespace, init as init_ipc_namespace, print_ipc_namespace_info,
     test_is_ipc_ns_initialized, IpcNamespace, IpcNamespaceFd, IpcNsError, CLONE_NEWIPC,
     MAX_IPC_NS_LEVEL, ROOT_IPC_NAMESPACE,
 };
-// F.1: Network namespace support
+// Network namespace support
 pub use net_namespace::{
     clone_net_namespace, init as init_net_namespace, move_device as move_net_device,
     net_ns_owns_device, print_net_namespace_info, test_is_net_ns_initialized, NetConfigError,
     NetNamespace, NetNamespaceFd, NetNsError, CLONE_NEWNET, MAX_NET_NS_LEVEL, ROOT_NET_NAMESPACE,
 };
-// F.1: User namespace support
+// User namespace support
 pub use user_namespace::{
     clone_user_namespace, init as init_user_namespace, print_user_namespace_info,
     root_user_namespace, user_ns_count, UidGidMapping, UserNamespace, UserNamespaceFd, UserNsError,
     CLONE_NEWUSER, MAX_MAPPINGS, MAX_USER_NS_LEVEL, ROOT_USER_NAMESPACE,
 };
 
-// F.2: Cgroup v2 support
+// Cgroup v2 support
 pub use cgroup::{
     account_cpu_time,
     cgroup_count,
-    // F.2: CPU quota (cpu.max) enforcement
+    // CPU quota (cpu.max) enforcement
     charge_cpu_quota,
-    // F.2: IO throttling (io.max) enforcement
+    // IO throttling (io.max) enforcement
     charge_io,
     check_fork_allowed,
     check_memory_allowed,
@@ -350,7 +350,7 @@ pub use cgroup::{
     delegate_cgroup,
     delete_cgroup,
     get_effective_cpu_weight,
-    // R77-2 FIX: Replaced update_memory_usage with read-only get_memory_usage
+    // Replaced update_memory_usage with read-only get_memory_usage
     get_memory_usage,
     init as init_cgroup,
     lookup_cgroup,
@@ -388,7 +388,7 @@ fn lsm_get_pid() -> Option<lsm::ProcessId> {
     current_pid()
 }
 
-/// GAP-5 G8: Adapter: current thread-group id for LSM subjects
+/// G8: Adapter: current thread-group id for LSM subjects
 fn lsm_get_tgid() -> Option<lsm::ProcessId> {
     process::current_tgid()
 }
@@ -429,7 +429,7 @@ pub fn init() {
     lsm::register_tgid_provider(lsm_get_tgid);
     lsm::register_subject_provider(lsm_get_subject);
 
-    // R29-2 FIX: Register seccomp current-process evaluation callbacks
+    // Register seccomp current-process evaluation callbacks
     // This bridges the seccomp module to the process module for filter evaluation
     seccomp::register_current_hooks(evaluate_seccomp, has_seccomp_enabled);
 
@@ -437,12 +437,12 @@ pub fn init() {
     // Must be after process::init since it needs process management
     syscall::register_socket_hooks();
 
-    // J2-8: Register the per-cgroup ephemeral-port budget hooks (net -> cgroup
+    // Register the per-cgroup ephemeral-port budget hooks (net -> cgroup
     // upcall). Must be after process::init + cgroup registry init; precedes
     // userspace, so any non-zero cgroup charge always sees a registered hook.
     syscall::register_cgroup_port_hooks();
 
-    // D1-ISO-NETNS-DATAPLANE: Register the TX device-ownership hooks (net ->
+    // Register the TX device-ownership hooks (net ->
     // net_namespace upcall). Must precede userspace so no child netns can ever
     // transmit against an unregistered gate (which admits only the root ns).
     syscall::register_netns_device_hooks();
@@ -451,8 +451,8 @@ pub fn init() {
     scheduler_hook::register_timer_callback(syscall::check_socket_timeouts)
         .expect("socket timeout timer callback slots exhausted");
 
-    // R26-4 FIX: Register audit snapshot authorizer
-    // R133-1 FIX: Use host-mapped root check for host-global gate
+    // Register audit snapshot authorizer
+    // Use host-mapped root check for host-global gate
     audit::register_snapshot_authorizer(|| {
         // First check: host root always allowed
         if current_is_host_root() {
@@ -470,7 +470,7 @@ pub fn init() {
     // Register OOM killer callbacks (must be after mm initialization)
     process::register_oom_callbacks();
 
-    // F.2: Initialize cgroup v2 subsystem
+    // Initialize cgroup v2 subsystem
     cgroup::init();
 
     klog_always!("Kernel core module initialized");

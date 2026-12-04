@@ -6,7 +6,7 @@
 //! - Global file operations (open, stat, etc.)
 //! - Syscall callback registration
 //! - DAC (Discretionary Access Control) permission enforcement
-//! - LSM (Linux Security Module) hook integration (R25-9 fix)
+//! - LSM (Linux Security Module) hook integration
 
 use crate::cgroupfs::CgroupFs;
 use crate::devfs::DevFs;
@@ -24,7 +24,7 @@ use kernel_core::{FileDescriptor, MountNamespace, SyscallError, VfsStat, ROOT_MN
 use mm::fallible_map::FallibleOrderedMap;
 use spin::RwLock;
 
-// R25-9 FIX: Import LSM hooks for MAC enforcement
+// Import LSM hooks for MAC enforcement
 use lsm::{FileCtx as LsmFileCtx, OpenFlags as LsmOpenFlags, ProcessCtx as LsmProcessCtx};
 
 #[cfg(feature = "open_fault_probe")]
@@ -47,7 +47,7 @@ pub(crate) fn hash_path(path: &str) -> u64 {
 }
 
 // ============================================================================
-// P2-C: fallible string / buffer helpers (D2-ERR-RECOVERY residual)
+// Fallible string / buffer helpers (D2-ERR-RECOVERY residual)
 // ============================================================================
 //
 // Symlink resolution and readlink must not allocate infallibly after the
@@ -253,13 +253,13 @@ pub fn init() {
 
 /// Normalize a path (remove . and .., ensure leading /)
 ///
-/// # Security (R32-VFS-1 fix)
+/// # Security
 ///
 /// Rejects paths that attempt to traverse above the root directory.
 /// Paths like "/../../etc/passwd" will return PermDenied to prevent
 /// sandbox/mount jail escapes.
 ///
-/// P2-C: allocation-fallible (try_reserve on the component list and result
+/// allocation-fallible (try_reserve on the component list and result
 /// string). Recoverable callers map `NoMem` → ENOMEM instead of kernel OOM.
 pub fn normalize_path(path: &str) -> Result<String, FsError> {
     let mut components: Vec<&str> = Vec::new();
@@ -268,7 +268,7 @@ pub fn normalize_path(path: &str) -> Result<String, FsError> {
         match component {
             "" | "." => {} // Skip empty and current dir
             ".." => {
-                // R32-VFS-1 FIX: Reject attempts to traverse above root
+                // Reject attempts to traverse above root
                 if components.pop().is_none() {
                     return Err(FsError::PermDenied);
                 }
@@ -289,7 +289,7 @@ pub fn normalize_path(path: &str) -> Result<String, FsError> {
 
 /// Split path into parent directory and filename
 ///
-/// P2-C: parent ownership is fallible (`try_string_from_str`).
+/// Parent ownership is fallible (`try_string_from_str`).
 pub fn split_path(path: &str) -> Result<(String, &str), FsError> {
     let path = path.trim_end_matches('/');
 
@@ -368,15 +368,15 @@ pub fn register_block_device(name: &str, device: Arc<dyn BlockDevice>) -> Result
 // ============================================================================
 
 /// Convert VFS FsError to kernel SyscallError
-pub(crate) fn fs_error_to_syscall(e: FsError) -> SyscallError {
-    match e {
+pub(crate) fn fs_error_to_syscall(err: FsError) -> SyscallError {
+    match err {
         FsError::NotFound => SyscallError::ENOENT,
         FsError::PermDenied => SyscallError::EACCES,
         FsError::NotPermitted => SyscallError::EPERM,
         FsError::Exists => SyscallError::EEXIST,
         FsError::NotDir => SyscallError::ENOTDIR,
         FsError::IsDir => SyscallError::EISDIR,
-        // M0-6 slice 2: errno fidelity (mirror types.rs From<FsError> + to_errno) —
+        // Errno fidelity (mirror types.rs From<FsError> + to_errno) —
         // NotEmpty=>ENOTEMPTY, ReadOnly=>EROFS, NameTooLong=>ENAMETOOLONG. cgroup-rmdir's
         // EBUSY is preserved by its producer mapping CgroupError::NotEmpty=>FsError::Busy.
         FsError::NotEmpty => SyscallError::ENOTEMPTY,
@@ -448,7 +448,7 @@ fn prepare_syscall_open(
     prepare_syscall_open_at(-100, path, flags, mode, resolve_flags, authorization)
 }
 
-/// N4.4: Dedicated internal RamFs backing anonymous `memfd_create(2)` descriptors.
+/// Dedicated internal RamFs backing anonymous `memfd_create(2)` descriptors.
 /// Lazily created on first `memfd_create` call (fallible and retryable on OOM).
 static MEMFD_RAMFS: spin::Mutex<Option<Arc<crate::ramfs::RamFs>>> = spin::Mutex::new(None);
 
@@ -605,7 +605,7 @@ fn vfs_stat_callback(path: &str) -> Result<VfsStat, SyscallError> {
     vfs_stat_from(stat)
 }
 
-/// VFS lstat callback (M0-6 SLICE 3) — stat the LINK itself, not its target.
+/// VFS lstat callback — stat the LINK itself, not its target.
 ///
 /// Backs `sys_lstat` and `sys_fstatat(AT_SYMLINK_NOFOLLOW)`. Routes through
 /// `Vfs::stat_nofollow` (no-follow final component).
@@ -616,7 +616,7 @@ fn vfs_stat_nofollow_callback(path: &str) -> Result<VfsStat, SyscallError> {
 
 /// Shared conversion from the VFS `Stat` to the ABI `VfsStat`.
 ///
-/// D2-ABI-STAT-LAYOUT: targets the Linux x86-64 `struct stat` wire layout —
+/// Targets the Linux x86-64 `struct stat` wire layout —
 /// delegates to the single `TryFrom<Stat>` impl in types.rs (oversized
 /// size/blocks fail closed as `EOVERFLOW`, matching Linux stat semantics).
 fn vfs_stat_from(stat: Stat) -> Result<VfsStat, SyscallError> {
@@ -655,7 +655,7 @@ fn vfs_lseek_callback(
     }
 }
 
-/// M0-4: VFS read-whole-file-for-exec callback for syscall registration.
+/// VFS read-whole-file-for-exec callback for syscall registration.
 ///
 /// Called by `sys_execve` (via `exec_read_file`) to load an executable's bytes
 /// by path with a single +x/DAC/LSM-gated resolution. Trivial passthrough —
@@ -677,7 +677,7 @@ fn vfs_read_file_at_callback(
     VFS.read_file_for_exec_at_image(dirfd, path, follow, empty_path, max)
 }
 
-/// M0-4: self-test for the exec-read VFS leg (`read_file_for_exec`) — the new VFS
+/// self-test for the exec-read VFS leg (`read_file_for_exec`) — the new VFS
 /// code the pure kernel_core helper tests cannot reach. Explicit boot authority
 /// stages a file on the initialized root RAMFS and exercises the incremental
 /// exec-read path, size cap, and pure host-ID permission decision.
@@ -718,7 +718,7 @@ pub fn run_exec_read_file_self_test() {
             Err(SyscallError::E2BIG)
         ));
 
-        // R172-P6-F5: the pure host-ID DAC function covers unprivileged subjects
+        // The pure host-ID DAC function covers unprivileged subjects
         // even though fixture setup uses explicit boot authority.
         {
             let xstat = VFS.stat_trusted(path).expect("exec-read fixture stat");
@@ -757,7 +757,7 @@ pub fn run_exec_read_file_self_test() {
     }
 }
 
-/// M0-6 slice 2 self-test with explicit boot authority. The errno-mapper assertions
+/// self-test with explicit boot authority. The errno-mapper assertions
 /// and the HALF-MUTATION ATOMICITY GUARD are the load-bearing checks: they pin the dual-mapper
 /// errno-fidelity fix and the insert-first/remove-after rewrite (the bug this slice fixes
 /// removed the source BEFORE the add, losing the entry when the add failed).
@@ -879,7 +879,7 @@ pub fn run_rename_self_test() {
     );
 }
 
-/// P2-C: pure structural self-test for fallible symlink-resolution helpers.
+/// Pure structural self-test for fallible symlink-resolution helpers.
 ///
 /// Does not touch VFS mounts or real symlinks — pins the helper arithmetic a
 /// green boot cannot exercise (try_reserve capacity, join shapes, UTF-8 gate).
@@ -934,7 +934,7 @@ pub fn register_syscall_callbacks() {
     kernel_core::register_vfs_open_callback(vfs_open_callback);
     kernel_core::register_vfs_open_with_resolve_callback(vfs_open_with_resolve_callback);
     kernel_core::register_vfs_stat_callback(vfs_stat_callback);
-    kernel_core::register_vfs_read_file_callback(vfs_read_file_callback); // M0-4
+    kernel_core::register_vfs_read_file_callback(vfs_read_file_callback);
     kernel_core::register_vfs_read_file_at_callback(vfs_read_file_at_callback); // Wave 3 (execveat)
     kernel_core::register_vfs_lseek_callback(vfs_lseek_callback);
     kernel_core::register_vfs_create_callback(vfs_create_callback);
@@ -948,13 +948,13 @@ pub fn register_syscall_callbacks() {
         vfs_sync_file_range_callback,
     );
     kernel_core::syscall::register_vfs_shutdown_sync_callback(vfs_shutdown_sync_callback);
-    kernel_core::register_vfs_pread_callback(vfs_pread_callback); // R173-07 proper fix
-    kernel_core::register_vfs_pwrite_callback(vfs_pwrite_callback); // R173-07 proper fix
+    kernel_core::register_vfs_pread_callback(vfs_pread_callback); // proper fix
+    kernel_core::register_vfs_pwrite_callback(vfs_pwrite_callback); // proper fix
     kernel_core::syscall::register_vfs_flock_callback(vfs_flock_callback);
     kernel_core::syscall::register_vfs_fallocate_callback(vfs_fallocate_callback);
-    kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback); // M0-6 SLICE 3
-    kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback); // M0-6 SLICE 3
-    kernel_core::syscall::register_vfs_stat_nofollow_callback(vfs_stat_nofollow_callback); // M0-6 SLICE 3 (lstat)
+    kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback);
+    kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback);
+    kernel_core::syscall::register_vfs_stat_nofollow_callback(vfs_stat_nofollow_callback); // (lstat)
     kernel_core::syscall::register_vfs_extended_callbacks(
         kernel_core::syscall::VfsExtendedCallbacks {
             open_at: |dirfd, path, flags, mode, resolve, auth| {
@@ -1109,54 +1109,63 @@ pub fn register_syscall_callbacks() {
             open_fanotify_fd: |obj, event_f_flags| VFS.open_fanotify_event_fd(obj, event_f_flags),
         },
     );
-    kernel_core::syscall::register_vfs_wave8_callbacks(kernel_core::syscall::VfsWave8Callbacks {
-        fchroot: |fd| VFS.fchroot(fd).map_err(fs_error_to_syscall),
-        mount_setattr: |dirfd, path, at_flags, attr_set, attr_clr, prop, recursive| {
-            VFS.mount_setattr_at(dirfd, path, at_flags, attr_set, attr_clr, prop, recursive)
-                .map_err(fs_error_to_syscall)
+    kernel_core::syscall::register_vfs_modern_mount_callbacks(
+        kernel_core::syscall::VfsModernMountCallbacks {
+            fchroot: |fd| VFS.fchroot(fd).map_err(fs_error_to_syscall),
+            mount_setattr: |dirfd, path, at_flags, attr_set, attr_clr, prop, recursive| {
+                VFS.mount_setattr_at(dirfd, path, at_flags, attr_set, attr_clr, prop, recursive)
+                    .map_err(fs_error_to_syscall)
+            },
+            listmount: |mnt_id, last_mnt_id, reverse, out| {
+                VFS.listmount_ns(mnt_id, last_mnt_id, reverse, out)
+                    .map_err(fs_error_to_syscall)
+            },
+            statmount: |mnt_id, mask, out| VFS.statmount_ns(mnt_id, mask, out),
+            file_getattr: |dirfd, path, at_flags| VFS.file_getattr_at(dirfd, path, at_flags),
+            file_setattr: |dirfd, path, at_flags, attr| {
+                VFS.file_setattr_at(dirfd, path, at_flags, attr)
+            },
+            resolve_mount_path: |dirfd, path, follow, empty_path| {
+                VFS.resolve_mount_path_at(dirfd, path, follow, empty_path)
+                    .map_err(fs_error_to_syscall)
+            },
+            clone_mount_tree: |dirfd, path, follow, empty_path, recursive| {
+                VFS.clone_mount_tree_at(dirfd, path, follow, empty_path, recursive)
+            },
+            attach_mount_tree: |pinned, to_dfd, to_path, to_follow, to_empty, attr_override| {
+                VFS.attach_mount_tree_at(
+                    pinned,
+                    to_dfd,
+                    to_path,
+                    to_follow,
+                    to_empty,
+                    attr_override,
+                )
+            },
+            move_mount_at: |from_dfd,
+                            from_path,
+                            from_follow,
+                            from_empty,
+                            to_dfd,
+                            to_path,
+                            to_follow,
+                            to_empty| {
+                VFS.move_mount_at(
+                    from_dfd,
+                    from_path,
+                    from_follow,
+                    from_empty,
+                    to_dfd,
+                    to_path,
+                    to_follow,
+                    to_empty,
+                )
+            },
+            cachestat: |fd, off, len| VFS.cachestat_fd(fd, off, len),
+            readdir_legacy: vfs_readdir_legacy_callback,
+            readdir_legacy_fast: vfs_readdir_legacy_fast_callback,
         },
-        listmount: |mnt_id, last_mnt_id, reverse, out| {
-            VFS.listmount_ns(mnt_id, last_mnt_id, reverse, out)
-                .map_err(fs_error_to_syscall)
-        },
-        statmount: |mnt_id, mask, out| VFS.statmount_ns(mnt_id, mask, out),
-        file_getattr: |dirfd, path, at_flags| VFS.file_getattr_at(dirfd, path, at_flags),
-        file_setattr: |dirfd, path, at_flags, attr| {
-            VFS.file_setattr_at(dirfd, path, at_flags, attr)
-        },
-        resolve_mount_path: |dirfd, path, follow, empty_path| {
-            VFS.resolve_mount_path_at(dirfd, path, follow, empty_path)
-                .map_err(fs_error_to_syscall)
-        },
-        clone_mount_tree: |dirfd, path, follow, empty_path, recursive| {
-            VFS.clone_mount_tree_at(dirfd, path, follow, empty_path, recursive)
-        },
-        attach_mount_tree: |pinned, to_dfd, to_path, to_follow, to_empty, attr_override| {
-            VFS.attach_mount_tree_at(pinned, to_dfd, to_path, to_follow, to_empty, attr_override)
-        },
-        move_mount_at: |from_dfd,
-                        from_path,
-                        from_follow,
-                        from_empty,
-                        to_dfd,
-                        to_path,
-                        to_follow,
-                        to_empty| {
-            VFS.move_mount_at(
-                from_dfd,
-                from_path,
-                from_follow,
-                from_empty,
-                to_dfd,
-                to_path,
-                to_follow,
-                to_empty,
-            )
-        },
-        cachestat: |fd, off, len| VFS.cachestat_fd(fd, off, len),
-        readdir_legacy: vfs_readdir_legacy_callback,
-        readdir_legacy_fast: vfs_readdir_legacy_fast_callback,
-    });
+    );
     kernel_core::syscall::register_vfs_fast_abs_callbacks(
         kernel_core::syscall::VfsFastAbsCallbacks {
             fast_stat_abs: |path, follow, euid, egid, event_seq| match VFS
@@ -1231,7 +1240,7 @@ pub fn register_syscall_callbacks() {
         },
     );
 
-    // R74-2 FIX: Register mount namespace materialization callback.
+    // Register mount namespace materialization callback.
     // This enables eager materialization when namespaces are created via
     // sys_clone(CLONE_NEWNS) or sys_unshare(CLONE_NEWNS), preventing
     // post-clone parent mounts from leaking into child namespaces.
@@ -1243,7 +1252,7 @@ pub fn register_syscall_callbacks() {
     klog_always!("VFS syscall callbacks registered (openat2 enabled, R74-2 materialize enabled, R173-07 pread64/pwrite64 enabled, M0-6 symlink enabled)");
 }
 
-/// R74-2 FIX: Mount namespace materialization callback.
+/// Mount namespace materialization callback.
 ///
 /// Called by syscall layer when a new mount namespace is created to ensure
 /// the mount table is eagerly materialized, preventing race conditions where
@@ -1280,7 +1289,7 @@ fn vfs_unlink_callback(path: &str, must_be_dir: Option<bool>) -> Result<(), Sysc
     VFS.unlink(path, must_be_dir).map_err(fs_error_to_syscall)
 }
 
-/// VFS rename callback for syscall registration (M0-6 slice 2).
+/// VFS rename callback for syscall registration.
 ///
 /// Called by sys_rename / sys_renameat / sys_renameat2.
 fn vfs_rename_callback(old: &str, new: &str, noreplace: bool) -> Result<(), SyscallError> {
@@ -1291,7 +1300,7 @@ fn vfs_rename_callback(old: &str, new: &str, noreplace: bool) -> Result<(), Sysc
 ///
 /// Called by sys_getdents64 to read directory entries.
 ///
-/// R114-2 FIX: Added `max_bytes` budget parameter. The callback estimates the serialized
+/// Added `max_bytes` budget parameter. The callback estimates the serialized
 /// dirent64 size for each entry (header + name + NUL + 8-byte alignment) and stops
 /// collecting once the estimated total exceeds the budget. This prevents unbounded kernel
 /// heap allocation from large directories, which would trigger OOM panic via
@@ -1321,7 +1330,7 @@ enum ReaddirReserveAction {
     FinishPartial,
 }
 
-/// RF180-38 FIX: distinguish true end-of-directory from staging allocation
+/// Distinguish true end-of-directory from staging allocation
 /// failure. Before any entry is complete, OOM must be observable as ENOMEM;
 /// after a complete prefix exists, Linux getdents semantics return that prefix
 /// and leave the uncommitted entry for the next call.
@@ -1336,7 +1345,7 @@ fn classify_readdir_reserve(
     }
 }
 
-/// R186-8 FIX: apply the SAME partial-result rule to an allocation failure raised
+/// Apply the SAME partial-result rule to an allocation failure raised
 /// by `Inode::readdir` itself.
 ///
 /// Making per-entry name construction fallible creates a second way for the
@@ -1405,7 +1414,7 @@ fn vfs_readdir_callback(
                 .downcast_ref::<FileHandle>()
                 .ok_or(SyscallError::ENOTDIR)?;
 
-            // R131-5 + R180-4 FIX: require a readable (non-O_PATH) description for
+            // Require a readable (non-O_PATH) description for
             // getdents64. O_PATH and residual non-readable access modes (O_WRONLY,
             // illegal mode 3 if any path skipped open validation) must not enumerate.
             if !file_handle.flags().allows_readdir() {
@@ -1421,7 +1430,7 @@ fn vfs_readdir_callback(
         return Err(SyscallError::ENOTDIR);
     }
 
-    // R37-4 FIX (Codex review): Add MAC check for sys_getdents64.
+    // Add MAC check for sys_getdents64.
     // Skip `OperationContext::current()` + `inode.stat()` when LSM is in
     // permissive no-op mode.
     if !lsm::is_permissive_noop() {
@@ -1431,7 +1440,7 @@ fn vfs_readdir_callback(
             .map_err(|_| SyscallError::EACCES)?;
     }
 
-    // R180-L1: serialize concurrent operations on this open file description.
+    // Serialize concurrent operations on this open file description.
     // Hold the offset lock through enumeration and user copyout; publish the new
     // position only after copyout succeeds.
     let mut offset_guard = shared_offset.lock();
@@ -1462,7 +1471,7 @@ fn vfs_readdir_callback(
         }
     }
 
-    // R114-2 + R180-25: budget against the exact Linux wire record. `d_name`
+    // Budget against the exact Linux wire record. `d_name`
     // starts immediately after d_type at byte 19; the 24-byte Rust struct size
     // includes tail padding and must never be used as the flexible-tail offset.
     const DIRENT64_HEADER_SIZE: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
@@ -1477,7 +1486,7 @@ fn vfs_readdir_callback(
                 // Estimate the serialized record length for this entry
                 let reclen = (DIRENT64_HEADER_SIZE + entry.name.len() + 1 + 7) & !7;
 
-                // R114-2 FIX: If the first entry alone exceeds the budget, return EINVAL
+                // If the first entry alone exceeds the budget, return EINVAL
                 // (Linux-compatible: buffer too small to fit even one record).
                 if entries.is_empty() && reclen > max_bytes {
                     return Err(SyscallError::EINVAL);
@@ -1485,7 +1494,7 @@ fn vfs_readdir_callback(
 
                 // Stop collecting if adding this entry would exceed the budget.
                 // The entries collected so far are within budget.
-                // R114-2 FIX: Use saturating_add as defensive measure against overflow,
+                // Use saturating_add as defensive measure against overflow,
                 // even though max_bytes is capped at 1MB making overflow impossible.
                 if estimated_bytes.saturating_add(reclen) > max_bytes {
                     break;
@@ -1500,7 +1509,7 @@ fn vfs_readdir_callback(
                     crate::types::FileType::Fifo => kernel_core::FileType::Fifo,
                     crate::types::FileType::Socket => kernel_core::FileType::Socket,
                 };
-                // R161-6 + RF180-38 FIX: growth remains fallible, but allocation
+                // Growth remains fallible, but allocation
                 // failure is not end-of-directory. With no completed record it
                 // is ENOMEM; otherwise copy and commit only the completed prefix.
                 let reserve_result = entries.try_reserve(1);
@@ -1519,7 +1528,7 @@ fn vfs_readdir_callback(
             }
             Ok(None) => break,
             Err(e) => {
-                // R186-8 FIX: an allocation failure inside `readdir` must not
+                // An allocation failure inside `readdir` must not
                 // discard the completed prefix. Break BEFORE `estimated_bytes` is
                 // advanced (it is only advanced on the append path), so the byte
                 // count still matches `entries` exactly and
@@ -1534,7 +1543,7 @@ fn vfs_readdir_callback(
         }
     }
 
-    // RF180-14 FIX: the helper publishes only after successful copyout and an
+    // The helper publishes only after successful copyout and an
     // exact byte-count proof. EFAULT/EIO retries retain the original cookie.
     commit_readdir_copy_result(
         &mut offset_guard,
@@ -1612,7 +1621,7 @@ fn vfs_readdir_legacy_fast_callback(
     Some(Ok(written))
 }
 
-/// Wave 10: Legacy `getdents(78)` (`struct linux_dirent`) directory reader.
+/// Legacy `getdents(78)` (`struct linux_dirent`) directory reader.
 ///
 /// Record layout on x86-64:
 ///   0..8:   d_ino (u64)
@@ -1749,7 +1758,7 @@ mod readdir_cookie_tests {
     }
 
     #[test]
-    fn rf180_14_copy_fault_preserves_cookie_then_retry_commits() {
+    fn copy_fault_preserves_cookie_then_retry_commits() {
         let entries = [kernel_core::DirEntry {
             name: "entry".into(),
             ino: 1,
@@ -1770,7 +1779,7 @@ mod readdir_cookie_tests {
     }
 
     #[test]
-    fn rf180_38_first_entry_reserve_failure_returns_enomem_not_false_eof() {
+    fn first_entry_reserve_failure_returns_enomem_not_false_eof() {
         let reserve_result = deterministic_reserve_failure();
         assert!(
             reserve_result.is_err(),
@@ -1783,7 +1792,7 @@ mod readdir_cookie_tests {
     }
 
     #[test]
-    fn rf180_38_later_reserve_failure_commits_completed_prefix() {
+    fn later_reserve_failure_commits_completed_prefix() {
         let entries = [kernel_core::DirEntry {
             name: "complete".into(),
             ino: 7,
@@ -1813,13 +1822,13 @@ mod readdir_cookie_tests {
 }
 
 #[cfg(test)]
-mod rf180_37_open_tests {
+mod open_tests {
     use super::*;
 
     use crate::HEAP_TEST_LOCK as TEST_LOCK;
 
     #[test]
-    fn ksa004_prepared_open_cancellation_preserves_contents_and_success_truncates() {
+    fn prepared_open_cancellation_preserves_contents_and_success_truncates() {
         let _serial = TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = Vfs::new();
@@ -1876,7 +1885,7 @@ mod rf180_37_open_tests {
     }
 
     #[test]
-    fn ksa004_truncate_does_not_mutate_character_devices() {
+    fn truncate_does_not_mutate_character_devices() {
         let _serial = TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = Vfs::new();
@@ -2110,7 +2119,7 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
         .map_err(fs_error_to_syscall)
 }
 
-/// ST-K4: clone the descriptor's file handle so its filesystem owner stays
+/// clone the descriptor's file handle so its filesystem owner stays
 /// pinned, then release the PCB lock before any device work. `not_a_file` is the
 /// errno for a descriptor that is not a VFS file.
 fn durability_handle(fd: i32, not_a_file: SyscallError) -> Result<FileHandle, SyscallError> {
@@ -2136,14 +2145,14 @@ fn durability_error(error: FsError) -> SyscallError {
     }
 }
 
-/// ST-K4: fsync(2) and fdatasync(2), which are identical under write-through.
+/// fsync(2) and fdatasync(2), which are identical under write-through.
 fn vfs_fsync_callback(fd: i32) -> Result<(), SyscallError> {
     durability_handle(fd, SyscallError::EINVAL)?
         .fsync()
         .map_err(durability_error)
 }
 
-/// ST-K4: sync(2) over the caller's mount namespace. Every filesystem is
+/// sync(2) over the caller's mount namespace. Every filesystem is
 /// attempted; unlike Linux, a failure is reported rather than discarded.
 fn vfs_sync_callback() -> Result<(), SyscallError> {
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
@@ -2203,7 +2212,7 @@ fn sync_file_range_args_valid(offset: i64, nbytes: i64, flags: u32) -> bool {
         && offset.checked_add(nbytes).is_some()
 }
 
-/// ST-K4: sync_file_range(2). Under write-through the range is already on the
+/// sync_file_range(2). Under write-through the range is already on the
 /// device, so this validates and reports health without a barrier.
 fn vfs_sync_file_range_callback(
     fd: i32,
@@ -2243,7 +2252,7 @@ fn positioned_io_gate(access_allowed: bool, seekable: bool) -> Result<(), Syscal
     Ok(())
 }
 
-/// RF180-L1 executable state matrix for positioned I/O. In particular, a
+/// executable state matrix for positioned I/O. In particular, a
 /// readable character device such as `/dev/console` must fail with ESPIPE
 /// before its consuming `read_at` implementation is reached.
 pub fn run_positioned_io_gate_self_test() {
@@ -2272,7 +2281,7 @@ fn vfs_pread_callback(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, Sys
                 .downcast_ref::<FileHandle>()
                 .ok_or(SyscallError::ESPIPE)?;
 
-            // RF180-L1: reject pipes/sockets/character devices before read_at can
+            // Reject pipes/sockets/character devices before read_at can
             // dequeue input. Console FileHandles are deliberately non-seekable.
             positioned_io_gate(file_handle.flags().is_readable(), file_handle.seekable)?;
 
@@ -2328,7 +2337,7 @@ fn vfs_pwrite_callback(fd: i32, data: &[u8], offset: u64) -> Result<usize, Sysca
     Ok(count)
 }
 
-/// VFS symlink creation callback (M0-6 SLICE 3).
+/// VFS symlink creation callback.
 ///
 /// Creates a symbolic link at linkpath pointing to target. Delegates to
 /// `Vfs::symlink`, which performs namespace-correct filesystem selection, DAC/LSM
@@ -2337,7 +2346,7 @@ fn vfs_symlink_callback(linkpath: &str, target: &str) -> Result<(), SyscallError
     VFS.symlink(linkpath, target).map_err(fs_error_to_syscall)
 }
 
-/// VFS readlink callback (M0-6 SLICE 3).
+/// VFS readlink callback.
 ///
 /// Reads the LITERAL target of a symbolic link WITHOUT following it. Delegates to
 /// `Vfs::readlink`, which uses the no-follow `lookup_symlink` primitive so a link
@@ -2347,7 +2356,7 @@ fn vfs_readlink_callback(path: &str) -> Result<alloc::string::String, SyscallErr
 }
 
 #[cfg(test)]
-mod st_k4_manager_tests {
+mod manager_tests {
     use super::*;
     use kernel_core::ROOT_MNT_NAMESPACE;
 
@@ -2415,7 +2424,7 @@ mod st_k4_manager_tests {
     }
 
     #[test]
-    fn wave4_mount_and_umount2_syscall_flag_validation_and_cgroupfs_try_new() {
+    fn mount_and_umount2_syscall_flag_validation_and_cgroupfs_try_new() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let vfs = Vfs::new();

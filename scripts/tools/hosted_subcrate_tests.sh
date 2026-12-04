@@ -140,9 +140,9 @@ run_suite audit 25 0 \
     --target x86_64-unknown-linux-gnu \
     --lib --locked
 
-# R190-3/R190-13: keyboard ring generation protocol and the serial
+# Keyboard ring generation protocol and the serial
 # control-character sanitizer are pure logic over the drivers crate.
-# TD-SERIAL-1: serial chunking, lock, line state and panic claim (the port
+# Serial chunking, lock, line state and panic claim (the port
 # and IRQ masking are compiled out under cfg(test)).
 # C3 (#90): which display backend console output is mirrored to, and that
 # none is touched when the firmware's framebuffer was rejected, by the
@@ -153,7 +153,7 @@ run_suite drivers 35 0 \
     --features cpu_local/host_harness \
     --lib --locked
 
-# TD-LSM-1: the syscall_test-only guest-oracle policy and missing-subject probe.
+# The syscall_test-only guest-oracle policy and missing-subject probe.
 run_suite lsm-syscall-test 5 0 \
     --manifest-path kernel/lsm/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
@@ -203,17 +203,17 @@ run_suite seccomp 20 0 \
 # test that is invalid in a hosted process. Keep the security-relevant RF186
 # allocator lifecycle pair executable and count-pinned until that legacy test
 # receives an explicit host-harness conversion.
-run_suite cap-rf186 3 10 \
+run_suite cap-backing 3 10 \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
-    --lib --locked -- rf186_23_
+    --lib --locked -- cap_backing_
 
 run_suite cap-cloexec 1 12 \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
-    --lib --locked -- ksa005_
+    --lib --locked -- cap_cloexec_
 
 # Includes the C3 port-uncharge drain's sequence gate, N2.8 loopback/firewall, N4.5 route/IPv6, and N4.6 firewall/TCP tests.
 run_suite net 154 0 \
@@ -267,7 +267,7 @@ run_suite arch 11 0 \
 # Compile it directly so Cargo never tries to link the no_std kernel binary's
 # panic/allocation handlers into a hosted std test process.
 run_standalone_rust_suite kernel-coverage 3 0 kernel tests/test_coverage.rs
-# R190-1: every LSM hook has a production caller or a feature-absent entry.
+# Every LSM hook has a production caller or a feature-absent entry.
 run_standalone_rust_suite lsm-hook-census 5 0 kernel tests/lsm_hook_census.rs
 run_standalone_rust_suite iommu-register-window 11 0 kernel/iommu register_window.rs
 run_standalone_rust_suite iommu-init-state 5 0 kernel/iommu init_state.rs

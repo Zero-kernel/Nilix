@@ -79,17 +79,17 @@ pub use kptr::{kptr_strongly_seeded, KptrGuard};
 pub use memory_hardening::{
     CleanupOutcome, HardeningError, IdentityCleanupStrategy, NxEnforcementSummary,
 };
-// R141-8 FIX: Removed ChaCha20Rng and rdrand64_early from public exports to
+// Removed ChaCha20Rng and rdrand64_early from public exports to
 // enforce the FIPS boundary. External callers use fill_random() for random bytes
 // and chacha20_xor_keystream() for keyed encryption.
-// R149-5 FIX: Removed random_u32, random_u64 from public re-exports to match
+// Removed random_u32, random_u64 from public re-exports to match
 // FIPS boundary (INV-FIPS-01). External callers use fill_random() instead.
 pub use rng::{chacha20_xor_keystream, fill_random, rdrand_available, try_fill_random, RngError};
 pub use spectre::{MitigationStatus, SpectreError, VulnerabilityInfo};
 pub use tests::{run_security_tests, SecurityTest, TestContext, TestReport, TestResult};
 pub use wxorx::{PageLevel, ValidationSummary, Violation, ViolationKind, WxorxError};
 
-/// U55-6: Snapshot of the early-boot (pre-hardening) W^X + cross-alias audit
+/// Snapshot of the early-boot (pre-hardening) W^X + cross-alias audit
 /// recorded at the start of `security::init()`, BEFORE `cleanup_identity_map()`
 /// or `enforce_nx_for_kernel()` modifies a single PTE.
 #[derive(Debug, Clone, Copy)]
@@ -269,7 +269,7 @@ impl SecurityReport {
     }
 
     /// Check if the system is in a secure state
-    /// R178-L5 FIX: Consider skipped protections and test warnings
+    /// Consider skipped protections and test warnings
     pub fn is_secure(&self) -> bool {
         // Tests must pass (no failures) and have no warnings
         let tests_ok = self.test_report.as_ref().map(|t| t.ok()).unwrap_or(false);
@@ -281,7 +281,7 @@ impl SecurityReport {
         let nx_enabled = self.nx_summary.is_some();
         let wxorx_enabled = self.wxorx_summary.is_some();
 
-        // RF178-29 FIX: Presence alone is not a mitigation guarantee.
+        // Presence alone is not a mitigation guarantee.
         let spectre_enabled = self
             .spectre_status
             .as_ref()
@@ -413,7 +413,7 @@ pub fn init(
 ) -> Result<SecurityReport, SecurityError> {
     let mut report = SecurityReport::empty();
 
-    // RF178-23 FIX: Publish the selected boot policy before BSP/AP or
+    // Publish the selected boot policy before BSP/AP or
     // scheduler mitigation hooks can run.
     spectre::set_policy_enabled(config.enable_spectre_mitigations);
 
@@ -430,7 +430,7 @@ pub fn init(
         kptr::disable();
     }
 
-    // U55-6: Pre-hardening early-boot handoff W^X + cross-alias audit.
+    // Pre-hardening early-boot handoff W^X + cross-alias audit.
     // Runs BEFORE cleanup_identity_map() and enforce_nx_for_kernel() to prove
     // that the bootloader handed over zero RWX leaves, zero cross-alias W+X
     // frames, and at most one 4 KiB R-X CR3 transition stub page in PML4[0].
@@ -519,7 +519,7 @@ pub fn init(
         match wxorx::validate_active(config.phys_offset) {
             Ok(summary) => {
                 // X-3 FIX: Ok now means zero violations by contract
-                // U55-6: After identity-map cleanup, PML4[0] must have 0 executable pages.
+                // After identity-map cleanup, PML4[0] must have 0 executable pages.
                 report.wxorx_summary = Some(summary);
                 if !matches!(report.identity_cleanup, CleanupOutcome::Skipped)
                     && summary.low_identity_exec_pages > 0

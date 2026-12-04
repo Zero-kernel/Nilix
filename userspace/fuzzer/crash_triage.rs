@@ -126,7 +126,7 @@ impl CrashTriageSystem {
     /// the syscall-oriented Phase-6 `Minimizer` and referenced a
     /// non-existent `CrashSignature` condition.  This byte-oriented API keeps
     /// the phases type-safe and only minimizes when the real executor confirms
-    /// that a candidate still reproduces the same signature (U57-4).
+    /// that a candidate still reproduces the same signature.
     pub fn process_crash_with_tester<F>(
         &mut self,
         crash: CrashInput,

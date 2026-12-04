@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 // CATEGORY 1: ARCHITECTURE TESTS (5 tests)
 // ============================================================================
 
-/// R172-01: Verifies that RIP and RFLAGS are correctly saved and restored
+/// Verifies that RIP and RFLAGS are correctly saved and restored
 /// across context switches. Regression test for privilege escalation bug where
 /// save_context() omitted these registers, causing child processes to resume
 /// in Ring 0 at the parent's instruction pointer.
@@ -34,10 +34,10 @@ struct ContextSwitchRipRflagsTest;
 
 impl RuntimeTest for ContextSwitchRipRflagsTest {
     fn name(&self) -> &'static str {
-        "r172_01_context_switch_rip_rflags"
+        "context_switch_rip_rflags"
     }
 
-    // STRICT-Q S9 (D5): Ring-3 concurrent RIP/RFLAGS/CS/SS preservation leg in ring3-mm.
+    // (D5): Ring-3 concurrent RIP/RFLAGS/CS/SS preservation leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -56,17 +56,17 @@ impl RuntimeTest for ContextSwitchRipRflagsTest {
     }
 }
 
-/// R172-04: Verifies that FS_BASE and GS_BASE segment registers maintain
+/// Verifies that FS_BASE and GS_BASE segment registers maintain
 /// proper isolation across process context switches. Without correct save/restore,
 /// TLS data can leak between processes, causing data corruption.
 struct TlsIsolationTest;
 
 impl RuntimeTest for TlsIsolationTest {
     fn name(&self) -> &'static str {
-        "r172_04_tls_isolation"
+        "tls_isolation"
     }
 
-    // STRICT-Q S9 (D5): Ring-3 concurrent FS_BASE/GS_BASE TLS isolation leg in ring3-mm.
+    // (D5): Ring-3 concurrent FS_BASE/GS_BASE TLS isolation leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -85,17 +85,17 @@ impl RuntimeTest for TlsIsolationTest {
     }
 }
 
-/// R172-05: Verifies that the per-CPU syscall_active flag is properly cleared
+/// Verifies that the per-CPU syscall_active flag is properly cleared
 /// on context switch. If leaked, subsequent syscalls on that CPU return EBUSY,
 /// effectively wedging the CPU for userspace.
 struct SyscallActiveLeakTest;
 
 impl RuntimeTest for SyscallActiveLeakTest {
     fn name(&self) -> &'static str {
-        "r172_05_syscall_active_leak"
+        "syscall_active_leak"
     }
 
-    // STRICT-Q S9 (D5): Ring-3 interleaved single-CPU blocking-syscall leg in ring3-mm.
+    // (D5): Ring-3 interleaved single-CPU blocking-syscall leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -114,7 +114,7 @@ impl RuntimeTest for SyscallActiveLeakTest {
     }
 }
 
-/// R172-03: Verifies that the scheduler's work-stealing logic correctly checks
+/// Verifies that the scheduler's work-stealing logic correctly checks
 /// the on_cpu and switch_in_progress flags before stealing a task. Without these
 /// guards, a task can be stolen and executed on CPU B before its context is fully
 /// saved on CPU A, causing register corruption or double-execution.
@@ -122,10 +122,10 @@ struct WorkStealingOnCpuGateTest;
 
 impl RuntimeTest for WorkStealingOnCpuGateTest {
     fn name(&self) -> &'static str {
-        "r172_03_work_stealing_on_cpu_gate"
+        "work_stealing_on_cpu_gate"
     }
 
-    // STRICT-Q S6 (D1): cross-CPU work-stealing on_cpu gate probe requires 2+ CPUs.
+    // (D1): cross-CPU work-stealing on_cpu gate probe requires 2+ CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -150,17 +150,17 @@ impl RuntimeTest for WorkStealingOnCpuGateTest {
     }
 }
 
-/// R174-A1: Verifies that FPU state is properly saved and isolated when a timer
+/// Verifies that FPU state is properly saved and isolated when a timer
 /// IRQ interrupts a process. Without proper FPU context save in the IRQ path,
 /// nested IRQs or preemption can corrupt floating-point registers.
 struct FpuStateIrqIsolationTest;
 
 impl RuntimeTest for FpuStateIrqIsolationTest {
     fn name(&self) -> &'static str {
-        "r174_a1_fpu_state_irq_isolation"
+        "fpu_state_irq_isolation"
     }
 
-    // STRICT-Q S9 (D5): Ring-3 concurrent SSE XMM0-XMM7 timer-IRQ preemption leg in ring3-mm.
+    // (D5): Ring-3 concurrent SSE XMM0-XMM7 timer-IRQ preemption leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -183,7 +183,7 @@ impl RuntimeTest for FpuStateIrqIsolationTest {
 // CATEGORY 2: MEMORY MANAGEMENT TESTS (5 tests)
 // ============================================================================
 
-/// Shared SMP state for `r23_1_cow_tlb_shootdown` (STRICT-Q S5).
+/// Shared SMP state for `r23_1_cow_tlb_shootdown`.
 mod cow_tlb_state {
     use core::sync::atomic::AtomicU64;
 
@@ -273,7 +273,7 @@ fn cow_tlb_ap_worker() {
     EXITED_RUN_ID.store(my_run_id, Ordering::Release);
 }
 
-/// R23-1: Verifies that TLB shootdown IPIs are sent to all CPUs when a COW
+/// Verifies that TLB shootdown IPIs are sent to all CPUs when a COW
 /// page is modified. Without proper shootdown, remote CPUs cache stale TLB
 /// entries pointing to the old (shared) physical frame, allowing reads or
 /// writes to bypass copy-on-write isolation.
@@ -284,7 +284,7 @@ impl RuntimeTest for CowTlbShootdownTest {
         "r23_1_cow_tlb_shootdown"
     }
 
-    // STRICT-Q S5 (D1): cross-CPU COW TLB shootdown requires 2+ online CPUs.
+    // (D1): cross-CPU COW TLB shootdown requires 2+ online CPUs.
     fn scope(&self) -> TestScope {
         TestScope::NeedsCpus(2)
     }
@@ -620,17 +620,17 @@ impl RuntimeTest for CowTlbShootdownTest {
     }
 }
 
-/// R174-B3: Verifies that page table charge tracking maintains symmetry between
+/// Verifies that page table charge tracking maintains symmetry between
 /// allocations and deallocations. Untracked PT frames bypass cgroup memory limits,
 /// allowing privilege escalation via unbounded kernel memory consumption.
 struct PtChargeTrackingTest;
 
 impl RuntimeTest for PtChargeTrackingTest {
     fn name(&self) -> &'static str {
-        "r174_b3_pt_charge_tracking"
+        "pt_charge_tracking"
     }
 
-    // STRICT-Q S3 (D5): exact memory.current and pruned PT charge symmetry verified in ring3-mm.
+    // (D5): exact memory.current and pruned PT charge symmetry verified in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -665,17 +665,17 @@ impl RuntimeTest for PtChargeTrackingTest {
     }
 }
 
-/// R174-B4: Verifies that brk() VA reservation checks are atomic and prevent
+/// Verifies that brk() VA reservation checks are atomic and prevent
 /// TOCTOU races where concurrent brk() calls can create overlapping regions,
 /// leading to heap corruption.
 struct BrkVaReservationToctouTest;
 
 impl RuntimeTest for BrkVaReservationToctouTest {
     fn name(&self) -> &'static str {
-        "r174_b4_brk_va_reservation_toctou"
+        "brk_va_reservation_toctou"
     }
 
-    // STRICT-Q S5 (D5): Ring-3 concurrent CLONE_VM brk + MAP_FIXED_NOREPLACE leg in ring3-mm.
+    // (D5): Ring-3 concurrent CLONE_VM brk + MAP_FIXED_NOREPLACE leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -694,7 +694,7 @@ impl RuntimeTest for BrkVaReservationToctouTest {
     }
 }
 
-/// M0-7 SLICE-1: Verifies that stack guard pages are properly installed and
+/// Verifies that stack guard pages are properly installed and
 /// trigger SIGSEGV on overflow. Without guard pages, stack overflow silently
 /// corrupts adjacent memory regions.
 struct StackGuardPageTest;
@@ -704,7 +704,7 @@ impl RuntimeTest for StackGuardPageTest {
         "m0_7_stack_guard_page"
     }
 
-    // STRICT-Q S3 (D5): Ring-3 guard-page SIGSEGV and lazy stack growth verified in ring3-mm.
+    // (D5): Ring-3 guard-page SIGSEGV and lazy stack growth verified in ring3-mm.
     // Keep the marker free of the bare substring "page fault" so
     // nilix-syz-fuzzer's boot serial fatal classifier does not trip on it;
     // "user stack guard page" uniquely pins the ring3-mm stack-guard leg.
@@ -968,7 +968,7 @@ impl RuntimeTest for OomGracefulHandlingTest {
 // CATEGORY 3: IPC TESTS (5 tests)
 // ============================================================================
 
-/// R24-5: Verifies basic futex WAIT/WAKE operations. Tests that FUTEX_WAIT
+/// Verifies basic futex WAIT/WAKE operations. Tests that FUTEX_WAIT
 /// blocks when the futex value matches expected, FUTEX_WAKE unblocks exactly
 /// N waiters, and no lost-wakeup race occurs.
 struct FutexWaitWakeCorrectnessTest;
@@ -978,7 +978,7 @@ impl RuntimeTest for FutexWaitWakeCorrectnessTest {
         "futex_wait_wake_correctness"
     }
 
-    // STRICT-Q S3 (D5): FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/BITSET/CLONE_VM verified in ring3-mm.
+    // (D5): FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/BITSET/CLONE_VM verified in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -997,7 +997,7 @@ impl RuntimeTest for FutexWaitWakeCorrectnessTest {
     }
 }
 
-/// E.4: Verifies PI futex priority inheritance. When a high-priority task
+/// Verifies PI futex priority inheritance. When a high-priority task
 /// blocks on a futex held by a low-priority task, the low-priority task's
 /// priority is boosted to prevent priority inversion.
 struct FutexLockPiPriorityInheritanceTest;
@@ -1019,17 +1019,17 @@ impl RuntimeTest for FutexLockPiPriorityInheritanceTest {
     }
 }
 
-/// R172-08: Verifies that futex bucket allocation is performed under the
+/// Verifies that futex bucket allocation is performed under the
 /// FUTEX_TABLE lock to prevent TOCTOU races where two threads claim the
 /// same bucket concurrently, leading to waiter list corruption.
 struct FutexBucketToctouTest;
 
 impl RuntimeTest for FutexBucketToctouTest {
     fn name(&self) -> &'static str {
-        "r172_08_futex_bucket_toctou"
+        "futex_bucket_toctou"
     }
 
-    // STRICT-Q S4 (D5): Ring-3 concurrent futex bucket TOCTOU stress leg in ring3-mm.
+    // (D5): Ring-3 concurrent futex bucket TOCTOU stress leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -1048,7 +1048,7 @@ impl RuntimeTest for FutexBucketToctouTest {
     }
 }
 
-/// R41-3: Verifies that pipe read() correctly handles EINTR when a signal
+/// Verifies that pipe read() correctly handles EINTR when a signal
 /// arrives during blocking read. The syscall should return -EINTR and allow
 /// signal delivery, not deadlock or lose the signal.
 struct PipeEintrWakeTest;
@@ -1058,7 +1058,7 @@ impl RuntimeTest for PipeEintrWakeTest {
         "r41_3_pipe_eintr_wake"
     }
 
-    // STRICT-Q S4 (D5): Ring-3 blocking pipe read + SIGUSR1 EINTR leg in ring3-mm.
+    // (D5): Ring-3 blocking pipe read + SIGUSR1 EINTR leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -1077,7 +1077,7 @@ impl RuntimeTest for PipeEintrWakeTest {
     }
 }
 
-/// M0-5: Verifies that signals are correctly delivered to blocked syscalls.
+/// Verifies that signals are correctly delivered to blocked syscalls.
 /// When a process is blocked in a syscall and a signal arrives, the syscall
 /// should be interrupted and the signal handler invoked.
 struct SignalDeliveryToBlockedSyscallTest;
@@ -1087,7 +1087,7 @@ impl RuntimeTest for SignalDeliveryToBlockedSyscallTest {
         "m0_5_signal_delivery_blocked_syscall"
     }
 
-    // STRICT-Q S4 (D5): Ring-3 blocked nanosleep + futex_wait SIGUSR2 leg in ring3-mm.
+    // (D5): Ring-3 blocked nanosleep + futex_wait SIGUSR2 leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -1110,17 +1110,17 @@ impl RuntimeTest for SignalDeliveryToBlockedSyscallTest {
 // CATEGORY 4: SCHEDULER TESTS (5 tests)
 // ============================================================================
 
-/// R172-03: Comprehensive SMP work stealing safety test. Creates many
+/// Comprehensive SMP work stealing safety test. Creates many
 /// short-lived processes to trigger work stealing and verifies that per-task
 /// state (TLS, registers) is never corrupted by steal-before-save races.
 struct SmpWorkStealingSafetyTest;
 
 impl RuntimeTest for SmpWorkStealingSafetyTest {
     fn name(&self) -> &'static str {
-        "r172_03_smp_work_stealing_safety"
+        "smp_work_stealing_safety"
     }
 
-    // STRICT-Q S6 (D5): Ring-3 SMP work-stealing multi-wave TLS safety leg in ring3-mm.
+    // (D5): Ring-3 SMP work-stealing multi-wave TLS safety leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -1139,13 +1139,13 @@ impl RuntimeTest for SmpWorkStealingSafetyTest {
     }
 }
 
-/// R171-G5-1: Verifies that get_process() uses non-blocking operations when
+/// Verifies that get_process() uses non-blocking operations when
 /// called from IRQ context. Blocking in IRQ context leads to deadlock.
 struct NonBlockingGetProcessInIrqTest;
 
 impl RuntimeTest for NonBlockingGetProcessInIrqTest {
     fn name(&self) -> &'static str {
-        "r171_g5_1_non_blocking_get_process_irq"
+        "non_blocking_get_process_irq"
     }
 
     fn description(&self) -> &'static str {
@@ -1170,7 +1170,7 @@ impl RuntimeTest for ProcessMigrationSafetyTest {
         "process_migration_safety"
     }
 
-    // STRICT-Q S6 (D5): Ring-3 forced cross-CPU migration state consistency leg in ring3-mm.
+    // (D5): Ring-3 forced cross-CPU migration state consistency leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -1198,7 +1198,7 @@ impl RuntimeTest for SchedulerLoadBalancingTest {
         "scheduler_load_balancing"
     }
 
-    // STRICT-Q S6 (D5): Ring-3 multi-CPU runnable distribution leg in ring3-mm.
+    // (D5): Ring-3 multi-CPU runnable distribution leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -1227,7 +1227,7 @@ impl RuntimeTest for CpuAffinityEnforcementTest {
         "cpu_affinity_enforcement"
     }
 
-    // STRICT-Q S6 (D5): Ring-3 per-CPU sched_setaffinity enforcement leg in ring3-mm.
+    // (D5): Ring-3 per-CPU sched_setaffinity enforcement leg in ring3-mm.
     fn scope(&self) -> TestScope {
         TestScope::CoveredBy {
             gate: "ring3-mm",
@@ -1292,7 +1292,7 @@ fn vfs_rename_race_ap_worker() {
         }
         seen = round;
         // Opposing rename against BSP's `a -> b/a`: try `b -> a/b`.
-        let res = VFS.rename_trusted("/__sq_r172_15/b", "/__sq_r172_15/a/b", false);
+        let res = VFS.rename_trusted("/__sq_rename_toctou/b", "/__sq_rename_toctou/a/b", false);
         let code = match res {
             Ok(()) => 1,
             Err(FsError::Invalid | FsError::NotFound | FsError::Again | FsError::Exists) => 2,
@@ -1511,13 +1511,13 @@ impl RuntimeTest for RamfsBasicOperationsTest {
     }
 }
 
-/// R172-14: Verifies that rename() prevents self-rename deadlock. Renaming a
+/// Verifies that rename() prevents self-rename deadlock. Renaming a
 /// directory to a child of itself would create a cycle in the directory tree.
 struct RamfsRenameSelfDeadlockTest;
 
 impl RuntimeTest for RamfsRenameSelfDeadlockTest {
     fn name(&self) -> &'static str {
-        "r172_14_ramfs_rename_self_deadlock"
+        "ramfs_rename_self_deadlock"
     }
 
     fn description(&self) -> &'static str {
@@ -1527,10 +1527,10 @@ impl RuntimeTest for RamfsRenameSelfDeadlockTest {
     fn run(&self) -> TestResult {
         use vfs::{FileMode, FsError, VFS};
 
-        const ROOT: &str = "/__sq_r172_14";
-        const A: &str = "/__sq_r172_14/a";
-        const B: &str = "/__sq_r172_14/a/b";
-        const C: &str = "/__sq_r172_14/a/b/c";
+        const ROOT: &str = "/__sq_rename_deadlock";
+        const A: &str = "/__sq_rename_deadlock/a";
+        const B: &str = "/__sq_rename_deadlock/a/b";
+        const C: &str = "/__sq_rename_deadlock/a/b/c";
 
         // Exclusively claim the fixture root without touching any pre-existing entries.
         if let Err(e) = VFS.create_trusted(ROOT, FileMode::directory(0o755)) {
@@ -1556,7 +1556,7 @@ impl RuntimeTest for RamfsRenameSelfDeadlockTest {
                 .ino;
 
             // 1. Direct child cycle: rename(a -> a/sub) must fail with Invalid (EINVAL).
-            match VFS.rename_trusted(A, "/__sq_r172_14/a/sub", false) {
+            match VFS.rename_trusted(A, "/__sq_rename_deadlock/a/sub", false) {
                 Err(FsError::Invalid) => {}
                 other => {
                     return Err(alloc::format!(
@@ -1567,7 +1567,7 @@ impl RuntimeTest for RamfsRenameSelfDeadlockTest {
             }
 
             // 2. Deep descendant cycle: rename(a -> a/b/c/loop) must fail with Invalid.
-            match VFS.rename_trusted(A, "/__sq_r172_14/a/b/c/loop", false) {
+            match VFS.rename_trusted(A, "/__sq_rename_deadlock/a/b/c/loop", false) {
                 Err(FsError::Invalid) => {}
                 other => {
                     return Err(alloc::format!(
@@ -1628,14 +1628,14 @@ impl RuntimeTest for RamfsRenameSelfDeadlockTest {
     }
 }
 
-/// R172-15: Verifies that rename() prevents ancestor TOCTOU race where
+/// Verifies that rename() prevents ancestor TOCTOU race where
 /// concurrent operations can bypass ancestor checks, allowing directory
 /// cycles to be created.
 struct RamfsRenameAncestorToctouTest;
 
 impl RuntimeTest for RamfsRenameAncestorToctouTest {
     fn name(&self) -> &'static str {
-        "r172_15_ramfs_rename_ancestor_toctou"
+        "ramfs_rename_ancestor_toctou"
     }
 
     fn description(&self) -> &'static str {
@@ -1651,11 +1651,11 @@ impl RuntimeTest for RamfsRenameAncestorToctouTest {
         use vfs::{FileMode, FsError, VFS};
         use vfs_smp_race_state::*;
 
-        const ROOT: &str = "/__sq_r172_15";
-        const A: &str = "/__sq_r172_15/a";
-        const B: &str = "/__sq_r172_15/b";
-        const A_IN_B: &str = "/__sq_r172_15/b/a";
-        const B_IN_A: &str = "/__sq_r172_15/a/b";
+        const ROOT: &str = "/__sq_rename_toctou";
+        const A: &str = "/__sq_rename_toctou/a";
+        const B: &str = "/__sq_rename_toctou/b";
+        const A_IN_B: &str = "/__sq_rename_toctou/b/a";
+        const B_IN_A: &str = "/__sq_rename_toctou/a/b";
 
         // Exclusively claim the fixture root without touching any pre-existing entries.
         if let Err(e) = VFS.create_trusted(ROOT, FileMode::directory(0o755)) {
@@ -1676,7 +1676,7 @@ impl RuntimeTest for RamfsRenameAncestorToctouTest {
             // 1. Sequential ancestor inversion guard: move a -> b/a, then attempt b -> b/a/b.
             VFS.rename_trusted(A, A_IN_B, false)
                 .map_err(|e| alloc::format!("rename a -> b/a failed: {:?}", e))?;
-            match VFS.rename_trusted(B, "/__sq_r172_15/b/a/b", false) {
+            match VFS.rename_trusted(B, "/__sq_rename_toctou/b/a/b", false) {
                 Err(FsError::Invalid) => {}
                 other => {
                     return Err(alloc::format!(
@@ -1888,7 +1888,7 @@ impl RuntimeTest for VfsPathResolutionTest {
         const LOOP_A: &str = "/__sq_path_res/loop_a";
         const LOOP_B: &str = "/__sq_path_res/loop_b";
 
-        // 1. Path normalization & root-escape negative control (R32-VFS-1).
+        // 1. Path normalization & root-escape negative control.
         if normalize_path("///a//./b/../c").ok().as_deref() != Some("/a/c") {
             return TestResult::Fail(String::from("normalize_path failed on ///a//./b/../c"));
         }
@@ -2382,7 +2382,7 @@ impl RuntimeTest for VfsDirectoryAtomicityTest {
 // ============================================================================
 
 /// Returns all 25 P0 regression tests for registration
-pub fn get_all_p0_regression_tests() -> Vec<&'static dyn RuntimeTest> {
+pub fn get_all_regression_tests() -> Vec<&'static dyn RuntimeTest> {
     alloc::vec![
         // Category 1: Architecture (5 tests)
         &ContextSwitchRipRflagsTest as &dyn RuntimeTest,

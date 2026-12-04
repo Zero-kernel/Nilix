@@ -315,35 +315,35 @@ impl CanonState {
         self.pending_eof = false;
     }
 
-    fn push_ready_byte(&mut self, b: u8) {
+    fn push_ready_byte(&mut self, byte: u8) {
         if self.ready_len >= CANON_BUF_CAP {
             return;
         }
         let idx = (self.ready_head + self.ready_len) % CANON_BUF_CAP;
-        self.ready[idx] = b;
+        self.ready[idx] = byte;
         self.ready_len += 1;
     }
 
     fn flush_edit_to_ready(&mut self) {
         for i in 0..self.edit_len {
-            let b = self.edit[i];
-            self.push_ready_byte(b);
+            let byte = self.edit[i];
+            self.push_ready_byte(byte);
         }
         self.edit_len = 0;
     }
 
-    fn feed_byte(&mut self, b: u8, verase: u8, vkill: u8, veof: u8) {
-        if (verase != 0 && b == verase) || b == 0x08 {
+    fn feed_byte(&mut self, byte: u8, verase: u8, vkill: u8, veof: u8) {
+        if (verase != 0 && byte == verase) || byte == 0x08 {
             if self.edit_len > 0 {
                 self.edit_len -= 1;
             }
             return;
         }
-        if vkill != 0 && b == vkill {
+        if vkill != 0 && byte == vkill {
             self.edit_len = 0;
             return;
         }
-        if veof != 0 && b == veof {
+        if veof != 0 && byte == veof {
             if self.edit_len > 0 {
                 self.flush_edit_to_ready();
             } else {
@@ -352,10 +352,10 @@ impl CanonState {
             return;
         }
         if self.edit_len < CANON_BUF_CAP {
-            self.edit[self.edit_len] = b;
+            self.edit[self.edit_len] = byte;
             self.edit_len += 1;
         }
-        if b == b'\n' || self.edit_len >= CANON_BUF_CAP {
+        if byte == b'\n' || self.edit_len >= CANON_BUF_CAP {
             self.flush_edit_to_ready();
         }
     }

@@ -1,4 +1,4 @@
-//! Wave 7: SysV IPC (`shm*`, `sem*`, `msg*`) and POSIX Message Queues (`mq_*`) core engines.
+//! SysV IPC (`shm*`, `sem*`, `msg*`) and POSIX Message Queues (`mq_*`) core engines.
 //!
 //! All data structures use fallible heap admission (`AdmittedMap`, `AdmittedVec`,
 //! `AdmittedDeque`, `AdmittedString`, `try_reserve_heap`, `Arc::try_new`) with

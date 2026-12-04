@@ -20,7 +20,7 @@
 //! When SMAP is enabled, intentional kernel access to user pages must be wrapped
 //! with STAC (Set AC flag) and CLAC (Clear AC flag) instructions.
 //!
-//! # CR4.FSGSBASE must stay disabled (R190-5)
+//! # CR4.FSGSBASE must stay disabled
 //!
 //! The kernel keeps the user FS/GS bases in the PCB and installs them with
 //! `wrmsr` (scheduler switch-in, `arch_prctl`, exec reset and the SYSRET
@@ -30,11 +30,11 @@
 //! and [`require_supported_protections`] fails boot if it is still set. APs
 //! copy the BSP's CR4 in the SMP trampoline, so the BSP check covers them.
 //!
-//! # CR0.WP must be set (R192)
+//! # CR0.WP must be set
 //!
 //! Ring 0 must honor read-only PTEs, so a kernel write to a read-only or
 //! copy-on-write user page faults into the #PF path; the usercopy write rule
-//! relies on it. The AP trampoline sets CR0.WP itself (R171-G1-1); the BSP
+//! relies on it. The AP trampoline sets CR0.WP itself; the BSP
 //! inherits CR0 from the firmware and bootloader, so [`enable_protections`]
 //! sets it and [`require_supported_protections`] fails boot without it.
 
@@ -152,7 +152,7 @@ pub fn enable_protections() -> CpuProtectionStatus {
         cr4.insert(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION);
     }
 
-    // R190-5 FIX: user FS/GS bases are kernel-mediated (see module docs).
+    // User FS/GS bases are kernel-mediated (see module docs).
     cr4.remove(Cr4Flags::FSGSBASE);
 
     // Write back only if changes were made
@@ -160,7 +160,7 @@ pub fn enable_protections() -> CpuProtectionStatus {
         unsafe { Cr4::write(cr4) };
     }
 
-    // R192 FIX (D0-ISO-1): supervisor write protection (see module docs).
+    // Supervisor write protection (see module docs).
     let cr0 = Cr0::read();
     if !cr0.contains(Cr0Flags::WRITE_PROTECT) {
         klog_always!("      CR0.WP was clear at entry; enabling supervisor write protection");
@@ -171,7 +171,7 @@ pub fn enable_protections() -> CpuProtectionStatus {
     check_cpu_features()
 }
 
-/// R102-5 FIX: Verify SMAP support and enablement at boot.
+/// Verify SMAP support and enablement at boot.
 ///
 /// The kernel unconditionally uses CLAC/STAC instructions in syscall entry stubs
 /// and usercopy paths. On CPUs without SMAP support, these instructions may
@@ -310,14 +310,14 @@ pub enum HypervisorType {
 /// CPUID.01H:ECX[31] is the hypervisor present bit.
 /// When set, the CPU is running in a virtualized environment.
 ///
-/// R72-4 FIX: Remove nomem since push/pop uses stack memory.
+/// Remove nomem since push/pop uses stack memory.
 #[inline]
 pub fn hypervisor_present() -> bool {
     let ecx: u32;
     unsafe {
         // rbx is reserved by LLVM, so we save/restore it
         // Cannot use `nostack` or `nomem` with push/pop (uses stack memory)
-        // R73-4 FIX: Initialize ECX to 0 for consistent behavior across CPU models
+        // Initialize ECX to 0 for consistent behavior across CPU models
         core::arch::asm!(
             "push rbx",
             "cpuid",
@@ -342,7 +342,7 @@ pub fn hypervisor_present() -> bool {
 /// - "Microsoft Hv" = Hyper-V
 /// - "XenVMMXenVMM" = Xen
 ///
-/// R72-4 FIX: Remove nomem since push/pop uses stack memory.
+/// Remove nomem since push/pop uses stack memory.
 pub fn detect_hypervisor() -> HypervisorType {
     if !hypervisor_present() {
         return HypervisorType::None;
@@ -355,7 +355,7 @@ pub fn detect_hypervisor() -> HypervisorType {
     unsafe {
         // rbx is reserved by LLVM, so we save/restore it
         // Cannot use `nostack` or `nomem` with push/pop (uses stack memory)
-        // R73-4 FIX: Initialize ECX to 0 for consistent behavior across CPU models
+        // Initialize ECX to 0 for consistent behavior across CPU models
         core::arch::asm!(
             "push rbx",
             "cpuid",

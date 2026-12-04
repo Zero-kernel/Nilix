@@ -43,7 +43,7 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock};
 
-// D3-NETNS-DATAPLANE: per-namespace dataplane state (ARP cache) lives in the
+// per-namespace dataplane state (ARP cache) lives in the
 // net crate; kernel_core owns the namespace objects and serves lookups to the
 // net crate through the `NetNsDeviceHooks` trait (net cannot depend on
 // kernel_core — dependency cycle).
@@ -59,11 +59,11 @@ pub const MAX_NET_NS_LEVEL: u8 = 32;
 /// CLONE_NEWNET flag for clone/unshare
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
 
-/// R76-2 FIX: Maximum number of network namespaces allowed system-wide.
+/// Maximum number of network namespaces allowed system-wide.
 /// Prevents DoS via namespace exhaustion.
 pub const MAX_NET_NS_COUNT: u32 = 1024;
 
-/// R76-2 FIX: Current network namespace count (root starts at 1).
+/// Current network namespace count (root starts at 1).
 static NET_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 
 // ============================================================================
@@ -75,7 +75,7 @@ static NET_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 pub enum NetNsError {
     /// Maximum namespace depth exceeded
     MaxDepthExceeded,
-    /// R76-2 FIX: Maximum system-wide namespace count exceeded
+    /// Maximum system-wide namespace count exceeded
     MaxNamespaces,
     /// Namespace not found
     NotFound,
@@ -87,9 +87,9 @@ pub enum NetNsError {
     DeviceNotFound,
     /// Invalid namespace state
     InvalidState,
-    /// R112-2 FIX: Namespace ID counter overflow (u64 exhausted)
+    /// Namespace ID counter overflow (u64 exhausted)
     NamespaceIdOverflow,
-    /// R186-3 FIX: a required allocation for the namespace, its ARP cache, its
+    /// A required allocation for the namespace, its ARP cache, its
     /// config budget, or the id registry row could not be satisfied.
     ///
     /// `MAX_NET_NS_COUNT` is a CARDINALITY bound, not a byte reservation, so a
@@ -168,7 +168,7 @@ fn is_configurable_host_ip(ip: net::Ipv4Addr) -> bool {
 }
 
 // ============================================================================
-// R77-5 FIX: Namespace Count Guard
+// Namespace Count Guard
 // ============================================================================
 
 /// Guard for atomic namespace count management.
@@ -248,13 +248,13 @@ lazy_static::lazy_static! {
     /// Root network namespace - contains physical devices by default
     pub static ref ROOT_NET_NAMESPACE: Arc<NetNamespace> = Arc::new(NetNamespace::new_root());
 
-    /// D1-ISO-NETNS-DATAPLANE FIX: id -> namespace lookup for the TX
+    /// Id -> namespace lookup for the TX
     /// device-ownership gate. Holds Weak so the registry never extends a
     /// namespace's lifetime (Drop still fires when the last process exits);
     /// rows are removed in NetNamespace::drop, so the map size tracks LIVE
     /// child namespaces (bounded by MAX_NET_NS_COUNT), not cumulative ids.
     ///
-    /// R186-3 FIX: was `BTreeMap`, whose `insert` is INFALLIBLE — an unprivileged
+    /// Was `BTreeMap`, whose `insert` is INFALLIBLE — an unprivileged
     /// namespace creation under memory pressure aborted the kernel while growing
     /// this map. `AdmittedMap` makes the growth both fallible (`try_insert`) and
     /// charged against the aggregate heap ledger, so the registry participates in
@@ -310,7 +310,7 @@ pub struct NetNamespace {
     /// Loopback interface is always present (127.0.0.1)
     has_loopback: bool,
 
-    /// D3-NETNS-DATAPLANE FIRST-SLICE: Per-namespace ARP cache.
+    /// FIRST-SLICE: Per-namespace ARP cache.
     ///
     /// Each namespace (including root) owns isolated IP->MAC mappings; entry
     /// storage is heap-admitted to `HeapClass::NetnsConfig`. Held behind an
@@ -347,22 +347,22 @@ pub struct NetNamespace {
     /// `config_budget` interaction.
     net_config: Mutex<Option<net::NetConfigSnapshot>>,
 
-    /// N4.5: Per-namespace routing table (child namespaces only; root delegates
+    /// Per-namespace routing table (child namespaces only; root delegates
     /// to `net::root_*` as single source of truth). Lazily populated on first
     /// `set_net_config` / route mutation so `new_child` performs zero extra
-    /// infallible heap allocations (R186-3).
+    /// infallible heap allocations.
     route_table: Mutex<Option<net::RouteTable>>,
 
-    /// N4.5: Per-namespace `eth0` interface flags (`IFF_*`) for child namespaces.
+    /// Per-namespace `eth0` interface flags (`IFF_*`) for child namespaces.
     eth0_flags: AtomicU16,
 
-    /// N4.5: Per-namespace `eth0` MTU for child namespaces.
+    /// Per-namespace `eth0` MTU for child namespaces.
     eth0_mtu: AtomicU32,
 
-    /// N4.5: Per-namespace `lo` MTU for child namespaces.
+    /// Per-namespace `lo` MTU for child namespaces.
     lo_mtu: AtomicU32,
 
-    /// RF186-2: exact-lifetime charge for this namespace's Arc allocation.
+    /// exact-lifetime charge for this namespace's Arc allocation.
     /// Root is constructed before runtime admission is published and stores
     /// `None`; every user-reachable child stores `Some`.
     _arc_heap_charge: Option<HeapCharge>,
@@ -400,7 +400,7 @@ impl NetNamespace {
             refcount: AtomicU32::new(1),
             devices: RwLock::new(BTreeSet::new()),
             has_loopback: true,
-            // D3-NETNS-DATAPLANE: bounded per-ns cache (256 entries), entry
+            // Bounded per-ns cache (256 entries), entry
             // storage dual-leased against the NetnsConfig class ceiling AND
             // this namespace's config budget.
             arp_cache: Arc::new(Mutex::new(ArpCache::with_defaults_budgeted(
@@ -436,11 +436,11 @@ impl NetNamespace {
             return Err(NetNsError::MaxDepthExceeded);
         }
 
-        // R77-5 FIX: Use guard pattern to ensure count rollback on allocation failure.
+        // Use guard pattern to ensure count rollback on allocation failure.
         // The guard increments the count and will auto-decrement on drop unless committed.
         let count_guard = NsCountGuard::new(&NET_NS_COUNT, MAX_NET_NS_COUNT)?;
 
-        // R112-2: overflow-safe namespace ID allocation
+        // overflow-safe namespace ID allocation
         let id = NEXT_NET_NS_ID
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map_err(|_| {
@@ -448,7 +448,7 @@ impl NetNamespace {
                 NetNsError::NamespaceIdOverflow
             })?;
 
-        // R186-3 FIX: every allocation on this path is fallible. The count guard
+        // Every allocation on this path is fallible. The count guard
         // owns rollback until a concrete NetNamespace exists; its Drop owns
         // rollback from that point through registry publication.
         //
@@ -471,7 +471,7 @@ impl NetNamespace {
         )
         .map_err(|_| NetNsError::OutOfMemory)?;
 
-        // D3-NETNS-DATAPLANE: bounded per-ns cache (256 entries), entry storage
+        // Bounded per-ns cache (256 entries), entry storage
         // dual-leased against the NetnsConfig class ceiling AND this namespace's
         // config budget.
         let arp_cache_charge = reserve_netns_arc_charge::<Mutex<ArpCache>>()?;
@@ -518,11 +518,11 @@ impl NetNamespace {
         count_guard.commit();
         let child = Arc::try_new(child).map_err(|_| NetNsError::OutOfMemory)?;
 
-        // D1-ISO-NETNS-DATAPLANE FIX: publish the id -> namespace row consumed
+        // Publish the id -> namespace row consumed
         // by the TX device-ownership gate. Weak: the registry must never keep a
         // dead namespace alive; the matching remove is in Drop.
         //
-        // R186-3: fallible insert. On failure the row is absent and `child`
+        // Fallible insert. On failure the row is absent and `child`
         // drops, rolling the namespace count back exactly once.
         if NET_NS_BY_ID
             .write()
@@ -622,7 +622,7 @@ impl NetNamespace {
         self.devices.read().len()
     }
 
-    /// D3-NETNS-DATAPLANE: Get this namespace's ARP cache.
+    /// Get this namespace's ARP cache.
     ///
     /// Returns a clone of the cache `Arc`, NOT a namespace reference: the
     /// caller (ultimately the net crate's RX/TX paths, via the
@@ -782,7 +782,7 @@ impl NetNamespace {
         Ok(())
     }
 
-    /// N4.5: Read `eth0` interface flags (`IFF_*`) for this namespace.
+    /// Read `eth0` interface flags (`IFF_*`) for this namespace.
     pub fn eth0_flags(&self) -> u16 {
         if self.level == 0 {
             net::root_eth0_flags()
@@ -791,7 +791,7 @@ impl NetNamespace {
         }
     }
 
-    /// N4.5: Update `eth0` interface flags (`SIOCSIFFLAGS`) for this namespace.
+    /// Update `eth0` interface flags (`SIOCSIFFLAGS`) for this namespace.
     pub fn set_eth0_flags(&self, requested: u16) -> u16 {
         if self.level == 0 {
             net::set_root_eth0_flags(requested)
@@ -809,13 +809,13 @@ impl NetNamespace {
         }
     }
 
-    /// N4.5: Check whether `eth0` is administratively UP in this namespace.
+    /// Check whether `eth0` is administratively UP in this namespace.
     #[inline]
     pub fn eth0_is_up(&self) -> bool {
         (self.eth0_flags() & net::IFF_UP) != 0
     }
 
-    /// N4.5: Get `eth0` MTU for this namespace.
+    /// Get `eth0` MTU for this namespace.
     pub fn eth0_mtu(&self) -> u32 {
         if self.level == 0 {
             net::root_eth0_mtu()
@@ -824,7 +824,7 @@ impl NetNamespace {
         }
     }
 
-    /// N4.5: Set `eth0` MTU (`MIN_ETH_MTU..=MAX_ETH_MTU`) for this namespace.
+    /// Set `eth0` MTU (`MIN_ETH_MTU..=MAX_ETH_MTU`) for this namespace.
     pub fn set_eth0_mtu(&self, mtu: u32) -> Result<(), net::RouteError> {
         if self.level == 0 {
             net::set_root_eth0_mtu(mtu)
@@ -836,7 +836,7 @@ impl NetNamespace {
         }
     }
 
-    /// N4.5: Get `lo` MTU for this namespace.
+    /// Get `lo` MTU for this namespace.
     pub fn lo_mtu(&self) -> u32 {
         if self.level == 0 {
             net::root_lo_mtu()
@@ -845,7 +845,7 @@ impl NetNamespace {
         }
     }
 
-    /// N4.5: Set `lo` MTU (`MIN_LO_MTU..=MAX_LO_MTU`) for this namespace.
+    /// Set `lo` MTU (`MIN_LO_MTU..=MAX_LO_MTU`) for this namespace.
     pub fn set_lo_mtu(&self, mtu: u32) -> Result<(), net::RouteError> {
         if self.level == 0 {
             net::set_root_lo_mtu(mtu)
@@ -857,7 +857,7 @@ impl NetNamespace {
         }
     }
 
-    /// N4.5: Update `eth0` IPv4 address (`SIOCSIFADDR`) in this namespace.
+    /// Update `eth0` IPv4 address (`SIOCSIFADDR`) in this namespace.
     pub fn set_eth0_ipv4(&self, ip: net::Ipv4Addr) -> Result<(), net::RouteError> {
         if self.level == 0 {
             return net::set_root_ipv4(ip);
@@ -881,7 +881,7 @@ impl NetNamespace {
         Ok(())
     }
 
-    /// N4.5: Update `eth0` IPv4 netmask prefix length (`SIOCSIFNETMASK`) in this namespace.
+    /// Update `eth0` IPv4 netmask prefix length (`SIOCSIFNETMASK`) in this namespace.
     pub fn set_eth0_prefix_len(&self, prefix_len: u8) -> Result<(), net::RouteError> {
         if self.level == 0 {
             return net::set_root_prefix_len(prefix_len);
@@ -905,7 +905,7 @@ impl NetNamespace {
         Ok(())
     }
 
-    /// N4.5: Add an IPv4 route to this namespace's routing table.
+    /// Add an IPv4 route to this namespace's routing table.
     pub fn add_v4_route(&self, entry: net::Ipv4RouteEntry) -> Result<(), net::RouteError> {
         if self.level == 0 {
             return net::root_add_v4_route(entry);
@@ -915,7 +915,7 @@ impl NetNamespace {
         table.add_v4(entry)
     }
 
-    /// N4.5: Delete an IPv4 route from this namespace's routing table.
+    /// Delete an IPv4 route from this namespace's routing table.
     pub fn del_v4_route(
         &self,
         dst: net::Ipv4Addr,
@@ -932,7 +932,7 @@ impl NetNamespace {
         table.del_v4(dst, prefix_len, gateway)
     }
 
-    /// N4.5: Longest-prefix-match IPv4 route lookup in this namespace.
+    /// Longest-prefix-match IPv4 route lookup in this namespace.
     pub fn lookup_v4_route(
         &self,
         dst: net::Ipv4Addr,
@@ -954,7 +954,7 @@ impl NetNamespace {
         }
     }
 
-    /// N4.5: List all IPv4 routes in this namespace.
+    /// List all IPv4 routes in this namespace.
     pub fn list_v4_routes(&self) -> Vec<net::Ipv4RouteEntry> {
         if self.level == 0 {
             return net::root_list_v4_routes();
@@ -1012,7 +1012,7 @@ pub fn root_net_namespace() -> Arc<NetNamespace> {
     ROOT_NET_NAMESPACE.clone()
 }
 
-/// D1-ISO-NETNS-DATAPLANE FIX: does namespace `ns_id` own device `device_idx`?
+/// Does namespace `ns_id` own device `device_idx`?
 ///
 /// Ownership truth for the net crate's TX gate (via `NetNsDeviceHooks`):
 /// - ns 0 (root) owns every registered physical device by default — physical
@@ -1054,7 +1054,7 @@ pub fn net_ns_owns_device(ns_id: u64, device_idx: u32) -> bool {
     }
 }
 
-/// D3-NETNS-DATAPLANE: Look up a network namespace by ID.
+/// Look up a network namespace by ID.
 ///
 /// Returns the root namespace for ID 0, or looks up child namespaces
 /// in the registry. Returns None if the namespace ID is unknown or
@@ -1100,9 +1100,9 @@ pub fn move_device(
     from: &Arc<NetNamespace>,
     to: &Arc<NetNamespace>,
 ) -> Result<(), NetNsError> {
-    // R75-3 FIX: Security check - require CAP_NET_ADMIN (mapped to ADMIN) or root
+    // Security check - require CAP_NET_ADMIN (mapped to ADMIN) or root
     let has_cap_admin = crate::process::current_has_cap_rights(cap::CapRights::ADMIN);
-    // R133-1 FIX: Host-global gates must check host-mapped identity.
+    // Host-global gates must check host-mapped identity.
     // Fail-closed: if we can't determine host identity, assume non-root.
     let is_root = crate::current_is_host_root();
     if !is_root && !has_cap_admin {
@@ -1124,10 +1124,10 @@ pub fn move_device(
 }
 
 // ============================================================================
-// R76-2 FIX: Namespace Resource Cleanup
+// Namespace Resource Cleanup
 // ============================================================================
 
-/// R76-2 FIX: Decrement global namespace counter when namespace is destroyed.
+/// Decrement global namespace counter when namespace is destroyed.
 impl Drop for NetNamespace {
     fn drop(&mut self) {
         // D3 NETNS-SUBBUDGET-1: a dying namespace stops admitting config
@@ -1139,15 +1139,15 @@ impl Drop for NetNamespace {
         // immortal — a static Arc — so this fires for children only.)
         self.config_budget.close();
         if self.level > 0 {
-            // D1-ISO-NETNS-DATAPLANE FIX: remove the id -> namespace row so the
+            // Remove the id -> namespace row so the
             // registry tracks live namespaces only. A stale Weak would upgrade
             // to None anyway (fail-closed at the gate), but removing keeps the
             // map bounded by live count, matching the firewall-table contract.
             NET_NS_BY_ID.write().remove(&self.id.0);
-            // R121-1 FIX: Clean up per-namespace firewall table to prevent
+            // Clean up per-namespace firewall table to prevent
             // unbounded growth of the global FIREWALL_TABLES map.
             net::firewall::firewall_remove_ns(self.id.0);
-            // J2-8: backstop the per-cgroup ephemeral-port budget — once this
+            // Backstop the per-cgroup ephemeral-port budget — once this
             // namespace is destroyed, nothing ever allocates an ephemeral port in
             // it again, so the alloc-time reaper would never run and any still
             // -charged binding for this ns would leak forever. Remove all (ns,*)
@@ -1155,14 +1155,14 @@ impl Drop for NetNamespace {
             // so this is enqueue-only; the Level-5 uncharge happens at the next
             // process-context drain).
             net::socket_table().drain_ns_port_bindings(self.id);
-            // R170-7 FIX: also drain the five per-ns COUNTER maps (socket /
+            // Also drain the five per-ns COUNTER maps (socket /
             // conn / syn counts, send / recv byte budgets). They self-prune
             // at zero on the decrement paths, but a namespace destroyed with
             // any counter still non-zero leaked its row forever (ns ids are
             // never reused). Pure-leaf mutexes, locked one at a time — see
             // the lock-context proof on `drain_ns_counters` itself.
             net::socket_table().drain_ns_counters(self.id);
-            // R171-G4-2 FIX: drain the 6th per-ns map the R170-7 backstop missed —
+            // Drain the 6th per-ns map the R170-7 backstop missed —
             // conntrack's per-namespace flow rows + entry-count. `ct_drain_ns`
             // removes every (ns, *) flow and drops the ns's CT_MAX_ENTRIES_PER_NS
             // counter row, so a destroyed namespace reclaims its conntrack budget +
@@ -1176,7 +1176,7 @@ impl Drop for NetNamespace {
 
 pub use net::FirewallControlError;
 
-/// N4.6: Verify caller has network-administration privilege (`CAP_NET_ADMIN` / host root)
+/// Verify caller has network-administration privilege (`CAP_NET_ADMIN` / host root)
 /// and return the caller's network namespace ID.
 fn require_current_netns_firewall_admin() -> Result<u64, net::FirewallControlError> {
     let ns_id =
@@ -1189,12 +1189,12 @@ fn require_current_netns_firewall_admin() -> Result<u64, net::FirewallControlErr
     Ok(ns_id.raw())
 }
 
-/// N4.6: Check whether the current process may administer its network namespace firewall.
+/// Check whether the current process may administer its network namespace firewall.
 pub fn current_can_admin_netns_firewall() -> bool {
     require_current_netns_firewall_admin().is_ok()
 }
 
-/// N4.6: Format the current network namespace's firewall rules for `/proc/net/firewall`.
+/// Format the current network namespace's firewall rules for `/proc/net/firewall`.
 ///
 /// Strictly scoped to the caller's network namespace and gated by host root or
 /// `CapRights::ADMIN` so unprivileged processes cannot inspect host/container policy.
@@ -1205,7 +1205,7 @@ pub fn format_current_netns_firewall() -> Result<alloc::string::String, net::Fir
     table.format_rules()
 }
 
-/// N4.6: Apply a single control-plane command to the current network namespace's
+/// Apply a single control-plane command to the current network namespace's
 /// firewall table (via `/proc/net/firewall`).
 ///
 /// Strictly scoped to the caller's network namespace and gated by host root or
@@ -1315,7 +1315,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ksa003_net_guard_rejection_and_rollback() {
+    fn net_guard_rejection_and_rollback() {
         static COUNTER: AtomicU32 = AtomicU32::new(1);
         static FULL: AtomicU32 = AtomicU32::new(u32::MAX);
         let guard = NsCountGuard::new(&COUNTER, 2).unwrap();
@@ -1335,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn ksa003_net_guard_concurrent_limit() {
+    fn net_guard_concurrent_limit() {
         extern crate std;
         use std::sync::Barrier;
         use std::thread;

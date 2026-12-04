@@ -49,7 +49,7 @@ pub const UDP_MIN_LEN: usize = 8;
 
 /// Maximum UDP payload size considering IPv4 total length limit
 /// IPv4 max total length = 65535, minus 20-byte IP header, minus 8-byte UDP header
-/// This prevents overflow when building IPv4 packets (R46 FIX)
+/// This prevents overflow when building IPv4 packets
 pub const UDP_MAX_PAYLOAD: usize = 65507;
 
 /// Default MTU for UDP (typical Ethernet)
@@ -358,12 +358,12 @@ pub fn verify_udp_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp_segment: &[u8
     result == 0
 }
 
-/// N4.5: Compute UDP checksum over an IPv6 pseudo-header (RFC 8200 §8.1).
+/// Compute UDP checksum over an IPv6 pseudo-header (RFC 8200 §8.1).
 pub fn compute_udp_checksum_v6(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, udp_segment: &[u8]) -> u16 {
     compute_ipv6_upper_checksum(src_ip, dst_ip, IPV6_NEXT_UDP, udp_segment)
 }
 
-/// N4.5: Verify UDP checksum over IPv6. Rejects zero checksum per RFC 8200 §8.1.
+/// Verify UDP checksum over IPv6. Rejects zero checksum per RFC 8200 §8.1.
 pub fn verify_udp_checksum_v6(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, udp_segment: &[u8]) -> bool {
     if udp_segment.len() < UDP_HEADER_LEN {
         return false;
@@ -375,7 +375,7 @@ pub fn verify_udp_checksum_v6(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, udp_segment: &
     compute_udp_checksum_v6(src_ip, dst_ip, udp_segment) == 0
 }
 
-/// N4.5: Build an IPv6 UDP datagram with mandatory RFC 8200 §8.1 checksum.
+/// Build an IPv6 UDP datagram with mandatory RFC 8200 §8.1 checksum.
 pub fn build_udp_datagram_v6(
     src_ip: Ipv6Addr,
     dst_ip: Ipv6Addr,
@@ -433,7 +433,7 @@ pub fn build_udp_datagram(
 
     let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
 
-    // RF180-41 FIX: charge the complete datagram allocation before requesting
+    // Charge the complete datagram allocation before requesting
     // backing and retain that charge through transmit/drop.
     let mut datagram =
         WirePacket::try_zeroed(udp_len as usize).map_err(|_| UdpError::PayloadTooLarge)?;
@@ -560,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_udp_admission_failure_preserves_fail_closed_error() {
+    fn udp_admission_failure_preserves_fail_closed_error() {
         WirePacket::fail_next_admission_for_test();
         assert_eq!(
             build_udp_datagram(

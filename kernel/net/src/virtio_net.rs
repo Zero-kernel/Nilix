@@ -20,7 +20,7 @@ use crate::{
     BufPool, DeviceCaps, LinkStatus, MacAddress, NetBuf, NetDevice, NetError, OperatingMode,
     RxError, TxError, VIRTIO_NET_HDR_SIZE,
 };
-// R95-7 FIX: Import DmaBuffer to store queue memory ownership
+// Import DmaBuffer to store queue memory ownership
 use mm::dma::DmaBuffer;
 use mm::PHYSICAL_MEMORY_OFFSET;
 use virtio::{
@@ -49,7 +49,7 @@ const VIRTIO_NET_F_CTRL_VQ: u64 = 1 << 17;
 const QUEUE_RX: u16 = 0;
 const QUEUE_TX: u16 = 1;
 const DEFAULT_QUEUE_SIZE: u16 = 256;
-/// R66-8 FIX: Maximum number of completed RX buffers we keep queued for delivery.
+/// Maximum number of completed RX buffers we keep queued for delivery.
 /// This prevents unbounded memory growth under packet flood conditions.
 const MAX_RX_READY_QUEUE: usize = DEFAULT_QUEUE_SIZE as usize;
 
@@ -92,9 +92,9 @@ pub struct VirtioNetDevice {
     rx_queue: VirtQueue,
     /// Transmit virtqueue
     tx_queue: VirtQueue,
-    /// R95-7 FIX: DMA buffer backing the RX queue (owned, not leaked)
+    /// DMA buffer backing the RX queue (owned, not leaked)
     rx_queue_dma: DmaBuffer,
-    /// R95-7 FIX: DMA buffer backing the TX queue (owned, not leaked)
+    /// DMA buffer backing the TX queue (owned, not leaked)
     tx_queue_dma: DmaBuffer,
     /// Device MAC address
     mac: MacAddress,
@@ -108,16 +108,16 @@ pub struct VirtioNetDevice {
     operating_mode: OperatingMode,
     /// Inflight TX buffers (indexed by descriptor head)
     tx_inflight: Vec<Option<NetBuf>>,
-    /// R44-1 FIX: Driver-tracked TX chain links (device can't tamper)
+    /// Driver-tracked TX chain links (device can't tamper)
     tx_chain_next: Vec<Option<u16>>,
     /// Inflight RX buffers (indexed by descriptor head)
-    /// R65-24 FIX: Now stores RxInflight with driver-tracked capacity
+    /// Now stores RxInflight with driver-tracked capacity
     rx_inflight: Vec<Option<RxInflight>>,
-    /// R44-1 FIX: Driver-tracked RX chain links (device can't tamper)
+    /// Driver-tracked RX chain links (device can't tamper)
     rx_chain_next: Vec<Option<u16>>,
     /// Received packets ready for delivery
     rx_ready: Vec<NetBuf>,
-    /// R96-4 FIX: RX buffers waiting to be reposted to the device.
+    /// RX buffers waiting to be reposted to the device.
     ///
     /// Error and overflow paths place buffers here instead of dropping them,
     /// preventing the BufPool from being drained under adversarial conditions.
@@ -144,11 +144,11 @@ struct NetStats {
     rx_bytes: u64,
     tx_errors: u64,
     rx_errors: u64,
-    /// R66-8 FIX: Count of packets dropped due to RX ready queue overflow.
+    /// Count of packets dropped due to RX ready queue overflow.
     rx_dropped: u64,
 }
 
-/// R65-24 FIX: Driver-owned metadata for inflight RX buffers.
+/// Driver-owned metadata for inflight RX buffers.
 ///
 /// Tracks the buffer and the maximum payload capacity we told the device.
 /// This allows us to clamp device-reported lengths to prevent DMA overrun
@@ -273,13 +273,13 @@ impl VirtioNetDevice {
         }
 
         // Setup RX queue (use PHYSICAL_MEMORY_OFFSET for DMA memory mapping)
-        // R95-7 FIX: Store DmaBuffer ownership instead of leaking
+        // Store DmaBuffer ownership instead of leaking
         let (rx_queue, rx_queue_dma) =
             Self::setup_queue(&transport, QUEUE_RX, PHYSICAL_MEMORY_OFFSET)?;
         let rx_size = rx_queue.size() as usize;
 
         // Setup TX queue
-        // R95-7 FIX: Store DmaBuffer ownership instead of leaking
+        // Store DmaBuffer ownership instead of leaking
         let (tx_queue, tx_queue_dma) =
             Self::setup_queue(&transport, QUEUE_TX, PHYSICAL_MEMORY_OFFSET)?;
         let tx_size = tx_queue.size() as usize;
@@ -292,7 +292,7 @@ impl VirtioNetDevice {
             .try_reserve_exact(tx_size)
             .map_err(|_| NetError::NoMemory)?;
         tx_inflight.resize_with(tx_size, || None);
-        // R44-1 FIX: Initialize driver-owned chain metadata
+        // Initialize driver-owned chain metadata
         let mut tx_chain_next = Vec::new();
         tx_chain_next
             .try_reserve_exact(tx_size)
@@ -304,7 +304,7 @@ impl VirtioNetDevice {
             .try_reserve_exact(rx_size)
             .map_err(|_| NetError::NoMemory)?;
         rx_inflight.resize_with(rx_size, || None);
-        // R44-1 FIX: Initialize driver-owned chain metadata
+        // Initialize driver-owned chain metadata
         let mut rx_chain_next = Vec::new();
         rx_chain_next
             .try_reserve_exact(rx_size)
@@ -334,7 +334,7 @@ impl VirtioNetDevice {
             transport,
             rx_queue,
             tx_queue,
-            // R95-7 FIX: Store DMA buffers to ensure proper cleanup
+            // Store DMA buffers to ensure proper cleanup
             rx_queue_dma,
             tx_queue_dma,
             mac,
@@ -411,7 +411,7 @@ impl VirtioNetDevice {
         }
 
         // Allocate DMA memory for the queue
-        // R95-7 FIX: Keep ownership of DmaBuffer instead of leaking
+        // Keep ownership of DmaBuffer instead of leaking
         let mem_size = VirtQueue::layout_size(queue_size);
         let dma_buf = mm::dma::alloc_dma_buffer(mem_size).map_err(|_| NetError::IoError)?;
         let mem_phys = dma_buf.phys();
@@ -477,7 +477,7 @@ impl VirtioNetDevice {
         self.rx_queue.free_desc(head);
     }
 
-    /// R96-4 FIX: Recycle an RX buffer for later reposting.
+    /// Recycle an RX buffer for later reposting.
     ///
     /// When buffers cannot be delivered (error, invalid length, queue overflow),
     /// they should be recycled rather than dropped. This prevents the BufPool
@@ -514,7 +514,7 @@ impl VirtioNetDevice {
             None => return Ok(None),
         };
 
-        // R43-1 FIX: Validate used.id from device to prevent OOB access
+        // Validate used.id from device to prevent OOB access
         // A malicious/buggy device could return an arbitrary id value
         let qsize = self.rx_queue.size() as u32;
         let head_raw = used.id;
@@ -543,16 +543,16 @@ impl VirtioNetDevice {
         // Calculate payload length (total - header)
         let total_len = used.len as usize;
 
-        // R44-2 FIX: Validate length before consuming the buffer
+        // Validate length before consuming the buffer
         // If length is invalid, return buffer to pool instead of leaking it
         //
-        // R48-5 FIX: When pool is None, recycle buffer locally to rx_ready
+        // When pool is None, recycle buffer locally to rx_ready
         // instead of dropping it. Although NetBuf now has Drop that frees
         // the page, recycling avoids the allocation overhead of getting a
         // new page from the buddy allocator on the next replenish.
         if total_len < VIRTIO_NET_HDR_SIZE {
             self.stats.rx_errors += 1;
-            // R96-4 FIX: Recycle buffer via dedicated method to prevent pool drain
+            // Recycle buffer via dedicated method to prevent pool drain
             self.recycle_rx_buffer(pool, buf);
             // Free descriptors using driver-owned metadata
             if let Some(next) = data_idx {
@@ -562,7 +562,7 @@ impl VirtioNetDevice {
             return Err(RxError::InvalidPacket);
         }
 
-        // R65-24 FIX: Clamp payload length to driver-posted capacity
+        // Clamp payload length to driver-posted capacity
         // This prevents DMA overrun attacks where device reports larger length
         // than the buffer we actually posted. The DMA may have corrupted adjacent
         // memory, but we at least won't propagate the inflated length upstream.
@@ -584,7 +584,7 @@ impl VirtioNetDevice {
         let mut buf = buf;
         if !buf.set_len(payload_len) {
             self.stats.rx_errors += 1;
-            // R96-4 FIX: Recycle buffer via dedicated method to prevent pool drain
+            // Recycle buffer via dedicated method to prevent pool drain
             self.recycle_rx_buffer(pool, buf);
             // Free descriptors using driver-owned metadata
             if let Some(next) = data_idx {
@@ -594,7 +594,7 @@ impl VirtioNetDevice {
             return Err(RxError::InvalidPacket);
         }
 
-        // Free descriptors using driver-owned metadata (R44-1 FIX)
+        // Free descriptors using driver-owned metadata
         if let Some(next) = data_idx {
             self.rx_queue.free_desc(next);
         }
@@ -606,7 +606,7 @@ impl VirtioNetDevice {
         Ok(Some(buf))
     }
 
-    /// R66-8 FIX: Enqueue a completed RX buffer with bounded queue.
+    /// Enqueue a completed RX buffer with bounded queue.
     ///
     /// When the queue exceeds MAX_RX_READY_QUEUE, excess buffers are moved to
     /// rx_recycle for later reposting rather than dropped. This prevents the
@@ -619,7 +619,7 @@ impl VirtioNetDevice {
     /// repost them to the device.
     fn enqueue_rx_ready(&mut self, mut buf: NetBuf) {
         if self.rx_ready.len() >= MAX_RX_READY_QUEUE {
-            // R96-4 FIX: Recycle instead of drop to prevent pool drain
+            // Recycle instead of drop to prevent pool drain
             self.stats.rx_dropped += 1;
             buf.reset();
             if self.rx_recycle.len() < MAX_RX_READY_QUEUE {
@@ -672,7 +672,7 @@ impl VirtioNetDevice {
             }
             self.rx_queue.free_desc(head);
         }
-        // RF188-2 FIX: Keep every pool-origin buffer in its existing owner
+        // Keep every pool-origin buffer in its existing owner
         // slot until the next process-context replenish call can return it
         // through the pool's provenance check. Moving into a new Vec here
         // could itself OOM on a malformed-device path; dropping would leave
@@ -708,7 +708,7 @@ impl VirtioNetDevice {
     }
 }
 
-/// R95-7 FIX: Implement Drop to quiesce device before DMA buffers are freed.
+/// Implement Drop to quiesce device before DMA buffers are freed.
 ///
 /// This ensures that:
 /// 1. The device is reset (stops DMA operations)
@@ -853,7 +853,7 @@ impl NetDevice for VirtioNetDevice {
             desc1.next = 0;
 
             // Track inflight buffer BEFORE notifying device (avoid race with completion)
-            // R44-1 FIX: Track driver-owned chain link
+            // Track driver-owned chain link
             self.tx_chain_next[header_idx as usize] = Some(data_idx);
             self.tx_inflight[header_idx as usize] = Some(buf);
 
@@ -943,7 +943,7 @@ impl NetDevice for VirtioNetDevice {
                 break;
             }
 
-            // R96-4 FIX: Prefer recycled buffers to prevent pool drain.
+            // Prefer recycled buffers to prevent pool drain.
             // Under packet flood or error conditions, buffers get recycled rather
             // than returned to pool. Reusing them here closes the lifecycle loop.
             let buf = if let Some(recycled) = self.rx_recycle.pop() {
@@ -999,9 +999,9 @@ impl NetDevice for VirtioNetDevice {
             }
 
             // Track inflight buffer
-            // R44-1 FIX: Track driver-owned chain link
+            // Track driver-owned chain link
             self.rx_chain_next[header_idx as usize] = Some(data_idx);
-            // R65-24 FIX: Store RxInflight with driver-tracked capacity
+            // Store RxInflight with driver-tracked capacity
             // Capture capacity BEFORE moving buf into the struct
             let posted_capacity = buf.payload_capacity();
             self.rx_inflight[header_idx as usize] = Some(RxInflight {
@@ -1023,7 +1023,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn rx_owned_rx_buffers(&self) -> usize {
-        // D3-NETNS-DATAPLANE RX-COMPLETION: owned = posted + completed-but-
+        // RX-COMPLETION: owned = posted + completed-but-
         // undelivered + recycle-pending. Counting only `rx_inflight` would let
         // completions piling up in `rx_ready` read as zero depth and bypass
         // the ingress loop's per-device pool cap (Codex round-21 finding 4).
@@ -1052,7 +1052,7 @@ impl NetDevice for VirtioNetDevice {
         }
         let tx_done = self.reclaim_tx();
         if self.queue_fault_pending || self.tx_queue.is_fatal() {
-            // RF188-4 FIX: Once either device-owned ring is malformed, do not
+            // Once either device-owned ring is malformed, do not
             // consume entries from the sibling ring before process-context
             // quarantine runs.
             self.queue_fault_pending = true;
@@ -1065,7 +1065,7 @@ impl NetDevice for VirtioNetDevice {
         loop {
             match self.pop_rx_used(None) {
                 Ok(Some(buf)) => {
-                    // R66-8 FIX: Use bounded enqueue to prevent memory exhaustion
+                    // Use bounded enqueue to prevent memory exhaustion
                     self.enqueue_rx_ready(buf);
                     rx_done += 1;
                 }
@@ -1126,7 +1126,7 @@ impl NetDevice for VirtioNetDevice {
 // Helper Functions
 // ============================================================================
 
-// R95-7 FIX: Removed alloc_dma_memory() function that used mem::forget().
+// Removed alloc_dma_memory() function that used mem::forget().
 // DMA buffers are now allocated directly in setup_queue() and stored in the
 // VirtioNetDevice struct for proper lifetime management.
 

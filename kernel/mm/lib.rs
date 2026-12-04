@@ -16,13 +16,13 @@ extern crate drivers;
 #[macro_use]
 extern crate klog;
 
-/// R180-7: fallible retained containers bound to the whole-heap byte ledger.
+/// Fallible retained containers bound to the whole-heap byte ledger.
 pub mod admitted;
 pub mod buddy_allocator;
 /// 3.3 bounded slab/NUMA/swap/THP capability primitives.
 pub mod capabilities;
 pub mod dma;
-/// R169-11: `FallibleOrderedMap` lives in `mm` (a leaf crate both `kernel_core`
+/// `FallibleOrderedMap` lives in `mm` (a leaf crate both `kernel_core`
 /// and `net` depend on) so the `net` fragment reassembler can use it for an
 /// allocation-fallible per-fragment map without a `net -> kernel_core` dependency
 /// cycle. Re-exported from `kernel_core::fallible_map` for source compatibility.
@@ -31,13 +31,13 @@ pub mod fallible_map;
 pub mod firmware;
 /// R180-7..13: whole-kernel heap reservation and lifetime accounting.
 pub mod heap_admission;
-/// P2-A: single registry of kernel-heap hard floors / transient peaks / headroom.
+/// Single registry of kernel-heap hard floors / transient peaks / headroom.
 pub mod heap_budget;
 pub mod memory;
 pub mod oom_killer;
 pub mod page_cache;
 pub mod page_table;
-/// N3.1b (`HEAP-SCALE`, #67): buddy-backed slab + large-page kernel heap allocator.
+/// buddy-backed slab + large-page kernel heap allocator.
 pub mod slab;
 pub mod tlb_shootdown;
 

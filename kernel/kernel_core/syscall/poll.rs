@@ -3,7 +3,7 @@
 use super::*;
 
 // ============================================================================
-// M0-6 poll/select: poll(7) / select(23) / pselect6(270) / ppoll(271)
+// poll/select: poll(7) / select(23) / pselect6(270) / ppoll(271)
 //
 // Level-triggered readiness SCAN + a bounded tick-granularity wait loop (the
 // proven sys_nanosleep shape). No wake-infrastructure changes: latency is
@@ -42,28 +42,28 @@ pub(super) enum FdKind {
         socket_id: u64,
         caller_ns_id: cap::NamespaceId,
     },
-    /// N4.1: A live AF_UNIX socket fd (cap validated, ns snapshotted under the Process lock).
+    /// A live AF_UNIX socket fd (cap validated, ns snapshotted under the Process lock).
     UnixSocket {
         unix_id: u64,
         caller_ns_id: cap::NamespaceId,
     },
-    /// N4.2: A live epoll fd (cap validated under the Process lock).
+    /// A live epoll fd (cap validated under the Process lock).
     Epoll {
         epoll_id: u64,
     },
-    /// N4.3: A live eventfd (cap validated under the Process lock).
+    /// A live eventfd (cap validated under the Process lock).
     EventFd {
         eventfd_id: u64,
     },
-    /// N4.3: A live timerfd (cap validated under the Process lock).
+    /// A live timerfd (cap validated under the Process lock).
     TimerFd {
         timerfd_id: u64,
     },
-    /// N4.3: A live signalfd (cap validated under the Process lock).
+    /// A live signalfd (cap validated under the Process lock).
     SignalFd {
         signalfd_id: u64,
     },
-    /// Wave 3: A live pidfd (cap validated under the Process lock).
+    /// A live pidfd (cap validated under the Process lock).
     PidFd {
         pidfd_id: u64,
         target_tgid: ProcessId,
@@ -106,11 +106,11 @@ pub(super) struct PollEntry {
     pub(super) kind: FdKind,
 }
 
-pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
+pub(super) fn poll_classify(process: &crate::process::Process, fd: i32) -> FdKind {
     if fd < 0 {
         return FdKind::Skip;
     }
-    if let Some(console) = p.get_fd(fd).and_then(|ops| {
+    if let Some(console) = process.get_fd(fd).and_then(|ops| {
         ops.as_any()
             .downcast_ref::<crate::process::ConsoleFile>()
             .copied()
@@ -121,7 +121,7 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
             FdKind::ConsoleOut
         };
     }
-    match p.get_fd(fd) {
+    match process.get_fd(fd) {
         None => FdKind::Nval,
         Some(ops) => match ops.poll_arm() {
             crate::poll::PollArm::Console { readable, writable } => {
@@ -140,14 +140,13 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
             crate::poll::PollArm::Socket { cap_id, socket_id } => {
                 // Validate the capability references this socket AND snapshot the
                 // caller's net-ns id, all under this ONE Process lock — the probe
-                // pass must never re-take the Process lock per socket fd (that
-                // amplification defeats the IRQ try-lock-defer, R171-G5-1).
-                match p.capability_lookup(cap_id) {
+                // pass must never re-take the Process lock per socket fd.
+                match process.capability_lookup(cap_id) {
                     Ok(entry) => match &entry.object {
                         cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {
                             FdKind::Socket {
                                 socket_id,
-                                caller_ns_id: p.net_ns.id(),
+                                caller_ns_id: process.net_ns.id(),
                             }
                         }
                         _ => FdKind::SocketStale,
@@ -156,12 +155,12 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
                 }
             }
             crate::poll::PollArm::UnixSocket { cap_id, unix_id } => {
-                match p.capability_lookup(cap_id) {
+                match process.capability_lookup(cap_id) {
                     Ok(entry) => match &entry.object {
                         cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {
                             FdKind::UnixSocket {
                                 unix_id,
-                                caller_ns_id: p.net_ns.id(),
+                                caller_ns_id: process.net_ns.id(),
                             }
                         }
                         _ => FdKind::SocketStale,
@@ -169,15 +168,17 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
                     Err(_) => FdKind::SocketStale,
                 }
             }
-            crate::poll::PollArm::Epoll { cap_id, epoll_id } => match p.capability_lookup(cap_id) {
-                Ok(entry) => match entry.object {
-                    cap::CapObject::Epoll(id) if id == epoll_id => FdKind::Epoll { epoll_id },
-                    _ => FdKind::SocketStale,
-                },
-                Err(_) => FdKind::SocketStale,
-            },
+            crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
+                match process.capability_lookup(cap_id) {
+                    Ok(entry) => match entry.object {
+                        cap::CapObject::Epoll(id) if id == epoll_id => FdKind::Epoll { epoll_id },
+                        _ => FdKind::SocketStale,
+                    },
+                    Err(_) => FdKind::SocketStale,
+                }
+            }
             crate::poll::PollArm::EventFd { cap_id, eventfd_id } => {
-                match p.capability_lookup(cap_id) {
+                match process.capability_lookup(cap_id) {
                     Ok(entry) => match entry.object {
                         cap::CapObject::EventFd(id) if id == eventfd_id => {
                             FdKind::EventFd { eventfd_id }
@@ -188,7 +189,7 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
                 }
             }
             crate::poll::PollArm::TimerFd { cap_id, timerfd_id } => {
-                match p.capability_lookup(cap_id) {
+                match process.capability_lookup(cap_id) {
                     Ok(entry) => match entry.object {
                         cap::CapObject::TimerFd(id) if id == timerfd_id => {
                             FdKind::TimerFd { timerfd_id }
@@ -201,7 +202,7 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
             crate::poll::PollArm::SignalFd {
                 cap_id,
                 signalfd_id,
-            } => match p.capability_lookup(cap_id) {
+            } => match process.capability_lookup(cap_id) {
                 Ok(entry) => match entry.object {
                     cap::CapObject::SignalFd(id) if id == signalfd_id => {
                         FdKind::SignalFd { signalfd_id }
@@ -214,7 +215,7 @@ pub(super) fn poll_classify(p: &crate::process::Process, fd: i32) -> FdKind {
                 cap_id,
                 pidfd_id,
                 target_tgid,
-            } => match p.capability_lookup(cap_id) {
+            } => match process.capability_lookup(cap_id) {
                 Ok(entry) => match entry.object {
                     cap::CapObject::PidFd(id) if id == pidfd_id => FdKind::PidFd {
                         pidfd_id,
@@ -267,13 +268,13 @@ pub(super) fn poll_snapshot_kinds_with_proc(
 }
 
 /// Map a socket's readiness snapshot to pre-mask revents bits.
-pub(super) fn sock_readiness_to_bits(r: net::SockPollReadiness) -> i16 {
+pub(super) fn sock_readiness_to_bits(readiness: net::SockPollReadiness) -> i16 {
     crate::poll::status_to_bits(&crate::poll::PollStatus {
-        readable: r.readable,
-        writable: r.writable,
-        hup: r.hup,
-        err: r.err,
-        rdhup: r.rdhup,
+        readable: readiness.readable,
+        writable: readiness.writable,
+        hup: readiness.hup,
+        err: readiness.err,
+        rdhup: readiness.rdhup,
     })
 }
 
@@ -431,7 +432,7 @@ pub(super) enum PollWritePreflight {
     },
 }
 
-/// N4.2 Event-driven shared wait loop for `poll`/`ppoll`/`select`/`pselect6`.
+/// Event-driven shared wait loop for `poll`/`ppoll`/`select`/`pselect6`.
 ///
 /// Subscribes a fixed `.bss` [`crate::wait_key::PollWaitGuard`] to all watched
 /// `WaitKey`s BEFORE scanning readiness so any pipe, `AF_INET`, `AF_UNIX`,
@@ -844,7 +845,7 @@ pub(super) fn poll_writeback_timespec(
     copy_to_user(ptr, &b)
 }
 
-/// M0-6 poll/select: regression guard for the SocketFile poll classification.
+/// poll/select: regression guard for the SocketFile poll classification.
 ///
 /// A missing `SocketFile::poll_arm` override silently falls through to the FileOps
 /// default (`AlwaysReady`), making every socket fd report spurious POLLIN/POLLOUT
@@ -1137,7 +1138,7 @@ pub(super) fn sys_ppoll(
     }
 }
 
-/// N2.1: number of `u64` words required to hold `MAX_FD` select fd_set bits
+/// Number of `u64` words required to hold `MAX_FD` select fd_set bits
 /// (16 words = 1024 bits = Linux `FD_SETSIZE`).
 const SELECT_FD_SET_WORDS: usize = (crate::process::MAX_FD as usize + 63) / 64;
 

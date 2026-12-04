@@ -31,7 +31,7 @@ const PRETCODE_SIZE: u64 = 8;
 /// ucontext = uc_flags(8) + uc_link(8) + uc_stack(24) + sigcontext(256) + uc_sigmask(8).
 const UC_SIZE: u64 = 304;
 const SIGINFO_SIZE: u64 = 128;
-/// N3.5: Unified 832-byte FPU/XSAVE area (512B FXSAVE + 64B XSAVE header + 256B AVX YMM_Hi128).
+/// Unified 832-byte FPU/XSAVE area (512B FXSAVE + 64B XSAVE header + 256B AVX YMM_Hi128).
 pub const FXSAVE_SIZE: usize = 832;
 const _: () = assert!(FXSAVE_SIZE == crate::fpu::FPU_STATE_SIZE);
 /// Total frame size (pretcode + ucontext + siginfo + fpstate).
@@ -121,7 +121,7 @@ const SI_USER: u32 = 0;
 /// The red zone skipped below the interrupted RSP (SysV AMD64 §3.2.2).
 const RED_ZONE: u64 = 128;
 
-/// R192-6 FIX (D5-ARC-1): the RFLAGS bits no user context carries back to
+/// The RFLAGS bits no user context carries back to
 /// Ring 3: IOPL(12-13), NT(14), RF(16), VM(17), AC(18), VIF(19), VIP(20). The
 /// literal this replaces (`~0x1D3000`) cleared AC but kept NT and VM, contrary
 /// to its own comment. Must equal `arch::syscall::RFLAGS_USER_CLEAR`, which the
@@ -189,7 +189,7 @@ pub struct SigframeLayout {
     pub len: usize,
 }
 
-/// RF178-34 FIX: provenance of the interrupted user stack.
+/// Provenance of the interrupted user stack.
 ///
 /// A numeric floor alone cannot distinguish the growable architectural main
 /// stack from an ordinary writable mmap. That distinction is load-bearing:
@@ -204,7 +204,7 @@ pub enum SigframeStack {
     Mmap {
         floor: u64,
     },
-    /// N2.6a: explicit `sigaltstack(2)` range `[floor, top)`. Backed by any
+    /// Explicit `sigaltstack(2)` range `[floor, top)`. Backed by any
     /// writable user memory (mmap, brk heap, `.bss`, or main stack); page-table
     /// writability is enforced by faultable `copy_to_user`.
     AltStack {
@@ -681,10 +681,10 @@ const MCI_RIP: usize = 128;
 const MCI_EFLAGS: usize = 136;
 
 #[inline]
-fn rd_u64(b: &[u8], off: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[off..off + 8]);
-    u64::from_ne_bytes(a)
+fn read_u64_at(bytes: &[u8], offset: usize) -> u64 {
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_ne_bytes(raw)
 }
 
 /// Parse + SROP-VALIDATE a user-supplied sigcontext (copied from the user stack at
@@ -695,31 +695,31 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
 /// to-be-restored register state, or `Err(())` if the context is unsafe (the caller
 /// then force-terminates with SIGSEGV — never resumes a forged context).
 pub fn parse_and_validate_mcontext(mc: &[u8; MCONTEXT_SIZE]) -> Result<SavedUserContext, ()> {
-    let rip = rd_u64(mc, MCI_RIP);
-    let rsp = rd_u64(mc, MCI_RSP);
+    let rip = read_u64_at(mc, MCI_RIP);
+    let rsp = read_u64_at(mc, MCI_RSP);
     if !is_canonical_user_addr(rip) || !is_canonical_user_addr(rsp) {
         return Err(());
     }
     Ok(SavedUserContext {
-        rax: rd_u64(mc, MCI_RAX),
-        rbx: rd_u64(mc, MCI_RBX),
-        rcx: rd_u64(mc, MCI_RCX),
-        rdx: rd_u64(mc, MCI_RDX),
-        rsi: rd_u64(mc, MCI_RSI),
-        rdi: rd_u64(mc, MCI_RDI),
-        rbp: rd_u64(mc, MCI_RBP),
+        rax: read_u64_at(mc, MCI_RAX),
+        rbx: read_u64_at(mc, MCI_RBX),
+        rcx: read_u64_at(mc, MCI_RCX),
+        rdx: read_u64_at(mc, MCI_RDX),
+        rsi: read_u64_at(mc, MCI_RSI),
+        rdi: read_u64_at(mc, MCI_RDI),
+        rbp: read_u64_at(mc, MCI_RBP),
         rsp,
-        r8: rd_u64(mc, MCI_R8),
-        r9: rd_u64(mc, MCI_R9),
-        r10: rd_u64(mc, MCI_R10),
-        r11: rd_u64(mc, MCI_R11),
-        r12: rd_u64(mc, MCI_R12),
-        r13: rd_u64(mc, MCI_R13),
-        r14: rd_u64(mc, MCI_R14),
-        r15: rd_u64(mc, MCI_R15),
+        r8: read_u64_at(mc, MCI_R8),
+        r9: read_u64_at(mc, MCI_R9),
+        r10: read_u64_at(mc, MCI_R10),
+        r11: read_u64_at(mc, MCI_R11),
+        r12: read_u64_at(mc, MCI_R12),
+        r13: read_u64_at(mc, MCI_R13),
+        r14: read_u64_at(mc, MCI_R14),
+        r15: read_u64_at(mc, MCI_R15),
         rip,
         // Sanitized here: the resumed RFLAGS can never carry IOPL/TF/DF/etc.
-        rflags: sanitize_user_rflags(rd_u64(mc, MCI_EFLAGS)),
+        rflags: sanitize_user_rflags(read_u64_at(mc, MCI_EFLAGS)),
     })
 }
 
@@ -905,7 +905,7 @@ fn selftest_mxcsr_and_rflags() {
     assert_eq!(clean & 0x400, 0, "DF must be cleared");
     assert_eq!(clean & 0x3000, 0, "IOPL must be cleared");
     assert_eq!(clean & 0x1, 0x1, "user CF preserved");
-    // R192-6: NT, RF, VM, AC, VIF and VIP are cleared too (the old mask kept NT/VM).
+    // NT, RF, VM, AC, VIF and VIP are cleared too (the old mask kept NT/VM).
     for (bit, name) in [
         (14, "NT"),
         (16, "RF"),
@@ -1018,7 +1018,7 @@ fn selftest_mcontext_roundtrip() {
 
 /// Run all rt_sigframe builder/validator self-tests. Any failure panics (surfaced by
 /// the serial Test Summary).
-/// R172-25 / RF178-34: pin stack provenance, floor resolution, and the
+/// Pin stack provenance, floor resolution, and the
 /// main-growth policy so a numeric-floor-only regression fails `make test`.
 fn selftest_sigframe_floor() {
     let main_floor = crate::elf_loader::user_stack_usable_floor();
@@ -1094,7 +1094,7 @@ fn selftest_sigframe_floor() {
 }
 
 fn selftest_xsave_inbound_sanitize() {
-    // N3.5: Forged XSAVE headers from hostile rt_sigreturn must never reach XRSTOR.
+    // Forged XSAVE headers from hostile rt_sigreturn must never reach XRSTOR.
     let mut fx = [0xFFu8; FXSAVE_SIZE];
     sanitize_inbound_fxsave(&mut fx, 0);
     let xcr0 = crate::fpu::xcr0_mask();

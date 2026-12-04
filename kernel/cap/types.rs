@@ -111,7 +111,7 @@ impl CapId {
     /// Sentinel invalid capability (generation=0 is never used for valid caps).
     pub const INVALID: CapId = CapId(0);
 
-    /// R29-4 FIX: Construct from (index, generation) parts with extended generation.
+    /// Construct from (index, generation) parts with extended generation.
     ///
     /// # Arguments
     /// * `index` - Slot index (16 bits, max 65535)
@@ -127,7 +127,7 @@ impl CapId {
         Self((gen_masked << 16) | (index as u64))
     }
 
-    /// R29-4 FIX: Legacy constructor for 32-bit generation (backward compatibility).
+    /// Legacy constructor for 32-bit generation (backward compatibility).
     /// Deprecated: Use from_parts with u64 generation instead.
     #[inline]
     pub const fn from_parts_u32(index: u32, generation: u32) -> Self {
@@ -140,7 +140,7 @@ impl CapId {
         (self.0 & 0xFFFF) as u16
     }
 
-    /// R29-4 FIX: Extract generation counter (high 48 bits).
+    /// Extract generation counter (high 48 bits).
     #[inline]
     pub const fn generation(self) -> u64 {
         self.0 >> 16
@@ -247,16 +247,16 @@ bitflags::bitflags! {
         // Audit/logging rights (bits 40-41)
         /// Permission to read/export audit logs via audit::snapshot()
         const AUDIT_READ  = 1 << 40;
-        /// R66-10 FIX: Permission to configure audit subsystem (e.g., set HMAC keys)
+        /// Permission to configure audit subsystem (e.g., set HMAC keys)
         const AUDIT_WRITE = 1 << 41;
 
         // Observability rights (bits 42-43)
         /// Permission to read trace counters, tracepoint listings, watchdog status
         const TRACE_READ  = 1 << 42;
-        /// RF187-1 FIX: reserved observability bit retained for capability-ABI
+        /// Reserved observability bit retained for capability-ABI
         /// stability.
         ///
-        /// RF187-1 policy: KCOV is currently host-root-only.  There is no
+        /// policy: KCOV is currently host-root-only.  There is no
         /// production mint or delegation path for this bit, and the KCOV
         /// syscall gate intentionally does not treat it as authority.  A
         /// future identity-bound issuance design may consume the bit only
@@ -420,23 +420,23 @@ pub enum CapObject {
     /// teardown free of a second uncharged Arc allocation.
     Socket(Socket),
 
-    /// N4.1: AF_UNIX local domain socket identity (plain data, disjoint from
+    /// AF_UNIX local domain socket identity (plain data, disjoint from
     /// IPv4/IPv6 `CapObject::Socket` so IDs can never alias across domains).
     UnixSocket(Socket),
 
-    /// N4.2: epoll instance identity (plain data, NO Arc).
+    /// epoll instance identity (plain data, NO Arc).
     Epoll(u64),
 
-    /// N4.3: eventfd instance identity (plain data, NO Arc).
+    /// Eventfd instance identity (plain data, NO Arc).
     EventFd(u64),
 
-    /// N4.3: timerfd instance identity (plain data, NO Arc).
+    /// Timerfd instance identity (plain data, NO Arc).
     TimerFd(u64),
 
-    /// N4.3: signalfd instance identity (plain data, NO Arc).
+    /// Signalfd instance identity (plain data, NO Arc).
     SignalFd(u64),
 
-    /// Wave 3: pidfd instance identity (plain data, NO Arc).
+    /// Pidfd instance identity (plain data, NO Arc).
     PidFd(u64),
 
     /// Anonymous pipe end (U.S2-SLICE-3: plain data, NO Arc — see [`Pipe`]).
@@ -644,7 +644,7 @@ impl CapEntry {
 pub struct Socket {
     /// Global socket identifier managed by socket_table()
     pub socket_id: u64,
-    /// Network namespace identifier for this socket (R75-1 FIX)
+    /// Network namespace identifier for this socket
     pub net_ns_id: u64,
 }
 
@@ -731,11 +731,11 @@ pub enum CapError {
     /// Invalid operation for this object type.
     InvalidOperation,
 
-    /// Generation counter exhausted after 2^32 allocations (R25-2 fix).
+    /// Generation counter exhausted after 2^32 allocations.
     /// This is a fatal condition - the capability table can no longer be used safely.
     GenerationExhausted,
 
-    /// R172-06: heap allocation failed while GROWING the table (distinct from TableFull,
+    /// Heap allocation failed while GROWING the table (distinct from TableFull,
     /// the MAX_CAP_SLOTS hard ceiling). Maps to ENOMEM. Lets `allocate` grow both `slots`
     /// and `free` FALLIBLY before mutating, so the `free.capacity() >= slots.len()` invariant
     /// holds and `apply_cloexec`/`revoke`'s `free.push` can never reallocate (panic) — which

@@ -6,9 +6,9 @@ use super::*;
 // Socket Wait Hooks Implementation (scheduler integration for net crate)
 // ============================================================================
 
-// D1-RES R2: SocketWaiters is now a fixed `.bss` slot array (below) — no BTreeMap.
+// R2: SocketWaiters is now a fixed `.bss` slot array (below) — no BTreeMap.
 
-/// D1-RES R2: the SocketWaiters registry is a FIXED, preallocated flat array of
+/// R2: the SocketWaiters registry is a FIXED, preallocated flat array of
 /// `WAITER_REGISTRY_MAX_ENTRIES` slots living in `.bss` (inside the static
 /// `SOCKET_WAITERS`), so it consumes ZERO heap and performs ZERO allocation under
 /// the SOCKET_WAITERS spinlock — eliminating BOTH the unledgered-heap residual and
@@ -68,7 +68,7 @@ impl SocketWaiters {
         }
     }
 
-    /// R165-9 FIX: Allocate a fresh, unique generation for a `wait()` call.
+    /// Allocate a fresh, unique generation for a `wait()` call.
     pub(super) fn alloc_generation(&mut self) -> u64 {
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
@@ -78,12 +78,12 @@ impl SocketWaiters {
     /// Add the current process to a wait queue, or refresh its generation and
     /// deadline if it is already queued.
     ///
-    /// R165-9 FIX: on a duplicate (spurious re-entry of `wait()` for the same PID)
+    /// On a duplicate (spurious re-entry of `wait()` for the same PID)
     /// we REFRESH the existing slot's generation/deadline (keeping its FIFO seq), so
     /// a subsequent timeout is attributed to the current wait and a legitimate
     /// timeout is never dropped (mirrors sync.rs R165-4).
     ///
-    /// D1-RES R2: returns `false` when every slot is occupied — a fixed-array
+    /// R2: returns `false` when every slot is occupied — a fixed-array
     /// refusal with NO allocation. The sole registration site maps `false` to a
     /// spurious `Woken` (after yielding) BEFORE any Blocked publish (a safe bounded
     /// degradation, never a lost wakeup).
@@ -123,7 +123,7 @@ impl SocketWaiters {
         false
     }
 
-    /// D1-RES R2: total occupied slots. Trivial fixed-array scan; no heap, no
+    /// R2: total occupied slots. Trivial fixed-array scan; no heap, no
     /// shadow counter that could desync.
     pub(super) fn total_entries(&self) -> usize {
         self.slots.iter().filter(|s| s.occupied).count()
@@ -131,7 +131,7 @@ impl SocketWaiters {
 
     /// Remove a specific process from a queue (on wakeup or timeout).
     ///
-    /// R165-9 FIX: when `expected` is `Some(gen)`, only the slot whose generation
+    /// When `expected` is `Some(gen)`, only the slot whose generation
     /// matches is cleared — a newer wait by the same PID is left intact. Returns
     /// true iff a slot was cleared.
     pub(super) fn remove_waiter(
@@ -153,7 +153,7 @@ impl SocketWaiters {
         false
     }
 
-    // M4-1b: `mark_timed_out` / `consume_timeout` (which mutated the deleted
+    // `mark_timed_out` / `consume_timeout` (which mutated the deleted
     // `timed_out` BTreeMap) are removed. The timeout marker now lives per-PCB in
     // `Process.socket_timeout_marker`: SET inline (under the proc lock, gated on a
     // successful exact-(pid,gen) `remove_waiter`) or from the timer IRQ in
@@ -229,7 +229,7 @@ impl SocketWaiters {
             let generation = self.slots[i].generation;
             let deadline = self.slots[i].deadline;
             let is_timeout = deadline.map(|dl| current_ticks >= dl).unwrap_or(false);
-            // R171-G5-1: tri-state try_get_process — NEVER block PROCESS_TABLE in IRQ.
+            // tri-state try_get_process — NEVER block PROCESS_TABLE in IRQ.
             // A contended table (None) is NOT "exited": leave the slot, retry next tick.
             let tri = try_get_process(pid);
             let is_exited = matches!(tri, Some(None));
@@ -238,21 +238,21 @@ impl SocketWaiters {
             }
             match tri {
                 None => continue, // contended table — defer this slot
-                // Process gone — clear membership; set NO marker (R155-12).
+                // Process gone — clear membership; set NO marker.
                 Some(None) => {
                     self.slots[i].occupied = false;
                     count += 1;
                 }
                 Some(Some(proc_arc)) => {
-                    // R155-2: try_lock BEFORE clearing. Contended → leave the slot.
+                    // try_lock BEFORE clearing. Contended → leave the slot.
                     if let Some(mut proc) = proc_arc.try_lock() {
                         if proc.state == ProcessState::Blocked {
-                            // M4-1b: SET the per-PCB timeout marker (Release) STRICTLY
+                            // SET the per-PCB timeout marker (Release) STRICTLY
                             // BEFORE state=Ready, both inside THIS held proc-lock
                             // critical section — the proc-lock release/acquire hand-off
                             // (NOT the atomic's Release) is the marker-before-wake edge
                             // every `state` reader honors. Only on a real timeout that
-                            // THIS call transitions to Ready (R165-9); a dead/contended/
+                            // THIS call transitions to Ready; a dead/contended/
                             // already-woken task leaves no stale marker.
                             if is_timeout {
                                 proc.socket_timeout_marker.store(
@@ -271,17 +271,17 @@ impl SocketWaiters {
                 }
             }
         }
-        // D1-RES R2: no deferred node free — a cleared slot is reclaimed in place.
+        // R2: no deferred node free — a cleared slot is reclaimed in place.
     }
 
-    /// D1-RES R2: with the flat `.bss` slot array there are no BTreeMap nodes to
+    /// R2: with the flat `.bss` slot array there are no BTreeMap nodes to
     /// free, so the former M4-1c deferred reap is a no-op. Retained (returning 0)
     /// only so external callers compile.
     pub(super) fn reap_empty_queues(&mut self) -> usize {
         0
     }
 
-    /// D1-RES R2: no-op (see `reap_empty_queues`). `check_timeouts` no longer sets
+    /// R2: no-op (see `reap_empty_queues`). `check_timeouts` no longer sets
     /// SOCKET_WAITER_CLEANUP_PENDING, so `drain_socket_waiter_cleanup`'s fast-path
     /// `load` always short-circuits; the swap here is kept for source compatibility.
     pub(super) fn drain_empty_queues(&mut self) {
@@ -293,7 +293,7 @@ impl SocketWaiters {
 pub(super) static SOCKET_WAITERS: spin::Mutex<SocketWaiters> =
     spin::Mutex::new(SocketWaiters::new());
 
-/// M4-1c: lock-free hint that `check_timeouts` (timer IRQ) emptied at least one wait
+/// lock-free hint that `check_timeouts` (timer IRQ) emptied at least one wait
 /// queue, so `SocketWaiters.waiters` has empty BTreeMap nodes to reap in process
 /// context. Set under the SOCKET_WAITERS lock (the IRQ holds it via try_lock); the
 /// authoritative clear is the `swap(false)` under the same lock in
@@ -327,7 +327,7 @@ impl KernelSocketWaitHooks {
 
         // Calculate deadline in ticks (if timeout specified)
         // Timer tick is 1ms (time::on_timer_tick increments every millisecond)
-        // R154-10 FIX: Use checked_add to prevent overflow when user supplies
+        // Use checked_add to prevent overflow when user supplies
         // huge timeout values (e.g. u64::MAX). The previous (ns + NS_PER_TICK - 1)
         // expression wraps around for ns > u64::MAX - NS_PER_TICK + 1.
         const NS_PER_TICK: u64 = 1_000_000;
@@ -355,7 +355,7 @@ impl KernelSocketWaitHooks {
         let _queue_waiter_guard = QueueWaiterGuard(queue);
 
         // Phase 1: Add to wait queue and mark blocked (with interrupts disabled)
-        // R152-2 FIX: Check pending wake *after* registering the waiter,
+        // Check pending wake *after* registering the waiter,
         // while interrupts are disabled and SOCKET_WAITERS is locked.
         // This closes the missed-wakeup race where wake_one() can run between
         // a pre-check and waiter registration.
@@ -363,11 +363,11 @@ impl KernelSocketWaitHooks {
             x86_64::instructions::interrupts::without_interrupts(|| {
                 let mut waiters = SOCKET_WAITERS.lock();
 
-                // R165-9 FIX: allocate this wait's unique generation under the lock,
+                // Allocate this wait's unique generation under the lock,
                 // then register (or, on spurious re-entry for the same PID, refresh
                 // the existing entry's generation + deadline to this wait's values).
                 let my_gen = waiters.alloc_generation();
-                // D1-RES R2: gate NEW registrations at the fixed slot count. On refusal
+                // R2: gate NEW registrations at the fixed slot count. On refusal
                 // (all slots occupied), signal `registry_full` so the caller YIELDS the
                 // CPU before returning a spurious Woken — a non-yielding retry could burn
                 // a core on SMP or starve the very tasks that would free a slot. The
@@ -378,7 +378,7 @@ impl KernelSocketWaitHooks {
                     return (my_gen, None, true);
                 }
 
-                // R152-2 FIX: Check for pending wake AFTER registration.
+                // Check for pending wake AFTER registration.
                 // If a wake arrived before we registered, remove ourselves —
                 // no need to block.
                 let woken = match expected_epoch {
@@ -393,7 +393,7 @@ impl KernelSocketWaitHooks {
                 // Mark process as blocked
                 if let Some(proc_arc) = get_process(pid) {
                     let mut proc = proc_arc.lock();
-                    // M4-1b: entry-clear (born-clean). The prior wait's epilogue swap
+                    // entry-clear (born-clean). The prior wait's epilogue swap
                     // should already have zeroed this; the debug_assert is the tripwire
                     // for that invariant and the store is the belt so a future exit path
                     // that forgets to consume can never leak a stale incomparable
@@ -409,7 +409,7 @@ impl KernelSocketWaitHooks {
                     );
                     proc.socket_timeout_marker
                         .store(0, core::sync::atomic::Ordering::Relaxed);
-                    // R172-12 FIX: recheck kill/signal UNDER the proc lock before publishing
+                    // Recheck kill/signal UNDER the proc lock before publishing
                     // Blocked (the data double-check at :928 ran, but not a kill/signal recheck).
                     // On a raced-in kill/handler-signal the bare state-flip wake would be lost; an
                     // UNTIMED socket recv/accept then has no backstop -> permanent strand. Bail
@@ -426,7 +426,7 @@ impl KernelSocketWaitHooks {
                 (my_gen, None, false)
             });
 
-        // D1-RES R2: registry full — YIELD the CPU (release SOCKET_WAITERS first,
+        // R2: registry full — YIELD the CPU (release SOCKET_WAITERS first,
         // which happened when the closure returned) so the tasks that would free a
         // slot can run, THEN return the spurious Woken. Matches the stdin RegistryFull
         // path; prevents a non-yielding busy-retry on a full registry.
@@ -452,14 +452,14 @@ impl KernelSocketWaitHooks {
         crate::force_reschedule();
 
         // Phase 3: HLT loop waiting for interrupt (if no other process to run)
-        // R171-F3: track whether a pending kill or signal (not a normal wake/timeout/close)
+        // Track whether a pending kill or signal (not a normal wake/timeout/close)
         // ended the wait, so we can report Interrupted (EINTR) or consult ptrace below.
         let mut aborted_by_kill = false;
         let mut aborted_by_signal = false;
         loop {
             let snapshot = crate::wait_kick::snapshot();
             let should_continue = x86_64::instructions::interrupts::without_interrupts(|| {
-                // R171-F3 FIX: a pending kill must interrupt the blocking
+                // A pending kill must interrupt the blocking
                 // accept/recv FIRST. A kill flips Blocked->Ready, so the
                 // `state != Blocked` check below would otherwise return a spurious
                 // "Woken" and the caller (sys_accept / recv) would re-park forever.
@@ -474,7 +474,7 @@ impl KernelSocketWaitHooks {
                     aborted_by_kill = true;
                     return false;
                 }
-                // M0-5 sub-slice 1b: same EINTR cleanup for a deliverable handler signal,
+                // sub-slice 1b: same EINTR cleanup for a deliverable handler signal,
                 // evaluated BEFORE the `state != Blocked` check below so the recv/accept
                 // caller does not re-park with its exact (pid, gen) waiter dequeued.
                 if crate::signal::has_deliverable_signal(pid) {
@@ -513,10 +513,10 @@ impl KernelSocketWaitHooks {
                 if let Some(dl) = deadline {
                     if crate::get_ticks() >= dl {
                         // Timeout expired - mark and remove.
-                        // R165-9 FIX: only record the timeout if we actually
+                        // Only record the timeout if we actually
                         // removed OUR (pid, generation) entry, so we never stamp a
                         // timeout over a concurrent wake/refresh of a newer wait.
-                        // M4-1b: set the per-PCB marker IFF WE removed our exact
+                        // Set the per-PCB marker IFF WE removed our exact
                         // (pid, my_gen) membership — preserves the R165-9 gate (never
                         // stamp a timeout over a concurrent wake/refresh of a newer
                         // wait). Drop SOCKET_WAITERS before taking the proc lock
@@ -554,7 +554,7 @@ impl KernelSocketWaitHooks {
             crate::wait_kick::halt_blocked_wait(snapshot);
         }
 
-        // R171-F3 FIX: a pending-kill abort takes precedence over a coincident
+        // A pending-kill abort takes precedence over a coincident
         // close/timeout/wake — consume any stale timeout marker for THIS wait and
         // report Interrupted so the caller returns EINTR instead of re-parking.
         if aborted_by_kill {
@@ -666,7 +666,7 @@ pub fn register_socket_hooks() {
     net::register_socket_wait_hooks(&KERNEL_SOCKET_WAIT_HOOKS);
 }
 
-/// J2-8: Kernel implementation of the per-cgroup ephemeral-port budget hooks.
+/// Kernel implementation of the per-cgroup ephemeral-port budget hooks.
 ///
 /// Bridges the `net` crate (which cannot depend on `kernel_core::cgroup` — that
 /// would be a dependency cycle) to `process::current_cgroup_id` +
@@ -692,7 +692,7 @@ impl net::CgroupPortHooks for KernelCgroupPortHooks {
 /// Static instance of KernelCgroupPortHooks for registration.
 pub(super) static KERNEL_CGROUP_PORT_HOOKS: KernelCgroupPortHooks = KernelCgroupPortHooks;
 
-/// J2-8: Register the per-cgroup ephemeral-port budget hooks with the net crate.
+/// Register the per-cgroup ephemeral-port budget hooks with the net crate.
 ///
 /// Called during kernel initialization alongside `register_socket_hooks`, after
 /// the process module and cgroup registry are ready.
@@ -700,7 +700,7 @@ pub fn register_cgroup_port_hooks() {
     net::register_cgroup_port_hooks(&KERNEL_CGROUP_PORT_HOOKS);
 }
 
-/// D1-ISO-NETNS-DATAPLANE: Kernel implementation of the TX device-ownership
+/// Kernel implementation of the TX device-ownership
 /// verification hook.
 ///
 /// Bridges the net crate's namespace-gated TX device resolver (which cannot
@@ -715,7 +715,7 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
         crate::net_namespace::net_ns_owns_device(ns_id, device_index)
     }
 
-    /// D3-NETNS-DATAPLANE: hand the net crate namespace `ns_id`'s ARP cache.
+    /// Hand the net crate namespace `ns_id`'s ARP cache.
     ///
     /// Unknown/destroyed namespace => `None` (fail-closed at the net-side
     /// callers: RX ARP drops, TX resolves to gateway only).
@@ -785,7 +785,7 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
 /// Static instance of KernelNetNsDeviceHooks for registration.
 pub(super) static KERNEL_NETNS_DEVICE_HOOKS: KernelNetNsDeviceHooks = KernelNetNsDeviceHooks;
 
-/// D1-ISO-NETNS-DATAPLANE: Register the TX device-ownership hooks with the net
+/// Register the TX device-ownership hooks with the net
 /// crate. Called during kernel initialization (before userspace), so no child
 /// netns can transmit before the ownership gate is live; pre-registration the
 /// net-side gate admits only the root namespace (fail-closed).
@@ -804,7 +804,7 @@ pub fn check_socket_timeouts() {
     }
 }
 
-/// M4-1c: process-context drain of deferred empty wait-queue nodes (the BTreeMap
+/// process-context drain of deferred empty wait-queue nodes (the BTreeMap
 /// node free moved off the timer IRQ — R151-5 dealloc class).
 ///
 /// Called from the UNCONDITIONAL `scheduler_hook::reschedule_if_needed` deferred-work
@@ -832,7 +832,7 @@ pub fn drain_socket_waiter_cleanup() {
     });
 }
 
-/// D1-RES R2 self-test: the flat `.bss` SocketWaiters registry. Drives a LOCAL
+/// R2 self-test: the flat `.bss` SocketWaiters registry. Drives a LOCAL
 /// `SocketWaiters` (same module) — no global, no PROCESS_TABLE. Pins add / refresh
 /// (no new slot) / generation-matched remove / unconditional remove / capacity
 /// refusal WITHOUT allocation — the properties a green build/boot cannot catch.
@@ -983,7 +983,7 @@ pub(super) fn write_sockaddr_in(
     Ok(())
 }
 
-/// N4.5: Read `struct sockaddr_in6` (28 bytes) from user space with length validation.
+/// Read `struct sockaddr_in6` (28 bytes) from user space with length validation.
 pub(super) fn read_sockaddr_in6(user: *const u8, len: u32) -> Result<SockAddrIn6, SyscallError> {
     if user.is_null() {
         return Err(SyscallError::EFAULT);
@@ -1017,7 +1017,7 @@ fn encode_sockaddr_in6_bytes(addr: &SockAddrIn6) -> [u8; 28] {
     raw
 }
 
-/// N4.5: Write `struct sockaddr_in6` (28 bytes) to user space with length tracking.
+/// Write `struct sockaddr_in6` (28 bytes) to user space with length tracking.
 pub(super) fn write_sockaddr_in6(
     addr: &SockAddrIn6,
     user_addr: *mut u8,
@@ -1081,7 +1081,7 @@ pub(super) fn socket_handle_from_fd(fd: i32) -> Result<(cap::CapId, u64, bool), 
 
 /// Helper: Resolve socket state from handle.
 ///
-/// # Security (R76-1 FIX)
+/// # Security
 /// Enforces network namespace isolation: a process can only access sockets
 /// that belong to its current network namespace. This prevents a process
 /// from using sockets inherited from a parent namespace after calling
@@ -1093,7 +1093,7 @@ pub(super) fn resolve_socket(
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    // R132-1 FIX: Extract capability entry and net namespace ID under the process lock,
+    // Extract capability entry and net namespace ID under the process lock,
     // then drop the lock before any external lookups. Previously, current_net_ns_id()
     // was called while holding process.lock(), which re-acquired the same non-reentrant
     // Process mutex via PROCESS_TABLE → slot.lock() → deterministic self-deadlock on
@@ -1125,7 +1125,7 @@ pub(super) fn resolve_socket(
         .get(socket_id)
         .ok_or(SyscallError::EBADF)?;
 
-    // R76-1 FIX: Enforce network namespace isolation.
+    // Enforce network namespace isolation.
     // A process that has entered a different network namespace (via clone/setns)
     // must not be able to use sockets from its previous namespace.
     // This prevents container escape via inherited socket capabilities.
@@ -1137,7 +1137,7 @@ pub(super) fn resolve_socket(
     Ok((entry, sock))
 }
 
-/// RF180-37: all fallible per-process resources required to publish one
+/// All fallible per-process resources required to publish one
 /// socket-backed descriptor. None of these fields exposes a capability, fd, or
 /// SocketFile until `commit`; dropping the bundle is an exact rollback.
 pub(super) struct PreparedSocketPublication<'a> {
@@ -1192,7 +1192,7 @@ impl PreparedSocketPublication<'_> {
     }
 }
 
-/// RF180-37: structural ordering primitive for socket(). A failed preflight
+/// Structural ordering primitive for socket(). A failed preflight
 /// cannot invoke `publish`; a publication failure drops the unpublished
 /// resource bundle through ordinary RAII.
 pub(super) fn socket_publish_after_preflight<P, S, E>(
@@ -1210,7 +1210,7 @@ pub(super) enum AcceptPublicationAttempt<P, C> {
     Ready { prepared: P, child: C },
 }
 
-/// RF180-37: non-consuming readiness -> full publication preflight -> atomic
+/// non-consuming readiness -> full publication preflight -> atomic
 /// recheck/pop. A resource failure returns before `pop`; a competing acceptor
 /// that wins after the readiness snapshot yields `LostRace` and drops every
 /// reservation before the caller retries.
@@ -1266,7 +1266,7 @@ pub(super) fn emit_cap_allocate_audit(proc_ctx: &lsm::ProcessCtx, cap_id: cap::C
 /// - Creates CapEntry with READ|WRITE|BIND rights (TCP also gets CONNECT|LISTEN|ACCEPT)
 /// - Stores CapId in fd_table via SocketFile wrapper
 pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResult {
-    // N4.1: Local domain sockets (AF_UNIX / AF_LOCAL)
+    // Local domain sockets (AF_UNIX / AF_LOCAL)
     if domain as u32 == AF_UNIX {
         return sys_unix_socket(type_, protocol);
     }
@@ -1286,7 +1286,7 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
     let proto =
         net::SocketProtocol::from_raw(protocol as u32, ty).ok_or(SyscallError::EPROTONOSUPPORT)?;
 
-    // Support AF_INET and AF_INET6 (N4.5)
+    // Support AF_INET and AF_INET6
     if !matches!(
         domain_val,
         net::SocketDomain::Inet4 | net::SocketDomain::Inet6
@@ -1304,7 +1304,7 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    // RF180-37 FIX: prepare the exact SocketFile allocation, numeric fd,
+    // Prepare the exact SocketFile allocation, numeric fd,
     // files.max charge, CLOEXEC slot, capability backing, and capability LSM
     // permission before create_* publishes a socket in the global table.
     let (cap_authority, credentials) = {
@@ -1342,7 +1342,7 @@ pub(super) fn sys_socket(domain: i32, type_: i32, protocol: i32) -> SyscallResul
                 })
             },
             |prepared| {
-                // RF186-7: derive the socket's persistent MAC subject from the
+                // Derive the socket's persistent MAC subject from the
                 // same owned credential authorization that mediated and reserved
                 // its capability. The authorization remains live through socket,
                 // capability, FD and audit publication, so a sibling credential
@@ -1432,8 +1432,8 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
     // Get current process context for LSM check
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
 
-    // R49-3 FIX: Compute privileged port binding permission
-    // R134-3 FIX: Use host-mapped root check instead of namespace euid==0.
+    // Compute privileged port binding permission
+    // Use host-mapped root check instead of namespace euid==0.
     // Namespace root must NOT be able to bind privileged ports on the host network.
     let has_net_bind_cap = current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE);
     let can_bind_privileged = crate::current_is_host_root() || has_net_bind_cap;
@@ -1459,7 +1459,7 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
                 .bind_udp_v6(&socket, &ctx, cap_id, ip6, port_opt, can_bind_privileged)
                 .map_err(map_bind_v6_err)?;
         } else if socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp {
-            super::wave9_p2::landlock_check_tcp(port, 1)?;
+            super::uring_security::landlock_check_tcp(port, 1)?;
             net::socket_table()
                 .bind_tcp_v6(&socket, &ctx, cap_id, ip6, port_opt, can_bind_privileged)
                 .map_err(map_bind_v6_err)?;
@@ -1483,12 +1483,12 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
         return Err(SyscallError::EACCES);
     }
     if socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp {
-        super::wave9_p2::landlock_check_tcp(port, 1)?;
+        super::uring_security::landlock_check_tcp(port, 1)?;
     }
 
     // Bind via socket_table (includes LSM hook_net_bind check)
-    // R51-1: Support both UDP and TCP binding
-    // R169-6 FIX (D2-J2-PORT-COVERAGE): EVERY bind now charges the per-cgroup
+    // Support both UDP and TCP binding
+    // EVERY bind now charges the per-cgroup
     // `ports.max` budget (root cgroup id 0 exempt at the charge layer).
     // - `bind(0)` charges a kernel-chosen port as BindCharge::Ephemeral
     //   (ghost-bind teardown; POSIX-deviation note: its port does NOT persist
@@ -1570,12 +1570,12 @@ pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
         return Err(SyscallError::EOPNOTSUPP);
     }
 
-    // R152-1 FIX: LISTEN right required for listen()
+    // LISTEN right required for listen()
     if !entry.rights.allows(cap::CapRights::LISTEN) {
         return Err(SyscallError::EACCES);
     }
 
-    // R152-1 FIX: BIND right required only if listen() must auto-bind
+    // BIND right required only if listen() must auto-bind
     if socket.local_port().is_none() && !entry.rights.allows(cap::CapRights::BIND) {
         return Err(SyscallError::EACCES);
     }
@@ -1583,7 +1583,7 @@ pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
 
     // Compute privileged-port permission for auto-bind
-    // R134-3 FIX: Use host-mapped root check instead of namespace euid==0.
+    // Use host-mapped root check instead of namespace euid==0.
     let has_net_bind_cap = current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE);
     let can_bind_privileged = crate::current_is_host_root() || has_net_bind_cap;
 
@@ -1663,7 +1663,7 @@ pub(super) fn sys_accept_common(
         return Err(SyscallError::EOPNOTSUPP);
     }
 
-    // R152-1 FIX: ACCEPT right required for accept()
+    // ACCEPT right required for accept()
     if !entry.rights.allows(cap::CapRights::ACCEPT) {
         return Err(SyscallError::EACCES);
     }
@@ -1684,12 +1684,12 @@ pub(super) fn sys_accept_common(
     // accept4(SOCK_NONBLOCK) marks the returned descriptor non-blocking.
     let child_nonblock = accept_flags & SOCK_NONBLOCK != 0;
 
-    // RF180-37 FIX: readiness is observed without consuming the child. Only
+    // Readiness is observed without consuming the child. Only
     // after every descriptor/capability resource is prepared do we atomically
     // recheck and pop. ENOMEM/EMFILE/LSM rejection therefore leaves the child
     // queued and retryable; a competing acceptor yields LostRace and retries.
     //
-    // R181-4 FIX: LostRace retries are bounded. Under sustained contention
+    // LostRace retries are bounded. Under sustained contention
     // (many threads accepting on one listener) an unbounded immediate-retry
     // loop monopolizes the CPU. After ACCEPT_LOST_RACE_YIELD_THRESHOLD
     // consecutive losses a non-blocking caller returns EAGAIN (a lost race
@@ -1735,7 +1735,7 @@ pub(super) fn sys_accept_common(
                         net::WaitOutcome::Closed => return Err(SyscallError::ECONNABORTED),
                         net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
                         net::WaitOutcome::TimedOut => continue,
-                        // R171-F3: pending kill — interrupt the blocking accept.
+                        // Pending kill — interrupt the blocking accept.
                         net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
                     }
                 } else {
@@ -1755,15 +1755,15 @@ pub(super) fn sys_accept_common(
     // LSM accept hook (using child's context for peer info)
     let mut ctx = net::socket_table().ctx_from_socket(&child);
     ctx.cap = Some(cap_id);
-    // RF180-37: use the Process-lock snapshot taken immediately before the
+    // use the Process-lock snapshot taken immediately before the
     // atomic pop, not a context captured before an arbitrarily long wait.
     if let Err(e) = lsm::hook_net_accept(prepared.process_context(), &ctx) {
         cleanup_child(&child);
         return Err(lsm_error_to_syscall(e));
     }
 
-    // R75-1 FIX: Pass network namespace ID to Socket capability (inherited from listener)
-    // R152-1 FIX: Child socket rights are limited to (READ|WRITE) & listener_rights.
+    // Pass network namespace ID to Socket capability (inherited from listener)
+    // Child socket rights are limited to (READ|WRITE) & listener_rights.
     // This enforces capability monotonicity: a restricted listener cannot mint
     // broader child capabilities via accept().
     let child_rights = (cap::CapRights::READ | cap::CapRights::WRITE) & entry.rights;
@@ -1774,7 +1774,7 @@ pub(super) fn sys_accept_common(
     );
     let (new_fd, _new_cap) = prepared.commit(cap_entry, &child, child_nonblock);
 
-    // R162-11/R180-24: peer-address copy failure is non-fatal after the child
+    // peer-address copy failure is non-fatal after the child
     // descriptor is valid. Copy at most the caller-provided length and report
     // the actual sockaddr size; an invalid destination cannot kill the child.
     if !addr.is_null() {
@@ -1855,7 +1855,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa013_nofile_rejection_precedes_truncate_finalization() {
+    fn nofile_rejection_precedes_truncate_finalization() {
         let (prepared, length, calls) = prepare_probe(false);
         let mut process = Process::new(0x004013, 1, String::from("nofile-open-test"), 120);
         process.rlimits[crate::process::RLIMIT_NOFILE].rlim_cur = 0;
@@ -1867,7 +1867,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa004_publication_preflight_errors_never_truncate() {
+    fn publication_preflight_errors_never_truncate() {
         for error in [
             SyscallError::ENOMEM,
             SyscallError::EMFILE,
@@ -1886,7 +1886,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa004_finalization_failure_returns_preflight_ownership() {
+    fn finalization_failure_returns_preflight_ownership() {
         let (prepared, length, calls) = prepare_probe(true);
         let resource = Arc::new(());
         let result = prepared.finish_after(|_| Ok(resource.clone()));
@@ -1897,7 +1897,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa004_success_truncates_once_after_preflight() {
+    fn success_truncates_once_after_preflight() {
         let (prepared, length, calls) = prepare_probe(false);
         let (descriptor, publication) = prepared
             .finish_after(|_| {
@@ -1914,7 +1914,7 @@ mod fd_open_transaction_tests {
     }
 
     #[test]
-    fn ksa005_poll_follows_objects_not_standard_fd_numbers() {
+    fn poll_follows_objects_not_standard_fd_numbers() {
         mm::publish_heap_budgets();
         let mut process = Process::new(0x004006, 1, String::from("poll-fd-test"), 120);
         for fd in 0..3 {
@@ -1941,7 +1941,7 @@ mod fd_open_transaction_tests {
 }
 
 #[cfg(test)]
-mod rf180_37_socket_publication_tests {
+mod socket_publication_tests {
     use super::*;
     use alloc::collections::VecDeque;
     use core::cell::Cell;
@@ -1955,8 +1955,8 @@ mod rf180_37_socket_publication_tests {
     }
 
     #[test]
-    fn rf180_37_socket_resource_failure_precedes_all_publication() {
-        // RF180-37 FIX: deterministic ENOMEM/EMFILE injection at the exact
+    fn socket_resource_failure_precedes_all_publication() {
+        // Deterministic ENOMEM/EMFILE injection at the exact
         // preflight boundary. The socket-publication closure is a tripwire;
         // capability publication is independently covered by cap's prepared-
         // allocation visibility/rollback tests.
@@ -1979,7 +1979,7 @@ mod rf180_37_socket_publication_tests {
     }
 
     #[test]
-    fn rf180_37_socket_publish_failure_drops_every_prepared_resource() {
+    fn socket_publish_failure_drops_every_prepared_resource() {
         let drops = Cell::new(0usize);
         let result = socket_publish_after_preflight(
             || Ok::<_, SyscallError>(DropMarker(&drops)),
@@ -1990,7 +1990,7 @@ mod rf180_37_socket_publication_tests {
     }
 
     #[test]
-    fn rf180_37_accept_failure_keeps_child_queued_and_retryable() {
+    fn accept_failure_keeps_child_queued_and_retryable() {
         for error in [SyscallError::ENOMEM, SyscallError::EMFILE] {
             let child = 0x1803_7000_u64;
             let mut queue = VecDeque::from([child]);
@@ -2026,7 +2026,7 @@ mod rf180_37_socket_publication_tests {
     }
 
     #[test]
-    fn rf180_37_accept_lost_race_releases_preflight_before_retry() {
+    fn accept_lost_race_releases_preflight_before_retry() {
         let drops = Cell::new(0usize);
         let attempt = accept_after_preflight(
             true,
@@ -2067,12 +2067,12 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
 
     let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
     let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
-    // Allow AF_INET6 UDP connect() in addition to TCP connect() (N4.5).
+    // Allow AF_INET6 UDP connect() in addition to TCP connect().
     if !is_tcp && !(is_udp && socket.domain == net::SocketDomain::Inet6) {
         return Err(SyscallError::EOPNOTSUPP);
     }
 
-    // R152-1 FIX: CONNECT right required for TCP connect(); UDP sockets don't mint CONNECT right.
+    // CONNECT right required for TCP connect(); UDP sockets don't mint CONNECT right.
     if is_tcp && !entry.rights.allows(cap::CapRights::CONNECT) {
         return Err(SyscallError::EACCES);
     }
@@ -2118,7 +2118,7 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
             (v4, dst_port)
         } else {
             // Native IPv6 TCP connect (loopback ::1 or local link-local).
-            super::wave9_p2::landlock_check_tcp(dst_port, 2)?;
+            super::uring_security::landlock_check_tcp(dst_port, 2)?;
             match net::socket_table()
                 .tcp_v6_connect_loopback(&socket, &ctx, cap_id, dst_ip6, dst_port)
             {
@@ -2148,7 +2148,7 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         (net::Ipv4Addr(dest.ip_bytes()), dst_port)
     };
     if !is_udp {
-        super::wave9_p2::landlock_check_tcp(dst_port, 2)?;
+        super::uring_security::landlock_check_tcp(dst_port, 2)?;
     }
 
     // Source IP: resolve consistently with the IPv4 TX path (loopback -> 127.0.0.1,
@@ -2165,12 +2165,12 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         .connect(&socket, &ctx, cap_id, src_ip, dst_ip, dst_port, Some(0))
         .map_err(socket_error_to_syscall)?;
 
-    // RF180-41 REVIEW FIX: the generic transmit path reserves and publishes
+    // REVIEW FIX: the generic transmit path reserves and publishes
     // conntrack together with device queue acceptance. Pre-seeding here would
     // leave a ghost SYN on QueueFull and double-account successful sends.
 
     // Phase 2: Transmit the SYN segment via network device (or loopback `lo`)
-    // R51-5 FIX: Abort connection if TX fails to prevent TCB/binding leak
+    // Abort connection if TX fails to prevent TCB/binding leak
     if let Err(e) = net::transmit_tcp_connect_opts(syn_result, socket.net_ns_id.0, socket.ip_ttl())
     {
         net::socket_table().abort_tcp_connect(&socket);
@@ -2197,12 +2197,12 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         match socket.tcp_state() {
             Some(net::TcpState::Established) => return Ok(0),
             Some(net::TcpState::Closed) => {
-                // R50-3 FIX: Clean up resources on connection refused
+                // Clean up resources on connection refused
                 net::socket_table().abort_tcp_connect(&socket);
                 return Err(SyscallError::ECONNREFUSED);
             }
             None => {
-                // R50-3 FIX (codex review): TCB was cleaned up by RST or error
+                // TCB was cleaned up by RST or error
                 // Return connection refused since the connection attempt failed
                 return Err(SyscallError::ECONNREFUSED);
             }
@@ -2212,13 +2212,13 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
         // Check timeout
         let elapsed = crate::time::get_ticks() - start_ticks;
         if elapsed > timeout_ticks {
-            // R50-3 FIX: Clean up TCB, port binding, and 4-tuple on timeout
+            // Clean up TCB, port binding, and 4-tuple on timeout
             // This prevents resource exhaustion from abandoned connection attempts
             net::socket_table().abort_tcp_connect(&socket);
             return Err(SyscallError::ETIMEDOUT);
         }
 
-        // R172-09 FIX: honor a pending kill + deliverable handler signal EACH iteration. This
+        // Honor a pending kill + deliverable handler signal EACH iteration. This
         // is a Running-state spin (never Blocked), so the deferred-kill model — which only
         // acts at the RPL==3 safe point — could not reach the task for up to
         // TCP_CONNECT_TIMEOUT (5s): SIGKILL/EINTR were delayed the whole window. Abort the
@@ -2230,7 +2230,7 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
             }
         }
 
-        // R177-L1 FIX: Yield CPU and halt until next timer tick to prevent tight-spin CPU livelock.
+        // Yield CPU and halt until next timer tick to prevent tight-spin CPU livelock.
         // The old pause+force_reschedule busy-waited if SYN-ACK was lost and never retransmitted
         // (no RTO timer when SYN sent but TCB destroyed by spurious RST / net device error), spinning
         // at 100% CPU for up to TCP_CONNECT_TIMEOUT. Match the proven poll/nanosleep pattern:
@@ -3228,13 +3228,13 @@ pub(super) fn sys_sendto_resolved(
             return Err(SyscallError::EDESTADDRREQ);
         }
 
-        // R51-2 FIX: Cap TCP send size pre-copy to avoid large allocations.
+        // Cap TCP send size pre-copy to avoid large allocations.
         // tcp_send() also enforces this limit as the canonical check point.
         if len > net::tcp::TCP_MAX_SEND_SIZE {
             return Err(SyscallError::EMSGSIZE);
         }
 
-        // RF180-27 REVIEW FIX: zero-length TCP send is successful only after
+        // REVIEW FIX: zero-length TCP send is successful only after
         // flags, fd kind, capability generation, namespace, rights, socket
         // type, connection state, and LSM validation. The net-layer connected
         // fast path remains allocation-free and does not mutate TCP state.
@@ -3266,7 +3266,7 @@ pub(super) fn sys_sendto_resolved(
             copy_from_user(dst, buf)?;
             return send_tcp_payload(&socket, &ctx, cap_id, dst, nonblock, flag_bits);
         }
-        // R180-11: syscall copy staging competes with retained socket payloads
+        // Syscall copy staging competes with retained socket payloads
         // in the same aggregate class. Its owner releases only after the net
         // send path returns and the Vec backing has been deallocated.
         let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
@@ -3285,7 +3285,7 @@ pub(super) fn sys_sendto_resolved(
         return Err(SyscallError::EMSGSIZE);
     }
 
-    // R48-REVIEW FIX: Check BIND right if socket is not already bound.
+    // Check BIND right if socket is not already bound.
     // Auto-bind in sendto requires BIND capability to prevent capability bypass.
     let is_bound = socket.local_port().is_some();
     if !is_bound && !entry.rights.allows(cap::CapRights::BIND) {
@@ -3344,7 +3344,7 @@ pub(super) fn sys_sendto_resolved(
     }
 
     validate_user_ptr(buf, len)?;
-    // R180-11: include the user-copy staging buffer in the socket-payload
+    // Include the user-copy staging buffer in the socket-payload
     // ledger; PendingDatagram takes its own retained charge on publication.
     let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
     copy_from_user(&mut data, buf)?;
@@ -3435,7 +3435,7 @@ pub(super) fn send_tcp_payload(
         }
         match net::socket_table().tcp_send(socket, ctx, cap_id, data) {
             Ok((bytes_sent, segments)) => {
-                // R162-10 FIX: Ignore transmit failures — data is already committed
+                // Ignore transmit failures — data is already committed
                 // to the TCP send buffer with snd_nxt advanced. The retransmission
                 // timer will re-send on failure.
                 for segment in segments {
@@ -3615,7 +3615,7 @@ pub(super) fn sys_recvfrom_resolved(
         return Err(SyscallError::EOPNOTSUPP);
     }
 
-    // R159-12 FIX: Clamp to MAX_RW_SIZE, matching sys_read/sys_write. Keep
+    // Clamp to MAX_RW_SIZE, matching sys_read/sys_write. Keep
     // this after fd/capability/namespace/rights/type validation so a zero-size
     // request cannot turn an invalid handle into a false success.
     if len > MAX_RW_SIZE {
@@ -3631,7 +3631,7 @@ pub(super) fn sys_recvfrom_resolved(
         return Err(SyscallError::EFAULT);
     }
 
-    // R160-1/RF180-27: validate a non-empty destination before a transactional
+    // Validate a non-empty destination before a transactional
     // receive can expose data. A zero-length buffer may be NULL and performs no
     // payload copy, but UDP still consumes one whole datagram after optional
     // source-address copyout succeeds.
@@ -3899,7 +3899,7 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
 
     let hdr = read_msghdr_from_user(msg)?;
 
-    // N2.8: ancillary/control messages are not supported yet.
+    // ancillary/control messages are not supported yet.
     if hdr.msg_controllen != 0 {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -4035,7 +4035,7 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
 
     let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
 
-    // N2.8: ancillary/control messages are not supported yet.
+    // ancillary/control messages are not supported yet.
     if hdr.msg_controllen != 0 {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -4619,7 +4619,7 @@ pub(super) fn sys_getpeername(
 
 /// sys_setsockopt - Set options on a socket (syscall 54).
 ///
-/// Mediated by `lsm::hook_net_setsockopt` (N2.8). Supports:
+/// Mediated by `lsm::hook_net_setsockopt`. Supports:
 /// - `SOL_SOCKET`: `SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_RCVBUF`, `SO_SNDBUF`,
 ///   `SO_RCVTIMEO`, `SO_SNDTIMEO`
 /// - `IPPROTO_TCP`: `TCP_NODELAY` (TCP sockets only)

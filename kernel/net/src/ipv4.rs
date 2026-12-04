@@ -115,18 +115,18 @@ impl Ipv4Addr {
             return false;
         }
 
-        // R44-3 FIX: Reject loopback from external sources
+        // Reject loopback from external sources
         // Loopback addresses should never appear on the wire
         if self.is_loopback() {
             return false;
         }
 
-        // R44-3 FIX: Reject 0/8 network (reserved)
+        // Reject 0/8 network (reserved)
         if self.0[0] == 0 {
             return false;
         }
 
-        // R44-3 FIX: Heuristic - reject sources ending in .255
+        // Heuristic - reject sources ending in.255
         // These are likely directed broadcast addresses. While some legitimate
         // hosts may use .255, the risk of reflection attacks outweighs this.
         // TODO: Make this subnet-aware when we have netmask configuration
@@ -369,7 +369,7 @@ pub fn parse_ipv4(packet: &[u8]) -> Result<(Ipv4Header, &[u8], &[u8]), Ipv4Error
 ///
 /// Identical to [`parse_ipv4`] except 127.0.0.0/8 source addresses are
 /// permitted. External NIC ingress MUST continue to call [`parse_ipv4`] so
-/// R44-3 anti-spoofing remains intact on the wire.
+/// anti-spoofing remains intact on the wire.
 pub fn parse_ipv4_loopback(packet: &[u8]) -> Result<(Ipv4Header, &[u8], &[u8]), Ipv4Error> {
     parse_ipv4_inner(packet, true)
 }
@@ -618,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_8_parse_ipv4_loopback_keeps_external_anti_spoofing() {
+    fn parse_ipv4_loopback_keeps_external_anti_spoofing() {
         let hdr = build_ipv4_header(
             Ipv4Addr::LOCALHOST,
             Ipv4Addr::LOCALHOST,
@@ -626,7 +626,7 @@ mod tests {
             0,
             64,
         );
-        // External wire parser MUST still reject 127.0.0.1 source (R44-3).
+        // External wire parser MUST still reject 127.0.0.1 source.
         assert_eq!(parse_ipv4(&hdr).unwrap_err(), Ipv4Error::InvalidSource);
         // Loopback parser explicitly allows 127.0.0.0/8 source.
         let (parsed, _opts, _payload) = parse_ipv4_loopback(&hdr).expect("loopback parse ok");

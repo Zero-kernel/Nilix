@@ -72,7 +72,7 @@ pub use policy::{
 #[cfg(feature = "syscall_test")]
 pub use policy::{SyscallTestPolicy, SYSCALL_TEST_POLICY};
 
-/// TD-LSM-1: guest-oracle support, compiled only into `syscall_test` kernels.
+/// guest-oracle support, compiled only into `syscall_test` kernels.
 ///
 /// A child of the ring-3 oracle marks its own pid for one arm with the
 /// test-only `prctl` option [`PR_SYSCALL_TEST_LSM_MARK`]; task teardown clears
@@ -182,7 +182,7 @@ pub mod syscall_test {
         }
 
         #[test]
-        fn td_lsm_1_lost_subject_is_one_lookup_per_marked_syscall() {
+        fn lsm_lost_subject_is_one_lookup_per_marked_syscall() {
             let _marks = MARKS.lock();
             mark(ARM_NO_SUBJECT, 41).unwrap();
             note_syscall_entry(41);
@@ -204,7 +204,7 @@ pub mod syscall_test {
         }
 
         #[test]
-        fn td_lsm_1_test_policy_denies_only_the_marker() {
+        fn lsm_test_policy_denies_only_the_marker() {
             let _marks = MARKS.lock();
             mark(ARM_DENY, 7).unwrap();
             let marked = ProcessCtx::new(7, 7, 0, 0, 0, 0);
@@ -289,7 +289,7 @@ impl OpenFlags {
 }
 
 // ============================================================================
-// Capability Operation Constants (R65-13 FIX)
+// Capability Operation Constants
 // ============================================================================
 
 /// Capability operation codes for LSM hook_task_cap_modify.
@@ -305,7 +305,7 @@ pub mod cap_op {
     pub const DELEGATE: u32 = 3;
 }
 
-/// R190-4 FIX: cpuset management operation codes for [`hook_sched_cpuset`].
+/// Cpuset management operation codes for [`hook_sched_cpuset`].
 pub mod cpuset_op {
     /// Create a child cpuset.
     pub const CREATE: u32 = 1;
@@ -315,7 +315,7 @@ pub mod cpuset_op {
     pub const SET_CPUS: u32 = 3;
 }
 
-/// R191-3 FIX: ptrace-access modes for [`hook_ptrace`], with Linux's
+/// ptrace-access modes for [`hook_ptrace`], with Linux's
 /// `PTRACE_MODE_*` values.
 pub mod ptrace_op {
     /// Read another task's state (`PTRACE_MODE_READ`), as `get_robust_list` does.
@@ -328,7 +328,7 @@ pub mod ptrace_op {
 // Hook Coverage Census (R190-1, INV-SEC-02 / INV-SEC-03)
 // ============================================================================
 
-/// R190-1: one dormant hook family (see [`FEATURE_ABSENT_HOOKS`]).
+/// One dormant hook family (see [`FEATURE_ABSENT_HOOKS`]).
 pub struct FeatureAbsentHook {
     /// The `hook_*` function name.
     pub hook: &'static str,
@@ -340,7 +340,7 @@ pub struct FeatureAbsentHook {
     pub reason: &'static str,
 }
 
-/// R190-1 FIX: hook families that have no caller because the kernel feature
+/// Hook families that have no caller because the kernel feature
 /// they mediate does not exist yet.
 ///
 /// INV-SEC-02: every `pub fn hook_*` in this crate either has a production
@@ -350,7 +350,7 @@ pub struct FeatureAbsentHook {
 ///   listed, if a listed hook is referenced from production code, or if a
 ///   guarded private API (capability delegation, IPC endpoints) gains a caller
 ///   that does not name its hook.
-/// - The kernel-core `r190_11_dispatch_parity_tests` fail if any syscall
+/// - The kernel-core `dispatch_parity_tests` fail if any syscall
 ///   number below gains a dispatch arm, unless the arm is a known fixed-errno
 ///   stub.
 ///
@@ -358,7 +358,7 @@ pub struct FeatureAbsentHook {
 /// a pinned fixed-errno stub (chmod, chown, link) a real body, requires
 /// removing the entry, and then the census requires the hook to be called.
 /// A family wired for some of its syscalls only moves to
-/// [`PARTIALLY_WIRED_HOOKS`], which keeps the rest fenced (R191-3).
+/// [`PARTIALLY_WIRED_HOOKS`], which keeps the rest fenced.
 /// Entries with no syscall numbers (file-backed mmap inside `sys_mmap`;
 /// livepatch, which is closed by `SUPPORTED=false` and the KernelOps
 /// default-deny) are closed by the boundary in `reason`, not by a mechanical
@@ -392,7 +392,7 @@ pub const FEATURE_ABSENT_HOOKS: &[FeatureAbsentHook] = &[
     },
 ];
 
-/// R191-3: a wired hook family that some of its syscalls do not reach yet
+/// A wired hook family that some of its syscalls do not reach yet
 /// (see [`PARTIALLY_WIRED_HOOKS`]).
 pub struct PartiallyWiredHook {
     /// The `hook_*` function name. It has a production caller, so it is not
@@ -407,12 +407,12 @@ pub struct PartiallyWiredHook {
     pub reason: &'static str,
 }
 
-/// R191-3 FIX (D4-SEC-1, INV-SEC-05): hook families wired for some syscalls
+/// Hook families wired for some syscalls
 /// and feature-absent for the others.
 ///
 /// Once a hook has one production caller the census counts it as wired, so
 /// listing the family here keeps the other syscalls fenced. The kernel-core
-/// `r190_11_dispatch_parity_tests` require the handler of every `wired`
+/// `dispatch_parity_tests` require the handler of every `wired`
 /// syscall to call the hook, and treat every `absent` syscall exactly like a
 /// [`FEATURE_ABSENT_HOOKS`] syscall: no dispatch arm, or a known fixed-errno
 /// stub. Giving an absent syscall an arm requires moving it to `wired`, which
@@ -454,7 +454,7 @@ pub type GetSubjectCallback = fn() -> Option<SubjectSnapshot>;
 /// Callback type for getting current tick count (for timestamps)
 pub type GetTicksCallback = fn() -> u64;
 
-// R159-7 FIX: Replace Mutex<ContextProvider> with atomic function pointers.
+// Replace Mutex<ContextProvider> with atomic function pointers.
 // These callbacks are set once at init and read on every syscall (hot path).
 // A Mutex on the hot path is both inefficient and structurally IRQ-unsafe:
 // if an IRQ handler ever calls an LSM hook while a syscall holds the lock,
@@ -463,7 +463,7 @@ pub type GetTicksCallback = fn() -> u64;
 static CTX_GET_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static CTX_GET_CREDENTIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static CTX_GET_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// GAP-5 G8: current task's thread-group id (registered separately; absent means
+/// G8: current task's thread-group id (registered separately; absent means
 /// "use the pid", the pre-thread behaviour).
 static CTX_GET_TGID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Combined subject provider (pid + tgid + credentials in one PCB lookup).
@@ -476,7 +476,7 @@ pub fn register_subject_provider(get_subject: GetSubjectCallback) {
     CTX_GET_SUBJECT.store(get_subject as u64, core::sync::atomic::Ordering::Release);
 }
 
-/// GAP-5 G8: register the callback that reports the current task's thread-group
+/// G8: register the callback that reports the current task's thread-group
 /// id, so subjects carry the real tgid instead of the task id.
 pub fn register_tgid_provider(get_tgid: GetPidCallback) {
     CTX_GET_TGID.store(get_tgid as u64, core::sync::atomic::Ordering::Release);
@@ -603,7 +603,7 @@ impl SyscallCtx {
 
     /// Create a syscall context from an already-captured subject snapshot.
     ///
-    /// Strictly fail-closed (R184-U01-1): returns `None` if `creds` is `None`
+    /// Strictly fail-closed: returns `None` if `creds` is `None`
     /// (for example when a sibling thread holds the shared credentials lock for
     /// writing), and always runs the `syscall_test` entry hook when enabled.
     #[inline]
@@ -651,7 +651,7 @@ pub struct ProcessCtx {
     pub cap: Option<CapId>,
 }
 
-/// R192-5 FIX: a task is running but its LSM subject cannot be built.
+/// A task is running but its LSM subject cannot be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingSubject;
 
@@ -673,7 +673,7 @@ impl ProcessCtx {
                 creds.egid,
             )
         };
-        // TD-LSM-1: the guest oracle's missing-subject arm.
+        // The guest oracle's missing-subject arm.
         #[cfg(feature = "syscall_test")]
         if syscall_test::take_lost_subject(pid) {
             return None;
@@ -717,7 +717,7 @@ impl ProcessCtx {
         })
     }
 
-    /// R192-5 FIX: the subject for a MAC check that may also run in kernel
+    /// The subject for a MAC check that may also run in kernel
     /// context. `Ok(None)` means no current task (a kernel thread or early
     /// boot), which is not a MAC subject. `Err(MissingSubject)` means a task is
     /// running but its credentials cannot be read (a writer holds them, or its
@@ -848,7 +848,7 @@ impl NetCtx {
     }
 }
 
-/// R62-7 FIX: Control-plane network operation type.
+/// Control-plane network operation type.
 ///
 /// Used for LSM hooks on ARP and ICMP traffic that bypasses socket layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -863,7 +863,7 @@ pub enum NetControlOp {
     IcmpError,
 }
 
-/// R62-7 FIX: Control-plane network context.
+/// Control-plane network context.
 ///
 /// Provides context for LSM hooks on control-plane traffic (ARP, ICMP).
 #[derive(Debug, Clone, Copy)]
@@ -922,7 +922,7 @@ fn emit_denial_audit(
 
 /// Static reference to the permissive policy for default.
 ///
-/// # Threat model of the permissive default (D2-ARC-1)
+/// # Threat model of the permissive default
 ///
 /// Balanced and Performance profiles run with this policy: every hook except
 /// the livepatch family (PermissivePolicy allows those, while `SECURE_BASELINE`
@@ -1017,7 +1017,7 @@ pub fn is_permissive_noop() -> bool {
     }
 }
 
-/// R103-4 FIX: Replaced `static mut USER_POLICY_SLOT` with a Mutex-guarded
+/// Replaced `static mut USER_POLICY_SLOT` with a Mutex-guarded
 /// leaked `Box`, eliminating the `static mut` UB that Rust 2024 edition rejects.
 ///
 /// `Box::leak` produces a `&'static mut PolicySlot` with a stable heap address
@@ -1044,7 +1044,7 @@ static USER_POLICY_SLOT: Mutex<Option<&'static PolicySlot>> = Mutex::new(None);
 /// This is a no-op when the `lsm` feature is disabled.
 #[cfg(feature = "lsm")]
 pub fn set_policy(policy: &'static dyn LsmPolicy) {
-    // R103-4 FIX: Allocate the PolicySlot on the heap and leak it for a stable
+    // Allocate the PolicySlot on the heap and leak it for a stable
     // 'static address. No `static mut`, no UB.
     let slot: &'static PolicySlot =
         alloc::boxed::Box::leak(alloc::boxed::Box::new(PolicySlot { policy }));
@@ -1084,7 +1084,7 @@ pub fn policy() -> &'static dyn LsmPolicy {
     &PERMISSIVE
 }
 
-/// D2-SEC-LSM FIX: Name of the currently active policy — the fail-closed
+/// Name of the currently active policy — the fail-closed
 /// presence check for Secure-profile boot (`kernel/src/main.rs`) asserts the
 /// enforcing policy actually took effect instead of trusting `set_policy` blindly.
 #[inline]
@@ -1131,7 +1131,7 @@ pub fn hook_syscall_exit(ctx: &SyscallCtx, ret: isize) -> LsmResult {
         }
         let res = policy().syscall_exit(ctx, ret);
         if let Err(ref err) = res {
-            // R188-U42-3 FIX: exit-hook denials are security decisions too.
+            // exit-hook denials are security decisions too.
             // Route them through the same denial→audit bridge as entry and
             // mutation hooks so a policy cannot silently hide an enforcement
             // result during teardown/return.
@@ -1172,7 +1172,7 @@ pub fn hook_task_fork(parent: &ProcessCtx, child: &ProcessCtx) -> LsmResult {
 
 /// Hook: process exec (content-keyed). `path_hash` is the exec'd image's CONTENT hash.
 ///
-/// R172-X-F5: this fires for BOTH file-backed exec (execve, AFTER the `read_file_for_exec`
+/// This fires for BOTH file-backed exec (execve, AFTER the `read_file_for_exec`
 /// file-object DAC/MAC gate) AND anonymous self-exec (spawn_image(517), which has no file
 /// object). It is therefore the ONLY content-keyed exec-deny seam shared by both paths, and
 /// the correct anchor for any future anon-vs-file exec policy (e.g. a W^X-anonymous-exec /
@@ -1208,7 +1208,7 @@ pub fn hook_task_exit(task: &ProcessCtx, code: i32) -> LsmResult {
     {
         let res = policy().task_exit(task, code);
         if let Err(ref err) = res {
-            // R188-U42-3 FIX: preserve an audit trail for denied task exits.
+            // Preserve an audit trail for denied task exits.
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "task_exit", err);
         }
@@ -1246,7 +1246,7 @@ pub fn hook_task_setresuid(task: &ProcessCtx, ruid: u32, euid: u32, suid: u32) -
     #[cfg(feature = "lsm")]
     {
         let res = policy().task_setresuid(task, ruid, euid, suid);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "task_setresuid", err);
@@ -1266,7 +1266,7 @@ pub fn hook_task_setgroups(task: &ProcessCtx, groups: &[u32]) -> LsmResult {
     #[cfg(feature = "lsm")]
     {
         let res = policy().task_setgroups(task, groups);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "task_setgroups", err);
@@ -1286,7 +1286,7 @@ pub fn hook_task_prctl(task: &ProcessCtx, option: i32, arg2: u64) -> LsmResult {
     #[cfg(feature = "lsm")]
     {
         let res = policy().task_prctl(task, option, arg2);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "task_prctl", err);
@@ -1344,7 +1344,7 @@ pub fn hook_task_cap_modify(task: &ProcessCtx, cap_id: CapId, op: u32) -> LsmRes
     #[cfg(feature = "lsm")]
     {
         let res = policy().task_cap_modify(task, cap_id, op);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "task_cap_modify", err);
@@ -1364,7 +1364,7 @@ pub fn hook_file_lookup(task: &ProcessCtx, parent_inode: u64, name_hash: u64) ->
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_lookup(task, parent_inode, name_hash);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1545,7 +1545,7 @@ pub fn hook_file_rename(
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_rename(task, old_parent, old_name_hash, new_parent, new_name_hash);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1570,7 +1570,7 @@ pub fn hook_file_link(task: &ProcessCtx, inode: u64, new_parent: u64, name_hash:
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_link(task, inode, new_parent, name_hash);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1600,7 +1600,7 @@ pub fn hook_file_symlink(
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_symlink(task, parent_inode, name_hash, target_hash);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1630,7 +1630,7 @@ pub fn hook_file_mkdir(
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_mkdir(task, parent_inode, name_hash, mode);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1655,7 +1655,7 @@ pub fn hook_file_rmdir(task: &ProcessCtx, parent_inode: u64, name_hash: u64) -> 
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_rmdir(task, parent_inode, name_hash);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1680,7 +1680,7 @@ pub fn hook_file_truncate(task: &ProcessCtx, inode: u64, size: u64) -> LsmResult
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_truncate(task, inode, size);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1705,7 +1705,7 @@ pub fn hook_file_permission(task: &ProcessCtx, inode: u64, access_mask: u32) -> 
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_permission(task, inode, access_mask);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1736,7 +1736,7 @@ pub fn hook_file_mount(
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_mount(task, source_hash, target_hash, fstype_hash, flags);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1761,7 +1761,7 @@ pub fn hook_file_umount(task: &ProcessCtx, target_hash: u64, flags: u64) -> LsmR
     #[cfg(feature = "lsm")]
     {
         let res = policy().file_umount(task, target_hash, flags);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Path {
@@ -1781,10 +1781,10 @@ pub fn hook_file_umount(task: &ProcessCtx, target_hash: u64, flags: u64) -> LsmR
 }
 
 // ============================================================================
-// Memory Hooks (R29-3 FIX)
+// Memory Hooks
 // ============================================================================
 
-/// R29-3 FIX: Hook for anonymous mmap operations.
+/// Hook for anonymous mmap operations.
 ///
 /// This hook is called for memory mappings not backed by a file.
 /// Policies can use this to enforce W^X or other memory protection rules.
@@ -1792,7 +1792,7 @@ pub fn hook_file_umount(task: &ProcessCtx, target_hash: u64, flags: u64) -> LsmR
 /// `addr` and `flags` are the request, checked before placement: with
 /// `MAP_FIXED_NOREPLACE` (`0x100000` in `flags`) the mapping lands exactly at
 /// `addr` or not at all, otherwise `addr` is a hint and the mapping may land
-/// elsewhere (R192-RES-3). The audit object records the requested address.
+/// elsewhere. The audit object records the requested address.
 /// (`mremap`'s call passes its final relocation address.)
 #[inline]
 pub fn hook_memory_mmap(
@@ -1823,7 +1823,7 @@ pub fn hook_memory_mmap(
     }
 }
 
-/// R29-3 FIX: Hook for mprotect operations.
+/// Hook for mprotect operations.
 ///
 /// Called when a process changes memory protection.
 #[inline]
@@ -1849,7 +1849,7 @@ pub fn hook_memory_mprotect(task: &ProcessCtx, addr: u64, len: u64, prot: u32) -
     }
 }
 
-/// R29-3 FIX: Hook for brk (heap) operations.
+/// Hook for brk (heap) operations.
 ///
 /// Called when a process extends or shrinks its heap.
 #[inline]
@@ -1875,7 +1875,7 @@ pub fn hook_memory_brk(task: &ProcessCtx, new_brk: u64) -> LsmResult {
     }
 }
 
-/// R30-3 FIX: Hook for munmap operations.
+/// Hook for munmap operations.
 ///
 /// Called when a process unmaps a memory region.
 /// Policies can use this to audit or control memory unmapping.
@@ -1908,7 +1908,7 @@ pub fn hook_ipc_send(task: &ProcessCtx, ctx: &IpcCtx) -> LsmResult {
     #[cfg(feature = "lsm")]
     {
         let res = policy().ipc_send(task, ctx);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "ipc_send", err);
@@ -1928,7 +1928,7 @@ pub fn hook_ipc_recv(task: &ProcessCtx, ctx: &IpcCtx) -> LsmResult {
     #[cfg(feature = "lsm")]
     {
         let res = policy().ipc_recv(task, ctx);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "ipc_recv", err);
@@ -1948,7 +1948,7 @@ pub fn hook_ipc_pipe(task: &ProcessCtx) -> LsmResult {
     #[cfg(feature = "lsm")]
     {
         let res = policy().ipc_pipe(task);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "ipc_pipe", err);
@@ -1968,7 +1968,7 @@ pub fn hook_ipc_futex(task: &ProcessCtx, addr: usize, op: u32) -> LsmResult {
     #[cfg(feature = "lsm")]
     {
         let res = policy().ipc_futex(task, addr, op);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Memory {
@@ -1993,7 +1993,7 @@ pub fn hook_ipc_shm(task: &ProcessCtx, shm_id: u64, size: usize, rights: CapRigh
     #[cfg(feature = "lsm")]
     {
         let res = policy().ipc_shm(task, shm_id, size, rights);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             let object = AuditObject::Memory {
@@ -2124,7 +2124,7 @@ pub fn hook_net_listen(task: &ProcessCtx, ctx: &NetCtx, backlog: u32) -> LsmResu
     #[cfg(feature = "lsm")]
     {
         let res = policy().net_listen(task, ctx, backlog);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "net_listen", err);
@@ -2144,7 +2144,7 @@ pub fn hook_net_accept(task: &ProcessCtx, ctx: &NetCtx) -> LsmResult {
     #[cfg(feature = "lsm")]
     {
         let res = policy().net_accept(task, ctx);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "net_accept", err);
@@ -2164,7 +2164,7 @@ pub fn hook_net_setsockopt(task: &ProcessCtx, ctx: &NetCtx, level: i32, optname:
     #[cfg(feature = "lsm")]
     {
         let res = policy().net_setsockopt(task, ctx, level, optname);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "net_setsockopt", err);
@@ -2184,7 +2184,7 @@ pub fn hook_net_send(task: &ProcessCtx, ctx: &NetCtx, bytes: usize) -> LsmResult
     #[cfg(feature = "lsm")]
     {
         let res = policy().net_send(task, ctx, bytes);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "net_send", err);
@@ -2204,7 +2204,7 @@ pub fn hook_net_recv(task: &ProcessCtx, ctx: &NetCtx, bytes: usize) -> LsmResult
     #[cfg(feature = "lsm")]
     {
         let res = policy().net_recv(task, ctx, bytes);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "net_recv", err);
@@ -2224,7 +2224,7 @@ pub fn hook_net_shutdown(task: &ProcessCtx, ctx: &NetCtx, how: i32) -> LsmResult
     #[cfg(feature = "lsm")]
     {
         let res = policy().net_shutdown(task, ctx, how);
-        // R25-3 FIX: Add denial audit
+        // Add denial audit
         if let Err(ref err) = res {
             let subject = audit_subject_from_ctx(task.pid, task.uid, task.gid, task.cap);
             emit_denial_audit(subject, AuditObject::None, "net_shutdown", err);
@@ -2238,7 +2238,7 @@ pub fn hook_net_shutdown(task: &ProcessCtx, ctx: &NetCtx, how: i32) -> LsmResult
     }
 }
 
-/// R62-7 FIX: Hook for control-plane network operations (ARP, ICMP).
+/// Hook for control-plane network operations (ARP, ICMP).
 ///
 /// This hook gates control-plane traffic that bypasses the socket layer,
 /// ensuring LSM policy can deny or audit ARP cache updates and ICMP replies.
@@ -2324,12 +2324,12 @@ pub fn hook_net_device_move(
 }
 
 // ============================================================================
-// Scheduler Isolation Hooks (R190-4)
+// Scheduler Isolation Hooks
 // ============================================================================
 
 /// Hook: cpuset management (create, destroy, set CPU mask).
 ///
-/// R190-4 FIX: `sched::cpuset` calls this from every management entry point,
+/// `sched::cpuset` calls this from every management entry point,
 /// after its own host-root/`CapRights::ADMIN` gate (`CpusetAdmin`). A future
 /// cpuset syscall therefore inherits MAC mediation without extra wiring.
 ///
@@ -2358,7 +2358,7 @@ pub fn hook_sched_cpuset(task: &ProcessCtx, op: u32, cpuset_id: u64, cpus: u64) 
 }
 
 // ============================================================================
-// Livepatch Hooks (R102-13)
+// Livepatch Hooks
 // ============================================================================
 
 /// Hook: livepatch load from userspace.

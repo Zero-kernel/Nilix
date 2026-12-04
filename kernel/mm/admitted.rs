@@ -411,7 +411,7 @@ impl<T> AdmittedVec<T> {
 
 impl AdmittedVec<u8> {
     /// Allocate an exact-length zero-initialized byte buffer whose whole-heap
-    /// admission charge is reserved BEFORE the allocator request (RF180/R186).
+    /// admission charge is reserved BEFORE the allocator request.
     pub fn try_zeroed(class: HeapClass, len: usize) -> Result<Self, AdmittedAllocError> {
         let mut out = Self::new(class);
         if let Some(prepared) = out.prepare_exact_capacity(len)? {
@@ -1032,7 +1032,7 @@ impl<K: Ord, V> AdmittedMap<K, V> {
         self.map.range(range)
     }
 
-    /// R186-4 FIX: Mutable range iterator for in-place value updates (mprotect uses this).
+    /// Mutable range iterator for in-place value updates (mprotect uses this).
     #[inline]
     pub fn range_mut<R: RangeBounds<K>>(
         &mut self,

@@ -126,7 +126,7 @@ const KERNEL_STACK_REGION_BASE: u64 = 0xFFFF_FFFF_7000_0000;
 /// 同样位于 PML4[511] 的未映射 PDPT 槽位中
 const DOUBLE_FAULT_STACK_REGION_BASE: u64 = 0xFFFF_FFFF_6F00_0000;
 
-/// D0-ISO-1 Approach A: the BSP's boot, shell and idle stack (guard page
+/// Approach A: the BSP's boot, shell and idle stack (guard page
 /// first). It is in PDPT[509], which the KPTI entry island shares.
 const BSP_STACK_REGION_BASE: u64 = 0xFFFF_FFFF_6E00_0000;
 // LEAD-KSTACK-WINDOW-1: the lowest of the three boot stack regions stays
@@ -153,7 +153,7 @@ pub enum GuardPageError {
     RollbackIncomplete,
 }
 
-/// RF180-24: exercise the production guarded-stack transaction against real
+/// Exercise the production guarded-stack transaction against real
 /// page tables and the global buddy allocator before KPTI creates peer roots.
 ///
 /// The probes cover every no-leaf upper-table boundary (0, 1, and 2 successful
@@ -359,7 +359,7 @@ pub unsafe fn install() -> Result<(), GuardPageError> {
     })
 }
 
-/// D0-ISO-1 Approach A (R192-RES-1): map the BSP's guarded high-half stack and
+/// Approach A: map the BSP's guarded high-half stack and
 /// return its top. The BSP used to run on the firmware stack for its whole life,
 /// an identity-mapped address that user address spaces no longer carry.
 ///
@@ -452,7 +452,7 @@ fn map_guarded_stack_with_fault(
     // 映射栈页面（不映射守护页）
     let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
 
-    // R180-L3: use a fixed provenance recorder. The generic range helper owns
+    // use a fixed provenance recorder. The generic range helper owns
     // heap-backed rollback state and cannot account for every intermediate
     // table frame allocated before a mapping failure.
     let mut mapped_pages = 0usize;

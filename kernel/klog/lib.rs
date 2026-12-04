@@ -80,7 +80,7 @@ const LEVEL_DISABLED: u8 = u8::MAX;
 /// Initialised to DISABLED; the boot path must call [`set_profile`].
 static LOG_MIN_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_DISABLED);
 
-/// P1-1: Runtime gate for [`klog_always!`].
+/// Runtime gate for [`klog_always!`].
 ///
 /// Defaults to `false` (fail-closed) until [`set_profile`] is called.
 /// In `Secure` profile this remains `false`, suppressing all `klog_always!`
@@ -108,7 +108,7 @@ pub enum KlogProfile {
 /// Called once during early boot after the compliance subsystem selects a
 /// profile.  Safe to call again if the profile changes at runtime.
 ///
-/// P1-1: Also gates [`klog_always!`] — Secure profile suppresses all
+/// Also gates [`klog_always!`] — Secure profile suppresses all
 /// `klog_always!` output.  Use [`klog_force!`] for output that must
 /// appear regardless of profile.
 #[inline]
@@ -119,7 +119,7 @@ pub fn set_profile(profile: KlogProfile) {
         KlogProfile::Performance => Level::Trace as u8,
     };
     LOG_MIN_LEVEL.store(min, Ordering::Release);
-    // P1-1: Secure profile suppresses klog_always! to minimize info leakage.
+    // Secure profile suppresses klog_always! to minimize info leakage.
     LOG_ALWAYS_ENABLED.store(profile != KlogProfile::Secure, Ordering::Release);
 }
 
@@ -137,7 +137,7 @@ pub fn enabled(level: Level) -> bool {
     level as u8 >= LOG_MIN_LEVEL.load(Ordering::Relaxed)
 }
 
-/// P1-1: Returns `true` if [`klog_always!`] output is currently enabled.
+/// Returns `true` if [`klog_always!`] output is currently enabled.
 ///
 /// Hot path: single `Relaxed` atomic load.  `klog_always!` output is
 /// suppressed in `Secure` profile to minimize information leakage.
@@ -370,7 +370,7 @@ pub fn _klog_print(args: core::fmt::Arguments) {
 
 /// Profile-gated kernel output (boot banners, status messages).
 ///
-/// P1-1: Suppressed in [`KlogProfile::Secure`] to minimize information
+/// Suppressed in [`KlogProfile::Secure`] to minimize information
 /// leakage.  For output that must appear regardless of profile (e.g.,
 /// pre-panic diagnostics, security policy enforcement messages), use
 /// [`klog_force!`] instead.

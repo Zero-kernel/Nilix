@@ -26,13 +26,13 @@
 //! - Type alignment requirements
 //! - Overflow-safe arithmetic
 //!
-//! # SMAP Guard Nesting (S-5 fix)
+//! # SMAP Guard Nesting
 //!
 //! UserAccessGuard supports nesting via a depth counter. Only the outermost
 //! guard executes STAC/CLAC, preventing premature SMAP re-enablement when
 //! guards are nested (e.g., copy_user_str_array calling copy_user_cstring).
 //!
-//! # PID Binding (H-36 fix)
+//! # PID Binding
 //!
 //! Usercopy state is bound to the owning process PID to prevent cross-process
 //! false positive fault detection in future SMP scenarios.
@@ -49,7 +49,7 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 use cpu_local::current_cpu_id;
 
 // ============================================================================
-// H-26 FIX: Exception-table assisted user accesses (x86_64)
+// Exception-table assisted user accesses (x86_64)
 // ============================================================================
 //
 // x86 has variable-length instructions, so on a fault we can't reliably advance RIP.
@@ -88,7 +88,7 @@ __zero_os_usercopy_get_u8:
 .Lex_get_u8_fixup:  .long .Lget_u8_fixup - .Lex_get_u8_fixup
     .popsection
 
-    // RF178-8: Atomically copy one aligned u32 from user space [rsi] to
+    // Atomically copy one aligned u32 from user space [rsi] to
     // kernel space [rdi]. One dword load is required for futex comparison;
     // four byte loads can synthesize a value that never existed concurrently.
     // Returns 0 on success, 1 on fault.
@@ -111,7 +111,7 @@ __zero_os_usercopy_get_u32_access:
 .Lex_get_u32_fixup: .long .Lget_u32_fixup - .Lex_get_u32_fixup
     .popsection
 
-    // RF187-U34: Atomically copy one aligned u64 from user space [rsi] to
+    // Atomically copy one aligned u64 from user space [rsi] to
     // kernel space [rdi].  Robust-list pointers and the signed futex offset
     // are naturally word-sized on the x86_64 ABI; a single load prevents a
     // concurrent userspace update from being synthesized from torn halves.
@@ -261,7 +261,7 @@ __zero_os_usercopy_put_u64x4:
 .Lex_put_u64x4_r3: .long .Lput_u64x4_fixup - .Lex_put_u64x4_r3
     .popsection
 
-    // RF187-U34: fault-tolerant atomic compare-and-exchange of one aligned
+    // fault-tolerant atomic compare-and-exchange of one aligned
     // user u32.  Arguments are (addr=rdi, expected=rsi, desired=rdx).  The
     // low 32 bits of the return value contain the value observed by cmpxchg;
     // bit 32 is set only when the user access faulted.  This lets robust-futex
@@ -295,7 +295,7 @@ __zero_os_usercopy_cmpxchg_u32_access:
     .global __zero_os_usercopy_copy_bytes
 __zero_os_usercopy_copy_bytes:
     mov rcx, rdx            // rcx = byte count for rep movsb
-    cld                     // R65-17: guarantee forward copy (DF=0)
+    cld                     // Guarantee forward copy (DF=0)
 .Lcopy_bytes_access:
     .global __zero_os_usercopy_copy_bytes_access
 __zero_os_usercopy_copy_bytes_access:
@@ -474,13 +474,13 @@ extern "C" {
     /// Returns 0 on success, 1 on fault.
     fn __zero_os_usercopy_copy_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
 
-    /// TD-USERCOPY-1: the user-access instructions of the two helpers the
+    /// The user-access instructions of the two helpers the
     /// no-fault readers run (labels inside the helpers; never read or called).
     static __zero_os_usercopy_get_u32_access: u8;
     static __zero_os_usercopy_cmpxchg_u32_access: u8;
 }
 
-/// TD-USERCOPY-1 FIX: whether `ip` is the user-access instruction of
+/// Whether `ip` is the user-access instruction of
 /// `__zero_os_usercopy_get_u32` or `__zero_os_usercopy_cmpxchg_u32`, the only
 /// helpers that run with `nofault` set.
 fn nofault_access_ip(ip: usize) -> bool {
@@ -506,7 +506,7 @@ pub fn verify_nofault_bindings() {
     klog_always!("TD-USERCOPY-1: runtime nofault bindings verified");
 }
 
-/// H-26 FIX: Exception-safe byte read from user space
+/// Exception-safe byte read from user space
 #[inline(always)]
 unsafe fn copy_byte_from_user(dst: *mut u8, src: *const u8) -> Result<(), ()> {
     if __zero_os_usercopy_get_u8(dst, src) == 0 {
@@ -540,7 +540,7 @@ pub fn smap_enabled_cached() -> bool {
 /// Each CPU maintains its own copy state via CpuLocal<T>, ensuring that
 /// concurrent user copies on different CPUs do not interfere with each other.
 ///
-/// H-26 FIX: Removed the `faulted` flag. Exception table fixups now handle
+/// Removed the `faulted` flag. Exception table fixups now handle
 /// fault recovery directly in the assembly helpers.
 /// Issue #109 §4.2: Removed write-only `remaining` field and downgraded per-CPU
 /// stores from `SeqCst` (`LOCK XCHG`) to `Relaxed` payload + `Release`/`Acquire`
@@ -560,7 +560,7 @@ const USERCOPY_SMALL_FAST_MAX: usize = 256;
 struct UserCopyState {
     /// True if currently executing a user copy operation
     active: AtomicBool,
-    /// GAP-5 PI parity (review D2-1): the active access must not have its
+    /// PI parity (review D2-1): the active access must not have its
     /// fault resolved (Linux `pagefault_disable`); see [`nofault_usercopy_fault`].
     nofault: AtomicBool,
     /// PID that owns the active user copy (0 = none/kernel)
@@ -614,7 +614,7 @@ fn with_smap_depth<R>(cpu_id: usize, f: impl FnOnce(&AtomicUsize) -> R) -> R {
     f(&percpu_usercopy_slot(cpu_id).smap_depth)
 }
 
-/// R162-22 FIX: Per-CPU usercopy locals now reside in fixed `.bss`
+/// Per-CPU usercopy locals now reside in fixed `.bss`
 /// (`PERCPU_USERCOPY`), so they are initialized at link time with zero lazy
 /// heap allocation. Kept as a no-op for boot call-site compatibility.
 pub fn force_init_usercopy_locals() {}
@@ -795,14 +795,14 @@ fn current_pid_raw() -> usize {
 /// temporarily allow kernel access to user pages, and CLAC (Clear AC flag)
 /// on drop to restore protection.
 ///
-/// # Nesting Support (S-5 fix)
+/// # Nesting Support
 ///
 /// This guard supports nesting: only the outermost guard executes STAC/CLAC.
 /// Nested guards simply increment/decrement a depth counter without affecting
 /// the AC flag. This prevents the bug where nested guard drops would clear AC
 /// prematurely (e.g., when `copy_user_str_array` calls `copy_user_cstring`).
 ///
-/// # Interrupt Safety (R25-10 fix)
+/// # Interrupt Safety
 ///
 /// The outermost guard disables interrupts before executing STAC and restores
 /// them after CLAC. This prevents interrupt handlers from running with the AC
@@ -818,7 +818,7 @@ pub struct UserAccessGuard {
     smap_active: bool,
     /// CPU this guard was created on (per-CPU depth must be balanced on same CPU)
     cpu_id: usize,
-    /// Whether interrupts were enabled when the guard was created (R25-10 fix)
+    /// Whether interrupts were enabled when the guard was created
     /// Only meaningful for the outermost guard (when smap_active && is_outermost)
     interrupts_were_enabled: bool,
 }
@@ -840,7 +840,7 @@ impl UserAccessGuard {
         let smap_active = smap_enabled_cached();
 
         if smap_active {
-            // R25-10 FIX: Disable interrupts before reading cpu_id or setting AC.
+            // Disable interrupts before reading cpu_id or setting AC.
             let mut interrupts_were_enabled = x86_64::instructions::interrupts::are_enabled();
             if interrupts_were_enabled {
                 x86_64::instructions::interrupts::disable();
@@ -951,7 +951,7 @@ impl Drop for UserAccessGuard {
     fn drop(&mut self) {
         let current_cpu = current_cpu_id();
 
-        // R106-7 FIX: Detect CPU migration and apply corrective CLAC instead of panicking.
+        // Detect CPU migration and apply corrective CLAC instead of panicking.
         // In a non-preemptible kernel this should never happen, but if preemption is added
         // in the future, a panic here would be fatal. Instead, issue a corrective CLAC on
         // the current CPU to guarantee SMAP is re-enabled, and log a warning.
@@ -986,7 +986,7 @@ impl Drop for UserAccessGuard {
         if self.smap_active {
             // Only execute CLAC when this is the outermost guard (depth 1→0)
             // V-5 fix: Use per-CPU depth counter
-            // R163-I4 FIX: Check BEFORE atomic sub to avoid leaving the counter
+            // Check BEFORE atomic sub to avoid leaving the counter
             // at usize::MAX on underflow. The assert after fetch_sub would panic
             // anyway, but the counter state would be corrupted.
             let prev_depth = with_smap_depth(current_cpu, |d| {
@@ -1000,7 +1000,7 @@ impl Drop for UserAccessGuard {
                 unsafe {
                     core::arch::asm!("clac", options(nostack, nomem));
                 }
-                // R25-10 FIX: Restore interrupts after clearing AC flag
+                // Restore interrupts after clearing AC flag
                 // Only if they were enabled when we started
                 if self.interrupts_were_enabled {
                     x86_64::instructions::interrupts::enable();
@@ -1012,7 +1012,7 @@ impl Drop for UserAccessGuard {
 
 /// Check if a user copy is currently in progress for the current process
 ///
-/// # PID Binding (H-36 fix)
+/// # PID Binding
 ///
 /// Returns true only if:
 /// 1. A usercopy is active, AND
@@ -1031,7 +1031,7 @@ pub fn is_in_usercopy() -> bool {
     s.active.load(Ordering::Acquire) && s.pid.load(Ordering::Relaxed) == pid
 }
 
-// H-26 FIX: Removed set_usercopy_fault() and check_and_clear_fault()
+// Removed set_usercopy_fault() and check_and_clear_fault()
 // Exception table fixups now handle fault recovery directly in assembly helpers.
 
 /// RAII guard for user copy state with PID binding
@@ -1040,7 +1040,7 @@ struct UserCopyGuard {
     cpu_id: usize,
     /// PID that owns this usercopy operation.
     ///
-    /// R108-2 FIX: Stored so migration-tolerant drop can clear the originating
+    /// Stored so migration-tolerant drop can clear the originating
     /// CPU's per-CPU state only if it still belongs to the same process.
     pid: usize,
 }
@@ -1060,7 +1060,7 @@ impl UserCopyGuard {
             s.start.store(buffer_start, Ordering::Relaxed);
             s.end
                 .store(buffer_start.saturating_add(len), Ordering::Relaxed);
-            // GAP-5 PI review D2-1: faults resolve unless the helper opts out.
+            // PI review D2-1: faults resolve unless the helper opts out.
             s.nofault.store(nofault, Ordering::Relaxed);
             s.active.store(true, Ordering::Release);
         });
@@ -1075,8 +1075,8 @@ impl Drop for UserCopyGuard {
         compiler_fence(Ordering::SeqCst);
         let current_cpu = current_cpu_id();
 
-        // R108-2 FIX: Detect CPU migration and perform best-effort cleanup instead
-        // of panicking.  Follows the same pattern as UserAccessGuard (R106-7 FIX).
+        // Detect CPU migration and perform best-effort cleanup instead
+        // of panicking.  Follows the same pattern as UserAccessGuard.
         if current_cpu != self.cpu_id {
             let s = percpu_usercopy_slot(self.cpu_id);
             let cleared =
@@ -1119,7 +1119,7 @@ impl Drop for UserCopyGuard {
 /// User space address boundary (canonical lower half on x86_64)
 pub const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
 
-/// R65-11 FIX: Minimum user-space mapping address.
+/// Minimum user-space mapping address.
 ///
 /// Prevents NULL pointer dereference exploitation by disallowing mappings
 /// at low addresses. A kernel NULL pointer bug can be exploited if user
@@ -1133,7 +1133,7 @@ pub const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
 /// This should be enforced in both mmap and pointer validation.
 pub const MMAP_MIN_ADDR: usize = 0x10000; // 64KB
 
-/// R65-10 FIX: Maximum bytes to copy before yielding to interrupts.
+/// Maximum bytes to copy before yielding to interrupts.
 ///
 /// When copying large buffers with interrupts disabled (SMAP mode), we risk
 /// starving timer interrupts and causing scheduler/watchdog timeouts.
@@ -1144,7 +1144,7 @@ pub const MMAP_MIN_ADDR: usize = 0x10000; // 64KB
 /// - Large enough to amortize the interrupt enable/disable overhead
 const USERCOPY_CHUNK_SIZE: usize = 4096;
 
-/// P1-7: Smaller chunk size for user-string copy helpers.
+/// Smaller chunk size for user-string copy helpers.
 ///
 /// String copies are byte-by-byte and run in hot syscall paths (open, exec).
 /// Using a smaller SMAP window (256 bytes vs. 4KB) reduces the time spent
@@ -1189,7 +1189,7 @@ fn validate_user_range(ptr: usize, len: usize) -> bool {
     if ptr == 0 {
         return false;
     }
-    // R65-11 FIX: Reject pointers below MMAP_MIN_ADDR
+    // Reject pointers below MMAP_MIN_ADDR
     // This prevents NULL dereference exploitation
     if ptr < MMAP_MIN_ADDR {
         return false;
@@ -1230,10 +1230,10 @@ fn is_user_address_space_active(active_cr3: u64, boot_cr3: u64) -> bool {
 
 /// Issue #109 §4.2 (Invariant S2): O(1) fail-closed non-boot-CR3 guard.
 ///
-/// D0-ISO-1 Approach A removed all lower-half supervisor mappings from user
+/// Approach A removed all lower-half supervisor mappings from user
 /// address spaces (verified by `PageTableManager` guards, `mitigation_probe`,
 /// and Ring-3 `test_identity_map_boundary`), and `CR0.WP=1` is enforced on BSP
-/// and every AP (R171-G1-1). Refusing `boot_cr3` (and untracked CR3 `0`) before
+/// and every AP. Refusing `boot_cr3` (and untracked CR3 `0`) before
 /// `STAC` replaces per-page 4-level software page-table walks on hot usercopy
 /// paths while closing the only address space that retains a lower-half
 /// supervisor identity map.
@@ -1245,7 +1245,7 @@ fn ensure_user_address_space_active(cpu_id: usize) -> bool {
 }
 
 // ============================================================================
-// R102-I4 FIX: UserAddr — Provenance-Safe User-Space Address Wrapper
+// UserAddr — Provenance-Safe User-Space Address Wrapper
 // ============================================================================
 
 /// Provenance-safe user-space address wrapper.
@@ -1314,7 +1314,7 @@ impl UserAddr {
         }
     }
 
-    /// R103-L1 FIX: Checked offset that returns `None` on overflow or if the
+    /// Checked offset that returns `None` on overflow or if the
     /// result would land outside user-space.  Callers that need overflow detection
     /// (e.g., buffer-end computation) should use this instead of `wrapping_offset`.
     #[inline]
@@ -1328,7 +1328,7 @@ impl UserAddr {
 
     /// Wrapping offset (matches the existing `wrapping_add` pattern in usercopy).
     ///
-    /// R103-L1 FIX: Renamed from `offset` to `wrapping_offset` to clearly
+    /// Renamed from `offset` to `wrapping_offset` to clearly
     /// communicate the wrapping semantics. The old name `offset` is retained
     /// as a deprecated alias to avoid breaking existing callers.
     #[inline]
@@ -1368,7 +1368,7 @@ pub fn copy_to_user_addr(dst: UserAddr, src: &[u8]) -> Result<(), ()> {
     copy_to_user_safe(dst.as_mut_ptr(), src)
 }
 
-/// RF178-8: fault-tolerant, atomic-width futex-word read.
+/// fault-tolerant, atomic-width futex-word read.
 ///
 /// The aligned x86 dword load is a single-copy atomic observation. This helper
 /// performs no page-table lookup and takes no blocking lock, so callers may use
@@ -1377,7 +1377,7 @@ pub fn read_user_u32_atomic(src: UserAddr) -> Result<u32, ()> {
     read_user_u32_atomic_inner(src, false)
 }
 
-/// GAP-5 PI parity (review D2-1): [`read_user_u32_atomic`] whose fault is
+/// PI parity (review D2-1): [`read_user_u32_atomic`] whose fault is
 /// never resolved (Linux `pagefault_disable` around `get_futex_value_locked`).
 /// A futex holding its bucket lock, or `FUTEX_TABLE`, must not run the
 /// copy-on-write or demand-fault paths (PT_LOCK, frame allocation, TLB
@@ -1408,7 +1408,7 @@ fn read_user_u32_atomic_inner(src: UserAddr, nofault: bool) -> Result<u32, ()> {
     }
 }
 
-/// RF187-U34: fault-tolerant, atomic-width robust-list pointer read.
+/// fault-tolerant, atomic-width robust-list pointer read.
 ///
 /// Robust-list pointers and the futex offset are 64-bit fields on x86_64.  A
 /// single aligned load is required here for the same reason as the u32 futex
@@ -1435,7 +1435,7 @@ pub fn read_user_u64_atomic(src: UserAddr) -> Result<u64, ()> {
     }
 }
 
-/// RF187-U34: fault-tolerant atomic compare-and-exchange of a user futex word.
+/// fault-tolerant atomic compare-and-exchange of a user futex word.
 ///
 /// `Ok(true)` means the word was replaced, `Ok(false)` means another thread
 /// changed it before the exchange, and `Err(())` means the address faulted or
@@ -1445,7 +1445,7 @@ pub fn compare_exchange_user_u32(dst: UserAddr, expected: u32, desired: u32) -> 
     compare_exchange_user_u32_inner(dst, expected, desired, false)
 }
 
-/// GAP-5 PI parity (review D2-1): [`compare_exchange_user_u32`] whose fault
+/// PI parity (review D2-1): [`compare_exchange_user_u32`] whose fault
 /// (a copy-on-write word, a page not present) is never resolved, for use under
 /// a futex lock (Linux `cmpxchg_futex_value_locked`). `Err(())` on any fault;
 /// see [`read_user_u32_atomic_nofault`].
@@ -1504,7 +1504,7 @@ pub fn write_user_u32_atomic(dst: UserAddr, value: u32) -> Result<(), ()> {
     }
 }
 
-/// ST-K2-P2a: make the user page holding `addr` present for a later read or,
+/// Make the user page holding `addr` present for a later read or,
 /// with `write`, write access, without changing its contents.
 ///
 /// One guarded access to the page's first word goes through the ordinary #PF
@@ -1625,7 +1625,7 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
 
     let dst_ptr = dst.as_mut_ptr();
 
-    // R65-10 FIX: Copy in chunks to allow interrupt servicing.
+    // Copy in chunks to allow interrupt servicing.
     // Issue #109 §4.2: Each 4 KiB chunk uses hardware-accelerated `rep movsb`
     // with exact `.ex_table` fault recovery and O(1) non-boot-CR3 verification.
     let mut offset = 0usize;
@@ -1938,7 +1938,7 @@ pub fn copy_to_user_safe_on_cpu(
 
     let src_ptr = src.as_ptr();
 
-    // R65-10 FIX: Copy in chunks to allow interrupt servicing.
+    // Copy in chunks to allow interrupt servicing.
     // Issue #109 §4.2: Each 4 KiB chunk uses hardware-accelerated `rep movsb`
     // with CR0.WP=1 write protection, CoW/shared-anon #PF resume, and `.ex_table`
     // recovery on unmapped or non-COW read-only pages.
@@ -1976,29 +1976,32 @@ pub fn copy_to_user_safe_on_cpu(
 /// Updates the per-CPU usercopy range before each store so `#PF` fault
 /// attribution stays exact for non-contiguous destination pointers.
 pub fn copy_to_user_u32_triple(
-    p1: *mut u32,
-    v1: u32,
-    p2: *mut u32,
-    v2: u32,
-    p3: *mut u32,
-    v3: u32,
+    first_dst: *mut u32,
+    first_val: u32,
+    second_dst: *mut u32,
+    second_val: u32,
+    third_dst: *mut u32,
+    third_val: u32,
 ) -> Result<(), ()> {
-    let a1 = p1 as usize;
-    let a2 = p2 as usize;
-    let a3 = p3 as usize;
-    if !validate_user_range(a1, 4) || !validate_user_range(a2, 4) || !validate_user_range(a3, 4) {
+    let first_addr = first_dst as usize;
+    let second_addr = second_dst as usize;
+    let third_addr = third_dst as usize;
+    if !validate_user_range(first_addr, 4)
+        || !validate_user_range(second_addr, 4)
+        || !validate_user_range(third_addr, 4)
+    {
         return Err(());
     }
-    let scope = UserCopyScope::enter_fast(a1, 4, false).ok_or(())?;
-    if unsafe { __zero_os_usercopy_put_u32(a1 as *mut u32, v1) } != 0 {
+    let scope = UserCopyScope::enter_fast(first_addr, 4, false).ok_or(())?;
+    if unsafe { __zero_os_usercopy_put_u32(first_addr as *mut u32, first_val) } != 0 {
         return Err(());
     }
-    scope.set_range(a2, 4);
-    if unsafe { __zero_os_usercopy_put_u32(a2 as *mut u32, v2) } != 0 {
+    scope.set_range(second_addr, 4);
+    if unsafe { __zero_os_usercopy_put_u32(second_addr as *mut u32, second_val) } != 0 {
         return Err(());
     }
-    scope.set_range(a3, 4);
-    if unsafe { __zero_os_usercopy_put_u32(a3 as *mut u32, v3) } != 0 {
+    scope.set_range(third_addr, 4);
+    if unsafe { __zero_os_usercopy_put_u32(third_addr as *mut u32, third_val) } != 0 {
         return Err(());
     }
     Ok(())
@@ -2006,18 +2009,23 @@ pub fn copy_to_user_u32_triple(
 
 /// Write two `u32` values to two user pointers under a single zero-CLI SMAP guard
 /// (used by `getcpu` to avoid 2× `stac`/`clac`).
-pub fn copy_to_user_u32_pair(p1: *mut u32, v1: u32, p2: *mut u32, v2: u32) -> Result<(), ()> {
-    let a1 = p1 as usize;
-    let a2 = p2 as usize;
-    if !validate_user_range(a1, 4) || !validate_user_range(a2, 4) {
+pub fn copy_to_user_u32_pair(
+    first_dst: *mut u32,
+    first_val: u32,
+    second_dst: *mut u32,
+    second_val: u32,
+) -> Result<(), ()> {
+    let first_addr = first_dst as usize;
+    let second_addr = second_dst as usize;
+    if !validate_user_range(first_addr, 4) || !validate_user_range(second_addr, 4) {
         return Err(());
     }
-    let scope = UserCopyScope::enter_fast(a1, 4, false).ok_or(())?;
-    if unsafe { __zero_os_usercopy_put_u32(a1 as *mut u32, v1) } != 0 {
+    let scope = UserCopyScope::enter_fast(first_addr, 4, false).ok_or(())?;
+    if unsafe { __zero_os_usercopy_put_u32(first_addr as *mut u32, first_val) } != 0 {
         return Err(());
     }
-    scope.set_range(a2, 4);
-    if unsafe { __zero_os_usercopy_put_u32(a2 as *mut u32, v2) } != 0 {
+    scope.set_range(second_addr, 4);
+    if unsafe { __zero_os_usercopy_put_u32(second_addr as *mut u32, second_val) } != 0 {
         return Err(());
     }
     Ok(())
@@ -2026,11 +2034,11 @@ pub fn copy_to_user_u32_pair(p1: *mut u32, v1: u32, p2: *mut u32, v2: u32) -> Re
 /// Read up to three optional `u64` words from user pointers under a single
 /// zero-CLI SMAP guard (used by 1-word `select`/`pselect6` for `fd_set` copy-in).
 pub fn copy_from_user_u64_opt_triple(
-    p1: *const u8,
-    p2: *const u8,
-    p3: *const u8,
+    first_src: *const u8,
+    second_src: *const u8,
+    third_src: *const u8,
 ) -> Result<(u64, u64, u64), ()> {
-    let ptrs = [p1 as usize, p2 as usize, p3 as usize];
+    let ptrs = [first_src as usize, second_src as usize, third_src as usize];
     for &addr in &ptrs {
         if addr != 0 && !validate_user_range(addr, 8) {
             return Err(());
@@ -2062,14 +2070,18 @@ pub fn copy_from_user_u64_opt_triple(
 /// Write up to three optional `u64` words to user pointers under a single
 /// zero-CLI SMAP guard (used by 1-word `select`/`pselect6` for `fd_set` write-back).
 pub fn copy_to_user_u64_opt_triple(
-    p1: *mut u8,
-    v1: u64,
-    p2: *mut u8,
-    v2: u64,
-    p3: *mut u8,
-    v3: u64,
+    first_dst: *mut u8,
+    first_val: u64,
+    second_dst: *mut u8,
+    second_val: u64,
+    third_dst: *mut u8,
+    third_val: u64,
 ) -> Result<(), ()> {
-    let entries = [(p1 as usize, v1), (p2 as usize, v2), (p3 as usize, v3)];
+    let entries = [
+        (first_dst as usize, first_val),
+        (second_dst as usize, second_val),
+        (third_dst as usize, third_val),
+    ];
     for &(addr, _) in &entries {
         if addr != 0 && !validate_user_range(addr, 8) {
             return Err(());
@@ -2106,7 +2118,7 @@ pub fn copy_to_user_u64_opt_triple(
 /// * `true` - Fault was in usercopy range; page_fault_handler may apply exception-table fixup
 /// * `false` - Not a user copy fault, handle normally
 ///
-/// # PID Binding (H-36 fix)
+/// # PID Binding
 ///
 /// Only returns true if the faulting process owns the active usercopy.
 /// This prevents incorrect fault attribution in SMP scenarios.
@@ -2139,13 +2151,13 @@ pub fn try_handle_usercopy_fault(fault_addr: usize) -> bool {
     start != 0 && fault_addr >= start && fault_addr < end
 }
 
-/// GAP-5 PI parity (review D2-1): whether a kernel-mode fault at `fault_addr`
+/// PI parity (review D2-1): whether a kernel-mode fault at `fault_addr`
 /// belongs to this CPU's active no-fault user access
 /// ([`read_user_u32_atomic_nofault`], [`compare_exchange_user_u32_nofault`]).
 /// The page-fault handler then takes the exception-table fixup at once,
 /// without resolving copy-on-write or demand faults.
 ///
-/// TD-USERCOPY-1 FIX: only a fault raised by those helpers' access
+/// Only a fault raised by those helpers' access
 /// instruction (`fault_ip`) qualifies. Another exception-table instruction
 /// faulting on the range while the flag is set takes the ordinary path, so its
 /// fault is resolved instead of turned into a spurious `EFAULT`.
@@ -2341,25 +2353,25 @@ pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
 
     // Validate that starting address is in user space
     let start_addr = src as usize;
-    // R159-10 FIX: Reject addresses below MMAP_MIN_ADDR, matching
+    // Reject addresses below MMAP_MIN_ADDR, matching
     // validate_user_range. Prevents reads near address zero with SMAP bypassed.
     if start_addr < MMAP_MIN_ADDR || start_addr >= USER_SPACE_TOP {
         return Err(());
     }
 
-    // R160-18 FIX: Fallible allocation (with_capacity is infallible).
+    // Fallible allocation (with_capacity is infallible).
     let mut result = Vec::new();
     if result.try_reserve(256).is_err() {
         return Err(());
     }
     let mut offset = 0usize;
 
-    // P1-7: Chunked SMAP windows for string copies.  Each chunk scopes its
+    // Chunked SMAP windows for string copies.  Each chunk scopes its
     // own UserAccessGuard (STAC/CLAC) and UserCopyGuard (per-CPU fault state).
     // Between chunks, interrupts are re-enabled and per-CPU state is cleared,
     // making task migration safe (same pattern as R109-1 fix for bulk copies).
     //
-    // R181-2 CONTRACT: this chunked copy is NOT an atomic snapshot of user
+    // CONTRACT: this chunked copy is NOT an atomic snapshot of user
     // memory. A concurrent thread that munmap/mmap-races or plain-stores into
     // the source range can make later chunks observe different content than
     // earlier chunks (a "hybrid" string). This is the same contract as Linux
@@ -2374,7 +2386,7 @@ pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
     // that need semantic validity (e.g. exec's argv/envp) MUST validate the
     // COPIED buffer, never re-read user memory (single-fetch rule).
     //
-    // R110-1 FIX: Copy bytes into a stack-local buffer inside the SMAP window,
+    // Copy bytes into a stack-local buffer inside the SMAP window,
     // then extend the Vec *outside* the window.  This avoids heap allocation
     // (Vec growth/realloc) while interrupts are disabled and SMAP is bypassed.
     while offset < MAX_CSTRING_LEN {
@@ -2403,7 +2415,7 @@ pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
                     _ => return Err(()),
                 };
 
-                // H-26 FIX: Read using exception-safe helper
+                // Read using exception-safe helper
                 let mut byte = 0u8;
                 unsafe { copy_byte_from_user(&mut byte as *mut u8, byte_addr as *const u8) }?;
 
@@ -2419,7 +2431,7 @@ pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
             // Guards dropped here: CLAC executed, interrupts re-enabled.
         }
 
-        // R161-5 FIX: Fallible allocation before extend. The initial
+        // Fallible allocation before extend. The initial
         // try_reserve(256) only covers the first 256 bytes; strings up to
         // MAX_CSTRING_LEN (4096) caused infallible Vec growth via
         // extend_from_slice, which panics under OOM.
@@ -2567,7 +2579,7 @@ impl<T: Copy> UserPtr<T> {
             .checked_mul(elem_size as isize)
             .ok_or(UsercopyError)?;
 
-        // R161-I1 FIX: Use checked_neg to avoid overflow on isize::MIN
+        // Use checked_neg to avoid overflow on isize::MIN
         let new_addr = if offset_bytes >= 0 {
             self.addr().checked_add(offset_bytes as usize)
         } else {
@@ -2863,7 +2875,7 @@ pub fn strncpy_from_user(dst: &mut [u8], src: UserPtr<u8>) -> Result<usize, User
     let dst_ptr = dst.as_mut_ptr();
     let mut offset = 0usize;
 
-    // P1-7: Chunked SMAP windows for string copies.  Each chunk scopes its
+    // Chunked SMAP windows for string copies.  Each chunk scopes its
     // own UserAccessGuard (STAC/CLAC) and UserCopyGuard (per-CPU fault state).
     // Between chunks, interrupts are re-enabled and per-CPU state is cleared,
     // making task migration safe (same pattern as R109-1 fix for bulk copies).
@@ -2886,7 +2898,7 @@ pub fn strncpy_from_user(dst: &mut [u8], src: UserPtr<u8>) -> Result<usize, User
                 _ => return Err(UsercopyError),
             };
 
-            // H-26 FIX: Read using exception-safe helper
+            // Read using exception-safe helper
             unsafe { copy_byte_from_user(dst_ptr.add(i), byte_addr as *const u8) }
                 .map_err(|_| UsercopyError)?;
 
@@ -2914,7 +2926,7 @@ mod robust_usercopy_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn ksa002_cmpxchg_mapped_success_and_mismatch() {
+    fn cmpxchg_mapped_success_and_mismatch() {
         let mut word = u32::MAX;
         let observed = unsafe { __zero_os_usercopy_cmpxchg_u32(&mut word, u32::MAX, 17) };
         assert_eq!(observed, u64::from(u32::MAX));
@@ -2928,7 +2940,7 @@ mod robust_usercopy_tests {
     }
 
     #[test]
-    fn td_usercopy_1_nofault_arm_matches_only_the_access_instructions() {
+    fn usercopy_nofault_arm_matches_only_the_access_instructions() {
         let get_u32 = __zero_os_usercopy_get_u32 as *const () as usize;
         let cmpxchg_u32 = __zero_os_usercopy_cmpxchg_u32 as *const () as usize;
         // Bind to assembler labels rather than an assumed instruction length.
@@ -2964,7 +2976,7 @@ mod robust_usercopy_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn c3_put_u32_writes_only_the_destination_word() {
+    fn put_u32_writes_only_the_destination_word() {
         for value in [0, 0x501, u32::MAX] {
             let mut words = [17u32, !value, 23];
             // SAFETY: the destination is a live, aligned, writable u32.
@@ -2978,7 +2990,7 @@ mod robust_usercopy_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn c3_put_u32_publishes_whole_words_under_contention() {
+    fn put_u32_publishes_whole_words_under_contention() {
         extern crate std;
         use core::sync::atomic::AtomicU32;
         use std::{sync::Barrier, thread};
@@ -3009,7 +3021,7 @@ mod robust_usercopy_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn issue109_4_2_copy_bytes_mapped_sizes_and_alignments() {
+    fn copy_bytes_mapped_sizes_and_alignments() {
         let mut src = [0u8; 4096 + 31];
         for (i, byte) in src.iter_mut().enumerate() {
             *byte = ((i * 73) ^ (i >> 3) ^ 0x5A) as u8;
@@ -3036,14 +3048,14 @@ mod robust_usercopy_tests {
             assert!(dst[..dst_off].iter().all(|&b| b == 0xCC));
             assert!(dst[dst_off + len..].iter().all(|&b| b == 0xCC));
         }
-        // Also verify copy_bytes is NOT matched by nofault_access_ip (TD-USERCOPY-1).
+        // Also verify copy_bytes is NOT matched by nofault_access_ip.
         assert!(!nofault_access_ip(
             __zero_os_usercopy_copy_bytes as *const () as usize
         ));
     }
 
     #[test]
-    fn issue109_4_2_boot_root_guard_rejects_boot_and_untracked_cr3() {
+    fn boot_root_guard_rejects_boot_and_untracked_cr3() {
         assert!(!is_user_address_space_active(0, 0));
         assert!(!is_user_address_space_active(0, 0x10_0000));
         assert!(!is_user_address_space_active(0x10_0000, 0));
@@ -3057,7 +3069,7 @@ mod robust_usercopy_tests {
     }
 
     #[test]
-    fn issue109_4_2_validate_user_range_rejects_boundaries_and_overflow() {
+    fn validate_user_range_rejects_boundaries_and_overflow() {
         assert!(!validate_user_range(0, 1));
         assert!(!validate_user_range(MMAP_MIN_ADDR - 1, 1));
         assert!(validate_user_range(MMAP_MIN_ADDR, 0));

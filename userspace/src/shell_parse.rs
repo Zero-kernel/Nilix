@@ -5,7 +5,7 @@
 /// `Some(&[])` denotes bare `ls` (current directory), while a non-empty slice
 /// is the requested path.  Argument-taking forms are recognized before the
 /// bare command so a separating whitespace byte cannot be mistaken for the
-/// end of the command (U56-1).
+/// end of the command.
 pub fn ls_args(command: &[u8]) -> Option<&[u8]> {
     if command.len() >= 3
         && command[0] == b'l'

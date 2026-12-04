@@ -16,7 +16,7 @@ pub(crate) fn allocate_fs_id() -> Result<u64, FsError> {
 }
 
 fn allocate_from(next: &AtomicU64) -> Result<u64, FsError> {
-    // KSA-007: one atomic sequence for all filesystem types. Publication of the
+    // One atomic sequence for all filesystem types. Publication of the
     // filesystem itself uses its Arc/locks; this atomic only establishes uniqueness.
     next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
         (id <= MAX_FS_ID).then(|| id + 1)

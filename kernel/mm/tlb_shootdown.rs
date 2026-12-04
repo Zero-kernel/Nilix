@@ -71,7 +71,7 @@ pub struct TlbShootdownStats {
     pub range_flushes: u64,
     /// Number of pages flushed in range operations
     pub pages_flushed: u64,
-    /// R106-5: Number of times mailbox saturation forced a full-flush fallback
+    /// Number of times mailbox saturation forced a full-flush fallback
     pub coalesced_fallbacks: u64,
     /// C3 E1 (#90): target scans that found a CPU running the modified CR3
     /// (Issue #109 §1.2: also counts targeted scans that proved 0 remote CPUs
@@ -91,7 +91,7 @@ pub struct TlbShootdownStats {
 static STATS_FULL_FLUSHES: AtomicU64 = AtomicU64::new(0);
 static STATS_RANGE_FLUSHES: AtomicU64 = AtomicU64::new(0);
 static STATS_PAGES_FLUSHED: AtomicU64 = AtomicU64::new(0);
-/// R106-5: Counter for mailbox saturation fallbacks
+/// Counter for mailbox saturation fallbacks
 static STATS_COALESCED_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 #[allow(dead_code)]
@@ -104,7 +104,7 @@ static NEXT_SHOOTDOWN_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 fn next_shootdown_generation() -> u64 {
-    // R180-12 FIX: never wrap the generation into the queue's zero sentinel.
+    // Never wrap the generation into the queue's zero sentinel.
     // A wrapped value would remain indistinguishable from an unpublished entry
     // and could wedge the IPI handler or make completion accounting ambiguous.
     NEXT_SHOOTDOWN_GEN
@@ -133,7 +133,7 @@ impl AlignedActiveCr3 {
     }
 }
 
-/// RF178-33: allocation-free record of the canonical kernel CR3 root currently
+/// allocation-free record of the canonical kernel CR3 root currently
 /// active on each CPU.
 ///
 /// A fixed array avoids `CpuLocal` first-touch initialization in IRQ-return
@@ -355,7 +355,7 @@ fn is_invpcid_available() -> bool {
 
 /// Check if CR4.PCIDE is enabled on the current CPU (CR4 bit 17).
 ///
-/// R74-1 Enhancement: The `mm` crate cannot depend on the `security` crate's
+/// Enhancement: The `mm` crate cannot depend on the `security` crate's
 /// `is_pcid_enabled()` helper (would create cyclic dependency), so we read
 /// CR4 directly. This is a CPU-local check and doesn't require synchronization.
 #[inline]
@@ -396,7 +396,7 @@ fn is_pcid_enabled() -> bool {
 /// - All kernel mappings must remain valid throughout
 /// - Intel SDM requirement: CR3[11:0] must be 0 when toggling CR4.PCIDE
 ///
-/// R114-4 FIX: Callers MUST ensure interrupts are disabled. An interrupt between
+/// Callers MUST ensure interrupts are disabled. An interrupt between
 /// CR4.PCIDE clear (step 2) and restore (step 4) would find inconsistent CR3/CR4
 /// state, potentially corrupting page translation or causing a context switch with
 /// PCID disabled. Debug assertion enforces this contract.
@@ -407,7 +407,7 @@ fn is_pcid_enabled() -> bool {
 /// sequence. The window is extremely small (4 control register writes).
 #[inline]
 unsafe fn flush_all_pcid_without_invpcid() {
-    // R114-4 FIX: Assert interrupts are disabled to catch contract violations in debug builds.
+    // Assert interrupts are disabled to catch contract violations in debug builds.
     debug_assert!(
         !x86_64::instructions::interrupts::are_enabled(),
         "flush_all_pcid_without_invpcid: interrupts must be disabled during CR3/CR4 manipulation"
@@ -489,7 +489,7 @@ pub fn flush_page_local(addr: VirtAddr) {
 /// 2. **PCID enabled, no INVPCID**: Toggle CR4.PCIDE to flush all PCIDs
 /// 3. **No PCID**: Standard CR3 reload (fastest, no PCID tracking overhead)
 ///
-///    R115-4 FIX: Made `pub` to allow other kernel crates (security, arch) to use
+///    Made `pub` to allow other kernel crates (security, arch) to use
 ///    the PCID-aware flush path instead of raw `tlb::flush_all()`.
 ///
 /// This is the **single flush API** that all kernel code should use for local
@@ -502,11 +502,11 @@ pub fn flush_all_local() {
         // Most efficient path - single instruction
         unsafe { invpcid_all_nonglobal() };
     } else if is_pcid_enabled() {
-        // R74-1 Enhancement: PCID without INVPCID
+        // Enhancement: PCID without INVPCID
         // Toggle CR4.PCIDE to invalidate all PCID-tagged translations
         // More expensive (4 control register writes) but necessary for correctness
         //
-        // R114-4 FIX: Wrap in without_interrupts() to satisfy the IRQ-disabled contract.
+        // Wrap in without_interrupts() to satisfy the IRQ-disabled contract.
         // An interrupt during CR3/CR4 manipulation would find inconsistent page translation
         // state, potentially causing page faults or TLB corruption in the interrupt handler.
         x86_64::instructions::interrupts::without_interrupts(|| {
@@ -965,7 +965,7 @@ struct TargetSelection {
 /// Pure target-CPU selection logic shared by production shootdowns and hosted
 /// unit tests (Issue #109 §1.2).
 ///
-/// # Safety Contract (RF178-33)
+/// # Safety Contract
 ///
 /// Caller must have issued `fence(Ordering::SeqCst)` after mutating PTEs and
 /// before invoking `read_active_cr3` (which must load with `Ordering::SeqCst`).
@@ -1030,7 +1030,7 @@ fn select_target_cpus_from_state(
 
 /// Collect target CPUs for TLB shootdown based on address space tracking.
 ///
-/// RF178-33 + Issue #109 §1.2: Uses a sparse scan over `online_cpu_mask()` of
+/// + Issue #109 §1.2: Uses a sparse scan over `online_cpu_mask()` of
 /// 64B-aligned per-CPU `SeqCst` CR3 snapshots. When every remote online CPU is
 /// tracked on a different non-zero CR3 (and PCID=0/NOFLUSH=0 holds), returns an
 /// empty `CpuMask` (0 remote IPIs) instead of broadcasting. Untracked (`0`)
@@ -1159,7 +1159,7 @@ fn enqueue_mailbox(mailbox: &TlbShootdownMailbox, cr3: u64, start: u64, len: u64
                 );
             }
             if spins >= MAILBOX_WAIT_SPINS {
-                // R106-5 FIX: Graceful fallback instead of panic.
+                // Graceful fallback instead of panic.
                 // Under runtime pressure (rapid mmap/munmap), signal the caller
                 // to perform a full TLB flush rather than crashing the kernel.
                 klog!(
@@ -1189,7 +1189,7 @@ fn post_requests(targets: CpuMask, cr3: u64, start: u64, len: u64) -> (CpuMask, 
     let mut fallback_cpus = CpuMask::empty();
     let mut target_tickets = [0u64; 64];
     for cpu in targets.iter() {
-        // R94-8 FIX: A target CPU MUST have an initialized mailbox. If it doesn't,
+        // A target CPU MUST have an initialized mailbox. If it doesn't,
         // this is a critical per-CPU initialization failure that would silently skip
         // TLB flushes, risking use-after-free from stale TLB entries.
         let mailbox = mailbox_for_cpu(cpu).unwrap_or_else(|| {
@@ -1202,7 +1202,7 @@ fn post_requests(targets: CpuMask, cr3: u64, start: u64, len: u64) -> (CpuMask, 
         if let Some(ticket) = enqueue_mailbox(mailbox, cr3, start, len) {
             target_tickets[cpu] = ticket;
         } else {
-            // R106-5 + Issue #109 §1.1 (H2): Queue saturated for this CPU.
+            // + Issue #109 §1.1 (H2): Queue saturated for this CPU.
             // Atomically mint a strictly-increasing per-mailbox fallback epoch
             // so concurrent MPSC saturated senders can never suffer an
             // out-of-order global generation race on `ack_gen`.
@@ -1251,11 +1251,11 @@ fn wait_for_acks(dispatch: &ShootdownDispatch) -> bool {
             let is_fallback = (dispatch.fallback_cpus.0 & (1u64 << cpu)) != 0;
             mailbox_for_cpu(cpu)
                 .map(|m| target_mailbox_completed(m, dispatch.target_tickets[cpu], is_fallback))
-                // R93-9 FIX: Fail-closed - missing mailbox means NOT acked
+                // Fail-closed - missing mailbox means NOT acked
                 .unwrap_or(false)
         });
         if all_acked {
-            // R175 D0-CROSS-2 FIX: Explicit Release fence ensures all prior writes
+            // Explicit Release fence ensures all prior writes
             // (including the Acquire-synchronized TLB flush side effects) are visible
             // globally before caller proceeds to deallocate frames. Required for
             // non-TSO architectures (ARM, RISC-V) and formal verification soundness.
@@ -1279,7 +1279,7 @@ fn get_unacked_cpus(dispatch: &ShootdownDispatch) -> CpuMask {
         let is_fallback = (dispatch.fallback_cpus.0 & (1u64 << cpu)) != 0;
         let done = mailbox_for_cpu(cpu)
             .map(|m| target_mailbox_completed(m, dispatch.target_tickets[cpu], is_fallback))
-            // R93-9 FIX: Fail-closed - missing mailbox means NOT acked
+            // Fail-closed - missing mailbox means NOT acked
             .unwrap_or(false);
         if !done {
             unacked.insert(cpu);
@@ -1350,7 +1350,7 @@ fn warn_timeout(dispatch: &ShootdownDispatch) {
 struct ShootdownDispatch {
     targets: CpuMask,
     generation: u64,
-    /// R106-5: CPUs that couldn't be enqueued (mailbox full); need full-flush fallback
+    /// CPUs that couldn't be enqueued (mailbox full); need full-flush fallback
     fallback_cpus: CpuMask,
     /// Issue #109 §1.1 (H2): per-target completion ticket (`head >= ticket` for
     /// queued entries, `ack_gen >= ticket` for saturated fallbacks).
@@ -1358,7 +1358,7 @@ struct ShootdownDispatch {
 }
 
 fn dispatch_shootdown_for_cr3(target_cr3: u64, start: u64, len: u64) -> Option<ShootdownDispatch> {
-    // R68 optimization: Use per-address-space tracking to target only relevant CPUs.
+    // optimization: Use per-address-space tracking to target only relevant CPUs.
     // target_cr3 == 0 deliberately broadcasts to every online CPU for shared
     // kernel mappings that are reachable through multiple distinct CR3 roots.
     let targets = collect_target_cpus(target_cr3);
@@ -1376,7 +1376,7 @@ fn dispatch_shootdown_for_cr3(target_cr3: u64, start: u64, len: u64) -> Option<S
     let generation = next_shootdown_generation();
 
     // Post requests to all target mailboxes. Under mailbox saturation this may
-    // return a list of CPUs that need a full-flush fallback (R106-5).
+    // return a list of CPUs that need a full-flush fallback.
     let (fallback_cpus, target_tickets) = post_requests(targets, target_cr3, start, len);
 
     // Send IPIs to wake up targets
@@ -1431,7 +1431,7 @@ fn flush_range_local(start: u64, len: u64) {
     if len == 0 {
         return;
     }
-    // R188-U26-3 FIX: normalize at the callee boundary.  Release callers may
+    // Normalize at the callee boundary.  Release callers may
     // provide an unaligned start/length; a debug-only assertion previously
     // caused the final partial page to be skipped in production.
     let aligned_start = start & !(PAGE_SIZE - 1);
@@ -1455,7 +1455,7 @@ fn flush_range_local(start: u64, len: u64) {
     }
 }
 
-/// P2-7 FIX: Pin execution to a stable CPU for TLB shootdown operations.
+/// Pin execution to a stable CPU for TLB shootdown operations.
 ///
 /// Under eventual preemption/migration support, a task performing a TLB
 /// shootdown could migrate between dispatching IPIs and ACKing its own
@@ -1567,7 +1567,7 @@ pub fn flush_current_as_all() {
 /// Flush non-global translations on every online CPU, independent of the CR3
 /// currently active on that CPU.
 ///
-/// R180-12 FIX: per-process kernel stacks live in shared high-half page-table
+/// per-process kernel stacks live in shared high-half page-table
 /// subtrees copied into many kernel and KPTI roots. Targeting only CPUs whose
 /// active CR3 equals the caller's root can leave a stale translation under a
 /// different root. A `target_cr3 == 0` mailbox request makes every receiver do
@@ -1578,7 +1578,7 @@ pub fn flush_all_address_spaces() {
 }
 
 fn flush_all_impl(broadcast: bool) {
-    // P2-7 FIX: Pin to a stable CPU for the entire shootdown operation.
+    // Pin to a stable CPU for the entire shootdown operation.
     let _pin = ShootdownCpuPin::new();
 
     assert_single_core_mode();
@@ -1607,7 +1607,7 @@ fn flush_all_impl(broadcast: bool) {
     if let Some(ref dispatch) = shoot {
         // Get sender for retry
         if let Some(sender) = tlb_ipi_sender() {
-            // R68-5 FIX: TLB shootdown failure is FATAL - stale TLB entries are unacceptable.
+            // TLB shootdown failure is FATAL - stale TLB entries are unacceptable.
             if !wait_for_acks_with_retry(dispatch, sender) {
                 let unacked = get_unacked_cpus(dispatch);
                 panic!(
@@ -1662,7 +1662,7 @@ pub fn flush_current_as_range(start: VirtAddr, len: usize) {
             len: aligned_len,
             pages,
         } => {
-            // P2-7 FIX: Pin to a stable CPU for the entire range shootdown.
+            // Pin to a stable CPU for the entire range shootdown.
             let _pin = ShootdownCpuPin::new();
 
             if can_use_single_mm_local_flush(_pin.cpu_id()) {
@@ -1674,7 +1674,7 @@ pub fn flush_current_as_range(start: VirtAddr, len: usize) {
             // Dispatch to remote CPUs
             let shoot = dispatch_shootdown(_pin.cpu_id(), aligned_start, aligned_len);
 
-            // R106-5: Check if any target CPU's mailbox was saturated
+            // Check if any target CPU's mailbox was saturated
             let needs_full_flush_fallback = shoot
                 .as_ref()
                 .map(|s| !s.fallback_cpus.is_empty())
@@ -1691,7 +1691,7 @@ pub fn flush_current_as_range(start: VirtAddr, len: usize) {
             if let Some(ref dispatch) = shoot {
                 // Get sender for retry
                 if let Some(sender) = tlb_ipi_sender() {
-                    // R68-5 FIX: Range flush ACK failure is also fatal.
+                    // Range flush ACK failure is also fatal.
                     // Same reasoning as flush_current_as_all - cannot allow stale TLB.
                     if !wait_for_acks_with_retry(dispatch, sender) {
                         let unacked = get_unacked_cpus(dispatch);
@@ -1704,7 +1704,7 @@ pub fn flush_current_as_range(start: VirtAddr, len: usize) {
                 }
             }
 
-            // R106-5: Track stats based on whether fallback was used
+            // Track stats based on whether fallback was used
             if needs_full_flush_fallback {
                 STATS_FULL_FLUSHES.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -1864,7 +1864,7 @@ pub fn handle_shootdown_ipi() {
         let len = entry.len.load(Ordering::Relaxed);
         let start = entry.start.load(Ordering::Relaxed);
 
-        // R74-1 FIX: Always invalidate TLB before ACKing.
+        // Always invalidate TLB before ACKing.
         //
         // With PCID enabled, a CPU may have stale TLB entries for an address space
         // it previously ran but is not currently running. If we only flush when
@@ -1881,7 +1881,7 @@ pub fn handle_shootdown_ipi() {
             // Target address space is currently active - range flush is safe
             flush_range_local(start, len);
         } else {
-            // R74-1 FIX: Target address space not currently running here.
+            // Target address space not currently running here.
             // We may have stale entries from a previous execution of this CR3.
             // Flush all non-global entries (all PCIDs) to ensure no stale
             // translations survive. This is more expensive but necessary for
@@ -1897,7 +1897,7 @@ pub fn handle_shootdown_ipi() {
         mailbox.head.store(head + 1, Ordering::Release);
     }
 
-    // R106-5 FIX: Implicit full-flush fallback for saturated mailbox.
+    // Implicit full-flush fallback for saturated mailbox.
     // When a requester couldn't enqueue (queue full), it advanced request_gen
     // without a queue entry. Detect this case and perform a full flush.
     let requested = mailbox.request_gen.load(Ordering::Acquire);
@@ -1908,7 +1908,7 @@ pub fn handle_shootdown_ipi() {
     }
 }
 
-/// ST-K2-P2(b): drains that delivered at least one acknowledgement from a #PF
+/// Drains that delivered at least one acknowledgement from a #PF
 /// Busy return (guest oracle builds only).
 #[cfg(feature = "syscall_test")]
 static ACKS_FROM_FAULT_DRAIN: AtomicU64 = AtomicU64::new(0);
@@ -1940,7 +1940,7 @@ pub fn drain_from_fault() {
     }
 }
 
-/// ST-K2-P2(b): see [`drain_from_fault`].
+/// See [`drain_from_fault`].
 #[cfg(feature = "syscall_test")]
 pub fn acks_from_fault_drain() -> u64 {
     ACKS_FROM_FAULT_DRAIN.load(Ordering::Acquire)

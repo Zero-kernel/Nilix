@@ -1,4 +1,4 @@
-//! N4.3: Linux-compatible `eventfd(2)`, `timerfd(2)`, and `signalfd(2)` core engines.
+//! Linux-compatible `eventfd(2)`, `timerfd(2)`, and `signalfd(2)` core engines.
 //!
 //! All three descriptors integrate directly with Nilix's unified [`WaitKey`]
 //! notification hub so `poll(2)`, `select(2)`, `epoll_wait(2)`, and blocking
@@ -1854,7 +1854,7 @@ pub fn close_pidfd(id: u64) {
 }
 
 // ============================================================================
-// Hosted Unit Tests (N4.3)
+// Hosted Unit Tests
 // ============================================================================
 
 #[cfg(test)]
@@ -1862,7 +1862,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn n4_3_eventfd_normal_semaphore_overflow_and_efault_rollback() {
+    fn eventfd_normal_semaphore_overflow_and_efault_rollback() {
         mm::publish_heap_budgets();
 
         // 1. Normal mode: initval=3, add 4 => read returns 7, then EAGAIN.
@@ -1929,7 +1929,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_3_timerfd_oneshot_periodic_overrun_disarm_and_abstime() {
+    fn timerfd_oneshot_periodic_overrun_disarm_and_abstime() {
         mm::publish_heap_budgets();
 
         // Invalid clock rejected with EINVAL.
@@ -1981,7 +1981,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_3_signalfd_lifecycle_mask_and_siginfo_wire_layout() {
+    fn signalfd_lifecycle_mask_and_siginfo_wire_layout() {
         mm::publish_heap_budgets();
 
         // SIGKILL (bit 8) and SIGSTOP (bit 18) must be stripped from mask.
@@ -2023,7 +2023,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_3_timerfd_realtime_past_abstime_and_lazy_poll_wake() {
+    fn timerfd_realtime_past_abstime_and_lazy_poll_wake() {
         mm::publish_heap_budgets();
 
         // Advance monotonic clock to >= 5ms and seed a wall-clock offset of 100s
@@ -2065,7 +2065,7 @@ mod tests {
     }
 
     #[test]
-    fn wave3_pidfd_lifecycle_and_generation_readiness() {
+    fn pidfd_lifecycle_and_generation_readiness() {
         mm::publish_heap_budgets();
 
         // PidFd referencing a non-existent/reaped PID reports POLLIN | POLLHUP.

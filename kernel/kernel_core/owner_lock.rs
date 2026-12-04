@@ -1,4 +1,4 @@
-//! ST-K2-P2(a): a spin mutex that records which CPU holds it.
+//! A spin mutex that records which CPU holds it.
 //!
 //! Exception context reads the record to tell its own CPU's hold apart from
 //! another CPU's. A guard held by the interrupted context on the same CPU can
@@ -545,7 +545,7 @@ mod tests {
     use core::mem::MaybeUninit;
 
     #[test]
-    fn st_k2_p2_owner_is_recorded_while_held_and_cleared_on_release() {
+    fn owner_is_recorded_while_held_and_cleared_on_release() {
         let lock = OwnerCpuMutex::new(7u32);
         assert!(!lock.held_by_current_cpu());
         {
@@ -562,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn st_k2_p2_nested_try_lock_fails_and_names_this_cpu() {
+    fn nested_try_lock_fails_and_names_this_cpu() {
         // The reentry signature the shared-fault path diagnoses: a try-lock
         // that fails while the record names the CPU that is asking.
         let lock = OwnerCpuMutex::new(());

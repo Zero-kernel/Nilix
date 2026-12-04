@@ -74,7 +74,7 @@ extern crate drivers;
 #[macro_use]
 extern crate klog;
 
-// R94-13 FIX: Prevent accidentally shipping identity-domain pass-through.
+// Prevent accidentally shipping identity-domain pass-through.
 // VT-d pass-through allows devices to DMA into arbitrary physical memory.
 // This feature is intended for debugging only and must never reach production.
 #[cfg(all(feature = "unsafe_identity_passthrough", not(debug_assertions)))]
@@ -137,8 +137,8 @@ pub(crate) const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 pub(crate) const PCI_VENDOR_INVALID: u16 = 0xFFFF;
 
 /// Lock for PCI configuration space access serialization.
-/// R86-2 FIX: Prevents concurrent read-modify-write races.
-/// R161-15 FIX: Made public so block/pci.rs can share the same lock.
+/// Prevents concurrent read-modify-write races.
+/// Made public so block/pci.rs can share the same lock.
 pub static PCI_CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
 // ============================================================================
@@ -157,7 +157,7 @@ static IOMMU_INIT_DONE: AtomicBool = AtomicBool::new(false);
 /// Single-writer guard for the fallible multi-stage initialization transaction.
 static IOMMU_INIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// R90-1 FIX: Whether a previous initialization attempt failed.
+/// Whether a previous initialization attempt failed.
 ///
 /// Once set, all subsequent IOMMU operations will fail-closed.
 /// This prevents DMA bypass when init fails (e.g., DMAR not found, parse error).
@@ -180,8 +180,8 @@ static FAULT_UNIT_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Registry of domains.
 static DOMAINS: Lazy<RwLock<AdmittedVec<Arc<Domain>>>> =
     Lazy::new(|| RwLock::new(AdmittedVec::new(HeapClass::Device)));
-// R163-I8 FIX: Monotonic domain ID counter independent of Vec length.
-// R165-8 FIX: Start at 1, not 0. KERNEL_DOMAIN_ID = 0 is registered at init()
+// Monotonic domain ID counter independent of Vec length.
+// Start at 1, not 0. KERNEL_DOMAIN_ID = 0 is registered at init()
 // WITHOUT advancing this counter, so a base of 0 made the first create_domain()/
 // create_vm_domain() return id 0 — aliasing the kernel DMA isolation domain
 // (first-match lookups would then resolve a VM passthrough domain to the kernel
@@ -377,7 +377,7 @@ pub fn init(rsdp_phys: u64) -> IommuResult<u32> {
         return Err(IommuError::NotInitialized);
     }
 
-    // RF180-31: close the entire public init window before firmware parsing.
+    // close the entire public init window before firmware parsing.
     // DMA allocation rejects while Probing and rechecks under the same gate
     // after physical allocation, so no in-flight legacy buffer can cross into
     // a present or malformed-IOMMU initialization attempt.
@@ -428,7 +428,7 @@ pub fn init(rsdp_phys: u64) -> IommuResult<u32> {
 }
 
 fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
-    // R90-1 FIX: Prevent double init and fail closed after a previous failure.
+    // Prevent double init and fail closed after a previous failure.
     // Check both flags with Acquire ordering to ensure visibility.
     if IOMMU_INIT_DONE.load(Ordering::Acquire) || IOMMU_INIT_FAILED.load(Ordering::Acquire) {
         return Err(IommuError::NotInitialized);
@@ -441,14 +441,14 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         Ok(d) => d,
         Err(DmarError::NotFound) => {
             klog_always!("[IOMMU] No DMAR table found - IOMMU not available");
-            // R90-1 NOTE: No IOMMU hardware present - allow legacy bypass.
+            // NOTE: No IOMMU hardware present - allow legacy bypass.
             // The outer single-writer wrapper publishes INIT_DONE after this
             // attempt has completely returned.
             return Err(IommuError::NoDmarTable);
         }
         Err(e) => {
             klog!(Error, "[IOMMU] DMAR table parse error: {:?}", e);
-            // R90-1 FIX: DMAR exists but parse failed - fail-closed
+            // DMAR exists but parse failed - fail-closed
             let hooks_ready = install_fail_closed_dma_hooks().is_ok();
             IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
             return if hooks_ready {
@@ -461,7 +461,7 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
 
     let mut publication_phase = InitPublicationPhase::PrivateReady;
 
-    // RF180-30 FIX: a valid DMAR table commits the boot to fail-closed DMA.
+    // A valid DMAR table commits the boot to fail-closed DMA.
     // Install hooks before any fallible unit/domain construction so a racing
     // allocator cannot take the legacy no-hook path after hardware presence is
     // established. No-DMAR returns above and deliberately retains legacy mode.
@@ -505,7 +505,7 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
     for drhd in dmar.drhd_iter() {
         match VtdUnit::try_new_arc(drhd) {
             Ok(unit) => {
-                // F.3: Setup interrupt remapping if supported/required
+                // Setup interrupt remapping if supported/required
                 match unit.setup_interrupt_remapping(ir_required) {
                     Ok(enabled) => {
                         if enabled {
@@ -567,12 +567,12 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
 
     if count as usize != dmar.drhd_count() {
         klog!(Error, "[IOMMU] Incomplete DRHD construction");
-        // R90-1 FIX: Mark init as failed to prevent bypass
+        // Mark init as failed to prevent bypass
         IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
         return Err(IommuError::HardwareInitFailed);
     }
 
-    // R94-13 FIX: Select a common AGAW (address width) supported by all units.
+    // Select a common AGAW (address width) supported by all units.
     // Prefer 48-bit (4-level) when available, fall back to 39-bit (3-level).
     // CAP.SAGAW bits use the context AW encoding: bit 1 = 39, bit 2 = 48.
     // Domain implements only those two widths; do not select an unsupported one.
@@ -591,7 +591,7 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
 
     drop(units);
 
-    // R94-13 FIX: Use a translated (page-table) kernel domain instead of
+    // Use a translated (page-table) kernel domain instead of
     // identity/pass-through. This ensures devices can only DMA to explicitly
     // mapped physical memory, preventing unrestricted access to all of RAM.
     //
@@ -755,7 +755,7 @@ pub fn unit_count() -> u32 {
 /// silently allowing unprotected DMA. Now returns `NotAvailable` to force callers
 /// to explicitly acknowledge the lack of DMA isolation.
 fn ensure_iommu_ready() -> IommuResult<()> {
-    // R90-1 FIX: Fail closed if init has failed
+    // Fail closed if init has failed
     if IOMMU_INIT_FAILED.load(Ordering::Acquire) {
         return Err(IommuError::NotInitialized);
     }
@@ -769,7 +769,7 @@ fn ensure_iommu_ready() -> IommuResult<()> {
         return Err(IommuError::NotInitialized);
     }
 
-    // R94-14 FIX: No IOMMU hardware present - fail closed instead of silent bypass.
+    // No IOMMU hardware present - fail closed instead of silent bypass.
     // Callers must explicitly handle the NotAvailable case if they want to proceed
     // without DMA isolation (e.g., on legacy hardware or VMs without IOMMU).
     Err(IommuError::NotAvailable)
@@ -786,7 +786,7 @@ fn ensure_iommu_ready() -> IommuResult<()> {
 /// # Returns
 ///
 /// * `Ok(())` - Device successfully attached to IOMMU
-/// * `Err(IommuError::NotAvailable)` - No IOMMU hardware present (R94-14)
+/// * `Err(IommuError::NotAvailable)` - No IOMMU hardware present
 /// * `Err(IommuError)` - Other attachment failures
 ///
 /// # R94-14 FIX: Explicit IOMMU Availability Signaling
@@ -802,7 +802,7 @@ fn ensure_iommu_ready() -> IommuResult<()> {
 pub fn attach_device(device: PciDeviceId) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // R94-14 FIX: Removed silent Ok(()) bypass when IOMMU_UNIT_COUNT == 0.
+    // Removed silent Ok(()) bypass when IOMMU_UNIT_COUNT == 0.
     // ensure_iommu_ready() now returns NotAvailable in that case, so we only
     // reach here if IOMMU is actually enabled and ready.
 
@@ -883,7 +883,7 @@ pub fn attach_device_to_domain(device: PciDeviceId, domain_id: DomainId) -> Iomm
 pub fn detach_device(device: PciDeviceId) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // R96-6 FIX: Removed dead code - ensure_iommu_ready() already returns
+    // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     detach_device_from_domain(device, KERNEL_DOMAIN_ID)
@@ -915,7 +915,7 @@ pub fn detach_device_from_domain(device: PciDeviceId, domain_id: DomainId) -> Io
         return Err(IommuError::VmDomainRequiresTransaction);
     }
 
-    // R96-6 FIX: Removed dead code - ensure_iommu_ready() already returns
+    // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     // Find the IOMMU unit responsible for this device
@@ -977,7 +977,7 @@ pub fn map_range(
 ) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // R96-6 FIX: Removed dead code - ensure_iommu_ready() already returns
+    // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0, so the legacy bypass
     // check was unreachable and contradicted our fail-closed design.
 
@@ -1024,7 +1024,7 @@ pub fn map_range(
 pub fn unmap_range(domain_id: DomainId, iova: u64, size: usize) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // R96-6 FIX: Removed dead code - ensure_iommu_ready() already returns
+    // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0, so the legacy bypass
     // check was unreachable and contradicted our fail-closed design.
 
@@ -1059,7 +1059,7 @@ pub fn unmap_range(domain_id: DomainId, iova: u64, size: usize) -> IommuResult<(
 /// * `Ok(domain_id)` - New domain ID
 /// * `Err(IommuError)` - Domain creation failed
 pub fn create_domain(domain_type: DomainType) -> IommuResult<DomainId> {
-    // R169-L6 FIX: Fail closed if the IOMMU is disabled / init-failed, mirroring
+    // Fail closed if the IOMMU is disabled / init-failed, mirroring
     // create_vm_domain and the other gated entry points — never register a
     // domain for a dead/uninitialized IOMMU (a fail-open precondition gap).
     ensure_iommu_ready()?;
@@ -1073,7 +1073,7 @@ pub fn create_domain(domain_type: DomainType) -> IommuResult<DomainId> {
         .try_reserve(1)
         .map_err(|_| IommuError::PageTableAllocFailed)?;
 
-    // R165-8 FIX: Reject an ID that aliases the kernel DMA domain (id 0) or any
+    // Reject an ID that aliases the kernel DMA domain (id 0) or any
     // live domain. With NEXT_DOMAIN_ID based at 1 this only triggers on a
     // theoretical u32 wrap, but the check is fail-closed against DMA-isolation
     // breakage rather than silently returning a colliding ID.
@@ -1083,7 +1083,7 @@ pub fn create_domain(domain_type: DomainType) -> IommuResult<DomainId> {
     }
     let domain = match domain_type {
         DomainType::Identity => {
-            // R94-13 FIX: Identity domains are only allowed when the
+            // Identity domains are only allowed when the
             // unsafe_identity_passthrough feature is explicitly enabled.
             #[cfg(not(feature = "unsafe_identity_passthrough"))]
             {
@@ -1165,7 +1165,7 @@ fn validate_vm_domain(domain_id: DomainId) -> IommuResult<Arc<Domain>> {
 /// devices from injecting arbitrary interrupts to the host.
 /// This function is fail-closed: returns error if IR is not available.
 ///
-/// # Security (R88-1 FIX)
+/// # Security
 ///
 /// - Verifies hardware supports interrupt remapping
 /// - Forces IR setup if not already enabled (fail-closed)
@@ -1175,7 +1175,7 @@ fn require_ir_table(unit: &VtdUnit) -> IommuResult<Arc<InterruptRemappingTable>>
         return Err(IommuError::HardwareInitFailed);
     }
 
-    // R88-1 FIX: Force IR setup to ensure IRE is actually enabled
+    // Force IR setup to ensure IRE is actually enabled
     // This handles the case where IR support exists but was disabled
     // during init (ir_required=false) or was disabled later.
     // For VM passthrough, IR is mandatory - fail closed if setup fails.
@@ -1209,7 +1209,7 @@ fn require_ir_table(unit: &VtdUnit) -> IommuResult<Arc<InterruptRemappingTable>>
 pub fn create_vm_domain(vm_id: u64) -> IommuResult<DomainId> {
     ensure_iommu_ready()?;
 
-    // R96-6 FIX: Removed redundant check - ensure_iommu_ready() already returns
+    // Removed redundant check - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     let mut domains = DOMAINS.write();
@@ -1224,7 +1224,7 @@ pub fn create_vm_domain(vm_id: u64) -> IommuResult<DomainId> {
         .ensure_capacity_for(1)
         .map_err(|_| IommuError::PageTableAllocFailed)?;
 
-    // R165-8 FIX: Same kernel-domain / live-domain alias guard as create_domain().
+    // Same kernel-domain / live-domain alias guard as create_domain().
     let id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::SeqCst) as DomainId;
     if id == KERNEL_DOMAIN_ID || domains.iter().any(|d| d.id() == id) {
         return Err(IommuError::TooManyDomains);
@@ -1282,7 +1282,7 @@ pub fn create_vm_domain(vm_id: u64) -> IommuResult<DomainId> {
 pub fn assign_device_to_vm(device: PciDeviceId, vm_domain_id: DomainId) -> IommuResult<IrteHandle> {
     ensure_iommu_ready()?;
 
-    // R96-6 FIX: Removed redundant check - ensure_iommu_ready() already returns
+    // Removed redundant check - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     // Validate VM domain
@@ -1324,7 +1324,7 @@ pub fn assign_device_to_vm(device: PciDeviceId, vm_domain_id: DomainId) -> Iommu
         )
         .is_err()
     {
-        // RF180-23 FIX: an index allocated moments ago must still be owned by
+        // An index allocated moments ago must still be owned by
         // this transaction. Treat a missing bitmap bit as corruption instead
         // of silently claiming rollback succeeded.
         if !ir_table.free_index_with_iec(irte_index, || unit.invalidate_interrupt_entry_cache())? {
@@ -1423,7 +1423,7 @@ pub fn assign_device_to_vm(device: PciDeviceId, vm_domain_id: DomainId) -> Iommu
 pub fn unassign_device_from_vm(device: PciDeviceId, vm_domain_id: DomainId) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // R96-6 FIX: Removed redundant check - ensure_iommu_ready() already returns
+    // Removed redundant check - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
     // Validate VM domain
@@ -1441,7 +1441,7 @@ pub fn unassign_device_from_vm(device: PciDeviceId, vm_domain_id: DomainId) -> I
     // Resolve IOMMU unit
     let unit = resolve_unit(&device)?;
 
-    // R88-2 FIX: Detach device FIRST, then attempt IR cleanup
+    // Detach device FIRST, then attempt IR cleanup
     // This ensures device DMA/bus mastering is stopped even if IR cleanup fails.
     // The fail-closed priority is: stop device DMA > clean up IRTE
     if !assignment.device_detached {
@@ -1798,11 +1798,11 @@ fn dma_map_range_hook(
     write: bool,
 ) -> Result<(), mm::dma::DmaError> {
     map_range(domain_id, iova, phys, size, write).map_err(|e| {
-        // R95-4 FIX: Classify errors
+        // Classify errors
         // Safe to free pages: no mapping was ever installed
         // Unsafe: mapping state is uncertain (partial mapping possible)
         //
-        // R96-9 FIX: Expand safe-rejection list to prevent unnecessary DoS.
+        // Expand safe-rejection list to prevent unnecessary DoS.
         // PageTableAllocFailed is safe: allocation failed before mapping started.
         // PermissionDenied is safe: validation rejected before mapping started.
         match e {

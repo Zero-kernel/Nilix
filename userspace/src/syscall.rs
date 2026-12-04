@@ -512,7 +512,7 @@ pub unsafe fn sys_fork() -> u64 {
 /// # Returns
 /// Child's PID, or negative error code
 ///
-/// ST-K3 FIX (wait4 ABI): syscall 61 is Linux wait4(pid, wstatus, options,
+/// Syscall 61 is Linux wait4(pid, wstatus, options,
 /// rusage) — the status pointer belongs in ARG1, with pid = -1 for
 /// "any child". The old `syscall1(SYS_WAIT, status)` put the pointer in
 /// arg0, which the repaired kernel now reads as a (huge, nonexistent) pid
@@ -732,7 +732,7 @@ pub unsafe fn sys_recvfrom(
 
 /// File status structure (matches kernel VfsStat)
 ///
-/// D2-ABI-STAT-LAYOUT: this is the Linux x86-64 `struct stat` wire layout
+/// This is the Linux x86-64 `struct stat` wire layout
 /// (144 bytes) — MUST stay in lockstep with kernel_core's VfsStat, or the
 /// kernel's 144-byte write overruns this buffer.
 #[repr(C)]
@@ -762,7 +762,7 @@ pub struct Stat {
 
 // The kernel's stat syscall copies exactly the Linux x86-64 wire size.  Keep
 // this a compile-time contract so an accidental field or representation change
-// cannot turn a kernel write into a userspace buffer overflow (U56-2).
+// cannot turn a kernel write into a userspace buffer overflow.
 const _: [(); 144] = [(); core::mem::size_of::<Stat>()];
 const _: [(); 8] = [(); core::mem::align_of::<Stat>()];
 const _: [(); 0] = [(); core::mem::offset_of!(Stat, dev)];
@@ -832,7 +832,7 @@ impl SockAddrIn {
 
 /// System name structure (uname)
 ///
-/// D2-ABI-STAT-LAYOUT: Linux `new_utsname` = 6 x [u8;65] = 390 bytes
+/// Linux `new_utsname` = 6 x [u8;65] = 390 bytes
 /// INCLUDING domainname — lockstep with the kernel's UtsName (the kernel
 /// writes all 390 bytes).
 #[repr(C)]

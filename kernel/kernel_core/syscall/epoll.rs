@@ -1,4 +1,4 @@
-//! Syscall family module: `epoll*` (N4.2).
+//! Syscall family module: `epoll*`.
 //!
 //! Implements Linux x86_64:
 //! - `epoll_create(213)`
@@ -558,7 +558,7 @@ pub(super) fn sys_epoll_create1(flags: u32) -> SyscallResult {
         (proc.capability_table_authority(), proc.shared_credentials())
     };
 
-    // RF180-37: preflight FileDescriptor, FD slot, and LSM-gated capability
+    // Preflight FileDescriptor, FD slot, and LSM-gated capability
     // BEFORE allocating the kernel EpollInstance.
     let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
         .map_err(|_| SyscallError::ENOMEM)?;

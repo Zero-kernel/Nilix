@@ -300,7 +300,7 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
     // ------------------------------------------------------------------
 
     /// One timer tick on `cpu`: an atomic add and, every `period` ticks, a
-    /// store. No lock and no allocation (M4-1).
+    /// store. No lock and no allocation.
     #[inline]
     pub fn tick(&self, cpu: usize, period: u64) {
         let Some(ticks) = self.ticks.get(cpu) else {

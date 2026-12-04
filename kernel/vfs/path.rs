@@ -1883,7 +1883,7 @@ fn write_escaped_mount_field(out: &mut mm::AdmittedString, value: &str) -> Resul
     Ok(())
 }
 
-/// N2.7: Format active mounts visible under the caller's process root in Linux
+/// Format active mounts visible under the caller's process root in Linux
 /// `/proc/mounts` format: `<source> <target> <fstype> <opts> 0 0\n`.
 pub(crate) fn render_mounts(
     context: &OperationContext,
@@ -2049,7 +2049,7 @@ pub(crate) fn resolve_with_canonical_path(
     Ok((res.found()?, canonical, binding))
 }
 
-/// Wave 3 (P1-3 / P2-4 FIX): Resolve relative to an optional pinned `dirfd`
+/// Resolve relative to an optional pinned `dirfd`
 /// base while also rendering the canonical path and executable binding.
 pub(crate) fn resolve_at_with_canonical_path(
     context: &OperationContext,
@@ -2072,7 +2072,7 @@ fn is_static_topology_fs(fs: &Arc<dyn FileSystem>) -> bool {
     matches!(fs.fs_type(), "ramfs" | "ext2")
 }
 
-/// N2.3: General path resolution starting either from `cwd` (`base == None`,
+/// General path resolution starting either from `cwd` (`base == None`,
 /// i.e. `AT_FDCWD`) or from a pinned `dirfd` directory (`base == Some(...)`).
 pub(crate) fn resolve_at(
     context: &OperationContext,
@@ -2306,7 +2306,7 @@ fn resolve_at_inner(
             cursor = end;
             continue;
         }
-        // R190-1 FIX: per-component MAC mediation. `hook_file_lookup` had no
+        // per-component MAC mediation. `hook_file_lookup` had no
         // caller, so the walk itself (as opposed to the final operation) was
         // invisible to policy. It runs after the DAC search check and before
         // the filesystem lookup, keyed like the other file hooks.

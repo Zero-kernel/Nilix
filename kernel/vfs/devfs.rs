@@ -4,8 +4,8 @@
 //! - /dev/null - Discards all writes, returns EOF on read
 //! - /dev/zero - Returns infinite zeros on read, discards writes
 //! - /dev/console - Kernel console (serial output)
-//! - /dev/tty - Controlling terminal of the current process (N2.7)
-//! - /dev/urandom, /dev/random - Cryptographic random byte stream (N2.7)
+//! - /dev/tty - Controlling terminal of the current process
+//! - /dev/urandom, /dev/random - Cryptographic random byte stream
 //! - /dev/vdX - Block devices (virtio-blk, etc.)
 
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
@@ -30,16 +30,16 @@ pub struct DevFs {
 impl DevFs {
     /// Create a new device filesystem with standard devices
     pub fn new() -> Arc<Self> {
-        // R112-2: overflow-safe ID allocation (standardized per R105-5 pattern)
+        // overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id().expect("devfs: filesystem IDs exhausted");
 
-        // R172-22-FOLLOWON: directory entries use the allocation-fallible FallibleOrderedMap
+        // Directory entries use the allocation-fallible FallibleOrderedMap
         // (like ramfs) so a runtime insert (register_block_device) returns NoSpace instead of
         // aborting the kernel via handle_alloc_error. DevFs::new() registers a FIXED 3-device
         // boot set in an infallible constructor, so an OOM here is boot-fatal by policy (the
         // `.expect` mirrors the NEXT_FS_ID `.expect` above) — NOT closure of the OOM-abort class.
         let mut devices: FallibleOrderedMap<String, Arc<dyn Inode>> = FallibleOrderedMap::new();
-        // R180-27 FIX: reserve all runtime block-node slots before any device can
+        // Reserve all runtime block-node slots before any device can
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
@@ -94,7 +94,7 @@ impl DevFs {
         device: Arc<dyn BlockDevice>,
     ) -> Result<(), FsError> {
         // Assign a unique inode number
-        // R112-2: overflow-safe inode allocation
+        // overflow-safe inode allocation
         static NEXT_BLOCK_INO: AtomicU64 = AtomicU64::new(100);
         let ino = NEXT_BLOCK_INO
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
@@ -112,7 +112,7 @@ impl DevFs {
         let mut reservation = try_reserve_heap(HeapClass::Device, estimated_heap_bytes)
             .map_err(|_| FsError::NoSpace)?;
 
-        // R180-27 FIX: prepare every heap-backed publication object before
+        // Prepare every heap-backed publication object before
         // mutating devfs. BlockDevInode embeds its RMW lock directly, so this is
         // the sole inode allocation and can fail recoverably.
         let mut key = String::new();
@@ -155,7 +155,7 @@ impl DevFs {
 }
 
 impl FileSystem for DevFs {
-    /// ST-K4: synthetic and volatile; success says nothing about persistent media.
+    /// Synthetic and volatile; success says nothing about persistent media.
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
     }
@@ -251,7 +251,7 @@ impl Inode for DevDirInode {
             Ok(Some((
                 offset + 1,
                 DirEntry {
-                    // R186-8: fallible name copy (was an infallible String::clone).
+                    // Fallible name copy (was an infallible String::clone).
                     name: crate::types::try_dirent_name(name)?,
                     ino: inode.ino(),
                     file_type: stat.mode.file_type,
@@ -513,7 +513,7 @@ impl Inode for ConsoleDevInode {
 }
 
 // ============================================================================
-// /dev/tty implementation (N2.7)
+// /dev/tty implementation
 // ============================================================================
 
 /// /dev/tty inode - refers to the controlling terminal of the calling process.
@@ -617,7 +617,7 @@ impl Inode for TtyDevInode {
 }
 
 // ============================================================================
-// /dev/urandom and /dev/random implementation (N2.7)
+// /dev/urandom and /dev/random implementation
 // ============================================================================
 
 /// /dev/urandom (1:9) and /dev/random (1:8) CSPRNG character device inode.

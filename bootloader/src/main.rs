@@ -18,7 +18,7 @@ use xmas_elf::sections::SectionData;
 use xmas_elf::ElfFile;
 
 // ============================================================================
-// R39-7 FIX: KASLR Configuration
+// KASLR Configuration
 // ============================================================================
 
 /// Kernel load base physical address (matches kernel/security/kaslr.rs)
@@ -27,11 +27,11 @@ const KERNEL_PHYS_BASE: u64 = 0x100000;
 /// Used to filter out non-kernel LOAD segments (e.g., `.rela.dyn` metadata at VA 0).
 const KERNEL_VIRT_BASE: u64 = 0xffffffff80000000;
 
-/// R167-C: BootInfo ABI version. MUST match `BOOT_INFO_VERSION` in
+/// BootInfo ABI version. MUST match `BOOT_INFO_VERSION` in
 /// `kernel/mm/memory.rs`. Bump on any change to the `BootInfo` layout.
 const BOOT_INFO_VERSION: u64 = 3;
 
-/// N3.1a (#67): Dedicated high-half linear direct map (`PML4[273]`), decoupled
+/// Dedicated high-half linear direct map (`PML4[273]`), decoupled
 /// from the 1 GiB kernel image window at `PML4[511]/PDPT[510]`.
 const DIRECT_MAP_PML4_INDEX: usize = 273;
 const DIRECT_MAP_OFFSET: u64 = 0xffff_8880_0000_0000;
@@ -81,7 +81,7 @@ const _: () = assert!(KASLR_MAX_SLIDE.is_multiple_of(KASLR_SLIDE_GRANULARITY));
 const _: () = assert!(KERNEL_PHYS_BASE + KASLR_MAX_SLIDE < KERNEL_PHYS_WINDOW_END);
 const _: () = assert!(KASLR_SLOT_COUNT <= u16::MAX as usize + 1);
 
-/// U55-6: Position-independent 64-bit CR3-switch-and-jump stub copied into a
+/// Position-independent 64-bit CR3-switch-and-jump stub copied into a
 /// dedicated 4 KiB `LOADER_CODE` page below `DIRECT_MAP_MAX_ADDRESS`.
 ///
 /// Register contract on entry (interrupts disabled, EFER.NXE=1, CR0.WP=1):
@@ -95,7 +95,7 @@ const _: () = assert!(KASLR_SLOT_COUNT <= u16::MAX as usize + 1);
 /// - `0f 0b`:    `ud2`           (unreachable trap)
 const CR3_TRANSITION_STUB: [u8; 8] = [0x0F, 0x22, 0xD8, 0x41, 0xFF, 0xE0, 0x0F, 0x0B];
 
-/// U55-6 / N3.1a: Fail-closed verification of the boot page tables before `ExitBootServices`.
+/// Fail-closed verification of the boot page tables before `ExitBootServices`.
 ///
 /// Proves that from the very first instruction after `mov cr3, rax`:
 /// 1. Neither `PML4[0]` (identity map), `PML4[273]` (linear direct map), nor
@@ -302,7 +302,7 @@ fn apply_rela_dyn_relocations(
         Some(section) => section,
         None => {
             if load_bias != 0 {
-                // R120-4 FIX: Do not include the KASLR slide value in the panic
+                // Do not include the KASLR slide value in the panic
                 // string — it would be captured by UEFI firmware logs, serial
                 // console, or BMC/IPMI history, leaking the slide in release builds.
                 panic!(
@@ -328,7 +328,7 @@ fn apply_rela_dyn_relocations(
         return;
     }
 
-    // R119-1 FIX: Gate load_bias value behind debug_assertions to prevent KASLR
+    // Gate load_bias value behind debug_assertions to prevent KASLR
     // slide leak to serial console observers. The relocation count is safe to log.
     #[cfg(debug_assertions)]
     info!(
@@ -544,7 +544,7 @@ fn uniform_entropy_below(upper: u64, sources: HardwareEntropyCapabilities) -> Op
     None
 }
 
-/// RF180-32 FIX: build a complete exact-address candidate order.
+/// Build a complete exact-address candidate order.
 ///
 /// With healthy entropy this is an unbiased Fisher-Yates permutation, so the
 /// first UEFI-allocatable member is uniform over the viable subset even when
@@ -578,7 +578,7 @@ fn kernel_placement_order() -> ([u16; KASLR_SLOT_COUNT], bool) {
     }
 }
 
-/// RF180-32 FIX: allocate the kernel at an exact, relocatable address inside
+/// Allocate the kernel at an exact, relocatable address inside
 /// the initial high-half physical window.
 ///
 /// UEFI `AllocateType::Address` is the allocation authority. A memory-map
@@ -683,7 +683,7 @@ fn find_rsdp_address(system_table: &SystemTable<Boot>) -> u64 {
     0
 }
 
-/// P1-1: Read UEFI load options (boot command line) into a fixed-size ASCII buffer.
+/// Read UEFI load options (boot command line) into a fixed-size ASCII buffer.
 ///
 /// UEFI load options are UCS-2 (little-endian u16) encoded. This function
 /// down-converts ASCII-range code points to single bytes (non-ASCII → `?`)
@@ -766,34 +766,34 @@ pub struct FramebufferInfo {
 pub struct BootInfo {
     pub memory_map: MemoryMapInfo,
     pub framebuffer: FramebufferInfo,
-    /// R39-7/RF180-32: relocation slide. Randomization is reported separately
+    /// Relocation slide. Randomization is reported separately
     /// in `kaslr_flags`; zero is a valid randomly selected slot.
     pub kaslr_slide: u64,
     /// ACPI RSDP physical address (from UEFI configuration table)
     pub rsdp_address: u64,
-    /// P1-1: UEFI boot command line length in bytes (ASCII, max 256).
+    /// UEFI boot command line length in bytes (ASCII, max 256).
     pub cmdline_len: usize,
-    /// P1-1: UEFI boot command line buffer (ASCII, NUL-padded).
+    /// UEFI boot command line buffer (ASCII, NUL-padded).
     pub cmdline: [u8; 256],
-    /// R167-C: physical base where the kernel image was loaded
+    /// Physical base where the kernel image was loaded
     /// (`KERNEL_PHYS_BASE + kaslr_slide`).
     pub kernel_phys_base: u64,
-    /// R167-C: in-memory size of the kernel image in bytes.
+    /// in-memory size of the kernel image in bytes.
     pub kernel_phys_size: u64,
-    /// R167-C: BootInfo ABI version (see `BOOT_INFO_VERSION`).
+    /// BootInfo ABI version (see `BOOT_INFO_VERSION`).
     pub version: u64,
-    /// RF180-32: placement provenance flags. `BOOT_INFO_KASLR_RANDOMIZED`
+    /// Placement provenance flags. `BOOT_INFO_KASLR_RANDOMIZED`
     /// means the complete candidate order was uniformly randomized; the slide
     /// alone never proves KASLR because deterministic relocation is permitted.
     pub kaslr_flags: u64,
-    /// N3.1a (#67): virtual base of the linear physical direct map (`PML4[273]`).
+    /// Virtual base of the linear physical direct map (`PML4[273]`).
     pub direct_map_base: u64,
-    /// N3.1a (#67): exclusive upper physical bound covered by `PML4[273]`
+    /// Exclusive upper physical bound covered by `PML4[273]`
     /// (1 GiB multiple, `>= 1 GiB`, `<= DIRECT_MAP_MAX_PHYS_CAP`).
     pub direct_map_limit: u64,
 }
 
-/// N3.1a (#67): inspect the UEFI memory map before page-table construction so
+/// Inspect the UEFI memory map before page-table construction so
 /// `PML4[273]` maps every write-back RAM and firmware range up to 64 GiB while
 /// leaving pure PCI MMIO holes unmapped.
 fn discover_direct_map_plan(boot_services: &BootServices) -> (u64, Vec<(u64, u64)>) {
@@ -896,7 +896,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     info!("Rust Microkernel Bootloader v0.1");
     info!("Initializing...");
 
-    // R39-7/RF180-32: get entry, relocation slide, image size, and provenance.
+    // Get entry, relocation slide, image size, and provenance.
     // Codex Review Fix: kernel_size needed for accurate page table setup
     let (
         entry_point,
@@ -1012,7 +1012,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             if virt_addr < min_addr {
                 min_addr = virt_addr;
             }
-            // R120-1 FIX: Use checked arithmetic to detect crafted ELF
+            // Use checked arithmetic to detect crafted ELF
             // headers with wrapping virt_addr + mem_size values.
             let end_addr = virt_addr
                 .checked_add(mem_size)
@@ -1033,13 +1033,13 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         //   4. Loads LOAD segments into the allocated region
         //   5. Applies .rela.dyn R_X86_64_RELATIVE relocations with slide as load_bias
         //   6. Jumps to entry_point + slide
-        // R120-1 FIX: Use checked subtraction to detect empty LOAD segment set
+        // Use checked subtraction to detect empty LOAD segment set
         // (where no valid high-half segments were found).
         let kernel_size = max_addr
             .checked_sub(min_addr)
             .expect("ELF LOAD: max_addr < min_addr (no valid kernel segments)")
             as usize;
-        // R120-1 FIX: Use checked arithmetic for page computation to prevent
+        // Use checked arithmetic for page computation to prevent
         // wrapping on crafted ELF headers with absurd segment sizes.
         let pages = kernel_size
             .checked_add(0xFFF)
@@ -1049,7 +1049,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             .checked_mul(0x1000)
             .expect("Kernel allocation pages * 0x1000 overflow");
 
-        // R119-1 FIX: Gate physical addresses and KASLR slide behind debug_assertions
+        // Gate physical addresses and KASLR slide behind debug_assertions
         #[cfg(debug_assertions)]
         info!(
             "Allocating {} pages ({} bytes) for kernel",
@@ -1067,7 +1067,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             u64::try_from(alloc_bytes).expect("kernel allocation size exceeds u64"),
         );
 
-        // R119-1 FIX: Gate allocated address and slide behind debug_assertions
+        // Gate allocated address and slide behind debug_assertions
         #[cfg(debug_assertions)]
         info!(
             "Kernel memory allocated at 0x{:x} (final slide=0x{:x}, randomized={})",
@@ -1085,7 +1085,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             }
         );
 
-        // R120-1 FIX: Zero the entire page-aligned allocation (alloc_bytes),
+        // Zero the entire page-aligned allocation (alloc_bytes),
         // not just kernel_size. This ensures the tail bytes (up to 4095) in
         // the last page are zeroed, preventing stale UEFI memory from being
         // mapped into the kernel's high-half virtual address range.
@@ -1128,7 +1128,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 continue;
             }
 
-            // R188-U55-2 FIX: ELF metadata is attacker-controlled at the boot
+            // ELF metadata is attacker-controlled at the boot
             // boundary.  A LOAD segment may not copy more initialized bytes
             // than its destination reservation, and every arithmetic step must
             // remain inside the exact page-aligned image allocation.
@@ -1140,7 +1140,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             let file_size_usize =
                 usize::try_from(file_size).expect("ELF LOAD file_size does not fit in usize");
 
-            // R24-10 fix: Validate that file_offset + file_size doesn't exceed kernel_data bounds
+            // Validate that file_offset + file_size doesn't exceed kernel_data bounds
             // A malformed ELF could have segments pointing beyond the file, causing OOB read
             let file_end = file_offset
                 .checked_add(file_size)
@@ -1240,7 +1240,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 }
             }
 
-            // R119-1 FIX: Physical addresses reveal KASLR slide; gate behind debug_assertions.
+            // Physical addresses reveal KASLR slide; gate behind debug_assertions.
             // Virtual addresses are link-time public and safe to log.
             #[cfg(debug_assertions)]
             info!(
@@ -1254,7 +1254,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             );
         }
 
-        // R119-1 FIX: Verification dump reveals physical load address; gate behind
+        // Verification dump reveals physical load address; gate behind
         // debug_assertions. In release, just do a volatile read to confirm accessibility.
         #[cfg(debug_assertions)]
         unsafe {
@@ -1290,9 +1290,9 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             kaslr_slide,
         );
 
-        // R39-7 FIX: Apply KASLR slide to entry point
+        // Apply KASLR slide to entry point
         let adjusted_entry = entry_point + kaslr_slide;
-        // R119-1 FIX: Entry point and slide values reveal the kernel memory layout;
+        // Entry point and slide values reveal the kernel memory layout;
         // gate behind debug_assertions to match kernel-side redaction pattern.
         #[cfg(debug_assertions)]
         info!(
@@ -1335,7 +1335,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // Find ACPI RSDP before exiting boot services (EFI config table won't be accessible after)
     let rsdp_address = find_rsdp_address(&system_table);
 
-    // P1-1: Read UEFI load options (boot command line) before exiting boot services.
+    // Read UEFI load options (boot command line) before exiting boot services.
     // The LoadedImage protocol is inaccessible after exit_boot_services().
     let (cmdline_len, cmdline) = read_uefi_cmdline(handle, &system_table);
     if cmdline_len > 0 {
@@ -1357,7 +1357,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 1,
             )
             .expect("Failed to allocate boot info page");
-        // R167-C: zero the page so every byte not explicitly written (struct tail,
+        // Zero the page so every byte not explicitly written (struct tail,
         // any future appended field) is deterministic. This makes the kernel's
         // `BootInfo.version` guard meaningful — a kernel paired with an older
         // bootloader that never wrote `version` would read 0, not stale garbage.
@@ -1367,7 +1367,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         boot_info_page as *mut BootInfo
     };
 
-    // N3.1a (#67): size the linear direct map (`PML4[273]`) from UEFI RAM/firmware descriptors.
+    // Size the linear direct map (`PML4[273]`) from UEFI RAM/firmware descriptors.
     let (direct_map_limit, direct_map_ranges) =
         discover_direct_map_plan(system_table.boot_services());
     info!(
@@ -1393,7 +1393,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
         let boot_services = system_table.boot_services();
 
-        // U55-6: Allocate a dedicated 4 KiB LOADER_CODE page for the CR3-switch
+        // Allocate a dedicated 4 KiB LOADER_CODE page for the CR3-switch
         // transition stub so PML4[0] never needs any RWX region or bootloader
         // .text execution after `mov cr3`.
         let transition_stub_phys = boot_services
@@ -1478,7 +1478,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         // - The CR3 transition stub's high-half alias is R+NX so it has zero
         //   writable alias while executing in PML4[0].
         // - No final high-half leaf is both writable and executable.
-        // R188-U55-8 FIX: use the exact address returned by UEFI allocation,
+        // use the exact address returned by UEFI allocation,
         // not a recomputation from the requested base and slide.  The latter
         // can diverge on firmware that applies an address adjustment or on a
         // future allocator implementation with a different placement policy.
@@ -1523,7 +1523,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         .checked_add((page_index as u64) * KERNEL_PAGE_SIZE)
                         .expect("kernel PT physical address overflow");
                     let flags = if phys_page == transition_stub_phys {
-                        // U55-6: High-half alias of the R-X CR3 transition stub
+                        // High-half alias of the R-X CR3 transition stub
                         // must be non-writable and non-executable (R--).
                         Flags::PRESENT | Flags::NO_EXECUTE
                     } else {
@@ -1565,7 +1565,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             Flags::PRESENT | Flags::WRITABLE,
         );
 
-        // N3.1a (#67): Build dedicated linear direct map at PML4[273]
+        // Build dedicated linear direct map at PML4[273]
         // (`0xffff_8880_0000_0000`), mapping 0..direct_map_limit with RW+NX 2 MiB
         // huge pages for RAM/firmware regions while splitting PD[0], kernel-image
         // buckets, and the CR3 transition stub to 4 KiB leaves (RO+NX on executable
@@ -1667,7 +1667,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         let pdpt_low_ptr = pdpt_low_frame as *mut PageTable;
         core::ptr::write_bytes(pdpt_low_ptr as *mut u8, 0, 4096);
 
-        // U55-6: Hardened 0..4 GiB early-boot identity map with ZERO RWX leaves
+        // Hardened 0..4 GiB early-boot identity map with ZERO RWX leaves
         // and ZERO writable aliases of executable pages:
         // - Every 2 MiB huge page is mapped RW+NX (never executable).
         // - In PDPT[0] (0..1 GiB), PD[0], all kernel-image buckets, and the
@@ -1756,7 +1756,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         //   PD:    0xFFFFFF7F80000000 + pml4_idx * 0x200000 + pdpt_idx * 0x1000
         //   PT:    0xFFFFFF0000000000 + pml4_idx * 0x40000000 + pdpt_idx * 0x200000 + pd_idx * 0x1000
         //
-        // L-6 fix: Add NO_EXECUTE flag to prevent code execution from page table pages.
+        // Add NO_EXECUTE flag to prevent code execution from page table pages.
         // This is defense-in-depth: even if an attacker can write to page tables via
         // the recursive mapping, they cannot execute code from them.
         (&mut *pml4_ptr)[510].set_addr(
@@ -1764,7 +1764,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             Flags::PRESENT | Flags::WRITABLE | Flags::NO_EXECUTE,
         );
 
-        // U55-6: Verify W^X and zero cross-alias W+X before ExitBootServices.
+        // Verify W^X and zero cross-alias W+X before ExitBootServices.
         verify_boot_page_tables(pml4_frame, transition_stub_phys);
         info!("U55-6: Boot page tables verified (0 RWX leaves, 0 cross-alias W+X, 1 R-X handoff page)");
 
@@ -1847,7 +1847,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
         // 确保预分配的缓冲区足够大
         if memory_map_meta.map_size > memory_map_copy_len {
-            // R188-U55-7 FIX: fail closed before the copy rather than relying
+            // Fail closed before the copy rather than relying
             // on a brittle debug assertion.  Firmware that needs a larger map
             // must increase the explicit bounded budget above.
             panic!("UEFI memory map exceeds the bounded handoff buffer");
@@ -1868,11 +1868,11 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 descriptor_version: memory_map_meta.desc_version,
             },
             framebuffer: framebuffer_info,
-            kaslr_slide,  // R39-7 FIX: Pass KASLR slide to kernel
+            kaslr_slide,  // Pass KASLR slide to kernel
             rsdp_address, // ACPI RSDP for SMP CPU enumeration
-            cmdline_len,  // P1-1: Boot command line
+            cmdline_len,  // Boot command line
             cmdline,
-            // R167-C/RF180-32: exact kernel image range for reservation-aware
+            // Exact kernel image range for reservation-aware
             // MM. The slide records relocation; flags record whether it was random.
             kernel_phys_base: actual_phys_base,
             kernel_phys_size: kernel_size as u64,
@@ -1889,7 +1889,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         core::mem::forget(memory_map);
     }
 
-    // U55-6: Switch to the W^X-hardened PML4 and jump directly into high-half
+    // Switch to the W^X-hardened PML4 and jump directly into high-half
     // kernel `_start` via the single 4 KiB R-X transition stub page.
     // F9: only now, with boot services gone, so firmware never runs on or edits
     // the kernel's tables. Bootloader `.text` is NX under the new PML4, so

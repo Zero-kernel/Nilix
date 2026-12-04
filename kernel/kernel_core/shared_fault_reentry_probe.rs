@@ -1,4 +1,4 @@
-//! ST-K2-P2(a) probe image: take a fresh shared-anonymous fault while this CPU
+//! probe image: take a fresh shared-anonymous fault while this CPU
 //! holds a lock the fault path try-locks.
 //!
 //! A repaired kernel stops with `same-CPU <lock> reentry during shared fault`;

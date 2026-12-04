@@ -107,8 +107,8 @@ fn pci_config_read16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
     (pci_config_read32(bus, dev, func, offset & 0xFC) >> shift) as u16
 }
 
-/// R180-17 FIX: clear and verify PCI bus-master enable on refusal paths.
-/// R186-6: disable both address decode and DMA before a BAR sizing probe.
+/// Clear and verify PCI bus-master enable on refusal paths.
+/// Disable both address decode and DMA before a BAR sizing probe.
 ///
 /// Firmware may leave Memory Space Enable set across a warm boot. BAR sizing
 /// temporarily writes all-ones into the address registers, so probing with MSE
@@ -162,7 +162,7 @@ pub fn disable_memory_and_bus_master(pci_id: PciDeviceId) -> bool {
 /// Read a BAR (Base Address Register) and return the physical address.
 ///
 /// Handles both 32-bit and 64-bit BARs. Returns None for I/O BARs.
-/// R186-6: minimum bytes the block driver actually accesses in each window.
+/// Minimum bytes the block driver actually accesses in each window.
 /// `VirtioPciCommonCfg` is 56 bytes; notify is a `u16`; ISR is one byte; the
 /// virtio-blk config carries at least the 8-byte capacity field.
 const VIRTIO_COMMON_CFG_MIN_LEN: u64 = 56;
@@ -170,7 +170,7 @@ const VIRTIO_NOTIFY_MIN_LEN: u64 = 2;
 const VIRTIO_ISR_MIN_LEN: u64 = 1;
 const VIRTIO_BLK_DEVICE_CFG_MIN_LEN: u64 = 8;
 
-/// R186-6: a memory BAR whose base AND SIZE are both known.
+/// A memory BAR whose base AND SIZE are both known.
 ///
 /// Mirrors `net::pci::ValidatedBar`. The two drivers keep separate config-space
 /// accessors (this one runs with `PCI_CONFIG_LOCK` held across the whole scan,
@@ -198,7 +198,7 @@ impl ValidatedBar {
     }
 }
 
-/// R186-6: determine a memory BAR's base and size via the spec write-all-ones
+/// Determine a memory BAR's base and size via the spec write-all-ones
 /// probe. See `net::pci::size_bar` for the full rationale; the ordering
 /// requirements are the same — Memory Space decode must be OFF, and the original
 /// BAR value is restored on every path.
@@ -254,7 +254,7 @@ fn size_bar(bus: u8, dev: u8, func: u8, bar: u8) -> Option<ValidatedBar> {
     Some(ValidatedBar { base, len })
 }
 
-/// R186-6: perform one atomic BAR sizing transaction and restore the BAR.
+/// Perform one atomic BAR sizing transaction and restore the BAR.
 ///
 /// A 64-bit BAR is one resource, so both halves must contain all-ones before
 /// either mask half is read. Probing each dword independently can return a mask
@@ -324,7 +324,7 @@ fn probe_bar(
 fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
     let mut caps = VirtioPciAddrs::default();
     let mut found_caps = 0u8;
-    // R186-6: inventory BARs sequentially before trusting a capability's BAR
+    // Inventory BARs sequentially before trusting a capability's BAR
     // index. A 64-bit BAR consumes two slots; leaving the high slot lazily
     // probeable would let a hostile capability reinterpret it as an independent
     // 32-bit aperture.
@@ -342,7 +342,7 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
 
     // Walk the capability list (max 48 iterations to prevent infinite loop)
     for _ in 0..48 {
-        // R169-L8 FIX: `ptr` is driven by the device-controlled `next` byte and
+        // `ptr` is driven by the device-controlled `next` byte and
         // the per-cap reads compute `ptr + N` as a u8 (config offsets are u8). A
         // virtio cap is processed only when cap_len >= 16 (it occupies
         // ptr..ptr+15), so a valid start cannot exceed 0xF0 (ptr+15 <= 0xFF).
@@ -374,13 +374,13 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
             let cfg_type = pci_config_read8(bus, dev, func, ptr + 3);
             let bar = pci_config_read8(bus, dev, func, ptr + 4);
             let offset = pci_config_read32(bus, dev, func, ptr + 8);
-            // R186-6: the capability's declared length, previously read only for
+            // The capability's declared length, previously read only for
             // the notify cap. Every window needs a recorded extent to validate.
             let cap_window_len = pci_config_read32(bus, dev, func, ptr + 12);
 
             found_caps += 1;
 
-            // R186-6: prove the FULL declared window lies inside a SIZED BAR
+            // Prove the FULL declared window lies inside a SIZED BAR
             // aperture before deriving a physical address from it. The old
             // `bar_base + offset` had no length and no bound, so a hostile device
             // could point CPU MMIO writes anywhere — outside IOMMU DMA containment.
@@ -417,7 +417,7 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
                         VIRTIO_PCI_CAP_NOTIFY_CFG => {
                             caps.notify = window;
                             // Notify capability has extra field at offset 16
-                            // R169-L8 FIX: ptr+16 must not wrap the u8 add; only read
+                            // ptr+16 must not wrap the u8 add; only read
                             // it when ptr <= 0xEF (0xEF+16 == 0xFF). A cap claiming
                             // length >= 20 at a higher start is malformed — skip the
                             // optional multiplier rather than overflow.
@@ -466,7 +466,7 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
 pub fn probe_virtio_blk(
     iommu_required: bool,
 ) -> Option<(PciDeviceId, VirtioPciAddrs, &'static str)> {
-    // R161-15 FIX: Acquire shared PCI config lock to prevent concurrent
+    // Acquire shared PCI config lock to prevent concurrent
     // access with IOMMU's PCI operations on SMP.
     let _pci_lock = iommu::PCI_CONFIG_LOCK.lock();
 
@@ -498,7 +498,7 @@ pub fn probe_virtio_blk(
                     continue;
                 }
 
-                // R186-6: firmware may leave both DMA and memory decode active.
+                // Firmware may leave both DMA and memory decode active.
                 // Disable and verify both before IOMMU attach and, critically,
                 // before the write-all-ones BAR sizing transaction below.
                 if !clear_memory_and_bus_master(bus, dev, func) {
@@ -509,7 +509,7 @@ pub fn probe_virtio_blk(
                 }
 
                 // Attach device to IOMMU before enabling bus mastering (fail-closed)
-                // R94-14 FIX: Handle NotAvailable explicitly - proceed with warning
+                // Handle NotAvailable explicitly - proceed with warning
                 // for legacy systems without IOMMU, but fail on other errors.
                 let pci_id = PciDeviceId::from_bdf(bus, dev, func);
                 klog_always!("[BLOCK-PROBE] pci device found; IOMMU attach begin");
@@ -518,7 +518,7 @@ pub fn probe_virtio_blk(
                 match attachment {
                     Ok(()) => {}
                     Err(iommu::IommuError::NotAvailable) => {
-                        // R171-G5-01-C FIX: Secure profile refuses bus-master for a
+                        // Secure profile refuses bus-master for a
                         // device that cannot be IOMMU-isolated (fail closed).
                         // klog_force! pierces the Secure diagnostic blackout.
                         if iommu_required {

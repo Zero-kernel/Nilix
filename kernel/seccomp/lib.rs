@@ -78,8 +78,8 @@ pub use types::{
 };
 
 // ============================================================================
-// R29-2 FIX: Callback-based process integration
-// R65-14 FIX: Fail-closed after initialization
+// Callback-based process integration
+// Fail-closed after initialization
 // ============================================================================
 
 /// Callback type for evaluating seccomp filters on current process.
@@ -92,7 +92,7 @@ static CURRENT_EVALUATOR: RwLock<Option<SeccompEvaluator>> = RwLock::new(None);
 /// Registered enabled-check callback (set by kernel_core during init).
 static CURRENT_ENABLED_CHECK: RwLock<Option<SeccompEnabledCheck>> = RwLock::new(None);
 
-/// R65-14 FIX: Track whether seccomp has been properly initialized.
+/// Track whether seccomp has been properly initialized.
 ///
 /// Before initialization: allow all syscalls (needed for kernel boot)
 /// After initialization: fail-closed if evaluator is missing (bug/attack)
@@ -116,7 +116,7 @@ static SECCOMP_INITIALIZED: AtomicBool = AtomicBool::new(false);
 pub fn register_current_hooks(evaluator: SeccompEvaluator, enabled_check: SeccompEnabledCheck) {
     *CURRENT_EVALUATOR.write() = Some(evaluator);
     *CURRENT_ENABLED_CHECK.write() = Some(enabled_check);
-    // R65-14 FIX: Mark seccomp as initialized - fail-closed after this point
+    // Mark seccomp as initialized - fail-closed after this point
     SECCOMP_INITIALIZED.store(true, Ordering::SeqCst);
     klog!(
         Info,
@@ -149,7 +149,7 @@ const fn build_strict_program() -> [SeccompInsn; WORST_CASE_STRICT_INSNS] {
 
 const STRICT_PROGRAM: [SeccompInsn; WORST_CASE_STRICT_INSNS] = build_strict_program();
 
-/// R169-12 / N2.0b: Conservative worst-case instruction count for a generated
+/// Conservative worst-case instruction count for a generated
 /// pledge filter — `1` (LdSyscallNr) + `2` per allowed syscall + `1` (Ret Kill).
 /// `PLEDGE_UNION_COUNT` is derived at compile time from `SYSCALL_TABLE` and
 /// bounded by `MAX_PLEDGE_SYSCALLS` so any table expansion that would overrun
@@ -159,11 +159,11 @@ const _: () = assert!(syscall_table::PLEDGE_UNION_COUNT <= MAX_PLEDGE_SYSCALLS);
 const WORST_CASE_PLEDGE_INSNS: usize = 2 + 2 * MAX_PLEDGE_SYSCALLS;
 const _: () = assert!(WORST_CASE_PLEDGE_INSNS <= types::MAX_TRUSTED_INSNS);
 
-/// R170-I1: parallel bound for the strict-mode trusted generator.
+/// Parallel bound for the strict-mode trusted generator.
 const _: () = assert!(WORST_CASE_STRICT_INSNS <= types::MAX_TRUSTED_INSNS);
 const _: () = assert!(STRICT_PROGRAM.len() == WORST_CASE_STRICT_INSNS);
 
-/// R169-12: Minimal fail-closed filter — a single `Ret(Kill)` with a `Kill`
+/// Minimal fail-closed filter — a single `Ret(Kill)` with a `Kill`
 /// default action (deny everything). Used as the panic-free fallback for the
 /// trusted generators if a generated program ever exceeds `MAX_TRUSTED_INSNS`
 /// (a future-regression backstop; the const-assert above keeps the current
@@ -176,7 +176,7 @@ fn deny_all_filter() -> SeccompFilter {
         .expect("minimal [Ret(Kill)] filter is always valid")
 }
 
-/// RF180-18 FIX: fallible strict-filter construction for user installation.
+/// Fallible strict-filter construction for user installation.
 pub fn try_strict_filter() -> Result<SeccompFilter, SeccompError> {
     SeccompFilter::new_trusted_from_slice(
         &STRICT_PROGRAM,
@@ -192,7 +192,7 @@ pub fn strict_filter_id() -> u64 {
 
 /// Create a filter for strict mode.
 pub fn strict_filter() -> SeccompFilter {
-    // R169-12 FIX: trusted generator — validate against MAX_TRUSTED_INSNS and
+    // Trusted generator — validate against MAX_TRUSTED_INSNS and
     // FAIL CLOSED (deny-all [Ret(Kill)]) rather than panic if a future
     // STRICT_ALLOWED expansion ever overruns the bound.
     try_strict_filter().unwrap_or_else(|_| deny_all_filter())
@@ -202,7 +202,7 @@ pub fn strict_filter() -> SeccompFilter {
 // Pledge Filter Generation
 // ============================================================================
 
-/// N2.0b: the deduped, sorted set of syscall numbers a pledge promise set allows,
+/// The deduped, sorted set of syscall numbers a pledge promise set allows,
 /// generated directly from `syscall_table::SYSCALL_TABLE`.
 ///
 /// `SYSCALL_TABLE` is strictly sorted with unique syscall numbers, so collecting
@@ -218,7 +218,7 @@ pub fn pledge_syscall_list(promises: PledgePromises) -> Vec<u64> {
     allowed_syscalls
 }
 
-/// M0-6: the full pledge syscall union across ALL promises — the set the
+/// The full pledge syscall union across ALL promises — the set the
 /// divergence-prevention parity self-test asserts is dispatched-or-exempt.
 pub fn pledge_full_syscall_union() -> Vec<u64> {
     pledge_syscall_list(PledgePromises::all())
@@ -231,7 +231,7 @@ pub fn pledge_full_syscall_union() -> Vec<u64> {
 /// numbers are exactly `pledge_syscall_list(promises)` (single source of truth).
 pub fn pledge_to_filter(promises: PledgePromises) -> SeccompFilter {
     use types::*;
-    // M0-6: same sorted+deduped list the union/parity test sees -> the compiled
+    // Same sorted+deduped list the union/parity test sees -> the compiled
     // BPF program is byte-identical to the pre-refactor generator.
     let allowed_syscalls = pledge_syscall_list(promises);
     let mut prog = Vec::new();
@@ -247,7 +247,7 @@ pub fn pledge_to_filter(promises: PledgePromises) -> SeccompFilter {
     // Default: kill
     prog.push(SeccompInsn::Ret(SeccompAction::Kill));
 
-    // R169-12 FIX: trusted generator — validate the (compile-time-bounded)
+    // Trusted generator — validate the (compile-time-bounded)
     // program against MAX_TRUSTED_INSNS and FAIL CLOSED (deny-all [Ret(Kill)])
     // rather than panic. The worst case is const-asserted (WORST_CASE_PLEDGE_INSNS)
     // to fit MAX_TRUSTED_INSNS, so the fallback is a future-regression backstop.
@@ -289,7 +289,7 @@ pub fn evaluate_current(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
         return evaluator(syscall_nr, args);
     }
 
-    // R65-14 FIX: Fail-closed after initialization
+    // Fail-closed after initialization
     // If seccomp is initialized but evaluator is None, something is wrong
     // (bug or attack that cleared the callback). Fail-closed to prevent bypass.
     if SECCOMP_INITIALIZED.load(Ordering::SeqCst) {
@@ -393,7 +393,7 @@ pub fn init() {
 // In-kernel self-test (boot suite)
 // ============================================================================
 
-/// R171-CG2x1 self-test: the per-process seccomp filter chain MUST be bounded by
+/// self-test: the per-process seccomp filter chain MUST be bounded by
 /// `MAX_FILTER_INSNS_TOTAL`. Installing filters in a loop must REJECT (Err → the
 /// caller maps it to ENOMEM) before the chain grows without bound, and the
 /// cumulative instruction count must stay within the cap.
@@ -477,7 +477,7 @@ mod tests {
         // Write should be allowed
         assert_eq!(filter.evaluate(1, &args), SeccompAction::Allow);
 
-        // rt_sigreturn should be allowed (R144-3 FIX)
+        // rt_sigreturn should be allowed
         assert_eq!(filter.evaluate(15, &args), SeccompAction::Allow);
 
         // Exit should be allowed
@@ -531,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_28_filter_arc_charge_follows_the_complete_control_block_lifetime() {
+    fn filter_arc_charge_follows_the_complete_control_block_lifetime() {
         let mut original = SeccompState::new();
         original
             .add_filter(strict_filter())
@@ -615,9 +615,9 @@ mod tests {
         assert!(vm_with_exec.allows(10, &args));
     }
 
-    /// R180-2: overlapping JmpEq on the same nr — first Kill must win; fast bit clear.
+    /// Overlapping JmpEq on the same nr — first Kill must win; fast bit clear.
     #[test]
-    fn r180_2_overlapping_jmpeq_must_not_fast_allow() {
+    fn overlapping_jmpeq_must_not_fast_allow() {
         let x = 42u64;
         let prog = vec![
             SeccompInsn::LdSyscallNr,
@@ -633,9 +633,9 @@ mod tests {
         assert!(!f.fast_allows(x));
     }
 
-    /// R180-2: first-match Allow still fast-paths.
+    /// first-match Allow still fast-paths.
     #[test]
-    fn r180_2_first_allow_wins_fast_path() {
+    fn first_allow_wins_fast_path() {
         let x = 7u64;
         let prog = vec![
             SeccompInsn::LdSyscallNr,
@@ -650,9 +650,9 @@ mod tests {
         assert!(f.fast_allows(x));
     }
 
-    /// R180-2: any LdArg disables the entire fast_allow set (fail-closed).
+    /// Any LdArg disables the entire fast_allow set (fail-closed).
     #[test]
-    fn r180_2_ldarg_disables_fast_allow() {
+    fn ldarg_disables_fast_allow() {
         let prog = vec![
             SeccompInsn::LdArg(0),
             SeccompInsn::JmpEq(0, 0, 1),
@@ -667,9 +667,9 @@ mod tests {
         }
     }
 
-    /// R180-2: Log is not Allow — must not set the bit (side effects / severity).
+    /// Log is not Allow — must not set the bit (side effects / severity).
     #[test]
-    fn r180_2_log_is_not_fast_allow() {
+    fn log_is_not_fast_allow() {
         let prog = vec![
             SeccompInsn::LdSyscallNr,
             SeccompInsn::JmpEq(0, 0, 1),
@@ -681,9 +681,9 @@ mod tests {
         assert!(!f.fast_allows(0));
     }
 
-    /// R180-2: pledge/strict generators still receive fast bits (efficiency).
+    /// pledge/strict generators still receive fast bits (efficiency).
     #[test]
-    fn r180_2_strict_and_pledge_keep_fast_path() {
+    fn strict_and_pledge_keep_fast_path() {
         let strict = strict_filter();
         for nr in [0u64, 1, 15, 60, 231] {
             assert_eq!(strict.evaluate(nr, &[0; 6]), SeccompAction::Allow);

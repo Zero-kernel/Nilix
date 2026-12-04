@@ -85,7 +85,7 @@ impl Executor {
             return failed_execution();
         }
 
-        // R187-5 FIX: Query time only while coverage is disabled. Using
+        // Query time only while coverage is disabled. Using
         // CLOCK_MONOTONIC avoids exposing the raw hardware TSC, and keeping
         // the clock syscalls outside the collection window prevents them from
         // contaminating the fuzzed program's KCOV bitmap.
@@ -262,7 +262,7 @@ fn failed_execution() -> ExecutionResult {
 
 /// Complete a KCOV control transition or contain the process.
 ///
-/// RF187-3 FIX: KCOV control uses a try-lock, so a direct `EBUSY` may be
+/// KCOV control uses a try-lock, so a direct `EBUSY` may be
 /// transient and receives a bounded retry window. The kernel also uses EBUSY
 /// for context/topology rejection, so persistent EBUSY must terminate instead
 /// of spinning forever. Returning after any failed disable/reset would let

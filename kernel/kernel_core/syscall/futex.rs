@@ -6,7 +6,7 @@ use super::*;
 // Futex 系统调用
 // ============================================================================
 
-/// GAP-5 futex parity: one decoded futex request, handed whole to the IPC
+/// futex parity: one decoded futex request, handed whole to the IPC
 /// futex implementation through [`FutexCallback`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FutexRequest {
@@ -69,7 +69,7 @@ pub enum FutexRequest {
         uaddr2: usize,
         expected: u32,
     },
-    /// Wave 8: `futex_waitv(449)` — simultaneously register on `entries[..len]`
+    /// `futex_waitv(449)` — simultaneously register on `entries[..len]`
     /// before sleeping and return the index of the woken waiter.
     WaitV {
         entries: *const (usize, u32),
@@ -182,7 +182,7 @@ impl FutexWakeOp {
     }
 }
 
-/// GAP-5 slice 4: a decoded Linux futex request (op word level).
+/// A decoded Linux futex request (op word level).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LinuxFutexOp {
     /// FUTEX_WAIT (bitset MATCH_ANY) or FUTEX_WAIT_BITSET; `timeout` is
@@ -240,7 +240,7 @@ pub(super) const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 /// FUTEX_LOCK_PI, whose deadline is always CLOCK_REALTIME); both clocks read
 /// the millisecond tick that `sys_clock_gettime` reports. Bitset operations
 /// take any non-zero mask; an empty mask could never match and is `EINVAL`.
-/// GAP-5 PI parity: the PI operations follow the Linux user-word protocol.
+/// PI parity: the PI operations follow the Linux user-word protocol.
 /// FUTEX_CMP_REQUEUE_PI requires `nr_wake == 1` and non-negative counts
 /// (`EINVAL`). Only FUTEX_FD (2) and unknown commands are `ENOSYS`.
 pub(super) fn decode_linux_futex_op(
@@ -409,7 +409,7 @@ pub(super) fn sys_futex(
     }
 
     // 验证用户内存可访问
-    // E.4 PI: only the PI operations write `uaddr` under the bucket lock;
+    // PI: only the PI operations write `uaddr` under the bucket lock;
     // WAIT/WAKE/REQUEUE/WAIT_REQUEUE_PI only read `uaddr` (or key on it), so
     // probing them with read intent avoids unnecessary RFO cache-line bouncing
     // and avoids breaking CoW on read-only futex waits.
@@ -434,7 +434,7 @@ pub(super) fn sys_futex(
         current_value = u32::from_ne_bytes(value_bytes);
     }
 
-    // R190-1 FIX: MAC-mediate the futex operation (raw Linux op word) after
+    // MAC-mediate the futex operation (raw Linux op word) after
     // argument validation and before any word read, wait or wake. Unreadable
     // credentials fail closed with EPERM, as at syscall entry. Skip PCB/Arc
     // lookup when LSM is in permissive no-op mode.
@@ -449,7 +449,7 @@ pub(super) fn sys_futex(
         return Err(SyscallError::EAGAIN);
     }
 
-    // R39-6 FIX: 解析可选超时（纳秒）
+    // 解析可选超时（纳秒）
     // `timeout` is set only for a non-NULL timeout pointer.
     let timeout_kind = match request {
         LinuxFutexOp::Wait { timeout, .. }
@@ -638,7 +638,7 @@ pub(super) fn sys_futex(
 }
 
 // ============================================================================
-// Wave 8: Linux 5.16 / 6.7 Futex2 Syscalls (449, 454, 455, 456)
+// Linux 5.16 / 6.7 Futex2 Syscalls (449, 454, 455, 456)
 // ============================================================================
 
 const FUTEX_WAITV_MAX: usize = 128;
@@ -910,7 +910,7 @@ pub(super) fn sys_futex_waitv(
 }
 
 #[cfg(test)]
-mod gap5_futex_abi_tests {
+mod futex_abi_tests {
     use super::*;
 
     #[test]

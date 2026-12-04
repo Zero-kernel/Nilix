@@ -4,7 +4,7 @@
 
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 
-/// N3.5: FPU/SIMD/XSAVE 区域大小（832 字节 = 512B FXSAVE + 64B XSAVE header + 256B YMM_Hi128，64B 对齐）
+/// FPU/SIMD/XSAVE 区域大小（832 字节 = 512B FXSAVE + 64B XSAVE header + 256B YMM_Hi128，64B 对齐）
 const FXSAVE_SIZE: usize = kernel_core::fpu::FPU_STATE_SIZE;
 
 /// FPU 保存区在 Context 中的偏移量
@@ -158,7 +158,7 @@ impl Default for Context {
     }
 }
 
-/// R65-16 FIX: Validate that a context has kernel-mode segments.
+/// Validate that a context has kernel-mode segments.
 ///
 /// This function should be called before switch_context to prevent
 /// a critical privilege escalation vulnerability where user-mode code
@@ -181,7 +181,7 @@ pub unsafe fn validate_kernel_context(ctx: *const Context) -> bool {
     (cs & 0x3) == 0 && (ss & 0x3) == 0
 }
 
-/// R65-16 FIX: Assert that a context has kernel-mode segments.
+/// Assert that a context has kernel-mode segments.
 ///
 /// Panics if the context has user-mode segments, preventing privilege escalation.
 /// This should be called before switch_context in debug builds or when
@@ -234,12 +234,12 @@ pub unsafe fn assert_kernel_context(ctx: *const Context) {
 #[unsafe(naked)]
 pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const Context) {
     core::arch::naked_asm!(
-        // R67-10 FIX: Save RFLAGS and disable interrupts FIRST to keep the switch atomic.
+        // Save RFLAGS and disable interrupts FIRST to keep the switch atomic.
         "pushfq",
         "pop qword ptr [rdi + 0x88]",  // Save RFLAGS to old_ctx before cli
         "cli",                          // Disable interrupts during context switch
 
-        // R69-2 Lazy FPU: Removed FXSAVE64 - FPU state saved on-demand by #NM handler
+        // Lazy FPU: Removed FXSAVE64 - FPU state saved on-demand by #NM handler
 
         // 先保存 rcx/rdx（在覆盖前使用 rdi 作为基址）
         "mov [rdi + 0x10], rcx",   // 保存rcx
@@ -258,7 +258,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "mov [rdx + 0x20], rax",   // rsi = 0 (caller-saved)
         "mov [rdx + 0x28], rax",   // rdi = 0 (caller-saved)
         "mov [rdx + 0x30], rbp",   // 保存rbp
-        // ST-K3 FIX (off-by-8 resume): save rsp with AS-IF-RETURNED semantics
+        // Save rsp with AS-IF-RETURNED semantics
         // (entry rsp + 8, i.e. the return-address slot CONSUMED). The restore
         // half ends `push ctx.rip; ...; ret`, which consumes only the pushed
         // copy and leaves rsp == ctx.rsp — so ctx.rsp must be the POST-return
@@ -284,11 +284,11 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "mov rax, [rsp]",
         "mov [rdx + 0x80], rax",
 
-        // R67-10 FIX: RFLAGS already saved at function entry (before cli)
+        // RFLAGS already saved at function entry (before cli)
         // No need to save again here
 
         // 保存段寄存器
-        // ST-K3 FIX (F5): zero rax FIRST. `mov ax, cs` writes only the low 16
+        // Zero rax FIRST. `mov ax, cs` writes only the low 16
         // bits, so without this the saved cs/ss inherit whatever was in the
         // upper 48 bits (the return address, or the ud2 guard's shifted value)
         // — i.e. `(garbage & !0xffff) | 0x08`. Every current consumer masks
@@ -300,7 +300,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "mov ax, ss",
         "mov [rdx + 0x98], rax",
 
-        // ST-K3 DIAG/HARDEN: a kernel save MUST record a canonical-high rip
+        // DIAG/HARDEN: a kernel save MUST record a canonical-high rip
         // ([rsp] = return address into kernel text). A non-canonical-high value
         // means the stack top held data, not a return address — resuming such a
         // context jumps to garbage (observed: parent resumed at rip=0x1 during
@@ -313,7 +313,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "ud2",
         "2:",
 
-        // R102-3 FIX: Clear per-CPU syscall_active and frame_ptr on switch-out.
+        // Clear per-CPU syscall_active and frame_ptr on switch-out.
         // If the outgoing task was preempted inside a syscall, its syscall_active
         // flag (set via lock cmpxchg in syscall_entry_stub) would leak to the next
         // task scheduled on this CPU, causing spurious -EBUSY rejections.
@@ -322,7 +322,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "mov qword ptr gs:[{percpu_syscall_active}], 0",
         "mov qword ptr gs:[{percpu_frame_ptr}], 0",
 
-        // R69-2 Lazy FPU: Set CR0.TS to trigger #NM on first FPU/SIMD use
+        // Lazy FPU: Set CR0.TS to trigger #NM on first FPU/SIMD use
         // This defers FXSAVE/FXRSTOR until actually needed, saving overhead
         // when processes don't use FPU between context switches
         "mov rax, cr0",
@@ -332,7 +332,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "mov cr0, rax",
         "8:",
 
-        // R158-12 / R159-11 FIX: Zero DR0-DR3, DR6, DR7 whenever `dr_dirty != 0`
+        // Zero DR0-DR3, DR6, DR7 whenever `dr_dirty != 0`
         // (initialized to 1 at boot, cleared after boot scrub, re-armed on every `#DB`).
         // Skipping redundant `mov dr*, 0` when hardware DRs are provably zero avoids
         // six KVM `EXIT_REASON_DR_ACCESS` VM-exits per context switch.
@@ -367,7 +367,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         "push qword ptr [rcx + 0x80]",
 
         // Z-5 fix: 恢复 rdi/rsi（caller-saved，内核线程为 0）
-        // R67-10 FIX: 在 popfq 之前恢复这些寄存器，避免 IF=1 时的中断窗口
+        // 在 popfq 之前恢复这些寄存器，避免 IF=1 时的中断窗口
         "mov rdi, [rcx + 0x28]",   // 恢复rdi (内核线程: 0)
         "mov rsi, [rcx + 0x20]",   // 恢复rsi (内核线程: 0)
 
@@ -377,13 +377,13 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
         // 最后恢复 rcx（必须最后，因为 rcx 是基址）
         "mov rcx, [rcx + 0x10]",
 
-        // R67-10 FIX: 恢复 rflags 紧接着 ret，最小化 IF=1 后的中断窗口
+        // 恢复 rflags 紧接着 ret，最小化 IF=1 后的中断窗口
         "popfq",
 
         // 返回到新进程
         "ret",
         cr0_ts = const 0x8u64,  // CR0.TS (Task Switched) bit
-        // R103-3 FIX: Import GS-relative offsets from syscall.rs (single source of truth)
+        // Import GS-relative offsets from syscall.rs (single source of truth)
         // instead of duplicating magic numbers. If SyscallPerCpu is reordered, the
         // compile-time assertions in syscall.rs will catch the mismatch at build time.
         percpu_frame_ptr = const crate::syscall::PERCPU_FRAME_PTR_OFFSET,
@@ -392,7 +392,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
     )
 }
 
-/// R172-01 FIX: unified outgoing-save + user-entry primitive (replaces the unsound
+/// Unified outgoing-save + user-entry primitive (replaces the unsound
 /// `save_context(old) + enter_usermode(new)` pairing the scheduler used on its
 /// `next_is_user` branch).
 ///
@@ -427,7 +427,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
 /// IRETQ frame with FORCED user cs/ss, KPTI user-CR3 swap, SWAPGS, IRETQ).
 ///
 /// SMP NOTE: this primitive is sound on its own CPU only in conjunction with the
-/// R172-03 `on_cpu` claim-guard, which keeps the outgoing task unselectable by any
+/// `on_cpu` claim-guard, which keeps the outgoing task unselectable by any
 /// CPU until the save-half above has completed (see `Process::on_cpu` and the
 /// scheduler `finish_pending_prev` deferred clear). Without that guard a remote CPU
 /// could steal the outgoing task mid-save and resume a torn context.
@@ -465,7 +465,7 @@ pub unsafe extern "C" fn switch_to_user(
         "mov [rdi + 0x20], rax",       // rsi = 0 (caller-saved)
         "mov [rdi + 0x28], rax",       // rdi = 0 (caller-saved)
         "mov [rdi + 0x30], rbp",
-        // ST-K3 FIX (off-by-8 resume): as-if-returned rsp — see the matching
+        // as-if-returned rsp — see the matching
         // comment in switch_context's save-half.
         "lea rax, [rsp + 8]",
         "mov [rdi + 0x38], rax",
@@ -481,14 +481,14 @@ pub unsafe extern "C" fn switch_to_user(
         "mov rax, [rsp]",
         "mov [rdi + 0x80], rax",
         // Truthful kernel segments (this runs in Ring 0).
-        // ST-K3 FIX (F5): zero rax first — see the matching comment in
+        // Zero rax first — see the matching comment in
         // switch_context's save-half.
         "xor eax, eax",
         "mov ax, cs",
         "mov [rdi + 0x90], rax",
         "mov ax, ss",
         "mov [rdi + 0x98], rax",
-        // ST-K3 DIAG/HARDEN: same saved-rip canonicality trap as switch_context
+        // DIAG/HARDEN: same saved-rip canonicality trap as switch_context
         // (see comment there) — the outgoing kernel context must resume at a
         // canonical-high kernel address.
         "mov rax, [rdi + 0x80]",
@@ -497,7 +497,7 @@ pub unsafe extern "C" fn switch_to_user(
         "je 6f",
         "ud2",
         "6:",
-        // R172-05 / R102-3: clear per-CPU syscall_active + frame_ptr on switch-out.
+        // Clear per-CPU syscall_active + frame_ptr on switch-out.
         "mov qword ptr gs:[{percpu_syscall_active}], 0",
         "mov qword ptr gs:[{percpu_frame_ptr}], 0",
         // Lazy-FPU: arm #NM for the incoming task (skip CR0 write if TS already set).
@@ -712,7 +712,7 @@ pub fn init_fpu() {
     }
 }
 
-/// N3.5: Initialize FPU/SIMD/XSAVE state on an Application Processor (AP).
+/// Initialize FPU/SIMD/XSAVE state on an Application Processor (AP).
 ///
 /// Must be called in `ap_rust_entry()` before enabling interrupts so every AP
 /// programs its per-CPU `CR4.OSXSAVE` and `XCR0` to match the BSP.
@@ -757,7 +757,7 @@ pub const USER_DATA_SELECTOR: u64 = 0x1B; // GDT index 3 with RPL=3
 const RFLAGS_IF: u64 = 1 << 9; // 中断使能位
 
 /// 用户态 RFLAGS 安全掩码
-/// R192-6 FIX (D5-ARC-1): the IRET paths share the SYSRET clear set
+/// The IRET paths share the SYSRET clear set
 /// (IOPL/NT/RF/VM/AC/VIF/VIP); this mask used to omit VM, VIF, VIP and AC.
 const RFLAGS_USER_MASK: u64 = crate::syscall::RFLAGS_USER_MASK;
 
@@ -797,7 +797,7 @@ const RFLAGS_USER_MASK: u64 = crate::syscall::RFLAGS_USER_MASK;
 #[unsafe(naked)]
 pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
     core::arch::naked_asm!(
-        // R172-05 FIX: clear the per-CPU syscall_active + frame_ptr on EVERY user
+        // Clear the per-CPU syscall_active + frame_ptr on EVERY user
         // entry through this primitive (R102-3 parity with switch_context:291-292).
         // enter_usermode is the sole no-old-context user-entry primitive (jump_to_usermode
         // first-entry); switch_to_user covers the scheduler switch-out path with the same
@@ -835,18 +835,18 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         // ========================================
         // Y-6 安全修复：RFLAGS 清理
         // ========================================
-        // 清除 IOPL/NT/RF/VM/AC/VIF/VIP 等特权位，确保 IF 置位 (R192-6)
+        // 清除 IOPL/NT/RF/VM/AC/VIF/VIP 等特权位，确保 IF 置位
         "mov rax, [rdi + 0x88]",      // 加载用户 RFLAGS
         "and rax, {rflags_user_mask}", // 清除特权位
         "or  rax, {rflags_if}",        // 确保中断使能
         "mov r15, rax",                // 暂存到 r15
 
-        // R157-11 FIX: Disable interrupts before FPU restore — an interrupt
+        // Disable interrupts before FPU restore — an interrupt
         // between fxrstor64 and IRETQ could clobber the restored FPU state.
         // IRETQ pops RFLAGS (with IF=1) to re-enable on usermode entry.
         "cli",
 
-        // R160-6 FIX: Zero all debug registers before entering usermode when
+        // Zero all debug registers before entering usermode when
         // `dr_dirty != 0`, matching `switch_context`/`switch_to_user`.
         "cmp qword ptr gs:[{percpu_dr_dirty}], 0",
         "je 9f",
@@ -862,7 +862,7 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         "pop rdi",
         "9:",
 
-        // N3.5: Restore extended XSAVE state when enabled, else legacy FXRSTOR64.
+        // Restore extended XSAVE state when enabled, else legacy FXRSTOR64.
         "mov eax, dword ptr [rip + {xcr0_sym}]",
         "test eax, eax",
         "jz 10f",
@@ -914,14 +914,14 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         // 最后恢复 rdi
         "mov rdi, [rdi + 0x28]",
 
-        // R100-2 FIX: 执行 SWAPGS 恢复用户态 GS 基址后再 IRETQ
+        // 执行 SWAPGS 恢复用户态 GS 基址后再 IRETQ
         // 调度器将用户 GS 写入 IA32_KERNEL_GS_BASE，SWAPGS 将其
         // 交换到 IA32_GS_BASE 供用户态使用，同时恢复内核 per-CPU 指针
         // CLI 确保 SWAPGS 与 IRETQ 之间不会被中断（否则中断处理器
         // 会看到用户态 GS 导致 per-CPU 数据访问错误）
         "cli",
 
-        // R118-2 FIX: Switch to user CR3 before returning to Ring 3 (KPTI).
+        // Switch to user CR3 before returning to Ring 3 (KPTI).
         //
         // When KPTI dual page tables are active, kpti_user_cr3 != kpti_kernel_cr3.
         // We must load the user CR3 before IRETQ to ensure Ring 3 code runs with
@@ -956,7 +956,7 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         xcr0_sym = sym kernel_core::fpu::NILIX_FPU_XCR0_LO,
         rflags_if = const RFLAGS_IF,
         rflags_user_mask = const RFLAGS_USER_MASK,
-        // R172-05: bindings for the prologue syscall_active/frame_ptr clears.
+        // Bindings for the prologue syscall_active/frame_ptr clears.
         percpu_frame_ptr = const crate::syscall::PERCPU_FRAME_PTR_OFFSET,
         percpu_syscall_active = const crate::syscall::PERCPU_SYSCALL_ACTIVE_OFFSET,
         percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,

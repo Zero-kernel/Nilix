@@ -1,6 +1,6 @@
 //! Exception table support (x86_64)
 //!
-//! H-26 FIX: A minimal Linux-style exception table for fault-tolerant kernel accesses.
+//! A minimal Linux-style exception table for fault-tolerant kernel accesses.
 //! Entries are emitted by assembly helpers into the `.ex_table` linker section.
 //!
 //! # Design
@@ -47,7 +47,7 @@ impl ExceptionTableEntry {
     /// Compute the absolute faulting instruction address.
     ///
     /// `absolute = &self.fault_ip_rel as usize + self.fault_ip_rel as isize`
-    /// R120-5 FIX: Added debug_assert to validate the computed address falls
+    /// Added debug_assert to validate the computed address falls
     /// within kernel space (>= KERNEL_VIRT_BASE). This is a defense-in-depth
     /// check — the linker guarantees valid entries, but this catches corruption.
     #[inline]
@@ -68,7 +68,7 @@ impl ExceptionTableEntry {
     /// Compute the absolute fixup address.
     ///
     /// `absolute = &self.fixup_ip_rel as usize + self.fixup_ip_rel as isize`
-    /// R120-5 FIX: Added debug_assert for kernel-space address validation.
+    /// Added debug_assert for kernel-space address validation.
     #[inline]
     unsafe fn fixup_ip(&self) -> Option<usize> {
         let base = ptr::addr_of!(self.fixup_ip_rel) as usize;

@@ -97,7 +97,7 @@ const CT_CAPACITY_PREPARE_RETRIES: usize = 16;
 // Constants
 // ============================================================================
 
-/// RF178-7 + P2-A: conntrack hard floor is the arbiter slot
+/// conntrack hard floor is the arbiter slot
 /// [`mm::HeapBudgetId::Conntrack`] (HEAP/4 = 256 KiB), not an independent
 /// HEAP/2 fraction. Charge covers flow + namespace metadata + map slack.
 const CT_FLOW_CHARGE_BYTES: usize = 1024;
@@ -107,14 +107,14 @@ const CT_HEAP_BUDGET_BYTES: usize = mm::hard_floor_bytes(mm::HeapBudgetId::Connt
 /// derived from the heap-budget arbiter.
 pub const CT_MAX_ENTRIES: usize = CT_HEAP_BUDGET_BYTES / CT_FLOW_CHARGE_BYTES;
 
-/// N4.5: Upper cap on runtime-scaled conntrack capacity for larger VMs (512M+ RAM).
+/// Upper cap on runtime-scaled conntrack capacity for larger VMs (512M+ RAM).
 ///
 /// Kept within `CONNTRACK_HARD_BYTES` (256 KiB): 1024 entries (~160 B/entry incl.
 /// BTreeMap node overhead) remain safely inside the audited 256 KiB hard ceiling
 /// while quadrupling the 1 MiB boot-floor 256-entry cap on larger VMs.
 pub const CT_MAX_SCALED_ENTRIES: usize = 1024;
 
-/// N4.5: Effective runtime conntrack table capacity.
+/// Effective runtime conntrack table capacity.
 ///
 /// Scales `CT_MAX_ENTRIES` (256) by `mm::heap_admission::admission_scale()` up to
 /// `CT_MAX_SCALED_ENTRIES` (1024) on larger VMs, while staying strictly at `256`
@@ -126,36 +126,36 @@ pub fn ct_effective_max_entries() -> usize {
         .min(CT_MAX_SCALED_ENTRIES)
 }
 
-/// N4.5: Effective per-tenant-namespace conntrack fair share (1/4 of global cap).
+/// Effective per-tenant-namespace conntrack fair share (1/4 of global cap).
 #[inline]
 pub fn ct_effective_max_entries_per_ns() -> usize {
     ct_effective_max_entries() / 4
 }
 
-/// R140-9 FIX: Maximum entries per network namespace.
+/// Maximum entries per network namespace.
 /// Prevents a single namespace from monopolizing the global conntrack table.
 /// Set to 1/4 of global limit as a fair-share heuristic.
 const CT_MAX_ENTRIES_PER_NS: usize = CT_MAX_ENTRIES / 4;
-/// R192-RES-4: the root (host) namespace.
+/// The root (host) namespace.
 const CT_ROOT_NS: u64 = 0;
-/// R192-RES-4: slots tenants together must leave to the root namespace. Root is
+/// Slots tenants together must leave to the root namespace. Root is
 /// not held to the per-namespace share (only the global cap), tenants are, and
 /// together they may hold at most `CT_MAX_ENTRIES - CT_ROOT_RESERVE` flows.
 const CT_ROOT_RESERVE: usize = CT_MAX_ENTRIES_PER_NS;
 const _: () = assert!(CT_ROOT_RESERVE < CT_MAX_ENTRIES);
 
-// P2-A: 256 KiB / 1024 B = 256 entries (was 512 under the old HEAP/2 claim).
+// 256 KiB / 1024 B = 256 entries (was 512 under the old HEAP/2 claim).
 const _: () = assert!(CT_MAX_ENTRIES == 256);
 const _: () = assert!(CT_HEAP_BUDGET_BYTES == mm::CONNTRACK_HARD_BYTES);
 
 /// TCP timeout values (milliseconds)
 pub const CT_TCP_TIMEOUT_SYN_SENT_MS: u64 = 60_000;
 pub const CT_TCP_TIMEOUT_SYN_RECV_MS: u64 = 60_000;
-// R147-4 FIX: Increased from 300_000 (5 min) to 7_200_000 (2 hours).
+// Increased from 300_000 (5 min) to 7_200_000 (2 hours).
 // 5 minutes silently dropped SSH, DB, and long-poll connections.
 // 2 hours balances memory usage against real-world idle connection lifetimes.
 pub const CT_TCP_TIMEOUT_ESTABLISHED_MS: u64 = 7_200_000; // 2 hours
-                                                          // R155-10 FIX: Aligned with socket-layer FIN_WAIT_2 timeout (60s).
+                                                          // Aligned with socket-layer FIN_WAIT_2 timeout (60s).
                                                           // Previously 120s, causing conntrack to persist 60s after socket layer
                                                           // killed the connection, classifying stale packets as Established.
 pub const CT_TCP_TIMEOUT_FIN_WAIT_MS: u64 = 60_000; // 1 minute
@@ -167,7 +167,7 @@ pub const CT_TCP_TIMEOUT_CLOSE_MS: u64 = 10_000;
 /// UDP timeout values (milliseconds)
 pub const CT_UDP_TIMEOUT_UNREPLIED_MS: u64 = 30_000;
 pub const CT_UDP_TIMEOUT_REPLIED_MS: u64 = 180_000; // 3 minutes
-/// R192-4: a replied UDP flow is a stream (protected from replacement) once it
+/// A replied UDP flow is a stream (protected from replacement) once it
 /// has carried traffic for this long, as Linux marks UDP assured.
 const CT_UDP_STREAM_MS: u64 = 2_000;
 
@@ -195,7 +195,7 @@ pub const IPPROTO_UDP: u8 = 17;
 /// Direction is tracked separately in the entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FlowKey {
-    /// R107-2 FIX: Network namespace ID for cross-namespace isolation.
+    /// Network namespace ID for cross-namespace isolation.
     /// Uses raw u64 to avoid cap crate dependency in the conntrack module.
     pub net_ns_id: u64,
     /// Protocol number (TCP=6, UDP=17, ICMP=1)
@@ -214,7 +214,7 @@ impl FlowKey {
     /// Create a normalized flow key from packet fields.
     ///
     /// Returns the key and the direction (Original if src < dst, Reply otherwise).
-    /// R107-2 FIX: Includes network namespace ID for cross-namespace isolation.
+    /// Includes network namespace ID for cross-namespace isolation.
     pub fn from_packet(
         net_ns_id: u64,
         proto: u8,
@@ -254,7 +254,7 @@ impl FlowKey {
     }
 
     /// Create a flow key for ICMP (using type/code/id as port fields).
-    /// R107-2 FIX: Includes network namespace ID for cross-namespace isolation.
+    /// Includes network namespace ID for cross-namespace isolation.
     pub fn from_icmp(
         net_ns_id: u64,
         src_ip: Ipv4Addr,
@@ -306,7 +306,7 @@ pub enum TcpCtState {
     Established,
     /// FIN sent, waiting for ACK
     FinWait,
-    /// R146-NET-2 FIX: FIN acknowledged, waiting for peer FIN (half-close).
+    /// FIN acknowledged, waiting for peer FIN (half-close).
     /// RFC 793 FIN_WAIT_2 — peer may still send data before closing.
     FinWait2,
     /// FIN received, waiting for close
@@ -411,7 +411,7 @@ pub struct ConntrackEntry {
     pub created_ms: u64,
     /// Whether reply has been seen
     pub seen_reply: bool,
-    /// R63-1 FIX: True initiator direction for this flow.
+    /// True initiator direction for this flow.
     ///
     /// FlowKey normalization uses lexicographic ordering which may not match
     /// the actual connection initiator. This field records the direction of
@@ -426,7 +426,7 @@ pub struct ConntrackEntry {
     /// Provisional egress transition. Ingress encountering this token fails
     /// closed until the lock-free device callback resolves it.
     pending_egress: Option<PendingEgress>,
-    /// R192-RES-4: created by this host's egress (an outbound SYN, a DNS
+    /// Created by this host's egress (an outbound SYN, a DNS
     /// query), not by a remote peer. Victim selection takes these last.
     local_origin: bool,
 }
@@ -526,7 +526,7 @@ pub enum CtDecision {
     Invalid,
 }
 
-/// R192-RES-4: where a new flow takes its slot from (`admission_locked`).
+/// Where a new flow takes its slot from (`admission_locked`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admission {
     /// Below every limit: a new slot.
@@ -546,14 +546,14 @@ pub struct CtUpdateResult {
     pub state: CtProtoState,
     /// Packet direction
     pub dir: ConntrackDir,
-    /// RF178-7 FIX: Metadata admission failed and ingress must hard-drop.
+    /// Metadata admission failed and ingress must hard-drop.
     pub resource_exhausted: bool,
 }
 
 /// Result of an egress transaction whose device-queue operation is serialized
 /// with conntrack publication.
 ///
-/// RF180-41 REVIEW FIX: an outbound packet must be neither visible to
+/// REVIEW FIX: an outbound packet must be neither visible to
 /// conntrack before the device accepts it nor irreversibly queued before a
 /// potentially-fallible conntrack insertion. `Rejected` means conntrack
 /// preflight failed and the queue closure was not invoked. `QueueFailed` means
@@ -636,7 +636,7 @@ pub struct ConntrackStats {
     pub insert_failed: AtomicU64,
     /// Invalid state transitions
     pub invalid_transitions: AtomicU64,
-    /// R63-3 FIX: Entries evicted via LRU when table is full
+    /// Entries evicted via LRU when table is full
     pub evictions: AtomicU64,
     /// Current entry count
     pub current_entries: AtomicU32,
@@ -662,9 +662,9 @@ impl ConntrackStats {
 
 /// The connection tracking table.
 pub struct ConntrackTable {
-    /// RF178-7 FIX: Fallible, bounded entry storage with stable ordered iteration.
+    /// Fallible, bounded entry storage with stable ordered iteration.
     entries: RwLock<AdmittedMap<FlowKey, Mutex<ConntrackEntry>>>,
-    /// R140-9 FIX: Per-namespace entry counts for fair quota enforcement.
+    /// Per-namespace entry counts for fair quota enforcement.
     ns_entry_counts: Mutex<AdmittedMap<u64, usize>>,
     /// At most one absent/expired-flow creator snapshots and prepares detached
     /// entry/count backing at a time. This is an atomic ownership token, not a
@@ -754,7 +754,7 @@ impl ConntrackTable {
     /// Update conntrack state on packet arrival.
     ///
     /// This is the main entry point for packet processing.
-    /// R107-2 FIX: Namespace-isolated conntrack lookup and creation.
+    /// Namespace-isolated conntrack lookup and creation.
     pub fn update_on_packet(
         &self,
         net_ns_id: u64,
@@ -783,7 +783,7 @@ impl ConntrackTable {
                     };
                 }
 
-                // R151-10 FIX: Treat expired entries as absent so late packets
+                // Treat expired entries as absent so late packets
                 // don't revive stale flows. Fall through to create_entry() which
                 // will remove the expired entry under write lock and create fresh state.
                 if entry.is_expired(now_ms) {
@@ -791,7 +791,7 @@ impl ConntrackTable {
                     drop(entries);
                     return self.create_entry(key, dir, proto, l4, now_ms);
                 }
-                // R63-1 FIX: Compute state machine direction based on true initiator.
+                // Compute state machine direction based on true initiator.
                 // FlowKey normalization uses lexicographic ordering, but the state machine
                 // needs to know if this packet is from the initiator (Original) or responder (Reply).
                 let state_dir = if dir == entry.initiator_dir {
@@ -817,7 +817,7 @@ impl ConntrackTable {
                 entry.state = new_state;
                 entry.update_stats(state_dir, l4.payload_len, now_ms);
 
-                // R95-2 FIX: Propagate actual decision from state machine
+                // Propagate actual decision from state machine
                 // instead of hardcoded Established. This prevents firewall
                 // bypass via SYN retransmission seeding a conntrack entry.
                 return CtUpdateResult {
@@ -867,7 +867,7 @@ impl ConntrackTable {
         )
     }
 
-    /// RF180-41 REVIEW FIX: reserve a token under conntrack locks, release all
+    /// REVIEW FIX: reserve a token under conntrack locks, release all
     /// locks before the device callback, then commit the identity-bound socket
     /// operation while the token remains provisional and finally publish the
     /// conntrack transition. Ingress, sweep, drain, and eviction all fail closed
@@ -962,7 +962,7 @@ impl ConntrackTable {
                     } else {
                         let mut ns_counts = self.ns_entry_counts.lock();
                         let ns_count = ns_counts.get(&key.net_ns_id).copied().unwrap_or(0);
-                        // R192-4 FIX (D2-RES-1, R192-RES-4): see `admission_locked`.
+                        // See `admission_locked`.
                         let admission = if replacing_expired {
                             Admission::Replace(key)
                         } else {
@@ -1088,7 +1088,7 @@ impl ConntrackTable {
                         l4,
                         tcp_handshake,
                     );
-                    // R192 FIX (R192-RES-4): an RST this host sends ends the
+                    // An RST this host sends ends the
                     // connection. R145-4 ignores RST because ingress cannot
                     // validate it; our own is authoritative. Close makes the
                     // flow replaceable and short-lived instead of pinning a
@@ -1163,7 +1163,7 @@ impl ConntrackTable {
 
                 let mut ns_counts = self.ns_entry_counts.lock();
                 let ns_count = ns_counts.get(&key.net_ns_id).copied().unwrap_or(0);
-                // R192-4 FIX (D2-RES-1, R192-RES-4): see `admission_locked`;
+                // See `admission_locked`;
                 // with no replaceable flow in its scope the flow is rejected
                 // before the device queue.
                 let admission = if replacing_expired {
@@ -1452,7 +1452,7 @@ impl ConntrackTable {
         };
 
         // Physical frees are after both conntrack locks leave publication.
-        // RF192-1 FIX: retain the creation permit through queue settlement.
+        // Retain the creation permit through queue settlement.
         // Otherwise another creator can reuse the detached victim's key (or
         // namespace-row slot), making a failed send's rollback lose its owner.
         // The permit never holds a metadata lock or waits for another creator;
@@ -1703,7 +1703,7 @@ impl ConntrackTable {
         let mut entries = self.entries.write();
 
         // Double-check after acquiring write lock
-        // R65-2 FIX: Entry was inserted concurrently. Reuse the packet's real
+        // Entry was inserted concurrently. Reuse the packet's real
         // direction (`dir`) instead of calling update_on_packet with normalized
         // (ip_lo, ip_hi) which would re-normalize and lose direction information.
         if let Some(entry_lock) = entries.get(&key) {
@@ -1718,7 +1718,7 @@ impl ConntrackTable {
                 };
             }
 
-            // R151-10 FIX: If the existing entry is expired, remove it and fall
+            // If the existing entry is expired, remove it and fall
             // through to create a fresh entry below.
             if entry.is_expired(now_ms) {
                 drop(entry);
@@ -1754,7 +1754,7 @@ impl ConntrackTable {
                 entry.state = new_state;
                 entry.update_stats(state_dir, l4.payload_len, now_ms);
 
-                // R95-2 FIX: Propagate actual decision from state machine
+                // Propagate actual decision from state machine
                 // (double-check path after write-lock acquisition).
                 return CtUpdateResult {
                     decision,
@@ -1765,11 +1765,11 @@ impl ConntrackTable {
             } // else (non-expired)
         }
 
-        // RF178-7 / R178-18 FIX: Reserve every potentially-growing metadata
+        // Reserve every potentially-growing metadata
         // store before eviction or publication. Requester quota is deliberately
         // checked first so a saturated namespace cannot evict another tenant.
         let mut ns_counts = self.ns_entry_counts.lock();
-        // R192-4 FIX (D2-RES-1, R192-RES-4): see `admission_locked`. The victim
+        // See `admission_locked`. The victim
         // is removed only after the namespace row is in place, so a metadata
         // failure rejects the new flow without having evicted one.
         let victim = match Self::admission_locked(&entries, &ns_counts, key.net_ns_id) {
@@ -1861,7 +1861,7 @@ impl ConntrackTable {
             };
         }
 
-        // R63-1 FIX: Pass initiator_dir to track the true connection initiator.
+        // Pass initiator_dir to track the true connection initiator.
         // The first packet's direction (dir) is the initiator direction.
         let mut entry = ConntrackEntry::new(key, initial_state, now_ms, dir);
         // Use Original for stats since this is the first packet from initiator
@@ -1942,7 +1942,7 @@ impl ConntrackTable {
             (IPPROTO_ICMP, CtProtoState::Icmp(icmp_state)) => {
                 self.icmp_transition(*icmp_state, dir)
             }
-            // R95-2 FIX: Fail-closed instead of fail-open. Protocol/state mismatch
+            // Fail-closed instead of fail-open. Protocol/state mismatch
             // (e.g., TCP proto with UDP state) indicates internal corruption or bug.
             // Return Invalid to prevent accidental firewall bypass.
             _ => (entry.state, CtDecision::Invalid),
@@ -1987,12 +1987,12 @@ impl ConntrackTable {
         dir: ConntrackDir,
         l4: &L4Meta,
     ) -> (CtProtoState, CtDecision) {
-        // R145-4 FIX: Do NOT transition conntrack state on RST.  The
+        // Do NOT transition conntrack state on RST.  The
         // conntrack layer lacks sequence numbers to validate RST legitimacy.
         // Preserve the current state and let the socket layer (RFC 5961)
         // perform proper RST validation.  The conntrack entry expires
         // naturally via its idle timeout.
-        // R156-7 FIX: Return Related instead of Established for RST.
+        // Return Related instead of Established for RST.
         // Established lets spoofed RSTs pass the default firewall ACCEPT
         // rule, amplifying CPU load via socket-layer lock contention.
         // Related allows the firewall to distinguish RST from normal data.
@@ -2011,7 +2011,7 @@ impl ConntrackTable {
             {
                 TcpCtState::SynRecv
             }
-            // R150-I1 FIX: SYN sent, peer also sent bare SYN (simultaneous open).
+            // SYN sent, peer also sent bare SYN (simultaneous open).
             // Both endpoints independently initiated; transition to SynRecv so the
             // completing ACK (from either direction) moves to Established.
             (TcpCtState::SynSent, ConntrackDir::Reply)
@@ -2035,9 +2035,9 @@ impl ConntrackTable {
                 ConntrackDir::Reply => TcpCtState::CloseWait,
             },
             // FIN wait - handle reply FIN or ACK
-            // R146-NET-2 FIX: FinWait→FinWait2 on ACK (half-close; peer may
+            // FinWait→FinWait2 on ACK (half-close; peer may
             // still send data), FinWait→LastAck on simultaneous FIN.
-            // R156-8 FIX: FIN+ACK (common piggybacked close) skips directly
+            // FIN+ACK (common piggybacked close) skips directly
             // to TimeWait. Without this, the LastAck 30s timeout expires
             // prematurely vs TimeWait 120s if the initiator's ACK is lost.
             (TcpCtState::FinWait, ConntrackDir::Reply) if l4.is_fin() && l4.is_ack() => {
@@ -2055,7 +2055,7 @@ impl ConntrackTable {
             _ => state,
         };
 
-        // R95-2 FIX: Compute decision based on post-transition state.
+        // Compute decision based on post-transition state.
         // - SynSent means the connection has not been acknowledged by the peer,
         //   so the packet is still "New" (firewall should evaluate it against
         //   NEW rules, not pass it as ESTABLISHED).
@@ -2069,7 +2069,7 @@ impl ConntrackTable {
         let decision = match (new_state, state) {
             (TcpCtState::SynSent | TcpCtState::SynRecv, _) => CtDecision::New,
             (TcpCtState::None, _) => CtDecision::Invalid,
-            // R95-2 HARDENING: If we stayed in ANY teardown state and a pure SYN
+            // HARDENING: If we stayed in ANY teardown state and a pure SYN
             // arrived, reject it. This prevents:
             // - RST→Close→SYN bypass
             // - TimeWait tuple reuse bypass
@@ -2086,7 +2086,7 @@ impl ConntrackTable {
             {
                 CtDecision::Invalid
             }
-            // R140-2 FIX: Non-SYN packets (ACK, data) remaining in Close/TimeWait
+            // Non-SYN packets (ACK, data) remaining in Close/TimeWait
             // are also invalid.  The R95-2 fix blocked SYN tuple reuse but non-SYN
             // packets in teardown states still fell through to Established, allowing
             // post-RST traffic to bypass firewall DROP rules via the ESTABLISHED
@@ -2104,7 +2104,7 @@ impl ConntrackTable {
             (UdpCtState::Unreplied, ConntrackDir::Reply) => UdpCtState::Replied,
             _ => state,
         };
-        // R95-2 FIX: Unreplied UDP flows are still New (one-way traffic only).
+        // Unreplied UDP flows are still New (one-way traffic only).
         let decision = match new_state {
             UdpCtState::Unreplied => CtDecision::New,
             UdpCtState::Replied => CtDecision::Established,
@@ -2118,7 +2118,7 @@ impl ConntrackTable {
             (IcmpCtState::EchoRequest, ConntrackDir::Reply) => IcmpCtState::EchoReply,
             _ => state,
         };
-        // R95-2 FIX: Unreplied ICMP echo is still New.
+        // Unreplied ICMP echo is still New.
         let decision = match new_state {
             IcmpCtState::EchoRequest => CtDecision::New,
             IcmpCtState::EchoReply => CtDecision::Established,
@@ -2191,10 +2191,10 @@ impl ConntrackTable {
         true
     }
 
-    /// R192 FIX (R192-RES-4): the socket layer accepted an RST for this
+    /// The socket layer accepted an RST for this
     /// connection (RFC 5961: exact sequence match), so the flow is over. Mark
     /// it Close: short-lived and replaceable. Conntrack itself still ignores
-    /// RST (R145-4), since it cannot validate the sequence number.
+    /// RST, since it cannot validate the sequence number.
     pub fn commit_tcp_ingress_reset(
         &self,
         net_ns_id: u64,
@@ -2235,7 +2235,7 @@ impl ConntrackTable {
         if entries.remove(key).is_some() {
             self.stats.entries_deleted.fetch_add(1, Ordering::Relaxed);
             self.stats.current_entries.fetch_sub(1, Ordering::Relaxed);
-            // R140-9 FIX: Decrement per-namespace entry count.
+            // Decrement per-namespace entry count.
             self.dec_ns_entry_count(key.net_ns_id);
             true
         } else {
@@ -2243,14 +2243,14 @@ impl ConntrackTable {
         }
     }
 
-    /// R63-3 FIX: Evict the least-recently-seen entry (LRU) while holding the write lock.
+    /// Evict the least-recently-seen entry (LRU) while holding the write lock.
     ///
     /// This prevents table exhaustion attacks where an attacker fills the table
     /// with long-lived UDP or half-open TCP connections to block legitimate traffic.
     ///
     /// # Returns
     ///
-    /// R140-9 FIX: Decrement the per-namespace entry count for a removed entry.
+    /// Decrement the per-namespace entry count for a removed entry.
     fn dec_ns_entry_count(&self, ns_id: u64) {
         let mut counts = self.ns_entry_counts.lock();
         Self::dec_ns_entry_count_locked(&mut counts, ns_id);
@@ -2286,7 +2286,7 @@ impl ConntrackTable {
         true
     }
 
-    /// R192-4 FIX (D2-RES-1, R192-RES-4): where a new flow of namespace `ns`
+    /// Where a new flow of namespace `ns`
     /// takes its slot from. RF178-7/R63-3: the scans are allocation-free and
     /// bounded by the heap-derived `CT_MAX_ENTRIES` cap.
     ///
@@ -2371,7 +2371,7 @@ impl ConntrackTable {
     /// Should be called periodically from timer context.
     /// Returns the number of entries removed.
     pub fn sweep(&self, now_ms: u64, budget: usize) -> usize {
-        // R163-24 FIX: Fallible allocation for timer-context sweep.
+        // Fallible allocation for timer-context sweep.
         let mut to_remove = AdmittedVec::new(HeapClass::SocketObject);
         if to_remove
             .ensure_capacity_for(budget.min(CT_SWEEP_BUDGET))
@@ -2397,7 +2397,7 @@ impl ConntrackTable {
         }
 
         // Remove with write lock
-        // R65-4 FIX: Only decrement current_entries for entries actually removed.
+        // Only decrement current_entries for entries actually removed.
         // The previous code unconditionally decremented by to_remove.len(), but
         // concurrent operations might have already removed some entries.
         // Now we check remove() return value and only count successful removals.
@@ -2405,13 +2405,13 @@ impl ConntrackTable {
             let mut entries = self.entries.write();
             let mut actually_removed: u64 = 0;
             for key in &to_remove {
-                // R65-4 FIX: Check if entry actually existed before counting
+                // Check if entry actually existed before counting
                 let removable = entries
                     .get(key)
                     .is_some_and(|entry_lock| entry_lock.lock().pending_egress.is_none());
                 if removable && entries.remove(key).is_some() {
                     actually_removed += 1;
-                    // R140-9 FIX: Decrement per-namespace entry count.
+                    // Decrement per-namespace entry count.
                     self.dec_ns_entry_count(key.net_ns_id);
                 }
             }
@@ -2422,7 +2422,7 @@ impl ConntrackTable {
                 self.stats
                     .entries_deleted
                     .fetch_add(actually_removed, Ordering::Relaxed);
-                // R65-4 FIX: Only subtract actually removed count to prevent underflow
+                // Only subtract actually removed count to prevent underflow
                 self.stats
                     .current_entries
                     .fetch_sub(actually_removed as u32, Ordering::Relaxed);
@@ -2433,12 +2433,12 @@ impl ConntrackTable {
         }
     }
 
-    /// R171-G4-2 FIX: remove ALL conntrack flows belonging to a destroyed network
+    /// Remove ALL conntrack flows belonging to a destroyed network
     /// namespace and drop its per-ns counter row. Namespace teardown must reclaim
     /// the ns's `CT_MAX_ENTRIES_PER_NS` budget + the global table slots immediately
     /// (ns ids are never reused) rather than waiting for each flow to time out via
     /// the periodic `sweep`. This is the conntrack analogue of the socket-table
-    /// `drain_ns_counters` teardown backstop (R170-7) — the 6th per-ns map that
+    /// `drain_ns_counters` teardown backstop — the 6th per-ns map that
     /// backstop missed. Returns the number of flows removed.
     pub fn drain_ns(&self, ns_id: u64) -> usize {
         // Repeated ordered-map removal deletes EVERY flow for this namespace
@@ -2516,7 +2516,7 @@ impl ConntrackTable {
 
 static CONNTRACK_TABLE: Once<ConntrackTable> = Once::new();
 
-// RF186-22 FIX: only hosted tests that mutate the global singleton take this
+// Only hosted tests that mutate the global singleton take this
 // guard. The singleton's production concurrency remains fully exercised and
 // production code must never acquire a test-serialization lock.
 #[cfg(all(test, feature = "conntrack"))]
@@ -2532,7 +2532,7 @@ pub fn conntrack_table() -> &'static ConntrackTable {
 // ============================================================================
 
 /// Process a TCP packet through conntrack.
-/// R107-2 FIX: Namespace-isolated conntrack processing.
+/// Namespace-isolated conntrack processing.
 pub fn ct_process_tcp(
     net_ns_id: u64,
     src_ip: Ipv4Addr,
@@ -2630,7 +2630,7 @@ pub fn ct_commit_tcp_ingress_handshake(
     conntrack_table().commit_tcp_ingress_handshake(net_ns_id, src_ip, dst_ip, src_port, dst_port)
 }
 
-/// R192 FIX (R192-RES-4): report an RST the socket layer accepted (RFC 5961).
+/// Report an RST the socket layer accepted (RFC 5961).
 pub fn ct_commit_tcp_ingress_reset(
     net_ns_id: u64,
     src_ip: Ipv4Addr,
@@ -2642,7 +2642,7 @@ pub fn ct_commit_tcp_ingress_reset(
 }
 
 /// Process a UDP packet through conntrack.
-/// R107-2 FIX: Namespace-isolated conntrack processing.
+/// Namespace-isolated conntrack processing.
 pub fn ct_process_udp(
     net_ns_id: u64,
     src_ip: Ipv4Addr,
@@ -2701,7 +2701,7 @@ where
 /// - ICMP error messages (Type 3, 11, etc.) are RELATED to existing connections
 /// - Other ICMP messages are treated as NEW
 ///
-/// R107-2 FIX: Namespace-isolated conntrack processing.
+/// Namespace-isolated conntrack processing.
 ///
 /// # Arguments
 /// * `net_ns_id` - Network namespace ID
@@ -2736,7 +2736,7 @@ pub fn ct_process_icmp(
 
     let l4 = L4Meta::new(0, payload_len);
 
-    // R159-I2 FIX: ICMP error packets (Dest Unreachable, Time Exceeded,
+    // ICMP error packets (Dest Unreachable, Time Exceeded,
     // Parameter Problem) are classified as RELATED. Without parsing the
     // embedded IP header we cannot verify the original flow, but returning
     // Related is correct per RFC and allows firewall rules matching
@@ -2768,7 +2768,7 @@ pub fn ct_sweep(now_ms: u64) -> usize {
     conntrack_table().sweep(now_ms, CT_SWEEP_BUDGET)
 }
 
-/// R171-G4-2 FIX: drain all conntrack flows for a destroyed network namespace.
+/// Drain all conntrack flows for a destroyed network namespace.
 /// Called from `NetNamespace::Drop` so a torn-down namespace reclaims its
 /// conntrack budget + global table slots immediately. Returns flows removed.
 pub fn ct_drain_ns(ns_id: u64) -> usize {
@@ -2779,7 +2779,7 @@ pub fn ct_drain_ns(ns_id: u64) -> usize {
 /// timer sweep reclaims an expired flow (`ct_sweep`, now wired into
 /// `net::handle_timer_tick`), and (2) namespace-teardown drain (`ct_drain_ns`)
 /// removes ALL of a namespace's flows and drops its per-ns counter row, and (3)
-/// a namespace at its share replaces its own oldest flow (R192-4). Panics on failure
+/// a namespace at its share replaces its own oldest flow. Panics on failure
 /// → caught by `make test`. Uses high, otherwise-unused test namespace ids so it
 /// never perturbs real traffic.
 pub fn run_conntrack_reclaim_self_test() {
@@ -2882,7 +2882,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_new_flow_queue_failure_publishes_no_conntrack_state() {
+    fn new_flow_queue_failure_publishes_no_conntrack_state() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let queued = Cell::new(false);
@@ -2913,7 +2913,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_existing_reply_queue_failure_preserves_transition_and_counters() {
+    fn existing_reply_queue_failure_preserves_transition_and_counters() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         assert!(matches!(
@@ -2961,7 +2961,7 @@ mod tests {
     }
 
     #[test]
-    fn rf180_41_admission_rejection_never_invokes_device_queue() {
+    fn admission_rejection_never_invokes_device_queue() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -2978,7 +2978,7 @@ mod tests {
             assert!(!result.resource_exhausted);
         }
 
-        // R192-4: a namespace at its share now replaces its own LRU flow, so
+        // A namespace at its share now replaces its own LRU flow, so
         // the admission rejection under test is a busy capacity permit (another
         // publication is preparing); it must still precede the device queue.
         let _permit = table.try_capacity_permit().expect("idle table");
@@ -3009,7 +3009,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_4_namespace_at_its_share_replaces_its_own_lru_flow() {
+    fn namespace_at_its_share_replaces_its_own_lru_flow() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3099,7 +3099,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_20261031_udp_pressure_keeps_new_peer_admission_available() {
+    fn udp_pressure_keeps_new_peer_admission_available() {
         let (_, remote) = endpoints();
         for (ns, limit) in [(5, CT_MAX_ENTRIES_PER_NS), (CT_ROOT_NS, CT_MAX_ENTRIES)] {
             let table = ConntrackTable::new();
@@ -3280,7 +3280,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_20261031_unvalidated_fin_preserves_established_timeout() {
+    fn unvalidated_fin_preserves_established_timeout() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let key = FlowKey::from_packet(5, IPPROTO_TCP, local, remote, 1000, 80).0;
@@ -3363,7 +3363,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_20261031_udp_stream_replacement_rolls_back_on_queue_failure() {
+    fn udp_stream_replacement_rolls_back_on_queue_failure() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -3399,7 +3399,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_20261031_udp_fallback_never_evicts_established_tcp() {
+    fn udp_fallback_never_evicts_established_tcp() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         for index in 0..CT_MAX_ENTRIES_PER_NS {
@@ -3434,7 +3434,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_4_udp_streams_are_replaced_only_after_ordinary_flows() {
+    fn udp_streams_are_replaced_only_after_ordinary_flows() {
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
         let own_flow = |port| FlowKey::from_packet(5, IPPROTO_UDP, local, remote, port, 53).0;
@@ -3528,7 +3528,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_4_root_keeps_its_reserve_and_tenants_borrow_only_its_surplus() {
+    fn res_4_root_keeps_its_reserve_and_tenants_borrow_only_its_surplus() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3603,7 +3603,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_4_global_eviction_prefers_ordinary_flows_before_udp_streams() {
+    fn global_eviction_prefers_ordinary_flows_before_udp_streams() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3688,7 +3688,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_4_victims_prefer_flows_a_remote_peer_created() {
+    fn res_4_victims_prefer_flows_a_remote_peer_created() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3745,7 +3745,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_res_4_a_validated_or_local_reset_retires_an_established_flow() {
+    fn res_4_a_validated_or_local_reset_retires_an_established_flow() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let syn = L4Meta::new(0x02, 0);
@@ -3761,7 +3761,7 @@ mod tests {
         let established = Some(CtProtoState::Tcp(TcpCtState::Established));
         let closed = Some(CtProtoState::Tcp(TcpCtState::Close));
 
-        // An RST conntrack sees on ingress is not validated: ignored (R145-4).
+        // An RST conntrack sees on ingress is not validated: ignored.
         establish(40_000);
         let rst = L4Meta::new(0x04, 0);
         table.update_on_packet(5, IPPROTO_TCP, remote, local, 443, 40_000, &rst, 2);
@@ -3856,7 +3856,7 @@ mod tests {
     }
 
     #[test]
-    fn r192_4_same_namespace_replacement_queue_failure_restores_the_victim() {
+    fn same_namespace_replacement_queue_failure_restores_the_victim() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -3902,7 +3902,7 @@ mod tests {
     }
 
     #[test]
-    fn rf192_1_replacement_keeps_rollback_ownership_during_queue() {
+    fn replacement_keeps_rollback_ownership_during_queue() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
@@ -4016,7 +4016,7 @@ mod tests {
     }
 
     #[test]
-    fn r188_replacement_publication_failure_restores_victim_and_namespace_charge() {
+    fn replacement_publication_failure_restores_victim_and_namespace_charge() {
         let table = ConntrackTable::new();
         let (local, remote) = endpoints();
 

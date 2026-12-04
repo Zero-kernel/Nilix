@@ -130,10 +130,10 @@ pub fn cleanup_identity_map(
     _phys_offset: VirtAddr,
     strategy: IdentityCleanupStrategy,
 ) -> Result<CleanupOutcome, HardeningError> {
-    // R144-4 FIX: This function uses local-only TLB flush (flush_all_local),
+    // This function uses local-only TLB flush (flush_all_local),
     // which is only safe before SMP bring-up.  Assert single-CPU to prevent
     // future misuse after AP cores are online.
-    // R152-19 FIX: Use assert! instead of debug_assert! so the pre-SMP guard
+    // Use assert! instead of debug_assert! so the pre-SMP guard
     // is enforced in release builds, preventing silent TLB stale entries.
     assert!(
         cpu_local::num_online_cpus() <= 1,
@@ -169,7 +169,7 @@ pub fn cleanup_identity_map(
                     // Completely remove the identity mapping
                     // WARNING: May break hardware access (VGA at 0xB8000, etc.)
                     entry.set_unused();
-                    // R115-4 FIX: Use PCID-aware flush instead of raw tlb::flush_all()
+                    // Use PCID-aware flush instead of raw tlb::flush_all()
                     mm::tlb_shootdown::flush_all_local();
                     Ok(CleanupOutcome::Unmapped)
                 }
@@ -225,7 +225,7 @@ pub fn cleanup_identity_map(
                         }
                     }
 
-                    // R115-4 FIX: Use PCID-aware flush instead of raw tlb::flush_all()
+                    // Use PCID-aware flush instead of raw tlb::flush_all()
                     mm::tlb_shootdown::flush_all_local();
                     Ok(CleanupOutcome::ReadOnlyUpdated {
                         updated_entries: updated,
@@ -261,10 +261,10 @@ pub fn enforce_nx_for_kernel(
     phys_offset: VirtAddr,
     frame_allocator: &mut FrameAllocator,
 ) -> Result<NxEnforcementSummary, HardeningError> {
-    // R144-4 FIX: This function uses local-only TLB flush (flush_all_local),
+    // This function uses local-only TLB flush (flush_all_local),
     // which is only safe before SMP bring-up.  Assert single-CPU to prevent
     // future misuse after AP cores are online.
-    // R152-19 FIX: Use assert! instead of debug_assert! so the pre-SMP guard
+    // Use assert! instead of debug_assert! so the pre-SMP guard
     // is enforced in release builds, preventing silent NX bypass on remote CPUs.
     assert!(
         cpu_local::num_online_cpus() <= 1,
@@ -291,7 +291,7 @@ pub fn enforce_nx_for_kernel(
         &bss_end as *const u8 as u64
     });
 
-    // R166 D1-BOOT-NX-KASLR-LAYOUT — defense in depth (alternate root cause).
+    // Defense in depth (alternate root cause).
     // The single-pass walk below defaults every leaf NOT inside a kernel section
     // to NO_EXECUTE. Under static-PIE text-KASLR the linker `.text` symbols and
     // live code addresses are slid together by the bootloader's R_X86_64_RELATIVE
@@ -343,7 +343,7 @@ pub fn enforce_nx_for_kernel(
 
             let pd = get_table_from_entry(pdpt_entry, phys_offset)?;
 
-            // R166 D1-BOOT-NX-KASLR-LAYOUT FIX: single-pass W^X enforcement.
+            // single-pass W^X enforcement.
             //
             // Apply each leaf's FINAL permission in ONE walk of the kernel PD,
             // classifying by virtual address. Crucially, .text leaves are taken
@@ -357,7 +357,7 @@ pub fn enforce_nx_for_kernel(
             // the window entirely and is also cheaper (one walk instead of five).
             apply_wxorx_single_pass(pd, phys_offset, &text, &rodata, &data, &bss, &mut summary)?;
 
-            // R115-4 FIX: Use PCID-aware flush instead of raw tlb::flush_all()
+            // Use PCID-aware flush instead of raw tlb::flush_all()
             mm::tlb_shootdown::flush_all_local();
             Ok(summary)
         })
@@ -433,7 +433,7 @@ impl SectionRange {
 /// `NO_EXECUTE=1` and raised an i-fetch `#PF` on the kernel's own code
 /// (CR2==RIP, error 0x11), storming to a triple fault. Whether the window was
 /// hit depended on `.text` layout and the per-boot KASLR slide, making it a
-/// layout-fragile Heisenbug (D1-BOOT-NX-KASLR-LAYOUT). Single-pass removes the
+/// layout-fragile Heisenbug. Single-pass removes the
 /// window: a `.text` leaf is never `NO_EXECUTE`, so no instruction fetch can
 /// fault regardless of TLB state or slide. It is also strictly cheaper (one walk
 /// of the kernel PD, not five).
@@ -703,7 +703,7 @@ fn harden_identity_pd_entry_recursive(
 
     let flags = pd_entry.flags();
     if flags.contains(PageTableFlags::HUGE_PAGE) {
-        // L-5 FIX: If this 2MB huge page overlaps MMIO, demote to 4KB PTEs
+        // If this 2MB huge page overlaps MMIO, demote to 4KB PTEs
         // so only the actual MMIO pages remain writable (mmio_flags()).
         // Previously, the entire 2MB was marked writable, leaving kernel
         // pages (e.g., at 0x100000) also writable - a security violation.
@@ -877,9 +877,9 @@ fn map_error_to_hardening(err: MapError) -> HardeningError {
             HardeningError::UnsafeOperation("Cannot demote huge page at requested granularity")
         }
         MapError::PageAlreadyMapped => HardeningError::InconsistentTopology,
-        // R32-MM-2 FIX: Handle InvalidRange error from overflow-checked page table operations
+        // Handle InvalidRange error from overflow-checked page table operations
         MapError::InvalidRange => HardeningError::InvalidAddress,
-        // R192-2: hardening never maps into the lower half through `map_page`.
+        // Hardening never maps into the lower half through `map_page`.
         MapError::KernelOwned => HardeningError::InconsistentTopology,
     }
 }

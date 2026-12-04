@@ -24,7 +24,7 @@ const CPIO_MAGIC: &[u8; 6] = b"070701";
 const CPIO_HEADER_LEN: usize = 110;
 /// Start of generated inode numbers (for implicit directories)
 const GENERATED_INO_START: u64 = 1 << 32;
-/// R28-9 Fix: Maximum per-file size from initramfs to prevent OOM during boot
+/// Maximum per-file size from initramfs to prevent OOM during boot
 const MAX_INITRAMFS_FILE_SIZE: usize = 64 * 1024 * 1024; // 64 MiB
 
 /// Next generated inode number
@@ -136,7 +136,7 @@ pub struct Initramfs {
 impl Initramfs {
     /// Parse a CPIO "newc" archive from a memory buffer
     pub fn from_cpio(buf: &[u8]) -> Result<Arc<Self>, FsError> {
-        // R112-2: overflow-safe ID allocation
+        // overflow-safe ID allocation
         let fs_id = crate::identity::allocate_fs_id()?;
         let now = TimeSpec::now();
         let retirement = Retirement::try_new(mm::HeapClass::Vfs)?;
@@ -155,7 +155,7 @@ impl Initramfs {
 
         // Track regular files by the full CPIO identity tuple. Inode numbers
         // are only unique within a device.
-        // R172-22-FOLLOWON: the hardlink-tracking map uses the allocation-fallible
+        // The hardlink-tracking map uses the allocation-fallible
         // FallibleOrderedMap (like ramfs) so a crafted/oversized CPIO archive returns NoSpace at
         // boot instead of aborting the kernel via handle_alloc_error. (File-data and inode
         // allocations on this path stay infallible — this closes the map-slot abort, not every
@@ -209,7 +209,7 @@ impl Initramfs {
 
             // Read file data
             let data_len = usize::try_from(header.filesize).map_err(|_| FsError::Invalid)?;
-            // R28-9 Fix: Reject files larger than MAX_INITRAMFS_FILE_SIZE to prevent OOM
+            // Reject files larger than MAX_INITRAMFS_FILE_SIZE to prevent OOM
             if data_len > MAX_INITRAMFS_FILE_SIZE {
                 return Err(FsError::Invalid);
             }
@@ -236,7 +236,7 @@ impl Initramfs {
             let mtime = TimeSpec::new(header.mtime as i64, 0);
             let nlink = core::cmp::max(header.nlink, 1);
 
-            // RF178-27 FIX: Every regular-file hardlink shares the exact inode Arc.
+            // Every regular-file hardlink shares the exact inode Arc.
             // CPIO may place the sole data-bearing payload in any record, so install
             // later payloads into that object instead of replacing only the map entry.
             let inode = if file_type == FileType::Regular {
@@ -291,7 +291,7 @@ impl Initramfs {
 }
 
 impl FileSystem for Initramfs {
-    /// ST-K4: RAM-backed and volatile; success says nothing about persistent media.
+    /// RAM-backed and volatile; success says nothing about persistent media.
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
     }
@@ -413,7 +413,7 @@ pub struct InitramfsInode {
     meta: RwLock<NodeMeta>,
     /// Sorted directory-name index used by getdents resume cookies.  Keeping
     /// an indexed side table avoids `BTreeMap::iter().nth(offset)` rescans on
-    /// every call (U21-4), while the map remains authoritative for lookup.
+    /// every call, while the map remains authoritative for lookup.
     readdir_order: RwLock<Vec<String>>,
     kind: NodeKind,
     self_weak: spin::Once<Weak<InitramfsInode>>,
@@ -498,7 +498,7 @@ impl InitramfsInode {
         })
     }
 
-    /// RF178-27 FIX: Install a later CPIO hardlink payload into the already
+    /// Install a later CPIO hardlink payload into the already
     /// attached inode. Conflicting non-empty payloads are a malformed archive.
     fn install_file_data(&self, bytes: &[u8], mtime: TimeSpec) -> Result<(), FsError> {
         // lint-fallible: INFALLIBLE-OK(boot CPIO unpack; boot-fatal on OOM by policy)
@@ -605,7 +605,7 @@ impl InitramfsInode {
                     .map_err(|_| FsError::NoSpace)?;
                 ordered_name.push_str(name);
                 let mut guard = children.write();
-                // R172-22-FOLLOWON: fallible key build + try_insert -> NoSpace (was an infallible
+                // Fallible key build + try_insert -> NoSpace (was an infallible
                 // BTreeMap::insert that aborts the kernel on OOM).
                 let mut key = String::new();
                 key.try_reserve(name.len()).map_err(|_| FsError::NoSpace)?;
@@ -723,7 +723,7 @@ impl Inode for InitramfsInode {
                     return Ok(Some((
                         1,
                         DirEntry {
-                            // R186-8: fallible name construction (see types.rs).
+                            // Fallible name construction (see types.rs).
                             name: crate::types::try_dirent_name(".")?,
                             ino: self.ino,
                             file_type: FileType::Directory,
@@ -758,7 +758,7 @@ impl Inode for InitramfsInode {
                     return Ok(Some((
                         offset + 1,
                         DirEntry {
-                            // R186-8: fallible name copy (was String::clone).
+                            // Fallible name copy (was String::clone).
                             name: crate::types::try_dirent_name(name)?,
                             ino: child.ino,
                             file_type: ft,

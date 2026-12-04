@@ -445,11 +445,11 @@ pub enum DropReason {
     UnsupportedProtocol,
     /// Rate limited
     RateLimited,
-    /// RF178-7 FIX: Conntrack metadata admission failed.
+    /// Conntrack metadata admission failed.
     ConntrackExhausted,
     /// A socket-accepted handshake could not finalize its exact conntrack flow.
     ConntrackInvalid,
-    /// D3-NETNS-DATAPLANE: RX namespace is unknown/destroyed (or the kernel
+    /// RX namespace is unknown/destroyed (or the kernel
     /// namespace hooks are not registered yet), so no per-namespace ARP cache
     /// exists to process the frame against. Fail-closed drop.
     NetNsUnavailable,
@@ -458,12 +458,12 @@ pub enum DropReason {
         rule_id: Option<u32>,
         rejected: bool,
     },
-    /// R190-1: the LSM control-plane hook (`hook_net_control`) denied a
+    /// The LSM control-plane hook (`hook_net_control`) denied a
     /// kernel-generated control reply (ICMP echo reply or error).
     PolicyDenied,
 }
 
-/// R190-1 FIX: mediate a kernel-generated ICMP reply through the LSM
+/// Mediate a kernel-generated ICMP reply through the LSM
 /// control-plane hook. `src_ip`/`dst_ip` are the reply's addresses.
 #[inline]
 fn icmp_control_allowed(
@@ -546,7 +546,7 @@ pub fn process_frame(
     // Route to protocol handler
     let mut result = match eth_hdr.ethertype {
         ETHERTYPE_IPV4 => {
-            // R90-2 FIX: Pass network namespace to IPv4 handler
+            // Pass network namespace to IPv4 handler
             process_ipv4(
                 eth_payload,
                 &eth_hdr,
@@ -559,7 +559,7 @@ pub fn process_frame(
         }
         ETHERTYPE_IPV6 => process_ipv6(eth_payload, &eth_hdr, our_mac, stats, net_ns_id, now_ms),
         ETHERTYPE_ARP => {
-            // D3-NETNS-DATAPLANE: resolve the RECEIVING namespace's ARP cache
+            // Resolve the RECEIVING namespace's ARP cache
             // through the kernel_core hook. Fail-closed: an ARP frame may only
             // be learned into (and answered from) the cache of a LIVE, resolved
             // namespace — an unknown/destroyed ns, or a pre-registration RX
@@ -604,7 +604,7 @@ pub fn process_frame(
         }
     };
 
-    // R163-7 FIX: All ingress reply frames (ICMP echo replies, TCP RSTs, firewall REJECT
+    // All ingress reply frames (ICMP echo replies, TCP RSTs, firewall REJECT
     // responses, ARP replies) were previously returned directly to the caller, bypassing the
     // egress firewall added in R161-7. Intercept every Reply here and apply the egress
     // firewall before allowing the frame to leave. Frames that fail the egress check are
@@ -620,7 +620,7 @@ pub fn process_frame(
                 rejected: false,
             });
         }
-        // RF180-41 REVIEW FIX: policy acceptance authorizes preparation only.
+        // REVIEW FIX: policy acceptance authorizes preparation only.
         // Conntrack and socket-visible completion remain deferred until the
         // caller successfully queues this non-cloneable reply owner.
         reply_frame.authorize(net_ns_id.0, now_ms);
@@ -631,7 +631,7 @@ pub fn process_frame(
 /// Structurally validated transport metadata used by both direct egress and
 /// prepared-reply policy evaluation.
 ///
-/// RF180-51 FIX: firewall classification must never run on raw port bytes from
+/// Firewall classification must never run on raw port bytes from
 /// a malformed TCP/UDP packet. Keeping the parsed header here also prevents the
 /// transmit path from validating one representation and committing another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,7 +727,7 @@ fn egress_ct_decision(
     }
 }
 
-/// R163-7 FIX: Evaluate a prepared frame against the egress firewall.
+/// Evaluate a prepared frame against the egress firewall.
 ///
 /// Parses the complete Ethernet+IPv4 frame, extracts protocol/port information,
 /// and evaluates the egress firewall rules for the given namespace. Returns
@@ -784,7 +784,7 @@ fn egress_firewall_allows_prepared(
     };
     let (src_port, dst_port) = transport.ports();
 
-    // R165-7 FIX: ingress replies must never be classified `New`; an unmatched
+    // Ingress replies must never be classified `New`; an unmatched
     // reply floors to Related so default policy can admit legitimate responses.
     // Parked outbound data is different: policy may have changed while ARP was
     // unresolved, so it retains the direct path's actual NEW/lookup result and
@@ -823,13 +823,13 @@ fn egress_firewall_allows_prepared(
     }
 }
 
-/// R165-6 FIX: Evaluate STATELESS egress rules on prepared frames in
+/// Evaluate STATELESS egress rules on prepared frames in
 /// non-conntrack builds instead of bypassing the firewall entirely.
 ///
 /// The previous non-conntrack variant returned `true` unconditionally, so a
 /// stateless egress DROP/REJECT rule (src/dst IP, port, proto — all evaluable
 /// without conntrack since `CtStateMask::matches(None)` is true for ANY-masked
-/// rules) was enforced on the TX path (R164-7) but silently bypassed for every
+/// rules) was enforced on the TX path but silently bypassed for every
 /// locally-generated reply frame (ICMP echo replies, TCP RSTs, REJECT responses).
 /// This mirrors the conntrack variant's parse+evaluate path with `ct_state: None`,
 /// closing the asymmetric-enforcement gap; parked outbound data takes the same
@@ -1249,12 +1249,12 @@ fn process_ipv4_inner(
     };
 
     // Fragment handling with secure reassembly
-    // R48-6 + R60: Process fragments through reassembly cache with anti-DoS limits.
+    // Process fragments through reassembly cache with anti-DoS limits.
     // Non-fragmented packets borrow `payload` directly without an extra heap copy.
     let reassembled_payload: Option<WirePacket>;
     let final_payload: &[u8] = if ip_hdr.is_fragment() {
         stats.inc_fragments_rx();
-        // R140-4 FIX: Pass net_ns_id to isolate fragment reassembly per namespace.
+        // Pass net_ns_id to isolate fragment reassembly per namespace.
         match reassemble_fragment(net_ns_id.raw(), &ip_hdr, payload, now_ms) {
             Ok(Some(reassembled)) => {
                 // Reassembly complete - use the reassembled payload
@@ -1398,7 +1398,7 @@ fn process_udp(
     } else {
         use crate::conntrack::ct_process_udp;
         let r = ct_process_udp(
-            // R107-2 FIX: Include network namespace in conntrack key.
+            // Include network namespace in conntrack key.
             net_ns_id.0,
             ip_hdr.src,
             ip_hdr.dst,
@@ -1412,13 +1412,13 @@ fn process_udp(
     #[cfg(not(feature = "conntrack"))]
     let (ct_decision, ct_exhausted): (Option<crate::conntrack::CtDecision>, bool) = (None, false);
 
-    // RF178-7 FIX: Resource failure is an ingress hard drop, not merely an
+    // Resource failure is an ingress hard drop, not merely an
     // INVALID state that a broader firewall ACCEPT rule could override.
     if ct_exhausted {
         return ProcessResult::Dropped(DropReason::ConntrackExhausted);
     }
 
-    // R121-1 FIX: Evaluate packet against per-namespace firewall rule table.
+    // Evaluate packet against per-namespace firewall rule table.
     let fw_packet = FirewallPacket {
         net_ns_id: net_ns_id.0,
         src_ip: ip_hdr.src,
@@ -1443,7 +1443,7 @@ fn process_udp(
     }
 
     // Deliver to socket layer
-    // R90-2 FIX: Use namespace ID from receiving device instead of hardcoded root
+    // Use namespace ID from receiving device instead of hardcoded root
     if socket_table().deliver_udp_for_dst(
         net_ns_id,
         ip_hdr.dst,
@@ -1479,7 +1479,7 @@ fn process_icmp(
     our_mac: EthAddr,
     our_ip: Ipv4Addr,
     stats: &NetStats,
-    // R107-2 FIX: ICMP conntrack must be namespace-isolated.
+    // ICMP conntrack must be namespace-isolated.
     net_ns_id: NamespaceId,
     now_ms: u64,
     is_broadcast_dst: bool,
@@ -1496,7 +1496,7 @@ fn process_icmp(
         }
     };
 
-    // R64-2 FIX: Add firewall evaluation for ICMP traffic
+    // Add firewall evaluation for ICMP traffic
     // ICMP uses conntrack for RELATED state (e.g., ICMP errors for tracked connections)
     #[cfg(feature = "conntrack")]
     let (ct_decision, ct_exhausted) = if is_loopback {
@@ -1515,7 +1515,7 @@ fn process_icmp(
     } else {
         use crate::conntrack::ct_process_icmp;
         let r = ct_process_icmp(
-            // R107-2 FIX: Include network namespace in conntrack key.
+            // Include network namespace in conntrack key.
             net_ns_id.0,
             ip_hdr.src,
             ip_hdr.dst,
@@ -1534,12 +1534,12 @@ fn process_icmp(
     #[cfg(not(feature = "conntrack"))]
     let (ct_decision, ct_exhausted): (Option<crate::conntrack::CtDecision>, bool) = (None, false);
 
-    // RF178-7 FIX: Conntrack admission failure is fail-closed before firewall.
+    // Conntrack admission failure is fail-closed before firewall.
     if ct_exhausted {
         return ProcessResult::Dropped(DropReason::ConntrackExhausted);
     }
 
-    // R121-1 FIX: Evaluate ICMP packet against per-namespace firewall rule table.
+    // Evaluate ICMP packet against per-namespace firewall rule table.
     let fw_packet = FirewallPacket {
         net_ns_id: net_ns_id.0,
         src_ip: ip_hdr.src,
@@ -1612,7 +1612,7 @@ fn process_icmp(
             64, // Default TTL
         );
 
-        // RF180-41 FIX: construct the final frame in one admitted allocation;
+        // Construct the final frame in one admitted allocation;
         // do not retain a second heap-backed IPv4 concatenation concurrently.
         let frame = build_ethernet_frame_from_parts(
             eth_hdr.src,
@@ -1624,7 +1624,7 @@ fn process_icmp(
             return ProcessResult::Dropped(DropReason::EthParseError);
         }
 
-        // R165-7 FIX: Removed the R159-14 outbound echo-reply conntrack seeding.
+        // Removed the R159-14 outbound echo-reply conntrack seeding.
         // It created a SEPARATE flow (echo-reply pseudo-port 0x000) that never
         // matched the request flow (0x800) and always carried seen_reply=false,
         // so the egress reply firewall still saw it as `New`. The reply path now
@@ -1644,7 +1644,7 @@ fn process_icmp(
 
 /// Construct the complete TCP reply owner without another allocator request.
 ///
-/// RF180-41 REVIEW FIX: every non-empty `WirePacket` carries admitted L2/L3
+/// REVIEW FIX: every non-empty `WirePacket` carries admitted L2/L3
 /// headroom. Stateful TCP code therefore allocates the segment and its final
 /// encapsulation backing before committing handshake/retransmission state;
 /// this helper only fills that already-owned prefix.
@@ -1745,7 +1745,7 @@ fn process_tcp(
     } else {
         use crate::conntrack::ct_process_tcp;
         let r = ct_process_tcp(
-            // R107-2 FIX: Include network namespace in conntrack key.
+            // Include network namespace in conntrack key.
             net_ns_id.0,
             ip_hdr.src,
             ip_hdr.dst,
@@ -1760,12 +1760,12 @@ fn process_tcp(
     #[cfg(not(feature = "conntrack"))]
     let (ct_decision, ct_exhausted): (Option<crate::conntrack::CtDecision>, bool) = (None, false);
 
-    // RF178-7 FIX: Conntrack admission failure is fail-closed before firewall.
+    // Conntrack admission failure is fail-closed before firewall.
     if ct_exhausted {
         return ProcessResult::Dropped(DropReason::ConntrackExhausted);
     }
 
-    // R121-1 FIX: Evaluate TCP packet against per-namespace firewall rule table.
+    // Evaluate TCP packet against per-namespace firewall rule table.
     let fw_packet = FirewallPacket {
         net_ns_id: net_ns_id.0,
         src_ip: ip_hdr.src,
@@ -1789,12 +1789,12 @@ fn process_tcp(
         return result;
     }
 
-    // R58: Parse TCP options for window scaling support
+    // Parse TCP options for window scaling support
     // Use the full segment so parse_tcp_options can validate header_len
     let tcp_options = parse_tcp_options(payload, &tcp_hdr);
 
     // Delegate to socket layer for stateful TCP processing
-    // R90-2 FIX: Use namespace ID from receiving device instead of hardcoded root
+    // Use namespace ID from receiving device instead of hardcoded root
     let mut reply_binding = None;
     let mut ingress_handshake_committed = false;
     let mut ingress_closed = None;
@@ -1824,14 +1824,14 @@ fn process_tcp(
     }
 
     if let Some(resp_seg) = response {
-        // RF180-41 FIX: compatibility TCP builders use an empty packet as the
+        // Compatibility TCP builders use an empty packet as the
         // admission-failure sentinel. Never encapsulate that sentinel as a
         // header-only malformed TCP response.
         if resp_seg.is_empty() {
             return ProcessResult::Handled;
         }
-        // R157-10 FIX: the completing ACK advances SynRecv→Established.
-        // R158-11 FIX: use parse_tcp_header instead of a fragile byte offset.
+        // The completing ACK advances SynRecv→Established.
+        // use parse_tcp_header instead of a fragile byte offset.
         let frame = match try_prepare_tcp_reply_frame(
             eth_hdr.src,
             eth_hdr.dst,
@@ -2133,7 +2133,7 @@ fn resolve_mac_from_device(cfg: &mut NetConfig) {
     if cfg.our_mac != EthAddr::ZERO {
         return;
     }
-    // D1-ISO: metadata-only read — no transmit-capable handle egresses the registry.
+    // metadata-only read — no transmit-capable handle egresses the registry.
     if let Some(mac) = crate::device_mac("eth0") {
         cfg.our_mac = EthAddr(mac);
     }
@@ -2385,7 +2385,7 @@ fn resolve_dst_mac_inner(
         routable => routable,
     };
 
-    // N4.5: Consult the per-namespace routing table when a custom route overrides
+    // Consult the per-namespace routing table when a custom route overrides
     // the default snapshot next-hop (e.g., an added via-gateway or on-link route).
     let mut custom_gw: Option<Ipv4Addr> = None;
     let route_lookup = if crate::socket::netns_device_hooks_registered() {
@@ -2411,7 +2411,7 @@ fn resolve_dst_mac_inner(
         }
     }
 
-    // R162-20 FIX: Use actual kernel time for ARP cache TTL checks.
+    // Use actual kernel time for ARP cache TTL checks.
     // Previously hardcoded to 0, causing dynamic entries to never expire.
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
     let arp_target = custom_gw.unwrap_or(dst_ip);
@@ -2480,7 +2480,7 @@ fn resolve_dst_mac_inner(
     Ok(ResolvedDst::Mac(cfg.gateway_mac))
 }
 
-/// D1-ISO-NETNS-DATAPLANE: `tx_auth` owns the ONLY path to the driver `transmit`.
+/// `tx_auth` owns the ONLY path to the driver `transmit`.
 /// A transmit-capable `NetDeviceHandle` no longer egresses the `net` registry
 /// (its accessor is `pub(crate)` + sole-caller-pinned); the sole way to reach
 /// `NetDevice::transmit` is `AuthorizedTxDevice`, minted only by the namespace-
@@ -2524,7 +2524,7 @@ mod tx_auth {
         /// dropping the token's Arc clone never runs a device destructor — re-audit
         /// destructor timing if hot-unregister is ever added.
         ///
-        /// D1-ISO revocation contract (safe-scope): authority is granted at MINT
+        /// revocation contract (safe-scope): authority is granted at MINT
         /// time; a later `remove_device`/`move_device` is NOT synchronous with an
         /// already-minted token (in-flight window = this one enqueue). No concurrent
         /// production mutator exists today: `move_device` is CAP-gated and unwired
@@ -2949,7 +2949,7 @@ pub(crate) fn loopback_tcp_direct_commit(
     rx_ingress_net_stats().inc_rx_packets();
 }
 
-/// N2.8: Loopback (`NextHop::Local`) transmit leg.
+/// Loopback (`NextHop::Local`) transmit leg.
 ///
 /// Evaluates the per-namespace egress firewall (`is_loopback = true`), commits
 /// egress conntrack and any active-open TCP reply binding BEFORE delivering,
@@ -3120,7 +3120,7 @@ fn transmit_loopback(
 }
 
 /// Build complete Ethernet frame and transmit via network device (or deliver locally via `lo`).
-/// R162-7-2 FIX: Added net_ns_id for per-namespace egress firewall evaluation.
+/// Added net_ns_id for per-namespace egress firewall evaluation.
 fn build_frame_and_transmit(
     proto: Ipv4Proto,
     dst_ip: Ipv4Addr,
@@ -3152,14 +3152,14 @@ fn build_frame_and_transmit_opts(
         return Err(TxError::InvalidBuffer);
     }
 
-    // RF180-51 FIX: validate the complete transport header before consulting
+    // Validate the complete transport header before consulting
     // policy. Otherwise a malformed non-empty packet can be misclassified as a
     // firewall denial, hiding InvalidBuffer behind EPERM and polluting policy
     // statistics with input that never formed a valid packet.
     let transport =
         validate_transport_payload(proto, payload).map_err(|_| TxError::InvalidBuffer)?;
 
-    // N2.8: Per-namespace loopback (`lo`) delivery for 127.0.0.0/8.
+    // Per-namespace loopback (`lo`) delivery for 127.0.0.0/8.
     // Every live namespace owns its own loopback interface even without `eth0`
     // or a configured `NetConfigSnapshot`.
     if dst_ip.is_loopback() {
@@ -3181,7 +3181,7 @@ fn build_frame_and_transmit_opts(
         );
     }
 
-    // R164-7 FIX: Evaluate egress firewall for ALL builds, not only conntrack.
+    // Evaluate egress firewall for ALL builds, not only conntrack.
     // The stateless firewall (src/dst IP, ports, protocol) is evaluated
     // unconditionally. Conntrack-aware ct_state is only available when the
     // conntrack feature is enabled; without it, ct_state is None and
@@ -3192,10 +3192,10 @@ fn build_frame_and_transmit_opts(
     // Previously this read the global (root) config for every namespace,
     // so a child's packet was firewall/conntrack-evaluated against the
     // ROOT's source IP. One acquisition; the snapshot rules every
-    // downstream consumer (RF180-41).
+    // downstream consumer.
     let cfg_pre = tx_net_config(net_ns_id)?;
 
-    // N2.8: Self-addressed traffic (`dst_ip == cfg_pre.our_ip`) also routes via
+    // Self-addressed traffic (`dst_ip == cfg_pre.our_ip`) also routes via
     // this namespace's loopback interface (`NextHop::Local`).
     if next_hop(dst_ip, &cfg_pre) == NextHop::Local {
         let effective_src = src_ip_hint
@@ -3218,7 +3218,7 @@ fn build_frame_and_transmit_opts(
         return Err(TxError::InvalidBuffer);
     }
 
-    // U13-1 FIX: resolve and mint the device-ownership token before any
+    // Resolve and mint the device-ownership token before any
     // namespace-specific policy, ARP probing, frame construction, or DMA
     // allocation.  A namespace that cannot transmit must consume no
     // allocator/cache resources on a denied path.  The token is retained for
@@ -3262,13 +3262,13 @@ fn build_frame_and_transmit_opts(
         fw_verdict.action,
         FirewallAction::Drop | FirewallAction::Reject { .. }
     ) {
-        // RF180-51 FIX: policy denial is not malformed packet data. Preserve
+        // Policy denial is not malformed packet data. Preserve
         // default-deny while giving syscall callers a distinct fail-closed
         // result after their L4 header has parsed successfully.
         return Err(TxError::FirewallDenied);
     }
 
-    // RF180-41 REVIEW FIX: one immutable snapshot binds firewall metadata,
+    // REVIEW FIX: one immutable snapshot binds firewall metadata,
     // conntrack metadata, source addressing, and L2 encapsulation. A second
     // snapshot here could otherwise queue a frame for a different local IP/MAC
     // than the tuple whose policy and conntrack transition were authorized.
@@ -3278,7 +3278,7 @@ fn build_frame_and_transmit_opts(
         return Err(TxError::LinkDown);
     }
 
-    // D3-NETNS-DATAPLANE: Pass net_ns_id to use per-namespace ARP cache.
+    // Pass net_ns_id to use per-namespace ARP cache.
     // D3 NETNS-ROUTING: fallible — Local/Unroutable destinations fail
     // closed (Unreachable) instead of egressing as gateway-unicast.
     // D3 PENDING-FRAME v2: an on-link miss DIVERTS to the park-and-probe
@@ -3303,7 +3303,7 @@ fn build_frame_and_transmit_opts(
     // Build IPv4 header
     let ip_hdr = build_ipv4_header(cfg.our_ip, dst_ip, proto, payload.len() as u16, ttl.max(1));
 
-    // RF180-41 FIX: build the complete wire frame with one admitted allocation.
+    // Build the complete wire frame with one admitted allocation.
     let frame = try_build_ethernet_frame_from_parts(
         dst_mac,
         cfg.our_mac,
@@ -3312,7 +3312,7 @@ fn build_frame_and_transmit_opts(
     )
     .map_err(|_| TxError::NoMemory)?;
 
-    // R98-2 FIX: Allocate NetBuf via DMA buffer (IOMMU-mapped)
+    // Allocate NetBuf via DMA buffer (IOMMU-mapped)
     let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
     let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
 
@@ -3432,7 +3432,7 @@ fn build_frame_and_transmit_opts(
 /// Queue a prepared frame and commit all state that depends on that queue
 /// acceptance.
 ///
-/// RF180-41 REVIEW FIX: `process_frame` performs an initial egress-policy check
+/// REVIEW FIX: `process_frame` performs an initial egress-policy check
 /// but does not claim that the returned frame was sent. This consuming API
 /// rechecks policy to close caller-delay TOCTOU, prepares DMA, and couples the
 /// final device operation to allocation-free conntrack publication. On error it
@@ -3469,7 +3469,7 @@ pub fn transmit_prepared_reply(
         Ok(net_ns_id) => net_ns_id,
         Err(error) => return Err(PreparedReplyTxError::Retryable(error, reply)),
     };
-    // D1-ISO-NETNS-DATAPLANE FIX: prepared replies egress through the same
+    // Prepared replies egress through the same
     // namespace-gated resolver as direct TX. `Retryable` here follows the
     // existing preflight convention (egress-firewall Deny is also returned as
     // Retryable(FirewallDenied, reply)): it hands the admitted owner back so
@@ -3486,7 +3486,7 @@ pub fn transmit_prepared_reply(
     })
 }
 
-/// D3-NETNS-DATAPLANE ARP-PROBE SEAM (Codex round-22 R6): build ONE ARP
+/// ARP-PROBE SEAM (Codex round-22 R6): build ONE ARP
 /// request for an ON-LINK target as a [`PreparedReply`] bound to
 /// `net_ns_id`'s OWN identity, for egress through
 /// [`transmit_prepared_reply`] — the same ownership-gated path every
@@ -4029,7 +4029,7 @@ where
             // An explicit firewall RST for an untracked packet is intentionally
             // stateless. Every state-advancing TCP reply has an ingress-created
             // flow and must use the transaction below.
-            // RF192-3 FIX: lookup hides pending egress, which is still tracked.
+            // lookup hides pending egress, which is still tracked.
             // Let the transaction return the owner for retry while it is busy;
             // a stateless send here would skip the tracked flow's Close commit.
             if !conntrack_table().contains_flow(&key) && tcp.flags & TCP_FLAG_RST != 0 {
@@ -4349,7 +4349,7 @@ fn build_original_ip_for_reject(ip_hdr: &Ipv4Header, l4_bytes: &[u8]) -> WirePac
     let checksum = compute_checksum(&hdr, IPV4_HEADER_MIN_LEN);
     hdr[10..12].copy_from_slice(&checksum.to_be_bytes());
 
-    // RF180-41 FIX: the firewall quote is an admitted wire owner and cannot
+    // The firewall quote is an admitted wire owner and cannot
     // escape the global heap proof while a reject is being assembled.
     WirePacket::try_from_slices(&[&hdr, &l4_bytes[..quoted_len]]).unwrap_or_default()
 }
@@ -4383,7 +4383,7 @@ fn apply_firewall_verdict(
                 }));
             }
 
-            // R64-5 FIX: For TCP rejections, send a TCP RST per RFC 793 instead of ICMP
+            // For TCP rejections, send a TCP RST per RFC 793 instead of ICMP
             // This is more appropriate for TCP as RST immediately terminates the connection
             // and is the standard response for rejected TCP traffic.
             if packet.proto == Ipv4Proto::Tcp {
@@ -4444,7 +4444,7 @@ fn apply_firewall_verdict(
                             ETHERTYPE_IPV4,
                             &[&ip_reply, &rst_segment],
                         );
-                        // R165-18 / R178-L1 FIX: drop on empty-OOM frame instead of emitting
+                        // Drop on empty-OOM frame instead of emitting
                         // a runt RST frame or accepting.
                         if frame.is_empty() {
                             return Some(ProcessResult::Dropped(DropReason::Firewall {
@@ -4501,7 +4501,7 @@ fn apply_firewall_verdict(
                 ETHERTYPE_IPV4,
                 &[&ip_reply, &icmp],
             );
-            // R165-18 / R178-L1 FIX: drop on empty-OOM frame instead of emitting a runt
+            // Drop on empty-OOM frame instead of emitting a runt
             // ICMP-reject frame or accepting.
             if frame.is_empty() {
                 return Some(ProcessResult::Dropped(DropReason::Firewall {
@@ -4516,7 +4516,7 @@ fn apply_firewall_verdict(
 }
 
 // ============================================================================
-// D3-NETNS-DATAPLANE RX-INGRESS: bounded process-context polling (bring-up)
+// RX-INGRESS: bounded process-context polling (bring-up)
 // ============================================================================
 
 /// Frames drained per throttled background poll. Bounds the work one
@@ -4533,7 +4533,7 @@ const _: () = assert!(
     "background RX budget must cover every registrable device (fairness invariant)"
 );
 
-/// D3-NETNS-DATAPLANE RX-COMPLETION: buffers in the shared production RX
+/// RX-COMPLETION: buffers in the shared production RX
 /// pool. Fixed at construction (`BufPool` never re-grows), so this constant
 /// IS the hard DMA bound for external-device RX: 32 x 4 KiB pages = 128 KiB
 /// of physical memory — deliberately OUTSIDE heap admission (DMA pages are
@@ -4769,7 +4769,7 @@ fn ensure_rx_ingress_pool() -> Option<&'static BufPool> {
     }
 }
 
-/// D3-NETNS-DATAPLANE RX-INGRESS: `rx_auth` owns the ONLY path to the driver
+/// RX-INGRESS: `rx_auth` owns the ONLY path to the driver
 /// `receive`, mirroring `tx_auth` for the ingress direction: no raw
 /// `NetDeviceHandle` egresses the registry except into these two audited
 /// resolvers (contract pinned at `rx_device_handles` in lib.rs).
@@ -4933,7 +4933,7 @@ impl Drop for RxIngressGuard {
     }
 }
 
-/// D3-NETNS-DATAPLANE RX-INGRESS: bounded, non-reentrant RX drain over every
+/// RX-INGRESS: bounded, non-reentrant RX drain over every
 /// registered device (bring-up path; production RX needs a recurring wake
 /// source once device IRQ vectors are wired).
 ///
@@ -5233,7 +5233,7 @@ pub fn rx_ingress_poll_throttled(now_ms: u64) -> usize {
 /// Invoked from the PROCESS-CONTEXT deferred timer drain (kernel_core
 /// `drain_deferred_tcp_timers`, on syscall-return / reschedule), NOT the hard-IRQ
 /// timer handler — so it may take the conntrack/fragment locks. Performs cleanup
-/// of expired fragment reassembly queues and (R171-G4-1) the conntrack expiry sweep.
+/// of expired fragment reassembly queues and the conntrack expiry sweep.
 ///
 /// # Arguments
 /// * `now_ms` - Current time in milliseconds
@@ -5241,7 +5241,7 @@ pub fn rx_ingress_poll_throttled(now_ms: u64) -> usize {
 /// # Returns
 /// Number of expired fragment queues + conntrack flows reclaimed
 pub fn handle_timer_tick(now_ms: u64) -> usize {
-    // R171-G4-1 FIX: run the conntrack expiry sweep here too. `handle_timer_tick`
+    // Run the conntrack expiry sweep here too. `handle_timer_tick`
     // is the already-rate-driven per-tick netns garbage-reclaim entry; previously
     // `conntrack::ct_sweep` had ZERO callers, so expired conntrack flows + dead-ns
     // rows were never proactively reclaimed and per-ns conntrack budgets could
@@ -5270,10 +5270,10 @@ mod tests {
     }
 
     #[test]
-    fn rf180_51_malformed_transport_never_collapses_into_firewall_denial() {
+    fn malformed_transport_never_collapses_into_firewall_denial() {
         use crate::firewall::{firewall_remove_ns, firewall_table_for_ns, FirewallRule};
 
-        // RF186-20 FIX: hosted net tests intentionally register no
+        // Hosted net tests intentionally register no
         // NetNsDeviceHooks. Non-root identities must therefore fail closed at
         // tx_net_config before policy, which made this stale RF180 oracle test
         // LinkDown instead of reaching the firewall. Namespace 0 is the sole
@@ -5360,7 +5360,7 @@ mod tests {
 
     #[cfg(feature = "conntrack")]
     #[test]
-    fn rf180_41_reply_encapsulation_is_allocation_free_and_conntrack_is_deferred() {
+    fn reply_encapsulation_is_allocation_free_and_conntrack_is_deferred() {
         use crate::conntrack::{
             conntrack_table, ct_drain_ns, ct_process_tcp, CtProtoState, FlowKey, TcpCtState,
             IPPROTO_TCP,
@@ -5373,7 +5373,7 @@ mod tests {
         let local_port = 8080;
         let now_ms = 41_000;
 
-        // RF186-22 FIX: both RF180-41 hosted tests intentionally exercise the
+        // Both RF180-41 hosted tests intentionally exercise the
         // process-wide conntrack singleton. Serialize only those test owners so
         // default-parallel execution cannot consume each other's global permit.
         let _conntrack_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
@@ -5563,7 +5563,7 @@ mod tests {
 
     #[cfg(feature = "conntrack")]
     #[test]
-    fn rf192_3_prepared_rst_retries_a_pending_tracked_flow() {
+    fn prepared_rst_retries_a_pending_tracked_flow() {
         use crate::conntrack::{
             conntrack_table, ct_drain_ns, CtEgressResult, CtProtoState, FlowKey, L4Meta,
             TcpCtState, IPPROTO_TCP,
@@ -5683,7 +5683,7 @@ mod tests {
 
     #[cfg(feature = "conntrack")]
     #[test]
-    fn rf180_41_egress_firewall_drop_does_not_commit_reply_conntrack() {
+    fn egress_firewall_drop_does_not_commit_reply_conntrack() {
         use crate::conntrack::{
             conntrack_table, ct_drain_ns, CtProtoState, FlowKey, TcpCtState, IPPROTO_TCP,
         };
@@ -5755,7 +5755,7 @@ mod tests {
         firewall_remove_ns(NS);
     }
 
-    /// D1-ISO-NETNS-DATAPLANE (T1 support): minimal mock so the namespace-gated
+    /// (T1 support): minimal mock so the namespace-gated
     /// resolver can find an "eth0" on the host. The full sink path is
     /// host-infeasible (`alloc_dma_buffer` fails before any driver is reached),
     /// so driver-reach is proven by the `net_ns_tx_isolation` boot test instead.
@@ -5819,7 +5819,7 @@ mod tests {
         fn handle_interrupt(&mut self) {}
     }
 
-    /// D1-ISO-NETNS-DATAPLANE (T1, resolver-level): the resolver is the sole
+    /// (T1, resolver-level): the resolver is the sole
     /// token mint and is fail-closed on namespace ownership. On the host no
     /// `NetNsDeviceHooks` is ever registered (registration happens only in
     /// kernel_core::init on the boot path), so the unregistered arm must admit
@@ -5853,7 +5853,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_8_select_source_ip_consistency() {
+    fn select_source_ip_consistency() {
         // Explicit non-zero bound IP wins.
         assert_eq!(
             select_source_ip(Some([127, 0, 0, 2]), Ipv4Addr::LOCALHOST, 0),
@@ -5876,7 +5876,7 @@ mod tests {
     }
 
     #[test]
-    fn n2_8_loopback_udp_and_tcp_handshake_delivery() {
+    fn loopback_udp_and_tcp_handshake_delivery() {
         use crate::socket::{BindCharge, SocketLabel};
         use cap::{CapId, NamespaceId};
         use lsm::ProcessCtx;
@@ -6016,7 +6016,7 @@ mod tests {
     }
 
     #[test]
-    fn n4_5_wire_ipv6_icmpv6_ndp_and_loopback_v6_sockets() {
+    fn wire_ipv6_icmpv6_ndp_and_loopback_v6_sockets() {
         use crate::ipv6::{
             build_ndp_neighbor_solicitation, compute_ipv6_upper_checksum, ICMPV6_TYPE_ECHO_REPLY,
             ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT,

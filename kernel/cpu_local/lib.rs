@@ -52,14 +52,14 @@ const LAPIC_ID_REVERSE_MAP_SIZE: usize = 256;
 
 /// Architected xAPIC MMIO base address (Intel SDM reset default).
 ///
-/// R169-L7 FIX: the single named source for the LAPIC MMIO base. The kernel runs
+/// The single named source for the LAPIC MMIO base. The kernel runs
 /// the local APIC in xAPIC mode at this base, and the identity-map hardening
 /// carve-out preserves exactly this page, so `current_cpu_id()` and `arch::apic`
 /// must agree on it. `arch::apic::LAPIC_DEFAULT_BASE` and `arch::ipi::LAPIC_BASE`
 /// are derived from this constant rather than re-declaring the literal.
 pub const LAPIC_MMIO_DEFAULT_BASE: u32 = 0xFEE0_0000;
 
-/// R151-6 FIX: Flag set when SMP bring-up is complete.
+/// Flag set when SMP bring-up is complete.
 ///
 /// After this point, `current_cpu_id()` must not silently fall back to CPU 0
 /// because doing so aliases per-CPU slots and corrupts TLB shootdown mailboxes,
@@ -118,7 +118,7 @@ pub fn nmi_active() -> bool {
 
 /// Authoritative LAPIC MMIO base shared by `current_cpu_id()` and `arch::apic`.
 ///
-/// R169-L7 FIX: single runtime source of truth for the LAPIC MMIO base. Both the
+/// Single runtime source of truth for the LAPIC MMIO base. Both the
 /// per-CPU-id lookup in `current_cpu_id()` and `arch::apic::{lapic_read,
 /// lapic_write}` read this one atomic, replacing the three previously-duplicated
 /// hard-coded `0xFEE0_0000` copies (the old `apic::LAPIC_BASE` static, the
@@ -198,7 +198,7 @@ static LAPIC_ID_MAP: [AtomicU32; MAX_CPUS] = {
     [INIT; MAX_CPUS]
 };
 
-/// R67-8 FIX: Reverse mapping for O(1) LAPIC ID to CPU index lookup.
+/// Reverse mapping for O(1) LAPIC ID to CPU index lookup.
 ///
 /// Index = hardware LAPIC ID (0..255), Value = CPU logical index.
 /// This enables fast CPU ID lookup in syscall entry without linear search.
@@ -319,7 +319,7 @@ const fn identity_value_cpu(value: u64) -> Option<usize> {
 }
 
 /// The CPU an IA32_TSC_AUX value names, if that CPU is registered: its two
-/// LAPIC maps agree (R187-7).
+/// LAPIC maps agree.
 #[cfg_attr(feature = "host_harness", allow(dead_code))]
 fn identity_value_registered_cpu(value: u64) -> Option<usize> {
     let cpu_id = identity_value_cpu(value)?;
@@ -859,7 +859,7 @@ pub struct PerCpuData {
     pub rcu_epoch: AtomicU64,
     /// Per-CPU TLB shootdown mailbox for cross-CPU invalidation
     pub tlb_mailbox: TlbShootdownMailbox,
-    // ---- KPTI per-CPU context (H.3) ----
+    // ---- KPTI per-CPU context ----
     /// Seqlock sequence counter for KPTI context consistency.
     /// Even = no write in progress; odd = write in progress.
     pub kpti_seq: AtomicU64,
@@ -1126,11 +1126,11 @@ impl<T> CpuLocal<T> {
 
     /// Get or initialize the slots array.
     ///
-    /// R91-2 FIX: Allocates on the heap instead of the stack to prevent
+    /// Allocates on the heap instead of the stack to prevent
     /// stack overflow for large per-CPU types (e.g., SampleRing ~41KB * 64 CPUs).
     fn get_slots(&self) -> &[CacheAligned<T>] {
         self.slots.call_once(|| {
-            // KSA-017: Vec owns every initialized T, including during a panic.
+            // Vec owns every initialized T, including during a panic.
             // Once publishes only the completed slice. Automatic Send/Sync bounds
             // and owner-scoped borrows enforce ordinary shared-reference rules.
             let mut slots = Vec::with_capacity(MAX_CPUS);
@@ -1143,7 +1143,7 @@ impl<T> CpuLocal<T> {
 
     /// Force-initialize the backing heap allocation in non-IRQ context.
     ///
-    /// R151-5 FIX: `CpuLocal` lazily heap-allocates via `Once::call_once()`.
+    /// `CpuLocal` lazily heap-allocates via `Once::call_once()`.
     /// If the first access occurs in IRQ context while another code path holds
     /// the heap allocator lock, the IRQ handler deadlocks. Call this during
     /// BSP/AP init before enabling interrupts.
@@ -1238,7 +1238,7 @@ impl<T> CpuLocal<T> {
 /// # Panics
 ///
 /// Once SMP bring-up is complete, an unregistered CPU panics in every build:
-/// falling back to CPU 0 would alias its per-CPU slots (R151-6).
+/// falling back to CPU 0 would alias its per-CPU slots.
 #[inline]
 pub fn current_cpu_id() -> usize {
     current_cpu_id_impl()
@@ -1268,7 +1268,7 @@ pub fn try_current_registered_cpu_id() -> Option<usize> {
 
 /// Hosted tests have one deterministic logical CPU and no LAPIC MMIO mapping.
 ///
-/// RF180 hosted-verification fix: keep hardware discovery entirely out of the
+/// hosted-verification fix: keep hardware discovery entirely out of the
 /// hosted execution path. This is feature-gated rather than target-gated so an
 /// accidental non-kernel target never silently changes production semantics.
 #[cfg(feature = "host_harness")]
@@ -1347,7 +1347,7 @@ fn read_lapic_id_register() -> u32 {
         return low;
     }
 
-    // R169-L7 FIX: read the LAPIC ID register (offset 0x20, bits 31:24) through the
+    // read the LAPIC ID register (offset 0x20, bits 31:24) through the
     // single authoritative MMIO base shared with `arch::apic::lapic_read`, not a
     // hard-coded `0xFEE0_0020` literal. After memory initialization this is a
     // supervisor high-half alias inherited by every process's kernel CR3.
@@ -1364,7 +1364,7 @@ fn read_lapic_id_register() -> u32 {
 fn lapic_cpu_lookup() -> CurrentCpuLookup {
     let apic_id = read_lapic_id_register();
 
-    // R67-8 FIX: O(1) reverse lookup instead of linear search.
+    // O(1) reverse lookup instead of linear search.
     // Bounds check ensures any >8-bit x2APIC ID fails closed as Unregistered.
     let cpu_idx = if (apic_id as usize) < LAPIC_ID_REVERSE_MAP_SIZE {
         LAPIC_ID_REVERSE_MAP[apic_id as usize].load(Ordering::Acquire)
@@ -1372,7 +1372,7 @@ fn lapic_cpu_lookup() -> CurrentCpuLookup {
         INVALID_CPU_ID
     };
 
-    // R187-7 FIX: a valid reverse entry must also agree with the forward map.
+    // A valid reverse entry must also agree with the forward map.
     // This rejects stale/reassigned LAPIC mappings instead of aliasing their
     // per-CPU KCOV state to a currently online logical slot.
     if registered_cpu_mapping_matches(cpu_idx, apic_id) {
@@ -1393,7 +1393,7 @@ fn current_cpu_id_slow() -> usize {
     match current_cpu_lookup() {
         CurrentCpuLookup::Registered(cpu_id) => cpu_id,
         CurrentCpuLookup::Unregistered(apic_id) => {
-            // R151-6 FIX: After SMP init, an unregistered LAPIC ID is a critical bug
+            // After SMP init, an unregistered LAPIC ID is a critical bug
             // that would silently alias CPU 0's per-CPU data. Panic immediately.
             if CPU_LOCAL_SMP_DONE.load(Ordering::Acquire) {
                 panic!(
@@ -1723,7 +1723,7 @@ pub fn init_ap(
     });
 }
 
-/// R178-28 FIX: Bitmap of online CPU IDs (bit N = CPU N is online).
+/// Bitmap of online CPU IDs (bit N = CPU N is online).
 ///
 /// Authoritative mask for scheduler affinity and cpuset validation. Only bits
 /// corresponding to registered CPUs (via `register_cpu_id`) that have called
@@ -1741,7 +1741,7 @@ pub fn num_online_cpus() -> usize {
     ONLINE_CPU_MASK.load(Ordering::Acquire).count_ones() as usize
 }
 
-/// R178-28 FIX: Get the online CPU mask (bit N = CPU N is online).
+/// Get the online CPU mask (bit N = CPU N is online).
 ///
 /// Returns a bitmap of online CPU IDs. Used by scheduler affinity and cpuset
 /// code to validate that requested CPUs are actually online. Only CPUs that
@@ -1915,7 +1915,7 @@ impl Drop for CurrentCpuPin {
 
 /// Try to pin the current CPU only after strict topology admission.
 ///
-/// R187-7 FIX: KCOV must never use the legacy pre-SMP CPU-0 fallback for
+/// KCOV must never use the legacy pre-SMP CPU-0 fallback for
 /// per-CPU tracing state. The retry closes the sample-before-disable migration
 /// window, while every unavailable/offline topology state drops the caller's
 /// best-effort operation without indexing a static array.
@@ -2372,7 +2372,7 @@ mod host_harness_tests {
     }
 
     #[test]
-    fn issue109_2_1_gs_base_identity_precedence_and_gate() {
+    fn gs_base_identity_precedence_and_gate() {
         use super::{
             identity_method_with_gs, IdentityMethod, GS_CPU_ID_OFFSET, GS_PER_CPU_DATA_PTR_OFFSET,
             REPORTS_RDPID, REPORTS_RDTSCP,

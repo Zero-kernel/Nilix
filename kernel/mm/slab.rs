@@ -1,4 +1,4 @@
-//! N3.1b (`HEAP-SCALE`, #67): Buddy-backed slab + large-page kernel heap allocator.
+//! Buddy-backed slab + large-page kernel heap allocator.
 //!
 //! Replaces the fixed 2 MiB early `linked_list_allocator` after the multi-zone
 //! buddy allocator is published. Small allocations (`<= 2016 B`) are served
@@ -842,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1b_slab_alloc_free_all_classes_alignment_and_reclaim() {
+    fn slab_alloc_free_all_classes_alignment_and_reclaim() {
         let heap = SlabHeap::new(HostPageBackend::new());
         heap.activate(16 * 1024 * 1024);
 
@@ -907,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn n3_1b_slab_large_page_alloc_free_and_cap_enforcement() {
+    fn slab_large_page_alloc_free_and_cap_enforcement() {
         let heap = SlabHeap::new(HostPageBackend::new());
         // 2 MiB capacity with 512 KiB already accounted in early boot arena.
         heap.activate(2 * 1024 * 1024);
@@ -953,7 +953,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "double free")]
-    fn n3_1b_slab_rejects_double_free() {
+    fn slab_rejects_double_free() {
         let heap = SlabHeap::new(HostPageBackend::new());
         heap.activate(4 * 1024 * 1024);
         let layout = Layout::from_size_align(64, 64).unwrap();
