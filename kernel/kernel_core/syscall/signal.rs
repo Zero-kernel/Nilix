@@ -1457,13 +1457,16 @@ fn block_until_signal(pid: ProcessId) {
             continue;
         }
 
-        // Phase 2: Deschedule so other runnable tasks on this CPU can run.
-        crate::force_reschedule();
-
-        // Phase 3: If no other runnable task was selected on this CPU, park
-        // with `wait_kick::halt_blocked_wait` until `send_signal` flips our
-        // state to `Ready` and kicks this CPU.
+        // Phase 2 + 3: Service process-context deferred work (e.g. expired
+        // alarm/itimer SIGALRM delivery) and reschedule on every pass with
+        // interrupts enabled, then snapshot `wait_kick` and recheck the wait
+        // condition under IRQs-off before halting.
         loop {
+            debug_assert!(
+                x86_64::instructions::interrupts::are_enabled(),
+                "block_until_signal must drain and reschedule with IRQs enabled"
+            );
+            crate::drain_and_force_reschedule();
             let snapshot = crate::wait_kick::snapshot();
             let keep_waiting = x86_64::instructions::interrupts::without_interrupts(|| {
                 let Some(proc_arc) = get_process(pid) else {
