@@ -911,6 +911,7 @@ pub(super) fn sys_msgsnd_fast_on_cpu(
             return Some(Err(SyscallError::EFAULT));
         }
         // SAFETY: `copy_from_user_uninit` initialized `stack[..msgsz]`.
+        // lint-repr-c-copy: allow (raw initialized byte buffer)
         unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), msgsz) }
     } else {
         &[]
@@ -1015,6 +1016,7 @@ pub(super) fn sys_mq_timedsend_fast_on_cpu(
             return Some(Err(SyscallError::EFAULT));
         }
         // SAFETY: `copy_from_user_uninit` initialized `stack[..msg_len]`.
+        // lint-repr-c-copy: allow (raw initialized byte buffer)
         unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), msg_len) }
     } else {
         &[]

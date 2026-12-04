@@ -1093,6 +1093,7 @@ pub(super) fn sys_get_mempolicy_fast_on_cpu(
         let words = (maxnode - 1).div_ceil(64).max(1).min(16);
         let mut out_words = [0u64; 16];
         out_words[0] = 1;
+        // lint-repr-c-copy: allow (dense [u64; N] nodemask bitset, zero padding)
         let bytes =
             unsafe { core::slice::from_raw_parts(out_words.as_ptr().cast::<u8>(), words * 8) };
         if let Err(e) = copy_to_user(nodemask_ptr as *mut u8, bytes) {
@@ -1429,6 +1430,7 @@ pub(super) fn sys_move_pages_self_fast_on_cpu(
         return Some(Err(SyscallError::EFAULT));
     }
     let mut addrs = [0usize; 16];
+    // lint-repr-c-copy: allow (dense [usize; 16] user page address array, zero padding)
     let addrs_bytes =
         unsafe { core::slice::from_raw_parts_mut(addrs.as_mut_ptr().cast::<u8>(), count * 8) };
     if let Err(e) = copy_from_user(addrs_bytes, pages as *const u8) {
@@ -1436,6 +1438,7 @@ pub(super) fn sys_move_pages_self_fast_on_cpu(
     }
     let mut req_nodes = [0i32; 16];
     if !nodes.is_null() {
+        // lint-repr-c-copy: allow (dense [i32; 16] node ID array, zero padding)
         let nodes_bytes = unsafe {
             core::slice::from_raw_parts_mut(req_nodes.as_mut_ptr().cast::<u8>(), count * 4)
         };
@@ -1487,6 +1490,7 @@ pub(super) fn sys_move_pages_self_fast_on_cpu(
             }
         }
     })?;
+    // lint-repr-c-copy: allow (dense [i32; 16] move_pages status array, zero padding)
     let status_bytes =
         unsafe { core::slice::from_raw_parts(out_status.as_ptr().cast::<u8>(), count * 4) };
     match copy_to_user(status as *mut u8, status_bytes) {

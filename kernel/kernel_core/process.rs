@@ -832,6 +832,15 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Leaf-safe zero-Arc-clone legacy `getdents(78)` under `FilesTable` lock for
+    /// in-memory directories supporting direct wire serialization (`RamFs`).
+    fn try_getdents_fast(
+        &self,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        None
+    }
+
     fn try_pread_fast_uninit(
         &self,
         _offset: u64,

@@ -2780,6 +2780,7 @@ impl PosixMq {
                 }
             }
         }
+        // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
         self.rx_seq.fetch_add(1, Ordering::Release);
         if self.rx_wait.has_waiters() {
             self.rx_wait.wake_one();
@@ -2838,6 +2839,7 @@ impl PosixMq {
                         }
                     }
                     drop(inner);
+                    // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
                     self.rx_seq.fetch_add(1, Ordering::Release);
                     if self.rx_wait.has_waiters() {
                         self.rx_wait.wake_one();
@@ -2889,6 +2891,7 @@ impl PosixMq {
         }
         if let Some(msg) = inner.msgs.remove_retaining_capacity(0) {
             drop(inner);
+            // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
             self.rx_seq.fetch_add(1, Ordering::Release);
             if self.tx_wait.has_waiters() {
                 self.tx_wait.wake_one();
@@ -2920,6 +2923,7 @@ impl PosixMq {
                 }
                 if let Some(msg) = inner.msgs.remove_retaining_capacity(0) {
                     drop(inner);
+                    // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
                     self.rx_seq.fetch_add(1, Ordering::Release);
                     if self.tx_wait.has_waiters() {
                         self.tx_wait.wake_one();

@@ -248,6 +248,7 @@ struct FlockWaiterGuard;
 impl FlockWaiterGuard {
     #[inline]
     fn enter() -> Self {
+        // lint-fetch-add: allow (bounded waiter presence counter, paired with fetch_sub)
         FLOCK_WAITERS.fetch_add(1, Ordering::AcqRel);
         Self
     }

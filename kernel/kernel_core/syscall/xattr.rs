@@ -82,6 +82,7 @@ fn do_setxattr(
         crate::usercopy::copy_from_user_uninit(&mut stack_val[..size], value_ptr)
             .map_err(|_| SyscallError::EFAULT)?;
         // SAFETY: `copy_from_user_uninit` initialized `stack_val[..size]`.
+        // lint-repr-c-copy: allow (raw initialized xattr value byte buffer)
         unsafe { core::slice::from_raw_parts(stack_val.as_ptr().cast::<u8>(), size) }
     } else {
         let mut v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, size)

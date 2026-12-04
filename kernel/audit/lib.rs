@@ -3218,6 +3218,64 @@ pub fn emit_syscall_fast(
     gid: u32,
     timestamp: u64,
 ) -> Result<(), AuditError> {
+    emit_syscall_fast_inner(
+        None,
+        syscall_num,
+        args,
+        zero_arg,
+        outcome,
+        errno,
+        pid,
+        uid,
+        gid,
+        timestamp,
+    )
+}
+
+/// CPU-aware variant of [`emit_syscall_fast`] for Tier-1 syscall fast paths
+/// that already hold the current non-preemptible Ring-0 `cpu` index.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn emit_syscall_fast_on_cpu(
+    cpu: usize,
+    syscall_num: u64,
+    args: &[u64; 6],
+    zero_arg: bool,
+    outcome: AuditOutcome,
+    errno: i32,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    timestamp: u64,
+) -> Result<(), AuditError> {
+    emit_syscall_fast_inner(
+        Some(cpu),
+        syscall_num,
+        args,
+        zero_arg,
+        outcome,
+        errno,
+        pid,
+        uid,
+        gid,
+        timestamp,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn emit_syscall_fast_inner(
+    known_cpu: Option<usize>,
+    syscall_num: u64,
+    args: &[u64; 6],
+    zero_arg: bool,
+    outcome: AuditOutcome,
+    errno: i32,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    timestamp: u64,
+) -> Result<(), AuditError> {
     if !AUDIT_ACTIVE.load(Ordering::Acquire) {
         return if !AUDIT_ENABLED.load(Ordering::Acquire) {
             Err(AuditError::Disabled)
@@ -3234,7 +3292,7 @@ pub fn emit_syscall_fast(
     let subject = AuditSubject::new(pid, uid, gid, None);
 
     let staged = interrupts::without_interrupts(|| {
-        let c = current_audit_cpu();
+        let c = known_cpu.unwrap_or_else(current_audit_cpu);
         if c >= MAX_AUDIT_CPUS {
             return false;
         }
