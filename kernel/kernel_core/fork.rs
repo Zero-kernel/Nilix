@@ -182,7 +182,7 @@ pub(crate) fn sys_fork_with_parent(
 
     // F.2: Check cgroup pids.max limit and capture parent metadata + namespaces in ONE lock
     // acquisition before creating any resources, then release before create_process_arc_for_fork.
-    let (parent_root, parent_pid, parent_prio, child_name, parent_ns) = {
+    let (parent_root, parent_pid, parent_prio, child_name, parent_ns, parent_exe) = {
         let parent = parent_process.lock();
         if !crate::cgroup::check_fork_allowed(parent.cgroup_id) {
             return Err(ForkError::CgroupPidsLimitExceeded);
@@ -202,6 +202,7 @@ pub(crate) fn sys_fork_with_parent(
                 parent.pid_ns_for_children.clone(),
                 parent.mount_ns_for_children.clone(),
             ),
+            parent.exe_path.clone(),
         )
     };
 
@@ -245,8 +246,7 @@ pub(crate) fn sys_fork_with_parent(
 
     // Initialize unpublished child placement fields before scheduler admission
     // (preserving canonical READY_QUEUE -> PCB order). Share parent's immutable
-    // `/proc/[pid]/exe` Arc with zero heap allocation on fork.
-    let parent_exe = parent_process.lock().exe_path.clone();
+    // `/proc/[pid]/exe` Arc captured above with zero extra parent lock.
     {
         let mut child = child_process.lock();
         child.allowed_cpus = child_allowed_cpus;
@@ -281,29 +281,21 @@ pub(crate) fn sys_fork_with_parent(
     // This eliminates the pids.max TOCTOU window where multiple concurrent forks
     // all pass check_fork_allowed but waste kernel resources (kernel stack, PID,
     // page table copy) before attach_task() serially rejects them.
-    let mut cgroup_attached = false;
-    if let Some(cgroup) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-        if let Err(_) = cgroup.attach_task(child_pid as u64) {
-            parent.children.retain(|&pid| pid != child_pid);
-            drop(parent);
-            // READY_QUEUE -> child PCB cancellation must run with no parent
-            // PCB held (canonical scheduler lock order).
-            drop(scheduler_permit);
-            cleanup_partial_child(child_pid);
-            return Err(ForkError::CgroupPidsLimitExceeded);
-        }
-        cgroup_attached = true;
+    if crate::cgroup::attach_task_by_id(parent_cgroup_id, child_pid as u64).is_err() {
+        parent.children.retain(|&pid| pid != child_pid);
+        drop(parent);
+        // READY_QUEUE -> child PCB cancellation must run with no parent
+        // PCB held (canonical scheduler lock order).
+        drop(scheduler_permit);
+        cleanup_partial_child(child_pid);
+        return Err(ForkError::CgroupPidsLimitExceeded);
     }
 
     match fork_inner(&mut parent, &child_process, parent_root, child_credentials) {
         Ok(()) => {}
         Err(error) => {
             parent.children.retain(|&pid| pid != child_pid);
-            if cgroup_attached {
-                if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                    let _ = cg.detach_task(child_pid as u64);
-                }
-            }
+            crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
             drop(parent);
             drop(scheduler_permit);
             cleanup_partial_child(child_pid);
@@ -825,9 +817,9 @@ fn fork_prepare_child_state(
     child.rlimits = parent.rlimits;
 
     // M0 item 5: inherit signal dispositions + blocked mask across fork (POSIX).
-    // Copy unconditionally so SIG_IGN dispositions and custom sa_flags/sa_mask
-    // are preserved even before any custom signal handler is installed.
-    child.sigactions.copy_from(&parent.sigactions);
+    // Child is unpublished, so use `copy_from_unpublished` to avoid invalidating
+    // the parent's per-CPU syscall entry cache on every fork.
+    child.sigactions.copy_from_unpublished(&parent.sigactions);
     child.blocked = parent.blocked;
     // N2.6a: POSIX/Linux fork(2) inherits the parent's alternate signal stack.
     child.sigaltstack = parent.sigaltstack;
@@ -994,7 +986,33 @@ fn fork_prepare_child_state(
         // allocator for it. The reservation is handed to the map constructor
         // after population, so this path cannot double-reserve or allocate
         // outside the CoreProcess admission ledger.
-        let child_mmap_regions = if region_count == 0 {
+        // Reuse pre-retained empty `mmap_regions` backing on recycled child PCBs
+        // when capacity already fits `region_count` (zero heap alloc / admission
+        // reserve on steady-state fork/reap loops).
+        let mut child_mm_guard = child.mm.lock();
+        let reused_mmap = if region_count > 0
+            && child_mm_guard.mmap_regions.is_empty()
+            && child_mm_guard.mmap_regions.capacity() >= region_count
+        {
+            let mut map = core::mem::replace(
+                &mut child_mm_guard.mmap_regions,
+                mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            );
+            for (&base, len_with_flags) in parent_mm.mmap_regions.iter() {
+                if map
+                    .insert_unique_reserved(base, len_with_flags.fork_stripped())
+                    .is_err()
+                {
+                    panic!("fork mmap_regions reuse violated reserved capacity");
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let child_mmap_regions = if let Some(reused) = reused_mmap {
+            reused
+        } else if region_count == 0 {
             // Avoid the published-ledger precondition for a zero-sized map.
             mm::AdmittedMap::new(mm::HeapClass::CoreProcess)
         } else {
@@ -1193,7 +1211,8 @@ fn fork_prepare_child_state(
         // `child` is unpublished and owns a freshly admitted, unshared
         // `Arc<OwnerCpuMutex<MmState>>` from `try_new_pcb`; populate it in place
         // instead of allocating and dropping a second `Arc`.
-        *child.mm.lock() = child_mm;
+        *child_mm_guard = child_mm;
+        drop(child_mm_guard);
         charge_bytes
     };
 
@@ -1209,12 +1228,25 @@ fn fork_prepare_child_state(
     // R93-1 FIX: 继承 IPC/Network/User 命名空间（以及 for_children 默认值）
     // 防止 fork() 产生的子进程意外回落到 root namespace 造成隔离逃逸
     // 注：PID namespace 和 Mount namespace 已在 create_process() 中继承
-    child.ipc_ns = parent.ipc_ns.clone();
-    child.ipc_ns_for_children = parent.ipc_ns_for_children.clone();
-    child.net_ns = parent.net_ns.clone();
-    child.net_ns_for_children = parent.net_ns_for_children.clone();
-    child.user_ns = parent.user_ns.clone();
-    child.user_ns_for_children = parent.user_ns_for_children.clone();
+    // Skip Arc clone/drop RMW bounces when recycled/new child already shares root ns.
+    if !Arc::ptr_eq(&child.ipc_ns, &parent.ipc_ns) {
+        child.ipc_ns = parent.ipc_ns.clone();
+    }
+    if !Arc::ptr_eq(&child.ipc_ns_for_children, &parent.ipc_ns_for_children) {
+        child.ipc_ns_for_children = parent.ipc_ns_for_children.clone();
+    }
+    if !Arc::ptr_eq(&child.net_ns, &parent.net_ns) {
+        child.net_ns = parent.net_ns.clone();
+    }
+    if !Arc::ptr_eq(&child.net_ns_for_children, &parent.net_ns_for_children) {
+        child.net_ns_for_children = parent.net_ns_for_children.clone();
+    }
+    if !Arc::ptr_eq(&child.user_ns, &parent.user_ns) {
+        child.user_ns = parent.user_ns.clone();
+    }
+    if !Arc::ptr_eq(&child.user_ns_for_children, &parent.user_ns_for_children) {
+        child.user_ns_for_children = parent.user_ns_for_children.clone();
+    }
 
     // 继承 Seccomp/Pledge 沙箱状态
     // - SeccompState.filters: Vec<Arc<SeccompFilter>> 通过 Arc 共享，避免深拷贝

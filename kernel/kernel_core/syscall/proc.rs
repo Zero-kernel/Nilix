@@ -631,15 +631,6 @@ pub(super) fn sys_clone(
         return Err(SyscallError::EINVAL);
     }
 
-    // P2-2 FIX: Linux sched_fork rejects clone() by a SCHED_DEADLINE task without
-    // SCHED_RESET_ON_FORK with EAGAIN.
-    {
-        let p = parent_arc.lock();
-        if p.sched_policy == 6 && !p.sched_reset_on_fork {
-            return Err(SyscallError::EAGAIN);
-        }
-    }
-
     // GAP-5 slice 3: a shared fd table must come with the shared capability
     // table its descriptors' cap ids refer to, which only CLONE_THREAD gives.
     if flags & CLONE_FILES != 0 && flags & CLONE_THREAD == 0 {
@@ -664,31 +655,6 @@ pub(super) fn sys_clone(
                 "[sys_clone] CLONE_THREAD rejected: NULL stack would share parent's user stack"
             );
             return Err(SyscallError::EINVAL);
-        }
-
-        // R153-3 FIX: Reject CLONE_THREAD if the thread group is exiting (or,
-        // GAP-5 leader exec, draining for exec: `closed()`).
-        // The shared thread_group.exiting flag is set by exit_group() BEFORE
-        // the per-thread pending_kill scan, closing the TOCTOU window where
-        // the caller hasn't been marked yet. Also check pending_kill as a
-        // fallback for single-thread exit paths.
-        {
-            let parent = parent_arc.lock();
-            if parent.thread_group.closed()
-                || parent
-                    .pending_kill
-                    .load(core::sync::atomic::Ordering::Acquire)
-            {
-                return Err(SyscallError::EINVAL);
-            }
-            // GAP-5 slice 4 G6: a thread lives in its group's PID namespace.
-            // After unshare(CLONE_NEWPID), pid_ns_for_children names a new
-            // namespace that cannot translate the group's tgid (Linux: EINVAL).
-            let same_ns = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain)
-                .is_some_and(|ns| Arc::ptr_eq(&ns, &parent.pid_ns_for_children));
-            if !same_ns {
-                return Err(SyscallError::EINVAL);
-            }
         }
     }
 
@@ -787,22 +753,24 @@ pub(super) fn sys_clone(
     // The only restriction is the system-wide namespace count limit.
     // Namespace depth is enforced by user_namespace::new_child().
 
-    // 验证 parent_tid 指针
+    // 验证 parent_tid 指针 (`store_user_tid` below handles fault-tolerant write + rollback)
     if flags & CLONE_PARENT_SETTID != 0 {
         if parent_tid.is_null() {
             return Err(SyscallError::EINVAL);
         }
         validate_user_ptr_mut(parent_tid as *mut u8, mem::size_of::<i32>())?;
-        verify_user_memory(parent_tid as *const u8, mem::size_of::<i32>(), true)?;
     }
 
-    // 验证 child_tid 指针
+    // 验证 child_tid 指针 (skip software PT walk when `CLONE_CHILD_SETTID` will
+    // fault-tolerantly write + roll back below; keep check for CLEARTID-only).
     if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 {
         if child_tid.is_null() {
             return Err(SyscallError::EINVAL);
         }
         validate_user_ptr_mut(child_tid as *mut u8, mem::size_of::<i32>())?;
-        verify_user_memory(child_tid as *const u8, mem::size_of::<i32>(), true)?;
+        if flags & CLONE_CHILD_SETTID == 0 {
+            verify_user_memory(child_tid as *const u8, mem::size_of::<i32>(), true)?;
+        }
     }
 
     // 验证栈指针（如果提供）
@@ -810,19 +778,20 @@ pub(super) fn sys_clone(
         validate_user_ptr(stack as *const u8, 1)?;
     }
 
-    // 从 MSR 读取当前 FS_BASE（TLS 基址）
-    // musl 可能通过 wrfsbase 指令直接设置 FS base，绕过 arch_prctl
-    // 因此 PCB 中的 fs_base 可能是 0，需要从硬件同步
-    let current_fs_base = {
+    // 从 MSR 读取当前 FS_BASE（TLS 基址），当 CLONE_SETTLS 已指定子线程 TLS 时跳过 rdmsr。
+    let current_fs_base = if flags & CLONE_SETTLS == 0 {
         use x86_64::registers::model_specific::Msr;
         const MSR_FS_BASE: u32 = 0xC000_0100;
         unsafe { Msr::new(MSR_FS_BASE).read() }
+    } else {
+        0
     };
 
-    // 从父进程收集必要信息
+    // 从父进程收集必要信息 (single consolidated parent PCB lock)
     let (
         parent_space,
         parent_user_memory_space, // H.3 KPTI: user CR3 root for CLONE_VM sharing
+        parent_mm_snapshot, // Pre-shared mm for CLONE_THREAD (revalidated under parent lock below)
         parent_tgid,
         parent_thread_group, // R153-3 FIX / GAP-5 G1: shared thread-group state
         parent_exec_in_progress, // P1-D: mid-exec gate for CLONE_VM (authoritative recheck below)
@@ -831,7 +800,6 @@ pub(super) fn sys_clone(
         parent_cgroup_id, // R123-2 FIX: for cgroup attachment after create_process
         parent_cpuset_id, // R123-2 FIX: for cpuset inheritance
         parent_allowed_cpus, // R123-2 FIX: for cpuset CPU mask inheritance
-        _parent_context,
         parent_user_stack,
         parent_fs_base,
         parent_gs_base,
@@ -860,6 +828,27 @@ pub(super) fn sys_clone(
         parent_files_table,           // GAP-5 slice 3: shared under CLONE_FILES
     ) = {
         let mut parent = parent_arc.lock();
+        // P2-2 FIX: Linux sched_fork rejects clone() by a SCHED_DEADLINE task without
+        // SCHED_RESET_ON_FORK with EAGAIN.
+        if parent.sched_policy == 6 && !parent.sched_reset_on_fork {
+            return Err(SyscallError::EAGAIN);
+        }
+        // R153-3 FIX / GAP-5 slice 4 G6: Reject CLONE_THREAD if the thread group is
+        // exiting/draining or pid_ns_for_children diverged via unshare(CLONE_NEWPID).
+        if flags & CLONE_THREAD != 0 {
+            if parent.thread_group.closed()
+                || parent
+                    .pending_kill
+                    .load(core::sync::atomic::Ordering::Acquire)
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            let same_ns = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain)
+                .is_some_and(|ns| Arc::ptr_eq(&ns, &parent.pid_ns_for_children));
+            if !same_ns {
+                return Err(SyscallError::EINVAL);
+            }
+        }
         // 始终从 MSR 同步 fs_base 到 PCB
         // 这确保即使进程通过 wrfsbase 指令修改了 TLS（绕过 arch_prctl），
         // 子进程也能继承正确的 TLS 基址
@@ -874,65 +863,58 @@ pub(super) fn sys_clone(
         // used in enforce_lsm_task_fork().
         // R158-7 FIX (LOW): Fallible fd_table snapshot (bounded by MAX_FD).
         // GAP-5 slice 3: both snapshots come from one fd-table critical section.
-        let parent_files = parent.files.lock();
-        let fd_snapshot: Vec<(i32, crate::process::FileDescriptor)> = {
-            let mut snap = Vec::new();
-            // GAP-5 slice 3: a shared table needs no copy.
-            let source_len = if share_files {
-                0
-            } else {
-                parent_files.fd_table.len()
+        let (fd_snapshot, cloexec_snapshot): (
+            Vec<(i32, crate::process::FileDescriptor)>,
+            Vec<i32>,
+        ) = if share_files {
+            // GAP-5 slice 3: a shared table needs neither lock nor copy.
+            (Vec::new(), Vec::new())
+        } else {
+            let parent_files = parent.files.lock();
+            let fd_snapshot = {
+                let mut snap = Vec::new();
+                let source_len = parent_files.fd_table.len();
+                if snap.try_reserve_exact(source_len).is_err() {
+                    drop(parent_files);
+                    drop(parent);
+                    return Err(SyscallError::ENOMEM);
+                }
+                let mut clone_failed = false;
+                for (&fd, desc) in parent_files.fd_table.iter().take(source_len) {
+                    let cloned = match desc.try_clone_box() {
+                        Ok(cloned) => cloned,
+                        Err(()) => {
+                            clone_failed = true;
+                            break;
+                        }
+                    };
+                    snap.push((fd, cloned));
+                }
+                if clone_failed {
+                    // Socket/FileOps destructors may acquire foreign locks; never
+                    // drop already-cloned descriptors under the parent PCB lock.
+                    drop(parent_files);
+                    drop(parent);
+                    drop(snap);
+                    return Err(SyscallError::ENOMEM);
+                }
+                snap
             };
-            if snap.try_reserve_exact(source_len).is_err() {
-                drop(parent_files);
-                drop(parent);
-                return Err(SyscallError::ENOMEM);
-            }
-            let mut clone_failed = false;
-            for (&fd, desc) in parent_files.fd_table.iter().take(source_len) {
-                let cloned = match desc.try_clone_box() {
-                    Ok(cloned) => cloned,
-                    Err(()) => {
-                        clone_failed = true;
-                        break;
-                    }
-                };
-                snap.push((fd, cloned));
-            }
-            if clone_failed {
-                // Socket/FileOps destructors may acquire foreign locks; never
-                // drop already-cloned descriptors under the parent PCB lock.
-                drop(parent_files);
-                drop(parent);
-                drop(snap);
-                return Err(SyscallError::ENOMEM);
-            }
-            snap
-        };
-
-        // R169-L1 FIX: Snapshot cloexec_fds under the parent lock too (fallibly,
-        // matching fd_snapshot), so a CLONE_FILES child inherits the parent's
-        // close-on-exec marks instead of silently losing them (a latent CLOEXEC
-        // bypass that diverges from fork.rs). Reading parent.files.cloexec_fds at the
-        // child-setup site would re-acquire the parent lock = R133-5 child->parent
-        // inversion; the bounded set is rebuilt into the child OUTSIDE the lock.
-        let cloexec_snapshot: Vec<i32> = {
-            let mut snap = Vec::new();
-            let source_len = if share_files {
-                0
-            } else {
-                parent_files.cloexec_fds.len()
+            let cloexec_snapshot = {
+                let mut snap = Vec::new();
+                let source_len = parent_files.cloexec_fds.len();
+                if snap.try_reserve_exact(source_len).is_err() {
+                    drop(parent_files);
+                    drop(parent);
+                    drop(fd_snapshot);
+                    return Err(SyscallError::ENOMEM);
+                }
+                snap.extend(parent_files.cloexec_fds.iter().take(source_len));
+                snap
             };
-            if snap.try_reserve_exact(source_len).is_err() {
-                drop(parent_files);
-                drop(parent);
-                drop(fd_snapshot);
-                return Err(SyscallError::ENOMEM);
-            }
-            snap.extend(parent_files.cloexec_fds.iter().take(source_len));
-            snap
+            drop(parent_files);
+            (fd_snapshot, cloexec_snapshot)
         };
-        drop(parent_files);
 
         let cap_clone = if flags & CLONE_THREAD != 0 {
             // Thread: share parent's cap_table (via Arc)
@@ -968,6 +950,7 @@ pub(super) fn sys_clone(
         (
             parent.memory_space,
             parent.user_memory_space, // H.3 KPTI
+            (flags & CLONE_THREAD != 0).then(|| Arc::clone(&parent.mm)),
             parent.tgid,
             parent.thread_group.clone(), // R153-3 FIX / GAP-5 G1
             parent_exec_in_progress,     // P1-D: mid-exec gate for CLONE_VM
@@ -983,7 +966,6 @@ pub(super) fn sys_clone(
             parent.cgroup_id,    // R123-2 FIX
             parent.cpuset_id,    // R123-2 FIX
             parent.allowed_cpus, // R123-2 FIX
-            parent.context,
             parent.user_stack,
             parent.fs_base,
             parent.gs_base,
@@ -1268,7 +1250,12 @@ pub(super) fn sys_clone(
     };
 
     // F.1: Handle CLONE_NEWPID - create child in new PID namespace
-    let (child_pid, new_pid_ns) = if flags & CLONE_NEWPID != 0 {
+    let thread_shared_preinstalled = (flags
+        & (CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND))
+        == (CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND)
+        && (flags & (CLONE_NEWPID | CLONE_NEWNS)) == 0;
+    let mut parent_cap_table_clone = Some(parent_cap_table_clone);
+    let (child_pid, child_arc, new_pid_ns) = if flags & CLONE_NEWPID != 0 {
         // Create a new child PID namespace
         let new_ns =
             crate::pid_namespace::PidNamespace::new_child(Arc::clone(&parent_pid_ns_for_children))
@@ -1300,17 +1287,50 @@ pub(super) fn sys_clone(
             Arc::clone(&new_ns),
         )
         .map_err(|_| SyscallError::ENOMEM)?;
-        (child_pid, Some(new_ns))
-    } else {
-        // Regular process creation - inherits parent's pid_ns_for_children
-        (
-            create_process_for_clone(child_name, parent_pid, parent_priority)
-                .map_err(|_| SyscallError::ENOMEM)?,
-            None,
+        let child_arc = get_process(child_pid).ok_or(SyscallError::ESRCH)?;
+        (child_pid, child_arc, Some(new_ns))
+    } else if thread_shared_preinstalled {
+        // Thread creation (`pthread_create`): install shared `cap_table`, `files`,
+        // `sigactions`, and `fs` directly on PCB construction (skipping 4 discarded
+        // heap Arc alloc/free/admission cycles including the 2 KiB `SignalTable`).
+        let (child_pid, child_arc) = crate::process::create_process_arc_for_thread(
+            child_name,
+            parent_pid,
+            parent_priority,
+            &parent_arc,
+            (
+                Arc::clone(&parent_pid_ns_for_children),
+                Arc::clone(&parent_mount_ns_for_children),
+            ),
+            crate::process::ThreadSharedSubArcs {
+                mm: parent_mm_snapshot.expect("CLONE_THREAD mm present"),
+                thread_group: Arc::clone(&parent_thread_group),
+                cap_table: parent_cap_table_clone
+                    .take()
+                    .expect("CLONE_THREAD cap_table inheritance present"),
+                files: Arc::clone(&parent_files_table),
+                sigactions: Arc::clone(&parent_sigactions),
+                fs: Arc::clone(&parent_fs),
+            },
         )
+        .map_err(|_| SyscallError::ENOMEM)?;
+        (child_pid, child_arc, None)
+    } else {
+        // Regular process/thread creation: pass parent_arc + snapshotted namespaces
+        // directly to skip 3 redundant PROCESS_TABLE + parent PCB lock acquisitions.
+        let (child_pid, child_arc) = crate::process::create_process_arc_for_fork(
+            child_name,
+            parent_pid,
+            parent_priority,
+            &parent_arc,
+            (
+                Arc::clone(&parent_pid_ns_for_children),
+                Arc::clone(&parent_mount_ns_for_children),
+            ),
+        )
+        .map_err(|_| SyscallError::ENOMEM)?;
+        (child_pid, child_arc, None)
     };
-
-    let child_arc = get_process(child_pid).ok_or(SyscallError::ESRCH)?;
 
     // R180-1 FIX (INV-ARC-01): NEVER re-enter PROCESS_TABLE via get_process while
     // holding a published child's PCB lock — live scanners take PROCESS_TABLE then
@@ -1322,8 +1342,12 @@ pub(super) fn sys_clone(
     // fine (does not touch PROCESS_TABLE).
 
     // Pre-child-lock: revalidate parent seccomp / group-exit flags without any
-    // child PCB held. Snapshot can race create_process; live recheck closes that.
-    let live_seccomp_installing = {
+    // child PCB held. For CLONE_THREAD, the PROCESS_TABLE -> parent lock block
+    // immediately below checks `parent.seccomp_installing` and `parent_thread_group.closed()`
+    // atomically, so skip the redundant extra `parent_arc.lock()` here.
+    let live_seccomp_installing = if flags & CLONE_THREAD != 0 {
+        parent_seccomp_installing
+    } else {
         let parent = parent_arc.lock();
         parent.seccomp_installing
     };
@@ -1391,14 +1415,16 @@ pub(super) fn sys_clone(
                     child.tgid = parent_tgid;
                     child.ns_tgid = ns_tgid;
                     child.is_thread = true;
-                    let displaced = core::mem::replace(
-                        &mut child.thread_group,
-                        Arc::clone(&parent_thread_group),
-                    );
-                    let freed = crate::process::drop_displaced(displaced);
-                    child.release_displaced_charge(freed);
-                    // GAP-5 slice 4 G1: PROCESS_TABLE is held here.
-                    parent_thread_group.join_locked();
+                    if !thread_shared_preinstalled {
+                        let displaced = core::mem::replace(
+                            &mut child.thread_group,
+                            Arc::clone(&parent_thread_group),
+                        );
+                        let freed = crate::process::drop_displaced(displaced);
+                        child.release_displaced_charge(freed);
+                        // GAP-5 slice 4 G1: PROCESS_TABLE is held here.
+                        parent_thread_group.join_locked();
+                    }
                 }
                 stale
             }
@@ -1439,70 +1465,29 @@ pub(super) fn sys_clone(
         None
     };
 
-    let parent_overlay = parent_arc.lock().ptrace_irq_rip_rflags.rip_rflags();
     {
-        let mut child = child_arc.lock();
-
-        // 设置线程标识
-        child.tid = child_pid; // tid == pid (Linux 语义)
-        if flags & CLONE_THREAD != 0 {
-            // R26-3 / R163-13 / R180-1: live seccomp and group-exit were re-checked
-            // ABOVE without holding the child PCB (canonical PROCESS_TABLE → PCB
-            // order). Under the child lock we only publish thread-group identity.
-            // Identity and shared exit token were published under PROCESS_TABLE
-            // above; never republish them outside the linearization lock.
-
-            // R153-3: re-check the shared atomic (no table re-entry) after tgid
-            // publish — still race-free vs exit_group's set-before-scan protocol.
-            if parent_thread_group.closed() {
-                child.state = ProcessState::Terminated;
-                drop(child);
-                drop(child_arc);
-                // Child lock released before get_process (R180-1).
-                if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().children.retain(|&p| p != child_pid);
-                }
-                cleanup_unscheduled_process(child_pid);
-                return Err(SyscallError::EINTR);
-            }
-        } else {
-            child.tgid = child_pid; // 新线程组
-            child.is_thread = false;
-        }
-
-        // 设置地址空间
-        //
-        // P1-D FIX: for CLONE_VM, re-validate the parent under its Process lock
-        // BEFORE publishing child.memory_space / child.mm. The early snapshot of
-        // parent_space alone is not enough: exec_from_bytes can pass its
-        // share_count gate, arm exec_in_progress, drop the Process lock for
-        // load_elf, then commit a NEW CR3 while rewriting the same MmState Arc
-        // in place. Without this recheck a concurrent clone would install the
-        // OLD CR3 + OLD (now rewritten) mm Arc into the child → stale-mm and
-        // potential UAF when exec frees the old AS.
-        //
-        // Lock order: Process-parent → Process-child is inverted if we lock
-        // parent while holding child. Drop child first, re-lock parent, then
-        // re-lock child (parent→child is the canonical order used by
-        // enforce_lsm_task_fork). create_process has not scheduled the child,
-        // so no concurrent child-side lock contention exists.
-        //
-        // Rebind `child` on both arms so the rest of this block always holds a
-        // live MutexGuard (the is_shared_space arm moves the original guard).
-        let mut child = if is_shared_space {
-            // Drop child lock before taking parent (avoid child→parent inversion).
-            drop(child);
-
-            // P1-D: hold parent for the entire validate→publish window so
-            // exec cannot arm/commit between Arc::clone and child.memory_space
-            // publication. Order: parent → child (canonical).
+        // P1-D FIX: for CLONE_VM, acquire `parent -> child` in canonical order
+        // directly (avoiding an extra parent lock for `ptrace_irq_rip_rflags`
+        // and an extra child lock/unlock before `parent -> child`).
+        let (parent_overlay, mut child) = if is_shared_space {
             let parent = parent_arc.lock();
-            // GAP-5 leader exec: a non-thread CLONE_VM child of a group whose
-            // leader is draining it for exec would keep the old address space
-            // shared. Checked under the child lock that publishes the space:
-            // the drain claims its flag before it scans PCBs for such sharers,
-            // so either that scan sees this child or this check sees the claim.
+            let overlay = parent.ptrace_irq_rip_rflags.rip_rflags();
             let mut child = child_arc.lock();
+            child.tid = child_pid;
+            if flags & CLONE_THREAD != 0 {
+                if parent_thread_group.closed() {
+                    child.state = ProcessState::Terminated;
+                    drop(child);
+                    drop(parent);
+                    drop(child_arc);
+                    parent_arc.lock().children.retain(|&p| p != child_pid);
+                    cleanup_unscheduled_process(child_pid);
+                    return Err(SyscallError::EINTR);
+                }
+            } else {
+                child.tgid = child_pid;
+                child.is_thread = false;
+            }
             if parent.exec_in_progress
                 || (flags & CLONE_THREAD == 0 && parent.thread_group.exec_draining())
                 || parent.memory_space != parent_space
@@ -1511,13 +1496,8 @@ pub(super) fn sys_clone(
             {
                 drop(child);
                 drop(parent);
-                // Parent mid-exec or AS changed since snapshot — abort the
-                // never-scheduled child. memory_space is still 0 (default), so
-                // cleanup will not free any shared CR3.
                 drop(child_arc);
-                if let Some(p) = get_process(parent_pid) {
-                    p.lock().children.retain(|&p| p != child_pid);
-                }
+                parent_arc.lock().children.retain(|&p| p != child_pid);
                 cleanup_unscheduled_process(child_pid);
                 kprintln!(
                     "sys_clone: rejecting CLONE_VM — parent mid-exec or address space changed (parent={})",
@@ -1525,22 +1505,36 @@ pub(super) fn sys_clone(
                 );
                 return Err(SyscallError::EBUSY);
             }
-            // Fresh Arc::clone under the held parent lock. Clear single-MM fast
-            // path on this CPU BEFORE the CLONE_VM sibling can be scheduled.
-            let live_mm = Arc::clone(&parent.mm);
             mm::tlb_shootdown::clear_current_cpu_single_mm();
             child.memory_space = parent_space;
             child.user_memory_space = parent_user_memory_space;
-            let displaced_mm = core::mem::replace(&mut child.mm, live_mm);
-            let freed = crate::process::drop_displaced(displaced_mm);
-            child.release_displaced_charge(freed);
-            // Parent still held until here → share_count now sees the child;
-            // concurrent exec's recheck/arm will EBUSY.
+            if !Arc::ptr_eq(&child.mm, &parent.mm) {
+                let live_mm = Arc::clone(&parent.mm);
+                let displaced_mm = core::mem::replace(&mut child.mm, live_mm);
+                let freed = crate::process::drop_displaced(displaced_mm);
+                child.release_displaced_charge(freed);
+            }
             drop(parent);
-            child
+            (overlay, child)
         } else {
+            let overlay = parent_arc.lock().ptrace_irq_rip_rflags.rip_rflags();
+            let mut child = child_arc.lock();
+            child.tid = child_pid;
+            if flags & CLONE_THREAD != 0 {
+                if parent_thread_group.closed() {
+                    child.state = ProcessState::Terminated;
+                    drop(child);
+                    drop(child_arc);
+                    parent_arc.lock().children.retain(|&p| p != child_pid);
+                    cleanup_unscheduled_process(child_pid);
+                    return Err(SyscallError::EINTR);
+                }
+            } else {
+                child.tgid = child_pid;
+                child.is_thread = false;
+            }
             child.memory_space = child_space;
-            child
+            (overlay, child)
         };
 
         // 从当前 syscall 帧构建子进程上下文
@@ -1674,7 +1668,9 @@ pub(super) fn sys_clone(
         // child's own admitted handle receives either namespace-rebound root/cwd
         // bindings (CLONE_NEWNS) or a copy of the parent's handle. Displaced handles
         // are dropped with `displaced_sigactions`, after the child guard.
-        let (displaced_fs, displaced_fs_state) = if flags & CLONE_FS != 0 {
+        let (displaced_fs, displaced_fs_state) = if thread_shared_preinstalled {
+            (None, None)
+        } else if flags & CLONE_FS != 0 {
             (
                 Some(core::mem::replace(&mut child.fs, Arc::clone(&parent_fs))),
                 None,
@@ -1697,7 +1693,9 @@ pub(super) fn sys_clone(
         // `saved_blocked` / `in_signal_handler` stay born-clean. The displaced
         // private table is held in `displaced_sigactions` and dropped right
         // after the child guard below (no final Arc drop under a PCB lock).
-        let displaced_sigactions = if flags & CLONE_SIGHAND != 0 {
+        let displaced_sigactions = if thread_shared_preinstalled {
+            None
+        } else if flags & CLONE_SIGHAND != 0 {
             Some(core::mem::replace(
                 &mut child.sigactions,
                 Arc::clone(&parent_sigactions),
@@ -1771,7 +1769,9 @@ pub(super) fn sys_clone(
         // creator's table; the owner count makes the last exit close it. The
         // child's own table being displaced is empty and was never published,
         // so dropping it (at the end of this block) runs no descriptor drop.
-        let displaced_files = if share_files {
+        let displaced_files = if thread_shared_preinstalled {
+            None
+        } else if share_files {
             parent_files_table.lock().add_owner();
             Some(core::mem::replace(
                 &mut child.files,
@@ -1841,7 +1841,9 @@ pub(super) fn sys_clone(
 
         // R133-5 FIX: Use pre-captured cap_table clone instead of re-acquiring
         // parent lock. See snapshot above (under parent lock block).
-        child.install_capability_table(parent_cap_table_clone);
+        if let Some(cap_inheritance) = parent_cap_table_clone.take() {
+            child.install_capability_table(cap_inheritance);
+        }
 
         // U.S3-A3 FIX: pay the per-fd cap refcounts for the CLONE_THREAD case.
         // A thread SHARES the parent's cap_table (Arc), while its fd_table is a
@@ -1867,48 +1869,60 @@ pub(super) fn sys_clone(
         }
 
         // F.1 Mount Namespace: Assign mount namespace to child
-        //
-        // CLONE_NEWNS: Use the new mount namespace created earlier
-        // Without CLONE_NEWNS: Inherit parent's mount_ns_for_children
-        let child_mount_ns = new_mount_ns
-            .clone()
-            .unwrap_or_else(|| parent_mount_ns_for_children.clone());
-        child.mount_ns = child_mount_ns.clone();
-        child.mount_ns_for_children = child_mount_ns;
+        if let Some(ref ns) = new_mount_ns {
+            child.mount_ns = Arc::clone(ns);
+            child.mount_ns_for_children = Arc::clone(ns);
+        } else {
+            if !Arc::ptr_eq(&child.mount_ns, &parent_mount_ns_for_children) {
+                child.mount_ns = Arc::clone(&parent_mount_ns_for_children);
+            }
+            if !Arc::ptr_eq(&child.mount_ns_for_children, &parent_mount_ns_for_children) {
+                child.mount_ns_for_children = Arc::clone(&parent_mount_ns_for_children);
+            }
+        }
 
         // F.1 IPC Namespace: Assign IPC namespace to child
-        //
-        // CLONE_NEWIPC: Use the new IPC namespace created earlier
-        // Without CLONE_NEWIPC: Inherit parent's ipc_ns_for_children
-        let child_ipc_ns = new_ipc_ns
-            .clone()
-            .unwrap_or_else(|| parent_ipc_ns_for_children.clone());
-        child.ipc_ns = child_ipc_ns.clone();
-        child.ipc_ns_for_children = child_ipc_ns;
+        if let Some(ref ns) = new_ipc_ns {
+            child.ipc_ns = Arc::clone(ns);
+            child.ipc_ns_for_children = Arc::clone(ns);
+        } else {
+            if !Arc::ptr_eq(&child.ipc_ns, &parent_ipc_ns_for_children) {
+                child.ipc_ns = Arc::clone(&parent_ipc_ns_for_children);
+            }
+            if !Arc::ptr_eq(&child.ipc_ns_for_children, &parent_ipc_ns_for_children) {
+                child.ipc_ns_for_children = Arc::clone(&parent_ipc_ns_for_children);
+            }
+        }
 
         // F.1 Network Namespace: Assign network namespace to child
-        //
-        // CLONE_NEWNET: Use the new network namespace created earlier
-        // Without CLONE_NEWNET: Inherit parent's net_ns_for_children
-        let child_net_ns = new_net_ns
-            .clone()
-            .unwrap_or_else(|| parent_net_ns_for_children.clone());
-        child.net_ns = child_net_ns.clone();
-        child.net_ns_for_children = child_net_ns;
+        if let Some(ref ns) = new_net_ns {
+            child.net_ns = Arc::clone(ns);
+            child.net_ns_for_children = Arc::clone(ns);
+        } else {
+            if !Arc::ptr_eq(&child.net_ns, &parent_net_ns_for_children) {
+                child.net_ns = Arc::clone(&parent_net_ns_for_children);
+            }
+            if !Arc::ptr_eq(&child.net_ns_for_children, &parent_net_ns_for_children) {
+                child.net_ns_for_children = Arc::clone(&parent_net_ns_for_children);
+            }
+        }
 
         // F.1 User Namespace: Assign user namespace to child
-        //
-        // CLONE_NEWUSER: Use the new user namespace created earlier
-        // Without CLONE_NEWUSER: Inherit parent's user_ns_for_children
-        //
-        // Note: User namespace does not require root/CAP_SYS_ADMIN, enabling
-        // unprivileged container creation. UID/GID mappings can be set later
-        // via /proc/[pid]/uid_map and /proc/[pid]/gid_map.
-        let child_user_ns = new_user_ns
-            .clone()
-            .unwrap_or_else(|| parent_user_ns_for_children.clone());
-        child.user_ns = child_user_ns.clone();
-        child.user_ns_for_children = child_user_ns;
+        if let Some(ref ns) = new_user_ns {
+            child.user_ns = Arc::clone(ns);
+            child.user_ns_for_children = Arc::clone(ns);
+        } else {
+            if !Arc::ptr_eq(&child.user_ns, &parent_user_ns_for_children) {
+                child.user_ns = Arc::clone(&parent_user_ns_for_children);
+            }
+            if !Arc::ptr_eq(&child.user_ns_for_children, &parent_user_ns_for_children) {
+                child.user_ns_for_children = Arc::clone(&parent_user_ns_for_children);
+            }
+        }
+        // Pre-populate cgroup/cpuset fields under this existing child lock.
+        child.set_cgroup_id(parent_cgroup_id);
+        child.cpuset_id = parent_cpuset_id;
+        child.allowed_cpus = parent_allowed_cpus;
         // This CLONE_VM path keeps the parent's mm.user_ns. Non-CLONE_VM
         // creation returns through sys_fork above, which copies the mm owner.
 
@@ -1930,51 +1944,41 @@ pub(super) fn sys_clone(
     //
     // R94-6 FIX: Translation failure returns EFAULT instead of leaking global PID.
     // H.0.9 FIX: Translation failure must clean up the unscheduled child.
-    let parent_view_pid = {
-        let parent = parent_arc.lock();
-        let owning_ns = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain);
-        if let Some(ns) = owning_ns {
-            crate::pid_namespace::pid_in_namespace(&ns, child_pid)
+    let (parent_view_pid, child_view_pid) =
+        if flags & CLONE_NEWPID == 0 && parent_pid_ns_for_children.is_root() {
+            (child_pid, child_pid)
         } else {
-            // No namespace chain (shouldn't happen), fall back to global PID
-            Some(child_pid)
-        }
-    };
-    let parent_view_pid = match parent_view_pid {
-        Some(pid) => pid,
-        None => {
-            // Child was created via create_process() and never scheduled.
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            return Err(SyscallError::EFAULT);
-        }
-    };
-
-    // F.1 PID Namespace: Get child's own namespace-local PID for CLONE_CHILD_SETTID
-    //
-    // CLONE_CHILD_SETTID writes the TID the child sees for itself.
-    // This is the child's PID in its owning namespace (the deepest namespace).
-    // With CLONE_NEWPID, the child's owning namespace is a new child namespace,
-    // where it is PID 1 (the init process of that namespace).
-    // R94-6 FIX: Translation failure returns EFAULT instead of leaking global PID.
-    // H.0.9 FIX: Translation failure must clean up the unscheduled child.
-    let child_view_pid = {
-        let child = child_arc.lock();
-        crate::pid_namespace::pid_in_owning_namespace(&child.pid_ns_chain)
-    };
-    let child_view_pid = match child_view_pid {
-        Some(pid) => pid,
-        None => {
-            // Child was created via create_process() and never scheduled.
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            return Err(SyscallError::EFAULT);
-        }
-    };
+            let parent_view_pid = {
+                let parent = parent_arc.lock();
+                let owning_ns = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain);
+                if let Some(ns) = owning_ns {
+                    crate::pid_namespace::pid_in_namespace(&ns, child_pid)
+                } else {
+                    Some(child_pid)
+                }
+            };
+            let parent_view_pid = match parent_view_pid {
+                Some(pid) => pid,
+                None => {
+                    parent_arc.lock().children.retain(|&p| p != child_pid);
+                    cleanup_unscheduled_process(child_pid);
+                    return Err(SyscallError::EFAULT);
+                }
+            };
+            let child_view_pid = {
+                let child = child_arc.lock();
+                crate::pid_namespace::pid_in_owning_namespace(&child.pid_ns_chain)
+            };
+            let child_view_pid = match child_view_pid {
+                Some(pid) => pid,
+                None => {
+                    parent_arc.lock().children.retain(|&p| p != child_pid);
+                    cleanup_unscheduled_process(child_pid);
+                    return Err(SyscallError::EFAULT);
+                }
+            };
+            (parent_view_pid, child_view_pid)
+        };
 
     // R104-3 FIX: Move LSM check BEFORE user memory writes to prevent observable
     // side effects when policy denies the clone. Previously, copy_to_user wrote the
@@ -1992,7 +1996,13 @@ pub(super) fn sys_clone(
         .as_ref()
         .map(|(credentials, _reservation)| Arc::clone(credentials))
         .unwrap_or_else(|| Arc::clone(&parent_credentials_arc));
-    enforce_lsm_task_fork(parent_pid, child_pid, &child_credentials)?;
+    enforce_lsm_task_fork_arcs(
+        &parent_arc,
+        &child_arc,
+        parent_pid,
+        child_pid,
+        &child_credentials,
+    )?;
 
     // R123-2 FIX: Propagate cgroup + cpuset membership for sys_clone tasks.
     //
@@ -2011,14 +2021,12 @@ pub(super) fn sys_clone(
     // point, child.memory_space is set (line ~3195), making share_count > 1,
     // which blocks further migration via R148-5.  Re-read the parent's
     // cgroup_id now to get the stable, post-migration value.
-    let parent_cgroup_id = if is_shared_space {
-        get_process(parent_pid)
-            .map(|p| p.lock().cgroup_id)
-            .unwrap_or(parent_cgroup_id)
+    let live_parent_cgroup_id = if is_shared_space {
+        parent_arc.lock().cgroup_id
     } else {
         parent_cgroup_id
     };
-    if !crate::cgroup::check_fork_allowed(parent_cgroup_id) {
+    if !crate::cgroup::check_fork_allowed(live_parent_cgroup_id) {
         if let Some(parent) = get_process(parent_pid) {
             parent.lock().children.retain(|&p| p != child_pid);
         }
@@ -2026,21 +2034,17 @@ pub(super) fn sys_clone(
         return Err(SyscallError::EAGAIN);
     }
 
-    {
-        let mut child = child_arc.lock();
-        child.set_cgroup_id(parent_cgroup_id);
-        child.cpuset_id = parent_cpuset_id;
-        child.allowed_cpus = parent_allowed_cpus;
+    if live_parent_cgroup_id != parent_cgroup_id {
+        child_arc.lock().set_cgroup_id(live_parent_cgroup_id);
     }
+    let parent_cgroup_id = live_parent_cgroup_id;
 
-    if let Some(cgroup) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-        if cgroup.attach_task(child_pid as u64).is_err() {
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            return Err(SyscallError::EAGAIN);
+    if crate::cgroup::attach_task_by_id(parent_cgroup_id, child_pid as u64).is_err() {
+        if let Some(parent) = get_process(parent_pid) {
+            parent.lock().children.retain(|&p| p != child_pid);
         }
+        cleanup_unscheduled_process(child_pid);
+        return Err(SyscallError::EAGAIN);
     }
 
     // R180-19: reserve scheduler storage before user-visible TID writes and

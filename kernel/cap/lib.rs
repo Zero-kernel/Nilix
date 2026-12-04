@@ -436,20 +436,18 @@ impl CapTable {
     /// * `Ok(CapId)` - The allocated capability identifier
     /// * `Err(CapError::TableFull)` - No more slots available
     pub fn allocate(&self, entry: CapEntry) -> Result<CapId, CapError> {
-        interrupts::without_interrupts(|| {
-            let mut inner = self.inner.lock();
-            inner.allocate(entry)
-        })
+        let mut inner = self.inner.lock();
+        inner.allocate(entry)
     }
 
     /// RF180-37: reserve all capability-table resources before an external
     /// object is published. The returned token is invisible to lookup and
     /// guarantees that `install` is allocation-free and infallible.
     pub fn prepare_allocation(&self) -> Result<PreparedCapAllocation<'_>, CapError> {
-        let (index, generation) = interrupts::without_interrupts(|| {
+        let (index, generation) = {
             let mut inner = self.inner.lock();
-            inner.reserve_allocation()
-        })?;
+            inner.reserve_allocation()?
+        };
         Ok(PreparedCapAllocation {
             table: self,
             index,
@@ -464,11 +462,9 @@ impl CapTable {
     where
         F: FnOnce(&CapEntry) -> R,
     {
-        interrupts::without_interrupts(|| {
-            let inner = self.inner.lock();
-            let entry = inner.lookup(cap_id)?;
-            Ok(f(entry))
-        })
+        let inner = self.inner.lock();
+        let entry = inner.lookup(cap_id)?;
+        Ok(f(entry))
     }
 
     /// Look up a capability by its ID.
@@ -582,13 +578,12 @@ impl CapTable {
     ///
     /// * `Ok(())` - Refcount incremented successfully
     /// * `Err(CapError::InvalidCapId)` - CapId is invalid or revoked
+    #[inline]
     pub fn increment_refcount(&self, cap_id: CapId) -> Result<(), CapError> {
-        interrupts::without_interrupts(|| {
-            let inner = self.inner.lock();
-            let entry = inner.lookup(cap_id)?;
-            entry.increment_refcount();
-            Ok(())
-        })
+        let inner = self.inner.lock();
+        let entry = inner.lookup(cap_id)?;
+        entry.increment_refcount();
+        Ok(())
     }
 
     /// U.S2-SLICE-2: Decrement refcount for a capability (close).
@@ -603,35 +598,30 @@ impl CapTable {
     /// * `Ok(true)` - Refcount reached 0, should revoke
     /// * `Ok(false)` - Refcount > 0, do not revoke yet
     /// * `Err(CapError::InvalidCapId)` - CapId is invalid or revoked
+    #[inline]
     pub fn decrement_refcount(&self, cap_id: CapId) -> Result<bool, CapError> {
-        interrupts::without_interrupts(|| {
-            let inner = self.inner.lock();
-            let entry = inner.lookup(cap_id)?;
-            Ok(entry.decrement_refcount())
-        })
+        let inner = self.inner.lock();
+        let entry = inner.lookup(cap_id)?;
+        Ok(entry.decrement_refcount())
     }
 
     /// Atomically decrement a capability's refcount and revoke it under ONE
     /// `CapTable` lock acquisition if the refcount reaches zero.
-    ///
-    /// Eliminates the second `cli/sti` + spinlock round-trip on every last-close
-    /// of a cap-bearing file descriptor (`decrement_fd_cap`).
+    #[inline]
     pub fn decrement_refcount_or_revoke(
         &self,
         cap_id: CapId,
     ) -> Result<Option<CapEntry>, CapError> {
-        interrupts::without_interrupts(|| {
-            let mut inner = self.inner.lock();
-            let should_revoke = {
-                let entry = inner.lookup(cap_id)?;
-                entry.decrement_refcount()
-            };
-            if should_revoke {
-                inner.revoke(cap_id).map(Some)
-            } else {
-                Ok(None)
-            }
-        })
+        let mut inner = self.inner.lock();
+        let should_revoke = {
+            let entry = inner.lookup(cap_id)?;
+            entry.decrement_refcount()
+        };
+        if should_revoke {
+            inner.revoke(cap_id).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     /// U.S3-SLICE-2: Get the current refcount for a capability (self-test only).

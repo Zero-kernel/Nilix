@@ -1230,6 +1230,9 @@ pub(super) fn accept_after_preflight<P, C, E>(
 }
 
 pub(super) fn emit_cap_allocate_audit(proc_ctx: &lsm::ProcessCtx, cap_id: cap::CapId) {
+    if !audit::is_active() {
+        return;
+    }
     let subject = audit::AuditSubject::new(
         proc_ctx.pid as u32,
         proc_ctx.uid,

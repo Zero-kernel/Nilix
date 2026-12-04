@@ -3102,6 +3102,84 @@ impl PageTableManager {
         (removed_leaf, pruned, pruned_len)
     }
 
+    /// Single-page leaf unmap without scanning/pruning empty PT/PD tables
+    /// (for `madvise(MADV_DONTNEED)` where the page is commonly re-faulted).
+    ///
+    /// # Safety
+    ///
+    /// Same caller contract as [`Self::unmap_single_user_page_and_prune_no_flush`].
+    pub unsafe fn unmap_single_user_page_no_flush(
+        &mut self,
+        start: VirtAddr,
+    ) -> Option<PhysFrame<Size4KiB>> {
+        let start_u = start.as_u64();
+        if (start_u & 0xfff) != 0
+            || start_u
+                .checked_add(0x1000)
+                .map_or(true, |e| e > USER_HALF_END)
+        {
+            return None;
+        }
+        let page = Page::<Size4KiB>::containing_address(start);
+        self.assert_domain_allows_mutation(page);
+
+        #[inline]
+        fn user_parent(flags: PageTableFlags) -> bool {
+            flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+        }
+
+        let phys_offset = self.mapper.phys_offset().as_u64();
+        let p4 = usize::from(start.p4_index());
+        let p3 = usize::from(start.p3_index());
+        let p2 = usize::from(start.p2_index());
+        let p1 = usize::from(start.p1_index());
+
+        let pml4 = self.mapper.level_4_table_mut();
+        let pml4e = &pml4[p4];
+        if !user_parent(pml4e.flags()) || !page_table_frame_address_valid(pml4e.addr().as_u64()) {
+            return None;
+        }
+        let pdpt = &mut *(phys_offset.wrapping_add(pml4e.addr().as_u64()) as *mut PageTable);
+        let pdpte = &mut pdpt[p3];
+        let f3 = pdpte.flags();
+        if !user_parent(f3)
+            || f3.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return None;
+        }
+        let pd = &mut *(phys_offset.wrapping_add(pdpte.addr().as_u64()) as *mut PageTable);
+        let pde = &mut pd[p2];
+        let f2 = pde.flags();
+        if !user_parent(f2)
+            || f2.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pde.addr().as_u64())
+        {
+            return None;
+        }
+        let pt = &mut *(phys_offset.wrapping_add(pde.addr().as_u64()) as *mut PageTable);
+        let pte = &mut pt[p1];
+        let flags = pte.flags();
+        if flags.contains(PageTableFlags::PRESENT) {
+            if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                None
+            } else {
+                let frame = PhysFrame::containing_address(pte.addr());
+                pte.set_unused();
+                Some(frame)
+            }
+        } else {
+            let phys = pte.addr();
+            if phys.as_u64() != 0 {
+                let frame = PhysFrame::containing_address(phys);
+                pte.set_unused();
+                Some(frame)
+            } else {
+                None
+            }
+        }
+    }
+
     /// 转换虚拟地址到物理地址
     /// R180-12 FIX: allocation-free accounting for intermediate frames created
     /// by a failed fixed-size mapping transaction.

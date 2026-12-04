@@ -256,6 +256,13 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
             if epfd == target_fd {
                 return Err(SyscallError::EINVAL);
             }
+            if op != EPOLL_CTL_ADD {
+                if let Some(target_fd_obj) = files.get_fd_direct(target_fd) {
+                    if let Some((wk, write_end)) = target_fd_obj.try_poll_wait_key_fast() {
+                        return Ok((expected_id, cached_ep, Some((wk, write_end)), None));
+                    }
+                }
+            }
             let target_info = classify_epoll_target_from_files(
                 tgid,
                 cap::NamespaceId(net_ns_id),
@@ -263,10 +270,10 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
                 cap_table,
                 target_fd,
             )?;
-            Ok((expected_id, cached_ep, target_info))
+            Ok((expected_id, cached_ep, None, Some(target_info)))
         })
     };
-    let (epoll_id, cached_ep, (owner_tgid, wait_key, target)) = match resolved {
+    let (epoll_id, cached_ep, fast_key, full_target) = match resolved {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -279,19 +286,34 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
     };
     let res = match op {
         EPOLL_CTL_ADD => {
+            let (owner_tgid, wait_key, target) = full_target.expect("ADD full target");
             let (events, data) = user_event.expect("ADD parsed event");
             epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data)
                 .map(|()| 0)
         }
         EPOLL_CTL_MOD => {
             let (events, data) = user_event.expect("MOD parsed event");
-            let write_end = target.is_write_end();
-            drop(target);
+            let (wait_key, write_end) = match fast_key {
+                Some(pair) => pair,
+                None => {
+                    let (_owner_tgid, wk, target) = full_target.expect("MOD full target");
+                    let we = target.is_write_end();
+                    drop(target);
+                    (wk, we)
+                }
+            };
             epoll::epoll_ctl_mod(&ep, target_fd, wait_key, write_end, events, data).map(|()| 0)
         }
         EPOLL_CTL_DEL => {
-            let write_end = target.is_write_end();
-            drop(target);
+            let (wait_key, write_end) = match fast_key {
+                Some(pair) => pair,
+                None => {
+                    let (_owner_tgid, wk, target) = full_target.expect("DEL full target");
+                    let we = target.is_write_end();
+                    drop(target);
+                    (wk, we)
+                }
+            };
             epoll::epoll_ctl_del(&ep, target_fd, wait_key, write_end).map(|()| 0)
         }
         _ => Err(SyscallError::EINVAL),
@@ -559,7 +581,7 @@ pub(super) fn sys_epoll_create1(flags: u32) -> SyscallResult {
     let desc = descriptor.finalize(EpollFile::new_with_cached(
         cap_id,
         ep.id,
-        Arc::downgrade(&ep),
+        Some(Arc::clone(&ep)),
     ));
     let fd = match fd_reservation.install(desc) {
         Ok(fd) => fd,

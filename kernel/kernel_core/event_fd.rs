@@ -241,6 +241,96 @@ impl EventFdInstance {
         }
     }
 
+    /// Single-lock fast `write(2)` state update for callers holding `FilesTable`
+    /// lock (leaf `self.inner.lock()` only; never wakes or notifies inside lock).
+    /// Returns `Some(Ok(has_rx_waiters))` on immediate commit, `Some(Err(e))` on
+    /// immediate error, or `None` when blocking is needed.
+    #[inline]
+    pub fn try_write_u64_in_lock(&self, add: u64) -> Option<Result<bool, SyscallError>> {
+        if add == u64::MAX {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        let mut g = self.inner.lock();
+        if g.closed {
+            return Some(Err(SyscallError::EBADF));
+        }
+        let max_room = (u64::MAX - 1).saturating_sub(g.count);
+        if add <= max_room {
+            g.count += add;
+            return Some(Ok(add > 0 && g.rx_waiters != 0));
+        }
+        drop(g);
+        if self.is_nonblock() {
+            return Some(Err(SyscallError::EAGAIN));
+        }
+        None
+    }
+
+    /// Post-lock wake helper paired with [`Self::try_write_u64_in_lock`].
+    #[inline]
+    pub fn finish_write_rx_wake(&self) {
+        self.bump_rx_seq();
+        self.rx_wait.wake_all();
+    }
+
+    /// Single-lock fast `read(2)` claim for callers holding `FilesTable` lock
+    /// (leaf `self.inner.lock()` only; never copies to user or wakes inside lock).
+    /// Returns `Some(Ok((val, need_rx_wake, need_tx_wake)))`, `Some(Err(e))`,
+    /// or `None` when blocking is needed.
+    #[inline]
+    pub fn try_claim_u64_in_lock(&self) -> Option<Result<(u64, bool, bool), SyscallError>> {
+        let mut g = self.inner.lock();
+        if g.closed {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if g.count > 0 {
+            let (val, remaining) = if self.semaphore {
+                g.count -= 1;
+                (1u64, g.count)
+            } else {
+                let v = g.count;
+                g.count = 0;
+                (v, 0u64)
+            };
+            return Some(Ok((
+                val,
+                remaining > 0 && g.rx_waiters != 0,
+                g.tx_waiters != 0,
+            )));
+        }
+        drop(g);
+        if self.is_nonblock() {
+            return Some(Err(SyscallError::EAGAIN));
+        }
+        None
+    }
+
+    /// Post-lock wake helper paired with [`Self::try_claim_u64_in_lock`].
+    #[inline]
+    pub fn finish_read_wakes(&self, need_rx_wake: bool, need_tx_wake: bool) {
+        if need_rx_wake {
+            self.bump_rx_seq();
+            self.rx_wait.wake_one();
+        }
+        if need_tx_wake {
+            self.bump_tx_seq();
+            self.tx_wait.wake_all();
+        }
+    }
+
+    /// Roll back a claimed counter value on `copy_to_user` `EFAULT`.
+    pub fn rollback_read_u64(&self, val: u64) {
+        {
+            let mut g = self.inner.lock();
+            if !g.closed {
+                g.count = g.count.saturating_add(val).min(u64::MAX - 1);
+            }
+        }
+        self.bump_rx_seq();
+        self.rx_wait.wake_all();
+        wait_key::notify_wait_key(WaitKey::EventFd(self.id));
+    }
+
     /// Non-blocking fast-leaf `read(2)` on an `eventfd`. Returns `None` only
     /// when `count == 0` and `!self.is_nonblock()` (must sleep via full path).
     #[inline]
@@ -1166,6 +1256,25 @@ impl SignalFdInstance {
         }
     }
 
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn finish_read_more_wake(&self) {
+        self.bump_notify_seq();
+        self.wait_q.wake_one();
+        wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+    }
+
+    #[inline]
+    pub fn finish_read_fault_wake(&self) {
+        self.bump_notify_seq();
+        self.wait_q.wake_all();
+        wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
+    }
+
     /// Zero-PCB-lock fast non-blocking single-record `read(2)` on a `signalfd`
     /// when the caller holds a validated `FastLeafSlot` (guaranteeing empty
     /// per-thread `pending_signals` and `ptrace_pending_bits`). Pops directly
@@ -1468,6 +1577,13 @@ static SIGNALFD_BLOCKING_WAITERS: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 pub fn has_active_signalfds() -> bool {
     ACTIVE_SIGNALFDS.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+pub fn has_active_signalfd_waiters() -> bool {
+    ACTIVE_SIGNALFDS.load(Ordering::Acquire) != 0
+        && (SIGNALFD_BLOCKING_WAITERS.load(Ordering::Acquire) != 0
+            || wait_key::has_active_waiters())
 }
 
 pub fn get_signalfd(id: u64) -> Option<Arc<SignalFdInstance>> {

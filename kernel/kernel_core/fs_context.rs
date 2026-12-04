@@ -226,6 +226,10 @@ impl FsContextHandle {
     /// Install `umask`, returning the previous value.
     #[inline]
     pub fn set_umask(&self, umask: u16) -> u16 {
+        let cur = self.umask.load(core::sync::atomic::Ordering::Acquire);
+        if cur == umask {
+            return cur;
+        }
         let prev = self.umask.swap(umask, core::sync::atomic::Ordering::AcqRel);
         if prev != umask {
             crate::process::bump_fs_ctx_mutation_seq();

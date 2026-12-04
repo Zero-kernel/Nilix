@@ -598,7 +598,7 @@ pub fn try_dispatch_tier0_leaf(syscall_num: u64, arg0: u64, arg1: u64) -> Option
 /// Tier-1 out-of-line fast path for non-blocking usercopy, FD, VFS, MM, pipe,
 /// poll/select/epoll, socket-meta, and timerfd leaf syscalls on clean cached tasks.
 #[cfg(not(feature = "kcov"))]
-#[inline(never)]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn try_dispatch_tier1_leaf(
     cpu: usize,
@@ -620,7 +620,9 @@ fn try_dispatch_tier1_leaf(
             | 6
             | 7
             | 8
+            | 9
             | 10
+            | 11
             | 13
             | 14
             | 17
@@ -745,19 +747,47 @@ fn try_dispatch_tier1_leaf(
             }
             sys_sched_getaffinity_self_fast(arg1 as usize, arg2 as *mut u8, allowed)
         }
+        9 if arg0 == 0
+            && arg1 == 0x1000
+            && arg2 == 3
+            && arg3 == 0x22
+            && (arg4 as i32) == -1
+            && arg5 == 0 =>
+        {
+            match sys_mmap_4k_anon_fast_on_cpu(cpu, pid) {
+                Some(r) => r,
+                None => return None,
+            }
+        }
+        11 if arg1 == 0x1000 => match sys_munmap_4k_fast_on_cpu(cpu, pid, arg0 as usize) {
+            Some(r) => r,
+            None => return None,
+        },
         13 if arg1 == 0 => {
-            let all_dfl = slot.all_sigactions_dfl();
+            let non_dfl = slot.sigactions_non_dfl_mask();
             if !slot.verify_seqlock() {
                 return None;
             }
-            sys_rt_sigaction_query_fast_on_cpu(
-                cpu,
-                pid,
-                arg0 as i32,
-                arg2 as *mut u8,
-                arg3 as usize,
-                all_dfl,
-            )
+            let signum = arg0 as i32;
+            let sig_is_dfl = (1..=64).contains(&signum) && (non_dfl & (1u64 << (signum - 1))) == 0;
+            if sig_is_dfl && arg3 == 8 && signum != 9 && signum != 19 {
+                if arg2 != 0 {
+                    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg2 as *mut u8, &[0u8; 32])
+                        .map(|()| 0)
+                        .map_err(|_| SyscallError::EFAULT)
+                } else {
+                    Ok(0)
+                }
+            } else {
+                sys_rt_sigaction_query_fast_on_cpu(
+                    cpu,
+                    pid,
+                    signum,
+                    arg2 as *mut u8,
+                    arg3 as usize,
+                    sig_is_dfl,
+                )
+            }
         }
         14 if arg1 == 0 && arg3 == 8 => {
             let blocked = slot.blocked();
@@ -765,9 +795,14 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             if arg2 != 0 {
-                crate::usercopy::copy_to_user_safe(arg2 as *mut u8, &blocked.to_ne_bytes())
-                    .map(|()| 0)
-                    .map_err(|_| SyscallError::EFAULT)
+                crate::usercopy::copy_to_user_safe_on_cpu(
+                    cpu,
+                    pid,
+                    arg2 as *mut u8,
+                    &blocked.to_ne_bytes(),
+                )
+                .map(|()| 0)
+                .map_err(|_| SyscallError::EFAULT)
             } else {
                 Ok(0)
             }
@@ -782,7 +817,7 @@ fn try_dispatch_tier1_leaf(
                 raw[0..8].copy_from_slice(&sp.to_ne_bytes());
                 raw[8..12].copy_from_slice(&flags.to_ne_bytes());
                 raw[16..24].copy_from_slice(&size.to_ne_bytes());
-                crate::usercopy::copy_to_user_safe(arg1 as *mut u8, &raw)
+                crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg1 as *mut u8, &raw)
                     .map(|()| 0)
                     .map_err(|_| SyscallError::EFAULT)
             } else {
@@ -835,6 +870,8 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_pread64_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 arg0 as i32,
                 arg1 as *mut u8,
@@ -851,6 +888,8 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_pwrite64_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 arg0 as i32,
                 arg1 as *const u8,
@@ -946,15 +985,31 @@ fn try_dispatch_tier1_leaf(
         }
         324 if arg0 == 0 && arg1 == 0 => sys_membarrier(0, 0, arg2 as i32),
         10 if arg1 <= 4096 => sys_mprotect(arg0 as usize, arg1 as usize, arg2 as i32),
-        28 if arg1 <= 4096 && arg2 == 4 => sys_madvise(arg0 as usize, arg1 as usize, arg2 as i32),
-        22 => sys_pipe2(arg0 as *mut i32, 0, None),
-        293 => sys_pipe2(arg0 as *mut i32, arg1 as i32, None),
+        28 if arg1 <= 4096 && arg2 == 4 => {
+            sys_madvise_on_cpu(cpu, pid, arg0 as usize, arg1 as usize, arg2 as i32)
+        }
+        22 => sys_pipe2_on_cpu(cpu, pid, arg0 as *mut i32, 0),
+        293 => sys_pipe2_on_cpu(cpu, pid, arg0 as *mut i32, arg1 as i32),
         217 => {
             let vfs_cg = slot.cgroup_id();
+            let files_ptr = slot.files_table_ptr();
             if !slot.verify_seqlock() {
                 return None;
             }
-            sys_getdents64_with_cgroup(arg0 as i32, arg1 as *mut u8, arg2 as usize, vfs_cg)
+            match sys_getdents64_fast_on_cpu(
+                cpu,
+                pid,
+                arg0 as i32,
+                arg1 as *mut u8,
+                arg2 as usize,
+                vfs_cg,
+                files_ptr,
+            ) {
+                Some(r) => r,
+                None => {
+                    sys_getdents64_with_cgroup(arg0 as i32, arg1 as *mut u8, arg2 as usize, vfs_cg)
+                }
+            }
         }
         3 => {
             let files_ptr = slot.files_table_ptr();
@@ -1030,6 +1085,8 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_fstat_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 arg0 as i32,
                 arg1 as *mut VfsStat,
@@ -1242,6 +1299,8 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_fstat_empty_path_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 arg0 as i32,
                 arg1 as *const u8,
@@ -1814,7 +1873,11 @@ fn try_dispatch_tier1_leaf(
             }
         }
         72 if arg1 == 1 || arg1 == 3 => {
-            match sys_fcntl_get_fast_on_cpu(cpu, pid, arg0 as i32, arg1 as i32) {
+            let files_ptr = slot.files_table_ptr();
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_fcntl_get_fast_on_cpu(files_ptr, arg0 as i32, arg1 as i32) {
                 Some(r) => r,
                 None => return None,
             }
@@ -1893,7 +1956,7 @@ fn try_dispatch_tier1_leaf(
         96 => sys_gettimeofday(arg0 as *mut TimeVal, arg1 as usize),
         309 => sys_getcpu(arg0 as *mut u32, arg1 as *mut u32, arg2 as usize),
         62 => {
-            let all_dfl = slot.all_sigactions_dfl();
+            let non_dfl = slot.sigactions_non_dfl_mask();
             let blocked = slot.blocked();
             let ns_tid = slot.ns_tid();
             let ns_tgid = slot.ns_tgid();
@@ -1904,46 +1967,60 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            let fast_res = if all_dfl
+            let sig_i32 = arg1 as i32;
+            let sig_is_dfl =
+                (1..=64).contains(&sig_i32) && (non_dfl & (1u64 << (sig_i32 - 1))) == 0;
+            let fast_res = if sig_is_dfl
                 && tg_ptr != 0
                 && tgid == pid as u64
                 && (arg0 as i32) > 0
                 && (arg0 as u64) == ns_tid
             {
                 let visible_pid = if ns_tgid != 0 { ns_tgid } else { tgid };
-                sys_kill_self_blocked_direct(
-                    tg_ptr,
-                    visible_pid,
-                    uid_gid as u32,
-                    arg1 as i32,
-                    blocked,
-                )
+                sys_kill_self_blocked_direct(tg_ptr, visible_pid, uid_gid as u32, sig_i32, blocked)
             } else {
                 None
             };
             let fast_res = fast_res.or_else(|| {
-                sys_kill_self_blocked_fast_on_cpu(cpu, pid, arg0 as i32, arg1 as i32, all_dfl)
+                sys_kill_self_blocked_fast_on_cpu(cpu, pid, arg0 as i32, sig_i32, sig_is_dfl)
             });
             match fast_res {
                 Some((Ok(v), true)) => {
-                    let _ = audit::emit_syscall_fast(
-                        62,
-                        &args,
-                        false,
-                        AuditOutcome::Success,
-                        0,
-                        tgid as u32,
-                        euid_egid as u32,
-                        (euid_egid >> 32) as u32,
-                        crate::time::get_ticks(),
-                    );
+                    if audit::is_active() {
+                        let _ = audit::emit_syscall_fast(
+                            62,
+                            &args,
+                            false,
+                            AuditOutcome::Success,
+                            0,
+                            tgid as u32,
+                            euid_egid as u32,
+                            (euid_egid >> 32) as u32,
+                            crate::time::get_ticks(),
+                        );
+                    }
                     Ok(v)
                 }
                 Some((Err(e), true)) => Err(e),
                 _ => return None,
             }
         }
-        63 => sys_uname(arg0 as *mut UtsName),
+        63 => {
+            if arg0 == 0 {
+                Err(SyscallError::EFAULT)
+            } else if !sys::is_uts_modified() {
+                crate::usercopy::copy_to_user_safe_on_cpu(
+                    cpu,
+                    pid,
+                    arg0 as *mut u8,
+                    &sys::DEFAULT_UTS_BYTES,
+                )
+                .map(|()| 0)
+                .map_err(|_| SyscallError::EFAULT)
+            } else {
+                sys_uname(arg0 as *mut UtsName)
+            }
+        }
         99 => {
             let ext = slot.to_ext_cache();
             if !slot.verify_seqlock() {
@@ -1960,7 +2037,7 @@ fn try_dispatch_tier1_leaf(
             if arg0 == 0 {
                 Err(SyscallError::EFAULT)
             } else {
-                crate::usercopy::copy_to_user_safe(arg0 as *mut u8, &[0u8; 8])
+                crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, arg0 as *mut u8, &[0u8; 8])
                     .map(|()| 0)
                     .map_err(|_| SyscallError::EFAULT)
             }

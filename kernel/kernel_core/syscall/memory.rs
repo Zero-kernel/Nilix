@@ -4689,6 +4689,204 @@ pub(crate) fn detach_shm_mapping(addr: usize) -> Result<i32, SyscallError> {
     Ok(shm_id)
 }
 
+/// Tier-1 fast-leaf `mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`
+/// running inside a single `with_current_process_locked_on_cpu` critical section
+/// with zero `PROCESS_TABLE.read()` and zero `ProcessArc`/`MmState` Arc churn.
+#[inline(never)]
+pub(super) fn sys_mmap_4k_anon_fast_on_cpu(cpu: usize, pid: ProcessId) -> Option<SyscallResult> {
+    const LENGTH: usize = 0x1000;
+    const PROT_RW: i32 = 0x3;
+    crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        let mut mm = proc.mm.lock();
+        if mm.fork_in_progress {
+            return Some(Err(SyscallError::EAGAIN));
+        }
+        if (mm.mlockall_flags & (MCL_FUTURE as u32)) != 0 {
+            return None;
+        }
+        let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+        if rlim_as != crate::process::RLIM_INFINITY {
+            let current_as = mm
+                .vm_charged_bytes
+                .saturating_add(mm.elf_charged_bytes)
+                .saturating_add(LENGTH as u64);
+            if current_as > rlim_as {
+                return Some(Err(SyscallError::ENOMEM));
+            }
+        }
+        if mm.mmap_regions.len() >= MAX_MAP_COUNT {
+            return Some(Err(SyscallError::ENOMEM));
+        }
+        let base = match auto_mmap_base(&mm, LENGTH) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        let end = match check_mmap_range(&mm, base, LENGTH) {
+            Ok(e) => e,
+            Err(error) => {
+                return Some(Err(
+                    mmap_range_errno(MmapArm::Auto, error).unwrap_or(SyscallError::EINVAL)
+                ));
+            }
+        };
+        if !admit_lazy_anon_overcommit(1) {
+            return Some(Err(SyscallError::ENOMEM));
+        }
+        if mm.reserve_shared_fault_pt(Some((base, LENGTH))).is_err() {
+            return Some(Err(SyscallError::ENOMEM));
+        }
+        if cgroup::try_charge_memory(proc.cgroup_id, LENGTH as u64).is_err() {
+            mm.reclaim_empty_shared_fault_pt_capacity();
+            return Some(Err(SyscallError::ENOMEM));
+        }
+        let prot_flags = mmap_prot_to_flags(PROT_RW);
+        let committed_entry = MmapEntry::from_len_flags(
+            LENGTH,
+            prot_flags | MMAP_REGION_FLAG_LAZY_ANON | MMAP_REGION_FLAG_UNFAULTED,
+        );
+        debug_validate_mmap_entry(committed_entry);
+        if mm.mmap_regions.try_insert(base, committed_entry).is_err() {
+            cgroup::uncharge_memory(proc.cgroup_id, LENGTH as u64);
+            mm.reclaim_empty_shared_fault_pt_capacity();
+            return Some(Err(SyscallError::ENOMEM));
+        }
+        mm.note_lazy_anon_inserted(base, LENGTH);
+        mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(LENGTH as u64);
+        if mm.next_mmap_addr < end {
+            mm.next_mmap_addr = end;
+        }
+        Some(Ok(base))
+    })?
+}
+
+/// Tier-1 fast-leaf single-page `munmap(addr, 4096)` for unshared single-threaded
+/// private anonymous mappings (`Arc::strong_count(&proc.mm) == 1`).
+/// Preserves canonical lock order (`Process -> MmState -> AS_PT_LOCKS`),
+/// single-page TLB shootdown, PT-ledger reclamation, and out-of-lock frame frees.
+#[inline(never)]
+pub(super) fn sys_munmap_4k_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    addr: usize,
+) -> Option<SyscallResult> {
+    use x86_64::structures::paging::PhysFrame;
+    use x86_64::VirtAddr;
+
+    const LENGTH: usize = 0x1000;
+    if addr & 0xfff != 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let outcome: Result<(Option<PhysFrame>, [Option<PhysFrame>; 2], usize), SyscallError> =
+        crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+            if Arc::strong_count(&proc.mm) != 1 {
+                return None;
+            }
+            let mut mm = proc.mm.lock();
+            if mm.fork_in_progress {
+                return Some(Err(SyscallError::EAGAIN));
+            }
+            if let Some(end) = addr.checked_add(LENGTH) {
+                if mm.is_range_sealed(addr, end) {
+                    return Some(Err(SyscallError::EPERM));
+                }
+            }
+            let entry = match mm.mmap_regions.get(&addr).copied() {
+                Some(e) => e,
+                None => return Some(Err(SyscallError::EINVAL)),
+            };
+            if entry.has_transient() {
+                return Some(Err(SyscallError::EBUSY));
+            }
+            if mmap_region_len(entry) != LENGTH {
+                return Some(Err(SyscallError::EINVAL));
+            }
+            let committed_flags = entry.flags();
+            if (committed_flags
+                & (MMAP_REGION_FLAG_SHARED
+                    | MMAP_REGION_FLAG_FILE
+                    | MMAP_REGION_FLAG_PROT_NONE
+                    | MMAP_REGION_FLAG_MLOCKED))
+                != 0
+            {
+                return None;
+            }
+            if (committed_flags & MMAP_REGION_FLAG_UNFAULTED) != 0 {
+                let was_present = mm.mmap_regions.remove(&addr).is_some();
+                if was_present {
+                    mm.note_lazy_anon_removed(addr, LENGTH);
+                    mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(LENGTH as u64);
+                    cgroup::uncharge_memory(proc.cgroup_id, LENGTH as u64);
+                }
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                return Some(Ok((None, [None, None], 0)));
+            }
+            let vaddr = VirtAddr::new(addr as u64);
+            let (removed_leaf, pruned, pruned_len) = unsafe {
+                mm::page_table::with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+                    let triple = manager.unmap_single_user_page_and_prune_no_flush(vaddr);
+                    if triple.0.is_some() || triple.2 > 0 {
+                        mm::flush_current_as_range(vaddr, LENGTH);
+                    }
+                    (triple, false)
+                })
+            };
+            let was_present = mm.mmap_regions.remove(&addr).is_some();
+            if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
+                mm.note_lazy_anon_removed(addr, LENGTH);
+            }
+            let mut total_uncharge = 0u64;
+            if was_present {
+                mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(LENGTH as u64);
+                if (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf.is_some() {
+                    mm.lazy_anon_resident_bytes =
+                        mm.lazy_anon_resident_bytes.saturating_sub(LENGTH as u64);
+                }
+                total_uncharge = total_uncharge.saturating_add(LENGTH as u64);
+            }
+            if mm.pt_ledger_authoritative && pruned_len > 0 {
+                let pt_freed = mm.reclaim_pt_charges(
+                    pruned
+                        .iter()
+                        .take(pruned_len)
+                        .flatten()
+                        .map(|f| f.start_address().as_u64()),
+                );
+                if pt_freed > 0 {
+                    mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
+                    total_uncharge = total_uncharge.saturating_add(pt_freed);
+                }
+            }
+            if total_uncharge > 0 {
+                cgroup::uncharge_memory(proc.cgroup_id, total_uncharge);
+            }
+            Some(Ok((removed_leaf, pruned, pruned_len)))
+        })??;
+
+    let (removed_leaf, pruned, pruned_len) = match outcome {
+        Ok(triple) => triple,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Some(frame) = removed_leaf {
+        let phys_addr = frame.start_address().as_u64() as usize;
+        if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+            mm::buddy_allocator::free_physical_pages_batch(&[frame]);
+        }
+    }
+    if pruned_len > 0 {
+        let mut buf = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
+        let mut n = 0usize;
+        for f in pruned.iter().take(pruned_len).flatten() {
+            buf[n] = *f;
+            n += 1;
+        }
+        if n > 0 {
+            // SAFETY: pruned tables were proven 100% zero, flushed, and uncharged above.
+            unsafe { mm::buddy_allocator::free_prezeroed_pages_batch(&buf[..n]) };
+        }
+    }
+    Some(Ok(0))
+}
+
 /// sys_mmap - 内存映射
 ///
 /// 使用当前进程的地址空间进行映射，确保进程隔离
@@ -5847,16 +6045,19 @@ pub(super) fn sys_munmap(
             ),
             SyscallError,
         > = unsafe {
-            with_current_manager(
+            mm::page_table::with_current_manager_opt_sync(
                 VirtAddr::new(0),
-                |manager| -> Result<
-                    (
-                        UnmappedFrameBuf,
-                        alloc::vec::Vec<x86_64::structures::paging::PhysFrame>,
-                        usize,
-                    ),
-                    SyscallError,
-                > {
+                |manager| -> (
+                    Result<
+                        (
+                            UnmappedFrameBuf,
+                            alloc::vec::Vec<x86_64::structures::paging::PhysFrame>,
+                            usize,
+                        ),
+                        SyscallError,
+                    >,
+                    bool,
+                ) {
                     use alloc::vec::Vec;
                     use x86_64::structures::paging::PhysFrame;
 
@@ -5871,6 +6072,8 @@ pub(super) fn sys_munmap(
                         let _ = unmapped.overflow.try_reserve(pages - UNMAP_INLINE_CAP);
                     }
 
+                    const SPARSE_FLUSH_MAX: usize = 16;
+                    let mut sparse_vas = [VirtAddr::new(0); SPARSE_FLUSH_MAX];
                     let mut removed_leaf = false;
                     let mut chunk_leaf_count = 0usize;
                     manager.unmap_user_range_no_flush(
@@ -5878,6 +6081,9 @@ pub(super) fn sys_munmap(
                         chunk_len,
                         |page, frame| {
                             removed_leaf = true;
+                            if chunk_leaf_count < SPARSE_FLUSH_MAX {
+                                sparse_vas[chunk_leaf_count] = page.start_address();
+                            }
                             chunk_leaf_count += 1;
                             if unmapped.inline_len < UNMAP_INLINE_CAP {
                                 unmapped.inline[unmapped.inline_len].write(frame);
@@ -5896,8 +6102,8 @@ pub(super) fn sys_munmap(
                     );
 
                     // Detach now-empty PT/PD tables BEFORE the flush so that when a
-                    // table is collapsed, ONE `flush_current_as_all()` invalidates
-                    // both the cleared leaves and the cleared parent PDE/PDPTEs.
+                    // table is collapsed, ONE flush invalidates both the cleared leaves
+                    // and the cleared parent PDE/PDPTEs.
                     let mut chunk_tables: Vec<PhysFrame> = Vec::new();
                     let pruned_any = manager.prune_empty_tables_in_range_no_flush(
                         VirtAddr::new(chunk_addr as u64),
@@ -5915,15 +6121,15 @@ pub(super) fn sys_munmap(
                         if chunk_off == 0 {
                             crate::fork::shared_fault_test::before_unmap_flush(pid, addr);
                         }
-                        // Per Intel SDM Vol. 3A §4.10.4.2 and AMD APM Vol. 2 §7.3.3,
-                        // `INVLPG` invalidates both the target leaf TLB entry AND all
-                        // paging-structure cache entries (PML4E/PDPTE/PDE caches) for
-                        // the active address space. When `chunk_len > 0`, `flush_current_as_range`
-                        // executes at least one `invlpg` (or escalates to a full flush
-                        // above the page-count threshold) on every participating CPU,
-                        // avoiding a full CR3 TLB flush on single-page `munmap` even
-                        // when an empty PT was pruned.
-                        if chunk_len > 0 {
+                        if !pruned_any
+                            && chunk_leaf_count > 0
+                            && chunk_leaf_count <= SPARSE_FLUSH_MAX
+                        {
+                            // Sparse lazy-anon unmap (e.g., 34-page pthread stack with
+                            // only 1-2 faulted pages): flush only the faulted leaf VAs
+                            // instead of escalating the entire virtual span to full CR3.
+                            mm::flush_current_as_pages(&sparse_vas[..chunk_leaf_count]);
+                        } else if chunk_len > 0 {
                             mm::flush_current_as_range(VirtAddr::new(chunk_addr as u64), chunk_len);
                         } else if pruned_any {
                             mm::flush_current_as_all();
@@ -5934,7 +6140,10 @@ pub(super) fn sys_munmap(
                         }
                     }
 
-                    Ok((unmapped, chunk_tables, chunk_leaf_count))
+                    // Neither `unmap_user_range_no_flush` nor
+                    // `prune_empty_tables_in_range_no_flush` modifies lower-half PML4;
+                    // skip redundant KPTI user-PML4 sync.
+                    (Ok((unmapped, chunk_tables, chunk_leaf_count)), false)
                 },
             )
         };
@@ -9300,6 +9509,18 @@ fn verify_vma_coverage(
 
 /// N3.2a: `madvise(2)` - give advice about use of memory.
 pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult {
+    let cpu = cpu_local::current_cpu_id();
+    let pid = crate::process::current_pid_on_cpu(cpu).ok_or(SyscallError::ESRCH)?;
+    sys_madvise_on_cpu(cpu, pid, addr, len, advice)
+}
+
+pub(super) fn sys_madvise_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    addr: usize,
+    len: usize,
+    advice: i32,
+) -> SyscallResult {
     if addr & 0xfff != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -9318,9 +9539,6 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
         return Err(SyscallError::EINVAL);
     }
 
-    let cpu = cpu_local::current_cpu_id();
-    let pid = crate::process::current_pid_on_cpu(cpu).ok_or(SyscallError::ESRCH)?;
-
     // Perf Phase 7: Fast zero-heap single-4K private anonymous `MADV_DONTNEED` path.
     // Preserves canonical lock order (`Process -> MmState -> AS_PT_LOCKS`),
     // single-page TLB flush, PAGE_REF_COUNT release, and lazy-anon accounting.
@@ -9335,7 +9553,7 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
             if mm.fork_in_progress {
                 return Some(Err(SyscallError::EAGAIN));
             }
-            if mm.is_range_sealed(addr, end) {
+            if !mm.sealed_ranges.is_empty() && mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
             }
             let entry = *mm.mmap_regions.get(&addr)?;
@@ -9356,18 +9574,16 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
             if !entry.is_lazy_anon() && mm.reserve_shared_fault_pt(Some((addr, 0x1000))).is_err() {
                 return Some(Err(SyscallError::ENOMEM));
             }
-            let mut unmapped_frame: Option<x86_64::structures::paging::PhysFrame> = None;
-            unsafe {
-                mm::page_table::with_current_manager(x86_64::VirtAddr::new(0), |manager| {
-                    manager.unmap_user_range_no_flush(
-                        x86_64::VirtAddr::new(addr as u64),
-                        0x1000,
-                        |_page, frame| {
-                            unmapped_frame = Some(frame);
-                        },
-                    );
-                });
-            }
+            let unmapped_frame = unsafe {
+                mm::page_table::with_current_manager_opt_sync(x86_64::VirtAddr::new(0), |manager| {
+                    // Clearing a leaf PTE never modifies lower-half PML4;
+                    // skip redundant KPTI user-PML4 sync and PT empty scan.
+                    (
+                        manager.unmap_single_user_page_no_flush(x86_64::VirtAddr::new(addr as u64)),
+                        false,
+                    )
+                })
+            };
             let old_flags = entry.flags();
             if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
                 let prot_bits = old_flags
@@ -9390,8 +9606,7 @@ pub(super) fn sys_madvise(addr: usize, len: usize, advice: i32) -> SyscallResult
                 mm::flush_current_as_page(x86_64::VirtAddr::new(addr as u64));
                 let phys_addr = frame.start_address().as_u64() as usize;
                 if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                    let mut frame_alloc = mm::memory::FrameAllocator::new();
-                    frame_alloc.deallocate_frame(frame);
+                    mm::buddy_allocator::free_physical_pages_batch(&[frame]);
                 }
             }
             return Ok(0);

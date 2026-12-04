@@ -875,6 +875,24 @@ pub struct SignalTable {
     /// `SIG_DFL`/`SIG_IGN` to skip syscall-frame snapshotting even after
     /// another process sets the global `ANY_HANDLER_INSTALLED` latch.
     has_custom_handler: core::sync::atomic::AtomicBool,
+    /// Bitmask of signals (`bit (sig - 1)`) whose disposition currently differs
+    /// from `SigAction::default_action()`. Zero bit proves `SIG_DFL` lock-free.
+    non_dfl_mask: AtomicU64,
+}
+
+#[inline]
+fn compute_non_dfl_mask(actions: &[SigAction; NSIG]) -> u64 {
+    const _: () = assert!(NSIG <= 64);
+    let dfl = SigAction::default_action();
+    let mut mask = 0u64;
+    let mut i = 0usize;
+    while i < NSIG {
+        if actions[i] != dfl {
+            mask |= 1u64 << i;
+        }
+        i += 1;
+    }
+    mask
 }
 
 impl SignalTable {
@@ -884,6 +902,7 @@ impl SignalTable {
             generation: AtomicU64::new(0),
             mutated: core::sync::atomic::AtomicBool::new(false),
             has_custom_handler: core::sync::atomic::AtomicBool::new(false),
+            non_dfl_mask: AtomicU64::new(0),
         }
     }
 
@@ -928,8 +947,20 @@ impl SignalTable {
             let any = actions.iter().any(SigAction::is_handler);
             self.has_custom_handler.store(any, Ordering::Release);
         }
+        let mut mask = self.non_dfl_mask.load(Ordering::Relaxed);
+        if index < 64 {
+            if action == SigAction::default_action() {
+                mask &= !(1u64 << index);
+            } else {
+                mask |= 1u64 << index;
+            }
+            self.non_dfl_mask.store(mask, Ordering::Release);
+        }
+        self.mutated.store(mask != 0, Ordering::Release);
         drop(actions);
-        self.note_mutation();
+        // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
+        self.generation.fetch_add(1, Ordering::Release);
+        crate::process::bump_syscall_slow_event_seq();
         old
     }
 
@@ -944,13 +975,32 @@ impl SignalTable {
         actions[index] = SigAction::default_action();
         let any = actions.iter().any(SigAction::is_handler);
         self.has_custom_handler.store(any, Ordering::Release);
+        let mut mask = self.non_dfl_mask.load(Ordering::Relaxed);
+        if index < 64 {
+            mask &= !(1u64 << index);
+            self.non_dfl_mask.store(mask, Ordering::Release);
+        }
+        self.mutated.store(mask != 0, Ordering::Release);
         drop(actions);
-        self.note_mutation();
+        // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
+        self.generation.fetch_add(1, Ordering::Release);
+        crate::process::bump_syscall_slow_event_seq();
         true
     }
 
     /// Copy another table's dispositions into this private table (fork).
     pub fn copy_from(&self, source: &SignalTable) {
+        self.copy_from_inner(source, true);
+    }
+
+    /// Copy signal dispositions from `source` into an unpublished child PCB
+    /// during `fork()`, avoiding an unnecessary global `SYSCALL_SLOW_EVENT_SEQ`
+    /// invalidation on the parent's per-CPU syscall entry cache.
+    pub fn copy_from_unpublished(&self, source: &SignalTable) {
+        self.copy_from_inner(source, false);
+    }
+
+    fn copy_from_inner(&self, source: &SignalTable, notify_slow_seq: bool) {
         if core::ptr::eq(self, source) {
             return;
         }
@@ -960,19 +1010,81 @@ impl SignalTable {
         if !source.was_mutated() && !self.was_mutated() {
             return;
         }
+        // Sparse fast path: when destination is clean (`!self.was_mutated()`) and
+        // source has <= 8 non-default entries, copy only the active entries
+        // instead of copying 2 KiB through the stack.
+        if !self.was_mutated() {
+            let mut sparse = [(0u8, SigAction::default_action()); 8];
+            let sparse_snap = {
+                let src = source.lock();
+                let mask = source.non_dfl_mask.load(Ordering::Acquire);
+                if mask.count_ones() <= 8 {
+                    let mut n = 0usize;
+                    let mut any = false;
+                    let mut bits = mask;
+                    while bits != 0 {
+                        let idx = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let act = src[idx];
+                        if act.is_handler() {
+                            any = true;
+                        }
+                        sparse[n] = (idx as u8, act);
+                        n += 1;
+                    }
+                    Some((n, mask, any))
+                } else {
+                    None
+                }
+            };
+            if let Some((n, mask, any)) = sparse_snap {
+                if n > 0 {
+                    let mut dst = self.lock();
+                    for &(idx, act) in &sparse[..n] {
+                        dst[idx as usize] = act;
+                    }
+                    self.has_custom_handler.store(any, Ordering::Release);
+                    self.non_dfl_mask.store(mask, Ordering::Release);
+                    self.mutated.store(mask != 0, Ordering::Release);
+                    drop(dst);
+                    // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
+                    self.generation.fetch_add(1, Ordering::Release);
+                    if notify_slow_seq {
+                        crate::process::bump_syscall_slow_event_seq();
+                    }
+                }
+                return;
+            }
+        }
         let snapshot = *source.lock();
         let any = snapshot.iter().any(SigAction::is_handler);
-        *self.lock() = snapshot;
+        let mask = compute_non_dfl_mask(&snapshot);
+        let mut dst = self.lock();
+        *dst = snapshot;
         self.has_custom_handler.store(any, Ordering::Release);
-        self.note_mutation();
+        self.non_dfl_mask.store(mask, Ordering::Release);
+        self.mutated.store(mask != 0, Ordering::Release);
+        drop(dst);
+        // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
+        self.generation.fetch_add(1, Ordering::Release);
+        if notify_slow_seq {
+            crate::process::bump_syscall_slow_event_seq();
+        }
     }
 
     /// Overwrite this table with a previously captured snapshot.
     pub fn store_all(&self, snapshot: &[SigAction; NSIG]) {
         let any = snapshot.iter().any(SigAction::is_handler);
-        *self.lock() = *snapshot;
+        let mask = compute_non_dfl_mask(snapshot);
+        let mut dst = self.lock();
+        *dst = *snapshot;
         self.has_custom_handler.store(any, Ordering::Release);
-        self.note_mutation();
+        self.non_dfl_mask.store(mask, Ordering::Release);
+        self.mutated.store(mask != 0, Ordering::Release);
+        drop(dst);
+        // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
+        self.generation.fetch_add(1, Ordering::Release);
+        crate::process::bump_syscall_slow_event_seq();
     }
 
     /// Reset a uniquely owned table back to clean default dispositions before
@@ -982,8 +1094,18 @@ impl SignalTable {
         if !self.was_mutated() {
             return;
         }
-        *self.lock() = [SigAction::default_action(); NSIG];
+        let mask = self.non_dfl_mask.load(Ordering::Acquire);
+        if mask != 0 {
+            let mut dst = self.lock();
+            let mut bits = mask;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                dst[idx] = SigAction::default_action();
+            }
+        }
         self.has_custom_handler.store(false, Ordering::Release);
+        self.non_dfl_mask.store(0, Ordering::Release);
         self.generation.store(0, Ordering::Release);
         self.mutated.store(false, Ordering::Release);
     }
@@ -992,6 +1114,44 @@ impl SignalTable {
     #[inline]
     pub fn has_custom_handler(&self) -> bool {
         self.has_custom_handler.load(Ordering::Acquire)
+    }
+
+    /// Bitmask of signals whose current disposition differs from `SIG_DFL`.
+    #[inline]
+    pub fn non_dfl_mask(&self) -> u64 {
+        self.non_dfl_mask.load(Ordering::Acquire)
+    }
+
+    /// Finalize `reset_sigactions_for_exec` while the caller holds `actions`:
+    /// clears `has_custom_handler`, refreshes `non_dfl_mask` and `mutated`
+    /// (clearing `mutated` whenever all entries are back to `SIG_DFL`), and
+    /// advances the generation / slow-event sequence.
+    #[inline]
+    pub fn finish_exec_reset_locked(&self, actions: &[SigAction; NSIG]) {
+        let mask = compute_non_dfl_mask(actions);
+        self.has_custom_handler.store(false, Ordering::Release);
+        self.non_dfl_mask.store(mask, Ordering::Release);
+        self.mutated.store(mask != 0, Ordering::Release);
+        // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
+        self.generation.fetch_add(1, Ordering::Release);
+        crate::process::bump_syscall_slow_event_seq();
+    }
+
+    /// Reset a single `SA_RESETHAND` entry while the caller already holds `actions`.
+    #[inline]
+    pub fn clear_action_locked(&self, actions: &mut [SigAction; NSIG], index: usize) {
+        actions[index] = SigAction::default_action();
+        let any = actions.iter().any(SigAction::is_handler);
+        self.has_custom_handler.store(any, Ordering::Release);
+        let mut mask = self.non_dfl_mask.load(Ordering::Relaxed);
+        if index < 64 {
+            mask &= !(1u64 << index);
+            self.non_dfl_mask.store(mask, Ordering::Release);
+        }
+        self.mutated.store(mask != 0, Ordering::Release);
+        // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
+        self.generation.fetch_add(1, Ordering::Release);
+        crate::process::bump_syscall_slow_event_seq();
     }
 
     /// Clear `has_custom_handler` after `reset_sigactions_for_exec` resets all

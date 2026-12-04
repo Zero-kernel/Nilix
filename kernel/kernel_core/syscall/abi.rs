@@ -1107,12 +1107,13 @@ impl Drop for UnixSocketFile {
 /// N4.2: `epoll(7)` file descriptor wrapper for `fd_table`.
 ///
 /// 24 bytes (`align 8`), stored 100% inline inside `FileDescriptor`'s 40-byte SBO.
-/// Carries a cached `Weak<EpollInstance>` so `epoll_wait` skips global
-/// `EPOLL_TABLE.read()` after full capability verification.
+/// Carries a cached `Option<Arc<EpollInstance>>` so `epoll_wait`/`epoll_ctl`
+/// skip global `EPOLL_TABLE.read()` and `Weak::upgrade` CAS loops after full
+/// capability verification.
 pub(crate) struct EpollFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub(super) epoll_id: u64,
-    cached: alloc::sync::Weak<crate::epoll::EpollInstance>,
+    cached: Option<Arc<crate::epoll::EpollInstance>>,
 }
 
 const _: () = assert!(core::mem::size_of::<EpollFile>() == 24);
@@ -1131,13 +1132,13 @@ impl Clone for EpollFile {
 
 impl EpollFile {
     pub(super) fn new(cap_id: cap::CapId, epoll_id: u64) -> Self {
-        Self::new_with_cached(cap_id, epoll_id, alloc::sync::Weak::new())
+        Self::new_with_cached(cap_id, epoll_id, None)
     }
 
     pub(super) fn new_with_cached(
         cap_id: cap::CapId,
         epoll_id: u64,
-        cached: alloc::sync::Weak<crate::epoll::EpollInstance>,
+        cached: Option<Arc<crate::epoll::EpollInstance>>,
     ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
@@ -1148,7 +1149,7 @@ impl EpollFile {
 
     pub(super) fn new_detached(
         epoll_id: u64,
-        cached: alloc::sync::Weak<crate::epoll::EpollInstance>,
+        cached: Option<Arc<crate::epoll::EpollInstance>>,
     ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
@@ -1159,7 +1160,7 @@ impl EpollFile {
 
     #[inline]
     pub(super) fn upgrade_cached(&self) -> Option<Arc<crate::epoll::EpollInstance>> {
-        self.cached.upgrade()
+        self.cached.clone()
     }
 
     #[inline]
@@ -1184,7 +1185,9 @@ impl crate::process::FileOps for EpollFile {
 
     fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
-        if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
+        if let Some(ref ep) = self.cached {
+            ep.increment_refcount();
+        } else if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
             ep.increment_refcount();
         }
         Ok(prepared.finalize(self.clone()))
@@ -1192,7 +1195,9 @@ impl crate::process::FileOps for EpollFile {
 
     fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
-        if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
+        if let Some(ref ep) = self.cached {
+            ep.increment_refcount();
+        } else if let Some(ep) = crate::epoll::get_epoll_instance(self.epoll_id) {
             ep.increment_refcount();
         }
         Ok(prepared.finalize(EpollFile::new_detached(self.epoll_id, self.cached.clone())))
@@ -1271,11 +1276,11 @@ impl Drop for EpollFile {
     }
 }
 
-/// N4.3: `eventfd(2)` file descriptor wrapper for `fd_table` (16B inline SBO).
+/// N4.3: `eventfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
 pub struct EventFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub eventfd_id: u64,
-    cached: alloc::sync::Weak<crate::event_fd::EventFdInstance>,
+    cached: Option<alloc::sync::Arc<crate::event_fd::EventFdInstance>>,
 }
 
 const _: () = assert!(core::mem::size_of::<EventFdFile>() == 24);
@@ -1294,13 +1299,13 @@ impl Clone for EventFdFile {
 
 impl EventFdFile {
     pub fn new(cap_id: cap::CapId, eventfd_id: u64) -> Self {
-        Self::new_with_cached(cap_id, eventfd_id, alloc::sync::Weak::new())
+        Self::new_with_cached(cap_id, eventfd_id, None)
     }
 
     pub fn new_with_cached(
         cap_id: cap::CapId,
         eventfd_id: u64,
-        cached: alloc::sync::Weak<crate::event_fd::EventFdInstance>,
+        cached: Option<alloc::sync::Arc<crate::event_fd::EventFdInstance>>,
     ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
@@ -1310,15 +1315,20 @@ impl EventFdFile {
     }
 
     #[inline]
+    pub fn cached_ref(&self) -> Option<&crate::event_fd::EventFdInstance> {
+        self.cached.as_deref()
+    }
+
+    #[inline]
     pub fn upgrade_cached(&self) -> Option<alloc::sync::Arc<crate::event_fd::EventFdInstance>> {
-        self.cached.upgrade()
+        self.cached.clone()
     }
 
     pub fn new_detached(eventfd_id: u64) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
             eventfd_id,
-            cached: alloc::sync::Weak::new(),
+            cached: None,
         }
     }
 
@@ -1348,7 +1358,9 @@ impl crate::process::FileOps for EventFdFile {
 
     fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
-        if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
+        if let Some(efd) = self.cached.as_deref() {
+            efd.increment_refcount();
+        } else if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
             efd.increment_refcount();
         }
         Ok(prepared.finalize(self.clone()))
@@ -1356,7 +1368,9 @@ impl crate::process::FileOps for EventFdFile {
 
     fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
-        if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
+        if let Some(efd) = self.cached.as_deref() {
+            efd.increment_refcount();
+        } else if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
             efd.increment_refcount();
         }
         Ok(prepared.finalize(EventFdFile::new_detached(self.eventfd_id)))
@@ -1427,7 +1441,11 @@ impl crate::process::FileOps for EventFdFile {
 
 impl Drop for EventFdFile {
     fn drop(&mut self) {
-        if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
+        if let Some(efd) = self.cached.as_deref() {
+            if efd.decrement_refcount() == 0 {
+                crate::event_fd::close_eventfd(self.eventfd_id);
+            }
+        } else if let Some(efd) = crate::event_fd::get_eventfd(self.eventfd_id) {
             if efd.decrement_refcount() == 0 {
                 crate::event_fd::close_eventfd(self.eventfd_id);
             }
@@ -1599,11 +1617,11 @@ impl Drop for TimerFdFile {
     }
 }
 
-/// N4.3: `signalfd(2)` file descriptor wrapper for `fd_table` (16B inline SBO).
+/// N4.3: `signalfd(2)` file descriptor wrapper for `fd_table` (24B inline SBO).
 pub struct SignalFdFile {
     cap_id: core::sync::atomic::AtomicU64,
     pub signalfd_id: u64,
-    cached: alloc::sync::Weak<crate::event_fd::SignalFdInstance>,
+    cached: Option<alloc::sync::Arc<crate::event_fd::SignalFdInstance>>,
 }
 
 const _: () = assert!(core::mem::size_of::<SignalFdFile>() == 24);
@@ -1622,13 +1640,13 @@ impl Clone for SignalFdFile {
 
 impl SignalFdFile {
     pub fn new(cap_id: cap::CapId, signalfd_id: u64) -> Self {
-        Self::new_with_cached(cap_id, signalfd_id, alloc::sync::Weak::new())
+        Self::new_with_cached(cap_id, signalfd_id, None)
     }
 
     pub fn new_with_cached(
         cap_id: cap::CapId,
         signalfd_id: u64,
-        cached: alloc::sync::Weak<crate::event_fd::SignalFdInstance>,
+        cached: Option<alloc::sync::Arc<crate::event_fd::SignalFdInstance>>,
     ) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap_id.raw()),
@@ -1638,15 +1656,20 @@ impl SignalFdFile {
     }
 
     #[inline]
+    pub fn cached_ref(&self) -> Option<&crate::event_fd::SignalFdInstance> {
+        self.cached.as_deref()
+    }
+
+    #[inline]
     pub fn upgrade_cached(&self) -> Option<alloc::sync::Arc<crate::event_fd::SignalFdInstance>> {
-        self.cached.upgrade()
+        self.cached.clone()
     }
 
     pub fn new_detached(signalfd_id: u64) -> Self {
         Self {
             cap_id: core::sync::atomic::AtomicU64::new(cap::CapId::INVALID.raw()),
             signalfd_id,
-            cached: alloc::sync::Weak::new(),
+            cached: None,
         }
     }
 
@@ -1676,7 +1699,9 @@ impl crate::process::FileOps for SignalFdFile {
 
     fn try_clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
-        if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
+        if let Some(sfd) = self.cached.as_deref() {
+            sfd.increment_refcount();
+        } else if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
             sfd.increment_refcount();
         }
         Ok(prepared.finalize(self.clone()))
@@ -1684,7 +1709,9 @@ impl crate::process::FileOps for SignalFdFile {
 
     fn try_clone_detached_for_transfer(&self) -> Result<crate::process::FileDescriptor, ()> {
         let prepared = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)?;
-        if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
+        if let Some(sfd) = self.cached.as_deref() {
+            sfd.increment_refcount();
+        } else if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
             sfd.increment_refcount();
         }
         Ok(prepared.finalize(SignalFdFile::new_detached(self.signalfd_id)))
@@ -1755,7 +1782,11 @@ impl crate::process::FileOps for SignalFdFile {
 
 impl Drop for SignalFdFile {
     fn drop(&mut self) {
-        if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
+        if let Some(sfd) = self.cached.as_deref() {
+            if sfd.decrement_refcount() == 0 {
+                crate::event_fd::close_signalfd(self.signalfd_id);
+            }
+        } else if let Some(sfd) = crate::event_fd::get_signalfd(self.signalfd_id) {
             if sfd.decrement_refcount() == 0 {
                 crate::event_fd::close_signalfd(self.signalfd_id);
             }

@@ -164,7 +164,7 @@ pub(super) fn sys_eventfd2(initval: u32, flags: u32) -> SyscallResult {
     let desc = descriptor.finalize(EventFdFile::new_with_cached(
         cap_id,
         efd.id,
-        Arc::downgrade(&efd),
+        Some(Arc::clone(&efd)),
     ));
     let fd = match fd_reservation.install(desc) {
         Ok(fd) => fd,
@@ -353,7 +353,7 @@ pub(super) fn sys_signalfd4(
     let desc = descriptor.finalize(SignalFdFile::new_with_cached(
         cap_id,
         sfd.id,
-        Arc::downgrade(&sfd),
+        Some(Arc::clone(&sfd)),
     ));
     let new_fd = match fd_reservation.install(desc) {
         Ok(fd) => fd,

@@ -331,6 +331,14 @@ pub trait Inode: Send + Sync {
         })
     }
 
+    /// Write Linux `VfsStat` fields directly into `out`, avoiding an intermediate
+    /// 104-byte `Stat` + 144-byte `VfsStat` return-by-value copy on hot `fstat`.
+    fn stat_into_vfs(&self, out: &mut VfsStat) -> Result<(), SyscallError> {
+        let st = self.stat().map_err(SyscallError::from)?;
+        *out = VfsStat::try_from(st)?;
+        Ok(())
+    }
+
     /// Open the inode, returning a file operations handle
     ///
     /// # Arguments
@@ -1020,6 +1028,32 @@ impl SharedFileOffset {
         unsafe { self.ptr.as_ref().strong.load(Ordering::Acquire) }
     }
 
+    /// Execute `f` against the mutable file offset.
+    ///
+    /// Fast path for callers already holding the owning `FilesTable` lock: when
+    /// `strong == 1 && weak == 1` (no other `FileHandle`, `OwnedDirectRw`, or
+    /// `WeakSharedFileOffset` exists anywhere), no concurrent thread can access
+    /// `value`, so we skip `spin::Mutex::lock()` (`LOCK CMPXCHG`).
+    #[inline]
+    pub fn with_offset_mut<R>(&self, f: impl FnOnce(&mut u64) -> R) -> R {
+        let unique = {
+            let inner = unsafe { self.ptr.as_ref() };
+            inner.strong.load(Ordering::Acquire) == 1 && inner.weak.load(Ordering::Acquire) == 1
+        };
+        if unique {
+            // SAFETY: caller holds exclusive access to the sole `FileHandle`
+            // (under `FilesTable` lock), and `strong == 1 && weak == 1` proves
+            // no other strong or weak handle exists to contend on `value`.
+            let val = unsafe {
+                let value_ptr = core::ptr::addr_of_mut!((*self.ptr.as_ptr()).value);
+                (*value_ptr).get_mut()
+            };
+            return f(val);
+        }
+        let mut guard = self.lock();
+        f(&mut guard)
+    }
+
     #[inline]
     pub fn weak_count(&self) -> usize {
         let inner = unsafe { self.ptr.as_ref() };
@@ -1160,22 +1194,12 @@ impl Drop for WeakSharedFileOffset {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn increment_refcount(counter: &AtomicUsize, kind: &'static str) {
-    let mut current = counter.load(Ordering::Relaxed);
-    loop {
-        if current == 0 || current >= MAX_SHARED_OFFSET_REFS {
-            panic!("{kind} reference count overflow or resurrection");
-        }
-        match counter.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return,
-            Err(observed) => current = observed,
-        }
+    // lint-fetch-add: allow (bounded refcount <= MAX_SHARED_OFFSET_REFS; panics on overflow)
+    let prev = counter.fetch_add(1, Ordering::Relaxed);
+    if prev == 0 || prev >= MAX_SHARED_OFFSET_REFS {
+        panic!("{kind} reference count overflow or resurrection");
     }
 }
 
@@ -1323,6 +1347,7 @@ impl PreparedFileHandle {
             && fifo_end.is_none()
             && owner.filesystem().is_volatile_noop_fsync()
             && inode.is_fsync_eligible();
+        let leaf_safe = inode.stat_is_leaf_safe();
         // Special files (e.g. /dev/null on a read-only devfs) neither fail
         // writes with EROFS nor hold mount writer reservations against RO remount.
         let track_writable_mount = flags.is_writable() && !flags.is_path() && !is_special;
@@ -1333,18 +1358,34 @@ impl PreparedFileHandle {
             self.writer_guard,
             track_writable_mount,
         );
+        let mut cached_bits = 0u8;
+        if is_dir {
+            cached_bits |= FILE_HANDLE_BIT_IS_DIR;
+        }
+        if fsync_is_noop_ramfs {
+            cached_bits |= FILE_HANDLE_BIT_FSYNC_NOOP_RAMFS;
+        }
+        if is_special {
+            cached_bits |= FILE_HANDLE_BIT_IS_SPECIAL;
+        }
+        if leaf_safe {
+            cached_bits |= FILE_HANDLE_BIT_LEAF_SAFE;
+        }
         self.descriptor.finalize(FileHandle {
             inode,
             offset: self.offset,
             cap_id: core::sync::atomic::AtomicU64::new(0), // U.S2 SLICE-3B: born uninitialized; set at install
             flags,
             seekable,
-            is_dir,
-            fsync_is_noop_ramfs,
-            is_special,
+            cached_bits,
         })
     }
 }
+
+const FILE_HANDLE_BIT_IS_DIR: u8 = 1 << 0;
+const FILE_HANDLE_BIT_FSYNC_NOOP_RAMFS: u8 = 1 << 1;
+const FILE_HANDLE_BIT_IS_SPECIAL: u8 = 1 << 2;
+const FILE_HANDLE_BIT_LEAF_SAFE: u8 = 1 << 3;
 
 #[non_exhaustive]
 pub struct FileHandle {
@@ -1362,13 +1403,9 @@ pub struct FileHandle {
     flags: OpenFlags,
     /// Whether this handle supports seeking (1 B).
     pub seekable: bool,
-    /// Cached directory bit captured at open() time so `try_seek_fast` can allow
-    /// Linux-compatible directory `lseek(SEEK_SET/SEEK_CUR)` under `Process.lock()` (1 B).
-    is_dir: bool,
-    /// Cached volatile-RAMFS `fsync` fast-path eligibility (1 B).
-    fsync_is_noop_ramfs: bool,
-    /// True for char/block devices, FIFOs, and sockets (exempt from `MS_RDONLY` write EROFS) (1 B).
-    is_special: bool,
+    /// Packed immutable open-time bits (`IS_DIR`, `FSYNC_NOOP_RAMFS`,
+    /// `IS_SPECIAL`, `LEAF_SAFE`) (1 B).
+    cached_bits: u8,
 }
 
 // Phase 5 invariant: `FileHandle` fits strictly inside `FileDescriptorStorage::Inline`
@@ -1385,7 +1422,9 @@ const _: () = assert!(core::mem::size_of::<FileHandle>() <= 40);
 ///
 /// U.S2 SLICE-3B: Clone also copies the cap_id if set.
 impl Clone for FileHandle {
+    #[inline]
     fn clone(&self) -> Self {
+        #[cfg(debug_assertions)]
         self.offset
             .assert_finalized("unfinalized file handle cloned");
         let raw_cap = self.cap_id.load(Ordering::Acquire);
@@ -1395,9 +1434,7 @@ impl Clone for FileHandle {
             cap_id: core::sync::atomic::AtomicU64::new(raw_cap),
             flags: self.flags,
             seekable: self.seekable,
-            is_dir: self.is_dir,
-            fsync_is_noop_ramfs: self.fsync_is_noop_ramfs,
-            is_special: self.is_special,
+            cached_bits: self.cached_bits,
         }
     }
 }
@@ -1466,7 +1503,7 @@ impl Drop for FileHandle {
             } else {
                 kernel_core::fs_notify::IN_CLOSE_NOWRITE
             };
-            if self.is_dir {
+            if self.is_dir_cached() {
                 mask |= kernel_core::fs_notify::IN_ISDIR;
             }
             emit_file_io_notify(&self.inode, &self.offset, self.flags, mask);
@@ -1475,6 +1512,26 @@ impl Drop for FileHandle {
 }
 
 impl FileHandle {
+    #[inline(always)]
+    fn is_dir_cached(&self) -> bool {
+        (self.cached_bits & FILE_HANDLE_BIT_IS_DIR) != 0
+    }
+
+    #[inline(always)]
+    fn fsync_is_noop_ramfs_cached(&self) -> bool {
+        (self.cached_bits & FILE_HANDLE_BIT_FSYNC_NOOP_RAMFS) != 0
+    }
+
+    #[inline(always)]
+    fn is_special_cached(&self) -> bool {
+        (self.cached_bits & FILE_HANDLE_BIT_IS_SPECIAL) != 0
+    }
+
+    #[inline(always)]
+    fn is_leaf_safe_cached(&self) -> bool {
+        (self.cached_bits & FILE_HANDLE_BIT_LEAF_SAFE) != 0
+    }
+
     /// Access/creation semantics are immutable; mutable bits are shared by all
     /// dup/fork/transient copies of this open file description.
     pub fn flags(&self) -> OpenFlags {
@@ -1586,9 +1643,7 @@ impl FileHandle {
             cap_id: core::sync::atomic::AtomicU64::new(0),
             flags: self.flags,
             seekable: self.seekable,
-            is_dir: self.is_dir,
-            fsync_is_noop_ramfs: self.fsync_is_noop_ramfs,
-            is_special: self.is_special,
+            cached_bits: self.cached_bits,
         };
         Ok(prepared.finalize(detached))
     }
@@ -1640,7 +1695,7 @@ impl FileHandle {
         if !flags.is_writable() {
             return Err(FsError::BadFd);
         }
-        if !self.is_special && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+        if !self.is_special_cached() && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
             return Err(FsError::ReadOnly);
         }
         if let Some(fifo) = self.offset.fifo_end() {
@@ -1697,7 +1752,7 @@ impl FileHandle {
         if !flags.is_writable() {
             return Err(FsError::BadFd);
         }
-        if !self.is_special && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+        if !self.is_special_cached() && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
             return Err(FsError::ReadOnly);
         }
         if !self.seekable {
@@ -1721,7 +1776,7 @@ impl FileHandle {
 
     /// Seek to new offset
     pub fn seek(&self, off: i64, whence: crate::types::SeekWhence) -> Result<u64, FsError> {
-        let dir_seek = self.is_dir && !self.flags.is_path();
+        let dir_seek = self.is_dir_cached() && !self.flags.is_path();
         if !self.seekable && !dir_seek {
             return Err(FsError::Seek);
         }
@@ -2109,14 +2164,14 @@ impl FileOps for FileHandle {
                 offset: self.offset.clone(),
                 flags: self.flags,
                 seekable: self.seekable,
-                is_dir: self.is_dir,
-                is_special: self.is_special,
+                is_dir: self.is_dir_cached(),
+                is_special: self.is_special_cached(),
             },
         ))
     }
 
     fn try_fsync_fast(&self) -> Option<Result<(), SyscallError>> {
-        if self.fsync_is_noop_ramfs {
+        if self.fsync_is_noop_ramfs_cached() {
             Some(Ok(()))
         } else if self.flags.is_path() {
             Some(Err(SyscallError::EBADF))
@@ -2126,7 +2181,7 @@ impl FileOps for FileHandle {
     }
 
     fn try_seek_fast(&self, offset: i64, whence: i32) -> Option<Result<u64, SyscallError>> {
-        let dir_seek = self.is_dir && !self.flags.is_path();
+        let dir_seek = self.is_dir_cached() && !self.flags.is_path();
         if !self.seekable && !dir_seek {
             return Some(Err(SyscallError::EINVAL));
         }
@@ -2138,25 +2193,26 @@ impl FileOps for FileHandle {
             }
             return None;
         }
-        let mut cur_guard = self.offset.lock();
-        let new_offset = match whence {
-            0 => {
-                if offset < 0 {
-                    return Some(Err(SyscallError::EINVAL));
+        self.offset.with_offset_mut(|cur_val| {
+            let new_offset = match whence {
+                0 => {
+                    if offset < 0 {
+                        return Some(Err(SyscallError::EINVAL));
+                    }
+                    offset as u64
                 }
-                offset as u64
-            }
-            1 => {
-                let cur = *cur_guard as i64;
-                match cur.checked_add(offset) {
-                    Some(v) if v >= 0 => v as u64,
-                    _ => return Some(Err(SyscallError::EINVAL)),
+                1 => {
+                    let cur = *cur_val as i64;
+                    match cur.checked_add(offset) {
+                        Some(v) if v >= 0 => v as u64,
+                        _ => return Some(Err(SyscallError::EINVAL)),
+                    }
                 }
-            }
-            _ => return Some(Err(SyscallError::EINVAL)),
-        };
-        *cur_guard = new_offset;
-        Some(Ok(new_offset))
+                _ => return Some(Err(SyscallError::EINVAL)),
+            };
+            *cur_val = new_offset;
+            Some(Ok(new_offset))
+        })
     }
     fn poll_arm(&self) -> kernel_core::poll::PollArm {
         if let Some(fifo) = self.offset.fifo_end() {
@@ -2254,7 +2310,7 @@ impl FileOps for FileHandle {
     }
 
     fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
-        if !self.inode.stat_is_leaf_safe() || !lsm::is_permissive_noop() {
+        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
             return None;
         }
         Some(
@@ -2265,8 +2321,15 @@ impl FileOps for FileHandle {
         )
     }
 
+    fn try_stat_into_fast(&self, out: &mut VfsStat) -> Option<Result<(), SyscallError>> {
+        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        Some(self.inode.stat_into_vfs(out))
+    }
+
     fn try_statfs_fast(&self) -> Option<Result<kernel_core::syscall::VfsStatFs, SyscallError>> {
-        if self.flags.is_path() || !self.inode.stat_is_leaf_safe() {
+        if self.flags.is_path() || !self.is_leaf_safe_cached() {
             return None;
         }
         let mut st = match self.filesystem().statfs() {
@@ -2295,14 +2358,14 @@ impl FileOps for FileHandle {
         &self,
         dst: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<(usize, u64), SyscallError>> {
-        if !self.inode.stat_is_leaf_safe()
+        if !self.is_leaf_safe_cached()
             || self.flags.is_path()
             || self.offset.fifo_end().is_some()
             || self.offset.has_pending_context()
         {
             return None;
         }
-        if self.is_dir {
+        if self.is_dir_cached() {
             return Some(Err(SyscallError::EISDIR));
         }
         let status = self.offset.status().load(Ordering::Relaxed);
@@ -2310,29 +2373,63 @@ impl FileOps for FileHandle {
         if !cur_flags.is_readable() {
             return Some(Err(SyscallError::EBADF));
         }
-        let mut offset = self.offset.lock();
-        let old_offset = *offset;
-        match self.inode.read_at_uninit(old_offset, dst) {
-            Ok(n) => {
-                if n > dst.len() {
-                    return Some(Err(SyscallError::EIO));
+        self.offset.with_offset_mut(|offset| {
+            let old_offset = *offset;
+            match self.inode.read_at_uninit(old_offset, dst) {
+                Ok(n) => {
+                    if n > dst.len() {
+                        return Some(Err(SyscallError::EIO));
+                    }
+                    if self.seekable {
+                        let Some(next) = old_offset.checked_add(n as u64) else {
+                            return Some(Err(SyscallError::EOVERFLOW));
+                        };
+                        *offset = next;
+                    }
+                    Some(Ok((n, old_offset)))
                 }
-                if self.seekable {
-                    let Some(next) = old_offset.checked_add(n as u64) else {
-                        return Some(Err(SyscallError::EOVERFLOW));
-                    };
-                    *offset = next;
-                }
-                Some(Ok((n, old_offset)))
+                Err(e) => Some(Err(SyscallError::from(e))),
             }
-            Err(e) => Some(Err(SyscallError::from(e))),
-        }
+        })
     }
 
     fn try_rollback_read_offset(&self, old_offset: u64) {
-        if self.seekable {
-            *self.offset.lock() = old_offset;
+        if self.seekable || self.is_dir_cached() {
+            self.offset.with_offset_mut(|offset| {
+                *offset = old_offset;
+            });
         }
+    }
+
+    fn try_getdents64_fast(
+        &self,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        if !self.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        if !self.flags.allows_readdir() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.is_dir_cached() {
+            return Some(Err(SyscallError::ENOTDIR));
+        }
+        self.offset.with_offset_mut(|offset| {
+            let old_offset = *offset;
+            let Ok(start_offset) = usize::try_from(old_offset) else {
+                return Some(Err(SyscallError::EOVERFLOW));
+            };
+            let batch_res = self.inode.readdir_dirent64_batch(start_offset, dst)?;
+            match batch_res {
+                Ok((written, next_offset)) => {
+                    if written > 0 {
+                        *offset = next_offset as u64;
+                    }
+                    Some(Ok((written, old_offset)))
+                }
+                Err(e) => Some(Err(SyscallError::from(e))),
+            }
+        })
     }
 
     fn try_pread_fast_uninit(
@@ -2340,14 +2437,14 @@ impl FileOps for FileHandle {
         offset: u64,
         dst: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<usize, SyscallError>> {
-        if !self.inode.stat_is_leaf_safe()
+        if !self.is_leaf_safe_cached()
             || self.flags.is_path()
             || self.offset.fifo_end().is_some()
             || self.offset.has_pending_context()
         {
             return None;
         }
-        if self.is_dir {
+        if self.is_dir_cached() {
             return Some(Err(SyscallError::EISDIR));
         }
         let status = self.offset.status().load(Ordering::Relaxed);
@@ -2378,7 +2475,7 @@ impl FileOps for FileHandle {
         data: &[u8],
         noappend: bool,
     ) -> Option<Result<usize, SyscallError>> {
-        if !self.inode.stat_is_leaf_safe()
+        if !self.is_leaf_safe_cached()
             || self.flags.is_path()
             || self.offset.fifo_end().is_some()
             || self.offset.has_pending_context()
@@ -2390,7 +2487,7 @@ impl FileOps for FileHandle {
         if !cur_flags.is_writable() {
             return Some(Err(SyscallError::EBADF));
         }
-        if !self.is_special {
+        if !self.is_special_cached() {
             if let FileLifetime::Mount(ref m) = *self.offset.owner() {
                 if m.is_readonly() {
                     return Some(Err(SyscallError::EROFS));
@@ -2409,14 +2506,14 @@ impl FileOps for FileHandle {
     }
 
     fn is_leaf_safe_direct_rw(&self) -> bool {
-        self.inode.stat_is_leaf_safe()
+        self.is_leaf_safe_cached()
             && !self.flags.is_path()
             && self.offset.fifo_end().is_none()
             && !self.offset.has_pending_context()
     }
 
     fn try_ftruncate_fast(&self, len: u64) -> Option<Result<(), SyscallError>> {
-        if !self.inode.stat_is_leaf_safe()
+        if !self.is_leaf_safe_cached()
             || !lsm::is_permissive_noop()
             || self.flags.is_path()
             || self.offset.fifo_end().is_some()
@@ -2429,7 +2526,7 @@ impl FileOps for FileHandle {
         if !cur_flags.is_writable() {
             return Some(Err(SyscallError::EINVAL));
         }
-        if !self.is_special {
+        if !self.is_special_cached() {
             if let FileLifetime::Mount(ref m) = *self.offset.owner() {
                 if m.is_readonly() {
                     return Some(Err(SyscallError::EROFS));
@@ -2451,14 +2548,14 @@ impl FileOps for FileHandle {
     }
 
     fn try_write_fast(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
-        if !self.inode.stat_is_leaf_safe()
+        if !self.is_leaf_safe_cached()
             || self.flags.is_path()
             || self.offset.fifo_end().is_some()
             || self.offset.has_pending_context()
         {
             return None;
         }
-        if self.is_dir {
+        if self.is_dir_cached() {
             return Some(Err(SyscallError::EISDIR));
         }
         let status = self.offset.status().load(Ordering::Relaxed);
@@ -2466,35 +2563,36 @@ impl FileOps for FileHandle {
         if !cur_flags.is_writable() {
             return Some(Err(SyscallError::EBADF));
         }
-        if !self.is_special {
+        if !self.is_special_cached() {
             if let FileLifetime::Mount(ref m) = *self.offset.owner() {
                 if m.is_readonly() {
                     return Some(Err(SyscallError::EROFS));
                 }
             }
         }
-        let mut offset = self.offset.lock();
-        if cur_flags.is_append() {
-            match self.inode.append_write(data) {
-                Ok((written, final_offset)) => {
-                    if self.seekable {
-                        *offset = final_offset;
+        self.offset.with_offset_mut(|offset| {
+            if cur_flags.is_append() {
+                match self.inode.append_write(data) {
+                    Ok((written, final_offset)) => {
+                        if self.seekable {
+                            *offset = final_offset;
+                        }
+                        return Some(Ok(written));
                     }
-                    return Some(Ok(written));
+                    Err(e) => return Some(Err(SyscallError::from(e))),
                 }
-                Err(e) => return Some(Err(SyscallError::from(e))),
             }
-        }
-        let write_pos = *offset;
-        match self.inode.write_at(write_pos, data) {
-            Ok(written) => {
-                if self.seekable {
-                    *offset = write_pos.saturating_add(written as u64);
+            let write_pos = *offset;
+            match self.inode.write_at(write_pos, data) {
+                Ok(written) => {
+                    if self.seekable {
+                        *offset = write_pos.saturating_add(written as u64);
+                    }
+                    Some(Ok(written))
                 }
-                Some(Ok(written))
+                Err(e) => Some(Err(SyscallError::from(e))),
             }
-            Err(e) => Some(Err(SyscallError::from(e))),
-        }
+        })
     }
 
     fn mmap_backing(
