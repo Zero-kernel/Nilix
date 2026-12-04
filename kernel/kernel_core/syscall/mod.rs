@@ -423,23 +423,27 @@ pub fn init() {
 /// compaction can keep 0/1-arg syscalls inside 2 inner SHA-256 blocks.
 #[cfg(not(feature = "kcov"))]
 #[inline(always)]
-fn mask_audited_syscall_args(syscall_num: u64, mut args: [u64; 6]) -> [u64; 6] {
-    let arity = match syscall_num {
-        112 | 153 => 0,                               // setsid, vhangup
-        105 | 106 | 122 | 123 | 161 | 163 | 272 => 1, // setuid, setgid, setfsuid, setfsgid, chroot, acct, unshare
+fn mask_audited_syscall_args(syscall_num: u64, args: [u64; 6]) -> [u64; 6] {
+    match syscall_num {
+        // 0-arg: setsid, vhangup
+        112 | 153 => [0, 0, 0, 0, 0, 0],
+        // 1-arg: setuid, setgid, setfsuid, setfsgid, chroot, acct, unshare
+        105 | 106 | 122 | 123 | 161 | 163 | 272 => [args[0], 0, 0, 0, 0, 0],
+        // 2-arg: fchmod, setpgid, setreuid, setregid, setgroups, capset, pivot_root, setrlimit,
+        // umount2, swapon, swapoff, sethostname, setdomainname, delete_module, tkill, setns
         91 | 109 | 113 | 114 | 116 | 126 | 155 | 160 | 166 | 167 | 168 | 170 | 171 | 176 | 200
-        | 308 => 2, // fchmod, setpgid, setreuid, setregid, setgroups, capset, pivot_root, setrlimit, umount2, swapon, swapoff, sethostname, setdomainname, delete_module, tkill, setns
-        92 | 93 | 94 | 117 | 119 | 129 | 141 | 175 | 234 | 313 | 317 | 321 => 3, // chown, fchown, lchown, setresuid, setresgid, rt_sigqueueinfo, setpriority, init_module, tgkill, finit_module, seccomp, bpf
-        101 | 169 | 297 | 424 => 4, // ptrace, reboot, rt_tgsigqueueinfo, pidfd_send_signal
-        165 | 260 => 5,             // mount, fchownat
-        _ => 6,
-    };
-    let mut i = arity;
-    while i < 6 {
-        args[i] = 0;
-        i += 1;
+        | 308 => [args[0], args[1], 0, 0, 0, 0],
+        // 3-arg: chown, fchown, lchown, setresuid, setresgid, rt_sigqueueinfo, setpriority,
+        // init_module, tgkill, finit_module, seccomp, bpf
+        92 | 93 | 94 | 117 | 119 | 129 | 141 | 175 | 234 | 313 | 317 | 321 => {
+            [args[0], args[1], args[2], 0, 0, 0]
+        }
+        // 4-arg: ptrace, reboot, rt_tgsigqueueinfo, pidfd_send_signal
+        101 | 169 | 297 | 424 => [args[0], args[1], args[2], args[3], 0, 0],
+        // 5-arg: mount, fchownat
+        165 | 260 => [args[0], args[1], args[2], args[3], args[4], 0],
+        _ => args,
     }
-    args
 }
 
 #[cfg(not(feature = "kcov"))]
@@ -2529,8 +2533,8 @@ fn try_dispatch_tier1_leaf(
             }
         }
         228 => sys_clock_gettime_on_cpu(cpu, pid, arg0 as i32, arg1 as *mut TimeSpec),
-        229 => sys_clock_getres(arg0 as i32, arg1 as *mut TimeSpec),
-        96 => sys_gettimeofday(arg0 as *mut TimeVal, arg1 as usize),
+        229 => sys_clock_getres_on_cpu(cpu, pid, arg0 as i32, arg1 as *mut TimeSpec),
+        96 => sys_gettimeofday_on_cpu(cpu, pid, arg0 as *mut TimeVal, arg1 as usize),
         309 => sys_getcpu_on_cpu(cpu, pid, arg0 as *mut u32, arg1 as *mut u32),
         62 => {
             let non_dfl = slot.sigactions_non_dfl_mask();

@@ -677,8 +677,7 @@ impl PreSerializedKeyedEvent {
         dropped: u64,
         prev_hash: [u8; 32],
     ) {
-        let len = if matches!(pending.object, AuditObject::None) && pending.subject.cap_id.is_none()
-        {
+        let len = if matches!(pending.object, AuditObject::None) && !pending.has_cap_id {
             let arg_count = core::cmp::min(pending.arg_count as usize, MAX_ARGS);
             // SAFETY: `self.buf` is 256 bytes (`MAX_SERIALIZED_EVENT_BYTES`);
             // max write for `AuditObject::None` is `20 + 32 + 39 + 56 + 13 = 160` bytes,
@@ -693,15 +692,9 @@ impl PreSerializedKeyedEvent {
                     .write_unaligned(pending.timestamp.to_le());
                 *p.add(68) = pending.kind as u8;
                 *p.add(69) = pending.outcome as u8;
-                p.add(70)
-                    .cast::<u32>()
-                    .write_unaligned(pending.subject.pid.to_le());
-                p.add(74)
-                    .cast::<u32>()
-                    .write_unaligned(pending.subject.uid.to_le());
-                p.add(78)
-                    .cast::<u32>()
-                    .write_unaligned(pending.subject.gid.to_le());
+                p.add(70).cast::<u32>().write_unaligned(pending.pid.to_le());
+                p.add(74).cast::<u32>().write_unaligned(pending.uid.to_le());
+                p.add(78).cast::<u32>().write_unaligned(pending.gid.to_le());
                 p.add(82).cast::<u64>().write_unaligned(0u64);
                 *p.add(90) = pending.arg_count;
                 let mut pos = 91usize;
@@ -903,10 +896,17 @@ fn serialize_pending_payload_after_prefix(
     buf[pos + 8..pos + 16].copy_from_slice(&pending.timestamp.to_le_bytes());
     buf[pos + 16] = pending.kind as u8;
     buf[pos + 17] = pending.outcome as u8;
-    buf[pos + 18..pos + 22].copy_from_slice(&pending.subject.pid.to_le_bytes());
-    buf[pos + 22..pos + 26].copy_from_slice(&pending.subject.uid.to_le_bytes());
-    buf[pos + 26..pos + 30].copy_from_slice(&pending.subject.gid.to_le_bytes());
-    buf[pos + 30..pos + 38].copy_from_slice(&pending.subject.cap_id.unwrap_or(0).to_le_bytes());
+    buf[pos + 18..pos + 22].copy_from_slice(&pending.pid.to_le_bytes());
+    buf[pos + 22..pos + 26].copy_from_slice(&pending.uid.to_le_bytes());
+    buf[pos + 26..pos + 30].copy_from_slice(&pending.gid.to_le_bytes());
+    buf[pos + 30..pos + 38].copy_from_slice(
+        &(if pending.has_cap_id {
+            pending.cap_id
+        } else {
+            0
+        })
+        .to_le_bytes(),
+    );
     buf[pos + 38] = pending.arg_count;
     pos += 39;
 
@@ -1553,7 +1553,7 @@ impl AuditRing {
             slot.timestamp = pending.timestamp;
             slot.kind = pending.kind;
             slot.outcome = pending.outcome;
-            slot.subject = pending.subject;
+            slot.subject = pending.subject();
             slot.object = pending.object;
             slot.args = pending.args;
             slot.arg_count = pending.arg_count;
@@ -1567,7 +1567,7 @@ impl AuditRing {
                 timestamp: pending.timestamp,
                 kind: pending.kind,
                 outcome: pending.outcome,
-                subject: pending.subject,
+                subject: pending.subject(),
                 object: pending.object,
                 args: pending.args,
                 arg_count: pending.arg_count,
@@ -2833,22 +2833,44 @@ impl CacheAlignedAtomicU64 {
 ///    `accept_seq` order, preserving global happens-before order in the HMAC chain.
 static AUDIT_ACCEPT_SEQ: CacheAlignedAtomicU64 = CacheAlignedAtomicU64::new(0);
 
-/// Compact payload for a staged per-CPU audit event (omits chain-assigned
-/// `id`, `dropped`, `prev_hash`, and `hash` which are populated on batch commit).
+/// Compact 128-byte (2× 64B cache-line) payload for a staged per-CPU audit event
+/// (omits chain-assigned `id`, `dropped`, `prev_hash`, and `hash` which are
+/// populated on batch commit). Flattening `AuditSubject` keeps each slot inside
+/// exactly 2 cache lines so cross-core streaming never straddles a 3rd line.
 #[derive(Clone, Copy)]
 struct PendingAuditEvent {
     accept_seq: u64,
     timestamp: u64,
+    args: [u64; MAX_ARGS],
+    object: AuditObject,
+    cap_id: u64,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    errno: i32,
     kind: AuditKind,
     outcome: AuditOutcome,
-    subject: AuditSubject,
-    object: AuditObject,
-    args: [u64; MAX_ARGS],
     arg_count: u8,
-    errno: i32,
+    has_cap_id: bool,
 }
 
+const _: () = assert!(core::mem::size_of::<PendingAuditEvent>() == 128);
+
 impl PendingAuditEvent {
+    #[inline(always)]
+    fn subject(&self) -> AuditSubject {
+        AuditSubject {
+            pid: self.pid,
+            uid: self.uid,
+            gid: self.gid,
+            cap_id: if self.has_cap_id {
+                Some(self.cap_id)
+            } else {
+                None
+            },
+        }
+    }
+
     #[inline]
     fn from_parts(
         timestamp: u64,
@@ -2865,13 +2887,17 @@ impl PendingAuditEvent {
         Self {
             accept_seq: 0,
             timestamp,
+            args: arg_buf,
+            object,
+            cap_id: subject.cap_id.unwrap_or(0),
+            pid: subject.pid,
+            uid: subject.uid,
+            gid: subject.gid,
+            errno,
             kind,
             outcome,
-            subject,
-            object,
-            args: arg_buf,
             arg_count: count as u8,
-            errno,
+            has_cap_id: subject.cap_id.is_some(),
         }
     }
 
@@ -2882,7 +2908,7 @@ impl PendingAuditEvent {
             timestamp: self.timestamp,
             kind: self.kind,
             outcome: self.outcome,
-            subject: self.subject,
+            subject: self.subject(),
             object: self.object,
             args: self.args,
             arg_count: self.arg_count,
@@ -3141,7 +3167,7 @@ pub fn try_background_drain() {
     // producer goes quiet (`committed == 0`), run one final `clear_if_empty`
     // pass to clear `PENDING_CPU_MASK` cleanly before returning to `hlt`.
     #[cfg(target_os = "none")]
-    const PACE_PAUSE_SPINS: usize = 256;
+    const PACE_PAUSE_SPINS: usize = 1024;
     #[cfg(not(target_os = "none"))]
     const PACE_PAUSE_SPINS: usize = 16;
     const CONTEND_RETRY_SPINS: usize = 32;
@@ -3158,6 +3184,12 @@ pub fn try_background_drain() {
             .need_resched
             .load(Ordering::Acquire)
         {
+            if PENDING_CPU_MASK.load(Ordering::Acquire) != 0 {
+                // Re-arm so once `reschedule_if_needed()` finishes without a
+                // runnable peer, this idle CPU immediately resumes draining
+                // instead of halting while staged events pile up.
+                BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
+            }
             break;
         }
         if PENDING_CPU_MASK.load(Ordering::Acquire) == 0 {
@@ -3511,8 +3543,38 @@ fn drain_all_per_cpu_locked_bounded_ex(
     max_events: usize,
     clear_if_empty: bool,
 ) -> (bool, usize, bool) {
-    if PENDING_CPU_MASK.load(Ordering::Acquire) == 0 {
+    let active_mask = PENDING_CPU_MASK.load(Ordering::Acquire);
+    if active_mask == 0 || max_events == 0 {
         return (false, 0, true);
+    }
+    // Skip `CLTS`/`XMM`/`CR0` save-restore when a single active CPU currently
+    // has no unconsumed staged events (quiet pass / final mask clear).
+    if active_mask & (active_mask - 1) == 0 {
+        let cpu = active_mask.trailing_zeros() as usize;
+        let meta = &PER_CPU_AUDIT_META[cpu];
+        let s = meta.prod_state.load(Ordering::Acquire);
+        if (s & AUDIT_TAG_MASK) != AUDIT_TAG_INFLIGHT
+            && (s >> 2) == meta.head.load(Ordering::Relaxed)
+        {
+            if clear_if_empty {
+                let cur = s >> 2;
+                if meta
+                    .prod_state
+                    .compare_exchange(
+                        (cur << 2) | AUDIT_TAG_MARKED,
+                        (cur << 2) | AUDIT_TAG_CLEARING,
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    PENDING_CPU_MASK.fetch_and(!(1u64 << cpu), Ordering::SeqCst);
+                    meta.prod_state
+                        .store((cur << 2) | AUDIT_TAG_UNMARKED, Ordering::Release);
+                }
+            }
+            return (false, 0, true);
+        }
     }
     if ring.hmac_key.is_set() {
         // SAFETY: Caller holds `AUDIT_RING` under `interrupts::without_interrupts`.
@@ -3862,7 +3924,11 @@ fn emit_syscall_fast_inner(
             core::ptr::addr_of_mut!((*dst).timestamp).write(resolved_ts);
             core::ptr::addr_of_mut!((*dst).kind).write(AuditKind::Syscall);
             core::ptr::addr_of_mut!((*dst).outcome).write(outcome);
-            core::ptr::addr_of_mut!((*dst).subject).write(subject);
+            core::ptr::addr_of_mut!((*dst).pid).write(pid);
+            core::ptr::addr_of_mut!((*dst).uid).write(uid);
+            core::ptr::addr_of_mut!((*dst).gid).write(gid);
+            core::ptr::addr_of_mut!((*dst).cap_id).write(0);
+            core::ptr::addr_of_mut!((*dst).has_cap_id).write(false);
             core::ptr::addr_of_mut!((*dst).object).write(AuditObject::None);
             let args_ptr = core::ptr::addr_of_mut!((*dst).args).cast::<u64>();
             let mut i = 0usize;
@@ -4407,7 +4473,11 @@ pub fn emit_capability_event(
                 core::ptr::addr_of_mut!((*dst).timestamp).write(resolved_ts);
                 core::ptr::addr_of_mut!((*dst).kind).write(AuditKind::Security);
                 core::ptr::addr_of_mut!((*dst).outcome).write(AuditOutcome::Success);
-                core::ptr::addr_of_mut!((*dst).subject).write(subject);
+                core::ptr::addr_of_mut!((*dst).pid).write(subject.pid);
+                core::ptr::addr_of_mut!((*dst).uid).write(subject.uid);
+                core::ptr::addr_of_mut!((*dst).gid).write(subject.gid);
+                core::ptr::addr_of_mut!((*dst).cap_id).write(subject.cap_id.unwrap_or(0));
+                core::ptr::addr_of_mut!((*dst).has_cap_id).write(subject.cap_id.is_some());
                 core::ptr::addr_of_mut!((*dst).object).write(AuditObject::Capability { cap_id });
                 core::ptr::addr_of_mut!((*dst).args).write([
                     AuditSecurityClass::Capability as u64,

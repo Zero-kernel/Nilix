@@ -2206,6 +2206,28 @@ pub fn copy_to_user_safe_on_cpu(
     Ok(())
 }
 
+/// Write two `u64` words directly to user space under one `UserCopyScope`
+/// (`clock_gettime`, `clock_getres`, `gettimeofday`) with zero stack slice or
+/// length-dispatch overhead.
+#[inline(always)]
+pub fn copy_to_user_u64x2_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    dst: *mut u8,
+    w0: u64,
+    w1: u64,
+) -> Result<(), ()> {
+    let dst_base = dst as usize;
+    if !validate_user_range(dst_base, 16) {
+        return Err(());
+    }
+    let _scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, dst_base, 16, false).ok_or(())?;
+    if unsafe { call_put_u64x2(dst_base as *mut u64, w0, w1) } != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
 /// Write three `u32` values to three user pointers under a single SMAP/IRQ
 /// guard (used by `getresuid`/`getresgid` to avoid 3× `cli`/`stac`/`clac`/`sti`).
 /// Updates the per-CPU usercopy range before each store so `#PF` fault

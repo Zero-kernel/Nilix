@@ -239,16 +239,14 @@ pub(super) fn sys_clock_gettime_on_cpu(
     }
     let ns = read_clock_ns(clockid)?;
     let timespec = timespec_from_ns(ns);
-
-    // lint-repr-c-copy: allow (no-padding: TimeSpec {i64,i64} = 16 bytes)
-    let tp_bytes = unsafe {
-        core::slice::from_raw_parts(
-            &timespec as *const TimeSpec as *const u8,
-            core::mem::size_of::<TimeSpec>(),
-        )
-    };
-    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, tp as *mut u8, tp_bytes)
-        .map_err(|_| SyscallError::EFAULT)?;
+    crate::usercopy::copy_to_user_u64x2_on_cpu(
+        cpu,
+        pid,
+        tp as *mut u8,
+        timespec.tv_sec as u64,
+        timespec.tv_nsec as u64,
+    )
+    .map_err(|_| SyscallError::EFAULT)?;
 
     Ok(0)
 }
@@ -369,6 +367,32 @@ pub(super) fn sys_settimeofday(tv: *const TimeVal, tz: *const u8) -> SyscallResu
     if let Some(target_ns) = parsed_tv {
         crate::time::set_wall_clock_ns(target_ns).map_err(|()| SyscallError::EINVAL)?;
     }
+    Ok(0)
+}
+
+#[inline]
+pub(super) fn sys_clock_getres_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    clockid: i32,
+    res: *mut TimeSpec,
+) -> SyscallResult {
+    if !startup_clockid_supported(clockid) {
+        return Err(SyscallError::EINVAL);
+    }
+    if res.is_null() {
+        return Ok(0);
+    }
+    let coarse = matches!(clockid, CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE);
+    let res_ts = timespec_from_ns(crate::time::clock_resolution_ns(coarse));
+    crate::usercopy::copy_to_user_u64x2_on_cpu(
+        cpu,
+        pid,
+        res as *mut u8,
+        res_ts.tv_sec as u64,
+        res_ts.tv_nsec as u64,
+    )
+    .map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
 }
 
@@ -1066,6 +1090,28 @@ pub fn run_startup_abi_self_test() {
         ]),
         Some(2)
     );
+}
+
+#[inline]
+pub(super) fn sys_gettimeofday_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    tv: *mut TimeVal,
+    _tz: usize,
+) -> SyscallResult {
+    if tv.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let timeval = timeval_from_ns(crate::time::realtime_ns());
+    crate::usercopy::copy_to_user_u64x2_on_cpu(
+        cpu,
+        pid,
+        tv as *mut u8,
+        timeval.tv_sec as u64,
+        timeval.tv_usec as u64,
+    )
+    .map_err(|_| SyscallError::EFAULT)?;
+    Ok(0)
 }
 
 /// sys_gettimeofday - 获取当前墙钟时间 (N2.6b: CMOS RTC epoch + ns monotonic)
