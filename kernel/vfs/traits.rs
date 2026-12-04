@@ -414,6 +414,12 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// Optional lightweight `(size, is_regular_file)` query for `cachestat(451)`
+    /// avoiding full 144-byte `Stat` construction.
+    fn size_and_is_file_fast(&self) -> Option<(u64, bool)> {
+        None
+    }
+
     /// Read data at given offset
     ///
     /// Default implementation returns NotSupported. Regular files should override.
@@ -2402,11 +2408,16 @@ impl FileOps for FileHandle {
         if self.flags.is_path() || !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
             return None;
         }
-        let st = self.inode.stat().ok()?;
+        let (size, is_file) = if let Some(pair) = self.inode.size_and_is_file_fast() {
+            pair
+        } else {
+            let st = self.inode.stat().ok()?;
+            (st.size, st.mode.is_file())
+        };
         let supports_ram_cache = self
             .pinned_mount()
             .is_some_and(|mount| mount.fs.supports_in_memory_xattr());
-        Some((st.size, st.mode.is_file(), supports_ram_cache))
+        Some((size, is_file, supports_ram_cache))
     }
 
     fn try_flock_target_fast(
@@ -2539,6 +2550,40 @@ impl FileOps for FileHandle {
                 return Some(Err(SyscallError::EOVERFLOW));
             };
             let batch_res = self.inode.readdir_dirent64_batch(start_offset, dst)?;
+            match batch_res {
+                Ok((written, next_offset)) => {
+                    if written > 0 {
+                        *offset = next_offset as u64;
+                    }
+                    Some(Ok((written, old_offset)))
+                }
+                Err(e) => Some(Err(SyscallError::from(e))),
+            }
+        })
+    }
+
+    fn try_getdents_legacy_fast(
+        &self,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        if !self.inode.supports_dirent64_batch() || !lsm::is_permissive_noop() {
+            return None;
+        }
+        if !self.flags.allows_readdir() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.is_dir_cached() {
+            return Some(Err(SyscallError::ENOTDIR));
+        }
+        if !self.offset.is_unshared() {
+            return None;
+        }
+        self.offset.with_offset_mut(|offset| {
+            let old_offset = *offset;
+            let Ok(start_offset) = usize::try_from(old_offset) else {
+                return Some(Err(SyscallError::EOVERFLOW));
+            };
+            let batch_res = self.inode.readdir_dirent_legacy_batch(start_offset, dst)?;
             match batch_res {
                 Ok((written, next_offset)) => {
                     if written > 0 {
@@ -2848,7 +2893,9 @@ impl FileOps for FileHandle {
                 match self.inode.append_write(data) {
                     Ok((written, final_offset)) => {
                         if written > 0 {
-                            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+                            crate::manager::operations::invalidate_exec_image_cache_ino(
+                                self.inode.ino(),
+                            );
                         }
                         if self.seekable {
                             *offset = final_offset;
@@ -2862,7 +2909,9 @@ impl FileOps for FileHandle {
             match self.inode.write_at(write_pos, data) {
                 Ok(written) => {
                     if written > 0 {
-                        crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+                        crate::manager::operations::invalidate_exec_image_cache_ino(
+                            self.inode.ino(),
+                        );
                     }
                     if self.seekable {
                         *offset = write_pos.saturating_add(written as u64);

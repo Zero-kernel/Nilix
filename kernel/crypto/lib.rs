@@ -216,13 +216,13 @@ pub mod sha256 {
         /// - `!padded_blocks.is_empty() && padded_blocks.len() % 64 == 0`,
         /// - Caller invokes [`ShaNiScratch::scrub`] on `scratch` after completion.
         #[inline(never)]
-        unsafe fn hmac_from_midstates_padded_asm(
+        unsafe fn hmac_from_midstates_padded_asm_into(
             ipad_state: &[u32; 8],
             opad_state: &[u32; 8],
             padded_blocks: &[u8],
+            out: &mut [u8; 32],
             scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
-        ) -> [u8; 32] {
-            let mut out = [0u8; 32];
+        ) {
             let block_count = padded_blocks.len() / 64;
 
             macro_rules! run_hmac_sha_ni_asm {
@@ -517,7 +517,27 @@ pub mod sha256 {
                  movdqu xmm6, [r8 + 96]\n\
                  movdqu xmm7, [r8 + 112]"
             );
-            out
+        }
+
+        #[inline]
+        unsafe fn hmac_from_midstates_padded_asm(
+            ipad_state: &[u32; 8],
+            opad_state: &[u32; 8],
+            padded_blocks: &[u8],
+            scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
+        ) -> [u8; 32] {
+            let mut out = core::mem::MaybeUninit::<[u8; 32]>::uninit();
+            // SAFETY: `hmac_from_midstates_padded_asm_into` writes all 32 bytes via `movdqu`.
+            unsafe {
+                hmac_from_midstates_padded_asm_into(
+                    ipad_state,
+                    opad_state,
+                    padded_blocks,
+                    &mut *out.as_mut_ptr(),
+                    scratch,
+                );
+                out.assume_init()
+            }
         }
 
         /// Scoped, non-`Send`, non-`Sync` capability token proving the current
@@ -531,6 +551,31 @@ pub mod sha256 {
         }
 
         impl ShaNiBatchToken<'_> {
+            #[inline]
+            pub fn try_hmac_from_midstates_padded_into(
+                &self,
+                ipad_state: &[u32; 8],
+                opad_state: &[u32; 8],
+                padded_blocks: &[u8],
+                out: &mut [u8; 32],
+                scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
+            ) -> bool {
+                if padded_blocks.is_empty() || padded_blocks.len() % 64 != 0 {
+                    return false;
+                }
+                // SAFETY: Same invariants as `try_hmac_from_midstates_padded`.
+                unsafe {
+                    hmac_from_midstates_padded_asm_into(
+                        ipad_state,
+                        opad_state,
+                        padded_blocks,
+                        out,
+                        scratch,
+                    );
+                }
+                true
+            }
+
             /// Compute fused HMAC-SHA256 over caller-padded 64-byte blocks.
             ///
             /// Enforces non-empty, multiple-of-64 length in **every** build

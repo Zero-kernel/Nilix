@@ -5556,23 +5556,37 @@ pub(super) fn sys_close_range_fast_on_cpu(
         return None;
     }
     if span < 8 {
-        let mut removed: [Option<crate::process::FileDescriptor>; 8] = [const { None }; 8];
-        let mut count = 0usize;
+        let mut removed =
+            [const { core::mem::MaybeUninit::<crate::process::FileDescriptor>::uninit() }; 8];
+        let (count, resume_fd) = unsafe {
+            crate::process::with_files_ptr_locked(files_ptr, |files| {
+                files.remove_fd_range_no_cap_fast(lo, hi, &mut removed)
+            })
+        };
+        for slot in removed.iter_mut().take(count) {
+            // SAFETY: `remove_fd_range_no_cap_fast` initialized `removed[..count]`.
+            unsafe { slot.assume_init_drop() };
+        }
+        let Some(next_fd) = resume_fd else {
+            return Some(Ok(0));
+        };
+        let mut cap_removed: [Option<crate::process::FileDescriptor>; 8] = [const { None }; 8];
+        let mut cap_count = 0usize;
         unsafe {
             crate::process::with_files_and_cap_ptrs_locked(
                 files_ptr,
                 cap_ptr,
                 |files, cap_table| {
-                    for fd in lo..=hi {
+                    for fd in next_fd..=hi {
                         if let Ok(desc) = files.remove_fd_fast(fd, cap_table) {
-                            removed[count] = Some(desc);
-                            count += 1;
+                            cap_removed[cap_count] = Some(desc);
+                            cap_count += 1;
                         }
                     }
                 },
             );
         }
-        for slot in removed.iter_mut().take(count) {
+        for slot in cap_removed.iter_mut().take(cap_count) {
             drop(slot.take());
         }
         return Some(Ok(0));
@@ -5608,7 +5622,13 @@ pub(super) fn sys_sendfile_fast_on_cpu(
     offset_ptr: *mut i64,
     count: usize,
 ) -> Option<SyscallResult> {
-    if files_ptr == 0 || out_fd < 0 || in_fd < 0 || count == 0 || count > 4096 || offset_ptr.is_null() {
+    if files_ptr == 0
+        || out_fd < 0
+        || in_fd < 0
+        || count == 0
+        || count > 4096
+        || offset_ptr.is_null()
+    {
         return None;
     }
     let mut off_raw = [0u8; 8];
@@ -5837,9 +5857,9 @@ pub(super) fn sys_splice_fast_on_cpu(
             if out_desc.pipe_is_read_end() != Some(false) {
                 return None;
             }
-            if let Some(res) = out_desc.try_write_pipe_from_fn(len, &mut |dst| {
-                in_desc.try_pread_fast_uninit(off_in, dst)
-            }) {
+            if let Some(res) = out_desc
+                .try_write_pipe_from_fn(len, &mut |dst| in_desc.try_pread_fast_uninit(off_in, dst))
+            {
                 return Some(res);
             }
             let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
@@ -5963,64 +5983,21 @@ pub(super) fn sys_vmsplice_fast_on_cpu(
         return None;
     }
     let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
-    let mut off = 0usize;
-    if nr_segs == 1 {
-        let mut raw_iov = [0u8; 16];
-        if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw_iov, iov_ptr).is_err() {
-            return None;
-        }
-        let base = usize::from_ne_bytes(raw_iov[0..8].try_into().unwrap());
-        let len = usize::from_ne_bytes(raw_iov[8..16].try_into().unwrap());
-        if len > 4096 {
-            return None;
-        }
-        if len > 0 {
-            if crate::usercopy::copy_from_user_uninit_on_cpu(
-                cpu,
-                pid,
-                &mut stack[..len],
-                base as *const u8,
-            )
-            .is_err()
-            {
-                return None;
-            }
-            off = len;
+    let off = if nr_segs == 1 {
+        match crate::usercopy::copy_from_user_single_iov_uninit_on_cpu(
+            cpu, pid, iov_ptr, &mut stack,
+        ) {
+            Ok(Some(len)) => len,
+            Ok(None) | Err(()) => return None,
         }
     } else {
-        let mut raw_iovs = [0u8; 8 * 16];
-        if crate::usercopy::copy_from_user_safe_on_cpu(
-            cpu,
-            pid,
-            &mut raw_iovs[..nr_segs * 16],
-            iov_ptr,
-        )
-        .is_err()
-        {
-            return None;
+        match crate::usercopy::copy_from_user_iov_array_uninit_on_cpu(
+            cpu, pid, iov_ptr, nr_segs, &mut stack,
+        ) {
+            Ok(Some(len)) => len,
+            Ok(None) | Err(()) => return None,
         }
-        for i in 0..nr_segs {
-            let base = usize::from_ne_bytes(raw_iovs[i * 16..i * 16 + 8].try_into().unwrap());
-            let len = usize::from_ne_bytes(raw_iovs[i * 16 + 8..i * 16 + 16].try_into().unwrap());
-            let next = off.checked_add(len)?;
-            if next > 4096 {
-                return None;
-            }
-            if len > 0 {
-                if crate::usercopy::copy_from_user_uninit_on_cpu(
-                    cpu,
-                    pid,
-                    &mut stack[off..next],
-                    base as *const u8,
-                )
-                .is_err()
-                {
-                    return None;
-                }
-                off = next;
-            }
-        }
-    }
+    };
     if off == 0 {
         return Some(Ok(0));
     }
@@ -6038,7 +6015,7 @@ pub(super) fn sys_vmsplice_fast_on_cpu(
     }?;
     match step {
         Ok((written, pipe_id)) => {
-            if pipe_id != 0 && crate::epoll::has_active_instances() {
+            if pipe_id != 0 && crate::epoll::has_active_watches() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
             }
             Some(Ok(written))
@@ -6794,6 +6771,22 @@ pub(super) fn sys_close_fast_on_cpu(
         return Some(Err(SyscallError::EBADF));
     }
     let epoll_active = crate::epoll::has_active_watches();
+    if !epoll_active && files_ptr != 0 {
+        let no_cap = unsafe {
+            crate::process::with_files_ptr_locked(files_ptr, |files| {
+                files.remove_fd_no_cap_fast(fd)
+            })
+        };
+        if let Some(res) = no_cap {
+            return match res {
+                Ok(removed) => {
+                    drop(removed);
+                    Some(Ok(0))
+                }
+                Err(e) => Some(Err(e)),
+            };
+        }
+    }
     if files_ptr != 0 && cap_ptr != 0 {
         let fast_res = unsafe {
             crate::process::with_files_and_cap_ptrs_locked(
@@ -6986,24 +6979,45 @@ pub(super) fn sys_dup_target_fast_on_cpu(
         return Some(res);
     }
     let cloexec = is_dup3 && (flags & O_CLOEXEC) != 0;
-    let epoll_active = crate::epoll::has_active_instances();
-    if !epoll_active && files_ptr != 0 && cap_ptr != 0 {
+    let epoll_active = crate::epoll::has_active_watches();
+    if !epoll_active && files_ptr != 0 {
         let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
         let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
-        let fast_res = unsafe {
-            crate::process::with_files_and_cap_ptrs_locked(
-                files_ptr,
-                cap_ptr,
-                |files, cap_table| {
-                    files.dup_target_fast(oldfd, newfd, cloexec, limit, cap_table, &mut rejected_fd)
-                },
-            )
+        let no_cap_res = unsafe {
+            crate::process::with_files_ptr_locked(files_ptr, |files| {
+                files.dup_target_no_cap_fast(oldfd, newfd, cloexec, limit, &mut rejected_fd)
+            })
         };
         if rejected_fd.is_some() {
             drop(rejected_fd);
         }
-        if let Some(res) = fast_res {
+        if let Some(res) = no_cap_res {
             return Some(res.map(|n| n as usize));
+        }
+        if cap_ptr != 0 {
+            let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
+            let fast_res = unsafe {
+                crate::process::with_files_and_cap_ptrs_locked(
+                    files_ptr,
+                    cap_ptr,
+                    |files, cap_table| {
+                        files.dup_target_fast(
+                            oldfd,
+                            newfd,
+                            cloexec,
+                            limit,
+                            cap_table,
+                            &mut rejected_fd,
+                        )
+                    },
+                )
+            };
+            if rejected_fd.is_some() {
+                drop(rejected_fd);
+            }
+            if let Some(res) = fast_res {
+                return Some(res.map(|n| n as usize));
+            }
         }
     }
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
@@ -7135,6 +7149,42 @@ pub(super) fn sys_getdents_fast_on_cpu(
     }
     if vfs_cg != 0 || files_ptr == 0 {
         return None;
+    }
+    const FAST_WIRE_CAP: usize = 4096;
+    let fast_cap = count.min(FAST_WIRE_CAP);
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); FAST_WIRE_CAP];
+    let step = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            let Some(fd_ref) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            fd_ref.try_getdents_legacy_fast(&mut stack[..fast_cap])
+        })
+    };
+    if let Some(res) = step {
+        return match res {
+            Ok((written, old_offset)) => {
+                if written == 0 {
+                    return Some(Ok(0));
+                }
+                // SAFETY: `try_getdents_legacy_fast` initialized `stack[..written]`.
+                // lint-repr-c-copy: allow (raw initialized linux_dirent wire buffer)
+                let bytes =
+                    unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), written) };
+                if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dirp, bytes).is_err() {
+                    unsafe {
+                        crate::process::with_files_ptr_locked(files_ptr, |files| {
+                            if let Some(fd_ref) = files.get_fd_direct(fd) {
+                                fd_ref.try_rollback_read_offset(old_offset);
+                            }
+                        });
+                    }
+                    return Some(Err(SyscallError::EFAULT));
+                }
+                Some(Ok(written))
+            }
+            Err(e) => Some(Err(e)),
+        };
     }
     let cb = get_vfs_modern_mount_callbacks().ok()?;
     (cb.readdir_legacy_fast)(cpu, pid, files_ptr, fd, count, dirp)
@@ -7408,8 +7458,8 @@ pub(super) fn sys_preadv_fast_on_cpu(
         return None;
     }
     let cnt = iovcnt as usize;
-    let mut raw_iovs = [0u8; 8 * 16];
-    if crate::usercopy::copy_from_user_safe_on_cpu(
+    let mut raw_iovs = [core::mem::MaybeUninit::<u8>::uninit(); 8 * 16];
+    if crate::usercopy::copy_from_user_uninit_on_cpu(
         cpu,
         pid,
         &mut raw_iovs[..cnt * 16],
@@ -7420,18 +7470,29 @@ pub(super) fn sys_preadv_fast_on_cpu(
         return None;
     }
     let mut iovs = [(0usize, 0usize); 8];
+    let mut seg_cnt = 0usize;
     let mut total = 0usize;
+    let raw_ptr = raw_iovs.as_ptr().cast::<u8>();
     for i in 0..cnt {
-        let base = usize::from_ne_bytes(raw_iovs[i * 16..i * 16 + 8].try_into().unwrap());
-        let len = usize::from_ne_bytes(raw_iovs[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+        // SAFETY: `copy_from_user_uninit_on_cpu` initialized `raw_iovs[..cnt * 16]`.
+        let base = unsafe { core::ptr::read_unaligned(raw_ptr.add(i * 16).cast::<usize>()) };
+        let len = unsafe { core::ptr::read_unaligned(raw_ptr.add(i * 16 + 8).cast::<usize>()) };
         if (len as isize) < 0 {
             return None;
+        }
+        if len == 0 {
+            continue;
         }
         total = total.checked_add(len)?;
         if total > 4096 {
             return None;
         }
-        iovs[i] = (base, len);
+        if seg_cnt > 0 && iovs[seg_cnt - 1].0.wrapping_add(iovs[seg_cnt - 1].1) == base {
+            iovs[seg_cnt - 1].1 += len;
+        } else {
+            iovs[seg_cnt] = (base, len);
+            seg_cnt += 1;
+        }
     }
     if total == 0 {
         return None;
@@ -7461,8 +7522,12 @@ pub(super) fn sys_preadv_fast_on_cpu(
                 // SAFETY: `try_pread_fast_uninit` initialized `stack[..n]`.
                 // lint-repr-c-copy: allow (raw initialized byte buffer, no struct padding)
                 let bytes = unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n) };
-                if crate::usercopy::copy_to_user_iov_on_cpu(cpu, pid, &iovs[..cnt], bytes).is_err()
-                {
+                let copy_res = if seg_cnt == 1 {
+                    crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, iovs[0].0 as *mut u8, bytes)
+                } else {
+                    crate::usercopy::copy_to_user_iov_on_cpu(cpu, pid, &iovs[..seg_cnt], bytes)
+                };
+                if copy_res.is_err() {
                     return Some(Err(SyscallError::EFAULT));
                 }
             }
@@ -7498,40 +7563,13 @@ pub(super) fn sys_pwritev_fast_on_cpu(
         return None;
     }
     let cnt = iovcnt as usize;
-    let mut raw_iovs = [0u8; 8 * 16];
-    if crate::usercopy::copy_from_user_safe_on_cpu(
-        cpu,
-        pid,
-        &mut raw_iovs[..cnt * 16],
-        iov_ptr as *const u8,
-    )
-    .is_err()
-    {
-        return None;
-    }
-    let mut iovs = [(0usize, 0usize); 8];
-    let mut total = 0usize;
-    for i in 0..cnt {
-        let base = usize::from_ne_bytes(raw_iovs[i * 16..i * 16 + 8].try_into().unwrap());
-        let len = usize::from_ne_bytes(raw_iovs[i * 16 + 8..i * 16 + 16].try_into().unwrap());
-        if (len as isize) < 0 {
-            return None;
-        }
-        total = total.checked_add(len)?;
-        if total > 4096 {
-            return None;
-        }
-        iovs[i] = (base, len);
-    }
-    if total == 0 {
-        return None;
-    }
     let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
-    let Ok(off) = crate::usercopy::copy_from_user_iov_uninit_on_cpu(
+    let Ok(Some(off)) = crate::usercopy::copy_from_user_iov_array_uninit_on_cpu(
         cpu,
         pid,
-        &mut stack[..total],
-        &iovs[..cnt],
+        iov_ptr as *const u8,
+        cnt,
+        &mut stack,
     ) else {
         return None;
     };
@@ -7580,7 +7618,14 @@ pub(super) fn sys_read_fast_on_cpu(
     }
     if count > 4096 {
         if count <= crate::unix_socket::UNIX_MAX_MSG_BYTES {
-            return sys_recvfrom_unix_fast_on_cpu(cpu, pid, fd, buf, count, 0);
+            let slot = crate::process::try_current_fast_leaf_slot()?;
+            let net_ns_id = cap::NamespaceId(slot.net_ns_id());
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            return sys_recvfrom_unix_fast_on_cpu(
+                cpu, pid, files_ptr, cap_ptr, net_ns_id, fd, buf, count, 0,
+            );
         }
         return None;
     }
@@ -8109,7 +8154,14 @@ pub(super) fn sys_write_fast_on_cpu(
     }
     if count > 4096 {
         if count <= crate::unix_socket::UNIX_MAX_MSG_BYTES {
-            return sys_sendto_unix_fast_on_cpu(cpu, pid, fd, buf, count, 0);
+            let slot = crate::process::try_current_fast_leaf_slot()?;
+            let net_ns_id = cap::NamespaceId(slot.net_ns_id());
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            return sys_sendto_unix_fast_on_cpu(
+                cpu, pid, files_ptr, cap_ptr, net_ns_id, fd, buf, count, 0,
+            );
         }
         return None;
     }

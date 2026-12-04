@@ -8700,7 +8700,7 @@ impl SocketTable {
         //
         // We use the socket creator's context for the policy decision, since
         // this is packet delivery (not a specific syscall caller context).
-        {
+        if !lsm::is_permissive_noop() {
             let mut ctx = self.ctx_from_socket(&sock);
             ctx.remote = ipv4_to_u64(src_ip.0);
             ctx.remote_port = src_port;
@@ -8720,6 +8720,79 @@ impl SocketTable {
         // "listener found".
         let _ = sock.enqueue_rx(src_ip, src_port, data, now_ticks);
         true
+    }
+
+    /// Fast-path direct IPv4 UDP loopback delivery (mirroring `tcp_send_loopback_fast`).
+    ///
+    /// Preserves firewall, conntrack, LSM, namespace, local-IP bind, and socket stats
+    /// invariants while bypassing IPv4/UDP wire serialization + checksum + loopback
+    /// NIC round-trip when both endpoints are bound local IPv4 UDP sockets.
+    /// Returns `Ok(None)` to fall back to the full wire path on unbound senders,
+    /// non-loopback destinations, firewall non-Accept verdicts, or missing listeners.
+    pub fn send_udp_v4_loopback_fast(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Result<Option<usize>, SocketError> {
+        if sock.domain != SocketDomain::Inet4
+            || sock.ty != SocketType::Dgram
+            || sock.proto != SocketProtocol::Udp
+            || !dst_ip.is_loopback()
+            || payload.len() > crate::udp::UDP_MAX_PAYLOAD
+        {
+            return Ok(None);
+        }
+        if sock.is_closed() {
+            return Err(SocketError::Closed);
+        }
+        let Some(src_port) = sock.local_port() else {
+            return Ok(None);
+        };
+        if !crate::stack::loopback_udp_direct_policy_check(
+            sock.net_ns_id.0,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+        ) {
+            return Ok(None);
+        }
+        if !lsm::is_permissive_noop() {
+            let mut ctx = self.ctx_from_socket(sock);
+            ctx.remote = ipv4_to_u64(dst_ip.0);
+            ctx.remote_port = dst_port;
+            ctx.cap = Some(cap_id);
+            hook_net_send(current, &ctx, payload.len())
+                .map_err(|_| SocketError::PermissionDenied)?;
+        }
+        let now_ticks = socket_wait_hooks_get_ticks().unwrap_or(0);
+        if !self.deliver_udp_for_dst(
+            sock.net_ns_id,
+            dst_ip,
+            dst_port,
+            src_ip,
+            src_port,
+            payload,
+            now_ticks,
+        ) {
+            return Ok(None);
+        }
+        crate::stack::loopback_udp_direct_commit(
+            sock.net_ns_id.0,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            payload.len(),
+            now_ticks,
+        );
+        self.commit_udp_send(sock, payload.len());
+        Ok(Some(payload.len()))
     }
 
     /// Close a socket, initiating TCP graceful shutdown if needed.

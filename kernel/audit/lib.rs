@@ -665,19 +665,86 @@ impl PreSerializedKeyedEvent {
         self.padded_len = padded_len;
     }
 
-    /// Single-pass keyed serialization + SHA-256 padding for staged batch drains
-    /// whose `prev_hash`, `id`, and `dropped` are already populated on `event`.
-    /// Reuses the pre-written `b"AUDIT-HMAC-SHA256-V1"` prefix in `self.buf[..20]`
-    /// without zero-filling and re-patching chain fields.
+    /// Single-pass keyed serialization + SHA-256 padding directly from a staged
+    /// [`PendingAuditEvent`] and assigned chain metadata (`id`, `dropped`,
+    /// `prev_hash`). Uses a bounds-check-free straight-line pointer fast path
+    /// for `AuditObject::None` (99.9%+ of syscall audit records).
     #[inline]
-    fn fill_from_event_with_chain(&mut self, event: &AuditEvent) {
-        let len = serialize_event_payload_after_prefix(&mut self.buf, 20, event.prev_hash, event);
-        self.buf[len] = 0x80;
+    fn fill_from_pending_with_chain(
+        &mut self,
+        pending: &PendingAuditEvent,
+        id: u64,
+        dropped: u64,
+        prev_hash: [u8; 32],
+    ) {
+        let len = if matches!(pending.object, AuditObject::None) && pending.subject.cap_id.is_none()
+        {
+            let arg_count = core::cmp::min(pending.arg_count as usize, MAX_ARGS);
+            // SAFETY: `self.buf` is 256 bytes (`MAX_SERIALIZED_EVENT_BYTES`);
+            // max write for `AuditObject::None` is `20 + 32 + 39 + 56 + 13 = 160` bytes,
+            // and `padded_len <= 192 <= 256`. Native x86-64 is little-endian.
+            unsafe {
+                let p = self.buf.as_mut_ptr();
+                // lint-repr-c-copy: allow (32-byte raw SHA-256 digest array into serialization buffer)
+                core::ptr::copy_nonoverlapping(prev_hash.as_ptr(), p.add(20), 32);
+                p.add(52).cast::<u64>().write_unaligned(id.to_le());
+                p.add(60)
+                    .cast::<u64>()
+                    .write_unaligned(pending.timestamp.to_le());
+                *p.add(68) = pending.kind as u8;
+                *p.add(69) = pending.outcome as u8;
+                p.add(70)
+                    .cast::<u32>()
+                    .write_unaligned(pending.subject.pid.to_le());
+                p.add(74)
+                    .cast::<u32>()
+                    .write_unaligned(pending.subject.uid.to_le());
+                p.add(78)
+                    .cast::<u32>()
+                    .write_unaligned(pending.subject.gid.to_le());
+                p.add(82).cast::<u64>().write_unaligned(0u64);
+                *p.add(90) = pending.arg_count;
+                let mut pos = 91usize;
+                let mut i = 0usize;
+                while i < arg_count {
+                    p.add(pos)
+                        .cast::<u64>()
+                        .write_unaligned(pending.args[i].to_le());
+                    pos += 8;
+                    i += 1;
+                }
+                p.add(pos)
+                    .cast::<u32>()
+                    .write_unaligned((pending.errno as u32).to_le());
+                p.add(pos + 4)
+                    .cast::<u64>()
+                    .write_unaligned(dropped.to_le());
+                *p.add(pos + 12) = 0;
+                pos + 13
+            }
+        } else {
+            serialize_pending_payload_after_prefix(
+                &mut self.buf,
+                20,
+                prev_hash,
+                id,
+                dropped,
+                pending,
+            )
+        };
         let padded_len = ((len + 9) + 63) & !63;
         debug_assert!(padded_len <= MAX_SERIALIZED_EVENT_BYTES);
-        self.buf[len + 1..padded_len - 8].fill(0);
-        let inner_bits = (64u64).wrapping_add(len as u64).wrapping_mul(8);
-        self.buf[padded_len - 8..padded_len].copy_from_slice(&inner_bits.to_be_bytes());
+        // SAFETY: `len < padded_len - 8 < padded_len <= 256`.
+        unsafe {
+            let p = self.buf.as_mut_ptr();
+            *p.add(len) = 0x80;
+            let zero_len = padded_len - 8 - (len + 1);
+            core::ptr::write_bytes(p.add(len + 1), 0, zero_len);
+            let inner_bits = (64u64).wrapping_add(len as u64).wrapping_mul(8);
+            p.add(padded_len - 8)
+                .cast::<u64>()
+                .write_unaligned(inner_bits.to_be());
+        }
         self.padded_len = padded_len;
     }
 
@@ -750,6 +817,113 @@ fn serialize_event_payload_after_prefix(
 
     // Object
     match &event.object {
+        AuditObject::None => {
+            buf[pos] = 0;
+            pos += 1;
+        }
+        AuditObject::Path {
+            inode,
+            mode,
+            path_hash,
+        } => {
+            buf[pos] = 1;
+            buf[pos + 1..pos + 9].copy_from_slice(&inode.to_le_bytes());
+            buf[pos + 9..pos + 13].copy_from_slice(&mode.to_le_bytes());
+            buf[pos + 13..pos + 21].copy_from_slice(&path_hash.to_le_bytes());
+            pos += 21;
+        }
+        AuditObject::Endpoint { id } => {
+            buf[pos] = 2;
+            buf[pos + 1..pos + 9].copy_from_slice(&id.to_le_bytes());
+            pos += 9;
+        }
+        AuditObject::Process { pid, signal } => {
+            buf[pos] = 3;
+            buf[pos + 1..pos + 5].copy_from_slice(&pid.to_le_bytes());
+            buf[pos + 5..pos + 9].copy_from_slice(&signal.unwrap_or(0).to_le_bytes());
+            pos += 9;
+        }
+        AuditObject::Capability { cap_id } => {
+            buf[pos] = 4;
+            buf[pos + 1..pos + 9].copy_from_slice(&cap_id.to_le_bytes());
+            pos += 9;
+        }
+        AuditObject::Socket {
+            proto,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+        } => {
+            buf[pos] = 5;
+            buf[pos + 1] = *proto;
+            buf[pos + 2..pos + 10].copy_from_slice(&local_addr.to_le_bytes());
+            buf[pos + 10..pos + 12].copy_from_slice(&local_port.to_le_bytes());
+            buf[pos + 12..pos + 20].copy_from_slice(&remote_addr.to_le_bytes());
+            buf[pos + 20..pos + 22].copy_from_slice(&remote_port.to_le_bytes());
+            pos += 22;
+        }
+        AuditObject::Memory { vaddr, size, prot } => {
+            buf[pos] = 6;
+            buf[pos + 1..pos + 9].copy_from_slice(&vaddr.to_le_bytes());
+            buf[pos + 9..pos + 17].copy_from_slice(&size.to_le_bytes());
+            buf[pos + 17..pos + 21].copy_from_slice(&prot.to_le_bytes());
+            pos += 21;
+        }
+        AuditObject::Namespace {
+            ns_id,
+            ns_type,
+            parent_id,
+        } => {
+            buf[pos] = 7;
+            buf[pos + 1..pos + 9].copy_from_slice(&ns_id.to_le_bytes());
+            buf[pos + 9..pos + 13].copy_from_slice(&ns_type.to_le_bytes());
+            buf[pos + 13..pos + 21].copy_from_slice(&parent_id.to_le_bytes());
+            pos += 21;
+        }
+    }
+
+    pos
+}
+
+#[inline]
+fn serialize_pending_payload_after_prefix(
+    buf: &mut [u8; MAX_SERIALIZED_EVENT_BYTES],
+    mut pos: usize,
+    prev_hash: [u8; 32],
+    id: u64,
+    dropped: u64,
+    pending: &PendingAuditEvent,
+) -> usize {
+    buf[pos..pos + 32].copy_from_slice(&prev_hash);
+    pos += 32;
+
+    // Fixed 39-byte metadata + subject header
+    buf[pos..pos + 8].copy_from_slice(&id.to_le_bytes());
+    buf[pos + 8..pos + 16].copy_from_slice(&pending.timestamp.to_le_bytes());
+    buf[pos + 16] = pending.kind as u8;
+    buf[pos + 17] = pending.outcome as u8;
+    buf[pos + 18..pos + 22].copy_from_slice(&pending.subject.pid.to_le_bytes());
+    buf[pos + 22..pos + 26].copy_from_slice(&pending.subject.uid.to_le_bytes());
+    buf[pos + 26..pos + 30].copy_from_slice(&pending.subject.gid.to_le_bytes());
+    buf[pos + 30..pos + 38].copy_from_slice(&pending.subject.cap_id.unwrap_or(0).to_le_bytes());
+    buf[pos + 38] = pending.arg_count;
+    pos += 39;
+
+    // Arguments (0..=MAX_ARGS)
+    let arg_count = core::cmp::min(pending.arg_count as usize, MAX_ARGS);
+    for &arg in &pending.args[..arg_count] {
+        buf[pos..pos + 8].copy_from_slice(&arg.to_le_bytes());
+        pos += 8;
+    }
+
+    // Error and dropped count
+    buf[pos..pos + 4].copy_from_slice(&(pending.errno as u32).to_le_bytes());
+    buf[pos + 4..pos + 12].copy_from_slice(&dropped.to_le_bytes());
+    pos += 12;
+
+    // Object
+    match &pending.object {
         AuditObject::None => {
             buf[pos] = 0;
             pos += 1;
@@ -1303,7 +1477,8 @@ impl AuditRing {
     }
 
     /// Push a staged per-CPU event inside an active [`ShaNiBatchToken`], reusing
-    /// the caller's `preser` and `sw_scratch` buffers across the entire drain batch.
+    /// the caller's `preser` and optional `sw_scratch` buffers across the entire
+    /// drain batch.
     #[inline]
     fn push_staged_in_session(
         &mut self,
@@ -1311,9 +1486,10 @@ impl AuditRing {
         preser: &mut PreSerializedKeyedEvent,
         token: Option<&kernel_crypto::sha256::ShaNiBatchToken<'_>>,
         sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
-        sw_scratch: &mut kernel_crypto::sha256::SwHmacBatchScratch,
+        sw_scratch: &mut Option<kernel_crypto::sha256::SwHmacBatchScratch>,
     ) -> bool {
-        if self.buf.is_empty() {
+        let cap = self.buf.len();
+        if cap == 0 {
             return false;
         }
         if !self.hmac_key.is_set() {
@@ -1321,47 +1497,87 @@ impl AuditRing {
             return false;
         }
 
-        if self.len == self.buf.len() {
+        let tail = if self.len == cap {
             self.dropped_total = self.dropped_total.saturating_add(1);
             self.dropped_since_snapshot = self.dropped_since_snapshot.saturating_add(1);
             self.dropped_pending = self.dropped_pending.saturating_add(1);
-            self.head = (self.head + 1) % self.buf.len();
-            self.len -= 1;
-        }
+            let old_head = self.head;
+            let next_head = old_head + 1;
+            self.head = if next_head == cap { 0 } else { next_head };
+            old_head
+        } else {
+            let sum = self.head + self.len;
+            self.len += 1;
+            if sum >= cap {
+                sum - cap
+            } else {
+                sum
+            }
+        };
 
-        let tail = (self.head + self.len) % self.buf.len();
         let id = self.next_id;
         self.next_id = id.wrapping_add(1);
         let prev_hash = self.prev_hash;
         let dropped = core::mem::take(&mut self.dropped_pending);
-        let slot = self.buf[tail].insert(AuditEvent {
-            id,
-            timestamp: pending.timestamp,
-            kind: pending.kind,
-            outcome: pending.outcome,
-            subject: pending.subject,
-            object: pending.object,
-            args: pending.args,
-            arg_count: pending.arg_count,
-            errno: pending.errno,
-            dropped,
-            prev_hash,
-            hash: [0u8; 32],
-        });
 
-        preser.fill_from_event_with_chain(slot);
-        let (hash, used_sha_ni) = Sha256::hmac_from_midstates_padded_with_session_sw_batch(
-            &self.hmac_key.ipad_state,
-            &self.hmac_key.opad_state,
-            preser.padded_bytes(),
-            token,
-            sha_scratch,
-            sw_scratch,
-        );
-        slot.hash = hash;
+        preser.fill_from_pending_with_chain(pending, id, dropped, prev_hash);
+        let mut used_sha_ni = false;
+        let mut hash = [0u8; 32];
+        if let Some(t) = token {
+            if t.try_hmac_from_midstates_padded_into(
+                &self.hmac_key.ipad_state,
+                &self.hmac_key.opad_state,
+                preser.padded_bytes(),
+                &mut hash,
+                sha_scratch,
+            ) {
+                used_sha_ni = true;
+            }
+        }
+        if !used_sha_ni {
+            let sw = sw_scratch.get_or_insert_with(kernel_crypto::sha256::SwHmacBatchScratch::new);
+            let (out, u) = Sha256::hmac_from_midstates_padded_with_session_sw_batch(
+                &self.hmac_key.ipad_state,
+                &self.hmac_key.opad_state,
+                preser.padded_bytes(),
+                None,
+                sha_scratch,
+                sw,
+            );
+            hash = out;
+            used_sha_ni = u;
+        }
+
+        if let Some(slot) = self.buf[tail].as_mut() {
+            slot.id = id;
+            slot.timestamp = pending.timestamp;
+            slot.kind = pending.kind;
+            slot.outcome = pending.outcome;
+            slot.subject = pending.subject;
+            slot.object = pending.object;
+            slot.args = pending.args;
+            slot.arg_count = pending.arg_count;
+            slot.errno = pending.errno;
+            slot.dropped = dropped;
+            slot.prev_hash = prev_hash;
+            slot.hash = hash;
+        } else {
+            self.buf[tail] = Some(AuditEvent {
+                id,
+                timestamp: pending.timestamp,
+                kind: pending.kind,
+                outcome: pending.outcome,
+                subject: pending.subject,
+                object: pending.object,
+                args: pending.args,
+                arg_count: pending.arg_count,
+                errno: pending.errno,
+                dropped,
+                prev_hash,
+                hash,
+            });
+        }
         self.prev_hash = hash;
-
-        self.len += 1;
         self.content_version = self.content_version.wrapping_add(1);
         used_sha_ni
     }
@@ -2855,11 +3071,12 @@ where
     let next_t = t.wrapping_add(1) & AUDIT_TAIL_MASK;
     meta.prod_state
         .store((next_t << 2) | AUDIT_TAG_MARKED, Ordering::Release);
-    // Single-IPI watermark kick: wake an idle peer once at depth 16 (and retry
-    // every 64 events only if no idle peer is currently active draining), so we
-    // never pay KVM IPI VM-exits while a helper CPU is already streaming.
+    // Single-IPI watermark kick: wake an idle peer once at depth 128 (and retry
+    // every 256 events only if no idle peer is currently active draining), so
+    // short bursts stay 100% L1-local and active streaming batches >= 128 events
+    // per quantum without cross-core cache-line ping-pong.
     let depth = next_t.wrapping_sub(h) & AUDIT_TAIL_MASK;
-    if (depth & 63) == 16 && !BG_DRAIN_ACTIVE.load(Ordering::Acquire) {
+    if (depth & 255) == 128 && !BG_DRAIN_ACTIVE.load(Ordering::Acquire) {
         maybe_request_background_drain(cpu);
     }
     true
@@ -2914,15 +3131,23 @@ pub fn try_background_drain() {
     }
     let _active_guard = BgDrainActiveGuard;
 
-    // Adaptive burst drain: stay awake streaming in bounded 128-event IRQ-off
-    // quantums while `!need_resched`, releasing `AUDIT_RING` between quantums
-    // so timer IRQs, TLB shootdowns, and `snapshot()`/`export()` never starve.
-    const IDLE_POLL_SPINS: usize = 3_000;
+    // Paced burst drain: stream in bounded 1024-event IRQ-off quantums while
+    // `!need_resched`, releasing `AUDIT_RING` between quantums so timer IRQs,
+    // TLB shootdowns, and `snapshot()`/`export()` never starve. When we catch
+    // up to the producer's tail (`drained_to_tail == true`), leave
+    // `PENDING_CPU_MASK` set and pause briefly WITHOUT touching `prod_state` or
+    // `AUDIT_ACCEPT_SEQ` so the producer accumulates the next ~100-200 events in
+    // its local L1 cache with zero cross-core MESI RFO contention. Once the
+    // producer goes quiet (`committed == 0`), run one final `clear_if_empty`
+    // pass to clear `PENDING_CPU_MASK` cleanly before returning to `hlt`.
+    #[cfg(target_os = "none")]
+    const PACE_PAUSE_SPINS: usize = 256;
+    #[cfg(not(target_os = "none"))]
+    const PACE_PAUSE_SPINS: usize = 16;
     const CONTEND_RETRY_SPINS: usize = 32;
-    const BG_QUANTUM_EVENTS: usize = 512;
-    let mut idle_spins = 0usize;
+    const BG_QUANTUM_EVENTS: usize = 2048;
     let mut contend_spins = 0usize;
-    let mut drained_any = false;
+    let mut quiet_passes = 0usize;
     let mut sha_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
     let mut used_sha_ni_any = false;
 
@@ -2936,31 +3161,53 @@ pub fn try_background_drain() {
             break;
         }
         if PENDING_CPU_MASK.load(Ordering::Acquire) == 0 {
-            if !drained_any || idle_spins >= IDLE_POLL_SPINS {
-                break;
-            }
-            idle_spins += 1;
-            core::hint::spin_loop();
-            continue;
+            break;
         }
-        idle_spins = 0;
+        let clear_if_empty = quiet_passes >= 1;
         let step = without_interrupts_if_bare_metal(|| {
             let Some(mut ring_guard) = AUDIT_RING.0.try_lock() else {
                 return None;
             };
             let Some(ref mut ring) = *ring_guard else {
-                return Some(false);
+                return Some((false, 0usize, true));
             };
-            let used = drain_all_per_cpu_locked_bounded(ring, &mut sha_scratch, BG_QUANTUM_EVENTS);
-            Some(used)
+            let res = drain_all_per_cpu_locked_bounded_ex(
+                ring,
+                &mut sha_scratch,
+                BG_QUANTUM_EVENTS,
+                clear_if_empty,
+            );
+            Some(res)
         });
         match step {
-            Some(used) => {
+            Some((used, committed, drained_to_tail)) => {
                 if used {
                     used_sha_ni_any = true;
                 }
-                drained_any = true;
                 contend_spins = 0;
+                if committed == 0 {
+                    if clear_if_empty {
+                        break;
+                    }
+                    quiet_passes += 1;
+                } else {
+                    quiet_passes = 0;
+                }
+                if drained_to_tail {
+                    // Caught up to producer: pause briefly without touching
+                    // `AUDIT_ACCEPT_SEQ` or `prod_state` so producer runs L1-hot.
+                    for _i in 0..PACE_PAUSE_SPINS {
+                        core::hint::spin_loop();
+                        #[cfg(target_os = "none")]
+                        if (_i & 63) == 63
+                            && cpu_local::current_cpu()
+                                .need_resched
+                                .load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                    }
+                }
             }
             None => {
                 contend_spins += 1;
@@ -3014,7 +3261,8 @@ fn drain_all_per_cpu_with_token_bounded(
     token: Option<&kernel_crypto::sha256::ShaNiBatchToken<'_>>,
     sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
     max_events: usize,
-) -> bool {
+    clear_if_empty: bool,
+) -> (bool, usize, bool) {
     // SeqCst capture boundary: pairs with `PENDING_CPU_MASK.fetch_or(SeqCst)`
     // preceding `AUDIT_ACCEPT_SEQ.fetch_add(SeqCst)` inside `PER_CPU_AUDIT[c]`.
     // Every event whose `accept_seq < cutoff_seq` is guaranteed to have its CPU
@@ -3022,12 +3270,12 @@ fn drain_all_per_cpu_with_token_bounded(
     let cutoff_seq = AUDIT_ACCEPT_SEQ.load(Ordering::SeqCst);
     let mut active_mask = PENDING_CPU_MASK.load(Ordering::SeqCst);
     if active_mask == 0 || max_events == 0 {
-        return false;
+        return (false, 0, true);
     }
 
     // Zero-copy streaming fast path when exactly one CPU has staged events:
     // its ring is already strictly ascending in `accept_seq`, so stream
-    // directly from `PER_CPU_AUDIT` and publish `meta.head` every 16 events so
+    // directly from `PER_CPU_AUDIT` and publish `meta.head` every 32 events so
     // the producer immediately regains free slots while SHA-NI hashes the rest.
     if active_mask & (active_mask - 1) == 0 {
         let cpu = active_mask.trailing_zeros() as usize;
@@ -3045,8 +3293,16 @@ fn drain_all_per_cpu_with_token_bounded(
         let mut used_sha_ni = false;
         let mut committed = 0usize;
         let mut preser = PreSerializedKeyedEvent::new_reusable();
-        let mut sw_scratch = kernel_crypto::sha256::SwHmacBatchScratch::new();
+        let mut sw_scratch: Option<kernel_crypto::sha256::SwHmacBatchScratch> = None;
         while cur != observed_tail && committed < max_events {
+            // Prefetch 4 slots ahead (both 64B cache lines of the 112B slot)
+            // to hide cross-core HITM fetch latency behind SHA-NI execution.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let pf = ring_ptr.add((cur.wrapping_add(4)) & mask).cast::<i8>();
+                core::arch::x86_64::_mm_prefetch(pf, core::arch::x86_64::_MM_HINT_T0);
+                core::arch::x86_64::_mm_prefetch(pf.add(64), core::arch::x86_64::_MM_HINT_T0);
+            }
             // SAFETY: `cur` is strictly inside `[head, observed_tail)` published
             // by CPU `cpu` before `prod_state` Release, synchronized by Acquire
             // above. `AUDIT_RING` guarantees a single consumer.
@@ -3066,7 +3322,8 @@ fn drain_all_per_cpu_with_token_bounded(
         if committed > 0 {
             meta.head.store(cur, Ordering::Release);
         }
-        if cur == observed_tail {
+        let drained_to_tail = cur == observed_tail;
+        if drained_to_tail && clear_if_empty {
             if meta
                 .prod_state
                 .compare_exchange(
@@ -3082,7 +3339,7 @@ fn drain_all_per_cpu_with_token_bounded(
                     .store((cur << 2) | AUDIT_TAG_UNMARKED, Ordering::Release);
             }
         }
-        return used_sha_ni;
+        return (used_sha_ni, committed, drained_to_tail);
     }
 
     // Zero-copy in-place multi-CPU k-way merge: `AUDIT_RING` guarantees a
@@ -3111,12 +3368,16 @@ fn drain_all_per_cpu_with_token_bounded(
         if cur != observed_tail {
             let (ring_ptr, cap) = per_cpu_ring_buf(cpu);
             // SAFETY: `cur` is inside `[head, observed_tail)` owned by consumer.
-            let seq = unsafe { (*ring_ptr.add(cur & (cap - 1))).assume_init_ref().accept_seq };
+            let seq = unsafe {
+                (*ring_ptr.add(cur & (cap - 1)))
+                    .assume_init_ref()
+                    .accept_seq
+            };
             if seq < cutoff_seq {
                 head_seqs[cpu] = seq;
                 remaining_mask |= 1u64 << cpu;
             }
-        } else {
+        } else if clear_if_empty {
             // Queue already empty: clear mask bit if producer is idle at `cur`.
             if meta
                 .prod_state
@@ -3135,13 +3396,13 @@ fn drain_all_per_cpu_with_token_bounded(
         }
     }
     if remaining_mask == 0 {
-        return false;
+        return (false, 0, true);
     }
 
     let mut used_sha_ni = false;
     let mut total_committed = 0usize;
     let mut preser = PreSerializedKeyedEvent::new_reusable();
-    let mut sw_scratch = kernel_crypto::sha256::SwHmacBatchScratch::new();
+    let mut sw_scratch: Option<kernel_crypto::sha256::SwHmacBatchScratch> = None;
     while remaining_mask != 0 && total_committed < max_events {
         let mut scan = remaining_mask;
         let mut best_cpu = 0usize;
@@ -3187,7 +3448,7 @@ fn drain_all_per_cpu_with_token_bounded(
             cur = cur.wrapping_add(1) & AUDIT_TAIL_MASK;
             total_committed += 1;
             committed_per_cpu[best_cpu] += 1;
-            if (committed_per_cpu[best_cpu] & 15) == 0 {
+            if (committed_per_cpu[best_cpu] & 31) == 0 {
                 meta.head.store(cur, Ordering::Release);
             }
         }
@@ -3204,6 +3465,7 @@ fn drain_all_per_cpu_with_token_bounded(
     }
 
     // Publish final `head` for every touched CPU and clear empty `PENDING_CPU_MASK` bits.
+    let drained_to_tail = remaining_mask == 0;
     while active_mask != 0 {
         let cpu = active_mask.trailing_zeros() as usize;
         active_mask &= active_mask - 1;
@@ -3212,7 +3474,7 @@ fn drain_all_per_cpu_with_token_bounded(
         if committed_per_cpu[cpu] > 0 {
             meta.head.store(cur, Ordering::Release);
         }
-        if cur == tails[cpu] && committed_per_cpu[cpu] > 0 {
+        if clear_if_empty && cur == tails[cpu] && committed_per_cpu[cpu] > 0 {
             if meta
                 .prod_state
                 .compare_exchange(
@@ -3229,7 +3491,7 @@ fn drain_all_per_cpu_with_token_bounded(
             }
         }
     }
-    used_sha_ni
+    (used_sha_ni, total_committed, drained_to_tail)
 }
 
 #[inline]
@@ -3238,18 +3500,19 @@ fn drain_all_per_cpu_with_token(
     token: Option<&kernel_crypto::sha256::ShaNiBatchToken<'_>>,
     sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
 ) -> bool {
-    drain_all_per_cpu_with_token_bounded(ring, token, sha_scratch, usize::MAX)
+    drain_all_per_cpu_with_token_bounded(ring, token, sha_scratch, usize::MAX, true).0
 }
 
 /// Convenience wrapper entering a scoped SHA-NI batch only when pending CPUs
 /// exist and HMAC keying is active.
-fn drain_all_per_cpu_locked_bounded(
+fn drain_all_per_cpu_locked_bounded_ex(
     ring: &mut AuditRing,
     sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
     max_events: usize,
-) -> bool {
+    clear_if_empty: bool,
+) -> (bool, usize, bool) {
     if PENDING_CPU_MASK.load(Ordering::Acquire) == 0 {
-        return false;
+        return (false, 0, true);
     }
     if ring.hmac_key.is_set() {
         // SAFETY: Caller holds `AUDIT_RING` under `interrupts::without_interrupts`.
@@ -3259,12 +3522,27 @@ fn drain_all_per_cpu_locked_bounded(
         // touching `CR0.TS`/`CR0.EM`.
         unsafe {
             kernel_crypto::sha256::with_sha_ni_batch_irqs_disabled(|token| {
-                drain_all_per_cpu_with_token_bounded(ring, token, sha_scratch, max_events)
+                drain_all_per_cpu_with_token_bounded(
+                    ring,
+                    token,
+                    sha_scratch,
+                    max_events,
+                    clear_if_empty,
+                )
             })
         }
     } else {
-        drain_all_per_cpu_with_token_bounded(ring, None, sha_scratch, max_events)
+        drain_all_per_cpu_with_token_bounded(ring, None, sha_scratch, max_events, clear_if_empty)
     }
+}
+
+#[inline]
+fn drain_all_per_cpu_locked_bounded(
+    ring: &mut AuditRing,
+    sha_scratch: &mut core::mem::MaybeUninit<kernel_crypto::sha256::ShaNiScratch>,
+    max_events: usize,
+) -> bool {
+    drain_all_per_cpu_locked_bounded_ex(ring, sha_scratch, max_events, true).0
 }
 
 #[inline]
@@ -3651,9 +3929,9 @@ fn emit_syscall_fast_inner(
         }
     };
     if BG_DRAIN_ACTIVE.load(Ordering::Acquire) {
-        for iter in 0..4096usize {
+        for iter in 0..65536usize {
             core::hint::spin_loop();
-            if (iter & 15) == 15 {
+            if (iter & 3) == 3 {
                 if try_stage_again() {
                     return Ok(());
                 }
@@ -3783,9 +4061,9 @@ pub fn emit(
         // `meta.head` every 16 events), wait briefly for free slots instead of
         // stealing `AUDIT_RING.lock()` and serializing producer + consumer.
         if BG_DRAIN_ACTIVE.load(Ordering::Acquire) {
-            for iter in 0..4096usize {
+            for iter in 0..65536usize {
                 core::hint::spin_loop();
-                if (iter & 15) == 15 {
+                if (iter & 3) == 3 {
                     if try_stage_local(&pending) {
                         return Ok(());
                     }

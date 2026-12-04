@@ -149,12 +149,8 @@ where
         })
     }?;
     if audit::is_active() {
-        let subject = audit::AuditSubject::new(
-            pid as u32,
-            euid_egid as u32,
-            (euid_egid >> 32) as u32,
-            None,
-        );
+        let subject =
+            audit::AuditSubject::new(pid as u32, euid_egid as u32, (euid_egid >> 32) as u32, None);
         let _ = audit::emit_capability_event(
             audit::AuditOutcome::Success,
             subject,

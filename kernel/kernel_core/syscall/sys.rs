@@ -357,6 +357,48 @@ pub(super) fn normalize_affinity_mask(mask: u64) -> Result<u64, SyscallError> {
 /// # E.5 Implementation Notes
 /// If the target process is currently running on a CPU not in the new mask,
 /// a reschedule is triggered to migrate it to an allowed CPU.
+/// Tier-1 fast-leaf `sched_setaffinity(203)` for self no-op mask updates
+/// (`pid == 0 || pid == ns_tgid || pid == ns_tid` and normalized mask equals
+/// cached `slot.allowed_cpus()`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_sched_setaffinity_self_fast_on_cpu(
+    cpu: usize,
+    cur_pid: ProcessId,
+    ns_tgid: u64,
+    ns_tid: u64,
+    cached_allowed_cpus: u64,
+    target_pid: i32,
+    cpusetsize: usize,
+    mask: *const u8,
+) -> Option<SyscallResult> {
+    if mask.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    if cpusetsize < core::mem::size_of::<u64>() {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let is_self = target_pid == 0
+        || (target_pid > 0
+            && (target_pid as u64 == ns_tid || (ns_tgid != 0 && target_pid as u64 == ns_tgid)));
+    if !is_self {
+        return None;
+    }
+    let mut mask_bytes = [0u8; 8];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, cur_pid, &mut mask_bytes, mask).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let new_mask = match normalize_affinity_mask(u64::from_ne_bytes(mask_bytes)) {
+        Ok(m) => m,
+        Err(e) => return Some(Err(e)),
+    };
+    if new_mask == cached_allowed_cpus {
+        Some(Ok(0))
+    } else {
+        None
+    }
+}
+
 pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8) -> SyscallResult {
     use core::mem::size_of;
 
@@ -410,6 +452,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         // and may now have to steal it. Publish under the PCB lock, after
         // the mask is written.
         crate::process::note_publication(target_pid);
+        crate::process::bump_syscall_slow_event_seq();
     }
     let is_on_cpu = proc.on_cpu.load(core::sync::atomic::Ordering::Acquire);
     drop(proc);
@@ -1760,10 +1803,8 @@ pub(super) fn sys_getcpu_on_cpu(
     let node_id = 0u32;
 
     if !cpu_ptr.is_null() && !node_ptr.is_null() {
-        crate::usercopy::copy_to_user_u32_pair_on_cpu(
-            cpu, pid, cpu_ptr, cpu_id, node_ptr, node_id,
-        )
-        .map_err(|_| SyscallError::EFAULT)?;
+        crate::usercopy::copy_to_user_u32_pair_on_cpu(cpu, pid, cpu_ptr, cpu_id, node_ptr, node_id)
+            .map_err(|_| SyscallError::EFAULT)?;
         return Ok(0);
     }
     if !cpu_ptr.is_null() {

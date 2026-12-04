@@ -2424,6 +2424,22 @@ impl MqFile {
         }
     }
 
+    pub fn from_arc(
+        mq_id: u64,
+        mq: alloc::sync::Arc<crate::ipc_sysv::PosixMq>,
+        readable: bool,
+        writable: bool,
+        nonblock: bool,
+    ) -> Self {
+        Self {
+            mq_id,
+            mq: Some(mq),
+            readable,
+            writable,
+            nonblock: core::sync::atomic::AtomicBool::new(nonblock),
+        }
+    }
+
     #[inline]
     pub fn is_nonblock(&self) -> bool {
         self.nonblock.load(core::sync::atomic::Ordering::Acquire)
@@ -2562,7 +2578,7 @@ impl crate::process::FileOps for MqFile {
 
 impl Drop for MqFile {
     fn drop(&mut self) {
-        crate::ipc_sysv::mq_release_handle(self.mq_id);
+        crate::ipc_sysv::mq_release_handle_arc(self.mq_id, self.mq.take());
     }
 }
 

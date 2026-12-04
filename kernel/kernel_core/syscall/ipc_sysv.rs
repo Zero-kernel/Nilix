@@ -722,8 +722,8 @@ pub(super) fn sys_mq_open(
         .map_err(|_| SyscallError::ENOMEM)?;
     let fd_reservation = FdPublicationReservation::try_new(proc_arc, cloexec)?;
 
-    let mq_id = with_user_path_str(name, |name_str| {
-        ipc_sysv::mq_open(
+    let (mq_id, mq_arc) = with_user_path_str(name, |name_str| {
+        ipc_sysv::mq_open_arc(
             auth.ipc_ns_id,
             name_str,
             oflag_u32,
@@ -736,7 +736,9 @@ pub(super) fn sys_mq_open(
         )
     })?;
 
-    let desc = descriptor.finalize(MqFile::new(mq_id, readable, writable, nonblock));
+    let desc = descriptor.finalize(MqFile::from_arc(
+        mq_id, mq_arc, readable, writable, nonblock,
+    ));
     match fd_reservation.install(desc) {
         Ok(fd) => Ok(fd as usize),
         Err(desc) => {
@@ -845,6 +847,7 @@ pub(super) fn sys_mq_notify(mqdes: i32, sevp: *const u8) -> SyscallResult {
 pub(super) fn sys_semop_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    ipc_ns_id: u64,
     tgid: usize,
     euid: u32,
     egid: u32,
@@ -860,16 +863,12 @@ pub(super) fn sys_semop_fast_on_cpu(
     if !timeout.is_null() && copy_user_timespec_rel_ns(timeout).is_err() {
         return None;
     }
-    let op: Sembuf = match copy_from_user_struct(sops) {
-        Ok(o) => o,
-        Err(e) => return Some(Err(e)),
-    };
-    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-        if !proc.user_ns.is_root() {
-            return None;
-        }
-        Some(proc.ipc_ns.id().raw())
-    })??;
+    let mut raw = [0u8; core::mem::size_of::<Sembuf>()];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw, sops).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    // lint-repr-c-copy: allow (Sembuf is 6B Linux ABI struct)
+    let op: Sembuf = unsafe { core::ptr::read_unaligned(raw.as_ptr().cast::<Sembuf>()) };
     ipc_sysv::try_sem_op_single_nonblock(ipc_ns_id, semid, op, tgid, euid, egid, has_cap_ipc_owner)
         .map(|r| r.map(|()| 0))
 }
@@ -880,6 +879,7 @@ pub(super) fn sys_semop_fast_on_cpu(
 pub(super) fn sys_msgsnd_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    ipc_ns_id: u64,
     tgid: usize,
     euid: u32,
     egid: u32,
@@ -892,36 +892,19 @@ pub(super) fn sys_msgsnd_fast_on_cpu(
     if msgp.is_null() || msgsz > ipc_sysv::INLINE_IPC_PAYLOAD_CAP {
         return None;
     }
-    let mut mtype_bytes = [0u8; 8];
-    if copy_from_user_slice(msgp, &mut mtype_bytes).is_err() {
+    let total = 8 + msgsz;
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 8 + ipc_sysv::INLINE_IPC_PAYLOAD_CAP];
+    if crate::usercopy::copy_from_user_uninit_on_cpu(cpu, pid, &mut stack[..total], msgp).is_err() {
         return Some(Err(SyscallError::EFAULT));
     }
-    let mtype = i64::from_ne_bytes(mtype_bytes);
+    // SAFETY: `copy_from_user_uninit_on_cpu` initialized `stack[..total]`.
+    // lint-repr-c-copy: allow (raw initialized byte staging buffer)
+    let raw = unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), total) };
+    let mtype = i64::from_ne_bytes(raw[..8].try_into().unwrap());
     if mtype <= 0 {
         return Some(Err(SyscallError::EINVAL));
     }
-    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); ipc_sysv::INLINE_IPC_PAYLOAD_CAP];
-    let payload_slice: &[u8] = if msgsz > 0 {
-        let Some(data_ptr) = (msgp as usize).checked_add(8) else {
-            return Some(Err(SyscallError::EFAULT));
-        };
-        if crate::usercopy::copy_from_user_uninit(&mut stack[..msgsz], data_ptr as *const u8)
-            .is_err()
-        {
-            return Some(Err(SyscallError::EFAULT));
-        }
-        // SAFETY: `copy_from_user_uninit` initialized `stack[..msgsz]`.
-        // lint-repr-c-copy: allow (raw initialized byte buffer)
-        unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), msgsz) }
-    } else {
-        &[]
-    };
-    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-        if !proc.user_ns.is_root() {
-            return None;
-        }
-        Some(proc.ipc_ns.id().raw())
-    })??;
+    let payload_slice = &raw[8..total];
     ipc_sysv::try_msg_send_nonblock(
         ipc_ns_id,
         msqid,
@@ -942,6 +925,7 @@ pub(super) fn sys_msgsnd_fast_on_cpu(
 pub(super) fn sys_msgrcv_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    ipc_ns_id: u64,
     tgid: usize,
     euid: u32,
     egid: u32,
@@ -952,18 +936,15 @@ pub(super) fn sys_msgrcv_fast_on_cpu(
     msgtyp: i64,
     msgflg: i32,
 ) -> Option<SyscallResult> {
-    if msgp.is_null() || msgsz > ipc_sysv::MSG_HARD_QBYTES {
+    if msgp.is_null() || msgsz > ipc_sysv::INLINE_IPC_PAYLOAD_CAP {
         return None;
     }
-    let ipc_ns_id = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-        if !proc.user_ns.is_root() {
-            return None;
-        }
-        Some(proc.ipc_ns.id().raw())
-    })??;
-    let res = ipc_sysv::try_msg_recv_nonblock(
+    let mut out_buf =
+        [core::mem::MaybeUninit::<u8>::uninit(); 8 + ipc_sysv::INLINE_IPC_PAYLOAD_CAP];
+    let res = ipc_sysv::try_msg_recv_nonblock_into(
         ipc_ns_id,
         msqid,
+        &mut out_buf[8..8 + ipc_sysv::INLINE_IPC_PAYLOAD_CAP],
         msgsz,
         msgtyp,
         msgflg,
@@ -973,25 +954,145 @@ pub(super) fn sys_msgrcv_fast_on_cpu(
         has_cap_ipc_owner,
     )?;
     match res {
-        Ok((mtype, data)) => {
-            if let Err(e) = copy_to_user_slice(msgp, &mtype.to_ne_bytes()) {
-                return Some(Err(e));
+        Ok((mtype, copy_len)) => {
+            let mtype_bytes = mtype.to_ne_bytes();
+            // SAFETY: writing 8 initialized bytes to `out_buf[..8]`.
+            // lint-repr-c-copy: allow (8-byte native i64 mtype header into raw byte staging buffer)
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    mtype_bytes.as_ptr(),
+                    out_buf.as_mut_ptr().cast::<u8>(),
+                    8,
+                );
             }
-            if !data.is_empty() {
-                let Some(data_ptr) = (msgp as usize).checked_add(8) else {
-                    return Some(Err(SyscallError::EFAULT));
-                };
-                if let Err(e) = copy_to_user_slice(data_ptr as *mut u8, data.as_slice()) {
-                    return Some(Err(e));
-                }
+            let total = 8 + copy_len;
+            // SAFETY: `out_buf[..total]` is fully initialized (`8` header + `copy_len` payload).
+            // lint-repr-c-copy: allow (raw initialized byte staging buffer)
+            let raw = unsafe { core::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), total) };
+            if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, msgp, raw).is_err() {
+                return Some(Err(SyscallError::EFAULT));
             }
-            Some(Ok(data.len()))
+            Some(Ok(copy_len))
         }
         Err(e) => Some(Err(e)),
     }
 }
 
-/// Fast-leaf `mq_timedsend(242)` via `files_ptr` (zero heap alloc for `<= 256B`).
+/// Fast-leaf `mq_open(240)` (zero `Process.lock()`, single `AdmittedString`, `MQ_RECYCLE_POOL`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_mq_open_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    ipc_ns_id: u64,
+    files_ptr: usize,
+    fs_ptr: usize,
+    rlim_nofile_cur: u32,
+    euid: u32,
+    egid: u32,
+    has_cap_dac_override: bool,
+    name: *const u8,
+    oflag: i32,
+    mode: u32,
+    attr: *const u8,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || fs_ptr == 0 || name.is_null() {
+        return None;
+    }
+    let oflag_u32 = oflag as u32;
+    let accmode = oflag_u32 & O_ACCMODE_MQ;
+    if accmode > O_RDWR_MQ {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let parsed_attr: Option<MqAttr> = if (oflag_u32 & O_CREAT_MQ) != 0 && !attr.is_null() {
+        let mut raw = [0u8; core::mem::size_of::<MqAttr>()];
+        if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw, attr).is_err() {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        // lint-repr-c-copy: allow (MqAttr is 64B Linux ABI struct)
+        Some(unsafe { core::ptr::read_unaligned(raw.as_ptr().cast::<MqAttr>()) })
+    } else {
+        None
+    };
+    let addr = name as usize;
+    let probe_len = (4096 - (addr & 0xfff)).min(128);
+    let mut name_buf = [0u8; 128];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut name_buf[..probe_len], name)
+        .is_err()
+    {
+        return None;
+    }
+    let nul = name_buf[..probe_len].iter().position(|&b| b == 0)?;
+    let name_str = core::str::from_utf8(&name_buf[..nul]).ok()?;
+    let readable = accmode == O_RDONLY_MQ || accmode == O_RDWR_MQ;
+    let writable = accmode == O_WRONLY_MQ || accmode == O_RDWR_MQ;
+    let nonblock = (oflag_u32 & O_NONBLOCK_MQ) != 0;
+    let cloexec = (oflag_u32 & O_CLOEXEC_MQ) != 0;
+    let umask = unsafe { (*(fs_ptr as *const crate::fs_context::FsContextHandle)).umask() as u32 };
+    let descriptor = match crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess) {
+        Ok(d) => d,
+        Err(_) => return Some(Err(SyscallError::ENOMEM)),
+    };
+    let (mq_id, mq_arc) = match ipc_sysv::mq_open_arc(
+        ipc_ns_id,
+        name_str,
+        oflag_u32,
+        mode,
+        umask,
+        parsed_attr,
+        euid,
+        egid,
+        has_cap_dac_override,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let desc = descriptor.finalize(MqFile::from_arc(
+        mq_id, mq_arc, readable, writable, nonblock,
+    ));
+    let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
+    let res = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            files.allocate_fd_from_with_cloexec(desc, 0, cloexec, limit)
+        })
+    };
+    match res {
+        Ok(fd) => Some(Ok(fd as usize)),
+        Err(desc) => {
+            drop(desc);
+            Some(Err(SyscallError::EMFILE))
+        }
+    }
+}
+
+/// Fast-leaf `mq_unlink(241)` (zero `Process.lock()`, single `AdmittedString`, `MQ_RECYCLE_POOL`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_mq_unlink_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    ipc_ns_id: u64,
+    euid: u32,
+    has_cap_sys_admin: bool,
+    name: *const u8,
+) -> Option<SyscallResult> {
+    if name.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let addr = name as usize;
+    let probe_len = (4096 - (addr & 0xfff)).min(128);
+    let mut name_buf = [0u8; 128];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut name_buf[..probe_len], name)
+        .is_err()
+    {
+        return None;
+    }
+    let nul = name_buf[..probe_len].iter().position(|&b| b == 0)?;
+    let name_str = core::str::from_utf8(&name_buf[..nul]).ok()?;
+    Some(ipc_sysv::mq_unlink(ipc_ns_id, name_str, euid, has_cap_sys_admin).map(|()| 0))
+}
+
+/// Fast-leaf `mq_timedsend(242)` via `files_ptr` (zero `Arc` clone when uncontended).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_mq_timedsend_fast_on_cpu(
@@ -1026,22 +1127,35 @@ pub(super) fn sys_mq_timedsend_fast_on_cpu(
     } else {
         &[]
     };
-    let (mq_opt, writable, nonblock) = unsafe {
+    enum FastMqSend {
+        Done(SyscallResult),
+        NeedArc(alloc::sync::Arc<ipc_sysv::PosixMq>, bool),
+    }
+    let step = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
             let desc = files.get_fd_direct(mqdes)?;
             let mq_file = desc.as_any().downcast_ref::<MqFile>()?;
-            Some((mq_file.mq.clone(), mq_file.writable, mq_file.is_nonblock()))
+            if !mq_file.writable {
+                return Some(FastMqSend::Done(Err(SyscallError::EBADF)));
+            }
+            let mq = mq_file.mq.as_ref()?;
+            let nonblock = mq_file.is_nonblock();
+            if let Some(res) = mq.try_send_fast_in_fd_lock(payload_slice, msg_prio, nonblock) {
+                Some(FastMqSend::Done(res.map(|()| 0)))
+            } else {
+                Some(FastMqSend::NeedArc(alloc::sync::Arc::clone(mq), nonblock))
+            }
         })
     }?;
-    if !writable {
-        return Some(Err(SyscallError::EBADF));
+    match step {
+        FastMqSend::Done(r) => Some(r),
+        FastMqSend::NeedArc(mq, nonblock) => mq
+            .try_send_nonblock(payload_slice, msg_prio, nonblock)
+            .map(|r| r.map(|()| 0)),
     }
-    let mq = mq_opt?;
-    mq.try_send_nonblock(payload_slice, msg_prio, nonblock)
-        .map(|r| r.map(|()| 0))
 }
 
-/// Fast-leaf `mq_timedreceive(243)` via `files_ptr` (zero heap alloc for `<= 256B`).
+/// Fast-leaf `mq_timedreceive(243)` via `files_ptr` (zero `Arc` clone & zero 272B copy).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_mq_timedreceive_fast_on_cpu(
@@ -1063,40 +1177,96 @@ pub(super) fn sys_mq_timedreceive_fast_on_cpu(
     if !abs_timeout.is_null() && copy_user_timespec_abs_ns(abs_timeout).is_err() {
         return None;
     }
-    let (mq_opt, readable, nonblock) = unsafe {
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); ipc_sysv::INLINE_IPC_PAYLOAD_CAP];
+    enum FastMqRecv {
+        Inline(Result<(u32, usize), SyscallError>),
+        NeedArc(alloc::sync::Arc<ipc_sysv::PosixMq>, bool),
+    }
+    let step = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
             let desc = files.get_fd_direct(mqdes)?;
             let mq_file = desc.as_any().downcast_ref::<MqFile>()?;
-            Some((mq_file.mq.clone(), mq_file.readable, mq_file.is_nonblock()))
+            if !mq_file.readable {
+                return Some(FastMqRecv::Inline(Err(SyscallError::EBADF)));
+            }
+            let mq = mq_file.mq.as_ref()?;
+            let nonblock = mq_file.is_nonblock();
+            if let Some(res) = mq.try_receive_fast_into_in_fd_lock(&mut stack, msg_len, nonblock) {
+                Some(FastMqRecv::Inline(res))
+            } else {
+                Some(FastMqRecv::NeedArc(alloc::sync::Arc::clone(mq), nonblock))
+            }
         })
     }?;
-    if !readable {
-        return Some(Err(SyscallError::EBADF));
-    }
-    let mq = mq_opt?;
-    let res = mq.try_receive_nonblock(msg_len, nonblock)?;
-    match res {
-        Ok((prio, data)) => {
-            if !data.is_empty()
-                && crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, msg_ptr, data.as_slice())
+    match step {
+        FastMqRecv::Inline(Ok((prio, n))) => {
+            if n > 0 && !msg_prio.is_null() {
+                // SAFETY: `try_receive_fast_into_in_fd_lock` initialized `stack[..n]`.
+                // lint-repr-c-copy: allow (raw initialized byte staging buffer)
+                let slice = unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n) };
+                let prio_bytes = prio.to_ne_bytes();
+                let segs: [(*mut u8, &[u8]); 2] =
+                    [(msg_ptr, slice), (msg_prio as *mut u8, &prio_bytes)];
+                if crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).is_err() {
+                    return Some(Err(SyscallError::EFAULT));
+                }
+            } else {
+                if n > 0 {
+                    // SAFETY: `try_receive_fast_into_in_fd_lock` initialized `stack[..n]`.
+                    // lint-repr-c-copy: allow (raw initialized byte staging buffer)
+                    let slice =
+                        unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n) };
+                    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, msg_ptr, slice).is_err()
+                    {
+                        return Some(Err(SyscallError::EFAULT));
+                    }
+                }
+                if !msg_prio.is_null()
+                    && crate::usercopy::copy_to_user_safe_on_cpu(
+                        cpu,
+                        pid,
+                        msg_prio as *mut u8,
+                        &prio.to_ne_bytes(),
+                    )
                     .is_err()
-            {
-                return Some(Err(SyscallError::EFAULT));
+                {
+                    return Some(Err(SyscallError::EFAULT));
+                }
             }
-            if !msg_prio.is_null()
-                && crate::usercopy::copy_to_user_safe_on_cpu(
-                    cpu,
-                    pid,
-                    msg_prio as *mut u8,
-                    &prio.to_ne_bytes(),
-                )
-                .is_err()
-            {
-                return Some(Err(SyscallError::EFAULT));
-            }
-            Some(Ok(data.len()))
+            Some(Ok(n))
         }
-        Err(e) => Some(Err(e)),
+        FastMqRecv::Inline(Err(e)) => Some(Err(e)),
+        FastMqRecv::NeedArc(mq, nonblock) => {
+            let res = mq.try_receive_nonblock(msg_len, nonblock)?;
+            match res {
+                Ok((prio, data)) => {
+                    if !data.is_empty()
+                        && crate::usercopy::copy_to_user_safe_on_cpu(
+                            cpu,
+                            pid,
+                            msg_ptr,
+                            data.as_slice(),
+                        )
+                        .is_err()
+                    {
+                        return Some(Err(SyscallError::EFAULT));
+                    }
+                    if !msg_prio.is_null()
+                        && crate::usercopy::copy_to_user_safe_on_cpu(
+                            cpu,
+                            pid,
+                            msg_prio as *mut u8,
+                            &prio.to_ne_bytes(),
+                        )
+                        .is_err()
+                    {
+                        return Some(Err(SyscallError::EFAULT));
+                    }
+                    Some(Ok(data.len()))
+                }
+                Err(e) => Some(Err(e)),
+            }
+        }
     }
 }
 

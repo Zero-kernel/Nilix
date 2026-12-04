@@ -707,7 +707,7 @@ fn fd_close_callback(
 ) -> Result<(), SyscallError> {
     // Extract the FileDescriptor under lock, then drop OUTSIDE
     // to avoid lock inversion (Process → socket waiters → Process).
-    let epoll_active = kernel_core::epoll::has_active_instances();
+    let epoll_active = kernel_core::epoll::has_active_watches();
     let extract_fd = |process: &process::ProcessArc| -> Result<_, SyscallError> {
         let mut proc = process.lock();
         let removed = proc.remove_fd(fd).ok_or(SyscallError::EBADF)?;

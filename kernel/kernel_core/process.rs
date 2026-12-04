@@ -832,6 +832,17 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Leaf-safe zero-Arc-clone legacy `getdents(78)` under `FilesTable` lock
+    /// for unshared (`strong_count == 1`) in-memory directories (`RamFs`).
+    /// Shared directory descriptions return `None` so the caller keeps the
+    /// shared offset locked through user copyout.
+    fn try_getdents_legacy_fast(
+        &self,
+        _dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, u64), SyscallError>> {
+        None
+    }
+
     fn try_pread_fast_uninit(
         &self,
         _offset: u64,
@@ -873,7 +884,9 @@ pub trait FileOps: Send + Sync {
     fn try_write_pipe_from_fn(
         &self,
         _max_len: usize,
-        _fill: &mut dyn FnMut(&mut [core::mem::MaybeUninit<u8>]) -> Option<Result<usize, SyscallError>>,
+        _fill: &mut dyn FnMut(
+            &mut [core::mem::MaybeUninit<u8>],
+        ) -> Option<Result<usize, SyscallError>>,
     ) -> Option<Result<(usize, u64), SyscallError>> {
         None
     }
@@ -4254,7 +4267,7 @@ impl FdState {
     }
 
     /// Reserve and publish in one transaction; see `Process::allocate_fd`.
-    fn allocate_fd_from_with_cloexec(
+    pub(crate) fn allocate_fd_from_with_cloexec(
         &mut self,
         desc: FileDescriptor,
         min_fd: i32,
@@ -4382,6 +4395,139 @@ impl FdState {
             let _ = cap_table.increment_refcount(cid);
         }
         Ok(fd)
+    }
+
+    /// Single-lock fast `dup2`/`dup3` for capability-free descriptors (`cap_id == None`)
+    /// without acquiring `CapTable` lock, when `newfd` is not occupied and cgroup is root.
+    #[inline]
+    pub(crate) fn dup_target_no_cap_fast(
+        &mut self,
+        oldfd: i32,
+        newfd: i32,
+        cloexec: bool,
+        limit: i32,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Option<Result<i32, SyscallError>> {
+        if newfd >= limit
+            || self.charge_cgroup != 0
+            || (self.fd_reservations_charged_count != 0 && self.fd_is_reserved(newfd))
+        {
+            return None;
+        }
+        let src = match self.get_fd_direct(oldfd) {
+            Some(d) => d,
+            None => return Some(Err(SyscallError::EBADF)),
+        };
+        if src.cap_id().is_some() {
+            return None;
+        }
+        let cloned = match src.try_clone_box() {
+            Ok(d) => d,
+            Err(()) => return Some(Err(SyscallError::ENOMEM)),
+        };
+        let additional = self
+            .pending_fd_reservations()
+            .and_then(|n| n.checked_add(1));
+        let Some(additional) = additional else {
+            *rejected_out = Some(cloned);
+            return Some(Err(SyscallError::ENOMEM));
+        };
+        if self.fd_table.len().saturating_add(additional) > self.fd_table.capacity()
+            && self.fd_table.ensure_capacity_for(additional).is_err()
+        {
+            *rejected_out = Some(cloned);
+            return Some(Err(SyscallError::ENOMEM));
+        }
+        let Some(next_charged) = self.fds_charged_count.checked_add(1) else {
+            *rejected_out = Some(cloned);
+            return Some(Err(SyscallError::ENOMEM));
+        };
+        if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(newfd, cloned) {
+            *rejected_out = Some(rejected);
+            return None;
+        }
+        if cloexec {
+            let _ = self.cloexec_fds.insert_reserved(newfd);
+        }
+        self.fds_charged_count = next_charged;
+        Some(Ok(newfd))
+    }
+
+    /// Single-lock fast `close(fd)` for capability-free descriptors (`cap_id == None`)
+    /// without acquiring `CapTable` lock. Returns `None` if the FD carries a capability.
+    #[inline]
+    pub(crate) fn remove_fd_no_cap_fast(
+        &mut self,
+        fd: i32,
+    ) -> Option<Result<FileDescriptor, SyscallError>> {
+        if fd < 0 || (self.fd_reservations_charged_count != 0 && self.fd_is_reserved(fd)) {
+            return Some(Err(SyscallError::EBADF));
+        }
+        let Some(desc) = self.fd_table.get(&fd) else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        if desc.cap_id().is_some() {
+            return None;
+        }
+        if !self.cloexec_fds.is_empty() {
+            let _ = self.cloexec_fds.remove_retaining_capacity(&fd);
+        }
+        let removed = if self.fd_table.len() > 1 {
+            self.fd_table.remove_retaining_capacity(&fd)
+        } else {
+            self.remove_fd_entry_preserving_reservations(fd)
+        };
+        if let Some(desc) = removed {
+            if self.charge_cgroup != 0 {
+                crate::cgroup::uncharge_fds(self.charge_cgroup, 1);
+            }
+            self.fds_charged_count = self.fds_charged_count.saturating_sub(1);
+            Some(Ok(desc))
+        } else {
+            Some(Err(SyscallError::EBADF))
+        }
+    }
+
+    /// Single-lock fast `close_range(lo..=hi, 0)` for capability-free descriptors
+    /// without acquiring `CapTable` lock or zero-initializing an `Option` array.
+    /// Removes all cap-free FDs in `lo..=hi` into `out[..count]` and returns
+    /// `(count, resume_fd)`: `resume_fd == None` means the full range finished;
+    /// `resume_fd == Some(next_fd)` means `next_fd` carries a capability and the
+    /// caller should finish `next_fd..=hi` under `(files_ptr, cap_ptr)`.
+    #[inline]
+    pub(crate) fn remove_fd_range_no_cap_fast(
+        &mut self,
+        lo: i32,
+        hi: i32,
+        out: &mut [core::mem::MaybeUninit<FileDescriptor>],
+    ) -> (usize, Option<i32>) {
+        if self.charge_cgroup != 0 || self.fd_reservations_charged_count != 0 {
+            return (0, Some(lo));
+        }
+        let mut count = 0usize;
+        let has_cloexec = !self.cloexec_fds.is_empty();
+        for fd in lo..=hi {
+            let Some(desc) = self.fd_table.get(&fd) else {
+                continue;
+            };
+            if desc.cap_id().is_some() || count >= out.len() {
+                return (count, Some(fd));
+            }
+            if has_cloexec {
+                let _ = self.cloexec_fds.remove_retaining_capacity(&fd);
+            }
+            let removed = if self.fd_table.len() > 1 {
+                self.fd_table.remove_retaining_capacity(&fd)
+            } else {
+                self.remove_fd_entry_preserving_reservations(fd)
+            };
+            if let Some(desc) = removed {
+                self.fds_charged_count = self.fds_charged_count.saturating_sub(1);
+                out[count].write(desc);
+                count += 1;
+            }
+        }
+        (count, None)
     }
 
     /// Single-lock fast `dup2`/`dup3` for both cap-free and cap-bearing descriptors
@@ -13071,6 +13217,10 @@ pub struct SyscallEntryFastCache {
     pub is_root_user_ns: bool,
     /// True iff `credentials.supplementary_groups.is_empty()`.
     pub groups_empty: bool,
+    /// True iff `credentials.fsuid == credentials.euid`.
+    pub fsuid_eq_euid: bool,
+    /// True iff `credentials.fsgid == credentials.egid`.
+    pub fsgid_eq_egid: bool,
     /// True iff root mount_ns + root user_ns + default root/cwd + empty groups.
     pub root_abs_fast: bool,
     pub cgroup_id: u64,
@@ -13239,15 +13389,18 @@ fn populate_current_task_proc_cache(lifetime_seq: u64, pid: ProcessId, proc_mute
     });
 }
 
-const NS_SID_PACKED_SENTINEL: u64 = 0xf_ffff;
+const NS_SID_PACKED_SENTINEL: u64 = 0x3_ffff;
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn pack_meta_flags(
     altstack_flags: u32,
     nice: i8,
     all_sigactions_dfl: bool,
     is_root_user_ns: bool,
     ns_sid: u32,
+    fsuid_eq_euid: bool,
+    fsgid_eq_egid: bool,
     root_abs_fast: bool,
     groups_empty: bool,
 ) -> u64 {
@@ -13261,12 +13414,14 @@ fn pack_meta_flags(
         | ((all_sigactions_dfl as u64) << 40)
         | ((is_root_user_ns as u64) << 41)
         | (packed_sid << 42)
+        | ((fsuid_eq_euid as u64) << 60)
+        | ((fsgid_eq_egid as u64) << 61)
         | ((root_abs_fast as u64) << 62)
         | ((groups_empty as u64) << 63)
 }
 
 #[inline]
-fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool) {
+fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool, bool, bool) {
     let altstack_flags = packed as u32;
     let nice = ((packed >> 32) as u8) as i8;
     let all_sigactions_dfl = ((packed >> 40) & 1) != 0;
@@ -13277,6 +13432,8 @@ fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool) {
     } else {
         raw_sid as u32
     };
+    let fsuid_eq_euid = ((packed >> 60) & 1) != 0;
+    let fsgid_eq_egid = ((packed >> 61) & 1) != 0;
     let root_abs_fast = ((packed >> 62) & 1) != 0;
     let groups_empty = (packed >> 63) != 0;
     (
@@ -13285,6 +13442,8 @@ fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool) {
         all_sigactions_dfl,
         is_root_user_ns,
         ns_sid,
+        fsuid_eq_euid,
+        fsgid_eq_egid,
         root_abs_fast,
         groups_empty,
     )
@@ -13333,6 +13492,8 @@ fn try_read_syscall_entry_cache(
             all_sigactions_dfl,
             is_root_user_ns,
             ns_sid,
+            fsuid_eq_euid,
+            fsgid_eq_egid,
             root_abs_fast,
             groups_empty,
         ) = unpack_meta_flags(meta_flags);
@@ -13350,6 +13511,8 @@ fn try_read_syscall_entry_cache(
             all_sigactions_dfl,
             is_root_user_ns,
             groups_empty,
+            fsuid_eq_euid,
+            fsgid_eq_egid,
             root_abs_fast,
             cgroup_id,
             rlim_nofile_cur: rlim_nofile_packed as u32,
@@ -13452,6 +13615,8 @@ fn populate_syscall_entry_cache(
                     ext.all_sigactions_dfl,
                     ext.is_root_user_ns,
                     ext.ns_sid,
+                    ext.fsuid_eq_euid,
+                    ext.fsgid_eq_egid,
                     ext.root_abs_fast,
                     ext.groups_empty,
                 ),
@@ -13487,8 +13652,7 @@ fn populate_syscall_entry_cache(
                 .store(blocked_signal_seq(), Ordering::Relaxed);
             slot.sigactions_non_dfl_mask
                 .store(line2.sigactions_non_dfl_mask, Ordering::Relaxed);
-            slot.personality
-                .store(line2.personality, Ordering::Relaxed);
+            slot.personality.store(line2.personality, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -13700,8 +13864,18 @@ impl FastLeafSlot {
 
     #[inline(always)]
     pub fn ns_sid(&self) -> u32 {
-        let (_, _, _, _, ns_sid, _, _) = unpack_meta_flags(self.meta_flags());
+        let (_, _, _, _, ns_sid, _, _, _, _) = unpack_meta_flags(self.meta_flags());
         ns_sid
+    }
+
+    #[inline(always)]
+    pub fn fsuid_eq_euid(&self) -> bool {
+        ((self.meta_flags() >> 60) & 1) != 0
+    }
+
+    #[inline(always)]
+    pub fn fsgid_eq_egid(&self) -> bool {
+        ((self.meta_flags() >> 61) & 1) != 0
     }
 
     #[inline(always)]
@@ -14093,6 +14267,8 @@ impl FastLeafSlot {
                 all_sigactions_dfl,
                 is_root_user_ns,
                 ns_sid,
+                fsuid_eq_euid,
+                fsgid_eq_egid,
                 root_abs_fast,
                 groups_empty,
             ) = unpack_meta_flags(meta_flags);
@@ -14110,6 +14286,8 @@ impl FastLeafSlot {
                 all_sigactions_dfl,
                 is_root_user_ns,
                 groups_empty,
+                fsuid_eq_euid,
+                fsgid_eq_egid,
                 root_abs_fast,
                 cgroup_id: self.slot.cgroup_id.load(Ordering::Relaxed),
                 rlim_nofile_cur: rlim_nofile_packed as u32,
@@ -14132,6 +14310,8 @@ impl FastLeafSlot {
                 all_sigactions_dfl: false,
                 is_root_user_ns: false,
                 groups_empty: false,
+                fsuid_eq_euid: false,
+                fsgid_eq_egid: false,
                 root_abs_fast: false,
                 cgroup_id: 0,
                 rlim_nofile_cur: u32::MAX,
@@ -14554,6 +14734,8 @@ pub fn syscall_entry_prepare(
                 c.cap_permitted,
                 c.cap_inheritable,
                 c.supplementary_groups.is_empty(),
+                c.fsuid == c.euid,
+                c.fsgid == c.egid,
             )),
         ),
         None => (None, None),
@@ -14599,7 +14781,16 @@ pub fn syscall_entry_prepare(
         match (creds, creds_extra, ns_tgid_opt, ns_tid_opt) {
             (
                 Some(c),
-                Some((suid, sgid, cap_effective, cap_permitted, cap_inheritable, groups_empty)),
+                Some((
+                    suid,
+                    sgid,
+                    cap_effective,
+                    cap_permitted,
+                    cap_inheritable,
+                    groups_empty,
+                    fsuid_eq_euid,
+                    fsgid_eq_egid,
+                )),
                 Some(ntgid),
                 Some(ntid),
             ) if ntgid != 0 && ntid != 0 => {
@@ -14661,7 +14852,10 @@ pub fn syscall_entry_prepare(
                     sigactions_non_dfl_mask: proc.sigactions.non_dfl_mask(),
                     personality: {
                         let ipc_id = proc.ipc_ns.id().raw();
-                        let encoded_ipc = ipc_id.checked_add(1).filter(|&v| v < (1u64 << 24)).unwrap_or(0);
+                        let encoded_ipc = ipc_id
+                            .checked_add(1)
+                            .filter(|&v| v < (1u64 << 24))
+                            .unwrap_or(0);
                         (proc.personality as u64)
                             | (((proc.numa_mempolicy & 0xff) as u64) << 32)
                             | (encoded_ipc << 40)
@@ -14686,6 +14880,8 @@ pub fn syscall_entry_prepare(
                     all_sigactions_dfl: !proc.sigactions.was_mutated(),
                     is_root_user_ns,
                     groups_empty,
+                    fsuid_eq_euid,
+                    fsgid_eq_egid,
                     root_abs_fast,
                     cgroup_id: proc.cgroup_id,
                     rlim_nofile_cur,

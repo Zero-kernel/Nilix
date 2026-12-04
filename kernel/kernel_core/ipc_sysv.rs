@@ -771,6 +771,8 @@ static SEM_RECYCLE_POOL: Mutex<[Option<(usize, Arc<SemArray>)>; SYSV_RECYCLE_CAP
     Mutex::new([const { None }; SYSV_RECYCLE_CAP]);
 static MSG_RECYCLE_POOL: Mutex<[Option<(usize, Arc<SysvMsgQueue>)>; SYSV_RECYCLE_CAP]> =
     Mutex::new([const { None }; SYSV_RECYCLE_CAP]);
+static MQ_RECYCLE_POOL: Mutex<[Option<(usize, Arc<PosixMq>)>; SYSV_RECYCLE_CAP]> =
+    Mutex::new([const { None }; SYSV_RECYCLE_CAP]);
 
 #[inline]
 fn try_pop_recycled_sysv<T>(
@@ -880,7 +882,7 @@ pub fn sem_get(
             inner.otime = 0;
             inner.ctime = now;
             inner.removed = false;
-            inner.sems.clear();
+            inner.sems.clear_retaining_capacity();
             let mut ok = inner.sems.try_reserve(nsems as usize).is_ok();
             if ok {
                 for _ in 0..nsems {
@@ -1920,9 +1922,7 @@ pub fn msg_get(
         if table.len() >= MSG_MAX_QUEUES {
             return Err(SyscallError::ENOSPC);
         }
-        table
-            .try_insert(id, q)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        table.try_insert(id, q).map_err(|_| SyscallError::ENOMEM)?;
         return Ok(id);
     }
 
@@ -2103,6 +2103,129 @@ pub fn msg_send(
         }
         let _ = q.tx_wait.wait_since(wait_epoch, None);
     }
+}
+
+/// Zero-272B-copy non-blocking fast path for `msgrcv(70)` when `max_sz <= dst.len()`.
+/// Copies only `copy_len` bytes directly into `dst` and uses `clear()` on 1-element queues,
+/// avoiding `Arc<SysvMsgQueue>` clone/drop when `tx_wait` has no waiters.
+#[allow(clippy::too_many_arguments)]
+pub fn try_msg_recv_nonblock_into(
+    ipc_ns_id: u64,
+    msqid: i32,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+    max_sz: usize,
+    msgtyp: i64,
+    msgflg: i32,
+    pid: i32,
+    euid: u32,
+    egid: u32,
+    has_cap_ipc_owner: bool,
+) -> Option<Result<(i64, usize), SyscallError>> {
+    let nowait = (msgflg & IPC_NOWAIT) != 0;
+    let noerror = (msgflg & MSG_NOERROR) != 0;
+    let except = (msgflg & MSG_EXCEPT) != 0;
+    let copy_mode = (msgflg & MSG_COPY) != 0;
+    if copy_mode && (!nowait || except) {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let mut wake_q: Option<Arc<SysvMsgQueue>> = None;
+    let result = {
+        let table = MSG_TABLE.read();
+        let Some(q) = table.get(&msqid) else {
+            return Some(Err(SyscallError::EINVAL));
+        };
+        let mut inner = q.inner.lock();
+        if inner.removed {
+            return Some(Err(SyscallError::EIDRM));
+        }
+        if inner.ipc_ns_id != ipc_ns_id {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        if let Err(e) = check_ipc_dac(
+            &inner.perm,
+            euid,
+            egid,
+            has_cap_ipc_owner,
+            true,
+            false,
+            false,
+        ) {
+            return Some(Err(e));
+        }
+        let found_idx: Option<usize> = if copy_mode {
+            if msgtyp < 0 {
+                return Some(Err(SyscallError::EINVAL));
+            }
+            let idx = msgtyp as usize;
+            (idx < inner.msgs.len()).then_some(idx)
+        } else if msgtyp == 0 {
+            (!inner.msgs.is_empty()).then_some(0)
+        } else if msgtyp > 0 {
+            inner.msgs.as_slice().iter().position(|m| {
+                if except {
+                    m.mtype != msgtyp
+                } else {
+                    m.mtype == msgtyp
+                }
+            })
+        } else {
+            let limit = msgtyp.saturating_neg();
+            let mut best: Option<(usize, i64)> = None;
+            for (i, m) in inner.msgs.as_slice().iter().enumerate() {
+                if m.mtype <= limit && best.is_none_or(|(_, best_type)| m.mtype < best_type) {
+                    best = Some((i, m.mtype));
+                }
+            }
+            best.map(|(i, _)| i)
+        };
+        let Some(idx) = found_idx else {
+            return if nowait {
+                Some(Err(SyscallError::ENOMSG))
+            } else {
+                None
+            };
+        };
+        let msg_ref = &inner.msgs.as_slice()[idx];
+        let msg_len = msg_ref.data.len();
+        if msg_len > max_sz && !noerror {
+            return Some(Err(SyscallError::E2BIG));
+        }
+        let copy_len = msg_len.min(max_sz);
+        if copy_len > dst.len() {
+            return None;
+        }
+        let mtype = msg_ref.mtype;
+        if copy_len > 0 {
+            let src = msg_ref.data.as_slice();
+            // SAFETY: `copy_len <= dst.len()` and `copy_len <= src.len()`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    dst.as_mut_ptr().cast::<u8>(),
+                    copy_len,
+                );
+            }
+        }
+        if !copy_mode {
+            if inner.msgs.len() == 1 && idx == 0 {
+                inner.msgs.clear_retaining_capacity();
+            } else {
+                let _ = inner.msgs.remove_retaining_capacity(idx);
+            }
+            inner.cbytes = inner.cbytes.saturating_sub(msg_len);
+            inner.rtime = now_unix_sec();
+            inner.lrpid = pid;
+            drop(inner);
+            if q.tx_wait.has_waiters() {
+                wake_q = Some(Arc::clone(q));
+            }
+        }
+        Ok((mtype, copy_len))
+    };
+    if let Some(q) = wake_q {
+        q.tx_wait.wake_all();
+    }
+    Some(result)
 }
 
 /// Non-blocking fast path for `msgrcv(70)` (returns `None` if no matching message and blocking).
@@ -2349,11 +2472,8 @@ pub fn msg_ctl_stat(
     egid: u32,
     has_cap_ipc_owner: bool,
 ) -> Result<MsqidDs, SyscallError> {
-    let q = MSG_TABLE
-        .read()
-        .get(&msqid)
-        .cloned()
-        .ok_or(SyscallError::EINVAL)?;
+    let table = MSG_TABLE.read();
+    let q = table.get(&msqid).ok_or(SyscallError::EINVAL)?;
     let inner = q.inner.lock();
     if inner.ipc_ns_id != ipc_ns_id || inner.removed {
         return Err(SyscallError::EINVAL);
@@ -2541,13 +2661,20 @@ struct PosixMqInner {
 }
 
 pub struct PosixMq {
-    pub id: u64,
+    id: AtomicU64,
     rx_wait: net::WaitQueue,
     tx_wait: net::WaitQueue,
     rx_seq: AtomicU64,
     open_handles: AtomicUsize,
     inner: Mutex<PosixMqInner>,
     _arc_charge: HeapCharge,
+}
+
+impl PosixMq {
+    #[inline(always)]
+    pub fn id(&self) -> u64 {
+        self.id.load(Ordering::Relaxed)
+    }
 }
 
 static NEXT_MQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -2613,7 +2740,7 @@ fn open_existing_mq_locked(
     has_cap_dac_override: bool,
     want_read: bool,
     want_write: bool,
-) -> Result<u64, SyscallError> {
+) -> Result<(u64, Arc<PosixMq>), SyscallError> {
     if create && excl {
         return Err(SyscallError::EEXIST);
     }
@@ -2632,7 +2759,7 @@ fn open_existing_mq_locked(
     let _ = mq
         .open_handles
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
-    Ok(existing_id)
+    Ok((existing_id, Arc::clone(mq)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2647,6 +2774,32 @@ pub fn mq_open(
     egid: u32,
     has_cap_dac_override: bool,
 ) -> Result<u64, SyscallError> {
+    mq_open_arc(
+        ipc_ns_id,
+        name,
+        oflag,
+        mode,
+        umask,
+        attr,
+        euid,
+        egid,
+        has_cap_dac_override,
+    )
+    .map(|(id, _)| id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mq_open_arc(
+    ipc_ns_id: u64,
+    name: &str,
+    oflag: u32,
+    mode: u32,
+    umask: u32,
+    attr: Option<MqAttr>,
+    euid: u32,
+    egid: u32,
+    has_cap_dac_override: bool,
+) -> Result<(u64, Arc<PosixMq>), SyscallError> {
     let clean = validate_mq_name(name)?;
     let accmode = oflag & O_ACCMODE_MQ;
     if accmode > O_RDWR_MQ {
@@ -2661,12 +2814,14 @@ pub fn mq_open(
         AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
             .map_err(|_| SyscallError::ENOMEM)?,
     );
+    let lookup_key = (ipc_ns_id, name_key);
 
     // Canonical registry lock order everywhere: MQ_TABLE -> MQ_NAMES.
-    {
+    // Skip the read-lock probe on `O_CREAT | O_EXCL` since creation is expected.
+    if !(create && excl) {
         let table = MQ_TABLE.read();
         let names = MQ_NAMES.read();
-        if let Some(&existing_id) = names.get(&(ipc_ns_id, name_key)) {
+        if let Some(&existing_id) = names.get(&lookup_key) {
             return open_existing_mq_locked(
                 &table,
                 existing_id,
@@ -2699,44 +2854,85 @@ pub fn mq_open(
     };
 
     let id = next_u64_id(&NEXT_MQ_ID)?;
-    let bytes = arc_charge_bytes::<PosixMq>().map_err(|_| SyscallError::ENOMEM)?;
-    let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
-        .map_err(|_| SyscallError::ENOMEM)?
-        .commit()
-        .map_err(|_| SyscallError::ENOMEM)?;
-
     let effective_mode = (mode & !umask) & 0o777;
-    let mq = Arc::try_new(PosixMq {
-        id,
-        rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
-        tx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
-        rx_seq: AtomicU64::new(0),
-        open_handles: AtomicUsize::new(1),
-        inner: Mutex::new(PosixMqInner {
-            ipc_ns_id,
-            uid: euid,
-            gid: egid,
-            mode: effective_mode,
-            maxmsg,
-            msgsize,
-            msgs: AdmittedVec::new(HeapClass::CoreProcess),
-            notify: None,
-            waiting_receivers: 0,
-            unlinked: false,
-        }),
-        _arc_charge: charge,
-    })
-    .map_err(|_| SyscallError::ENOMEM)?;
-
-    let name_key2 = MqNameKey(
-        AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
-            .map_err(|_| SyscallError::ENOMEM)?,
-    );
+    let mq = if let Some(mut reused) = try_pop_recycled_sysv(&MQ_RECYCLE_POOL) {
+        if let Some(inst) = Arc::get_mut(&mut reused) {
+            inst.id.store(id, Ordering::Relaxed);
+            inst.rx_seq.store(0, Ordering::Relaxed);
+            inst.open_handles.store(1, Ordering::Relaxed);
+            let inner = inst.inner.get_mut();
+            inner.ipc_ns_id = ipc_ns_id;
+            inner.uid = euid;
+            inner.gid = egid;
+            inner.mode = effective_mode;
+            inner.maxmsg = maxmsg;
+            inner.msgsize = msgsize;
+            inner.msgs.clear_retaining_capacity();
+            inner.notify = None;
+            inner.waiting_receivers = 0;
+            inner.unlinked = false;
+            reused
+        } else {
+            let bytes = arc_charge_bytes::<PosixMq>().map_err(|_| SyscallError::ENOMEM)?;
+            let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
+                .map_err(|_| SyscallError::ENOMEM)?
+                .commit()
+                .map_err(|_| SyscallError::ENOMEM)?;
+            Arc::try_new(PosixMq {
+                id: AtomicU64::new(id),
+                rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
+                tx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
+                rx_seq: AtomicU64::new(0),
+                open_handles: AtomicUsize::new(1),
+                inner: Mutex::new(PosixMqInner {
+                    ipc_ns_id,
+                    uid: euid,
+                    gid: egid,
+                    mode: effective_mode,
+                    maxmsg,
+                    msgsize,
+                    msgs: AdmittedVec::new(HeapClass::CoreProcess),
+                    notify: None,
+                    waiting_receivers: 0,
+                    unlinked: false,
+                }),
+                _arc_charge: charge,
+            })
+            .map_err(|_| SyscallError::ENOMEM)?
+        }
+    } else {
+        let bytes = arc_charge_bytes::<PosixMq>().map_err(|_| SyscallError::ENOMEM)?;
+        let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
+            .map_err(|_| SyscallError::ENOMEM)?
+            .commit()
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Arc::try_new(PosixMq {
+            id: AtomicU64::new(id),
+            rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
+            tx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
+            rx_seq: AtomicU64::new(0),
+            open_handles: AtomicUsize::new(1),
+            inner: Mutex::new(PosixMqInner {
+                ipc_ns_id,
+                uid: euid,
+                gid: egid,
+                mode: effective_mode,
+                maxmsg,
+                msgsize,
+                msgs: AdmittedVec::new(HeapClass::CoreProcess),
+                notify: None,
+                waiting_receivers: 0,
+                unlinked: false,
+            }),
+            _arc_charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)?
+    };
 
     let mut table = MQ_TABLE.write();
     let mut names = MQ_NAMES.write();
-    if let Some(&existing_id) = names.get(&(ipc_ns_id, name_key2)) {
-        return open_existing_mq_locked(
+    if let Some(&existing_id) = names.get(&lookup_key) {
+        let res = open_existing_mq_locked(
             &table,
             existing_id,
             create,
@@ -2747,26 +2943,34 @@ pub fn mq_open(
             want_read,
             want_write,
         );
+        drop(names);
+        drop(table);
+        recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
+        return res;
     }
     if table.len() >= MQ_MAX_QUEUES {
+        drop(names);
+        drop(table);
+        recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
         return Err(SyscallError::ENFILE);
     }
-    let name_key3 = MqNameKey(
-        AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
-            .map_err(|_| SyscallError::ENOMEM)?,
-    );
-    names
-        .try_insert((ipc_ns_id, name_key3), id)
-        .map_err(|_| SyscallError::ENOMEM)?;
+    let ret_mq = Arc::clone(&mq);
     if table.try_insert(id, mq).is_err() {
-        let name_key4 = MqNameKey(
-            AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
-                .map_err(|_| SyscallError::ENOMEM)?,
-        );
-        names.remove(&(ipc_ns_id, name_key4));
+        drop(names);
+        drop(table);
         return Err(SyscallError::ENOMEM);
     }
-    Ok(id)
+    if names.try_insert(lookup_key, id).is_err() {
+        let removed = table.remove_retaining_capacity(&id);
+        drop(names);
+        drop(table);
+        drop(ret_mq);
+        if let Some(m) = removed {
+            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, m);
+        }
+        return Err(SyscallError::ENOMEM);
+    }
+    Ok((id, ret_mq))
 }
 
 pub fn mq_unlink(
@@ -2776,39 +2980,48 @@ pub fn mq_unlink(
     has_cap_sys_admin: bool,
 ) -> Result<(), SyscallError> {
     let clean = validate_mq_name(name)?;
-    let name_key = MqNameKey(
-        AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
-            .map_err(|_| SyscallError::ENOMEM)?,
+    let lookup_key = (
+        ipc_ns_id,
+        MqNameKey(
+            AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
+                .map_err(|_| SyscallError::ENOMEM)?,
+        ),
     );
-    let mut table = MQ_TABLE.write();
-    let mut names = MQ_NAMES.write();
-    let id = names
-        .get(&(ipc_ns_id, name_key))
-        .copied()
-        .ok_or(SyscallError::ENOENT)?;
-    // Enforce mqueue sticky-bit ownership authorization BEFORE unlinking the name.
-    if let Some(mq) = table.get(&id) {
-        let inner = mq.inner.lock();
-        if !has_cap_sys_admin && inner.uid != euid {
-            return Err(SyscallError::EPERM);
-        }
-    }
-    let name_key_rm = MqNameKey(
-        AdmittedString::try_from_str(HeapClass::CoreProcess, clean)
-            .map_err(|_| SyscallError::ENOMEM)?,
-    );
-    names.remove_retaining_capacity(&(ipc_ns_id, name_key_rm));
-    if let Some(mq) = table.get(&id) {
-        let mut inner = mq.inner.lock();
-        inner.unlinked = true;
-        let reap_now = mq.open_handles.load(Ordering::Acquire) == 0;
-        drop(inner);
-        if reap_now {
-            table.remove_retaining_capacity(&id);
-            if crate::epoll::has_active_instances() {
-                crate::epoll::detach_watches_for_wait_key(WaitKey::PosixMq(id));
+    let mut reaped_mq: Option<Arc<PosixMq>> = None;
+    let mut detach_id: Option<u64> = None;
+    {
+        let mut table = MQ_TABLE.write();
+        let mut names = MQ_NAMES.write();
+        let id = names
+            .get(&lookup_key)
+            .copied()
+            .ok_or(SyscallError::ENOENT)?;
+        // Enforce mqueue sticky-bit ownership authorization BEFORE unlinking the name.
+        if let Some(mq) = table.get(&id) {
+            let inner = mq.inner.lock();
+            if !has_cap_sys_admin && inner.uid != euid {
+                return Err(SyscallError::EPERM);
             }
         }
+        names.remove_retaining_capacity(&lookup_key);
+        if let Some(mq) = table.get(&id) {
+            let mut inner = mq.inner.lock();
+            inner.unlinked = true;
+            let reap_now = mq.open_handles.load(Ordering::Acquire) == 0;
+            drop(inner);
+            if reap_now {
+                reaped_mq = table.remove_retaining_capacity(&id);
+                if crate::epoll::has_active_watches() {
+                    detach_id = Some(id);
+                }
+            }
+        }
+    }
+    if let Some(id) = detach_id {
+        crate::epoll::detach_watches_for_wait_key(WaitKey::PosixMq(id));
+    }
+    if let Some(mq) = reaped_mq {
+        recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
     }
     Ok(())
 }
@@ -2827,8 +3040,12 @@ pub fn mq_retain_handle(id: u64) {
 }
 
 pub fn mq_release_handle(id: u64) {
+    mq_release_handle_arc(id, None);
+}
+
+pub fn mq_release_handle_arc(id: u64, mq_opt: Option<Arc<PosixMq>>) {
     let should_reap = {
-        let Some(mq) = get_mq(id) else {
+        let Some(mq) = mq_opt.or_else(|| get_mq(id)) else {
             return;
         };
         let remaining = mq
@@ -2838,14 +3055,23 @@ pub fn mq_release_handle(id: u64) {
         remaining == 0 && mq.inner.lock().unlinked
     };
     if should_reap {
-        let mut table = MQ_TABLE.write();
-        if let Some(mq) = table.get(&id) {
-            if mq.open_handles.load(Ordering::Acquire) == 0 && mq.inner.lock().unlinked {
-                table.remove_retaining_capacity(&id);
-                if crate::epoll::has_active_instances() {
-                    crate::epoll::detach_watches_for_wait_key(WaitKey::PosixMq(id));
-                }
+        let mut reaped: Option<Arc<PosixMq>> = None;
+        let mut detach = false;
+        {
+            let mut table = MQ_TABLE.write();
+            let can_reap = table.get(&id).is_some_and(|mq| {
+                mq.open_handles.load(Ordering::Acquire) == 0 && mq.inner.lock().unlinked
+            });
+            if can_reap {
+                reaped = table.remove_retaining_capacity(&id);
+                detach = crate::epoll::has_active_watches();
             }
+        }
+        if detach {
+            crate::epoll::detach_watches_for_wait_key(WaitKey::PosixMq(id));
+        }
+        if let Some(mq) = reaped {
+            recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
         }
     }
 }
@@ -2871,6 +3097,106 @@ impl PosixMq {
             mq_curmsgs: inner.msgs.len() as i64,
             _pad: [0; 4],
         }
+    }
+
+    /// Zero-Arc-clone fast path callable while holding `files_ptr` when there are
+    /// no waiters, no active epoll watches, and no registered `mq_notify` signal.
+    pub fn try_send_fast_in_fd_lock(
+        &self,
+        payload: &[u8],
+        prio: u32,
+        nonblock: bool,
+    ) -> Option<Result<(), SyscallError>> {
+        if prio >= MQ_PRIO_MAX {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        if self.rx_wait.has_waiters() || crate::epoll::has_active_watches() {
+            return None;
+        }
+        let mut inner = self.inner.lock();
+        if payload.len() > inner.msgsize {
+            return Some(Err(SyscallError::EMSGSIZE));
+        }
+        if inner.msgs.len() >= inner.maxmsg {
+            return if nonblock {
+                Some(Err(SyscallError::EAGAIN))
+            } else {
+                None
+            };
+        }
+        if inner.msgs.is_empty() && inner.waiting_receivers == 0 && inner.notify.is_some() {
+            return None;
+        }
+        let data = match SmallIpcPayload::try_from_slice(payload) {
+            Ok(d) => d,
+            Err(e) => return Some(Err(e)),
+        };
+        let insert_pos = if inner.msgs.is_empty() {
+            0
+        } else {
+            inner
+                .msgs
+                .as_slice()
+                .iter()
+                .position(|m| m.prio < prio)
+                .unwrap_or(inner.msgs.len())
+        };
+        if inner.msgs.try_push(PosixMqMsg { prio, data }).is_err() {
+            return Some(Err(SyscallError::ENOMEM));
+        }
+        if insert_pos + 1 < inner.msgs.len() {
+            inner.msgs.as_mut_slice()[insert_pos..].rotate_right(1);
+        }
+        drop(inner);
+        // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
+        self.rx_seq.fetch_add(1, Ordering::Release);
+        Some(Ok(()))
+    }
+
+    /// Zero-272B-copy, zero-Arc-clone fast path callable while holding `files_ptr`
+    /// when there are no `tx_wait` waiters and no active epoll watches.
+    pub fn try_receive_fast_into_in_fd_lock(
+        &self,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+        buf_len: usize,
+        nonblock: bool,
+    ) -> Option<Result<(u32, usize), SyscallError>> {
+        if self.tx_wait.has_waiters() || crate::epoll::has_active_watches() {
+            return None;
+        }
+        let mut inner = self.inner.lock();
+        if buf_len < inner.msgsize {
+            return Some(Err(SyscallError::EMSGSIZE));
+        }
+        if inner.msgs.is_empty() {
+            return if nonblock {
+                Some(Err(SyscallError::EAGAIN))
+            } else {
+                None
+            };
+        }
+        let msg_ref = &inner.msgs.as_slice()[0];
+        let n = msg_ref.data.len();
+        if n > dst.len() {
+            return None;
+        }
+        let prio = msg_ref.prio;
+        if n > 0 {
+            let src = msg_ref.data.as_slice();
+            // SAFETY: `n <= dst.len()` and `n <= src.len()`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n);
+            }
+        }
+        if inner.msgs.len() == 1 {
+            inner.msgs.clear_retaining_capacity();
+        } else {
+            let _ = inner.msgs.remove_retaining_capacity(0);
+        }
+        drop(inner);
+        // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
+        self.rx_seq.fetch_add(1, Ordering::Release);
+        Some(Ok((prio, n)))
     }
 
     /// Non-blocking fast path for `mq_timedsend(242)` (returns `None` only when
@@ -2927,8 +3253,8 @@ impl PosixMq {
         if self.rx_wait.has_waiters() {
             self.rx_wait.wake_one();
         }
-        if crate::epoll::has_active_instances() {
-            wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+        if crate::epoll::has_active_watches() {
+            wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
         }
         if let Some((target_tgid, signo)) = notify_sig {
             if let Ok(sig) = crate::signal::Signal::from_raw(signo) {
@@ -2986,8 +3312,8 @@ impl PosixMq {
                     if self.rx_wait.has_waiters() {
                         self.rx_wait.wake_one();
                     }
-                    if crate::epoll::has_active_instances() {
-                        wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+                    if crate::epoll::has_active_watches() {
+                        wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
                     if let Some((target_tgid, signo)) = notify_sig {
                         if let Ok(sig) = crate::signal::Signal::from_raw(signo) {
@@ -3038,8 +3364,8 @@ impl PosixMq {
             if self.tx_wait.has_waiters() {
                 self.tx_wait.wake_one();
             }
-            if crate::epoll::has_active_instances() {
-                wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+            if crate::epoll::has_active_watches() {
+                wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
             }
             return Some(Ok((msg.prio, msg.data)));
         }
@@ -3070,8 +3396,8 @@ impl PosixMq {
                     if self.tx_wait.has_waiters() {
                         self.tx_wait.wake_one();
                     }
-                    if crate::epoll::has_active_instances() {
-                        wait_key::notify_wait_key(WaitKey::PosixMq(self.id));
+                    if crate::epoll::has_active_watches() {
+                        wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
                     return Ok((msg.prio, msg.data));
                 }

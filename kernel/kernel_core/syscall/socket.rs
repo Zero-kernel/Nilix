@@ -3344,6 +3344,16 @@ pub(super) fn sys_sendto_resolved(
     }
 
     validate_user_ptr(buf, len)?;
+    const UDP_SEND_STACK_BUF: usize = 4096;
+    if len <= UDP_SEND_STACK_BUF {
+        let mut stack_raw = core::mem::MaybeUninit::<[u8; UDP_SEND_STACK_BUF]>::uninit();
+        // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
+        // lint-repr-c-copy: allow (u8 byte staging buffer written by copy_from_user)
+        let dst =
+            unsafe { core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, len) };
+        copy_from_user(dst, buf)?;
+        return send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, dst);
+    }
     // Include the user-copy staging buffer in the socket-payload
     // ledger; PendingDatagram takes its own retained charge on publication.
     let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
@@ -3490,6 +3500,14 @@ pub(super) fn send_udp_payload(
     data: &[u8],
 ) -> SyscallResult {
     let src_ip = net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0);
+    if dst_ip.is_loopback() {
+        if let Some(sent) = net::socket_table()
+            .send_udp_v4_loopback_fast(socket, ctx, cap_id, src_ip, dst_ip, dst_port, data)
+            .map_err(socket_error_to_syscall)?
+        {
+            return Ok(sent);
+        }
+    }
     let datagram = net::socket_table()
         .send_to_udp(socket, ctx, cap_id, src_ip, dst_ip, dst_port, data)
         .map_err(socket_error_to_syscall)?;
@@ -4532,6 +4550,249 @@ fn resolve_socket_meta_fd(
 
 /// Fast-leaf `getsockname(51)` using pre-verified `(files_ptr, cap_ptr, net_ns_id)`
 /// and `on_cpu` usercopy (skips `resolve_socket_meta_fd` + redundant CPU/PID lookups).
+/// Tier-1 fast-leaf IPv4 UDP loopback `sendto(44)` (zero `Process.lock()`,
+/// stack staging buffer, direct loopback delivery with firewall/conntrack parity).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_sendto_udp_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    buf: *const u8,
+    len: usize,
+    flags: u32,
+    dest_addr: *const SockAddrIn,
+    addrlen: u32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0
+        || cap_ptr == 0
+        || fd < 0
+        || (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0
+        || dest_addr.is_null()
+        || (addrlen as usize) < core::mem::size_of::<SockAddrIn>()
+        || len > 4096
+        || !lsm::is_permissive_noop()
+    {
+        return None;
+    }
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let fd_obj = files.get_fd_direct(fd)?;
+            let sock_file = fd_obj.as_any().downcast_ref::<SocketFile>()?;
+            let cap_id = sock_file.cap_id_val();
+            let socket_id = sock_file.socket_id;
+            let ok = cap_table
+                .with_entry(cap_id, |entry| match &entry.object {
+                    cap::CapObject::Socket(ref h)
+                        if h.socket_id == socket_id
+                            && entry.rights.allows(cap::CapRights::WRITE) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(()),
+                })
+                .ok()
+                .and_then(|r| r.ok())
+                .is_some();
+            if !ok {
+                return None;
+            }
+            Some((cap_id, socket_id))
+        })
+    }?;
+    let (cap_id, socket_id) = resolved;
+    let socket = net::socket_table().get(socket_id)?;
+    if socket.net_ns_id != net_ns_id
+        || socket.domain != net::SocketDomain::Inet4
+        || socket.ty != net::SocketType::Dgram
+        || socket.proto != net::SocketProtocol::Udp
+        || socket.local_port().is_none()
+    {
+        return None;
+    }
+    let mut addr_raw = [0u8; core::mem::size_of::<SockAddrIn>()];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut addr_raw, dest_addr as *const u8)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    // lint-repr-c-copy: allow (SockAddrIn is 16B dense Linux ABI struct)
+    let dest: SockAddrIn = unsafe { core::ptr::read_unaligned(addr_raw.as_ptr().cast()) };
+    if dest.sin_family != AF_INET as u16 {
+        return Some(Err(SyscallError::EAFNOSUPPORT));
+    }
+    let dst_port = dest.port();
+    if dst_port == 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+    let dst_ip = net::Ipv4Addr(dest.ip_bytes());
+    if !dst_ip.is_loopback() {
+        return None;
+    }
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    let payload: &[u8] = if len > 0 {
+        if crate::usercopy::copy_from_user_uninit_on_cpu(cpu, pid, &mut stack[..len], buf).is_err()
+        {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        // SAFETY: `copy_from_user_uninit_on_cpu` initialized `stack[..len]`.
+        // lint-repr-c-copy: allow (raw initialized byte staging buffer)
+        unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), len) }
+    } else {
+        &[]
+    };
+    let src_ip = net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0);
+    let dummy_ctx = lsm::ProcessCtx::new(pid, pid, 0, 0, 0, 0);
+    match net::socket_table().send_udp_v4_loopback_fast(
+        &socket, &dummy_ctx, cap_id, src_ip, dst_ip, dst_port, payload,
+    ) {
+        Ok(Some(sent)) => Some(Ok(sent)),
+        Ok(None) => None,
+        Err(e) => Some(Err(socket_error_to_syscall(e))),
+    }
+}
+
+/// Tier-1 fast-leaf IPv4 UDP non-blocking-ready `recvfrom(45)` (zero `Process.lock()`,
+/// single fused `copy_to_user_iov_on_cpu` for `(src_addr, addrlen, payload)`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_recvfrom_udp_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    buf: *mut u8,
+    len: usize,
+    flags: u32,
+    src_addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0
+        || cap_ptr == 0
+        || fd < 0
+        || (flags & !MSG_DONTWAIT) != 0
+        || len > MAX_RW_SIZE
+        || !lsm::is_permissive_noop()
+    {
+        return None;
+    }
+    if !src_addr.is_null() && addrlen.is_null() {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let fd_obj = files.get_fd_direct(fd)?;
+            let sock_file = fd_obj.as_any().downcast_ref::<SocketFile>()?;
+            let cap_id = sock_file.cap_id_val();
+            let socket_id = sock_file.socket_id;
+            let ok = cap_table
+                .with_entry(cap_id, |entry| match &entry.object {
+                    cap::CapObject::Socket(ref h)
+                        if h.socket_id == socket_id
+                            && entry.rights.allows(cap::CapRights::READ) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(()),
+                })
+                .ok()
+                .and_then(|r| r.ok())
+                .is_some();
+            if !ok {
+                return None;
+            }
+            Some((cap_id, socket_id))
+        })
+    }?;
+    let (cap_id, socket_id) = resolved;
+    let socket = net::socket_table().get(socket_id)?;
+    let nonblock = (socket.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+    if socket.net_ns_id != net_ns_id
+        || socket.domain != net::SocketDomain::Inet4
+        || socket.ty != net::SocketType::Dgram
+        || socket.proto != net::SocketProtocol::Udp
+    {
+        return None;
+    }
+    let provided_addrlen: usize = if !src_addr.is_null() {
+        let mut lb = [0u8; 4];
+        if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut lb, addrlen as *const u8)
+            .is_err()
+        {
+            return Some(Err(SyscallError::EFAULT));
+        }
+        let v = u32::from_ne_bytes(lb);
+        if (v as i32) < 0 {
+            return Some(Err(SyscallError::EINVAL));
+        }
+        (v as usize).min(core::mem::size_of::<SockAddrIn>())
+    } else {
+        0
+    };
+    let dummy_ctx = lsm::ProcessCtx::new(pid, pid, 0, 0, 0, 0);
+    let res = net::socket_table().recv_from_udp_with_commit(
+        &socket,
+        &dummy_ctx,
+        cap_id,
+        Some(0),
+        |pkt| {
+            let payload = pkt.payload();
+            let copied = core::cmp::min(len, payload.len());
+            let copy_slice = payload.get(..copied).ok_or(SyscallError::EIO)?;
+            if !src_addr.is_null() {
+                let sockaddr = SockAddrIn::from_addr(pkt.src_ip.0, pkt.src_port);
+                // lint-repr-c-copy: allow (SockAddrIn is 16B dense Linux ABI struct)
+                let addr_bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        &sockaddr as *const SockAddrIn as *const u8,
+                        core::mem::size_of::<SockAddrIn>(),
+                    )
+                };
+                let actual_len = (core::mem::size_of::<SockAddrIn>() as u32).to_ne_bytes();
+                let mut segs: [(*mut u8, &[u8]); 3] = [
+                    (core::ptr::null_mut(), &[]),
+                    (core::ptr::null_mut(), &[]),
+                    (core::ptr::null_mut(), &[]),
+                ];
+                let mut nseg = 0usize;
+                if provided_addrlen > 0 {
+                    segs[nseg] = (src_addr as *mut u8, &addr_bytes[..provided_addrlen]);
+                    nseg += 1;
+                }
+                segs[nseg] = (addrlen as *mut u8, &actual_len);
+                nseg += 1;
+                if copied > 0 {
+                    segs[nseg] = (buf, copy_slice);
+                    nseg += 1;
+                }
+                crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs[..nseg])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            } else if copied > 0 {
+                crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf, copy_slice)
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(copied)
+        },
+    );
+    match res {
+        Ok(copied) => Some(Ok(copied)),
+        Err(net::RecvTransactionError::Socket(net::SocketError::WouldBlock)) => {
+            if nonblock || (flags & MSG_DONTWAIT) != 0 {
+                Some(Err(SyscallError::EAGAIN))
+            } else {
+                None
+            }
+        }
+        Err(net::RecvTransactionError::Socket(e)) => Some(Err(socket_error_to_syscall(e))),
+        Err(net::RecvTransactionError::Commit(e)) => Some(Err(e)),
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_getsockname_fast_on_cpu(
@@ -4584,13 +4845,8 @@ pub(super) fn sys_getsockname_fast_on_cpu(
         return None;
     }
     let mut len_bytes = [0u8; 4];
-    if crate::usercopy::copy_from_user_safe_on_cpu(
-        cpu,
-        pid,
-        &mut len_bytes,
-        addrlen as *const u8,
-    )
-    .is_err()
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut len_bytes, addrlen as *const u8)
+        .is_err()
     {
         return Some(Err(SyscallError::EFAULT));
     }
@@ -4609,19 +4865,16 @@ pub(super) fn sys_getsockname_fast_on_cpu(
         )
     };
     let copy_len = (provided_len as usize).min(addr_bytes.len());
-    if copy_len > 0
-        && crate::usercopy::copy_to_user_safe_on_cpu(
-            cpu,
-            pid,
-            addr as *mut u8,
-            &addr_bytes[..copy_len],
-        )
-        .is_err()
-    {
-        return Some(Err(SyscallError::EFAULT));
-    }
     let actual_len = (addr_bytes.len() as u32).to_ne_bytes();
-    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, addrlen as *mut u8, &actual_len)
+    if copy_len > 0 {
+        let segs: [(*mut u8, &[u8]); 2] = [
+            (addr as *mut u8, &addr_bytes[..copy_len]),
+            (addrlen as *mut u8, &actual_len),
+        ];
+        if crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).is_err() {
+            return Some(Err(SyscallError::EFAULT));
+        }
+    } else if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, addrlen as *mut u8, &actual_len)
         .is_err()
     {
         return Some(Err(SyscallError::EFAULT));

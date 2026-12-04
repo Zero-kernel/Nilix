@@ -1016,7 +1016,10 @@ pub(super) fn sys_io_cancel_on_cpu(
     }
     let found = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
         let mm = proc.mm.lock();
-        mm.aio_contexts.as_slice().iter().any(|(id, _)| *id == ctx_id)
+        mm.aio_contexts
+            .as_slice()
+            .iter()
+            .any(|(id, _)| *id == ctx_id)
     });
     match found {
         Some(true) => {}

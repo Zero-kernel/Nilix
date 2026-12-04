@@ -1390,7 +1390,7 @@ pub const MMAP_MIN_ADDR: usize = 0x10000; // 64KB
 /// 4KB (page size) is a good balance:
 /// - Small enough to not noticeably delay timer interrupts (~1ms @ 1GHz)
 /// - Large enough to amortize the interrupt enable/disable overhead
-const USERCOPY_CHUNK_SIZE: usize = 4096;
+const USERCOPY_CHUNK_SIZE: usize = 32768;
 
 /// Smaller chunk size for user-string copy helpers.
 ///
@@ -2259,6 +2259,56 @@ pub fn copy_to_user_iov_on_cpu(
     if total == 0 {
         return Ok(());
     }
+    let mut coalesced = [(0usize, 0usize); 8];
+    let mut c_len = 0usize;
+    let mut rem_check = total;
+    for &(base, len) in iovs {
+        if rem_check == 0 {
+            break;
+        }
+        if len == 0 {
+            continue;
+        }
+        let take = len.min(rem_check);
+        if !validate_user_range(base, take) {
+            return Err(());
+        }
+        if c_len > 0 && coalesced[c_len - 1].0.wrapping_add(coalesced[c_len - 1].1) == base {
+            coalesced[c_len - 1].1 += take;
+        } else if c_len < coalesced.len() {
+            coalesced[c_len] = (base, take);
+            c_len += 1;
+        } else {
+            // Fallback for >8 segments: copy uncoalesced directly below.
+            c_len = usize::MAX;
+            break;
+        }
+        rem_check -= take;
+    }
+    if c_len == 0 {
+        return Ok(());
+    }
+    if c_len != usize::MAX {
+        let (first_base, first_len) = coalesced[0];
+        let scope =
+            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_base, first_len, false).ok_or(())?;
+        let mut off = 0usize;
+        for (idx, &(base, take)) in coalesced[..c_len].iter().enumerate() {
+            if idx != 0 {
+                scope.set_range(base, take);
+            }
+            let seg = &src[off..off + take];
+            if take <= USERCOPY_SMALL_FAST_MAX {
+                if unsafe { call_copy_small(base as *mut u8, seg.as_ptr(), take) } != 0 {
+                    return Err(());
+                }
+            } else if unsafe { call_copy_bytes(base as *mut u8, seg.as_ptr(), take) } != 0 {
+                return Err(());
+            }
+            off += take;
+        }
+        return Ok(());
+    }
     let mut first_nonempty: Option<(usize, usize)> = None;
     let mut rem_check = total;
     for &(base, len) in iovs {
@@ -2362,6 +2412,173 @@ pub fn copy_from_user_iov_uninit_on_cpu(
         off += len;
     }
     Ok(off)
+}
+
+/// Copy multiple disjoint `(user_dst, kernel_src)` segments inside ONE `UserCopyScope`
+/// (`cli; stac; ...; clac; sti`), eliminating redundant SMAP transitions for syscalls
+/// returning both a payload buffer and metadata (`mq_timedreceive`, `getsockname`, `recvfrom`).
+pub fn copy_to_user_segs_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    segs: &[(*mut u8, &[u8])],
+) -> Result<(), ()> {
+    let mut first_nonempty: Option<(usize, usize)> = None;
+    for &(dst, src) in segs {
+        if src.is_empty() {
+            continue;
+        }
+        let addr = dst as usize;
+        if !validate_user_range(addr, src.len()) {
+            return Err(());
+        }
+        if first_nonempty.is_none() {
+            first_nonempty = Some((addr, src.len()));
+        }
+    }
+    let Some((first_addr, first_len)) = first_nonempty else {
+        return Ok(());
+    };
+    let scope =
+        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_addr, first_len, false).ok_or(())?;
+    let mut is_first = true;
+    for &(dst, src) in segs {
+        if src.is_empty() {
+            continue;
+        }
+        let len = src.len();
+        if !is_first {
+            scope.set_range(dst as usize, len);
+        }
+        is_first = false;
+        if len <= USERCOPY_SMALL_FAST_MAX {
+            if unsafe { call_copy_small(dst, src.as_ptr(), len) } != 0 {
+                return Err(());
+            }
+        } else if unsafe { call_copy_bytes(dst, src.as_ptr(), len) } != 0 {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+/// Fused single-iovec copy-from-user (`iov_ptr` 16B header + `base[..len]` payload)
+/// inside ONE `UserCopyScope` (`cli; stac; ...; clac; sti`), saving a full SMAP
+/// window on single-segment `vmsplice` / `pwritev` calls (`<= dst.len()`).
+/// Returns `Ok(Some(len))` on success, `Ok(None)` if `len > dst.len()`, or `Err(())` on fault.
+pub fn copy_from_user_single_iov_uninit_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    iov_ptr: *const u8,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+) -> Result<Option<usize>, ()> {
+    let iov_addr = iov_ptr as usize;
+    if !validate_user_range(iov_addr, 16) {
+        return Err(());
+    }
+    let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, iov_addr, 16, false).ok_or(())?;
+    let mut raw_iov = [0u8; 16];
+    if unsafe { call_copy_small(raw_iov.as_mut_ptr(), iov_ptr, 16) } != 0 {
+        return Err(());
+    }
+    let base = usize::from_ne_bytes(raw_iov[0..8].try_into().unwrap());
+    let len = usize::from_ne_bytes(raw_iov[8..16].try_into().unwrap());
+    if len == 0 {
+        return Ok(Some(0));
+    }
+    if len > dst.len() {
+        return Ok(None);
+    }
+    if !validate_user_range(base, len) {
+        return Err(());
+    }
+    scope.set_range(base, len);
+    let out_ptr = dst.as_mut_ptr().cast::<u8>();
+    if len <= USERCOPY_SMALL_FAST_MAX {
+        if unsafe { call_copy_small(out_ptr, base as *const u8, len) } != 0 {
+            return Err(());
+        }
+    } else if unsafe { call_copy_bytes(out_ptr, base as *const u8, len) } != 0 {
+        return Err(());
+    }
+    Ok(Some(len))
+}
+
+/// Fused multi-iovec (`1..=8`) copy-from-user (`iov_ptr` array + all segment
+/// payloads) inside ONE `UserCopyScope` (`1× STAC` + `1× CLAC`), coalescing
+/// adjacent contiguous segments and avoiding zero-initializing the `iovec` staging
+/// buffer. Returns `Ok(Some(total))` on success, `Ok(None)` if any segment has
+/// negative `isize` length or total exceeds `dst.len()`, or `Err(())` on fault.
+pub fn copy_from_user_iov_array_uninit_on_cpu(
+    cpu_id: usize,
+    pid: usize,
+    iov_ptr: *const u8,
+    iovcnt: usize,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+) -> Result<Option<usize>, ()> {
+    if iovcnt == 0 || iovcnt > 8 {
+        return Ok(None);
+    }
+    let iov_addr = iov_ptr as usize;
+    let iov_bytes = iovcnt * 16;
+    if !validate_user_range(iov_addr, iov_bytes) {
+        return Err(());
+    }
+    let scope =
+        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, iov_addr, iov_bytes, false).ok_or(())?;
+    let mut raw_iovs = [core::mem::MaybeUninit::<u8>::uninit(); 8 * 16];
+    if unsafe { call_copy_small(raw_iovs.as_mut_ptr().cast::<u8>(), iov_ptr, iov_bytes) } != 0 {
+        return Err(());
+    }
+    let cap = dst.len();
+    let mut segs = [(0usize, 0usize); 8];
+    let mut seg_cnt = 0usize;
+    let mut total = 0usize;
+    // SAFETY: `call_copy_small` initialized `raw_iovs[..iov_bytes]`.
+    let raw_ptr = raw_iovs.as_ptr().cast::<u8>();
+    for i in 0..iovcnt {
+        let base = unsafe { core::ptr::read_unaligned(raw_ptr.add(i * 16).cast::<usize>()) };
+        let len = unsafe { core::ptr::read_unaligned(raw_ptr.add(i * 16 + 8).cast::<usize>()) };
+        if (len as isize) < 0 {
+            return Ok(None);
+        }
+        if len == 0 {
+            continue;
+        }
+        let Some(next) = total.checked_add(len) else {
+            return Ok(None);
+        };
+        if next > cap {
+            return Ok(None);
+        }
+        if !validate_user_range(base, len) {
+            return Err(());
+        }
+        if seg_cnt > 0 && segs[seg_cnt - 1].0.wrapping_add(segs[seg_cnt - 1].1) == base {
+            segs[seg_cnt - 1].1 += len;
+        } else {
+            segs[seg_cnt] = (base, len);
+            seg_cnt += 1;
+        }
+        total = next;
+    }
+    if total == 0 {
+        return Ok(Some(0));
+    }
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let mut off = 0usize;
+    for &(base, len) in &segs[..seg_cnt] {
+        scope.set_range(base, len);
+        let out_ptr = unsafe { dst_ptr.add(off) };
+        if len <= USERCOPY_SMALL_FAST_MAX {
+            if unsafe { call_copy_small(out_ptr, base as *const u8, len) } != 0 {
+                return Err(());
+            }
+        } else if unsafe { call_copy_bytes(out_ptr, base as *const u8, len) } != 0 {
+            return Err(());
+        }
+        off += len;
+    }
+    Ok(Some(off))
 }
 
 pub fn copy_to_user_u32_triple(

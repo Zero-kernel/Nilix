@@ -2949,6 +2949,79 @@ pub(crate) fn loopback_tcp_direct_commit(
     rx_ingress_net_stats().inc_rx_packets();
 }
 
+/// Read-only firewall/conntrack policy check for direct IPv4 UDP loopback delivery.
+pub(crate) fn loopback_udp_direct_policy_check(
+    net_ns_id: u64,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+) -> bool {
+    #[cfg(feature = "conntrack")]
+    let ct_decision = egress_ct_decision(
+        net_ns_id,
+        Ipv4Proto::Udp,
+        src_ip,
+        dst_ip,
+        Some(src_port),
+        Some(dst_port),
+        PreparedEgressClass::DeferredOutbound,
+    );
+    #[cfg(not(feature = "conntrack"))]
+    let ct_decision: Option<crate::conntrack::CtDecision> = None;
+
+    let fw_pkt = FirewallPacket {
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        proto: Ipv4Proto::Udp,
+        src_port: Some(src_port),
+        dst_port: Some(dst_port),
+        ct_state: ct_decision,
+        is_loopback: true,
+    };
+    let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
+        return false;
+    };
+    matches!(fw_table.evaluate(&fw_pkt).action, FirewallAction::Accept)
+}
+
+/// Commit conntrack and RX packet accounting after direct IPv4 UDP loopback delivery.
+pub(crate) fn loopback_udp_direct_commit(
+    net_ns_id: u64,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload_len: usize,
+    now_ms: u64,
+) {
+    #[cfg(feature = "conntrack")]
+    {
+        let _ = crate::conntrack::ct_egress_udp(
+            net_ns_id,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            payload_len,
+            now_ms,
+            || Ok::<(), ()>(()),
+        );
+    }
+    #[cfg(not(feature = "conntrack"))]
+    let _ = (
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        payload_len,
+        now_ms,
+    );
+    rx_ingress_net_stats().inc_rx_packets();
+}
+
 /// Loopback (`NextHop::Local`) transmit leg.
 ///
 /// Evaluates the per-namespace egress firewall (`is_loopback = true`), commits

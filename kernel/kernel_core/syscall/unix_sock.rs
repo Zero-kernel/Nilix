@@ -1445,18 +1445,24 @@ pub(super) fn sys_unix_recvfrom_resolved(
 pub(super) fn sys_sendto_unix_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
     fd: i32,
     buf: *const u8,
     len: usize,
     flags: u32,
 ) -> Option<SyscallResult> {
-    if fd < 0 || (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 || len > UNIX_MAX_MSG_BYTES {
+    if files_ptr == 0
+        || cap_ptr == 0
+        || fd < 0
+        || (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0
+        || len > UNIX_MAX_MSG_BYTES
+    {
         return None;
     }
-    let resolved = crate::process::with_current_files_and_cap_locked_on_cpu(
-        cpu,
-        pid,
-        |files, cap_table, net_ns_id| {
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
             let fd_ref = files.get_fd_direct(fd)?;
             let usf = fd_ref.as_any().downcast_ref::<UnixSocketFile>()?;
             let unix_id = usf.unix_id;
@@ -1479,8 +1485,8 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
                 return None;
             }
             Some(Ok(sock))
-        },
-    )??;
+        })
+    }?;
     let sock = match resolved {
         Ok(s) => s,
         Err(e) => return Some(Err(e)),
@@ -1529,18 +1535,20 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
 pub(super) fn sys_recvfrom_unix_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
     fd: i32,
     buf: *mut u8,
     len: usize,
     flags: u32,
 ) -> Option<SyscallResult> {
-    if fd < 0 || (flags & !MSG_DONTWAIT) != 0 || len > MAX_RW_SIZE {
+    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || (flags & !MSG_DONTWAIT) != 0 || len > MAX_RW_SIZE
+    {
         return None;
     }
-    let resolved = crate::process::with_current_files_and_cap_locked_on_cpu(
-        cpu,
-        pid,
-        |files, cap_table, net_ns_id| {
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
             let fd_ref = files.get_fd_direct(fd)?;
             let usf = fd_ref.as_any().downcast_ref::<UnixSocketFile>()?;
             let unix_id = usf.unix_id;
@@ -1563,8 +1571,8 @@ pub(super) fn sys_recvfrom_unix_fast_on_cpu(
                 return None;
             }
             Some(Ok(sock))
-        },
-    )??;
+        })
+    }?;
     let sock = match resolved {
         Ok(s) => s,
         Err(e) => return Some(Err(e)),
@@ -1631,7 +1639,16 @@ pub(super) fn sys_sendmsg_unix_fast_on_cpu(
     }
     let base = usize::from_ne_bytes(iov_raw[0..8].try_into().unwrap()) as *const u8;
     let len = usize::from_ne_bytes(iov_raw[8..16].try_into().unwrap());
-    sys_sendto_unix_fast_on_cpu(cpu, pid, fd, base, len, flags)
+    let slot = crate::process::try_current_fast_leaf_slot()?;
+    let files_ptr = slot.files_table_ptr();
+    let cap_ptr = slot.cap_table_ptr();
+    let net_ns_id = cap::NamespaceId(slot.net_ns_id());
+    if !slot.verify_seqlock() {
+        return None;
+    }
+    sys_sendto_unix_fast_on_cpu(
+        cpu, pid, files_ptr, cap_ptr, net_ns_id, fd, base, len, flags,
+    )
 }
 
 /// Tier-1 fast path for connected `AF_UNIX` `recvmsg(47)` when `msg_iovlen == 1`
@@ -1665,7 +1682,16 @@ pub(super) fn sys_recvmsg_unix_fast_on_cpu(
     }
     let base = usize::from_ne_bytes(iov_raw[0..8].try_into().unwrap()) as *mut u8;
     let len = usize::from_ne_bytes(iov_raw[8..16].try_into().unwrap());
-    let res = sys_recvfrom_unix_fast_on_cpu(cpu, pid, fd, base, len, flags)?;
+    let slot = crate::process::try_current_fast_leaf_slot()?;
+    let files_ptr = slot.files_table_ptr();
+    let cap_ptr = slot.cap_table_ptr();
+    let net_ns_id = cap::NamespaceId(slot.net_ns_id());
+    if !slot.verify_seqlock() {
+        return None;
+    }
+    let res = sys_recvfrom_unix_fast_on_cpu(
+        cpu, pid, files_ptr, cap_ptr, net_ns_id, fd, base, len, flags,
+    )?;
     if res.is_ok() {
         // Zero `msg_flags` (offset 48 in x86_64 `struct msghdr`) if non-zero.
         if hdr.msg_flags != 0 {
