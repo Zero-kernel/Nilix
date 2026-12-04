@@ -2499,7 +2499,7 @@ pub fn copy_from_user_single_iov_uninit_on_cpu(
     }
     let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, iov_addr, 16, false).ok_or(())?;
     let mut raw_iov = [0u8; 16];
-    if unsafe { call_copy_small(raw_iov.as_mut_ptr(), iov_ptr, 16) } != 0 {
+    if unsafe { call_copy_small(raw_iov.as_mut_ptr(), iov_addr as *const u8, 16) } != 0 {
         return Err(());
     }
     let base = usize::from_ne_bytes(raw_iov[0..8].try_into().unwrap());
@@ -2548,7 +2548,14 @@ pub fn copy_from_user_iov_array_uninit_on_cpu(
     let scope =
         UserCopyScope::enter_fast_on_cpu(cpu_id, pid, iov_addr, iov_bytes, false).ok_or(())?;
     let mut raw_iovs = [core::mem::MaybeUninit::<u8>::uninit(); 8 * 16];
-    if unsafe { call_copy_small(raw_iovs.as_mut_ptr().cast::<u8>(), iov_ptr, iov_bytes) } != 0 {
+    if unsafe {
+        call_copy_small(
+            raw_iovs.as_mut_ptr().cast::<u8>(),
+            iov_addr as *const u8,
+            iov_bytes,
+        )
+    } != 0
+    {
         return Err(());
     }
     let cap = dst.len();

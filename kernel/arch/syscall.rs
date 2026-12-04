@@ -1325,15 +1325,7 @@ extern "C" fn syscall_dispatcher_bridge(
     arg5: u64,
 ) -> i64 {
     if kernel_core::syscall::is_tier0_candidate(syscall_num) {
-        return syscall_dispatcher_bridge_tier0(
-            syscall_num,
-            arg0,
-            arg1,
-            arg2,
-            arg3,
-            arg4,
-            arg5,
-        );
+        return syscall_dispatcher_bridge_tier0(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5);
     }
     syscall_dispatcher_bridge_slow(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
 }

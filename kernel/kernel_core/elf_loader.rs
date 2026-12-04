@@ -323,13 +323,11 @@ impl ExecImage {
             }
             let prefix_hash = audit::hash_binary_prefix(self.prefix_slice(PAGE_SIZE), PAGE_SIZE);
             let setid = self.setid;
-            let (frames, len) = match core::mem::replace(
-                &mut self.storage,
-                ExecImageStorage::Heap(Vec::new()),
-            ) {
-                ExecImageStorage::Paged { frames, len } => (frames, len),
-                _ => unreachable!(),
-            };
+            let (frames, len) =
+                match core::mem::replace(&mut self.storage, ExecImageStorage::Heap(Vec::new())) {
+                    ExecImageStorage::Paged { frames, len } => (frames, len),
+                    _ => unreachable!(),
+                };
             let mut tracked = 0usize;
             for &frame in &frames {
                 let phys = frame.start_address().as_u64() as usize;

@@ -1487,8 +1487,9 @@ pub const SYSCALL_BLOCKER_NOT_GS_IDENTITY: u64 = 1u64 << 32;
 pub const SYSCALL_BLOCKER_LSM_NON_PERMISSIVE: u64 = 1u64 << 33;
 pub const SYSCALL_BLOCKER_AUDIT_ALL: u64 = 1u64 << 34;
 pub const SYSCALL_BLOCKER_PORT_UNCHARGE: u64 = 1u64 << 35;
-pub const SYSCALL_BLOCKER_ENTRY_MASK: u64 =
-    SYSCALL_BLOCKER_NOT_GS_IDENTITY | SYSCALL_BLOCKER_LSM_NON_PERMISSIVE | SYSCALL_BLOCKER_AUDIT_ALL;
+pub const SYSCALL_BLOCKER_ENTRY_MASK: u64 = SYSCALL_BLOCKER_NOT_GS_IDENTITY
+    | SYSCALL_BLOCKER_LSM_NON_PERMISSIVE
+    | SYSCALL_BLOCKER_AUDIT_ALL;
 pub const SYSCALL_BLOCKER_IRETQ_SHIFT: u32 = 40;
 const SYSCALL_BLOCKER_IRETQ_UNIT: u64 = 1u64 << SYSCALL_BLOCKER_IRETQ_SHIFT;
 const SYSCALL_BLOCKER_IRETQ_MAX: u64 = 0x00FF_FFFFu64 << SYSCALL_BLOCKER_IRETQ_SHIFT;
@@ -1552,40 +1553,37 @@ pub fn claim_deferred_work_bits(clear_mask: u32) -> u32 {
 
 #[inline(always)]
 pub fn has_pending_syscall_iretq() -> bool {
-    (GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire) >> SYSCALL_BLOCKER_IRETQ_SHIFT)
-        != 0
+    (GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire) >> SYSCALL_BLOCKER_IRETQ_SHIFT) != 0
 }
 
 #[inline]
 pub fn inc_pending_syscall_iretq() {
-    let _ = GLOBAL_SYSCALL_FAST_STATE.blockers.fetch_update(
-        Ordering::AcqRel,
-        Ordering::Acquire,
-        |v| {
-            let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
-            if cnt < SYSCALL_BLOCKER_IRETQ_MAX {
-                Some(v + SYSCALL_BLOCKER_IRETQ_UNIT)
-            } else {
-                None
-            }
-        },
-    );
+    let _ =
+        GLOBAL_SYSCALL_FAST_STATE
+            .blockers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
+                if cnt < SYSCALL_BLOCKER_IRETQ_MAX {
+                    Some(v + SYSCALL_BLOCKER_IRETQ_UNIT)
+                } else {
+                    None
+                }
+            });
 }
 
 #[inline]
 pub fn dec_pending_syscall_iretq() {
-    let _ = GLOBAL_SYSCALL_FAST_STATE.blockers.fetch_update(
-        Ordering::AcqRel,
-        Ordering::Acquire,
-        |v| {
-            let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
-            if cnt >= SYSCALL_BLOCKER_IRETQ_UNIT {
-                Some(v - SYSCALL_BLOCKER_IRETQ_UNIT)
-            } else {
-                Some(v)
-            }
-        },
-    );
+    let _ =
+        GLOBAL_SYSCALL_FAST_STATE
+            .blockers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
+                if cnt >= SYSCALL_BLOCKER_IRETQ_UNIT {
+                    Some(v - SYSCALL_BLOCKER_IRETQ_UNIT)
+                } else {
+                    Some(v)
+                }
+            });
 }
 
 #[inline(always)]

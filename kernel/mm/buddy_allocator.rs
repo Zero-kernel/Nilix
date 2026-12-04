@@ -3182,7 +3182,10 @@ impl PcpBuddyPool {
         for slot in &self.pcp[..online] {
             cached = cached.saturating_add(slot.cached_count.load(Ordering::Relaxed));
         }
-        Some((buddy_free.saturating_add(cached).min(total_pages), total_pages))
+        Some((
+            buddy_free.saturating_add(cached).min(total_pages),
+            total_pages,
+        ))
     }
 
     fn pcp_stats(&self) -> PcpStats {

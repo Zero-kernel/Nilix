@@ -2076,9 +2076,7 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
         .ok_or(SyscallError::ESRCH)??;
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
     lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
-    file.inode
-        .truncate(length)
-        .map_err(fs_error_to_syscall)?;
+    file.inode.truncate(length).map_err(fs_error_to_syscall)?;
     operations::invalidate_exec_image_cache_ino(stat.ino);
     Ok(())
 }
